@@ -253,6 +253,8 @@ impl TermSession {
             if let Err(err) = pty.child.kill() {
                 tracing::debug!("terminal kill failed: {err}");
             }
+            // Reap the child so it does not linger as a zombie process.
+            let _ = pty.child.try_wait();
         }
     }
 }
