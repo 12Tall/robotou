@@ -1,0 +1,501 @@
+//! The terminal pane. Each sub-tab is a shell running in its own PTY (see [`session`]). The pane
+//! turns key presses into bytes ([`keys`]) and draws the vt100 screens ([`view`]).
+//!
+//! A real pane ([`TerminalPane::new`]) starts its first shell on the first render, so it costs
+//! nothing until it is shown. A detached pane ([`TerminalPane::new_detached`]) never starts a
+//! shell; it is what the tests use.
+
+mod keys;
+mod session;
+mod view;
+
+#[cfg(test)]
+mod tests;
+
+use std::mem;
+use std::path::PathBuf;
+
+use ratatui::buffer::Buffer;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::layout::{Constraint, Layout, Rect};
+use robotou_core::{Ctx, Handled, MenuItem, Pane, PaneEvent, PaneKind};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use session::{clamp_size, default_shell, shell_name, Size, TermSession};
+
+/// Saved form of the sessions: names, directories and the active index.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct SavedState {
+    /// Files root when the pane was saved; used for sessions without a directory.
+    #[serde(default)]
+    root: Option<String>,
+    #[serde(default)]
+    sessions: Vec<SavedSession>,
+    #[serde(default)]
+    active: usize,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct SavedSession {
+    name: String,
+    cwd: String,
+}
+
+/// A session to start on the first render.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SessionSpec {
+    name: String,
+    cwd: PathBuf,
+}
+
+/// The terminal pane: a list of shell sessions shown as sub-tabs, one of them active.
+pub struct TerminalPane {
+    /// Directory for new sessions when there is no active session to copy from.
+    root: PathBuf,
+    sessions: Vec<TermSession>,
+    active: usize,
+    /// Never starts shells; see [`TerminalPane::new_detached`].
+    detached: bool,
+    /// Sessions restored from a saved state, started on the first render.
+    pending: Vec<SessionSpec>,
+    pending_active: usize,
+    /// True once the first start has been attempted, so closing every session does not start
+    /// a shell by itself.
+    started: bool,
+    /// Rows and columns of the screen area (below the strip) at the last render.
+    size: Size,
+    /// Why the first shell could not start, shown instead of the screen.
+    start_error: Option<String>,
+}
+
+impl TerminalPane {
+    /// A pane with no sessions yet. The first shell starts on the first render, in `root`.
+    pub fn new(root: PathBuf) -> Self {
+        TerminalPane {
+            root,
+            sessions: Vec::new(),
+            active: 0,
+            detached: false,
+            pending: Vec::new(),
+            pending_active: 0,
+            started: false,
+            size: (24, 80),
+            start_error: None,
+        }
+    }
+
+    /// A pane that never starts a shell. Its sessions have no PTY: input is recorded and echoed
+    /// on the screen, so tests can see what was typed.
+    pub fn new_detached() -> Self {
+        let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let mut pane = TerminalPane::new(root);
+        pane.detached = true;
+        pane.started = true;
+        pane
+    }
+
+    /// Rebuilds the sessions from a saved state. Shells start lazily, on the first render, in
+    /// the saved directories (falling back to the files root).
+    pub fn from_state(state: &Value) -> Self {
+        let saved: SavedState = serde_json::from_value(state.clone()).unwrap_or_default();
+        let root = saved
+            .root
+            .filter(|r| !r.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        let mut pane = TerminalPane::new(root.clone());
+        pane.pending = saved
+            .sessions
+            .into_iter()
+            .map(|s| {
+                let cwd = PathBuf::from(&s.cwd);
+                SessionSpec {
+                    name: s.name,
+                    cwd: if cwd.is_dir() { cwd } else { root.clone() },
+                }
+            })
+            .collect();
+        pane.pending_active = saved.active;
+        pane
+    }
+
+    /// Names of the sessions in sub-tab order.
+    pub fn session_names(&self) -> Vec<String> {
+        self.sessions.iter().map(|s| s.name.clone()).collect()
+    }
+
+    /// Index of the active session.
+    pub fn active_index(&self) -> usize {
+        self.active
+    }
+
+    /// Bytes written to the active session of a detached pane.
+    pub fn pending_writes(&self) -> Vec<u8> {
+        self.sessions
+            .get(self.active)
+            .map(|s| s.unsent().to_vec())
+            .unwrap_or_default()
+    }
+
+    /// Starts the shells that were restored, or the first shell, once.
+    fn ensure_started(&mut self) {
+        if self.started || self.detached {
+            return;
+        }
+        self.started = true;
+        let specs = if self.pending.is_empty() {
+            vec![SessionSpec {
+                name: shell_name(&default_shell()),
+                cwd: self.root.clone(),
+            }]
+        } else {
+            mem::take(&mut self.pending)
+        };
+        let active = self.pending_active;
+        for spec in specs {
+            if let Err(message) = self.add_session(spec.name, spec.cwd) {
+                self.start_error = Some(message);
+            }
+        }
+        if !self.sessions.is_empty() {
+            self.active = active.min(self.sessions.len() - 1);
+            self.start_error = None;
+        }
+    }
+
+    /// Appends a session and makes it the active one.
+    fn add_session(&mut self, name: String, cwd: PathBuf) -> Result<(), String> {
+        let session = if self.detached {
+            TermSession::detached(&name, &cwd, self.size)
+        } else {
+            TermSession::spawn(&name, &cwd, self.size, &default_shell())
+                .map_err(|err| format!("cannot start a shell: {err:#}"))?
+        };
+        self.sessions.push(session);
+        self.active = self.sessions.len() - 1;
+        self.start_error = None;
+        Ok(())
+    }
+
+    /// A new session in the directory of the active one. `name` defaults to `shell N`.
+    fn open_session(&mut self, name: Option<String>) -> Result<(), String> {
+        self.ensure_started();
+        let cwd = self
+            .sessions
+            .get(self.active)
+            .map(TermSession::current_cwd)
+            .unwrap_or_else(|| self.root.clone());
+        let name = name.unwrap_or_else(|| self.fresh_name());
+        self.add_session(name, cwd)
+    }
+
+    /// The first `shell N` name that no session uses.
+    fn fresh_name(&self) -> String {
+        (1..)
+            .map(|n| format!("shell {n}"))
+            .find(|name| self.sessions.iter().all(|s| &s.name != name))
+            .unwrap_or_default()
+    }
+
+    /// Moves to the session `delta` places away, wrapping around. Clears its unread mark.
+    fn step(&mut self, delta: i32) {
+        let count = self.sessions.len() as i64;
+        if count == 0 {
+            return;
+        }
+        self.active = (self.active as i64 + i64::from(delta)).rem_euclid(count) as usize;
+        self.sessions[self.active].unread = false;
+    }
+
+    /// Kills the active session. Closing the last one starts a fresh session.
+    fn close_active(&mut self) -> Result<(), String> {
+        if self.sessions.is_empty() {
+            return Ok(());
+        }
+        let index = self.active;
+        let mut gone = self.sessions.remove(index);
+        gone.kill();
+        if self.sessions.is_empty() {
+            return self.open_session(None);
+        }
+        self.active = index.saturating_sub(1).min(self.sessions.len() - 1);
+        Ok(())
+    }
+
+    fn rename_active(&mut self, name: &str) -> Result<(), String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("usage: /rename <name>".into());
+        }
+        let session = self
+            .sessions
+            .get_mut(self.active)
+            .ok_or("no terminal session to rename")?;
+        session.name = name.to_string();
+        Ok(())
+    }
+
+    /// Types `text` and Enter into the active session, starting one if there is none.
+    fn run_text(&mut self, text: &str) -> Result<(), String> {
+        self.open_if_empty()?;
+        let mut line = text.as_bytes().to_vec();
+        line.push(b'\r');
+        if let Some(session) = self.sessions.get_mut(self.active) {
+            session.set_scrollback(0);
+            session.write(&line);
+        }
+        Ok(())
+    }
+
+    fn open_if_empty(&mut self) -> Result<(), String> {
+        if self.sessions.is_empty() {
+            self.open_session(None)?;
+        }
+        Ok(())
+    }
+
+    fn paste(&mut self, text: &str) -> Result<(), String> {
+        self.open_if_empty()?;
+        if let Some(session) = self.sessions.get_mut(self.active) {
+            let bytes = keys::paste_bytes(text, session.screen_with(|s| s.bracketed_paste()));
+            session.set_scrollback(0);
+            session.write(&bytes);
+        }
+        Ok(())
+    }
+
+    /// Labels of the sub-tab strip: text and whether the entry is active.
+    fn tab_labels(&self) -> Vec<(String, bool)> {
+        self.sessions
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let mut text = format!(" {} {}", i + 1, s.name);
+                if i != self.active && s.unread {
+                    text.push_str(" ●");
+                }
+                if s.exited() {
+                    text.push_str(" (exited)");
+                }
+                text.push(' ');
+                (text, i == self.active)
+            })
+            .collect()
+    }
+
+    /// Scrolls the active view by `delta` rows (positive = further back).
+    fn scroll(&mut self, delta: isize) {
+        if let Some(session) = self.sessions.get(self.active) {
+            let rows = session.scrollback().saturating_add_signed(delta);
+            session.set_scrollback(rows);
+        }
+    }
+
+    /// Whether the active program is on the alternate screen (vim, less, htop and so on).
+    fn alternate_screen(&self) -> bool {
+        self.sessions
+            .get(self.active)
+            .is_some_and(|s| s.screen_with(|screen| screen.alternate_screen()))
+    }
+}
+
+impl Pane for TerminalPane {
+    fn kind(&self) -> PaneKind {
+        PaneKind::Terminal
+    }
+
+    fn title(&self) -> String {
+        "terminal".into()
+    }
+
+    fn render(&mut self, area: Rect, buf: &mut Buffer, focused: bool) {
+        if area.is_empty() {
+            return;
+        }
+        self.size = clamp_size((area.height.saturating_sub(1), area.width));
+        self.ensure_started();
+        if self.sessions.is_empty() {
+            let text = match &self.start_error {
+                Some(message) => format!("terminal: {message}"),
+                None => "terminal (not started)".to_string(),
+            };
+            view::draw_message(area, buf, &text);
+            return;
+        }
+        let [strip, body] =
+            Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
+        view::draw_strip(strip, buf, &self.tab_labels());
+        if body.is_empty() {
+            return;
+        }
+        if let Some(session) = self.sessions.get_mut(self.active) {
+            session.unread = false;
+            session.resize((body.height, body.width));
+            session.screen_with(|screen| view::draw_screen(body, buf, screen, focused));
+        }
+    }
+
+    fn handle_key(&mut self, key: KeyEvent, _ctx: &mut Ctx) -> Handled {
+        if key.kind == KeyEventKind::Release || self.sessions.is_empty() {
+            return Handled::No;
+        }
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        if shift && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
+            let page = self.size.0.max(1) as isize;
+            let delta = if key.code == KeyCode::PageUp {
+                page
+            } else {
+                -page
+            };
+            self.scroll(delta);
+            return Handled::Yes;
+        }
+        let Some(session) = self.sessions.get_mut(self.active) else {
+            return Handled::No;
+        };
+        let app_cursor = session.screen_with(|s| s.application_cursor());
+        let Some(bytes) = keys::encode_key(key, app_cursor) else {
+            return Handled::No;
+        };
+        session.set_scrollback(0);
+        session.write(&bytes);
+        Handled::Yes
+    }
+
+    fn handle_event(&mut self, ev: &PaneEvent, ctx: &mut Ctx) {
+        let result = match *ev {
+            PaneEvent::SubTab(step) => {
+                self.step(step);
+                Ok(())
+            }
+            PaneEvent::NewSubTab => self.open_session(None),
+            PaneEvent::CloseSubTab => self.close_active(),
+        };
+        if let Err(message) = result {
+            ctx.notify(message);
+        }
+    }
+
+    fn menu(&self) -> Vec<MenuItem> {
+        [
+            ("c", "new session", "term.new"),
+            ("x", "close session", "term.close"),
+            ("r", "rename session", "term.rename_prompt"),
+            ("u", "scroll to bottom", "term.scroll_bottom"),
+        ]
+        .into_iter()
+        .map(|(key, label, command)| MenuItem {
+            key: key.to_string(),
+            label: label.to_string(),
+            command: command.into(),
+        })
+        .collect()
+    }
+
+    fn hints(&self) -> Vec<(String, String)> {
+        [
+            ("Alt+T", "new"),
+            ("Alt+W", "close"),
+            ("Alt+←/→", "switch"),
+            ("Shift+PgUp", "scroll"),
+            ("Esc e", "send Esc"),
+        ]
+        .into_iter()
+        .map(|(key, label)| (key.to_string(), label.to_string()))
+        .collect()
+    }
+
+    fn save_state(&self) -> Value {
+        let (sessions, active) = if self.sessions.is_empty() {
+            let saved = self
+                .pending
+                .iter()
+                .map(|spec| SavedSession {
+                    name: spec.name.clone(),
+                    cwd: spec.cwd.to_string_lossy().into_owned(),
+                })
+                .collect();
+            (saved, self.pending_active)
+        } else {
+            let saved = self
+                .sessions
+                .iter()
+                .map(|s| SavedSession {
+                    name: s.name.clone(),
+                    cwd: s.current_cwd().to_string_lossy().into_owned(),
+                })
+                .collect();
+            (saved, self.active)
+        };
+        let saved = SavedState {
+            root: Some(self.root.to_string_lossy().into_owned()),
+            sessions,
+            active,
+        };
+        serde_json::to_value(saved).unwrap_or(Value::Null)
+    }
+
+    fn tick(&mut self) -> bool {
+        let mut changed = false;
+        for (index, session) in self.sessions.iter_mut().enumerate() {
+            if session.take_dirty() {
+                changed = true;
+                if index != self.active {
+                    session.unread = true;
+                }
+            }
+        }
+        changed
+    }
+
+    fn wants_esc(&self) -> bool {
+        self.alternate_screen()
+    }
+
+    fn run_command(&mut self, id: &str, args: &[String], ctx: &mut Ctx) -> bool {
+        let result = match id {
+            "term.new" => {
+                let name = args.join(" ");
+                let name = name.trim();
+                self.open_session((!name.is_empty()).then(|| name.to_string()))
+            }
+            "term.rename" => self.rename_active(&args.join(" ")),
+            "term.run" => {
+                if args.is_empty() {
+                    Err("usage: /run <command>".into())
+                } else {
+                    self.run_text(&args.join(" "))
+                }
+            }
+            "term.next" => {
+                self.step(1);
+                Ok(())
+            }
+            "term.prev" => {
+                self.step(-1);
+                Ok(())
+            }
+            "term.close" => self.close_active(),
+            "term.scroll_bottom" => {
+                if let Some(session) = self.sessions.get(self.active) {
+                    session.set_scrollback(0);
+                }
+                Ok(())
+            }
+            "term.paste" => match args.first() {
+                Some(text) => self.paste(text),
+                None => Ok(()),
+            },
+            "term.rename_prompt" => {
+                ctx.run("cmdline.prefill", vec!["/rename ".into()]);
+                Ok(())
+            }
+            _ => return false,
+        };
+        if let Err(message) = result {
+            ctx.notify(message);
+        }
+        true
+    }
+}

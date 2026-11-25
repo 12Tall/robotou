@@ -1,0 +1,299 @@
+//! One shell session: a PTY with a child process, and a vt100 screen that a reader thread
+//! fills. A detached session has no PTY. It echoes what is written to it, which lets tests
+//! see the input without starting a shell.
+
+use std::io::{ErrorKind, Read, Write};
+use std::num::NonZeroU16;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use anyhow::{Context, Result};
+use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+
+/// Scrollback lines kept by each session.
+pub const SCROLLBACK: usize = 2000;
+/// Size of one read from a PTY.
+const READ_CHUNK: usize = 8192;
+
+/// Rows and columns of a terminal.
+pub type Size = (u16, u16);
+
+/// Raises both dimensions to at least one cell.
+pub fn clamp_size((rows, cols): Size) -> Size {
+    (rows.max(1), cols.max(1))
+}
+
+/// The shell to start: `$SHELL` or `/bin/sh` on Unix, `%COMSPEC%` or PowerShell on Windows.
+pub fn default_shell() -> String {
+    if cfg!(windows) {
+        std::env::var("COMSPEC").unwrap_or_else(|_| "powershell.exe".into())
+    } else {
+        std::env::var("SHELL")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "/bin/sh".into())
+    }
+}
+
+/// A short name for a shell program, such as `bash` for `/usr/bin/bash`.
+pub fn shell_name(program: &str) -> String {
+    Path::new(program)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "shell".into())
+}
+
+/// Locks a parser, recovering from a poisoned lock (the parser state is still usable).
+pub fn lock(parser: &Mutex<vt100::Parser>) -> MutexGuard<'_, vt100::Parser> {
+    parser.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn new_parser(size: Size) -> vt100::Parser {
+    vt100::Parser::new(nonzero(size.0), nonzero(size.1), SCROLLBACK)
+}
+
+fn nonzero(n: u16) -> NonZeroU16 {
+    NonZeroU16::new(n).unwrap_or(NonZeroU16::MIN)
+}
+
+fn pty_size((rows, cols): Size) -> PtySize {
+    PtySize {
+        rows,
+        cols,
+        pixel_width: 0,
+        pixel_height: 0,
+    }
+}
+
+/// The live part of a session: the PTY master, its writer and the child process.
+struct Pty {
+    master: Box<dyn MasterPty + Send>,
+    writer: Box<dyn Write + Send>,
+    child: Box<dyn Child + Send + Sync>,
+}
+
+/// A shell (or a detached stand-in) with its screen and state.
+pub struct TermSession {
+    /// Name shown on the sub-tab.
+    pub name: String,
+    /// Directory the session was started in.
+    pub cwd: PathBuf,
+    pty: Option<Pty>,
+    parser: Arc<Mutex<vt100::Parser>>,
+    dirty: Arc<AtomicBool>,
+    exited: Arc<AtomicBool>,
+    size: Size,
+    /// Output arrived while the session was not shown; cleared when it is shown.
+    pub(crate) unread: bool,
+    /// Bytes written to a detached session, kept for tests.
+    unsent: Vec<u8>,
+}
+
+impl TermSession {
+    /// Starts `program` in a new PTY of `size`, in `cwd`.
+    pub fn spawn(name: &str, cwd: &Path, size: Size, program: &str) -> Result<TermSession> {
+        let size = clamp_size(size);
+        let pair = native_pty_system()
+            .openpty(pty_size(size))
+            .context("cannot open a pseudo terminal")?;
+        let mut cmd = CommandBuilder::new(program);
+        if cwd.is_dir() {
+            cmd.cwd(cwd);
+        }
+        cmd.env("TERM", "xterm-256color");
+        let child = pair
+            .slave
+            .spawn_command(cmd)
+            .with_context(|| format!("cannot start {program}"))?;
+        // The parent must not keep the slave open, or the reader never sees the end of output.
+        drop(pair.slave);
+        let reader = pair
+            .master
+            .try_clone_reader()
+            .context("cannot read from the terminal")?;
+        let writer = pair
+            .master
+            .take_writer()
+            .context("cannot write to the terminal")?;
+
+        let parser = Arc::new(Mutex::new(new_parser(size)));
+        let dirty = Arc::new(AtomicBool::new(true));
+        let exited = Arc::new(AtomicBool::new(false));
+        spawn_reader(
+            reader,
+            Arc::clone(&parser),
+            Arc::clone(&dirty),
+            Arc::clone(&exited),
+        );
+        Ok(TermSession {
+            name: name.to_string(),
+            cwd: cwd.to_path_buf(),
+            pty: Some(Pty {
+                master: pair.master,
+                writer,
+                child,
+            }),
+            parser,
+            dirty,
+            exited,
+            size,
+            unread: false,
+            unsent: Vec::new(),
+        })
+    }
+
+    /// A session with no PTY. Writes are kept in [`TermSession::unsent`] and echoed on screen.
+    pub fn detached(name: &str, cwd: &Path, size: Size) -> TermSession {
+        let size = clamp_size(size);
+        TermSession {
+            name: name.to_string(),
+            cwd: cwd.to_path_buf(),
+            pty: None,
+            parser: Arc::new(Mutex::new(new_parser(size))),
+            dirty: Arc::new(AtomicBool::new(false)),
+            exited: Arc::new(AtomicBool::new(false)),
+            size,
+            unread: false,
+            unsent: Vec::new(),
+        }
+    }
+
+    /// Runs `f` with the current screen (scrollback offset applied).
+    pub fn screen_with<R>(&self, f: impl FnOnce(&vt100::Screen) -> R) -> R {
+        let parser = lock(&self.parser);
+        f(parser.screen())
+    }
+
+    /// True when the child process has closed its output.
+    pub fn exited(&self) -> bool {
+        self.exited.load(Ordering::Relaxed)
+    }
+
+    /// Returns the dirty flag and clears it.
+    pub fn take_dirty(&self) -> bool {
+        self.dirty.swap(false, Ordering::Relaxed)
+    }
+
+    /// Rows of scrollback currently shown; 0 is the live screen.
+    pub fn scrollback(&self) -> usize {
+        lock(&self.parser).screen().scrollback()
+    }
+
+    /// Moves the view into the scrollback; the parser clamps the value.
+    pub fn set_scrollback(&self, rows: usize) {
+        lock(&self.parser).screen_mut().set_scrollback(rows);
+    }
+
+    /// Bytes written to a detached session so far.
+    pub fn unsent(&self) -> &[u8] {
+        &self.unsent
+    }
+
+    /// Changes the size of the PTY and the parser when it differs from the current one.
+    pub fn resize(&mut self, size: Size) {
+        let size = clamp_size(size);
+        if size == self.size {
+            return;
+        }
+        self.size = size;
+        lock(&self.parser).set_size(nonzero(size.0), nonzero(size.1));
+        if let Some(pty) = &self.pty {
+            if let Err(err) = pty.master.resize(pty_size(size)) {
+                tracing::debug!("terminal resize failed: {err}");
+            }
+        }
+    }
+
+    /// Sends bytes to the shell. Writes to an exited session are dropped.
+    pub fn write(&mut self, bytes: &[u8]) {
+        match &mut self.pty {
+            Some(pty) => {
+                if self.exited.load(Ordering::Relaxed) {
+                    return;
+                }
+                let result = pty.writer.write_all(bytes);
+                let result = result.and_then(|()| pty.writer.flush());
+                if let Err(err) = result {
+                    tracing::debug!("terminal write failed: {err}");
+                }
+            }
+            None => {
+                self.unsent.extend_from_slice(bytes);
+                let echo: Vec<u8> = bytes
+                    .iter()
+                    .flat_map(|&b| {
+                        if b == b'\r' {
+                            vec![b'\r', b'\n']
+                        } else {
+                            vec![b]
+                        }
+                    })
+                    .collect();
+                lock(&self.parser).process(&echo);
+                self.dirty.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// The directory the shell is in now. On Linux this reads the child's `/proc` entry; the
+    /// starting directory is used when that is not available.
+    pub fn current_cwd(&self) -> PathBuf {
+        self.pty
+            .as_ref()
+            .and_then(|pty| pty.child.process_id())
+            .and_then(process_cwd)
+            .unwrap_or_else(|| self.cwd.clone())
+    }
+
+    /// Stops the child process. Calling it again does nothing harmful.
+    pub fn kill(&mut self) {
+        if let Some(pty) = &mut self.pty {
+            if let Err(err) = pty.child.kill() {
+                tracing::debug!("terminal kill failed: {err}");
+            }
+        }
+    }
+}
+
+impl Drop for TermSession {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn process_cwd(pid: u32) -> Option<PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn process_cwd(_pid: u32) -> Option<PathBuf> {
+    None
+}
+
+/// Copies PTY output into the parser until the output ends, then marks the session exited.
+fn spawn_reader(
+    mut reader: Box<dyn Read + Send>,
+    parser: Arc<Mutex<vt100::Parser>>,
+    dirty: Arc<AtomicBool>,
+    exited: Arc<AtomicBool>,
+) {
+    std::thread::spawn(move || {
+        let mut buf = [0u8; READ_CHUNK];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    lock(&parser).process(&buf[..n]);
+                    dirty.store(true, Ordering::Relaxed);
+                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        exited.store(true, Ordering::Relaxed);
+        dirty.store(true, Ordering::Relaxed);
+    });
+}

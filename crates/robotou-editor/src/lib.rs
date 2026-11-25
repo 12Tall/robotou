@@ -338,7 +338,7 @@ impl Pane for EditorPane {
 
     fn menu(&self) -> Vec<MenuItem> {
         [
-            ("s", "save", "editor.save"),
+            ("b", "save", "editor.save"),
             ("d", "duplicate line", "editor.duplicate_line"),
             ("c", "toggle comment", "editor.toggle_comment"),
             ("u", "undo", "editor.undo"),

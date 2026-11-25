@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context};
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout as RLayout, Rect};
 use robotou_core::keymap::Keymap;
 use robotou_core::{
@@ -226,10 +226,12 @@ impl App {
                 panes.insert(id, make_pane(&kind, &Value::Null));
             }
         }
+        // The terminal starts in the files root; its shells start on the first render.
+        let term_state = serde_json::json!({ "root": files_state.get("root").cloned() });
         let docks = DockPanes {
             files: new_dock(&mut ws, &mut panes, DockKind::Files, files_state),
             git: new_dock(&mut ws, &mut panes, DockKind::Git, &Value::Null),
-            terminal: new_dock(&mut ws, &mut panes, DockKind::Terminal, &Value::Null),
+            terminal: new_dock(&mut ws, &mut panes, DockKind::Terminal, &term_state),
             agent: new_dock(&mut ws, &mut panes, DockKind::Agent, &Value::Null),
         };
         App::assemble(ws, panes, docks, keymap, session_name.to_string())
@@ -240,7 +242,14 @@ impl App {
     #[cfg(test)]
     pub fn new_with_root(root: &std::path::Path) -> App {
         let state = serde_json::json!({ "root": root.to_string_lossy() });
-        App::fresh_with(Keymap::defaults(), "default", &state)
+        let mut app = App::fresh_with(Keymap::defaults(), "default", &state);
+        // No shells in tests: the terminal records and echoes what it is sent.
+        let terminal = app.docks.terminal;
+        app.panes.insert(
+            terminal,
+            Box::new(robotou_term::TerminalPane::new_detached()),
+        );
+        app
     }
 
     /// The default workspace over a small fixture project. The fixture is deleted once the
@@ -418,7 +427,7 @@ impl App {
         }
     }
 
-    /// Text pasted into the terminal. An editor in focus takes it as one insert.
+    /// Pasted text goes to the focused editor as one insert, or to the focused terminal.
     pub fn handle_paste(&mut self, text: &str) {
         self.changed = true;
         if !matches!(self.mode, Mode::Normal) {
@@ -427,9 +436,12 @@ impl App {
         let id = self.focused_id();
         let mut ctx = Ctx::new();
         if let Some(pane) = self.panes.get_mut(&id) {
-            if pane.kind() == PaneKind::Editor {
-                pane.run_command("editor.insert_text", &[text.to_string()], &mut ctx);
-            }
+            let command = match pane.kind() {
+                PaneKind::Editor => "editor.insert_text",
+                PaneKind::Terminal => "term.paste",
+                _ => return,
+            };
+            pane.run_command(command, &[text.to_string()], &mut ctx);
         }
         self.process_requests(ctx.take_requests());
     }
@@ -589,6 +601,41 @@ impl App {
         false
     }
 
+    /// Runs a `term.*` command on the terminal dock, whether or not it has focus. `/run` also
+    /// shows and focuses the dock so the output can be seen.
+    fn run_terminal_command(&mut self, id: &str, args: Vec<String>) -> anyhow::Result<()> {
+        if id == "term.run" {
+            if args.is_empty() {
+                bail!("usage: /run <command>");
+            }
+            DockKind::Terminal.set_visible(self.ws.active_tab_mut(), true);
+            self.focus = Focus::Dock(DockKind::Terminal);
+        }
+        let target = self.docks.terminal;
+        let mut ctx = Ctx::new();
+        let handled = self
+            .panes
+            .get_mut(&target)
+            .is_some_and(|pane| pane.run_command(id, &args, &mut ctx));
+        self.process_requests(ctx.take_requests());
+        if !handled {
+            bail!("unknown command: {id}");
+        }
+        Ok(())
+    }
+
+    /// Opens the command line with `args` joined as its text (a leading slash is dropped).
+    fn prefill_cmdline(&mut self, args: &[String]) {
+        let line = args.join(" ");
+        let text: Vec<char> = line.strip_prefix('/').unwrap_or(&line).chars().collect();
+        let cursor = text.len();
+        self.mode = Mode::CmdLine(CmdLineState {
+            text,
+            cursor,
+            ..CmdLineState::default()
+        });
+    }
+
     /// Opens the go-to-file popup over the project files.
     fn open_goto(&mut self) {
         let files = robotou_files::project_files(&self.files_root(), PROJECT_FILE_CAP);
@@ -636,18 +683,17 @@ impl App {
             "subtab.next" => self.send_subtab(PaneEvent::SubTab(1)),
             "subtab.new" => self.send_subtab(PaneEvent::NewSubTab),
             "subtab.close" => self.send_subtab(PaneEvent::CloseSubTab),
+            "pane.send_esc" => {
+                self.dispatch_to_pane(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+            }
             "editor.open" => {
                 if args.is_empty() {
                     bail!("usage: /open <path>");
                 }
                 self.open_file(PathBuf::from(args.join(" ")));
             }
-            "terminal.run" => {
-                if args.is_empty() {
-                    bail!("usage: /run <command>");
-                }
-                self.notify("run: the terminal arrives in step 4");
-            }
+            "cmdline.prefill" => self.prefill_cmdline(&args),
+            id if id.starts_with("term.") => self.run_terminal_command(id, args)?,
             "goto.file" => self.open_goto(),
             "palette.open" => self.mode = Mode::Palette(PaletteState::default()),
             "cmdline.open" => self.mode = Mode::CmdLine(CmdLineState::default()),
@@ -910,10 +956,17 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("panel.toggle_agent", "Toggle agent panel").slash("agent"),
         CommandSpec::new("subtab.prev", "Previous sub-tab"),
         CommandSpec::new("subtab.next", "Next sub-tab"),
-        CommandSpec::new("subtab.new", "New sub-tab").slash("new"),
+        CommandSpec::new("subtab.new", "New sub-tab"),
         CommandSpec::new("subtab.close", "Close sub-tab"),
+        CommandSpec::new("pane.send_esc", "Send Esc to pane"),
+        CommandSpec::new("term.new", "New terminal session").slash("new"),
+        CommandSpec::new("term.rename", "Rename terminal session").slash("rename"),
+        CommandSpec::new("term.run", "Run command in terminal").slash("run"),
+        CommandSpec::new("term.next", "Next terminal session").slash("next"),
+        CommandSpec::new("term.prev", "Previous terminal session").slash("prev"),
+        CommandSpec::new("term.close", "Close terminal session").slash("close-tab"),
+        CommandSpec::new("term.scroll_bottom", "Terminal: scroll to bottom"),
         CommandSpec::new("editor.open", "Open file").slash("open"),
-        CommandSpec::new("terminal.run", "Run command in terminal").slash("run"),
         CommandSpec::new("goto.file", "Go to file"),
         CommandSpec::new("editor.save", "Save file").slash("w"),
         CommandSpec::new("editor.undo", "Undo"),

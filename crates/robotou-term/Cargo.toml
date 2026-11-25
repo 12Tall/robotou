@@ -1,0 +1,16 @@
+[package]
+name = "robotou-term"
+version.workspace = true
+edition.workspace = true
+description = "Terminal pane for robotou: PTY shell sessions as sub-tabs, rendered with vt100"
+publish = false
+
+[dependencies]
+robotou-core = { path = "../robotou-core" }
+ratatui.workspace = true
+portable-pty.workspace = true
+vt100.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+anyhow.workspace = true

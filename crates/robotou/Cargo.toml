@@ -13,6 +13,7 @@ path = "src/main.rs"
 robotou-core = { path = "../robotou-core" }
 robotou-editor = { path = "../robotou-editor" }
 robotou-files = { path = "../robotou-files" }
+robotou-term = { path = "../robotou-term" }
 nucleo-matcher.workspace = true
 ratatui.workspace = true
 serde_json.workspace = true

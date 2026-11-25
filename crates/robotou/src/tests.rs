@@ -471,3 +471,123 @@ fn session_restores_open_file_with_its_cursor() {
     assert!(text.contains("saved.txt"));
     assert!(text.contains("Ln 2, Col 5"), "cursor position comes back");
 }
+
+#[test]
+fn run_in_terminal_shows_the_dock_and_types_the_command() {
+    let mut app = App::new_default();
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+    type_text(&mut app, "run echo hi");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(app.focus, Focus::Dock(DockKind::Terminal));
+    assert!(
+        app.ws.active_tab().docks.terminal,
+        "/run shows the terminal"
+    );
+    let text = screen(&mut app);
+    assert!(text.contains("shell 1"), "the first shell was started");
+    assert!(text.contains("echo hi"), "the command was typed into it");
+}
+
+#[test]
+fn terminal_commands_reach_the_dock_while_it_is_hidden() {
+    let mut app = App::new_default();
+    press(&mut app, KeyCode::F(12), KeyModifiers::ALT);
+    press(&mut app, KeyCode::F(12), KeyModifiers::ALT);
+    assert!(!app.ws.active_tab().docks.terminal, "the dock is hidden");
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+    type_text(&mut app, "new build");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(
+        !app.ws.active_tab().docks.terminal,
+        "/new leaves the dock hidden"
+    );
+    assert!(status_text(&app).is_none(), "no unknown-command message");
+
+    press(&mut app, KeyCode::F(12), KeyModifiers::ALT);
+    assert!(
+        screen(&mut app).contains(" 1 build"),
+        "the new session is there"
+    );
+}
+
+#[test]
+fn paste_goes_to_the_focused_terminal() {
+    let mut app = App::new_default();
+    press(&mut app, KeyCode::F(12), KeyModifiers::ALT);
+    app.handle_paste("pasted text");
+    assert!(screen(&mut app).contains("pasted text"));
+}
+
+#[test]
+fn esc_then_e_sends_esc_to_the_focused_pane() {
+    let mut app = App::new_default();
+    press(&mut app, KeyCode::F(12), KeyModifiers::ALT);
+    press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+    type_text(&mut app, "run echo before");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(matches!(app.mode, Mode::Menu));
+    press(&mut app, KeyCode::Char('e'), KeyModifiers::NONE);
+    assert!(matches!(app.mode, Mode::Normal), "the menu closed");
+    assert!(status_text(&app).is_none());
+}
+
+#[test]
+fn menu_context_keys_do_not_shadow_global_keys() {
+    let global = [
+        "/", "f", "g", "t", "a", "1", "h", "j", "k", "l", "s", "v", "e", "z", "w", "[", "]", "?",
+        "q",
+    ];
+    use robotou_core::Pane;
+    let editor = robotou_editor::EditorPane::new();
+    let terminal = robotou_term::TerminalPane::new_detached();
+    for item in editor.menu().into_iter().chain(terminal.menu()) {
+        assert!(
+            !global.contains(&item.key.as_str()),
+            "context key {} shadows a global key",
+            item.key
+        );
+        assert!(
+            item.key.len() == 1 && "bcdimruxy".contains(&item.key),
+            "key {}",
+            item.key
+        );
+    }
+}
+
+#[test]
+fn editor_menu_save_is_b() {
+    let file = TempFile::new("menu.txt", "one\n");
+    let mut app = App::new_default();
+    app.execute(
+        "editor.open",
+        vec![file.path.to_string_lossy().into_owned()],
+    )
+    .unwrap();
+    press(&mut app, KeyCode::Char('X'), KeyModifiers::NONE);
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('b'), KeyModifiers::NONE);
+    assert_eq!(std::fs::read_to_string(&file.path).unwrap(), "Xone\n");
+}
+
+#[test]
+fn terminal_menu_r_prefills_the_rename_command_line() {
+    let mut app = App::new_default();
+    app.execute("term.new", vec!["first".into()]).unwrap();
+    press(&mut app, KeyCode::F(12), KeyModifiers::ALT);
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('r'), KeyModifiers::NONE);
+    match &app.mode {
+        Mode::CmdLine(state) => assert_eq!(state.text(), "rename "),
+        other => panic!("expected the command line, got {other:?}"),
+    }
+    type_text(&mut app, "logs");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(status_text(&app).is_none());
+    assert!(
+        screen(&mut app).contains(" 1 logs"),
+        "the sub-tab was renamed"
+    );
+}

@@ -1,0 +1,434 @@
+//! Terminal pane tests. Only the `#[cfg(unix)]` smoke test starts a real shell; everything else
+//! uses detached sessions.
+
+use std::time::{Duration, Instant};
+
+use ratatui::buffer::Buffer;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::layout::Rect;
+use ratatui::style::Color;
+use robotou_core::{Ctx, Handled, Pane, PaneEvent, PaneKind};
+use serde_json::json;
+
+use crate::keys::{encode_key, map_color, paste_bytes};
+use crate::session::TermSession;
+use crate::TerminalPane;
+
+fn key(code: KeyCode, mods: KeyModifiers) -> KeyEvent {
+    KeyEvent::new(code, mods)
+}
+
+fn bytes(code: KeyCode, mods: KeyModifiers, app_cursor: bool) -> Option<Vec<u8>> {
+    encode_key(key(code, mods), app_cursor)
+}
+
+const NONE: KeyModifiers = KeyModifiers::NONE;
+
+#[test]
+fn printable_keys_and_alt_prefix() {
+    assert_eq!(bytes(KeyCode::Char('x'), NONE, false), Some(b"x".to_vec()));
+    assert_eq!(
+        bytes(KeyCode::Char('é'), NONE, false),
+        Some("é".as_bytes().to_vec())
+    );
+    assert_eq!(
+        bytes(KeyCode::Char('x'), KeyModifiers::ALT, false),
+        Some(vec![0x1b, b'x'])
+    );
+}
+
+#[test]
+fn control_letters_and_punctuation() {
+    assert_eq!(
+        bytes(KeyCode::Char('c'), KeyModifiers::CONTROL, false),
+        Some(vec![3])
+    );
+    assert_eq!(
+        bytes(KeyCode::Char('Q'), KeyModifiers::CONTROL, false),
+        Some(vec![17]),
+        "Ctrl+Q is 0x11 whatever the case"
+    );
+    assert_eq!(
+        bytes(KeyCode::Char('['), KeyModifiers::CONTROL, false),
+        Some(vec![27])
+    );
+    assert_eq!(
+        bytes(KeyCode::Char('/'), KeyModifiers::CONTROL, false),
+        Some(vec![31])
+    );
+    assert_eq!(
+        bytes(
+            KeyCode::Char('x'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+            false
+        ),
+        Some(vec![0x1b, 24])
+    );
+    assert_eq!(
+        bytes(KeyCode::Char('~'), KeyModifiers::CONTROL, false),
+        None
+    );
+}
+
+#[test]
+fn enter_tab_backspace_escape() {
+    assert_eq!(bytes(KeyCode::Enter, NONE, false), Some(b"\r".to_vec()));
+    assert_eq!(bytes(KeyCode::Tab, NONE, false), Some(b"\t".to_vec()));
+    assert_eq!(bytes(KeyCode::Backspace, NONE, false), Some(vec![0x7f]));
+    assert_eq!(bytes(KeyCode::Esc, NONE, false), Some(vec![0x1b]));
+    assert_eq!(
+        bytes(KeyCode::BackTab, KeyModifiers::SHIFT, false),
+        Some(b"\x1b[Z".to_vec())
+    );
+}
+
+#[test]
+fn arrows_follow_application_cursor_mode() {
+    assert_eq!(bytes(KeyCode::Up, NONE, false), Some(b"\x1b[A".to_vec()));
+    assert_eq!(bytes(KeyCode::Up, NONE, true), Some(b"\x1bOA".to_vec()));
+    assert_eq!(bytes(KeyCode::Left, NONE, false), Some(b"\x1b[D".to_vec()));
+    assert_eq!(bytes(KeyCode::Home, NONE, false), Some(b"\x1b[H".to_vec()));
+    assert_eq!(bytes(KeyCode::End, NONE, true), Some(b"\x1bOF".to_vec()));
+}
+
+#[test]
+fn modified_cursor_keys_use_the_xterm_form() {
+    assert_eq!(
+        bytes(KeyCode::Right, KeyModifiers::CONTROL, false),
+        Some(b"\x1b[1;5C".to_vec())
+    );
+    assert_eq!(
+        bytes(KeyCode::Up, KeyModifiers::SHIFT, true),
+        Some(b"\x1b[1;2A".to_vec()),
+        "a modifier overrides application mode"
+    );
+}
+
+#[test]
+fn editing_and_paging_keys() {
+    assert_eq!(
+        bytes(KeyCode::Insert, NONE, false),
+        Some(b"\x1b[2~".to_vec())
+    );
+    assert_eq!(
+        bytes(KeyCode::Delete, NONE, false),
+        Some(b"\x1b[3~".to_vec())
+    );
+    assert_eq!(
+        bytes(KeyCode::PageUp, NONE, false),
+        Some(b"\x1b[5~".to_vec())
+    );
+    assert_eq!(
+        bytes(KeyCode::PageDown, KeyModifiers::CONTROL, false),
+        Some(b"\x1b[6;5~".to_vec())
+    );
+}
+
+#[test]
+fn function_keys() {
+    assert_eq!(bytes(KeyCode::F(1), NONE, false), Some(b"\x1bOP".to_vec()));
+    assert_eq!(bytes(KeyCode::F(4), NONE, false), Some(b"\x1bOS".to_vec()));
+    assert_eq!(
+        bytes(KeyCode::F(5), NONE, false),
+        Some(b"\x1b[15~".to_vec())
+    );
+    assert_eq!(
+        bytes(KeyCode::F(12), NONE, false),
+        Some(b"\x1b[24~".to_vec())
+    );
+    assert_eq!(bytes(KeyCode::F(13), NONE, false), None);
+}
+
+#[test]
+fn release_events_send_nothing() {
+    let mut release = key(KeyCode::Char('a'), NONE);
+    release.kind = ratatui::crossterm::event::KeyEventKind::Release;
+    assert_eq!(encode_key(release, false), None);
+}
+
+#[test]
+fn paste_is_wrapped_only_when_bracketed_paste_is_on() {
+    assert_eq!(paste_bytes("ls", false), b"ls".to_vec());
+    assert_eq!(paste_bytes("ls", true), b"\x1b[200~ls\x1b[201~".to_vec());
+    assert_eq!(
+        paste_bytes("a\x1b[201~b", true),
+        b"\x1b[200~ab\x1b[201~".to_vec(),
+        "an end marker inside the text is removed"
+    );
+}
+
+#[test]
+fn colours_map_to_ratatui() {
+    assert_eq!(map_color(vt100::Color::Default), Color::Reset);
+    assert_eq!(map_color(vt100::Color::Idx(1)), Color::Red);
+    assert_eq!(map_color(vt100::Color::Idx(15)), Color::White);
+    assert_eq!(map_color(vt100::Color::Idx(200)), Color::Indexed(200));
+    assert_eq!(map_color(vt100::Color::Rgb(1, 2, 3)), Color::Rgb(1, 2, 3));
+}
+
+fn detached() -> TerminalPane {
+    TerminalPane::new_detached()
+}
+
+fn names(pane: &TerminalPane) -> Vec<String> {
+    pane.session_names()
+}
+
+fn screen_text(pane: &mut TerminalPane, width: u16, height: u16, focused: bool) -> String {
+    let area = Rect::new(0, 0, width, height);
+    let mut buf = Buffer::empty(area);
+    pane.render(area, &mut buf, focused);
+    let mut out = String::new();
+    for y in 0..height {
+        for x in 0..width {
+            out.push_str(buf[(x, y)].symbol());
+        }
+        out.push('\n');
+    }
+    out
+}
+
+#[test]
+fn detached_pane_without_sessions_says_not_started() {
+    let mut pane = detached();
+    assert!(screen_text(&mut pane, 40, 3, false).contains("terminal (not started)"));
+    assert!(names(&pane).is_empty());
+    assert_eq!(pane.kind(), PaneKind::Terminal);
+    assert_eq!(pane.title(), "terminal");
+}
+
+#[test]
+fn new_sub_tabs_are_named_and_switch_with_wrap() {
+    let mut pane = detached();
+    let mut ctx = Ctx::new();
+    pane.handle_event(&PaneEvent::NewSubTab, &mut ctx);
+    pane.handle_event(&PaneEvent::NewSubTab, &mut ctx);
+    assert_eq!(names(&pane), ["shell 1", "shell 2"]);
+    assert_eq!(pane.active_index(), 1);
+
+    pane.handle_event(&PaneEvent::SubTab(1), &mut ctx);
+    assert_eq!(pane.active_index(), 0, "next wraps to the first");
+    pane.handle_event(&PaneEvent::SubTab(-1), &mut ctx);
+    assert_eq!(pane.active_index(), 1, "previous wraps to the last");
+    assert!(ctx.is_empty());
+}
+
+#[test]
+fn rename_and_run_commands_by_id() {
+    let mut pane = detached();
+    let mut ctx = Ctx::new();
+    assert!(pane.run_command("term.new", &["build".into()], &mut ctx));
+    assert_eq!(names(&pane), ["build"]);
+    assert!(pane.run_command("term.rename", &["ci".into()], &mut ctx));
+    assert_eq!(names(&pane), ["ci"]);
+    assert!(pane.run_command("term.run", &["echo".into(), "hi".into()], &mut ctx));
+    assert_eq!(pane.pending_writes(), b"echo hi\r".to_vec());
+    assert!(!pane.run_command("editor.save", &[], &mut ctx));
+    assert!(ctx.is_empty());
+}
+
+#[test]
+fn run_without_a_session_opens_one_first() {
+    let mut pane = detached();
+    let mut ctx = Ctx::new();
+    pane.run_command("term.run", &["ls".into()], &mut ctx);
+    assert_eq!(names(&pane), ["shell 1"]);
+    assert_eq!(pane.pending_writes(), b"ls\r".to_vec());
+}
+
+#[test]
+fn empty_arguments_are_refused_with_a_message() {
+    let mut pane = detached();
+    let mut ctx = Ctx::new();
+    pane.run_command("term.run", &[], &mut ctx);
+    pane.run_command("term.rename", &["   ".into()], &mut ctx);
+    assert_eq!(
+        ctx.take_requests(),
+        vec![
+            robotou_core::Request::Notify("usage: /run <command>".into()),
+            robotou_core::Request::Notify("usage: /rename <name>".into()),
+        ]
+    );
+    assert!(names(&pane).is_empty(), "refused commands open nothing");
+}
+
+#[test]
+fn closing_sub_tabs_and_the_last_one_starts_a_fresh_one() {
+    let mut pane = detached();
+    let mut ctx = Ctx::new();
+    pane.handle_event(&PaneEvent::NewSubTab, &mut ctx);
+    pane.handle_event(&PaneEvent::NewSubTab, &mut ctx);
+    pane.handle_event(&PaneEvent::CloseSubTab, &mut ctx);
+    assert_eq!(names(&pane), ["shell 1"]);
+    pane.handle_event(&PaneEvent::CloseSubTab, &mut ctx);
+    assert_eq!(
+        names(&pane),
+        ["shell 1"],
+        "closing the last starts a fresh one"
+    );
+    assert!(ctx.is_empty());
+}
+
+#[test]
+fn scrolling_with_shift_page_keys_and_reset_on_other_keys() {
+    let mut pane = detached();
+    let mut ctx = Ctx::new();
+    pane.handle_event(&PaneEvent::NewSubTab, &mut ctx);
+    // Render once so the pane knows its size: a page is the height of the screen area.
+    screen_text(&mut pane, 20, 6, true);
+    let mut text = String::new();
+    for i in 0..100 {
+        text.push_str(&format!("line {i}\r"));
+    }
+    pane.run_command("term.run", &[text], &mut ctx);
+    let page_up = key(KeyCode::PageUp, KeyModifiers::SHIFT);
+    assert_eq!(pane.handle_key(page_up, &mut ctx), Handled::Yes);
+    assert_eq!(
+        pane.sessions[pane.active].scrollback(),
+        5,
+        "one page of 5 rows"
+    );
+    let shown = screen_text(&mut pane, 20, 6, true);
+    assert!(
+        !shown.contains("line 99"),
+        "the view moved back into history"
+    );
+    assert!(shown.contains("line 9"));
+
+    pane.handle_key(key(KeyCode::Char('x'), NONE), &mut ctx);
+    assert_eq!(
+        pane.sessions[pane.active].scrollback(),
+        0,
+        "a typed key returns to the live screen"
+    );
+    assert!(pane.pending_writes().ends_with(b"x"));
+}
+
+#[test]
+fn keys_and_paste_reach_a_detached_session() {
+    let mut pane = detached();
+    let mut ctx = Ctx::new();
+    pane.handle_event(&PaneEvent::NewSubTab, &mut ctx);
+    assert_eq!(
+        pane.handle_key(key(KeyCode::Char('o'), NONE), &mut ctx),
+        Handled::Yes
+    );
+    assert_eq!(
+        pane.handle_key(key(KeyCode::Char('k'), NONE), &mut ctx),
+        Handled::Yes
+    );
+    assert_eq!(pane.pending_writes(), b"ok".to_vec());
+    assert!(pane.run_command("term.paste", &["pasted".into()], &mut ctx));
+    assert_eq!(pane.pending_writes(), b"okpasted".to_vec());
+    assert!(screen_text(&mut pane, 30, 4, true).contains("okpasted"));
+}
+
+#[test]
+fn alternate_screen_gives_esc_to_the_program() {
+    let mut pane = detached();
+    let mut ctx = Ctx::new();
+    pane.handle_event(&PaneEvent::NewSubTab, &mut ctx);
+    assert!(!pane.wants_esc());
+    pane.run_command("term.run", &["\x1b[?1049h".into()], &mut ctx);
+    assert!(pane.wants_esc(), "vim-like programs own Esc");
+    assert_eq!(
+        pane.handle_key(key(KeyCode::Esc, NONE), &mut ctx),
+        Handled::Yes
+    );
+    assert_eq!(pane.pending_writes().last(), Some(&0x1b));
+}
+
+#[test]
+fn save_state_round_trip_keeps_names_and_active_tab() {
+    let mut pane = detached();
+    let mut ctx = Ctx::new();
+    pane.run_command("term.new", &["build".into()], &mut ctx);
+    pane.run_command("term.new", &["logs".into()], &mut ctx);
+    pane.handle_event(&PaneEvent::SubTab(-1), &mut ctx);
+    let state = pane.save_state();
+    assert_eq!(state["active"], json!(0));
+
+    let back = TerminalPane::from_state(&state);
+    assert!(
+        back.session_names().is_empty(),
+        "shells start on the first render"
+    );
+    assert_eq!(back.pending_active, 0);
+    let specs: Vec<String> = back.pending.iter().map(|s| s.name.clone()).collect();
+    assert_eq!(specs, ["build", "logs"]);
+}
+
+#[test]
+fn from_state_skips_missing_directories() {
+    let state = json!({
+        "root": "/definitely/not/here",
+        "sessions": [{"name": "one", "cwd": "/definitely/not/here/either"}],
+        "active": 0,
+    });
+    let back = TerminalPane::from_state(&state);
+    assert_eq!(back.pending.len(), 1);
+    assert_eq!(
+        back.pending[0].cwd,
+        std::path::PathBuf::from("/definitely/not/here")
+    );
+}
+
+#[test]
+fn output_on_a_background_sub_tab_marks_it_unread_until_shown() {
+    let mut pane = detached();
+    let mut ctx = Ctx::new();
+    pane.handle_event(&PaneEvent::NewSubTab, &mut ctx);
+    pane.handle_event(&PaneEvent::NewSubTab, &mut ctx);
+    pane.handle_event(&PaneEvent::SubTab(-1), &mut ctx);
+    assert_eq!(pane.active_index(), 0);
+
+    pane.sessions[1].write(b"build finished\r");
+    assert!(pane.tick(), "the output sets the dirty flag");
+    assert!(!pane.tick(), "and it is consumed by tick");
+    let labels = pane.tab_labels();
+    assert!(labels[1].0.contains('●'), "background tab shows the mark");
+    assert!(!labels[0].0.contains('●'));
+
+    pane.handle_event(&PaneEvent::SubTab(1), &mut ctx);
+    assert!(
+        !pane.tab_labels()[1].0.contains('●'),
+        "viewing clears the mark"
+    );
+}
+
+#[test]
+fn events_on_an_empty_pane_are_harmless() {
+    let mut pane = detached();
+    let mut ctx = Ctx::new();
+    pane.handle_event(&PaneEvent::CloseSubTab, &mut ctx);
+    pane.handle_event(&PaneEvent::SubTab(3), &mut ctx);
+    assert!(names(&pane).is_empty());
+    assert!(ctx.is_empty());
+}
+
+/// Polls `check` until it returns true or five seconds pass.
+fn wait_for(mut check: impl FnMut() -> bool) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(5) {
+        if check() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    false
+}
+
+#[cfg(unix)]
+#[test]
+fn smoke_a_real_shell_prints_into_the_screen() {
+    let dir = std::env::temp_dir();
+    let mut session =
+        TermSession::spawn("sh", &dir, (24, 80), "/bin/sh").expect("/bin/sh must start on unix");
+    session.write(b"echo robotou-$((40+2))\r");
+    let found = wait_for(|| {
+        session.take_dirty();
+        session.screen_with(|s| s.contents().contains("robotou-42"))
+    });
+    session.kill();
+    assert!(found, "the shell output reached the vt100 screen");
+}
