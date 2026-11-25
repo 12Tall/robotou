@@ -1,6 +1,7 @@
 //! Terminal pane tests. Only the `#[cfg(unix)]` smoke test starts a real shell; everything else
 //! uses detached sessions.
 
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 use ratatui::buffer::Buffer;
@@ -11,6 +12,7 @@ use robotou_core::{Ctx, Handled, Pane, PaneEvent, PaneKind};
 use serde_json::json;
 
 use crate::keys::{encode_key, map_color, paste_bytes};
+#[cfg(unix)]
 use crate::session::TermSession;
 use crate::TerminalPane;
 
@@ -407,6 +409,7 @@ fn events_on_an_empty_pane_are_harmless() {
 }
 
 /// Polls `check` until it returns true or five seconds pass.
+#[cfg(unix)]
 fn wait_for(mut check: impl FnMut() -> bool) -> bool {
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(5) {
