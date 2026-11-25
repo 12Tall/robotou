@@ -1,0 +1,15 @@
+[package]
+name = "robotou-core"
+version.workspace = true
+edition.workspace = true
+description = "Pane API, layout tree, commands, keymap and session model for robotou"
+publish = false
+
+[dependencies]
+ratatui.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+directories.workspace = true
+nucleo-matcher.workspace = true
+thiserror.workspace = true

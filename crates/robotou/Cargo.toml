@@ -1,0 +1,12 @@
+[package]
+name = "robotou"
+version.workspace = true
+edition.workspace = true
+description = "A terminal workspace for coding, agents, SQL and office work"
+publish = false
+
+[[bin]]
+name = "robotou"
+path = "src/main.rs"
+
+[dependencies]

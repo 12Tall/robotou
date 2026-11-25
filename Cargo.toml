@@ -1,11 +1,23 @@
-[package]
-name = "robotou"
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2021"
-description = "A terminal workspace for coding, agents, SQL and office work"
-publish = false
 
-[dependencies]
+[workspace.dependencies]
+ratatui = "0.30"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+anyhow = "1"
+thiserror = "2"
+tracing = "0.1"
+directories = "6"
+unicode-width = "0.2"
+nucleo-matcher = "0.3"
+insta = "1"
 
 [profile.release]
 lto = "thin"
