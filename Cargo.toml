@@ -1,0 +1,12 @@
+[package]
+name = "robotou"
+version = "0.1.0"
+edition = "2021"
+description = "A terminal workspace for coding, agents, SQL and office work"
+publish = false
+
+[dependencies]
+
+[profile.release]
+lto = "thin"
+strip = true
