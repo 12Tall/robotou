@@ -1,0 +1,176 @@
+//! Saving and restoring sessions: turning an [`App`] into a [`SessionFile`] and back.
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::Path;
+
+use anyhow::Context;
+use robotou_core::keymap::{user_keymap_path, Keymap};
+use robotou_core::session::{load_session, save_session, session_path, PaneRecord, SessionFile};
+use robotou_core::{Pane, PaneId, PaneKind, Workspace};
+
+use crate::app::{App, DockKind, DockPanes};
+use crate::modes::Mode;
+use crate::panes::make_pane;
+
+/// Starts the app for real: keys from defaults plus the user keymap, then the saved session
+/// unless `fresh`. A session that cannot be read starts fresh with a message.
+pub fn start(session_name: &str, fresh: bool) -> App {
+    let mut notice: Option<String> = None;
+    let mut keymap = Keymap::defaults();
+    if let Some(path) = user_keymap_path().filter(|p| p.exists()) {
+        let merged = fs::read_to_string(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|text| keymap.merge_toml(&text).map_err(|e| e.to_string()));
+        if let Err(err) = merged {
+            tracing::warn!("keymap.toml ignored: {err}");
+            notice = Some(format!("keymap.toml ignored: {err}"));
+        }
+    }
+
+    let mut app = if fresh {
+        App::fresh(keymap, session_name)
+    } else {
+        match load_named_file(session_name) {
+            Ok(Some(file)) => App::from_session(file, session_name, keymap),
+            Ok(None) => App::fresh(keymap, session_name),
+            Err(err) => {
+                tracing::warn!("saved session {session_name} not loaded: {err:#}");
+                notice = Some("saved session was invalid; started fresh".into());
+                App::fresh(keymap, session_name)
+            }
+        }
+    };
+    app.persist = true;
+    if let Some(message) = notice {
+        app.notify(message);
+    }
+    app
+}
+
+/// Reads the session file of `name`. `Ok(None)` when there is no such file yet.
+fn load_named_file(name: &str) -> anyhow::Result<Option<SessionFile>> {
+    let path = session_path(name).context("no home directory for sessions")?;
+    if !path.exists() {
+        return Ok(None);
+    }
+    Ok(Some(load_session(&path)?))
+}
+
+impl App {
+    /// Builds an app from a saved session.
+    pub fn from_session(file: SessionFile, session_name: &str, keymap: Keymap) -> App {
+        let (ws, panes, docks) = restore_parts(file);
+        App::assemble(ws, panes, docks, keymap, session_name.to_string())
+    }
+
+    /// Replaces the workspace and panes with a saved session.
+    pub fn apply_session(&mut self, file: SessionFile) {
+        let (ws, panes, docks) = restore_parts(file);
+        self.ws = ws;
+        self.panes = panes;
+        self.docks = docks;
+        self.focus = crate::app::Focus::Center;
+        self.zoomed = false;
+    }
+
+    /// Captures the whole state: tabs, layouts, docks and every pane's saved state.
+    pub fn capture(&self) -> SessionFile {
+        let mut records: Vec<PaneRecord> = self
+            .panes
+            .iter()
+            .map(|(id, pane)| PaneRecord {
+                id: *id,
+                kind: pane.kind(),
+                state: pane.save_state(),
+            })
+            .collect();
+        records.sort_by_key(|r| r.id);
+        SessionFile::capture(&self.ws, records)
+    }
+
+    /// Writes the session to `path`.
+    pub fn save_to(&self, path: &Path) -> anyhow::Result<()> {
+        save_session(path, &self.capture())?;
+        Ok(())
+    }
+
+    /// Saves under the current session name. Does nothing when persistence is off.
+    pub fn save_now(&self) -> anyhow::Result<()> {
+        if !self.persist {
+            return Ok(());
+        }
+        let path = session_path(&self.session_name).context("no home directory for sessions")?;
+        self.save_to(&path)
+    }
+
+    /// Loads the session `name` and makes it the current one.
+    pub fn load_named(&mut self, name: &str) -> anyhow::Result<()> {
+        let path = session_path(name).context("invalid session name")?;
+        let file = load_session(&path).with_context(|| format!("cannot load session {name}"))?;
+        self.apply_session(file);
+        self.session_name = name.to_string();
+        self.mode = Mode::Normal;
+        Ok(())
+    }
+}
+
+/// Rebuilds the workspace, panes and dock ids from a saved session. Dock panes are found by
+/// their kind, so their ids survive the round trip. Missing panes are replaced, orphans dropped.
+fn restore_parts(file: SessionFile) -> (Workspace, HashMap<PaneId, Box<dyn Pane>>, DockPanes) {
+    let (mut ws, records) = file.into_parts();
+    let mut panes: HashMap<PaneId, Box<dyn Pane>> = HashMap::new();
+    for record in &records {
+        panes.insert(record.id, make_pane(&record.kind, &record.state));
+    }
+
+    let docks = DockPanes {
+        files: dock_id(&records, DockKind::Files, &mut ws, &mut panes),
+        git: dock_id(&records, DockKind::Git, &mut ws, &mut panes),
+        terminal: dock_id(&records, DockKind::Terminal, &mut ws, &mut panes),
+        agent: dock_id(&records, DockKind::Agent, &mut ws, &mut panes),
+    };
+
+    for tab in &mut ws.tabs {
+        for id in tab.layout.pane_ids() {
+            panes.entry(id).or_insert_with(|| {
+                tracing::warn!(
+                    "session has no record for pane {}; using an empty pane",
+                    id.0
+                );
+                make_pane(
+                    &PaneKind::Placeholder("empty".into()),
+                    &serde_json::Value::Null,
+                )
+            });
+        }
+        if !tab.layout.contains(tab.focus) {
+            if let Some(first) = tab.layout.pane_ids().first().copied() {
+                tab.focus = first;
+            }
+        }
+    }
+
+    let live: HashSet<PaneId> = ws
+        .pane_ids()
+        .into_iter()
+        .chain(DockKind::ALL.map(|k| docks.get(k)))
+        .collect();
+    panes.retain(|id, _| live.contains(id));
+    (ws, panes, docks)
+}
+
+fn dock_id(
+    records: &[PaneRecord],
+    kind: DockKind,
+    ws: &mut Workspace,
+    panes: &mut HashMap<PaneId, Box<dyn Pane>>,
+) -> PaneId {
+    let pane_kind = kind.pane_kind();
+    if let Some(record) = records.iter().find(|r| r.kind == pane_kind) {
+        return record.id;
+    }
+    let id = ws.alloc_pane_id();
+    panes.insert(id, make_pane(&pane_kind, &serde_json::Value::Null));
+    id
+}

@@ -1,0 +1,764 @@
+//! Application state: tabs, panes, focus, modes and command dispatch.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Context};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
+use ratatui::layout::{Constraint, Layout as RLayout, Rect};
+use robotou_core::keymap::Keymap;
+use robotou_core::{
+    neighbor_in, CommandRegistry, CommandSpec, Ctx, Direction, DockSizes, DockVisibility, Pane,
+    PaneEvent, PaneId, PaneKind, Request, SplitDir, Tab, Workspace,
+};
+use serde_json::Value;
+
+use crate::modes::{CmdLineState, Mode, PaletteState};
+use crate::panes::make_pane;
+use crate::ui;
+
+/// How long a status message stays visible.
+pub const STATUS_TTL: Duration = Duration::from_secs(4);
+/// How often the session is saved while something changed.
+pub const AUTOSAVE_EVERY: Duration = Duration::from_secs(30);
+/// Share of a centre split moved by one resize key press.
+const RESIZE_STEP: f32 = 0.05;
+/// Cells moved by one resize key press on a dock.
+const DOCK_STEP: i32 = 2;
+
+/// The four docked panels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DockKind {
+    /// Project tree, left column, top.
+    Files,
+    /// Git panel, left column, bottom.
+    Git,
+    /// Terminal, bottom of the centre column.
+    Terminal,
+    /// Agent, right column.
+    Agent,
+}
+
+impl DockKind {
+    /// All docks in the order the tab bar lists them.
+    pub const ALL: [DockKind; 4] = [
+        DockKind::Files,
+        DockKind::Git,
+        DockKind::Terminal,
+        DockKind::Agent,
+    ];
+
+    /// Short label used in the tab bar.
+    pub fn label(self) -> &'static str {
+        match self {
+            DockKind::Files => "files",
+            DockKind::Git => "git",
+            DockKind::Terminal => "term",
+            DockKind::Agent => "agent",
+        }
+    }
+
+    /// The pane kind of this dock.
+    pub fn pane_kind(self) -> PaneKind {
+        match self {
+            DockKind::Files => PaneKind::Files,
+            DockKind::Git => PaneKind::Git,
+            DockKind::Terminal => PaneKind::Terminal,
+            DockKind::Agent => PaneKind::Agent,
+        }
+    }
+
+    /// Whether this dock is shown on `tab`.
+    pub fn visible(self, tab: &Tab) -> bool {
+        match self {
+            DockKind::Files => tab.docks.files,
+            DockKind::Git => tab.docks.git,
+            DockKind::Terminal => tab.docks.terminal,
+            DockKind::Agent => tab.docks.agent,
+        }
+    }
+
+    fn set_visible(self, tab: &mut Tab, on: bool) {
+        match self {
+            DockKind::Files => tab.docks.files = on,
+            DockKind::Git => tab.docks.git = on,
+            DockKind::Terminal => tab.docks.terminal = on,
+            DockKind::Agent => tab.docks.agent = on,
+        }
+    }
+}
+
+/// Where keyboard focus is: the active tab's centre pane, or a dock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Focus {
+    /// The focused pane of the active tab's centre layout.
+    Center,
+    /// A docked panel.
+    Dock(DockKind),
+}
+
+/// The single instances of the docked panes, shared by every tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DockPanes {
+    /// Files pane.
+    pub files: PaneId,
+    /// Git pane.
+    pub git: PaneId,
+    /// Terminal pane.
+    pub terminal: PaneId,
+    /// Agent pane.
+    pub agent: PaneId,
+}
+
+impl DockPanes {
+    /// The pane id of a dock.
+    pub fn get(&self, kind: DockKind) -> PaneId {
+        match kind {
+            DockKind::Files => self.files,
+            DockKind::Git => self.git,
+            DockKind::Terminal => self.terminal,
+            DockKind::Agent => self.agent,
+        }
+    }
+
+    /// The dock a pane id belongs to, if it is a dock.
+    pub fn kind_of(&self, id: PaneId) -> Option<DockKind> {
+        DockKind::ALL.into_iter().find(|k| self.get(*k) == id)
+    }
+}
+
+/// Everything the running program holds.
+pub struct App {
+    /// Tabs, their layouts and dock visibility, and dock sizes.
+    pub ws: Workspace,
+    /// Every live pane: centre panes and the four docks.
+    pub panes: HashMap<PaneId, Box<dyn Pane>>,
+    /// The dock panes.
+    pub docks: DockPanes,
+    /// Current focus.
+    pub focus: Focus,
+    /// Known commands.
+    pub registry: CommandRegistry,
+    /// Key bindings.
+    pub keymap: Keymap,
+    /// Normal input, the Esc menu, the command line or the palette.
+    pub mode: Mode,
+    /// Transient message and when it was set.
+    pub status: Option<(String, Instant)>,
+    /// Set by `app.quit`; the main loop stops.
+    pub quit: bool,
+    /// Name of the session that is saved and autosaved.
+    pub session_name: String,
+    /// Size of the whole screen as of the last render or resize.
+    pub screen: Rect,
+    /// When true, the focused centre pane fills the body.
+    pub zoomed: bool,
+    /// Command-line history, oldest first.
+    pub history: Vec<String>,
+    /// Something changed since the last save.
+    pub changed: bool,
+    /// Whether sessions are read and written at all (off in tests).
+    pub persist: bool,
+    /// When the session was last saved.
+    pub last_save: Instant,
+}
+
+impl App {
+    /// Builds an app from its parts. Focus starts on the centre and nothing is persisted.
+    pub fn assemble(
+        ws: Workspace,
+        panes: HashMap<PaneId, Box<dyn Pane>>,
+        docks: DockPanes,
+        keymap: Keymap,
+        session_name: String,
+    ) -> App {
+        App {
+            ws,
+            panes,
+            docks,
+            focus: Focus::Center,
+            registry: build_registry(),
+            keymap,
+            mode: Mode::Normal,
+            status: None,
+            quit: false,
+            session_name,
+            screen: Rect::new(0, 0, 100, 30),
+            zoomed: false,
+            history: Vec::new(),
+            changed: false,
+            persist: false,
+            last_save: Instant::now(),
+        }
+    }
+
+    /// The default workspace with the given keymap. Touches neither the disk nor sessions.
+    pub fn fresh(keymap: Keymap, session_name: &str) -> App {
+        let mut ws = Workspace::default_tabs();
+        ws.docks = DockSizes {
+            left_width: 28,
+            right_width: 40,
+            bottom_height: 12,
+        };
+        let mut panes: HashMap<PaneId, Box<dyn Pane>> = HashMap::new();
+        for tab in &mut ws.tabs {
+            let id = tab.layout.pane_ids()[0];
+            if tab.name == "code" {
+                panes.insert(id, make_pane(&PaneKind::Editor, &Value::Null));
+            } else {
+                tab.docks = DockVisibility {
+                    files: false,
+                    git: false,
+                    terminal: false,
+                    agent: false,
+                };
+                let kind = PaneKind::Placeholder(tab.name.clone());
+                panes.insert(id, make_pane(&kind, &Value::Null));
+            }
+        }
+        let docks = DockPanes {
+            files: new_dock(&mut ws, &mut panes, DockKind::Files),
+            git: new_dock(&mut ws, &mut panes, DockKind::Git),
+            terminal: new_dock(&mut ws, &mut panes, DockKind::Terminal),
+            agent: new_dock(&mut ws, &mut panes, DockKind::Agent),
+        };
+        App::assemble(ws, panes, docks, keymap, session_name.to_string())
+    }
+
+    /// [`App::fresh`] with the built-in keys and the default session name. Never touches the
+    /// disk, so it is what the tests use.
+    #[cfg(test)]
+    pub fn new_default() -> App {
+        App::fresh(Keymap::defaults(), "default")
+    }
+
+    /// The pane that has focus.
+    pub fn focused_id(&self) -> PaneId {
+        match self.focus {
+            Focus::Center => self.ws.active_tab().focus,
+            Focus::Dock(kind) => self.docks.get(kind),
+        }
+    }
+
+    /// The kind of the focused pane.
+    pub fn focused_kind(&self) -> PaneKind {
+        self.panes
+            .get(&self.focused_id())
+            .map(|p| p.kind())
+            .unwrap_or(PaneKind::Placeholder("none".into()))
+    }
+
+    /// Pane ids in number order: visible left docks, centre panes, then terminal and agent.
+    /// The number plus one is what the pane header shows and `pane.focus` accepts.
+    pub fn numbered_panes(&self) -> Vec<PaneId> {
+        let tab = self.ws.active_tab();
+        let mut out = Vec::new();
+        if tab.docks.files {
+            out.push(self.docks.files);
+        }
+        if tab.docks.git {
+            out.push(self.docks.git);
+        }
+        out.extend(tab.layout.pane_ids());
+        if tab.docks.terminal {
+            out.push(self.docks.terminal);
+        }
+        if tab.docks.agent {
+            out.push(self.docks.agent);
+        }
+        out
+    }
+
+    /// Rectangles of every visible pane for a screen of size `screen`.
+    pub fn pane_rects(&self, screen: Rect) -> Vec<(PaneId, Rect)> {
+        let body = ui::regions(screen).body;
+        let tab = self.ws.active_tab();
+        if self.zoomed && self.focus == Focus::Center {
+            return vec![(tab.focus, body)];
+        }
+        let sizes = self.ws.docks;
+        let left_w = if tab.docks.files || tab.docks.git {
+            sizes.left_width
+        } else {
+            0
+        };
+        let right_w = if tab.docks.agent {
+            sizes.right_width
+        } else {
+            0
+        };
+        let columns = RLayout::horizontal([
+            Constraint::Length(left_w),
+            Constraint::Min(0),
+            Constraint::Length(right_w),
+        ])
+        .split(body);
+
+        let mut out = Vec::new();
+        match (tab.docks.files, tab.docks.git) {
+            (true, true) => {
+                let parts =
+                    RLayout::vertical([Constraint::Percentage(50), Constraint::Percentage(50)])
+                        .split(columns[0]);
+                out.push((self.docks.files, parts[0]));
+                out.push((self.docks.git, parts[1]));
+            }
+            (true, false) => out.push((self.docks.files, columns[0])),
+            (false, true) => out.push((self.docks.git, columns[0])),
+            (false, false) => {}
+        }
+
+        let (center, bottom) = if tab.docks.terminal {
+            let parts =
+                RLayout::vertical([Constraint::Min(0), Constraint::Length(sizes.bottom_height)])
+                    .split(columns[1]);
+            (parts[0], Some(parts[1]))
+        } else {
+            (columns[1], None)
+        };
+        out.extend(tab.layout.rects(center));
+        if let Some(rect) = bottom {
+            out.push((self.docks.terminal, rect));
+        }
+        if tab.docks.agent {
+            out.push((self.docks.agent, columns[2]));
+        }
+        out
+    }
+
+    /// Shows a message in the status line.
+    pub fn notify(&mut self, message: impl Into<String>) {
+        self.status = Some((message.into(), Instant::now()));
+    }
+
+    /// Periodic work: pane ticks, status expiry and autosave. Returns true when the screen
+    /// needs a redraw.
+    pub fn tick(&mut self) -> bool {
+        let mut dirty = false;
+        for pane in self.panes.values_mut() {
+            dirty |= pane.tick();
+        }
+        if self
+            .status
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed() >= STATUS_TTL)
+        {
+            self.status = None;
+            dirty = true;
+        }
+        if self.changed && self.last_save.elapsed() >= AUTOSAVE_EVERY {
+            self.changed = false;
+            self.last_save = Instant::now();
+            if let Err(err) = self.save_now() {
+                tracing::warn!("autosave failed: {err:#}");
+                self.notify(format!("autosave failed: {err}"));
+            }
+            dirty = true;
+        }
+        dirty
+    }
+
+    /// Handles one key press according to the current mode.
+    pub fn handle_key(&mut self, key: KeyEvent) {
+        if key.kind == KeyEventKind::Release {
+            return;
+        }
+        self.changed = true;
+        if matches!(self.mode, Mode::Normal) {
+            self.handle_normal_key(key);
+        } else if matches!(self.mode, Mode::Menu) {
+            self.handle_menu_key(key);
+        } else if matches!(self.mode, Mode::CmdLine(_)) {
+            self.handle_cmdline_key(key);
+        } else {
+            self.handle_palette_key(key);
+        }
+    }
+
+    pub fn handle_normal_key(&mut self, key: KeyEvent) {
+        if key.code == KeyCode::Esc {
+            if self.focused_wants_esc() {
+                self.dispatch_to_pane(key);
+            } else {
+                self.mode = Mode::Menu;
+            }
+            return;
+        }
+        let context = self.focused_kind().context().to_string();
+        let hit = self
+            .keymap
+            .lookup(&key, Some(&context))
+            .map(|b| (b.command.0.clone(), b.args.clone()));
+        if let Some((id, args)) = hit {
+            self.run_command(&id, args);
+            return;
+        }
+        self.dispatch_to_pane(key);
+    }
+
+    fn focused_wants_esc(&self) -> bool {
+        self.panes
+            .get(&self.focused_id())
+            .is_some_and(|p| p.wants_esc())
+    }
+
+    fn dispatch_to_pane(&mut self, key: KeyEvent) {
+        let id = self.focused_id();
+        let mut ctx = Ctx::new();
+        if let Some(pane) = self.panes.get_mut(&id) {
+            pane.handle_key(key, &mut ctx);
+        }
+        self.process_requests(ctx.take_requests());
+    }
+
+    fn send_subtab(&mut self, event: PaneEvent) {
+        let id = self.focused_id();
+        let mut ctx = Ctx::new();
+        if let Some(pane) = self.panes.get_mut(&id) {
+            pane.handle_event(&event, &mut ctx);
+        }
+        self.process_requests(ctx.take_requests());
+    }
+
+    fn process_requests(&mut self, requests: Vec<Request>) {
+        for request in requests {
+            match request {
+                Request::Run { command, args } => self.run_command(command.as_str(), args),
+                Request::Notify(message) => self.notify(message),
+                Request::OpenFile(path) => self.open_file(path),
+            }
+        }
+    }
+
+    /// Runs a command; a failure becomes the status message.
+    pub fn run_command(&mut self, id: &str, args: Vec<String>) {
+        if let Err(err) = self.execute(id, args) {
+            self.notify(err.to_string());
+        }
+    }
+
+    fn open_file(&mut self, path: PathBuf) {
+        // The editor arrives in step 3; until then opening a file only reports it.
+        self.notify(format!("open: {}", path.display()));
+    }
+
+    /// Runs the command `id` with its arguments.
+    pub fn execute(&mut self, id: &str, args: Vec<String>) -> anyhow::Result<()> {
+        match id {
+            "tab.next" => self.switch_tab(|ws| ws.next_tab()),
+            "tab.prev" => self.switch_tab(|ws| ws.prev_tab()),
+            "tab.goto" => {
+                let name = args.first().context("usage: /tab <name>")?;
+                if !self.ws.select_tab_named(name) {
+                    bail!("no tab named {name}");
+                }
+                self.after_tab_change();
+            }
+            "pane.focus" => {
+                let text = args.first().context("usage: pane.focus <number>")?;
+                let number: usize = text.parse().context("pane number must be a number")?;
+                let id = *self
+                    .numbered_panes()
+                    .get(number.wrapping_sub(1))
+                    .context("no pane with that number")?;
+                self.focus_pane(id);
+            }
+            "focus.left" => self.move_focus(Direction::Left),
+            "focus.right" => self.move_focus(Direction::Right),
+            "focus.up" => self.move_focus(Direction::Up),
+            "focus.down" => self.move_focus(Direction::Down),
+            "pane.split_right" => self.split_focused(SplitDir::Right)?,
+            "pane.split_down" => self.split_focused(SplitDir::Down)?,
+            "pane.close" => self.close_focused()?,
+            "pane.resize" => {
+                let dir = parse_direction(args.first().map(String::as_str))?;
+                self.resize_focused(dir)?;
+            }
+            "pane.zoom" => self.zoomed = !self.zoomed,
+            "panel.toggle_files" => self.toggle_dock(DockKind::Files),
+            "panel.toggle_git" => self.toggle_dock(DockKind::Git),
+            "panel.toggle_terminal" => self.toggle_dock(DockKind::Terminal),
+            "panel.toggle_agent" => self.toggle_dock(DockKind::Agent),
+            "subtab.prev" => self.send_subtab(PaneEvent::SubTab(-1)),
+            "subtab.next" => self.send_subtab(PaneEvent::SubTab(1)),
+            "subtab.new" => self.send_subtab(PaneEvent::NewSubTab),
+            "subtab.close" => self.send_subtab(PaneEvent::CloseSubTab),
+            "editor.open" => {
+                if args.is_empty() {
+                    bail!("usage: /open <path>");
+                }
+                self.open_file(PathBuf::from(args.join(" ")));
+            }
+            "terminal.run" => {
+                if args.is_empty() {
+                    bail!("usage: /run <command>");
+                }
+                self.notify("run: the terminal arrives in step 4");
+            }
+            "goto.file" => self.notify("go to file: coming in step 3"),
+            "palette.open" => self.mode = Mode::Palette(PaletteState::default()),
+            "cmdline.open" => self.mode = Mode::CmdLine(CmdLineState::default()),
+            "menu.open" => self.mode = Mode::Menu,
+            "session.save" => {
+                if let Some(name) = args.first() {
+                    robotou_core::session::session_path(name).context("invalid session name")?;
+                    self.session_name = name.clone();
+                }
+                self.save_now()?;
+                self.notify(format!("session saved: {}", self.session_name));
+            }
+            "session.load" => {
+                let name = args.first().context("usage: /load <session>")?.clone();
+                self.load_named(&name)?;
+                self.notify(format!("loaded session {name}"));
+            }
+            "app.quit" => {
+                if let Err(err) = self.save_now() {
+                    self.notify(format!("save failed: {err}"));
+                }
+                self.quit = true;
+            }
+            "keys.show" => self.show_keys(),
+            other => bail!("unknown command: {other}"),
+        }
+        Ok(())
+    }
+
+    fn switch_tab(&mut self, step: impl FnOnce(&mut Workspace) -> bool) {
+        if step(&mut self.ws) {
+            self.after_tab_change();
+        }
+    }
+
+    /// Keeps focus valid after the active tab changed: a hidden dock loses focus and the
+    /// centre focus must be a leaf of the active layout.
+    fn after_tab_change(&mut self) {
+        self.zoomed = false;
+        self.normalize_focus();
+    }
+
+    fn normalize_focus(&mut self) {
+        if let Focus::Dock(kind) = self.focus {
+            if !kind.visible(self.ws.active_tab()) {
+                self.focus = Focus::Center;
+            }
+        }
+        let tab = self.ws.active_tab_mut();
+        if !tab.layout.contains(tab.focus) {
+            if let Some(first) = tab.layout.pane_ids().first().copied() {
+                tab.focus = first;
+            }
+        }
+    }
+
+    /// Focuses a pane by id; a dock id focuses that dock, anything else the centre.
+    pub fn focus_pane(&mut self, id: PaneId) {
+        match self.docks.kind_of(id) {
+            Some(kind) => self.focus = Focus::Dock(kind),
+            None => {
+                self.focus = Focus::Center;
+                self.ws.active_tab_mut().focus = id;
+            }
+        }
+    }
+
+    fn move_focus(&mut self, dir: Direction) {
+        let rects = self.pane_rects(self.screen);
+        if let Some(next) = neighbor_in(&rects, self.focused_id(), dir) {
+            self.focus_pane(next);
+        }
+    }
+
+    fn split_focused(&mut self, dir: SplitDir) -> anyhow::Result<()> {
+        if self.focus != Focus::Center {
+            bail!("focus a centre pane to split it");
+        }
+        let new = self.ws.alloc_pane_id();
+        let tab = self.ws.active_tab_mut();
+        let target = tab.focus;
+        if !tab.layout.split(target, dir, new) {
+            bail!("cannot split here");
+        }
+        tab.focus = new;
+        self.panes.insert(
+            new,
+            make_pane(&PaneKind::Placeholder("empty".into()), &Value::Null),
+        );
+        Ok(())
+    }
+
+    fn close_focused(&mut self) -> anyhow::Result<()> {
+        match self.focus {
+            Focus::Dock(kind) => {
+                kind.set_visible(self.ws.active_tab_mut(), false);
+                self.focus = Focus::Center;
+                self.normalize_focus();
+            }
+            Focus::Center => {
+                let tab = self.ws.active_tab_mut();
+                let id = tab.focus;
+                let ids = tab.layout.pane_ids();
+                if ids.len() <= 1 {
+                    bail!("cannot close the last pane");
+                }
+                let index = ids.iter().position(|p| *p == id).unwrap_or(0);
+                tab.layout.remove(id);
+                let remaining = tab.layout.pane_ids();
+                tab.focus = remaining[index.saturating_sub(1).min(remaining.len() - 1)];
+                self.panes.remove(&id);
+            }
+        }
+        Ok(())
+    }
+
+    fn resize_focused(&mut self, dir: Direction) -> anyhow::Result<()> {
+        match self.focus {
+            Focus::Center => {
+                let tab = self.ws.active_tab_mut();
+                let id = tab.focus;
+                if !tab.layout.resize(id, dir, RESIZE_STEP) {
+                    bail!("no split to resize that way");
+                }
+            }
+            Focus::Dock(kind) => {
+                let sizes = &mut self.ws.docks;
+                match (kind, dir) {
+                    (DockKind::Files | DockKind::Git, Direction::Right) => {
+                        sizes.left_width = grow(sizes.left_width, DOCK_STEP, 10, 120)
+                    }
+                    (DockKind::Files | DockKind::Git, Direction::Left) => {
+                        sizes.left_width = grow(sizes.left_width, -DOCK_STEP, 10, 120)
+                    }
+                    (DockKind::Agent, Direction::Left) => {
+                        sizes.right_width = grow(sizes.right_width, DOCK_STEP, 10, 120)
+                    }
+                    (DockKind::Agent, Direction::Right) => {
+                        sizes.right_width = grow(sizes.right_width, -DOCK_STEP, 10, 120)
+                    }
+                    (DockKind::Terminal, Direction::Up) => {
+                        sizes.bottom_height = grow(sizes.bottom_height, DOCK_STEP, 3, 60)
+                    }
+                    (DockKind::Terminal, Direction::Down) => {
+                        sizes.bottom_height = grow(sizes.bottom_height, -DOCK_STEP, 3, 60)
+                    }
+                    _ => bail!("nothing to resize in that direction"),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// JetBrains rule: hidden → show and focus; shown but not focused → focus; focused → hide.
+    fn toggle_dock(&mut self, kind: DockKind) {
+        let visible = kind.visible(self.ws.active_tab());
+        if !visible {
+            kind.set_visible(self.ws.active_tab_mut(), true);
+            self.focus = Focus::Dock(kind);
+        } else if self.focus != Focus::Dock(kind) {
+            self.focus = Focus::Dock(kind);
+        } else {
+            kind.set_visible(self.ws.active_tab_mut(), false);
+            self.focus = Focus::Center;
+        }
+    }
+
+    fn show_keys(&mut self) {
+        let lines: Vec<String> = self
+            .keymap
+            .bindings
+            .iter()
+            .map(|b| {
+                let mut command = b.command.0.clone();
+                for arg in &b.args {
+                    command.push(' ');
+                    command.push_str(arg);
+                }
+                let when = b
+                    .when
+                    .as_ref()
+                    .map(|w| format!("  [{}]", w.0))
+                    .unwrap_or_default();
+                format!("{:<22} {command}{when}", b.chord.to_string())
+            })
+            .collect();
+        let new = self.ws.alloc_pane_id();
+        let kind = PaneKind::Placeholder("keys".into());
+        self.panes.insert(
+            new,
+            make_pane(&kind, &serde_json::json!({ "lines": lines })),
+        );
+        let tab = self.ws.active_tab_mut();
+        let target = tab.focus;
+        if tab.layout.split(target, SplitDir::Right, new) {
+            tab.focus = new;
+        }
+        self.focus = Focus::Center;
+    }
+}
+
+fn new_dock(
+    ws: &mut Workspace,
+    panes: &mut HashMap<PaneId, Box<dyn Pane>>,
+    kind: DockKind,
+) -> PaneId {
+    let id = ws.alloc_pane_id();
+    panes.insert(id, make_pane(&kind.pane_kind(), &Value::Null));
+    id
+}
+
+fn grow(value: u16, by: i32, lo: u16, hi: u16) -> u16 {
+    (i32::from(value) + by).clamp(i32::from(lo), i32::from(hi)) as u16
+}
+
+fn parse_direction(text: Option<&str>) -> anyhow::Result<Direction> {
+    match text {
+        Some("left") => Ok(Direction::Left),
+        Some("right") => Ok(Direction::Right),
+        Some("up") => Ok(Direction::Up),
+        Some("down") => Ok(Direction::Down),
+        _ => bail!("usage: pane.resize left|right|up|down"),
+    }
+}
+
+/// Every command with its title and slash name. Commands with arguments say so in the title.
+fn build_registry() -> CommandRegistry {
+    let mut r = CommandRegistry::new();
+    let specs = [
+        CommandSpec::new("tab.next", "Next tab").hint(),
+        CommandSpec::new("tab.prev", "Previous tab").hint(),
+        CommandSpec::new("tab.goto", "Go to tab").slash("tab"),
+        CommandSpec::new("pane.focus", "Focus pane by number"),
+        CommandSpec::new("focus.left", "Focus left"),
+        CommandSpec::new("focus.right", "Focus right"),
+        CommandSpec::new("focus.up", "Focus up"),
+        CommandSpec::new("focus.down", "Focus down"),
+        CommandSpec::new("pane.split_right", "Split right").slash("vsplit"),
+        CommandSpec::new("pane.split_down", "Split down").slash("split"),
+        CommandSpec::new("pane.close", "Close pane").slash("close"),
+        CommandSpec::new("pane.resize", "Resize pane"),
+        CommandSpec::new("pane.zoom", "Zoom pane").slash("zoom"),
+        CommandSpec::new("panel.toggle_files", "Toggle files panel").slash("files"),
+        CommandSpec::new("panel.toggle_git", "Toggle git panel").slash("git"),
+        CommandSpec::new("panel.toggle_terminal", "Toggle terminal panel").slash("term"),
+        CommandSpec::new("panel.toggle_agent", "Toggle agent panel").slash("agent"),
+        CommandSpec::new("subtab.prev", "Previous sub-tab"),
+        CommandSpec::new("subtab.next", "Next sub-tab"),
+        CommandSpec::new("subtab.new", "New sub-tab").slash("new"),
+        CommandSpec::new("subtab.close", "Close sub-tab"),
+        CommandSpec::new("editor.open", "Open file").slash("open"),
+        CommandSpec::new("terminal.run", "Run command in terminal").slash("run"),
+        CommandSpec::new("goto.file", "Go to file"),
+        CommandSpec::new("palette.open", "Command palette"),
+        CommandSpec::new("cmdline.open", "Command line"),
+        CommandSpec::new("menu.open", "Menu"),
+        CommandSpec::new("session.save", "Save session").slash("save"),
+        CommandSpec::new("session.load", "Load session").slash("load"),
+        CommandSpec::new("app.quit", "Quit").slash("quit"),
+        CommandSpec::new("keys.show", "Show all keys").slash("keys"),
+    ];
+    for spec in specs {
+        r.register(spec);
+    }
+    r
+}

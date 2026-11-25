@@ -11,7 +11,7 @@ pub mod workspace;
 
 pub use command::{CommandId, CommandRegistry, CommandSpec};
 pub use keymap::{Binding, Chord, Keymap, KeymapError, When};
-pub use layout::{Direction, Layout, SplitDir};
+pub use layout::{neighbor_in, Direction, Layout, SplitDir};
 pub use pane::{Ctx, Handled, MenuItem, Pane, PaneEvent, PaneId, PaneKind, Request};
 pub use session::{PaneRecord, SessionError, SessionFile};
 pub use workspace::{DockSizes, DockVisibility, Tab, Workspace};

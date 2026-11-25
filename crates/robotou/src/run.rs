@@ -1,0 +1,38 @@
+//! The main loop: draw when something changed, read input, tick panes, stop on quit.
+
+use std::time::Duration;
+
+use anyhow::Result;
+use ratatui::crossterm::event::{self, Event};
+
+use crate::app::App;
+use crate::term_setup::Term;
+use crate::ui;
+
+/// Runs until the app asks to quit.
+pub fn run(terminal: &mut Term, app: &mut App) -> Result<()> {
+    let mut dirty = true;
+    loop {
+        if dirty {
+            terminal.draw(|frame| ui::render(frame, app))?;
+            dirty = false;
+        }
+        if event::poll(Duration::from_millis(50))? {
+            match event::read()? {
+                Event::Key(key) => {
+                    app.handle_key(key);
+                    dirty = true;
+                }
+                Event::Resize(..) => dirty = true,
+                _ => {}
+            }
+        }
+        if app.tick() {
+            dirty = true;
+        }
+        if app.quit {
+            break;
+        }
+    }
+    Ok(())
+}

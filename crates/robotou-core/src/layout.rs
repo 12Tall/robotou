@@ -157,31 +157,7 @@ impl Layout {
     /// The pane that is adjacent to `id` in direction `dir` inside `area`, if any.
     /// Among several candidates the nearest one wins, then the one most aligned with `id`.
     pub fn neighbor(&self, id: PaneId, dir: Direction, area: Rect) -> Option<PaneId> {
-        let rects = self.rects(area);
-        let (_, cur) = *rects.iter().find(|(p, _)| *p == id)?;
-        rects
-            .iter()
-            .filter(|(p, _)| *p != id)
-            .filter_map(|(p, r)| {
-                let (gap, aligned) = match dir {
-                    Direction::Right if r.x >= right(cur) => {
-                        (r.x - right(cur), overlap(r.y, r.height, cur.y, cur.height))
-                    }
-                    Direction::Left if right(*r) <= cur.x => {
-                        (cur.x - right(*r), overlap(r.y, r.height, cur.y, cur.height))
-                    }
-                    Direction::Down if r.y >= bottom(cur) => {
-                        (r.y - bottom(cur), overlap(r.x, r.width, cur.x, cur.width))
-                    }
-                    Direction::Up if bottom(*r) <= cur.y => {
-                        (cur.y - bottom(*r), overlap(r.x, r.width, cur.x, cur.width))
-                    }
-                    _ => return None,
-                };
-                aligned.then_some((gap, *p))
-            })
-            .min_by_key(|(gap, _)| *gap)
-            .map(|(_, p)| p)
+        neighbor_in(&self.rects(area), id, dir)
     }
 
     /// Moves the boundary of the nearest matching split that lies in direction `dir` from
@@ -214,6 +190,36 @@ impl Layout {
         let child = if in_a { a } else { b };
         child.resize_inner(id, axis, positive, delta)
     }
+}
+
+/// The pane next to `id` in direction `dir`, chosen among `rects`. `rects` may come from any
+/// source (the centre tree plus visible docks, for example). Among several candidates the
+/// nearest one wins, then the one most aligned with `id`.
+pub fn neighbor_in(rects: &[(PaneId, Rect)], id: PaneId, dir: Direction) -> Option<PaneId> {
+    let (_, cur) = *rects.iter().find(|(p, _)| *p == id)?;
+    rects
+        .iter()
+        .filter(|(p, _)| *p != id)
+        .filter_map(|(p, r)| {
+            let (gap, aligned) = match dir {
+                Direction::Right if r.x >= right(cur) => {
+                    (r.x - right(cur), overlap(r.y, r.height, cur.y, cur.height))
+                }
+                Direction::Left if right(*r) <= cur.x => {
+                    (cur.x - right(*r), overlap(r.y, r.height, cur.y, cur.height))
+                }
+                Direction::Down if r.y >= bottom(cur) => {
+                    (r.y - bottom(cur), overlap(r.x, r.width, cur.x, cur.width))
+                }
+                Direction::Up if bottom(*r) <= cur.y => {
+                    (cur.y - bottom(*r), overlap(r.x, r.width, cur.x, cur.width))
+                }
+                _ => return None,
+            };
+            aligned.then_some((gap, *p))
+        })
+        .min_by_key(|(gap, _)| *gap)
+        .map(|(_, p)| p)
 }
 
 fn right(r: Rect) -> u16 {
@@ -314,6 +320,23 @@ mod tests {
         assert_eq!(l.neighbor(p(3), Direction::Up, area()), Some(p(2)));
         assert_eq!(l.neighbor(p(3), Direction::Right, area()), None);
         assert_eq!(l.neighbor(p(1), Direction::Up, area()), None);
+    }
+
+    #[test]
+    fn neighbor_in_works_on_arbitrary_rects() {
+        // A centre pane with a dock on its left, as the app lays them out.
+        let rects = [
+            (p(10), Rect::new(0, 0, 30, 30)),
+            (p(1), Rect::new(30, 0, 40, 20)),
+            (p(2), Rect::new(30, 20, 40, 10)),
+            (p(3), Rect::new(70, 0, 30, 30)),
+        ];
+        assert_eq!(neighbor_in(&rects, p(10), Direction::Right), Some(p(1)));
+        assert_eq!(neighbor_in(&rects, p(2), Direction::Left), Some(p(10)));
+        assert_eq!(neighbor_in(&rects, p(1), Direction::Right), Some(p(3)));
+        assert_eq!(neighbor_in(&rects, p(3), Direction::Left), Some(p(1)));
+        assert_eq!(neighbor_in(&rects, p(1), Direction::Down), Some(p(2)));
+        assert_eq!(neighbor_in(&rects, p(99), Direction::Down), None);
     }
 
     #[test]
