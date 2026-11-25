@@ -9,8 +9,8 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 use ratatui::layout::{Constraint, Layout as RLayout, Rect};
 use robotou_core::keymap::Keymap;
 use robotou_core::{
-    neighbor_in, CommandRegistry, CommandSpec, Ctx, Direction, DockSizes, DockVisibility, Pane,
-    PaneEvent, PaneId, PaneKind, Request, SplitDir, Tab, Workspace,
+    neighbor_in, CommandRegistry, CommandSpec, Ctx, Direction, DockVisibility, Pane, PaneEvent,
+    PaneId, PaneKind, Request, SplitDir, Tab, Workspace,
 };
 use serde_json::Value;
 
@@ -196,11 +196,6 @@ impl App {
     /// The default workspace with the given keymap. Touches neither the disk nor sessions.
     pub fn fresh(keymap: Keymap, session_name: &str) -> App {
         let mut ws = Workspace::default_tabs();
-        ws.docks = DockSizes {
-            left_width: 28,
-            right_width: 40,
-            bottom_height: 12,
-        };
         let mut panes: HashMap<PaneId, Box<dyn Pane>> = HashMap::new();
         for tab in &mut ws.tabs {
             let id = tab.layout.pane_ids()[0];

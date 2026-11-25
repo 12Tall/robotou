@@ -75,8 +75,8 @@ pub struct DockSizes {
 impl Default for DockSizes {
     fn default() -> Self {
         DockSizes {
-            left_width: 30,
-            right_width: 32,
+            left_width: 28,
+            right_width: 40,
             bottom_height: 12,
         }
     }
