@@ -14,7 +14,7 @@ use robotou_core::{
 };
 use serde_json::Value;
 
-use crate::modes::{CmdLineState, Mode, PaletteState};
+use crate::modes::{CmdLineState, GotoState, Mode, PaletteState};
 use crate::panes::make_pane;
 use crate::ui;
 
@@ -22,6 +22,8 @@ use crate::ui;
 pub const STATUS_TTL: Duration = Duration::from_secs(4);
 /// How often the session is saved while something changed.
 pub const AUTOSAVE_EVERY: Duration = Duration::from_secs(30);
+/// Most entries the go-to-file popup lists from a project walk.
+pub const PROJECT_FILE_CAP: usize = 20_000;
 /// Share of a centre split moved by one resize key press.
 const RESIZE_STEP: f32 = 0.05;
 /// Cells moved by one resize key press on a dock.
@@ -162,6 +164,10 @@ pub struct App {
     pub persist: bool,
     /// When the session was last saved.
     pub last_save: Instant,
+    /// The editor pane that had focus most recently; `/open` and commands go there.
+    pub last_editor: Option<PaneId>,
+    /// The first Ctrl+Q with unsaved files was shown; a second one quits.
+    pub quit_armed: bool,
 }
 
 impl App {
@@ -190,11 +196,19 @@ impl App {
             changed: false,
             persist: false,
             last_save: Instant::now(),
+            last_editor: None,
+            quit_armed: false,
         }
     }
 
-    /// The default workspace with the given keymap. Touches neither the disk nor sessions.
+    /// The default workspace with the given keymap and the files tree at the working
+    /// directory. Touches neither the disk nor sessions.
     pub fn fresh(keymap: Keymap, session_name: &str) -> App {
+        App::fresh_with(keymap, session_name, &Value::Null)
+    }
+
+    /// Like [`App::fresh`], with the files pane built from `files_state` (for its root).
+    pub fn fresh_with(keymap: Keymap, session_name: &str, files_state: &Value) -> App {
         let mut ws = Workspace::default_tabs();
         let mut panes: HashMap<PaneId, Box<dyn Pane>> = HashMap::new();
         for tab in &mut ws.tabs {
@@ -213,19 +227,28 @@ impl App {
             }
         }
         let docks = DockPanes {
-            files: new_dock(&mut ws, &mut panes, DockKind::Files),
-            git: new_dock(&mut ws, &mut panes, DockKind::Git),
-            terminal: new_dock(&mut ws, &mut panes, DockKind::Terminal),
-            agent: new_dock(&mut ws, &mut panes, DockKind::Agent),
+            files: new_dock(&mut ws, &mut panes, DockKind::Files, files_state),
+            git: new_dock(&mut ws, &mut panes, DockKind::Git, &Value::Null),
+            terminal: new_dock(&mut ws, &mut panes, DockKind::Terminal, &Value::Null),
+            agent: new_dock(&mut ws, &mut panes, DockKind::Agent, &Value::Null),
         };
         App::assemble(ws, panes, docks, keymap, session_name.to_string())
     }
 
-    /// [`App::fresh`] with the built-in keys and the default session name. Never touches the
-    /// disk, so it is what the tests use.
+    /// [`App::fresh`] with the built-in keys, the default session name and a files tree of
+    /// `root`. Never touches the disk, so it is what the tests use.
+    #[cfg(test)]
+    pub fn new_with_root(root: &std::path::Path) -> App {
+        let state = serde_json::json!({ "root": root.to_string_lossy() });
+        App::fresh_with(Keymap::defaults(), "default", &state)
+    }
+
+    /// The default workspace over a small fixture project. The fixture is deleted once the
+    /// tree has been read, so nothing is left behind.
     #[cfg(test)]
     pub fn new_default() -> App {
-        App::fresh(Keymap::defaults(), "default")
+        let fixture = crate::tests::Fixture::new();
+        App::new_with_root(&fixture.root())
     }
 
     /// The pane that has focus.
@@ -360,15 +383,55 @@ impl App {
             return;
         }
         self.changed = true;
-        if matches!(self.mode, Mode::Normal) {
-            self.handle_normal_key(key);
-        } else if matches!(self.mode, Mode::Menu) {
-            self.handle_menu_key(key);
-        } else if matches!(self.mode, Mode::CmdLine(_)) {
-            self.handle_cmdline_key(key);
-        } else {
-            self.handle_palette_key(key);
+        if !self.is_quit_key(&key) {
+            self.quit_armed = false;
         }
+        match &self.mode {
+            Mode::Normal => self.handle_normal_key(key),
+            Mode::Menu => self.handle_menu_key(key),
+            Mode::CmdLine(_) => self.handle_cmdline_key(key),
+            Mode::Palette(_) => self.handle_palette_key(key),
+            Mode::GotoFile(_) => self.handle_goto_key(key),
+        }
+        self.note_editor_focus();
+    }
+
+    /// True when the key is bound to quit.
+    fn is_quit_key(&self, key: &KeyEvent) -> bool {
+        self.keymap
+            .lookup(key, None)
+            .is_some_and(|b| b.command.as_str() == "app.quit")
+    }
+
+    /// Remembers the centre editor that has focus, so that `/open` goes there.
+    fn note_editor_focus(&mut self) {
+        if self.focus != Focus::Center {
+            return;
+        }
+        let id = self.focused_id();
+        if self
+            .panes
+            .get(&id)
+            .is_some_and(|p| p.kind() == PaneKind::Editor)
+        {
+            self.last_editor = Some(id);
+        }
+    }
+
+    /// Text pasted into the terminal. An editor in focus takes it as one insert.
+    pub fn handle_paste(&mut self, text: &str) {
+        self.changed = true;
+        if !matches!(self.mode, Mode::Normal) {
+            return;
+        }
+        let id = self.focused_id();
+        let mut ctx = Ctx::new();
+        if let Some(pane) = self.panes.get_mut(&id) {
+            if pane.kind() == PaneKind::Editor {
+                pane.run_command("editor.insert_text", &[text.to_string()], &mut ctx);
+            }
+        }
+        self.process_requests(ctx.take_requests());
     }
 
     pub fn handle_normal_key(&mut self, key: KeyEvent) {
@@ -433,9 +496,103 @@ impl App {
         }
     }
 
-    fn open_file(&mut self, path: PathBuf) {
-        // The editor arrives in step 3; until then opening a file only reports it.
-        self.notify(format!("open: {}", path.display()));
+    /// Opens a file in the code tab: switches to that tab, puts the file into the editor that
+    /// had focus last (or the first editor there) and focuses it. Relative paths are taken
+    /// from the files root.
+    pub fn open_file(&mut self, path: PathBuf) {
+        let path = if path.is_absolute() {
+            path
+        } else {
+            self.files_root().join(path)
+        };
+        if !self.ws.select_tab_named("code") {
+            self.notify("no code tab to open the file in");
+            return;
+        }
+        self.after_tab_change();
+        let target = match self.editor_target() {
+            Some(id) => id,
+            None => {
+                self.focus = Focus::Center;
+                if let Err(err) = self.split_focused(SplitDir::Right) {
+                    self.notify(err.to_string());
+                    return;
+                }
+                self.ws.active_tab().focus
+            }
+        };
+        self.focus_pane(target);
+        let mut ctx = Ctx::new();
+        if let Some(pane) = self.panes.get_mut(&target) {
+            let arg = path.to_string_lossy().into_owned();
+            pane.run_command("editor.open_path", &[arg], &mut ctx);
+        }
+        self.process_requests(ctx.take_requests());
+    }
+
+    /// The editor in the code tab that should receive files and commands: the one that had
+    /// focus last, else the first editor of that tab.
+    fn editor_target(&self) -> Option<PaneId> {
+        let index = self.ws.tabs.iter().position(|t| t.name == "code")?;
+        let ids = self.ws.tabs[index].layout.pane_ids();
+        if let Some(last) = self.last_editor.filter(|id| ids.contains(id)) {
+            return Some(last);
+        }
+        ids.into_iter().find(|id| {
+            self.panes
+                .get(id)
+                .is_some_and(|p| p.kind() == PaneKind::Editor)
+        })
+    }
+
+    /// Root of the files tree, read from the files pane's saved state. Falls back to the
+    /// working directory.
+    pub fn files_root(&self) -> PathBuf {
+        self.panes
+            .get(&self.docks.files)
+            .and_then(|p| {
+                p.save_state()
+                    .get("root")
+                    .and_then(Value::as_str)
+                    .map(PathBuf::from)
+            })
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+    }
+
+    /// Names of unsaved buffers in every pane, sorted.
+    fn unsaved_files(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .panes
+            .values()
+            .flat_map(|p| p.unsaved_files())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Offers a command the app does not know to the focused pane, then to the code tab's
+    /// editor. Returns true when a pane handled it.
+    fn offer_to_panes(&mut self, id: &str, args: &[String]) -> bool {
+        let mut targets = vec![self.focused_id()];
+        targets.extend(self.editor_target());
+        for target in targets {
+            let mut ctx = Ctx::new();
+            let handled = self
+                .panes
+                .get_mut(&target)
+                .is_some_and(|pane| pane.run_command(id, args, &mut ctx));
+            self.process_requests(ctx.take_requests());
+            if handled {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Opens the go-to-file popup over the project files.
+    fn open_goto(&mut self) {
+        let files = robotou_files::project_files(&self.files_root(), PROJECT_FILE_CAP);
+        self.mode = Mode::GotoFile(GotoState::new(files));
     }
 
     /// Runs the command `id` with its arguments.
@@ -491,7 +648,7 @@ impl App {
                 }
                 self.notify("run: the terminal arrives in step 4");
             }
-            "goto.file" => self.notify("go to file: coming in step 3"),
+            "goto.file" => self.open_goto(),
             "palette.open" => self.mode = Mode::Palette(PaletteState::default()),
             "cmdline.open" => self.mode = Mode::CmdLine(CmdLineState::default()),
             "menu.open" => self.mode = Mode::Menu,
@@ -509,13 +666,26 @@ impl App {
                 self.notify(format!("loaded session {name}"));
             }
             "app.quit" => {
+                let unsaved = self.unsaved_files();
+                if !unsaved.is_empty() && !self.quit_armed {
+                    self.quit_armed = true;
+                    self.notify(format!(
+                        "unsaved files: {} — Ctrl+Q again to quit",
+                        unsaved.join(", ")
+                    ));
+                    return Ok(());
+                }
                 if let Err(err) = self.save_now() {
                     self.notify(format!("save failed: {err}"));
                 }
                 self.quit = true;
             }
             "keys.show" => self.show_keys(),
-            other => bail!("unknown command: {other}"),
+            other => {
+                if !self.offer_to_panes(other, &args) {
+                    bail!("unknown command: {other}");
+                }
+            }
         }
         Ok(())
     }
@@ -556,6 +726,7 @@ impl App {
                 self.ws.active_tab_mut().focus = id;
             }
         }
+        self.note_editor_focus();
     }
 
     fn move_focus(&mut self, dir: Direction) {
@@ -576,10 +747,9 @@ impl App {
             bail!("cannot split here");
         }
         tab.focus = new;
-        self.panes.insert(
-            new,
-            make_pane(&PaneKind::Placeholder("empty".into()), &Value::Null),
-        );
+        self.panes
+            .insert(new, make_pane(&PaneKind::Editor, &Value::Null));
+        self.note_editor_focus();
         Ok(())
     }
 
@@ -696,9 +866,10 @@ fn new_dock(
     ws: &mut Workspace,
     panes: &mut HashMap<PaneId, Box<dyn Pane>>,
     kind: DockKind,
+    state: &Value,
 ) -> PaneId {
     let id = ws.alloc_pane_id();
-    panes.insert(id, make_pane(&kind.pane_kind(), &Value::Null));
+    panes.insert(id, make_pane(&kind.pane_kind(), state));
     id
 }
 
@@ -744,6 +915,12 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("editor.open", "Open file").slash("open"),
         CommandSpec::new("terminal.run", "Run command in terminal").slash("run"),
         CommandSpec::new("goto.file", "Go to file"),
+        CommandSpec::new("editor.save", "Save file").slash("w"),
+        CommandSpec::new("editor.undo", "Undo"),
+        CommandSpec::new("editor.redo", "Redo"),
+        CommandSpec::new("editor.duplicate_line", "Duplicate line"),
+        CommandSpec::new("editor.toggle_comment", "Toggle comment"),
+        CommandSpec::new("files.refresh", "Refresh file tree"),
         CommandSpec::new("palette.open", "Command palette"),
         CommandSpec::new("cmdline.open", "Command line"),
         CommandSpec::new("menu.open", "Menu"),

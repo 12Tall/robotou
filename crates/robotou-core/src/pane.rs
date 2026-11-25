@@ -171,6 +171,18 @@ pub trait Pane {
     fn wants_esc(&self) -> bool {
         false
     }
+    /// Text for the status line while this pane has focus, e.g. the cursor position.
+    fn status(&self) -> Option<String> {
+        None
+    }
+    /// Runs a command the app does not know itself. Returns true when the pane handled it.
+    fn run_command(&mut self, _id: &str, _args: &[String], _ctx: &mut Ctx) -> bool {
+        false
+    }
+    /// Names of unsaved buffers, checked before the app quits.
+    fn unsaved_files(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 #[cfg(test)]

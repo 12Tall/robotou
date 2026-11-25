@@ -1,0 +1,14 @@
+[package]
+name = "robotou-editor"
+version.workspace = true
+edition.workspace = true
+description = "Text editor pane for robotou: open files as sub-tabs, edit, save, undo"
+publish = false
+
+[dependencies]
+robotou-core = { path = "../robotou-core" }
+ratatui.workspace = true
+ropey.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+unicode-width.workspace = true

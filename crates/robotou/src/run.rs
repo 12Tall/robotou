@@ -23,6 +23,10 @@ pub fn run(terminal: &mut Term, app: &mut App) -> Result<()> {
                     app.handle_key(key);
                     dirty = true;
                 }
+                Event::Paste(text) => {
+                    app.handle_paste(&text);
+                    dirty = true;
+                }
                 Event::Resize(..) => dirty = true,
                 _ => {}
             }

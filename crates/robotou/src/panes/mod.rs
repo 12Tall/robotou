@@ -1,10 +1,12 @@
 //! Pane construction. Every pane is created through [`make_pane`], so that the default
-//! workspace and restored sessions share one path. Steps 3 and 4 replace the placeholder
-//! arms with real panes.
+//! workspace and restored sessions share one path. Step 4 replaces the terminal arm with the
+//! real terminal pane.
 
 pub mod placeholder;
 
 use robotou_core::PaneKind;
+use robotou_editor::EditorPane;
+use robotou_files::FilesPane;
 use serde_json::Value;
 
 pub use placeholder::PlaceholderPane;
@@ -12,8 +14,8 @@ pub use placeholder::PlaceholderPane;
 /// Creates the pane for `kind`. `state` is the pane's saved state (`Value::Null` when new).
 pub fn make_pane(kind: &PaneKind, state: &Value) -> Box<dyn robotou_core::Pane> {
     let (title, lines): (String, Vec<String>) = match kind {
-        PaneKind::Editor => ("editor".into(), welcome()),
-        PaneKind::Files => ("files".into(), vec!["Project tree: step 3".into()]),
+        PaneKind::Editor => return Box::new(EditorPane::from_state(state)),
+        PaneKind::Files => return Box::new(FilesPane::from_state(state)),
         PaneKind::Git => ("git".into(), vec!["Git status: placeholder".into()]),
         PaneKind::Terminal => ("terminal".into(), vec!["Terminal: step 4".into()]),
         PaneKind::Agent => ("agent".into(), vec!["Agent: later milestone".into()]),
@@ -27,21 +29,6 @@ pub fn make_pane(kind: &PaneKind, state: &Value) -> Box<dyn robotou_core::Pane> 
         ),
     };
     Box::new(PlaceholderPane::new(kind.clone(), title, lines))
-}
-
-fn welcome() -> Vec<String> {
-    [
-        "Welcome to robotou.",
-        "",
-        "Esc            menu",
-        "Esc /          commands",
-        "Ctrl+Shift+A   palette",
-        "Alt+PgUp/PgDn  tabs",
-        "Ctrl+Q         quit",
-    ]
-    .iter()
-    .map(|s| s.to_string())
-    .collect()
 }
 
 fn saved_lines(state: &Value) -> Vec<String> {

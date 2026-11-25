@@ -1,6 +1,9 @@
 //! App-level tests: rendered screens (snapshots) and key sequences. Nothing here touches the
 //! real data directory; `App::new_default` has persistence switched off.
 
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
@@ -10,6 +13,64 @@ use robotou_core::session::{load_session, save_session};
 use crate::app::{App, DockKind, Focus};
 use crate::modes::Mode;
 use crate::ui;
+
+static FIXTURE_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+/// A small project in a unique temp dir, removed when dropped. Its root folder is always
+/// called `project`, so screens show that name and nothing machine-specific.
+pub struct Fixture {
+    dir: PathBuf,
+}
+
+impl Fixture {
+    pub fn new() -> Fixture {
+        let n = FIXTURE_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("robotou-fixture-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("project");
+        std::fs::create_dir_all(root.join("src")).expect("fixture dirs");
+        std::fs::create_dir_all(root.join("target")).expect("fixture dirs");
+        std::fs::write(root.join("README.md"), "# project\n").expect("fixture file");
+        std::fs::write(root.join("src").join("main.rs"), "fn main() {}\n").expect("fixture file");
+        std::fs::write(root.join(".gitignore"), "target/\n").expect("fixture file");
+        std::fs::write(root.join("target").join("debug.txt"), "").expect("fixture file");
+        Fixture { dir }
+    }
+
+    /// The project root (`<temp>/project`).
+    pub fn root(&self) -> PathBuf {
+        self.dir.join("project")
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// A unique file under the temp dir with `text` in it, removed when dropped.
+struct TempFile {
+    dir: PathBuf,
+    path: PathBuf,
+}
+
+impl TempFile {
+    fn new(name: &str, text: &str) -> TempFile {
+        let n = FIXTURE_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("robotou-open-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join(name);
+        std::fs::write(&path, text).expect("temp file");
+        TempFile { dir, path }
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
 
 fn press(app: &mut App, code: KeyCode, mods: KeyModifiers) {
     app.handle_key(KeyEvent::new(code, mods));
@@ -26,6 +87,162 @@ fn screen(app: &mut App) -> String {
     let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("test backend");
     terminal.draw(|frame| ui::render(frame, app)).expect("draw");
     format!("{}", terminal.backend())
+}
+
+/// The transient status message, if one is showing.
+fn status_text(app: &App) -> Option<&str> {
+    app.status.as_ref().map(|(m, _)| m.as_str())
+}
+
+#[test]
+fn open_edit_save_from_the_command_line() {
+    let file = TempFile::new("notes.txt", "hello\n");
+    let mut app = App::new_default();
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+    type_text(&mut app, &format!("open {}", file.path.display()));
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(active_name(&app), "code");
+    assert!(matches!(app.focus, Focus::Center));
+    assert!(screen(&mut app).contains("notes.txt"));
+
+    press(&mut app, KeyCode::Char('X'), KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+
+    assert_eq!(
+        status_text(&app).map(|s| s.starts_with("saved ")),
+        Some(true)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&file.path).unwrap(),
+        "Xhello\n",
+        "the typed char is on disk after Ctrl+S"
+    );
+}
+
+#[test]
+fn open_same_file_again_switches_to_its_sub_tab() {
+    let file = TempFile::new("a.txt", "a\n");
+    let mut app = App::new_default();
+    let path = file.path.to_string_lossy().into_owned();
+    app.execute("editor.open", vec![path.clone()]).unwrap();
+    app.execute("subtab.new", Vec::new()).unwrap();
+    app.execute("editor.open", vec![path]).unwrap();
+    assert!(screen(&mut app).contains("a.txt"));
+    press(&mut app, KeyCode::Char('Q'), KeyModifiers::NONE);
+    assert_eq!(
+        std::fs::read_to_string(&file.path).unwrap(),
+        "a\n",
+        "not saved yet; the file was not opened twice"
+    );
+}
+
+#[test]
+fn bad_files_are_refused_with_a_message() {
+    let file = TempFile::new("bin.dat", "");
+    std::fs::write(&file.path, [0xffu8, 0xfe, 0x00]).unwrap();
+    let mut app = App::new_default();
+    app.execute(
+        "editor.open",
+        vec![file.path.to_string_lossy().into_owned()],
+    )
+    .unwrap();
+    assert_eq!(
+        status_text(&app),
+        Some("cannot open bin.dat: not UTF-8 text")
+    );
+    assert!(
+        screen(&mut app).contains("Welcome to robotou"),
+        "nothing was opened"
+    );
+}
+
+#[test]
+fn goto_file_filters_and_opens_the_match() {
+    let fixture = Fixture::new();
+    let mut app = App::new_with_root(&fixture.root());
+    app.execute("goto.file", Vec::new()).unwrap();
+    assert!(matches!(app.mode, Mode::GotoFile(_)));
+    type_text(&mut app, "main");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(matches!(app.mode, Mode::Normal));
+    assert_eq!(active_name(&app), "code");
+    assert!(screen(&mut app).contains("main.rs"));
+}
+
+#[test]
+fn goto_file_popup_renders_matches() {
+    let fixture = Fixture::new();
+    let mut app = App::new_with_root(&fixture.root());
+    app.execute("goto.file", Vec::new()).unwrap();
+    type_text(&mut app, "read");
+    let text = screen(&mut app);
+    assert!(text.contains("Go to file"));
+    assert!(text.contains("README.md"));
+    assert!(!text.contains("target"), "ignored paths are not listed");
+}
+
+#[test]
+fn paste_inserts_into_the_focused_editor() {
+    let mut app = App::new_default();
+    app.execute("subtab.new", Vec::new()).unwrap();
+    app.handle_paste("pasted line");
+    assert!(screen(&mut app).contains("pasted line"));
+}
+
+#[test]
+fn quit_with_unsaved_files_asks_once_more() {
+    let file = TempFile::new("unsaved.txt", "x\n");
+    let mut app = App::new_default();
+    app.execute(
+        "editor.open",
+        vec![file.path.to_string_lossy().into_owned()],
+    )
+    .unwrap();
+    press(&mut app, KeyCode::Char('!'), KeyModifiers::NONE);
+
+    press(&mut app, KeyCode::Char('q'), KeyModifiers::CONTROL);
+    assert!(!app.quit);
+    assert_eq!(
+        status_text(&app),
+        Some("unsaved files: unsaved.txt — Ctrl+Q again to quit")
+    );
+    press(&mut app, KeyCode::Char('q'), KeyModifiers::CONTROL);
+    assert!(app.quit);
+}
+
+#[test]
+fn editor_sub_tabs_switch_and_close_with_confirmation() {
+    let file = TempFile::new("one.txt", "1\n");
+    let mut app = App::new_default();
+    app.execute(
+        "editor.open",
+        vec![file.path.to_string_lossy().into_owned()],
+    )
+    .unwrap();
+    app.execute("subtab.new", Vec::new()).unwrap();
+    assert!(screen(&mut app).contains("untitled"));
+    press(&mut app, KeyCode::Left, KeyModifiers::ALT);
+    assert!(
+        screen(&mut app).contains("one.txt"),
+        "Alt+Left goes back to the file"
+    );
+    app.execute("subtab.close", Vec::new()).unwrap();
+    assert_eq!(
+        status_text(&app),
+        None,
+        "a clean buffer closes without a prompt"
+    );
+    assert!(screen(&mut app).contains("untitled"));
+}
+
+#[test]
+fn default_app_shows_fixture_tree_without_machine_paths() {
+    let mut app = App::new_default();
+    let text = screen(&mut app);
+    assert!(text.contains("project"));
+    assert!(!text.contains("/tmp"));
+    assert!(!text.contains("robotou-fixture"));
 }
 
 fn active_name(app: &App) -> &str {
@@ -222,4 +439,35 @@ fn session_round_trip_rebuilds_tabs_layouts_and_docks() {
     assert!(!back.ws.tabs[0].docks.agent);
     assert_eq!(back.docks, app.docks, "dock ids survive the round trip");
     assert_eq!(back.panes.len(), app.panes.len());
+}
+
+#[test]
+fn editor_with_small_file_screen() {
+    let file = TempFile::new("hello.rs", "fn main() {\n    println!(\"hi\");\n}\n");
+    let mut app = App::new_default();
+    app.execute(
+        "editor.open",
+        vec![file.path.to_string_lossy().into_owned()],
+    )
+    .unwrap();
+    press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    press(&mut app, KeyCode::End, KeyModifiers::NONE);
+    insta::assert_snapshot!(screen(&mut app));
+}
+
+#[test]
+fn session_restores_open_file_with_its_cursor() {
+    let file = TempFile::new("saved.txt", "alpha\nbeta\n");
+    let mut app = App::new_default();
+    app.execute(
+        "editor.open",
+        vec![file.path.to_string_lossy().into_owned()],
+    )
+    .unwrap();
+    press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    press(&mut app, KeyCode::End, KeyModifiers::NONE);
+    let mut back = App::from_session(app.capture(), "roundtrip", Keymap::defaults());
+    let text = screen(&mut back);
+    assert!(text.contains("saved.txt"));
+    assert!(text.contains("Ln 2, Col 5"), "cursor position comes back");
 }

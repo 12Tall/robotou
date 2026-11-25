@@ -1,0 +1,13 @@
+[package]
+name = "robotou-files"
+version.workspace = true
+edition.workspace = true
+description = "Project file tree pane for robotou, built on the ignore crate"
+publish = false
+
+[dependencies]
+robotou-core = { path = "../robotou-core" }
+ratatui.workspace = true
+ignore.workspace = true
+serde.workspace = true
+serde_json.workspace = true

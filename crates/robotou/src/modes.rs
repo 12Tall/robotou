@@ -1,9 +1,12 @@
 //! The modal input layers on top of normal editing: the Esc menu, the command line with
-//! completion and history, and the fuzzy command palette.
+//! completion and history, the fuzzy command palette and the go-to-file popup.
 
+use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
+use nucleo_matcher::{Config, Matcher, Utf32Str};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use robotou_core::cmdline::parse_cmdline;
 use robotou_core::{CommandSpec, MenuItem};
+use std::path::PathBuf;
 
 use crate::app::App;
 
@@ -19,6 +22,56 @@ pub enum Mode {
     CmdLine(CmdLineState),
     /// The command palette is open.
     Palette(PaletteState),
+    /// The go-to-file popup is open.
+    GotoFile(GotoState),
+}
+
+/// State of the go-to-file popup: the project files listed when it opened, and the filter.
+#[derive(Debug, Clone, Default)]
+pub struct GotoState {
+    /// What has been typed to filter the files.
+    pub query: String,
+    /// Highlighted row among the matches.
+    pub selected: usize,
+    /// Project files, relative to the files root.
+    pub files: Vec<PathBuf>,
+}
+
+impl GotoState {
+    /// A popup over `files` with no filter.
+    pub fn new(files: Vec<PathBuf>) -> Self {
+        GotoState {
+            files,
+            ..GotoState::default()
+        }
+    }
+
+    /// Indexes into `files` that match the query, best match first.
+    pub fn matches(&self) -> Vec<usize> {
+        goto_matches(&self.files, &self.query)
+    }
+}
+
+/// Fuzzy-matches `query` against the file paths. An empty query keeps every file in order.
+pub fn goto_matches(files: &[PathBuf], query: &str) -> Vec<usize> {
+    let query = query.trim();
+    if query.is_empty() {
+        return (0..files.len()).collect();
+    }
+    let mut matcher = Matcher::new(Config::DEFAULT);
+    let pattern = Pattern::parse(query, CaseMatching::Smart, Normalization::Smart);
+    let mut buf = Vec::new();
+    let mut scored: Vec<(u32, usize)> = files
+        .iter()
+        .enumerate()
+        .filter_map(|(i, file)| {
+            let text = file.to_string_lossy();
+            let hay = Utf32Str::new(&text, &mut buf);
+            pattern.score(hay, &mut matcher).map(|s| (s, i))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    scored.into_iter().map(|(_, i)| i).collect()
 }
 
 /// Text and cursor of the command line, plus completion and history browsing state.
@@ -311,5 +364,45 @@ impl App {
             _ => {}
         }
         self.mode = Mode::Palette(st);
+    }
+
+    /// Keys in the go-to-file popup: type to filter, Up/Down to select, Enter to open the
+    /// file, Esc to close.
+    pub fn handle_goto_key(&mut self, key: KeyEvent) {
+        let mut st = match std::mem::take(&mut self.mode) {
+            Mode::GotoFile(state) => state,
+            other => {
+                self.mode = other;
+                return;
+            }
+        };
+        let count = st.matches().len();
+        match key.code {
+            KeyCode::Esc => return,
+            KeyCode::Enter => {
+                let chosen = st.matches().get(st.selected).map(|&i| st.files[i].clone());
+                if let Some(rel) = chosen {
+                    let path = self.files_root().join(rel);
+                    self.open_file(path);
+                }
+                return;
+            }
+            KeyCode::Up => st.selected = st.selected.saturating_sub(1),
+            KeyCode::Down => st.selected = (st.selected + 1).min(count.saturating_sub(1)),
+            KeyCode::Backspace => {
+                st.query.pop();
+                st.selected = 0;
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                st.query.clear();
+                st.selected = 0;
+            }
+            KeyCode::Char(c) if !has_ctrl_or_alt(&key) => {
+                st.query.push(c);
+                st.selected = 0;
+            }
+            _ => {}
+        }
+        self.mode = Mode::GotoFile(st);
     }
 }

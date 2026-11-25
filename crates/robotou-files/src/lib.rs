@@ -1,0 +1,435 @@
+//! The project file tree pane. The root is the working directory at first start and is kept
+//! in the session. Keys move the selection, expand and collapse directories, and open files
+//! through [`Ctx::open_file`].
+
+pub mod tree;
+
+use std::path::{Path, PathBuf};
+
+use ignore::WalkBuilder;
+use ratatui::buffer::Buffer as Screen;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::layout::Rect;
+use ratatui::style::{Modifier, Style};
+use robotou_core::{CommandId, Ctx, Handled, MenuItem, Pane, PaneKind};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use tree::{Row, Tree};
+
+/// Session form of the tree: root, expanded directories and selection, relative to the root.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct SavedState {
+    #[serde(default)]
+    root: String,
+    #[serde(default)]
+    expanded: Vec<String>,
+    #[serde(default)]
+    selected: String,
+}
+
+/// The files pane: a lazily read directory tree with a selection.
+pub struct FilesPane {
+    tree: Tree,
+    /// Full path of the selected entry.
+    selected: PathBuf,
+    /// Index of the first visible row.
+    top: usize,
+    /// Rows shown at the last render, used by PgUp and PgDn.
+    page_height: usize,
+}
+
+/// Lists the files under `root`, relative to it and sorted, for the go-to-file popup. Stops
+/// after `cap` entries have been visited, and skips `.git` and git-ignored paths.
+pub fn project_files(root: &Path, cap: usize) -> Vec<PathBuf> {
+    let walker = WalkBuilder::new(root)
+        .hidden(false)
+        .require_git(false)
+        .filter_entry(|entry| entry.depth() == 0 || entry.file_name() != ".git")
+        .build();
+    let mut files = Vec::new();
+    for entry in walker.filter_map(Result::ok).take(cap) {
+        if entry.depth() == 0 || !entry.file_type().is_some_and(|t| t.is_file()) {
+            continue;
+        }
+        if let Ok(rel) = entry.path().strip_prefix(root) {
+            files.push(rel.to_path_buf());
+        }
+    }
+    files.sort();
+    files
+}
+
+fn current_root() -> PathBuf {
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+impl FilesPane {
+    /// A pane showing the tree under `root`, with the root expanded and its first entry
+    /// selected.
+    pub fn new(root: &Path) -> Self {
+        let tree = Tree::new(root);
+        FilesPane {
+            selected: root.to_path_buf(),
+            tree,
+            top: 0,
+            page_height: 1,
+        }
+    }
+
+    /// Rebuilds the pane from a saved state. A root that no longer exists falls back to the
+    /// working directory.
+    pub fn from_state(state: &Value) -> Self {
+        let saved: SavedState = serde_json::from_value(state.clone()).unwrap_or_default();
+        let root = PathBuf::from(&saved.root);
+        let root = if saved.root.is_empty() || !root.is_dir() {
+            current_root()
+        } else {
+            root
+        };
+        let mut pane = FilesPane::new(&root);
+        for rel in &saved.expanded {
+            pane.tree.set_expanded(&root.join(rel), true);
+        }
+        if !saved.selected.is_empty() {
+            let path = root.join(&saved.selected);
+            if pane.tree.rows().iter().any(|r| r.path == path) {
+                pane.selected = path;
+            }
+        }
+        pane
+    }
+
+    /// The root directory of the tree.
+    pub fn root(&self) -> &Path {
+        self.tree.root_path()
+    }
+
+    /// Re-reads the directories that were read, keeping what is expanded.
+    pub fn refresh(&mut self) {
+        self.tree.refresh();
+        let rows = self.tree.rows();
+        if !rows.iter().any(|r| r.path == self.selected) {
+            self.selected = self.root().to_path_buf();
+        }
+    }
+
+    fn index_in(&self, rows: &[Row]) -> usize {
+        rows.iter()
+            .position(|r| r.path == self.selected)
+            .unwrap_or(0)
+    }
+
+    fn select(&mut self, rows: &[Row], index: isize) {
+        let index = index.clamp(0, rows.len() as isize - 1) as usize;
+        self.selected = rows[index].path.clone();
+    }
+
+    fn key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return Handled::No;
+        }
+        let rows = self.tree.rows();
+        let index = self.index_in(&rows);
+        let current = &rows[index];
+        let page = self.page_height.max(1) as isize;
+        let here = index as isize;
+        match key.code {
+            KeyCode::Up => self.select(&rows, here - 1),
+            KeyCode::Down => self.select(&rows, here + 1),
+            KeyCode::PageUp => self.select(&rows, here - page),
+            KeyCode::PageDown => self.select(&rows, here + page),
+            KeyCode::Home => self.select(&rows, 0),
+            KeyCode::End => self.select(&rows, rows.len() as isize - 1),
+            KeyCode::Right => {
+                if current.is_dir && !current.expanded {
+                    self.tree.set_expanded(&current.path, true);
+                } else if current.is_dir {
+                    self.select(&rows, here + 1);
+                }
+            }
+            KeyCode::Left => {
+                if current.is_dir && current.expanded {
+                    self.tree.set_expanded(&current.path, false);
+                } else if let Some(parent) = rows[..index]
+                    .iter()
+                    .rposition(|r| r.depth + 1 == current.depth)
+                {
+                    self.selected = rows[parent].path.clone();
+                }
+            }
+            KeyCode::Enter => {
+                if current.is_dir {
+                    let expanded = current.expanded;
+                    self.tree.set_expanded(&current.path, !expanded);
+                } else {
+                    ctx.open_file(current.path.clone());
+                }
+            }
+            KeyCode::F(4) => {
+                if !current.is_dir {
+                    ctx.open_file(current.path.clone());
+                }
+            }
+            KeyCode::F(5) | KeyCode::Char('r') => self.refresh(),
+            _ => return Handled::No,
+        }
+        Handled::Yes
+    }
+}
+
+impl Pane for FilesPane {
+    fn kind(&self) -> PaneKind {
+        PaneKind::Files
+    }
+
+    fn title(&self) -> String {
+        "files".to_string()
+    }
+
+    fn render(&mut self, area: Rect, screen: &mut Screen, focused: bool) {
+        let height = area.height.max(1) as usize;
+        self.page_height = height;
+        let rows = self.tree.rows();
+        let index = self.index_in(&rows);
+        if index < self.top {
+            self.top = index;
+        } else if index >= self.top + height {
+            self.top = index + 1 - height;
+        }
+        let selected_style = if focused {
+            Style::default().add_modifier(Modifier::REVERSED)
+        } else {
+            Style::default().add_modifier(Modifier::BOLD)
+        };
+        for (offset, row) in rows.iter().skip(self.top).take(height).enumerate() {
+            let y = area.y + offset as u16;
+            let marker = match (row.is_dir, row.expanded) {
+                (true, true) => "▾ ",
+                (true, false) => "▸ ",
+                (false, _) => "  ",
+            };
+            let text = format!("{}{marker}{}", "  ".repeat(row.depth), row.name);
+            let style = if self.top + offset == index {
+                selected_style
+            } else {
+                Style::default()
+            };
+            screen.set_style(
+                Rect {
+                    x: area.x,
+                    y,
+                    width: area.width,
+                    height: 1,
+                },
+                style,
+            );
+            screen.set_stringn(area.x, y, text, area.width as usize, style);
+        }
+    }
+
+    fn handle_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
+        self.key(key, ctx)
+    }
+
+    fn menu(&self) -> Vec<MenuItem> {
+        vec![MenuItem {
+            key: "r".to_string(),
+            label: "refresh".to_string(),
+            command: CommandId::from("files.refresh"),
+        }]
+    }
+
+    fn hints(&self) -> Vec<(String, String)> {
+        [
+            ("Enter", "open"),
+            ("→/←", "expand/collapse"),
+            ("F5", "refresh"),
+        ]
+        .into_iter()
+        .map(|(key, label)| (key.to_string(), label.to_string()))
+        .collect()
+    }
+
+    fn save_state(&self) -> Value {
+        let root = self.tree.root_path();
+        let relative = |path: &Path| {
+            path.strip_prefix(root)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .into_owned()
+        };
+        let saved = SavedState {
+            root: root.to_string_lossy().into_owned(),
+            expanded: self
+                .tree
+                .expanded_paths()
+                .iter()
+                .map(|p| relative(p.as_path()))
+                .collect(),
+            selected: if self.selected == root {
+                String::new()
+            } else {
+                relative(&self.selected)
+            },
+        };
+        serde_json::to_value(saved).unwrap_or(Value::Null)
+    }
+
+    fn run_command(&mut self, id: &str, _args: &[String], _ctx: &mut Ctx) -> bool {
+        match id {
+            "files.refresh" => {
+                self.refresh();
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use robotou_core::Request;
+
+    /// A unique temp project, removed when dropped.
+    struct Project(PathBuf);
+
+    impl Project {
+        fn new(tag: &str) -> Project {
+            let dir = std::env::temp_dir()
+                .join(format!("robotou-files-pane-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("src").join("deep")).unwrap();
+            std::fs::create_dir_all(dir.join("target")).unwrap();
+            std::fs::write(dir.join(".gitignore"), "target/\n").unwrap();
+            std::fs::write(dir.join("README.md"), "").unwrap();
+            std::fs::write(dir.join("src").join("main.rs"), "").unwrap();
+            std::fs::write(dir.join("target").join("out.bin"), "").unwrap();
+            Project(dir)
+        }
+    }
+
+    impl Drop for Project {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn press(pane: &mut FilesPane, code: KeyCode) -> Vec<Request> {
+        let mut ctx = Ctx::new();
+        pane.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &mut ctx);
+        ctx.take_requests()
+    }
+
+    fn selected_name(pane: &FilesPane) -> String {
+        pane.selected
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn enter_on_file_asks_to_open_it() {
+        let project = Project::new("open");
+        let mut pane = FilesPane::new(&project.0);
+        press(&mut pane, KeyCode::Down);
+        assert_eq!(selected_name(&pane), "src");
+        press(&mut pane, KeyCode::Enter);
+        assert!(pane.tree.rows().iter().any(|r| r.name == "main.rs"));
+        press(&mut pane, KeyCode::Down);
+        press(&mut pane, KeyCode::Down);
+        assert_eq!(selected_name(&pane), "main.rs");
+        let requests = press(&mut pane, KeyCode::Enter);
+        assert_eq!(
+            requests,
+            vec![Request::OpenFile(project.0.join("src").join("main.rs"))]
+        );
+        let requests = press(&mut pane, KeyCode::F(4));
+        assert_eq!(requests.len(), 1);
+    }
+
+    #[test]
+    fn right_expands_then_enters_and_left_goes_to_parent() {
+        let project = Project::new("nav");
+        let mut pane = FilesPane::new(&project.0);
+        press(&mut pane, KeyCode::Down);
+        press(&mut pane, KeyCode::Right);
+        assert!(pane.tree.rows().iter().any(|r| r.name == "deep"));
+        press(&mut pane, KeyCode::Right);
+        assert_eq!(
+            selected_name(&pane),
+            "deep",
+            "second Right moves into the child"
+        );
+        press(&mut pane, KeyCode::Left);
+        assert_eq!(
+            selected_name(&pane),
+            "src",
+            "Left on a file or collapsed dir goes to parent"
+        );
+        press(&mut pane, KeyCode::Left);
+        assert!(!pane.tree.rows().iter().any(|r| r.name == "deep"));
+        press(&mut pane, KeyCode::Left);
+        assert_eq!(
+            selected_name(&pane),
+            project.0.file_name().unwrap().to_string_lossy()
+        );
+        press(&mut pane, KeyCode::Left);
+        assert_eq!(pane.selected, project.0, "root stays selected");
+    }
+
+    #[test]
+    fn tree_hides_gitignored_entries_and_dotgit() {
+        let project = Project::new("ignore");
+        std::fs::create_dir(project.0.join(".git")).unwrap();
+        let pane = FilesPane::new(&project.0);
+        let names: Vec<String> = pane.tree.rows().into_iter().map(|r| r.name).collect();
+        assert!(!names.contains(&"target".to_string()));
+        assert!(!names.contains(&".git".to_string()));
+        assert!(names.contains(&".gitignore".to_string()));
+    }
+
+    #[test]
+    fn project_files_lists_relative_files_only() {
+        let project = Project::new("files");
+        let files = project_files(&project.0, 20_000);
+        assert_eq!(
+            files,
+            vec![
+                PathBuf::from(".gitignore"),
+                PathBuf::from("README.md"),
+                PathBuf::from("src").join("main.rs"),
+            ]
+        );
+    }
+
+    #[test]
+    fn refresh_key_and_command_pick_up_new_files() {
+        let project = Project::new("refresh");
+        let mut pane = FilesPane::new(&project.0);
+        std::fs::write(project.0.join("NEW.txt"), "").unwrap();
+        press(&mut pane, KeyCode::Char('r'));
+        assert!(pane.tree.rows().iter().any(|r| r.name == "NEW.txt"));
+        std::fs::write(project.0.join("LATER.txt"), "").unwrap();
+        assert!(pane.run_command("files.refresh", &[], &mut Ctx::new()));
+        assert!(pane.tree.rows().iter().any(|r| r.name == "LATER.txt"));
+    }
+
+    #[test]
+    fn state_round_trip_keeps_root_expansion_and_selection() {
+        let project = Project::new("state");
+        let mut pane = FilesPane::new(&project.0);
+        press(&mut pane, KeyCode::Down);
+        press(&mut pane, KeyCode::Right);
+        press(&mut pane, KeyCode::Down);
+        let state = pane.save_state();
+        let back = FilesPane::from_state(&state);
+        assert_eq!(back.root(), project.0.as_path());
+        assert_eq!(back.selected, project.0.join("src").join("deep"));
+        assert!(back.tree.rows().iter().any(|r| r.name == "main.rs"));
+    }
+}

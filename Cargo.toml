@@ -19,6 +19,8 @@ tracing-subscriber = { version = "0.3", features = ["fmt"] }
 directories = "6"
 unicode-width = "0.2"
 nucleo-matcher = "0.3"
+ropey = "1.6"
+ignore = "0.4"
 insta = "1"
 
 [profile.release]

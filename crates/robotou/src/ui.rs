@@ -9,7 +9,7 @@ use ratatui::Frame;
 use robotou_core::Pane;
 
 use crate::app::{App, DockKind};
-use crate::modes::{CmdLineState, Mode, PaletteState, MENU_GLOBAL};
+use crate::modes::{CmdLineState, GotoState, Mode, PaletteState, MENU_GLOBAL};
 
 /// The rows of the screen: tab bar, body, status line and hint line.
 pub struct Regions {
@@ -65,6 +65,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     match &app.mode {
         Mode::Menu => render_menu(frame, r.body, app),
         Mode::Palette(state) => render_palette(frame, area, app, state),
+        Mode::GotoFile(state) => render_goto(frame, area, state),
         _ => {}
     }
 }
@@ -149,6 +150,11 @@ fn render_status(frame: &mut Frame, area: Rect, app: &App) {
         .map(|p| p.title())
         .unwrap_or_default();
     let mut text = format!(" {tab} · {title}");
+    let status = app.panes.get(&app.focused_id()).and_then(|p| p.status());
+    if let Some(status) = status {
+        text.push_str(" · ");
+        text.push_str(&status);
+    }
     if let Some((message, _)) = &app.status {
         text.push_str(" · ");
         text.push_str(message);
@@ -224,6 +230,50 @@ fn render_menu(frame: &mut Frame, body: Rect, app: &App) {
 }
 
 fn render_palette(frame: &mut Frame, screen: Rect, app: &App, state: &PaletteState) {
+    let items = app.palette_items(&state.query);
+    let rows: Vec<String> = items
+        .iter()
+        .map(|spec| {
+            let chord = app.keymap.chord_for(spec.id.as_str()).unwrap_or_default();
+            format!("{:<28} {:<26} {chord}", spec.title, spec.id.as_str())
+        })
+        .collect();
+    render_popup(
+        frame,
+        screen,
+        " Command palette ",
+        &state.query,
+        &rows,
+        state.selected,
+    );
+}
+
+/// The go-to-file popup: the filtered project files, relative to the root.
+fn render_goto(frame: &mut Frame, screen: Rect, state: &GotoState) {
+    let rows: Vec<String> = state
+        .matches()
+        .into_iter()
+        .map(|i| state.files[i].to_string_lossy().into_owned())
+        .collect();
+    render_popup(
+        frame,
+        screen,
+        " Go to file ",
+        &state.query,
+        &rows,
+        state.selected,
+    );
+}
+
+/// A centred box with a query line and a list of rows; the selected row is reversed.
+fn render_popup(
+    frame: &mut Frame,
+    screen: Rect,
+    title: &str,
+    query: &str,
+    rows: &[String],
+    selected: usize,
+) {
     let width = screen.width.min(72);
     let height = screen.height.min(18);
     let area = Rect {
@@ -233,22 +283,20 @@ fn render_palette(frame: &mut Frame, screen: Rect, app: &App, state: &PaletteSta
         height,
     };
     frame.render_widget(Clear, area);
-    let block = Block::bordered().title(" Command palette ");
+    let block = Block::bordered().title(title);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let mut rows = vec![Line::from(format!("> {}", state.query))];
-    let items = app.palette_items(&state.query);
+    let mut lines = vec![Line::from(format!("> {query}"))];
     let visible = inner.height.saturating_sub(1) as usize;
-    for (i, spec) in items.iter().take(visible).enumerate() {
-        let chord = app.keymap.chord_for(spec.id.as_str()).unwrap_or_default();
-        let text = format!("{:<28} {:<26} {chord}", spec.title, spec.id.as_str());
-        let style = if i == state.selected {
+    let first = (selected + 1).saturating_sub(visible);
+    for (i, text) in rows.iter().enumerate().skip(first).take(visible) {
+        let style = if i == selected {
             Style::default().add_modifier(Modifier::REVERSED)
         } else {
             Style::default()
         };
-        rows.push(Line::styled(text, style));
+        lines.push(Line::styled(text.clone(), style));
     }
-    frame.render_widget(Paragraph::new(rows), inner);
+    frame.render_widget(Paragraph::new(lines), inner);
 }

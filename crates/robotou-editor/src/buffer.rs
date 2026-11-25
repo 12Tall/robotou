@@ -1,0 +1,979 @@
+//! Text of one open file: a rope with cursor, selection, scroll position, dirty flag and undo
+//! history. Nothing here knows about the screen, so it is unit tested directly.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use ropey::Rope;
+use unicode_width::UnicodeWidthChar;
+
+/// A position as `(line, column)`, both zero based. The column counts chars, not cells.
+pub type Pos = (usize, usize);
+
+/// Largest file that can be opened.
+pub const MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;
+/// Cells a tab occupies on screen; the Tab key inserts this many spaces.
+pub const TAB_WIDTH: usize = 4;
+/// Undo steps kept per buffer.
+const UNDO_LIMIT: usize = 1000;
+
+/// Why a file could not be opened.
+#[derive(Debug)]
+pub enum OpenError {
+    /// The file is bigger than [`MAX_FILE_BYTES`].
+    TooLarge,
+    /// The bytes are not valid UTF-8.
+    NotUtf8,
+    /// Reading the file failed.
+    Io(io::Error),
+}
+
+impl std::fmt::Display for OpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OpenError::TooLarge => write!(f, "larger than 20 MB"),
+            OpenError::NotUtf8 => write!(f, "not UTF-8 text"),
+            OpenError::Io(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+/// Consecutive edits of the same kind share one undo step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Group {
+    Typing,
+    Deleting,
+}
+
+/// The state before an edit, kept on the undo or redo stack.
+#[derive(Debug, Clone)]
+pub struct Edit {
+    text: Rope,
+    cursor: Pos,
+    anchor: Option<Pos>,
+}
+
+/// One open file and its editing state.
+#[derive(Debug, Clone)]
+pub struct Buffer {
+    /// File on disk; `None` for an untitled buffer.
+    pub path: Option<PathBuf>,
+    /// The text.
+    pub rope: Rope,
+    /// Cursor position.
+    pub cursor: Pos,
+    /// Other end of the selection, if any.
+    pub anchor: Option<Pos>,
+    /// Top line and left display cell of the view.
+    pub scroll: (usize, usize),
+    /// Changed since it was loaded or last saved.
+    pub dirty: bool,
+    /// Undo steps, oldest first.
+    pub undo: Vec<Edit>,
+    /// Redo steps, most recent undo last.
+    pub redo: Vec<Edit>,
+    /// Column Up and Down try to keep.
+    goal_col: Option<usize>,
+    /// Group of the last edit, so that consecutive edits can merge.
+    last_group: Option<Group>,
+}
+
+/// Display width of one char. A tab is [`TAB_WIDTH`] cells.
+pub fn char_width(c: char) -> usize {
+    if c == '\t' {
+        TAB_WIDTH
+    } else {
+        UnicodeWidthChar::width(c).unwrap_or(1)
+    }
+}
+
+/// Number of leading spaces and tabs.
+fn indent_len(text: &str) -> usize {
+    text.chars().take_while(|c| *c == ' ' || *c == '\t').count()
+}
+
+/// Moves a position on `line` at column `at` by `delta` columns, for edits on that line.
+fn shift(pos: &mut Pos, line: usize, at: usize, delta: isize) {
+    if pos.0 == line && pos.1 >= at {
+        pos.1 = (pos.1 as isize + delta).max(at as isize) as usize;
+    }
+}
+
+/// Char class used by word moves: 1 for word chars, 2 for punctuation, 0 for whitespace.
+fn word_class(c: char) -> u8 {
+    if c.is_whitespace() {
+        0
+    } else if c.is_alphanumeric() || c == '_' {
+        1
+    } else {
+        2
+    }
+}
+
+impl Buffer {
+    /// An empty buffer with no file name.
+    pub fn untitled() -> Buffer {
+        Buffer::from_text(None, "")
+    }
+
+    /// A buffer holding `text`, not dirty, cursor at the start.
+    pub fn from_text(path: Option<PathBuf>, text: &str) -> Buffer {
+        Buffer {
+            path,
+            rope: Rope::from_str(text),
+            cursor: (0, 0),
+            anchor: None,
+            scroll: (0, 0),
+            dirty: false,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            goal_col: None,
+            last_group: None,
+        }
+    }
+
+    /// Reads a file. Refuses files over [`MAX_FILE_BYTES`] and files that are not UTF-8.
+    pub fn open(path: &Path) -> Result<Buffer, OpenError> {
+        let meta = fs::metadata(path).map_err(OpenError::Io)?;
+        if meta.len() > MAX_FILE_BYTES {
+            return Err(OpenError::TooLarge);
+        }
+        let bytes = fs::read(path).map_err(OpenError::Io)?;
+        let text = String::from_utf8(bytes).map_err(|_| OpenError::NotUtf8)?;
+        Ok(Buffer::from_text(Some(path.to_path_buf()), &text))
+    }
+
+    /// Writes the text to its file and clears the dirty flag. Untitled buffers cannot be saved.
+    pub fn save(&mut self) -> io::Result<()> {
+        let path = self
+            .path
+            .as_ref()
+            .ok_or_else(|| io::Error::other("untitled buffer has no file name"))?;
+        fs::write(path, self.rope.to_string())?;
+        self.dirty = false;
+        Ok(())
+    }
+
+    /// The file name, or `untitled`.
+    pub fn name(&self) -> String {
+        match &self.path {
+            Some(path) => path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string()),
+            None => "untitled".to_string(),
+        }
+    }
+
+    /// Number of lines. An empty text has one line.
+    pub fn line_count(&self) -> usize {
+        self.rope.len_lines()
+    }
+
+    /// Length of a line in chars, without its line break.
+    pub fn line_len(&self, line: usize) -> usize {
+        let slice = self.rope.line(line);
+        let n = slice.len_chars();
+        if n >= 1 && slice.char(n - 1) == '\n' {
+            if n >= 2 && slice.char(n - 2) == '\r' {
+                n - 2
+            } else {
+                n - 1
+            }
+        } else {
+            n
+        }
+    }
+
+    /// The chars of a line, without its line break.
+    pub fn line_chars(&self, line: usize) -> impl Iterator<Item = char> + '_ {
+        let n = self.line_len(line);
+        self.rope.line(line).chars().take(n)
+    }
+
+    /// A line as text, without its line break.
+    pub fn line_text(&self, line: usize) -> String {
+        self.line_chars(line).collect()
+    }
+
+    /// The position after the last char.
+    pub fn end_of_text(&self) -> Pos {
+        let last = self.line_count() - 1;
+        (last, self.line_len(last))
+    }
+
+    /// Clamps a position into the text.
+    pub fn clamp(&self, (line, col): Pos) -> Pos {
+        let line = line.min(self.line_count() - 1);
+        (line, col.min(self.line_len(line)))
+    }
+
+    fn char_index(&self, (line, col): Pos) -> usize {
+        self.rope.line_to_char(line) + col
+    }
+
+    fn pos_at(&self, index: usize) -> Pos {
+        let line = self.rope.char_to_line(index);
+        (line, index - self.rope.line_to_char(line))
+    }
+
+    /// The selection as an ordered pair of positions, if there is one.
+    pub fn selection(&self) -> Option<(Pos, Pos)> {
+        let anchor = self.anchor?;
+        if anchor == self.cursor {
+            None
+        } else if anchor < self.cursor {
+            Some((anchor, self.cursor))
+        } else {
+            Some((self.cursor, anchor))
+        }
+    }
+
+    /// True when some text is selected.
+    pub fn has_selection(&self) -> bool {
+        self.selection().is_some()
+    }
+
+    /// The selected text, if there is a selection.
+    pub fn selected_text(&self) -> Option<String> {
+        let (start, end) = self.selection()?;
+        Some(
+            self.rope
+                .slice(self.char_index(start)..self.char_index(end))
+                .to_string(),
+        )
+    }
+
+    /// Lines touched by the selection (inclusive), or the cursor line. A selection that ends
+    /// at column 0 does not include its last line.
+    pub fn line_range(&self) -> (usize, usize) {
+        match self.selection() {
+            Some(((first, _), (last, last_col))) => {
+                let last = if last_col == 0 && last > first {
+                    last - 1
+                } else {
+                    last
+                };
+                (first, last)
+            }
+            None => (self.cursor.0, self.cursor.0),
+        }
+    }
+
+    /// Display column (cells from the start of the line) of char column `col` on `line`.
+    pub fn display_col(&self, line: usize, col: usize) -> usize {
+        self.line_chars(line).take(col).map(char_width).sum()
+    }
+
+    /// Char column that covers display cell `x` on `line`. Cells past the end give the line
+    /// length.
+    pub fn col_at_display(&self, line: usize, x: usize) -> usize {
+        let mut acc = 0;
+        for (col, c) in self.line_chars(line).enumerate() {
+            let w = char_width(c);
+            if acc + w > x {
+                return col;
+            }
+            acc += w;
+        }
+        self.line_len(line)
+    }
+
+    /// Adjusts the scroll so the cursor is inside a view of `height` lines and `width` cells.
+    pub fn ensure_visible(&mut self, height: usize, width: usize) {
+        let height = height.max(1);
+        let width = width.max(1);
+        let (line, col) = self.cursor;
+        let x = self.display_col(line, col);
+        if line < self.scroll.0 {
+            self.scroll.0 = line;
+        } else if line >= self.scroll.0 + height {
+            self.scroll.0 = line + 1 - height;
+        }
+        if x < self.scroll.1 {
+            self.scroll.1 = x;
+        } else if x >= self.scroll.1 + width {
+            self.scroll.1 = x + 1 - width;
+        }
+    }
+
+    fn snapshot(&self) -> Edit {
+        Edit {
+            text: self.rope.clone(),
+            cursor: self.cursor,
+            anchor: self.anchor,
+        }
+    }
+
+    /// Records the state before an edit. An edit in the same group as the previous one joins
+    /// its undo step.
+    fn checkpoint(&mut self, group: Option<Group>) {
+        let merge = group.is_some() && group == self.last_group;
+        if !merge {
+            let snap = self.snapshot();
+            self.undo.push(snap);
+            if self.undo.len() > UNDO_LIMIT {
+                self.undo.remove(0);
+            }
+            self.redo.clear();
+        }
+        self.last_group = group;
+        self.goal_col = None;
+    }
+
+    fn restore(&mut self, edit: Edit) {
+        self.rope = edit.text;
+        self.cursor = edit.cursor;
+        self.anchor = edit.anchor;
+        self.dirty = true;
+        self.goal_col = None;
+        self.last_group = None;
+    }
+
+    /// Undoes the last step. Returns false when there is nothing to undo.
+    pub fn undo(&mut self) -> bool {
+        let Some(edit) = self.undo.pop() else {
+            return false;
+        };
+        let now = self.snapshot();
+        self.redo.push(now);
+        self.restore(edit);
+        true
+    }
+
+    /// Redoes the last undone step. Returns false when there is nothing to redo.
+    pub fn redo(&mut self) -> bool {
+        let Some(edit) = self.redo.pop() else {
+            return false;
+        };
+        let now = self.snapshot();
+        self.undo.push(now);
+        self.restore(edit);
+        true
+    }
+
+    /// Removes the selected text and puts the cursor where it started. Does not record undo.
+    fn remove_selection_raw(&mut self) -> bool {
+        let Some((start, end)) = self.selection() else {
+            self.anchor = None;
+            return false;
+        };
+        let from = self.char_index(start);
+        let to = self.char_index(end);
+        self.rope.remove(from..to);
+        self.cursor = start;
+        self.anchor = None;
+        self.dirty = true;
+        true
+    }
+
+    /// Inserts text at the cursor and moves the cursor after it. Does not record undo.
+    fn insert_raw(&mut self, text: &str) {
+        let index = self.char_index(self.cursor);
+        self.rope.insert(index, text);
+        self.cursor = self.pos_at(index + text.chars().count());
+        self.dirty = true;
+    }
+
+    fn insert_grouped(&mut self, text: &str, group: Option<Group>) {
+        self.checkpoint(group);
+        self.remove_selection_raw();
+        self.insert_raw(text);
+    }
+
+    /// Types one char. Replaces the selection, if any.
+    pub fn insert_char(&mut self, c: char) {
+        let mut buf = [0u8; 4];
+        self.insert_grouped(c.encode_utf8(&mut buf), Some(Group::Typing));
+    }
+
+    /// Inserts text (for example a paste). Line endings are normalised to `\n`.
+    pub fn insert_text(&mut self, text: &str) {
+        let normal = text.replace("\r\n", "\n").replace('\r', "\n");
+        self.insert_grouped(&normal, None);
+    }
+
+    /// The Tab key: four spaces.
+    pub fn tab(&mut self) {
+        self.insert_grouped(&" ".repeat(TAB_WIDTH), Some(Group::Typing));
+    }
+
+    /// Enter: a line break followed by the indentation of the current line, up to the cursor.
+    pub fn newline(&mut self) {
+        self.checkpoint(None);
+        self.remove_selection_raw();
+        let (line, col) = self.cursor;
+        let indent: String = self
+            .line_chars(line)
+            .take(col)
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .collect();
+        self.insert_raw(&format!("\n{indent}"));
+    }
+
+    /// Backspace: deletes the selection, or the char before the cursor.
+    pub fn backspace(&mut self) {
+        if self.has_selection() {
+            self.checkpoint(None);
+            self.remove_selection_raw();
+            return;
+        }
+        let index = self.char_index(self.cursor);
+        if index == 0 {
+            return;
+        }
+        self.checkpoint(Some(Group::Deleting));
+        self.rope.remove(index - 1..index);
+        self.cursor = self.pos_at(index - 1);
+        self.dirty = true;
+    }
+
+    /// Delete: deletes the selection, or the char under the cursor.
+    pub fn delete(&mut self) {
+        if self.has_selection() {
+            self.checkpoint(None);
+            self.remove_selection_raw();
+            return;
+        }
+        let index = self.char_index(self.cursor);
+        if index >= self.rope.len_chars() {
+            return;
+        }
+        self.checkpoint(Some(Group::Deleting));
+        self.rope.remove(index..index + 1);
+        self.dirty = true;
+    }
+
+    /// Sets the cursor. With `extend` the selection grows from the anchor, otherwise it is
+    /// dropped.
+    fn go(&mut self, target: Pos, extend: bool) {
+        self.last_group = None;
+        self.goal_col = None;
+        if extend {
+            if self.anchor.is_none() {
+                self.anchor = Some(self.cursor);
+            }
+        } else {
+            self.anchor = None;
+        }
+        self.cursor = self.clamp(target);
+    }
+
+    /// Moves the cursor to `pos`, extending the selection when `extend` is set.
+    pub fn move_to(&mut self, pos: Pos, extend: bool) {
+        self.go(pos, extend);
+    }
+
+    /// Left arrow. Without `extend` a selection collapses to its start.
+    pub fn move_left(&mut self, extend: bool) {
+        if !extend {
+            if let Some((start, _)) = self.selection() {
+                self.go(start, false);
+                return;
+            }
+        }
+        let index = self.char_index(self.cursor);
+        let target = if index == 0 {
+            self.cursor
+        } else {
+            self.pos_at(index - 1)
+        };
+        self.go(target, extend);
+    }
+
+    /// Right arrow. Without `extend` a selection collapses to its end.
+    pub fn move_right(&mut self, extend: bool) {
+        if !extend {
+            if let Some((_, end)) = self.selection() {
+                self.go(end, false);
+                return;
+            }
+        }
+        let index = self.char_index(self.cursor);
+        let target = if index >= self.rope.len_chars() {
+            self.cursor
+        } else {
+            self.pos_at(index + 1)
+        };
+        self.go(target, extend);
+    }
+
+    /// Up (`delta` -1) or Down (`delta` 1) by any number of lines, keeping the goal column.
+    pub fn move_vertical(&mut self, delta: isize, extend: bool) {
+        let goal = self.goal_col.unwrap_or(self.cursor.1);
+        let last = (self.line_count() - 1) as isize;
+        let line = (self.cursor.0 as isize + delta).clamp(0, last) as usize;
+        let col = goal.min(self.line_len(line));
+        self.go((line, col), extend);
+        self.goal_col = Some(goal);
+    }
+
+    /// Home: first non-blank char of the line, or column 0 when already there.
+    pub fn home(&mut self, extend: bool) {
+        let (line, col) = self.cursor;
+        let first = indent_len(&self.line_text(line));
+        let target = if col == first { 0 } else { first };
+        self.go((line, target), extend);
+    }
+
+    /// End: the end of the line.
+    pub fn end(&mut self, extend: bool) {
+        let line = self.cursor.0;
+        let len = self.line_len(line);
+        self.go((line, len), extend);
+    }
+
+    /// Ctrl+Left: start of the previous word.
+    pub fn word_left(&mut self, extend: bool) {
+        let mut index = self.char_index(self.cursor);
+        while index > 0 && word_class(self.rope.char(index - 1)) == 0 {
+            index -= 1;
+        }
+        if index > 0 {
+            let class = word_class(self.rope.char(index - 1));
+            while index > 0 && word_class(self.rope.char(index - 1)) == class {
+                index -= 1;
+            }
+        }
+        self.go(self.pos_at(index), extend);
+    }
+
+    /// Ctrl+Right: end of the next word.
+    pub fn word_right(&mut self, extend: bool) {
+        let len = self.rope.len_chars();
+        let mut index = self.char_index(self.cursor);
+        while index < len && word_class(self.rope.char(index)) == 0 {
+            index += 1;
+        }
+        if index < len {
+            let class = word_class(self.rope.char(index));
+            while index < len && word_class(self.rope.char(index)) == class {
+                index += 1;
+            }
+        }
+        self.go(self.pos_at(index), extend);
+    }
+
+    /// Ctrl+A: selects the whole text.
+    pub fn select_all(&mut self) {
+        self.last_group = None;
+        self.goal_col = None;
+        self.anchor = Some((0, 0));
+        self.cursor = self.end_of_text();
+    }
+
+    /// Drops the selection, keeping the cursor.
+    pub fn clear_selection(&mut self) {
+        self.anchor = None;
+    }
+
+    /// Ctrl+D: copies the selected lines (or the cursor line) below themselves. The cursor
+    /// moves with the text it was on.
+    pub fn duplicate_line(&mut self) {
+        self.checkpoint(None);
+        let (first, last) = self.line_range();
+        let count = self.line_count();
+        let start = self.rope.line_to_char(first);
+        let end = if last + 1 < count {
+            self.rope.line_to_char(last + 1)
+        } else {
+            self.rope.len_chars()
+        };
+        let block = self.rope.slice(start..end).to_string();
+        let copy = if block.ends_with('\n') {
+            block
+        } else {
+            format!("\n{block}")
+        };
+        self.rope.insert(end, &copy);
+        let n = last - first + 1;
+        self.cursor = (self.cursor.0 + n, self.cursor.1);
+        if let Some(anchor) = self.anchor {
+            self.anchor = Some((anchor.0 + n, anchor.1));
+        }
+        self.dirty = true;
+    }
+
+    /// Ctrl+Y: deletes the selected lines (or the cursor line), with their line break.
+    pub fn delete_lines(&mut self) {
+        self.checkpoint(None);
+        let (first, last) = self.line_range();
+        let count = self.line_count();
+        let mut start = self.rope.line_to_char(first);
+        let end = if last + 1 < count {
+            self.rope.line_to_char(last + 1)
+        } else {
+            self.rope.len_chars()
+        };
+        if last + 1 >= count && first > 0 {
+            // No line break follows the last line, so the break before it goes instead.
+            start -= 1;
+            if start > 0 && self.rope.char(start - 1) == '\r' {
+                start -= 1;
+            }
+        }
+        self.rope.remove(start..end);
+        self.anchor = None;
+        self.dirty = true;
+        let line = first.min(self.line_count() - 1);
+        self.cursor = (line, self.cursor.1.min(self.line_len(line)));
+    }
+
+    /// The text Ctrl+C copies: the selection, or the cursor line with its line break.
+    pub fn copy_text(&self) -> String {
+        if let Some(text) = self.selected_text() {
+            return text;
+        }
+        let mut text: String = self.rope.line(self.cursor.0).to_string();
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text
+    }
+
+    /// Ctrl+X: removes what [`Buffer::copy_text`] returns and gives it back.
+    pub fn cut_text(&mut self) -> String {
+        let text = self.copy_text();
+        if self.has_selection() {
+            self.checkpoint(None);
+            self.remove_selection_raw();
+        } else {
+            self.delete_lines();
+        }
+        text
+    }
+
+    /// Moves the cursor to column 0 of its line.
+    pub fn move_to_line_start(&mut self) {
+        self.go((self.cursor.0, 0), false);
+    }
+
+    /// Ctrl+/: adds `// ` to every non-blank line of the selection (or cursor line), or removes
+    /// it when all of them already have it. The `//` goes at the smallest indentation.
+    pub fn toggle_comment(&mut self) {
+        let (first, last) = self.line_range();
+        let lines: Vec<String> = (first..=last).map(|l| self.line_text(l)).collect();
+        let code: Vec<&String> = lines.iter().filter(|l| !l.trim().is_empty()).collect();
+        if code.is_empty() {
+            return;
+        }
+        let uncomment = code
+            .iter()
+            .all(|l| l.trim_start_matches([' ', '\t']).starts_with("//"));
+        let min_indent = code.iter().map(|l| indent_len(l)).min().unwrap_or(0);
+        self.checkpoint(None);
+        for (offset, text) in lines.iter().enumerate() {
+            if text.trim().is_empty() {
+                continue;
+            }
+            let line = first + offset;
+            if uncomment {
+                let indent = indent_len(text);
+                let rest: String = text.chars().skip(indent).collect();
+                let remove = if rest.starts_with("// ") { 3 } else { 2 };
+                self.edit_chars(line, indent, remove, None);
+            } else {
+                self.edit_chars(line, min_indent, 0, Some("// "));
+            }
+        }
+    }
+
+    /// Removes `remove` chars at column `at` of `line`, or inserts `insert` there, and keeps
+    /// the cursor and anchor on their text. Does not record undo.
+    fn edit_chars(&mut self, line: usize, at: usize, remove: usize, insert: Option<&str>) {
+        let start = self.rope.line_to_char(line) + at;
+        let delta = match insert {
+            Some(text) => {
+                self.rope.insert(start, text);
+                text.chars().count() as isize
+            }
+            None => {
+                self.rope.remove(start..start + remove);
+                -(remove as isize)
+            }
+        };
+        shift(&mut self.cursor, line, at, delta);
+        if let Some(anchor) = self.anchor.as_mut() {
+            shift(anchor, line, at, delta);
+        }
+        self.dirty = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    /// A unique path under the system temp dir; removed when dropped.
+    struct TempFile(PathBuf);
+
+    impl TempFile {
+        fn new(name: &str) -> TempFile {
+            let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+            let dir = std::env::temp_dir()
+                .join(format!("robotou-editor-buffer-{}-{n}", std::process::id()));
+            fs::create_dir_all(&dir).expect("temp dir");
+            TempFile(dir.join(name))
+        }
+    }
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            if let Some(dir) = self.0.parent() {
+                let _ = fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    fn buf(text: &str) -> Buffer {
+        Buffer::from_text(None, text)
+    }
+
+    #[test]
+    fn typing_and_newline_keeps_indentation() {
+        let mut b = buf("    let a = 1;");
+        b.move_to((0, 14), false);
+        b.newline();
+        assert_eq!(b.line_text(1), "    ");
+        assert_eq!(b.cursor, (1, 4));
+        b.insert_char('x');
+        assert_eq!(b.line_text(1), "    x");
+        assert!(b.dirty);
+    }
+
+    #[test]
+    fn backspace_and_delete_join_lines() {
+        let mut b = buf("ab\ncd");
+        b.move_to((1, 0), false);
+        b.backspace();
+        assert_eq!(b.rope.to_string(), "abcd");
+        assert_eq!(b.cursor, (0, 2));
+        b.delete();
+        assert_eq!(b.rope.to_string(), "abd");
+        b.move_to((0, 3), false);
+        b.delete();
+        assert_eq!(b.rope.to_string(), "abd", "delete at the end does nothing");
+    }
+
+    #[test]
+    fn typing_replaces_selection() {
+        let mut b = buf("hello world");
+        b.move_to((0, 0), false);
+        b.move_to((0, 5), true);
+        assert_eq!(b.selected_text().as_deref(), Some("hello"));
+        b.insert_char('X');
+        assert_eq!(b.rope.to_string(), "X world");
+        assert!(!b.has_selection());
+    }
+
+    #[test]
+    fn undo_groups_typed_chars_and_redo_restores() {
+        let mut b = buf("");
+        for c in "abc".chars() {
+            b.insert_char(c);
+        }
+        for c in "def".chars() {
+            b.insert_char(c);
+        }
+        assert_eq!(b.undo.len(), 1, "consecutive typing is one step");
+        assert!(b.undo());
+        assert_eq!(b.rope.to_string(), "");
+        assert!(b.redo());
+        assert_eq!(b.rope.to_string(), "abcdef");
+        assert!(!b.redo());
+    }
+
+    #[test]
+    fn movement_breaks_typing_groups_and_new_edit_clears_redo() {
+        let mut b = buf("");
+        b.insert_char('a');
+        b.insert_char('b');
+        b.move_to((0, 0), false);
+        b.insert_char('c');
+        assert_eq!(b.rope.to_string(), "cab");
+        assert!(b.undo());
+        assert_eq!(b.rope.to_string(), "ab");
+        assert!(b.undo());
+        assert_eq!(b.rope.to_string(), "");
+        assert!(b.redo());
+        assert_eq!(b.redo.len(), 1);
+        b.insert_char('z');
+        assert!(b.redo.is_empty(), "a new edit drops the redo steps");
+    }
+
+    #[test]
+    fn duplicate_line_in_middle_and_at_end() {
+        let mut b = buf("a\nb");
+        b.move_to((0, 0), false);
+        b.duplicate_line();
+        assert_eq!(b.rope.to_string(), "a\na\nb");
+        assert_eq!(b.cursor, (1, 0));
+
+        let mut b = buf("a\nb");
+        b.move_to((1, 1), false);
+        b.duplicate_line();
+        assert_eq!(b.rope.to_string(), "a\nb\nb");
+        assert_eq!(b.cursor, (2, 1));
+    }
+
+    #[test]
+    fn delete_line_in_middle_and_last() {
+        let mut b = buf("a\nb\nc");
+        b.move_to((1, 0), false);
+        b.delete_lines();
+        assert_eq!(b.rope.to_string(), "a\nc");
+        assert_eq!(b.cursor, (1, 0));
+
+        let mut b = buf("a\nb");
+        b.move_to((1, 0), false);
+        b.delete_lines();
+        assert_eq!(b.rope.to_string(), "a");
+        assert_eq!(b.cursor, (0, 0));
+
+        let mut b = buf("only");
+        b.delete_lines();
+        assert_eq!(b.rope.to_string(), "");
+    }
+
+    #[test]
+    fn toggle_comment_on_and_off_over_lines() {
+        let mut b = buf("a\n  b\n\nc");
+        b.move_to((0, 0), false);
+        b.move_to((3, 1), true);
+        b.toggle_comment();
+        assert_eq!(b.rope.to_string(), "// a\n//   b\n\n// c");
+        b.toggle_comment();
+        assert_eq!(b.rope.to_string(), "a\n  b\n\nc");
+    }
+
+    #[test]
+    fn toggle_comment_single_line_keeps_cursor_on_text() {
+        let mut b = buf("    x = 1");
+        b.move_to((0, 6), false);
+        b.toggle_comment();
+        assert_eq!(b.rope.to_string(), "    // x = 1");
+        assert_eq!(b.cursor, (0, 9));
+        b.toggle_comment();
+        assert_eq!(b.rope.to_string(), "    x = 1");
+        assert_eq!(b.cursor, (0, 6));
+    }
+
+    #[test]
+    fn word_moves_skip_punctuation_and_spaces() {
+        let mut b = buf("foo_bar baz.qux");
+        b.move_to((0, 15), false);
+        b.word_left(false);
+        assert_eq!(b.cursor, (0, 12));
+        b.word_left(false);
+        assert_eq!(b.cursor, (0, 11));
+        b.word_left(false);
+        assert_eq!(b.cursor, (0, 8));
+        b.move_to((0, 0), false);
+        b.word_right(false);
+        assert_eq!(b.cursor, (0, 7));
+        b.word_right(false);
+        assert_eq!(
+            b.cursor,
+            (0, 11),
+            "skips the space, stops at the end of baz"
+        );
+        b.word_right(true);
+        assert_eq!(
+            b.selected_text().as_deref(),
+            Some("."),
+            "punctuation is its own word"
+        );
+    }
+
+    #[test]
+    fn vertical_moves_keep_goal_column() {
+        let mut b = buf("long line\nab\nlonger line");
+        b.move_to((0, 8), false);
+        b.move_vertical(1, false);
+        assert_eq!(b.cursor, (1, 2));
+        b.move_vertical(1, false);
+        assert_eq!(b.cursor, (2, 8));
+    }
+
+    #[test]
+    fn home_is_smart_and_select_all_selects_everything() {
+        let mut b = buf("   let x");
+        b.move_to((0, 7), false);
+        b.home(false);
+        assert_eq!(b.cursor, (0, 3));
+        b.home(false);
+        assert_eq!(b.cursor, (0, 0));
+        b.select_all();
+        assert_eq!(b.selected_text().as_deref(), Some("   let x"));
+    }
+
+    #[test]
+    fn clipboard_copies_and_cuts_whole_line_without_selection() {
+        let mut b = buf("one\ntwo");
+        b.move_to((1, 1), false);
+        assert_eq!(b.copy_text(), "two\n");
+        let cut = b.cut_text();
+        assert_eq!(cut, "two\n");
+        assert_eq!(b.rope.to_string(), "one");
+
+        b.move_to((0, 0), false);
+        b.move_to((0, 2), true);
+        assert_eq!(b.copy_text(), "on");
+        b.insert_text("a\r\nb");
+        assert_eq!(b.rope.to_string(), "a\nbe");
+    }
+
+    #[test]
+    fn save_writes_file_and_reopen_reads_it_back() {
+        let file = TempFile::new("notes.txt");
+        let mut b = Buffer::from_text(Some(file.0.clone()), "");
+        b.insert_text("first\nsecond");
+        assert!(b.dirty);
+        b.save().expect("save");
+        assert!(!b.dirty);
+        assert_eq!(fs::read_to_string(&file.0).unwrap(), "first\nsecond");
+
+        let back = Buffer::open(&file.0).expect("reopen");
+        assert_eq!(back.rope.to_string(), "first\nsecond");
+        assert_eq!(back.name(), "notes.txt");
+        assert!(!back.dirty);
+    }
+
+    #[test]
+    fn open_refuses_non_utf8_and_untitled_cannot_save() {
+        let file = TempFile::new("binary.bin");
+        fs::write(&file.0, [0xff, 0xfe, 0x00, 0x80]).unwrap();
+        assert!(matches!(Buffer::open(&file.0), Err(OpenError::NotUtf8)));
+        let mut untitled = Buffer::untitled();
+        assert!(untitled.save().is_err());
+        assert_eq!(untitled.name(), "untitled");
+    }
+
+    #[test]
+    fn wide_chars_map_between_columns_and_cells() {
+        let b = buf("日本a\tx");
+        assert_eq!(b.display_col(0, 1), 2);
+        assert_eq!(b.display_col(0, 2), 4);
+        assert_eq!(b.display_col(0, 3), 5);
+        assert_eq!(b.display_col(0, 4), 9, "a tab is four cells");
+        assert_eq!(b.col_at_display(0, 0), 0);
+        assert_eq!(b.col_at_display(0, 3), 1, "cell 3 is inside 本");
+        assert_eq!(b.col_at_display(0, 4), 2);
+        assert_eq!(b.col_at_display(0, 99), 5, "past the end gives the length");
+    }
+
+    #[test]
+    fn ensure_visible_scrolls_both_ways() {
+        let mut b = buf(&(0..50).map(|i| format!("line {i}\n")).collect::<String>());
+        b.move_to((30, 0), false);
+        b.ensure_visible(10, 20);
+        assert_eq!(b.scroll.0, 21);
+        b.move_to((0, 0), false);
+        b.ensure_visible(10, 20);
+        assert_eq!(b.scroll, (0, 0));
+    }
+}
