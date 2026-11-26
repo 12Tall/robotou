@@ -8,6 +8,7 @@ pub mod db;
 pub mod demo;
 pub mod edits;
 pub mod export;
+pub mod pane;
 pub mod schema;
 pub mod sqlsplit;
 pub mod value;

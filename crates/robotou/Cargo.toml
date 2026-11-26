@@ -17,6 +17,7 @@ robotou-editor = { path = "../robotou-editor" }
 robotou-files = { path = "../robotou-files" }
 robotou-git = { path = "../robotou-git" }
 robotou-lsp = { path = "../robotou-lsp" }
+robotou-sql = { path = "../robotou-sql" }
 robotou-term = { path = "../robotou-term" }
 ignore.workspace = true
 regex.workspace = true
@@ -32,6 +33,7 @@ toml.workspace = true
 
 [dev-dependencies]
 insta.workspace = true
+rusqlite.workspace = true
 robotou-agent = { path = "../robotou-agent", features = ["testing"] }
 robotou-browser = { path = "../robotou-browser", features = ["testing"] }
 robotou-lsp = { path = "../robotou-lsp", features = ["testing"] }

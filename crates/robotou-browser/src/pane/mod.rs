@@ -538,7 +538,7 @@ impl BrowserPane {
     /// Copies the URL of the active tab to the system clipboard.
     fn copy_url(&self, ctx: &mut Ctx) {
         let url = self.current_url();
-        match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(url.clone())) {
+        match robotou_core::clipboard::set_text(&url) {
             Ok(()) => ctx.notify(format!("copied {url}")),
             Err(err) => ctx.notify(format!("clipboard unavailable ({err}): {url}")),
         }

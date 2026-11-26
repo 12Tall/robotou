@@ -14,3 +14,4 @@ directories.workspace = true
 nucleo-matcher.workspace = true
 thiserror.workspace = true
 unicode-width.workspace = true
+arboard.workspace = true

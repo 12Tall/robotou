@@ -304,7 +304,11 @@ impl App {
                     terminal: false,
                     agent: false,
                 };
-                let kind = PaneKind::Placeholder(tab.name.clone());
+                let kind = if tab.name == "sql" {
+                    PaneKind::Sql
+                } else {
+                    PaneKind::Placeholder(tab.name.clone())
+                };
                 panes.insert(id, make_pane(&kind, &Value::Null));
             }
         }
@@ -617,6 +621,7 @@ impl App {
                 PaneKind::Editor => "editor.insert_text",
                 PaneKind::Terminal => "term.paste",
                 PaneKind::Agent => "agent.paste",
+                PaneKind::Sql => "sql.paste",
                 _ => return,
             };
             pane.run_command(command, &[text.to_string()], &mut ctx);
@@ -901,6 +906,52 @@ impl App {
         Ok(())
     }
 
+    /// The SQL pane of the sql tab, if the tab has one.
+    pub(crate) fn sql_pane_id(&self) -> Option<PaneId> {
+        let tab = self.ws.tabs.iter().find(|tab| tab.name == "sql")?;
+        tab.layout.pane_ids().into_iter().find(|id| {
+            self.panes
+                .get(id)
+                .is_some_and(|p| p.kind() == PaneKind::Sql)
+        })
+    }
+
+    /// Runs a `sql.*` command on the SQL pane, whether or not its tab is shown. `/connect` and
+    /// `/demo` also show the sql tab, so that the new connection can be seen.
+    fn run_sql_command(&mut self, id: &str, args: Vec<String>) -> anyhow::Result<()> {
+        let Some(pane_id) = self.sql_pane_id() else {
+            bail!("there is no sql tab");
+        };
+        if matches!(id, "sql.connect" | "sql.demo") {
+            if !self.ws.select_tab_named("sql") {
+                bail!("there is no sql tab");
+            }
+            self.after_tab_change();
+            self.focus_pane(pane_id);
+        }
+        let mut ctx = Ctx::new();
+        let handled = self
+            .panes
+            .get_mut(&pane_id)
+            .is_some_and(|pane| pane.run_command(id, &args, &mut ctx));
+        self.process_requests(ctx.take_requests());
+        if !handled {
+            bail!("unknown command: {id}");
+        }
+        Ok(())
+    }
+
+    /// Open transactions of every SQL connection, sorted by connection name.
+    fn open_transactions(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .panes
+            .values()
+            .flat_map(|p| p.open_transactions())
+            .collect();
+        names.sort();
+        names
+    }
+
     /// Runs a `term.*` command on the terminal dock, whether or not it has focus. `/run` also
     /// shows and focuses the dock so the output can be seen.
     fn run_terminal_command(&mut self, id: &str, args: Vec<String>) -> anyhow::Result<()> {
@@ -1012,6 +1063,7 @@ impl App {
             id if id.starts_with("git.") => self.run_git_command(id, args)?,
             id if id.starts_with("agent.") => self.run_agent_command(id, args)?,
             id if id.starts_with("browser.") => self.run_browser_command(id, args)?,
+            id if id.starts_with("sql.") => self.run_sql_command(id, args)?,
             "goto.file" => self.open_goto(),
             "palette.open" => self.mode = Mode::Palette(PaletteState::default()),
             "cmdline.open" => self.mode = Mode::CmdLine(CmdLineState::default()),
@@ -1030,14 +1082,26 @@ impl App {
                 self.notify(format!("loaded session {name}"));
             }
             "app.quit" => {
+                let open = self.open_transactions();
                 let unsaved = self.unsaved_files();
-                if !unsaved.is_empty() && !self.quit_armed {
+                if !(open.is_empty() && unsaved.is_empty()) && !self.quit_armed {
                     self.quit_armed = true;
-                    self.notify(format!(
-                        "unsaved files: {} — quit again to confirm",
-                        unsaved.join(", ")
-                    ));
+                    if open.is_empty() {
+                        self.notify(format!(
+                            "unsaved files: {} — quit again to confirm",
+                            unsaved.join(", ")
+                        ));
+                    } else {
+                        self.notify(format!(
+                            "open transaction on {} — commit or roll back first, or quit again to roll back",
+                            open.join(", ")
+                        ));
+                    }
                     return Ok(());
+                }
+                if !open.is_empty() {
+                    // Quit again: the open transactions are rolled back before the workers stop.
+                    let _ = self.run_sql_command("sql.rollback_all", Vec::new());
                 }
                 if let Err(err) = self.save_now() {
                     self.notify(format!("save failed: {err}"));
@@ -1353,6 +1417,18 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("session.save", "Save session").slash("save"),
         CommandSpec::new("session.load", "Load session").slash("load"),
         CommandSpec::new("app.quit", "Quit").slash("quit"),
+        CommandSpec::new("sql.connect", "SQL: connect to a database").slash("connect"),
+        CommandSpec::new("sql.demo", "SQL: open the demo database").slash("demo"),
+        CommandSpec::new("sql.run_current", "SQL: run statement at cursor"),
+        CommandSpec::new("sql.run_all", "SQL: run all statements"),
+        CommandSpec::new("sql.commit", "SQL: commit transaction").slash("sql-commit"),
+        CommandSpec::new("sql.rollback", "SQL: roll back transaction").slash("sql-rollback"),
+        CommandSpec::new("sql.new_console", "SQL: new console"),
+        CommandSpec::new("sql.copy", "SQL: copy result (csv, json, md, sql)").slash("copy"),
+        CommandSpec::new("sql.history", "SQL: query history"),
+        CommandSpec::new("sql.toggle_log", "SQL: show or hide the statement log"),
+        CommandSpec::new("sql.refresh", "SQL: refresh the schema tree"),
+        CommandSpec::new("sql.switch_connection", "SQL: switch connection"),
         CommandSpec::new("keys.show", "Show all keys").slash("keys"),
         CommandSpec::new("git.commit", "Git commit").slash("commit"),
         CommandSpec::new("git.push", "Git push").slash("push"),

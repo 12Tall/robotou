@@ -12,6 +12,7 @@ use robotou_core::PaneKind;
 use robotou_editor::EditorPane;
 use robotou_files::FilesPane;
 use robotou_git::GitPane;
+use robotou_sql::pane::SqlPane;
 use robotou_term::TerminalPane;
 use serde_json::Value;
 
@@ -28,6 +29,7 @@ pub fn make_pane(kind: &PaneKind, state: &Value) -> Box<dyn robotou_core::Pane> 
         PaneKind::Terminal => return Box::new(TerminalPane::from_state(state)),
         PaneKind::Agent => return Box::new(AgentPane::from_state(state)),
         PaneKind::Browser => return Box::new(BrowserPane::from_state(state)),
+        PaneKind::Sql => return Box::new(SqlPane::from_state(state)),
         PaneKind::Problems => return Box::new(ProblemsPane::from_state(state)),
         PaneKind::Usages => return Box::new(UsagesPane::from_state(state)),
         PaneKind::Placeholder(name) if name == "keys" => ("keys".into(), saved_lines(state)),

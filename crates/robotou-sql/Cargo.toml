@@ -13,3 +13,7 @@ toml.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
 directories.workspace = true
+ratatui.workspace = true
+unicode-width.workspace = true
+robotou-core = { path = "../robotou-core" }
+robotou-editor = { path = "../robotou-editor" }

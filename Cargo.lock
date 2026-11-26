@@ -1920,7 +1920,9 @@ dependencies = [
  "robotou-files",
  "robotou-git",
  "robotou-lsp",
+ "robotou-sql",
  "robotou-term",
+ "rusqlite",
  "serde_json",
  "toml",
  "tracing",
@@ -1949,7 +1951,6 @@ name = "robotou-browser"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "arboard",
  "directories",
  "insta",
  "ratatui",
@@ -1967,6 +1968,7 @@ dependencies = [
 name = "robotou-core"
 version = "0.1.0"
 dependencies = [
+ "arboard",
  "directories",
  "nucleo-matcher",
  "ratatui",
@@ -2045,11 +2047,15 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "directories",
+ "ratatui",
+ "robotou-core",
+ "robotou-editor",
  "rusqlite",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "toml",
+ "unicode-width",
 ]
 
 [[package]]

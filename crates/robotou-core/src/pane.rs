@@ -36,6 +36,8 @@ pub enum PaneKind {
     Usages,
     /// Text-mode web browser with page tabs.
     Browser,
+    /// SQL pane: connections tree, query consoles, results.
+    Sql,
     /// Stand-in pane with a label.
     Placeholder(String),
 }
@@ -52,6 +54,7 @@ impl PaneKind {
             PaneKind::Problems => "problems",
             PaneKind::Usages => "usages",
             PaneKind::Browser => "browser",
+            PaneKind::Sql => "sql",
             PaneKind::Placeholder(name) => name,
         }
     }
@@ -392,6 +395,10 @@ pub trait Pane {
     }
     /// Names of unsaved buffers, checked before the app quits.
     fn unsaved_files(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// Names of the database connections with an open transaction, checked before the app quits.
+    fn open_transactions(&self) -> Vec<String> {
         Vec::new()
     }
     /// How many sub-tabs (open files) the pane has. The close key closes a sub-tab while there

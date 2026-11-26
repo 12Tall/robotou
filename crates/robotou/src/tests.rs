@@ -628,12 +628,14 @@ fn menu_context_keys_do_not_shadow_global_keys() {
     let terminal = robotou_term::TerminalPane::new_detached();
     let git = robotou_git::GitPane::new_detached();
     let browser = robotou_browser::BrowserPane::new();
+    let sql = robotou_sql::pane::SqlPane::new();
     for item in editor
         .menu()
         .into_iter()
         .chain(terminal.menu())
         .chain(git.menu())
         .chain(browser.menu())
+        .chain(sql.menu())
     {
         assert!(
             !global.contains(&item.key.as_str()),
@@ -1335,4 +1337,173 @@ fn ctrl_click_and_ctrl_enter_on_a_url_in_the_editor_open_it_in_the_browser() {
             .find(|pane| pane.kind() == PaneKind::Browser)
             .is_some_and(|pane| pane.sub_tab_count() == 3)
     });
+}
+
+// ---- SQL tab ----------------------------------------------------------------------------------
+
+/// A temp folder for the SQL pane's connections file and data, removed when dropped.
+struct SqlDir {
+    dir: PathBuf,
+}
+
+impl SqlDir {
+    fn new(tag: &str) -> SqlDir {
+        let n = FIXTURE_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir =
+            std::env::temp_dir().join(format!("robotou-app-sql-{tag}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).expect("temp dir");
+        SqlDir { dir }
+    }
+
+    fn paths(&self) -> robotou_sql::pane::Paths {
+        robotou_sql::pane::Paths {
+            connections: Some(self.dir.join("connections.toml")),
+            data_dir: Some(self.dir.join("data")),
+        }
+    }
+
+    fn database(&self, name: &str, script: &str) -> PathBuf {
+        let path = self.dir.join(name);
+        rusqlite::Connection::open(&path)
+            .and_then(|c| c.execute_batch(script))
+            .expect("temp database");
+        path
+    }
+}
+
+impl Drop for SqlDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// An app whose SQL pane reads and writes only the folders of `dirs`.
+fn app_with_sql(dirs: &SqlDir) -> App {
+    let mut app = App::new_default();
+    let id = app.sql_pane_id().expect("the sql tab has a pane");
+    let pane = robotou_sql::pane::SqlPane::new()
+        .with_paths(dirs.paths())
+        .with_clock(robotou_sql::pane::Clock::Fixed(45_296));
+    app.panes.insert(id, Box::new(pane));
+    app
+}
+
+/// Ticks the app until the SQL pane has no statement running (or after five seconds).
+fn pump_sql(app: &mut App) {
+    let id = app.sql_pane_id().expect("sql pane");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        app.tick();
+        let busy = app.panes.get(&id).is_some_and(|p| p.wants_esc());
+        if !busy || Instant::now() > deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Renders the app at `width` by `height` cells as text.
+fn screen_sized(app: &mut App, width: u16, height: u16) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test backend");
+    terminal.draw(|frame| ui::render(frame, app)).expect("draw");
+    format!("{}", terminal.backend())
+}
+
+#[test]
+fn sql_connect_offers_save_and_with_save_adds_the_file_to_connections_toml() {
+    let dirs = SqlDir::new("connect");
+    let db = dirs.database("sales.db", "CREATE TABLE t (x);");
+    let mut app = app_with_sql(&dirs);
+    app.execute("sql.connect", vec![db.to_string_lossy().into_owned()])
+        .unwrap();
+    assert_eq!(app.ws.active_tab().name, "sql");
+    assert_eq!(
+        status_text(&app),
+        Some("connected to sales · /connect --save keeps it")
+    );
+    assert!(!dirs.dir.join("connections.toml").exists());
+
+    app.execute(
+        "sql.connect",
+        vec![db.to_string_lossy().into_owned(), "--save".into()],
+    )
+    .unwrap();
+    assert_eq!(
+        status_text(&app),
+        Some("connected to sales, saved in connections.toml")
+    );
+    let file = robotou_sql::connections::load(&dirs.dir.join("connections.toml")).unwrap();
+    assert_eq!(file.databases.len(), 1);
+    assert_eq!(file.databases[0].name, "sales");
+}
+
+#[test]
+fn demo_command_creates_the_database_in_the_data_folder_from_another_tab() {
+    let dirs = SqlDir::new("demo");
+    let mut app = app_with_sql(&dirs);
+    app.execute("tab.goto", vec!["code".into()]).unwrap();
+    app.execute("sql.demo", Vec::new()).unwrap();
+    assert_eq!(app.ws.active_tab().name, "sql");
+    assert!(dirs.dir.join("data").join("robotou-demo.db").exists());
+    assert_eq!(status_text(&app), Some("demo database connected as demo"));
+}
+
+#[test]
+fn quit_with_an_open_transaction_asks_and_a_second_quit_rolls_back() {
+    let dirs = SqlDir::new("quit");
+    let db = dirs.database("app.db", "CREATE TABLE t (x);");
+    let mut app = app_with_sql(&dirs);
+    app.execute("sql.connect", vec![db.to_string_lossy().into_owned()])
+        .unwrap();
+    type_text(&mut app, "INSERT INTO t VALUES (1);");
+    press(&mut app, KeyCode::Enter, KeyModifiers::CONTROL);
+    pump_sql(&mut app);
+
+    press(&mut app, KeyCode::Char('q'), KeyModifiers::CONTROL);
+    assert!(!app.quit, "the first quit only warns");
+    assert_eq!(
+        status_text(&app),
+        Some("open transaction on app — commit or roll back first, or quit again to roll back")
+    );
+
+    press(&mut app, KeyCode::Char('q'), KeyModifiers::CONTROL);
+    assert!(app.quit);
+    let rows: i64 = rusqlite::Connection::open(&db)
+        .unwrap()
+        .query_row("SELECT count(*) FROM t", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 0, "rolled back");
+}
+
+#[test]
+fn a_key_between_the_two_quits_cancels_the_quit_guard() {
+    let dirs = SqlDir::new("cancel");
+    let db = dirs.database("app.db", "CREATE TABLE t (x);");
+    let mut app = app_with_sql(&dirs);
+    app.execute("sql.connect", vec![db.to_string_lossy().into_owned()])
+        .unwrap();
+    type_text(&mut app, "INSERT INTO t VALUES (1);");
+    press(&mut app, KeyCode::Enter, KeyModifiers::CONTROL);
+    pump_sql(&mut app);
+    press(&mut app, KeyCode::Char('q'), KeyModifiers::CONTROL);
+    press(&mut app, KeyCode::Char('a'), KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('q'), KeyModifiers::CONTROL);
+    assert!(!app.quit, "the guard was re-armed, not skipped");
+    assert!(matches!(app.mode, Mode::Normal));
+}
+
+#[test]
+fn sql_tab_with_the_demo_database_and_a_select_screen() {
+    let dirs = SqlDir::new("snapshot");
+    let mut app = app_with_sql(&dirs);
+    app.execute("sql.demo", Vec::new()).unwrap();
+    type_text(
+        &mut app,
+        "SELECT id, name, email FROM users ORDER BY id LIMIT 5;",
+    );
+    press(&mut app, KeyCode::Enter, KeyModifiers::CONTROL);
+    pump_sql(&mut app);
+    let text = screen_sized(&mut app, 120, 32);
+    insta::assert_snapshot!("sql_tab_demo_select", text);
 }
