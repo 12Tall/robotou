@@ -4,6 +4,7 @@
 
 pub mod chat;
 pub mod claude;
+pub mod diff;
 pub mod markdown;
 pub mod openai;
 pub mod pane;

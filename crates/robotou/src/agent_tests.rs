@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
-use robotou_agent::testing::{Fake, Reply};
-use robotou_agent::types::Block;
+use robotou_agent::testing::{turn, Fake, Reply};
+use robotou_agent::types::{Block, StopReason};
+use serde_json::{json, Value};
 
 use crate::app::{App, DockKind, Focus};
 use crate::tests::Fixture;
@@ -35,13 +36,14 @@ fn screen(app: &mut App) -> String {
     screen_of(app, 100, 30)
 }
 
-/// Ticks the app until the agent has no reply running, for up to ten seconds. The status line
-/// says `streaming` until the stream has ended and its turn is in the chat.
+/// Ticks the app until the agent has no reply running and no tool call waits, for up to ten
+/// seconds. The status line says `streaming` or `running tools` while that is the case.
 fn wait_idle(app: &mut App) {
     let start = Instant::now();
     loop {
         app.tick();
-        if !screen(app).contains("· streaming") {
+        let shown = screen(app);
+        if !shown.contains("· streaming") && !shown.contains("· running tools") {
             return;
         }
         assert!(
@@ -280,4 +282,327 @@ fn selection_mention_takes_the_text_selected_in_the_last_editor() {
     };
     assert!(block.contains("fn main() {}"), "{block}");
     assert!(screen(&mut app).contains("[@selection · 1 line]"));
+}
+
+/// Ticks the app until `text` is on screen, for up to ten seconds.
+fn wait_for_text(app: &mut App, text: &str) -> String {
+    let start = Instant::now();
+    loop {
+        app.tick();
+        let shown = screen(app);
+        if shown.contains(text) {
+            return shown;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "never shown: {text}\n{shown}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A reply that asks for the given tool calls, `(id, tool, input)`.
+fn tool_reply(calls: Vec<(&str, &str, Value)>) -> Reply {
+    let raw = Value::Array(
+        calls
+            .iter()
+            .map(|(id, name, input)| json!({"type": "tool_use", "id": id, "name": name, "input": input}))
+            .collect(),
+    );
+    let blocks = calls
+        .iter()
+        .map(|(id, name, input)| Block::ToolUse {
+            id: (*id).into(),
+            name: (*name).into(),
+            input: input.clone(),
+        })
+        .collect();
+    Reply::turn(turn(blocks, StopReason::ToolUse, Some(raw)))
+}
+
+/// The text of a tool result the model got in request `index`.
+fn result_text(fake: &Fake, index: usize) -> Vec<(bool, String)> {
+    fake.requests()[index]
+        .messages
+        .last()
+        .unwrap()
+        .blocks
+        .iter()
+        .filter_map(|b| match b {
+            Block::ToolResult {
+                content, is_error, ..
+            } => Some((*is_error, content.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn enter_on_an_edit_card_writes_the_file_through_the_editor_and_undo_reverts_it() {
+    let fixture = Fixture::new();
+    let fake = Fake::new();
+    let new_text = "fn main() {\n    println!(\"hi\");\n}\n";
+    fake.push(tool_reply(vec![(
+        "t1",
+        "edit_file",
+        json!({"path": "src/main.rs", "old_text": "fn main() {}", "new_text": "fn main() {\n    println!(\"hi\");\n}"}),
+    )]));
+    fake.push(Reply::text(&["done"]));
+    let mut app = agent_app(&fixture, &fake);
+    type_text(&mut app, "change main");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    let card = wait_for_text(&mut app, "[Approve all]");
+    assert!(
+        card.contains("-fn main() {}"),
+        "the diff shows the removed line:\n{card}"
+    );
+    assert!(card.contains("+    println!"), "and the added one:\n{card}");
+
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    wait_idle(&mut app);
+    let on_disk = std::fs::read_to_string(fixture.root().join("src").join("main.rs")).unwrap();
+    assert_eq!(on_disk, new_text);
+    let results = result_text(&fake, 1);
+    assert_eq!(results.len(), 1);
+    assert!(!results[0].0, "not an error");
+    assert!(
+        results[0].1.starts_with("edited src/main.rs"),
+        "{}",
+        results[0].1
+    );
+    assert!(
+        results[0].1.contains("println"),
+        "the snippet shows the change: {}",
+        results[0].1
+    );
+    let shown = screen(&mut app);
+    assert!(
+        shown.contains("✓ edit_file src/main.rs (approved)"),
+        "{shown}"
+    );
+
+    // One undo step in the editor puts the original text back on screen.
+    app.focus = Focus::Center;
+    assert!(
+        screen(&mut app).contains("println"),
+        "the editor shows the change"
+    );
+    app.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL));
+    let undone = screen(&mut app);
+    assert!(
+        !undone.contains("println"),
+        "one undo removes the whole change:\n{undone}"
+    );
+    assert!(undone.contains("fn main() {}"), "{undone}");
+}
+
+#[test]
+fn esc_on_an_edit_card_rejects_it_and_the_file_stays_as_it_was() {
+    let fixture = Fixture::new();
+    let fake = Fake::new();
+    fake.push(tool_reply(vec![(
+        "t1",
+        "edit_file",
+        json!({"path": "src/main.rs", "old_text": "fn main() {}", "new_text": "fn main() { 1; }"}),
+    )]));
+    fake.push(Reply::text(&["understood"]));
+    let mut app = agent_app(&fixture, &fake);
+    type_text(&mut app, "change main");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    wait_for_text(&mut app, "[Approve all]");
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    wait_idle(&mut app);
+    let on_disk = std::fs::read_to_string(fixture.root().join("src").join("main.rs")).unwrap();
+    assert_eq!(on_disk, "fn main() {}\n", "the file is unchanged");
+    let results = result_text(&fake, 1);
+    assert_eq!(
+        results,
+        vec![(true, "the user rejected this call".to_string())]
+    );
+    assert!(screen(&mut app).contains("✗ edit_file src/main.rs (rejected)"));
+}
+
+#[test]
+fn a_approves_the_tool_and_the_next_edit_runs_without_a_card() {
+    let fixture = Fixture::new();
+    let fake = Fake::new();
+    fake.push(tool_reply(vec![(
+        "t1",
+        "edit_file",
+        json!({"path": "src/main.rs", "old_text": "fn main() {}", "new_text": "fn main() { 1; }"}),
+    )]));
+    fake.push(tool_reply(vec![(
+        "t2",
+        "edit_file",
+        json!({"path": "README.md", "old_text": "# project", "new_text": "# robotou"}),
+    )]));
+    fake.push(Reply::text(&["both done"]));
+    let mut app = agent_app(&fixture, &fake);
+    type_text(&mut app, "two edits");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    wait_for_text(&mut app, "[Approve all]");
+    press(&mut app, KeyCode::Char('a'), KeyModifiers::NONE);
+    wait_idle(&mut app);
+    assert_eq!(
+        std::fs::read_to_string(fixture.root().join("src").join("main.rs")).unwrap(),
+        "fn main() { 1; }\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.root().join("README.md")).unwrap(),
+        "# robotou\n"
+    );
+    assert!(
+        !screen(&mut app).contains("[Approve all]"),
+        "no card is left open"
+    );
+    let log = agent_log(&mut app);
+    assert!(log.contains("approved-all"), "{log}");
+}
+
+/// Opens the action log of the agent's active chat (`/agent log`) and returns the screen.
+fn agent_log(app: &mut App) -> String {
+    app.run_cmdline("/agent log");
+    screen(app)
+}
+
+#[test]
+fn write_file_creates_a_new_file_through_the_editor() {
+    let fixture = Fixture::new();
+    let fake = Fake::new();
+    fake.push(tool_reply(vec![(
+        "t1",
+        "write_file",
+        json!({"path": "notes/todo.md", "content": "one\ntwo\n"}),
+    )]));
+    fake.push(Reply::text(&["written"]));
+    let mut app = agent_app(&fixture, &fake);
+    type_text(&mut app, "make notes");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    wait_for_text(&mut app, "[Approve all]");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    wait_idle(&mut app);
+    let path = fixture.root().join("notes").join("todo.md");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\ntwo\n");
+    assert_eq!(
+        result_text(&fake, 1),
+        vec![(false, "wrote 2 lines to notes/todo.md".to_string())]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn run_command_without_a_terminal_captures_output_and_the_exit_code() {
+    let fixture = Fixture::new();
+    let fake = Fake::new();
+    fake.push(tool_reply(vec![(
+        "t1",
+        "run_command",
+        json!({"command": "echo agent-says-hi; exit 2"}),
+    )]));
+    fake.push(Reply::text(&["ok"]));
+    let mut app = agent_app(&fixture, &fake);
+    type_text(&mut app, "run it");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    let card = wait_for_text(&mut app, "[Approve all]");
+    assert!(
+        card.contains("$ echo agent-says-hi; exit 2"),
+        "the exact command is shown:\n{card}"
+    );
+    assert!(card.contains("timeout 60s"), "{card}");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    wait_idle(&mut app);
+    let results = result_text(&fake, 1);
+    assert_eq!(results.len(), 1);
+    assert!(
+        results[0].1.starts_with("exit code 2\n"),
+        "{:?}",
+        results[0]
+    );
+    assert!(results[0].1.contains("agent-says-hi"), "{:?}", results[0]);
+}
+
+#[test]
+fn a_read_file_call_sees_unsaved_editor_text() {
+    let fixture = Fixture::new();
+    let fake = Fake::new();
+    fake.push(tool_reply(vec![(
+        "t1",
+        "read_file",
+        json!({"path": "src/main.rs"}),
+    )]));
+    fake.push(Reply::text(&["ok"]));
+    let mut app = agent_app(&fixture, &fake);
+    app.open_file(fixture.root().join("src").join("main.rs"));
+    app.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+    for c in " // unsaved".chars() {
+        app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    app.focus = Focus::Dock(DockKind::Agent);
+    type_text(&mut app, "read it");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    wait_idle(&mut app);
+    let results = result_text(&fake, 1);
+    assert!(results[0].1.contains("unsaved"), "{:?}", results[0]);
+    assert!(
+        results[0].1.starts_with("   1│ fn main() {}"),
+        "{:?}",
+        results[0]
+    );
+}
+
+#[test]
+fn invalid_arguments_and_paths_outside_the_project_are_refused() {
+    let fixture = Fixture::new();
+    let fake = Fake::new();
+    fake.push(tool_reply(vec![
+        (
+            "t1",
+            "write_file",
+            json!({"path": "../escape.txt", "content": "x"}),
+        ),
+        ("t2", "read_file", json!({"path": 5})),
+    ]));
+    fake.push(Reply::text(&["ok"]));
+    let mut app = agent_app(&fixture, &fake);
+    type_text(&mut app, "bad");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    // A write always asks first; the card already says why the path is refused.
+    let card = wait_for_text(&mut app, "[Approve all]");
+    assert!(card.contains("outside the proj"), "{card}");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    wait_idle(&mut app);
+    let results = result_text(&fake, 1);
+    assert!(results[0].0);
+    assert!(
+        results[0].1.contains("outside the project"),
+        "{:?}",
+        results[0]
+    );
+    assert!(results[1].0);
+    assert!(results[1].1.contains("input.path"), "{:?}", results[1]);
+    assert!(!fixture.root().parent().unwrap().join("escape.txt").exists());
+}
+
+#[test]
+fn agent_log_and_compare_run_from_the_command_line() {
+    let fixture = Fixture::new();
+    let fake = Fake::new();
+    fake.push(tool_reply(vec![("t1", "list_dir", json!({"path": "."}))]));
+    fake.push(Reply::text(&["ok"]));
+    let mut app = agent_app(&fixture, &fake);
+    type_text(&mut app, "list");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    wait_idle(&mut app);
+    app.run_cmdline("/agent log");
+    let shown = screen(&mut app);
+    assert!(
+        shown.contains("agent log"),
+        "the scratch buffer is open:\n{shown}"
+    );
+    assert!(shown.contains("list_dir"), "{shown}");
+    assert!(shown.contains("auto"), "{shown}");
+
+    app.run_cmdline("/compare explain main");
+    let (status, _) = app.status.clone().expect("a status line");
+    assert!(status.starts_with("compare: 5 chats"), "{status}");
 }

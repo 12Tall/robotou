@@ -1,0 +1,16 @@
+---
+source: crates/robotou-agent/src/agent_tests.rs
+expression: "screen(&mut pane, 60, 12)"
+---
+ edit ×
+◆ claude-opus-5-5 · med
+you › edit
+╭─ edit_file src/main.rs                                  ─╮
+│ @@ line 3 @@                                             │
+│  fn main() {                                             │
+│ -    old();                                              │
+│ +    new();                                              │
+│  }                                                       │
+│ [Approve] [Reject] [Approve all]   r: reason             │
+╰──────────────────────────────────────────────────────────╯
+› Message the agent…

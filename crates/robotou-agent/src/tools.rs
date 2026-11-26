@@ -1,9 +1,48 @@
 //! The tools the agent may call. The schemas and risk levels are defined here; the app executes
 //! them (it owns the files, editors, terminal, LSP and git).
 
+use std::path::Path;
+
 use serde_json::{json, Value};
 
 use crate::types::{Risk, ToolDef};
+
+/// Seconds a command runs when the call does not say.
+pub const DEFAULT_COMMAND_TIMEOUT_SECS: u64 = 60;
+/// The longest a command may be given.
+pub const MAX_COMMAND_TIMEOUT_SECS: u64 = 600;
+
+/// What the approval card of a `run_command` call shows: the exact command, the directory it runs
+/// in and the timeout.
+pub fn command_preview(root: &Path, input: &Value) -> Vec<String> {
+    let command = input.get("command").and_then(Value::as_str).unwrap_or("");
+    let secs = input
+        .get("timeout_secs")
+        .and_then(Value::as_u64)
+        .unwrap_or(DEFAULT_COMMAND_TIMEOUT_SECS)
+        .min(MAX_COMMAND_TIMEOUT_SECS);
+    vec![
+        format!("$ {command}"),
+        format!("in {}", root.display()),
+        format!("timeout {secs}s"),
+    ]
+}
+
+/// Characters of a tool result the model gets; the rest is cut with a note.
+pub const MAX_RESULT_CHARS: usize = 30_000;
+
+/// Cuts a tool result to [`MAX_RESULT_CHARS`] characters, saying how many were left out.
+pub fn truncate_result(text: &str) -> String {
+    let total = text.chars().count();
+    if total <= MAX_RESULT_CHARS {
+        return text.to_string();
+    }
+    let head: String = text.chars().take(MAX_RESULT_CHARS).collect();
+    format!(
+        "{head}\n… truncated, {} more chars",
+        total - MAX_RESULT_CHARS
+    )
+}
 
 /// Every tool, in the order the model is shown them.
 pub fn all() -> Vec<ToolDef> {
@@ -126,6 +165,16 @@ fn def(name: &str, description: &str, properties: Value, required: &[&str], risk
 mod tests {
     use super::*;
     use crate::schema::validate;
+
+    #[test]
+    fn long_results_are_cut_with_a_note() {
+        let short = "x".repeat(10);
+        assert_eq!(truncate_result(&short), short);
+        let long = "é".repeat(MAX_RESULT_CHARS + 7);
+        let cut = truncate_result(&long);
+        assert!(cut.ends_with("… truncated, 7 more chars"), "{cut}");
+        assert_eq!(cut.chars().filter(|c| *c == 'é').count(), MAX_RESULT_CHARS);
+    }
 
     fn find(name: &str) -> ToolDef {
         all()

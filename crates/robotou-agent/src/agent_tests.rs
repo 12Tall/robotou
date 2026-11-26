@@ -12,7 +12,7 @@ use ratatui::layout::Rect;
 use robotou_core::{Ctx, Pane, PaneEvent, Request};
 use serde_json::{json, Value};
 
-use crate::chat::{ChatState, ViewItem, MAX_AUTO_CONTINUATIONS, TOOLS_DISABLED};
+use crate::chat::{ChatState, ViewItem};
 use crate::pane::AgentPane;
 use crate::testing::{turn, Fake, Reply, Step};
 use crate::types::{Block, Role, StopReason, StreamEvent};
@@ -269,115 +269,6 @@ fn cancel_marks_the_reply_stopped_and_the_next_request_is_clean() {
         "no dangling tool_use is sent: {body}"
     );
     drop(gate_tx);
-}
-
-#[test]
-fn tool_use_continues_with_one_error_message_and_ends() {
-    let fake = Fake::new();
-    let raw = json!([
-        {"type": "text", "text": "let me check"},
-        {"type": "tool_use", "id": "t1", "name": "read_file", "input": {"path": "a"}},
-        {"type": "tool_use", "id": "t2", "name": "list_dir", "input": {"path": "."}}
-    ]);
-    fake.push(Reply {
-        steps: vec![Step::Emit(StreamEvent::TextDelta("let me check".into()))],
-        turn: turn(
-            vec![
-                Block::Text("let me check".into()),
-                Block::ToolUse {
-                    id: "t1".into(),
-                    name: "read_file".into(),
-                    input: json!({"path": "a"}),
-                },
-                Block::ToolUse {
-                    id: "t2".into(),
-                    name: "list_dir".into(),
-                    input: json!({"path": "."}),
-                },
-            ],
-            StopReason::ToolUse,
-            Some(raw.clone()),
-        ),
-    });
-    fake.push(Reply::text(&["done"]));
-    let mut pane = fake_pane(&fake);
-    send(&mut pane, "look");
-    wait_idle(&mut pane);
-
-    let requests = fake.requests();
-    assert_eq!(requests.len(), 2, "the loop continued once");
-    let sent = &requests[1].messages;
-    assert_eq!(sent.len(), 3);
-    assert_eq!(
-        sent[1].provider_raw,
-        Some(raw),
-        "the assistant turn is sent unchanged"
-    );
-    let results = &sent[2];
-    assert_eq!(results.role, Role::User);
-    assert_eq!(
-        results.blocks.len(),
-        2,
-        "every call answered in one user message"
-    );
-    for block in &results.blocks {
-        match block {
-            Block::ToolResult {
-                content, is_error, ..
-            } => {
-                assert_eq!(content, TOOLS_DISABLED);
-                assert!(*is_error);
-            }
-            other => panic!("expected a tool result, got {other:?}"),
-        }
-    }
-    assert_eq!(replies(&pane), ["let me check", "done"]);
-    let names: Vec<&str> = pane.chats()[0]
-        .view
-        .iter()
-        .filter_map(|i| match i {
-            ViewItem::Tool { name } => Some(name.as_str()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(names, ["read_file", "list_dir"]);
-}
-
-#[test]
-fn tool_rounds_stop_after_the_limit_without_a_dangling_call() {
-    let fake = Fake::new();
-    let tool_turn = || {
-        turn(
-            vec![
-                Block::Text("again".into()),
-                Block::ToolUse {
-                    id: "t".into(),
-                    name: "read_file".into(),
-                    input: json!({}),
-                },
-            ],
-            StopReason::ToolUse,
-            Some(json!([{"type": "tool_use", "id": "t", "name": "read_file", "input": {}}])),
-        )
-    };
-    for _ in 0..=MAX_AUTO_CONTINUATIONS {
-        fake.push(Reply::turn(tool_turn()));
-    }
-    let mut pane = fake_pane(&fake);
-    send(&mut pane, "loop");
-    wait_idle(&mut pane);
-
-    assert_eq!(
-        fake.requests().len(),
-        MAX_AUTO_CONTINUATIONS as usize + 1,
-        "one request per round, then the loop stops"
-    );
-    let chat = &pane.chats()[0];
-    let last = chat.messages.last().unwrap();
-    assert_eq!(last.role, Role::Assistant);
-    assert_eq!(last.provider_raw, None);
-    assert_eq!(last.blocks, vec![Block::Text("again".into())]);
-    assert!(has_notice(&pane, "more than 3 tool rounds"));
 }
 
 #[test]
@@ -837,4 +728,656 @@ fn esc_with_nothing_typed_is_not_the_panes_to_take() {
         !pane.wants_esc(),
         "Esc goes to the robotou menu when idle and empty"
     );
+}
+
+/// The chat id of the active chat.
+fn active_id(pane: &AgentPane) -> u64 {
+    pane.chats()[pane.active_index()].id
+}
+
+/// Ticks the pane with a context and returns the requests it made, until `done` holds.
+fn collect_until(
+    pane: &mut AgentPane,
+    what: &str,
+    done: impl Fn(&AgentPane) -> bool,
+) -> Vec<Request> {
+    let start = Instant::now();
+    let mut all = Vec::new();
+    loop {
+        let mut ctx = Ctx::new();
+        pane.tick_ctx(&mut ctx);
+        all.extend(ctx.take_requests());
+        if done(pane) {
+            return all;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "timed out: {what}"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// The app's part of a tool call: answers `call_id` of the chat `chat_id`.
+fn answer(pane: &mut AgentPane, chat_id: u64, call_id: &str, ok: bool, content: &str) {
+    pane.handle_event(
+        &PaneEvent::AgentToolResult {
+            chat_id,
+            call_id: call_id.to_string(),
+            ok,
+            content: content.to_string(),
+        },
+        &mut Ctx::new(),
+    );
+}
+
+/// Runs the tool requests among `requests` the way the app does, answering each with
+/// `answer_with(name, input)`. Returns how many there were.
+fn serve(
+    pane: &mut AgentPane,
+    requests: Vec<Request>,
+    answer_with: &mut impl FnMut(&str, &Value) -> (bool, String),
+) -> usize {
+    let mut served = 0;
+    for request in requests {
+        if let Request::AgentTool {
+            chat_id,
+            call_id,
+            name,
+            input,
+        } = request
+        {
+            let (ok, content) = answer_with(&name, &input);
+            answer(pane, chat_id, &call_id, ok, &content);
+            served += 1;
+        }
+    }
+    served
+}
+
+/// Answers every tool request of the pane with `answer_with(name, input)` until the chat is no
+/// longer busy: streams, calls and their results all happen in between.
+fn serve_tools(pane: &mut AgentPane, mut answer_with: impl FnMut(&str, &Value) -> (bool, String)) {
+    let start = Instant::now();
+    loop {
+        let mut ctx = Ctx::new();
+        pane.tick_ctx(&mut ctx);
+        let served = serve(pane, ctx.take_requests(), &mut answer_with);
+        let busy = pane.chats()[pane.active_index()].is_busy();
+        if !busy && served == 0 {
+            return;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "tools did not finish"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// The tool results of the user message at `index` of a request: `(id, content, is_error)`.
+fn results_of(message: &crate::types::Message) -> Vec<(String, String, bool)> {
+    message
+        .blocks
+        .iter()
+        .filter_map(|b| match b {
+            Block::ToolResult {
+                tool_use_id,
+                content,
+                is_error,
+            } => Some((tool_use_id.clone(), content.clone(), *is_error)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn tool_turn(calls: Vec<(&str, &str, Value)>) -> Reply {
+    let raw = Value::Array(
+        calls
+            .iter()
+            .map(|(id, name, input)| json!({"type": "tool_use", "id": id, "name": name, "input": input}))
+            .collect(),
+    );
+    let blocks = calls
+        .iter()
+        .map(|(id, name, input)| Block::ToolUse {
+            id: (*id).into(),
+            name: (*name).into(),
+            input: input.clone(),
+        })
+        .collect();
+    Reply::turn(turn(blocks, StopReason::ToolUse, Some(raw)))
+}
+
+#[test]
+fn read_only_tool_results_go_back_in_one_user_message_in_order() {
+    let fake = Fake::new();
+    let raw = json!([
+        {"type": "text", "text": "let me check"},
+        {"type": "tool_use", "id": "t1", "name": "read_file", "input": {"path": "a"}},
+        {"type": "tool_use", "id": "t2", "name": "list_dir", "input": {"path": "."}}
+    ]);
+    fake.push(Reply {
+        steps: vec![Step::Emit(StreamEvent::TextDelta("let me check".into()))],
+        turn: turn(
+            vec![
+                Block::Text("let me check".into()),
+                Block::ToolUse {
+                    id: "t1".into(),
+                    name: "read_file".into(),
+                    input: json!({"path": "a"}),
+                },
+                Block::ToolUse {
+                    id: "t2".into(),
+                    name: "list_dir".into(),
+                    input: json!({"path": "."}),
+                },
+            ],
+            StopReason::ToolUse,
+            Some(raw.clone()),
+        ),
+    });
+    fake.push(Reply::text(&["done"]));
+    let mut pane = fake_pane(&fake);
+    send(&mut pane, "look");
+    // Answer the second call first: the results still go back in call order.
+    let requests = collect_until(&mut pane, "both calls", |p| {
+        p.chats()[0].run.calls.len() == 2
+    });
+    let names: Vec<&str> = requests
+        .iter()
+        .filter_map(|r| match r {
+            Request::AgentTool { name, .. } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        names,
+        ["read_file", "list_dir"],
+        "read-only calls run at once"
+    );
+    let id = active_id(&pane);
+    answer(&mut pane, id, "t2", true, "a/\nb.rs");
+    assert_eq!(fake.requests().len(), 1, "one call is still open");
+    answer(&mut pane, id, "t1", true, "fn main() {}");
+    wait_idle(&mut pane);
+
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 2, "the loop continued once");
+    let sent = &requests[1].messages;
+    assert_eq!(sent.len(), 3);
+    assert_eq!(
+        sent[1].provider_raw,
+        Some(raw),
+        "the assistant turn is sent unchanged"
+    );
+    assert_eq!(sent[2].role, Role::User);
+    assert_eq!(
+        results_of(&sent[2]),
+        vec![
+            ("t1".to_string(), "fn main() {}".to_string(), false),
+            ("t2".to_string(), "a/\nb.rs".to_string(), false),
+        ],
+        "every call answered in one user message, in order"
+    );
+    assert_eq!(replies(&pane), ["let me check", "done"]);
+    let tools: Vec<String> = pane.chats()[0]
+        .view
+        .iter()
+        .filter_map(|i| match i {
+            ViewItem::Tool { label, .. } => Some(label.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tools, ["read_file a", "list_dir ."]);
+    assert_eq!(pane.chats()[0].log.len(), 2, "both calls are logged");
+}
+
+#[test]
+fn error_results_are_marked_as_errors() {
+    let fake = Fake::new();
+    fake.push(tool_turn(vec![(
+        "t1",
+        "read_file",
+        json!({"path": "nope"}),
+    )]));
+    fake.push(Reply::text(&["ok"]));
+    let mut pane = fake_pane(&fake);
+    send(&mut pane, "read it");
+    serve_tools(&mut pane, |_, _| {
+        (false, "cannot read nope: not found".into())
+    });
+    let sent = &fake.requests()[1].messages;
+    let results = results_of(&sent[2]);
+    assert!(results[0].2, "is_error is set");
+    assert_eq!(results[0].1, "cannot read nope: not found");
+}
+
+#[test]
+fn invalid_json_and_schema_mismatch_are_errors_and_never_run() {
+    let fake = Fake::new();
+    fake.push(tool_turn(vec![
+        ("t1", "read_file", Value::Null),
+        ("t2", "read_file", json!({"path": 7})),
+        ("t3", "read_file", json!({"path": "a.rs"})),
+    ]));
+    fake.push(Reply::text(&["ok"]));
+    let mut pane = fake_pane(&fake);
+    send(&mut pane, "go");
+    let mut ran = Vec::new();
+    serve_tools(&mut pane, |name, input| {
+        ran.push(input.clone());
+        (true, format!("{name} ran"))
+    });
+    assert_eq!(
+        ran,
+        vec![json!({"path": "a.rs"})],
+        "only the valid call runs"
+    );
+    let results = results_of(&fake.requests()[1].messages[2]);
+    assert_eq!(results.len(), 3, "every call got a result");
+    assert_eq!(
+        results[0],
+        ("t1".into(), crate::chat::INVALID_JSON.into(), true)
+    );
+    assert!(results[1].1.contains("input.path"), "{:?}", results[1]);
+    assert!(results[1].2);
+    assert_eq!(results[2].1, "read_file ran");
+    assert!(!results[2].2);
+    assert_eq!(pane.chats()[0].log.len(), 3);
+}
+
+#[test]
+fn a_refusal_or_cut_off_turn_with_tool_calls_runs_nothing() {
+    let fake = Fake::new();
+    fake.push(Reply::turn(turn(
+        vec![
+            Block::Text("I will delete it".into()),
+            Block::ToolUse {
+                id: "t1".into(),
+                name: "run_command".into(),
+                input: json!({"command": "rm -rf ."}),
+            },
+        ],
+        StopReason::Refusal {
+            category: None,
+            explanation: None,
+        },
+        None,
+    )));
+    fake.push(Reply::turn(turn(
+        vec![Block::ToolUse {
+            id: "t2".into(),
+            name: "read_file".into(),
+            input: json!({"path": "a"}),
+        }],
+        StopReason::MaxTokens,
+        None,
+    )));
+    let mut pane = fake_pane(&fake);
+    send(&mut pane, "bad");
+    let requests = collect_until(&mut pane, "refusal", idle);
+    assert!(
+        requests
+            .iter()
+            .all(|r| !matches!(r, Request::AgentTool { .. } | Request::AgentPreview { .. })),
+        "{requests:?}"
+    );
+    assert!(pane.chats()[0].run.calls.is_empty());
+    send(&mut pane, "long");
+    let requests = collect_until(&mut pane, "cut off", idle);
+    assert!(requests
+        .iter()
+        .all(|r| !matches!(r, Request::AgentTool { .. })));
+    assert!(has_notice(&pane, "reply cut off"));
+}
+
+#[test]
+fn the_round_cap_is_configurable_and_stops_with_a_note() {
+    let fake = Fake::new();
+    for _ in 0..4 {
+        fake.push(tool_turn(vec![("t", "read_file", json!({"path": "a"}))]));
+    }
+    let mut pane = fake_pane(&fake);
+    pane.configure("[agent]\nmax_tool_rounds = 3\n", std::path::Path::new("/w"))
+        .unwrap();
+    send(&mut pane, "loop");
+    serve_tools(&mut pane, |_, _| (true, "x".into()));
+    assert_eq!(fake.requests().len(), 4, "three rounds, then the stop");
+    let last = pane.chats()[0].messages.last().unwrap();
+    assert_eq!(last.provider_raw, None);
+    assert!(has_notice(&pane, "more than 3 tool rounds"));
+    assert!(pane
+        .configure("[agent]\nmax_tool_rounds = 0\n", std::path::Path::new("/w"))
+        .is_err());
+}
+
+#[test]
+fn a_long_result_reaches_the_model_cut_with_a_note() {
+    let fake = Fake::new();
+    fake.push(tool_turn(vec![("t1", "read_file", json!({"path": "big"}))]));
+    fake.push(Reply::text(&["ok"]));
+    let mut pane = fake_pane(&fake);
+    send(&mut pane, "big");
+    serve_tools(&mut pane, |_, _| (true, "x".repeat(31_000)));
+    let content = &results_of(&fake.requests()[1].messages[2])[0].1;
+    assert!(
+        content.ends_with("… truncated, 1000 more chars"),
+        "{}",
+        &content[content.len() - 60..]
+    );
+}
+
+#[test]
+fn consecutive_user_messages_are_merged_in_the_request() {
+    let fake = Fake::new();
+    let (gate_tx, gate_rx) = channel::<()>();
+    fake.push(Reply {
+        steps: vec![
+            Step::Emit(StreamEvent::ThinkingDelta("hmm".into())),
+            Step::Wait(gate_rx),
+        ],
+        turn: turn(
+            vec![Block::Thinking {
+                text: "hmm".into(),
+                raw: json!({"type": "thinking", "thinking": "hmm", "signature": "s"}),
+            }],
+            StopReason::EndTurn,
+            None,
+        ),
+    });
+    fake.push(Reply::text(&["ok"]));
+    let mut pane = fake_pane(&fake);
+    send(&mut pane, "first");
+    wait_until(&mut pane, "thinking", |p| p.chats()[0].run.thinking);
+    press(&mut pane, KeyCode::Esc, KeyModifiers::NONE);
+    wait_idle(&mut pane);
+    drop(gate_tx);
+    send(&mut pane, "second");
+    wait_idle(&mut pane);
+    let sent = &fake.requests()[1].messages;
+    assert_eq!(sent.len(), 1, "the two user messages are one: {sent:?}");
+    assert_eq!(sent[0].blocks.len(), 2);
+}
+
+#[test]
+fn a_write_call_waits_for_enter_and_the_preview_fills_its_card() {
+    let fake = Fake::new();
+    fake.push(tool_turn(vec![(
+        "t1",
+        "edit_file",
+        json!({"path": "a.rs", "old_text": "x", "new_text": "y"}),
+    )]));
+    fake.push(Reply::text(&["done"]));
+    let mut pane = fake_pane(&fake);
+    send(&mut pane, "edit");
+    let requests = collect_until(&mut pane, "the card", |p| p.chats()[0].awaiting().is_some());
+    let id = active_id(&pane);
+    assert!(
+        requests
+            .iter()
+            .any(|r| matches!(r, Request::AgentPreview { name, .. } if name == "edit_file")),
+        "the app is asked for the preview: {requests:?}"
+    );
+    assert!(
+        !requests
+            .iter()
+            .any(|r| matches!(r, Request::AgentTool { .. })),
+        "nothing runs yet"
+    );
+    assert!(pane.wants_esc(), "a card takes Esc");
+    let mut ctx = Ctx::new();
+    pane.handle_event(
+        &PaneEvent::AgentPreview {
+            chat_id: id,
+            call_id: "t1".into(),
+            lines: vec!["@@ line 1 @@".into(), "-x".into(), "+y".into()],
+        },
+        &mut ctx,
+    );
+    let shown = screen(&mut pane, 60, 14);
+    assert!(
+        shown.contains("╭─ edit_file a.rs"),
+        "the card is drawn:\n{shown}"
+    );
+    assert!(shown.contains("-x") && shown.contains("+y"), "{shown}");
+    assert!(
+        shown.contains("[Approve]")
+            && shown.contains("[Reject]")
+            && shown.contains("[Approve all]")
+    );
+
+    let mut ctx = press(&mut pane, KeyCode::Enter, KeyModifiers::NONE);
+    let requests = ctx.take_requests();
+    assert!(
+        requests
+            .iter()
+            .any(|r| matches!(r, Request::AgentTool { call_id, .. } if call_id == "t1")),
+        "Enter approves and asks the app to run it: {requests:?}"
+    );
+    assert!(screen(&mut pane, 60, 14).contains("✓ edit_file a.rs (approved)"));
+}
+
+#[test]
+fn esc_rejects_the_card_and_the_model_gets_an_error() {
+    let fake = Fake::new();
+    fake.push(tool_turn(vec![(
+        "t1",
+        "write_file",
+        json!({"path": "a.rs", "content": "x"}),
+    )]));
+    fake.push(Reply::text(&["ok, I will not"]));
+    let mut pane = fake_pane(&fake);
+    send(&mut pane, "write");
+    collect_until(&mut pane, "card", |p| p.chats()[0].awaiting().is_some());
+    let ctx = press(&mut pane, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(
+        ctx.is_empty(),
+        "Esc rejects the card, it does not reach the menu"
+    );
+    wait_idle(&mut pane);
+    let results = results_of(&fake.requests()[1].messages[2]);
+    assert_eq!(
+        results,
+        vec![("t1".into(), "the user rejected this call".into(), true)]
+    );
+    assert!(screen(&mut pane, 60, 14).contains("✗ write_file a.rs (rejected)"));
+    assert_eq!(pane.chats()[0].log.last().unwrap().decision, "rejected");
+}
+
+#[test]
+fn r_takes_a_reason_that_enter_sends_with_the_rejection() {
+    let fake = Fake::new();
+    fake.push(tool_turn(vec![(
+        "t1",
+        "run_command",
+        json!({"command": "cargo test"}),
+    )]));
+    fake.push(Reply::text(&["ok"]));
+    let mut pane = fake_pane(&fake);
+    send(&mut pane, "test");
+    collect_until(&mut pane, "card", |p| p.chats()[0].awaiting().is_some());
+    press(&mut pane, KeyCode::Char('r'), KeyModifiers::NONE);
+    type_text(&mut pane, "run only the parser tests");
+    press(&mut pane, KeyCode::Enter, KeyModifiers::NONE);
+    wait_idle(&mut pane);
+    let results = results_of(&fake.requests()[1].messages[2]);
+    assert_eq!(
+        results[0].1,
+        "the user rejected this call: run only the parser tests"
+    );
+    assert!(results[0].2);
+}
+
+#[test]
+fn a_approves_the_tool_for_the_chat_and_later_calls_skip_the_card() {
+    let fake = Fake::new();
+    fake.push(tool_turn(vec![(
+        "t1",
+        "edit_file",
+        json!({"path": "a.rs", "old_text": "x", "new_text": "y"}),
+    )]));
+    fake.push(tool_turn(vec![(
+        "t2",
+        "edit_file",
+        json!({"path": "b.rs", "old_text": "x", "new_text": "y"}),
+    )]));
+    fake.push(Reply::text(&["done"]));
+    let mut pane = fake_pane(&fake);
+    send(&mut pane, "two edits");
+    collect_until(&mut pane, "card", |p| p.chats()[0].awaiting().is_some());
+    let mut ctx = press(&mut pane, KeyCode::Char('a'), KeyModifiers::NONE);
+    let mut served = Vec::new();
+    let mut answer_with = |name: &str, input: &Value| {
+        served.push(format!("{name} {}", input["path"]));
+        (true, "ok".to_string())
+    };
+    serve(&mut pane, ctx.take_requests(), &mut answer_with);
+    serve_tools(&mut pane, &mut answer_with);
+    assert_eq!(served, [r#"edit_file "a.rs""#, r#"edit_file "b.rs""#]);
+    assert!(pane.chats()[0].approve_all.contains("edit_file"));
+    let shown = screen(&mut pane, 60, 20);
+    assert!(shown.contains("(approved all)"), "{shown}");
+}
+
+#[test]
+fn clicking_the_reject_button_rejects_the_call() {
+    let fake = Fake::new();
+    fake.push(tool_turn(vec![(
+        "t1",
+        "write_file",
+        json!({"path": "a.rs", "content": "x"}),
+    )]));
+    fake.push(Reply::text(&["ok"]));
+    let mut pane = fake_pane(&fake);
+    send(&mut pane, "write");
+    collect_until(&mut pane, "card", |p| p.chats()[0].awaiting().is_some());
+    let shown = screen(&mut pane, 60, 14);
+    let (row, column) = shown
+        .lines()
+        .enumerate()
+        .find_map(|(y, line)| line.find("[Reject]").map(|x| (y as u16, x as u16 + 1)))
+        .expect("the Reject button is drawn");
+    let click = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+    pane.handle_mouse(click, &mut Ctx::new());
+    wait_idle(&mut pane);
+    assert!(results_of(&fake.requests()[1].messages[2])[0].2);
+}
+
+#[test]
+fn agent_log_opens_the_decisions_of_the_chat() {
+    let fake = Fake::new();
+    fake.push(tool_turn(vec![(
+        "t1",
+        "read_file",
+        json!({"path": "a.rs"}),
+    )]));
+    fake.push(Reply::text(&["ok"]));
+    let mut pane = fake_pane(&fake);
+    send(&mut pane, "look");
+    serve_tools(&mut pane, |_, _| (true, "fn main() {}".into()));
+    let mut ctx = Ctx::new();
+    assert!(pane.run_command("agent.log", &[], &mut ctx));
+    let requests = ctx.take_requests();
+    let text = requests
+        .iter()
+        .find_map(|r| match r {
+            Request::OpenScratch { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .expect("a scratch buffer");
+    assert!(text.contains("read_file"), "{text}");
+    assert!(
+        text.contains("auto") && text.contains("fn main() {}"),
+        "{text}"
+    );
+}
+
+#[test]
+fn compare_opens_a_chat_for_each_buildable_provider() {
+    let fake = Fake::new();
+    let mut pane = AgentPane::with_factory(fake.factory(&["openai"]));
+    let mut ctx = Ctx::new();
+    assert!(pane.run_command(
+        "agent.compare",
+        &["explain".into(), "this".into()],
+        &mut ctx
+    ));
+    let notes = ctx.take_requests();
+    let message = match &notes[0] {
+        Request::Notify(m) => m.clone(),
+        other => panic!("expected a status line, got {other:?}"),
+    };
+    assert!(message.contains("skipped: openai"), "{message}");
+    let providers: Vec<&str> = pane.chats().iter().map(|c| c.provider.as_str()).collect();
+    assert_eq!(
+        providers,
+        ["claude", "claude", "ollama", "gemini", "openrouter"]
+    );
+    assert!(!providers.contains(&"openai"));
+    assert!(pane.chats()[1..].iter().all(|c| c
+        .view
+        .iter()
+        .any(|i| matches!(i, ViewItem::User { text, .. } if text == "explain this"))));
+    let mut ctx = Ctx::new();
+    assert!(pane.run_command("agent.compare", &[], &mut ctx));
+    assert!(matches!(ctx.take_requests()[0], Request::Notify(ref m) if m.contains("usage")));
+}
+
+#[test]
+fn the_model_row_is_compact_in_a_narrow_dock() {
+    let fake = Fake::new();
+    let mut pane = fake_pane(&fake);
+    let shown = screen(&mut pane, 30, 4);
+    let row = shown.lines().nth(1).unwrap();
+    assert!(row.starts_with("◆ claude-opus-5-5 · med"), "{row}");
+    insta::assert_snapshot!(screen(&mut pane, 30, 4));
+}
+
+#[test]
+fn the_approval_card_snapshot() {
+    let fake = Fake::new();
+    fake.push(tool_turn(vec![(
+        "t1",
+        "edit_file",
+        json!({"path": "src/main.rs", "old_text": "old", "new_text": "new"}),
+    )]));
+    let mut pane = fake_pane(&fake);
+    send(&mut pane, "edit");
+    collect_until(&mut pane, "card", |p| p.chats()[0].awaiting().is_some());
+    let mut ctx = Ctx::new();
+    pane.handle_event(
+        &PaneEvent::AgentPreview {
+            chat_id: active_id(&pane),
+            call_id: "t1".into(),
+            lines: vec![
+                "@@ line 3 @@".into(),
+                " fn main() {".into(),
+                "-    old();".into(),
+                "+    new();".into(),
+                " }".into(),
+            ],
+        },
+        &mut ctx,
+    );
+    insta::assert_snapshot!(screen(&mut pane, 60, 12));
+}
+
+#[test]
+fn the_action_log_is_saved_with_the_chat() {
+    let fake = Fake::new();
+    fake.push(tool_turn(vec![("t1", "list_dir", json!({"path": "."}))]));
+    fake.push(Reply::text(&["ok"]));
+    let mut pane = fake_pane(&fake);
+    send(&mut pane, "dir");
+    serve_tools(&mut pane, |_, _| (true, "a/".into()));
+    let saved = pane.save_state();
+    let back = AgentPane::restore(&saved, fake.factory(&[]));
+    assert_eq!(back.chats()[0].log, pane.chats()[0].log);
+    assert_eq!(back.chats()[0].log[0].tool, "list_dir");
 }

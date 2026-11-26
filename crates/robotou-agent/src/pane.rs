@@ -22,8 +22,12 @@ use robotou_core::{Ctx, Handled, MenuItem, Pane, PaneEvent, PaneKind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::chat::{trim_history, Chat, ChatState, Event, ViewItem, SAVED_VIEW};
+use crate::chat::{
+    merged_for_request, trim_history, CardState, Chat, ChatState, Event, LogEntry, ViewItem,
+    DEFAULT_MAX_TOOL_ROUNDS, SAVED_VIEW,
+};
 use crate::provider::{build, configured, presets, Provider, ProviderConfig};
+use crate::tools;
 use crate::types::{ChatRequest, Message, StreamEvent, DEFAULT_MAX_TOKENS};
 
 /// Builds the provider for a configured provider. The default looks keys up in the environment.
@@ -54,6 +58,25 @@ struct SavedChat {
     effort: Option<String>,
     messages: Vec<Message>,
     view: Vec<ViewItem>,
+    #[serde(default)]
+    log: Vec<LogEntry>,
+}
+
+/// A clickable button of an approval card, in pane-relative cells.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Hit {
+    x0: u16,
+    x1: u16,
+    row: u16,
+    action: CardAction,
+}
+
+/// What a card button does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CardAction {
+    Approve(String),
+    ApproveAll(String),
+    Reject(String),
 }
 
 /// The agent pane.
@@ -77,6 +100,12 @@ pub struct AgentPane {
     view_height: usize,
     /// Most lines the active view can scroll up, at the last render.
     max_scroll: usize,
+    /// The last chat id handed out.
+    next_chat_id: u64,
+    /// Tool rounds one user message may take (`[agent] max_tool_rounds`).
+    max_tool_rounds: u32,
+    /// Buttons of the approval cards on screen, at the last render.
+    hits: Vec<Hit>,
 }
 
 impl AgentPane {
@@ -100,6 +129,12 @@ impl AgentPane {
         pane
     }
 
+    /// Gives a chat the next chat id.
+    fn alloc_id(&mut self) -> u64 {
+        self.next_chat_id += 1;
+        self.next_chat_id
+    }
+
     /// A pane rebuilt from `state` whose providers are built by `factory`.
     pub fn restore(state: &Value, factory: Factory) -> Self {
         let saved: SavedState = serde_json::from_value(state.clone()).unwrap_or_default();
@@ -111,8 +146,10 @@ impl AgentPane {
         let mut pane = Self::empty(factory, root);
         for chat in saved.chats {
             let mut restored = Chat::new(chat.title, chat.provider, chat.model, chat.effort);
+            restored.id = pane.alloc_id();
             restored.messages = chat.messages;
-            restored.view = chat.view;
+            restored.view = settled(chat.view);
+            restored.log = chat.log;
             pane.chats.push(restored);
         }
         if pane.chats.is_empty() {
@@ -139,6 +176,9 @@ impl AgentPane {
             strip_shown: None,
             view_height: 1,
             max_scroll: 0,
+            next_chat_id: 0,
+            max_tool_rounds: DEFAULT_MAX_TOOL_ROUNDS,
+            hits: Vec::new(),
         }
     }
 
@@ -163,9 +203,18 @@ impl AgentPane {
             return Err(format!("[agent] provider '{provider}' is not configured"));
         }
         validate_effort(&effort)?;
+        let max_tool_rounds = match agent.and_then(|a| a.get("max_tool_rounds")) {
+            None => DEFAULT_MAX_TOOL_ROUNDS,
+            Some(value) => value
+                .as_integer()
+                .filter(|n| (1..=100).contains(n))
+                .map(|n| n as u32)
+                .ok_or("[agent] max_tool_rounds must be a whole number from 1 to 100")?,
+        };
         self.providers = providers;
         self.default_provider = provider;
         self.default_effort = Some(effort);
+        self.max_tool_rounds = max_tool_rounds;
         self.root = root.to_path_buf();
         self.refresh_keys();
         Ok(())
@@ -208,22 +257,30 @@ impl AgentPane {
 
     /// Adds a chat with `provider` (the default when `None`) and makes it active.
     pub fn new_chat(&mut self, provider: Option<&str>) -> Result<(), String> {
+        let index = self.push_chat(provider)?;
+        self.active = index;
+        self.strip_shown = None;
+        Ok(())
+    }
+
+    /// Adds a chat with `provider` (the default when `None`) without activating it. Returns its
+    /// index.
+    fn push_chat(&mut self, provider: Option<&str>) -> Result<usize, String> {
         let name = provider.unwrap_or(&self.default_provider).to_string();
         let cfg = self
             .providers
             .iter()
             .find(|p| p.name == name)
             .ok_or_else(|| format!("no provider named {name}; known: {}", self.provider_names()))?;
-        let chat = Chat::new(
+        let mut chat = Chat::new(
             format!("chat {}", self.chats.len() + 1),
             cfg.name.clone(),
             cfg.model.clone(),
             self.default_effort.clone(),
         );
+        chat.id = self.alloc_id();
         self.chats.push(chat);
-        self.active = self.chats.len() - 1;
-        self.strip_shown = None;
-        Ok(())
+        Ok(self.chats.len() - 1)
     }
 
     fn provider_names(&self) -> String {
@@ -310,7 +367,12 @@ impl AgentPane {
         format!(
             "You are the agent of robotou, a terminal workspace for coding with an editor, a \
              terminal, git and this chat pane.\nProject root: {}\nOperating system: {}.\nAnswer \
-             concisely. Tools cannot be run yet, so work from the text the user gives you.",
+             concisely.\n\nTools: read_file, list_dir, search_text, get_diagnostics, git_status \
+             and git_diff read the project; open_in_editor shows a file to the user; write_file \
+             and edit_file change files and run_command runs a command in a terminal. Changes and \
+             commands need the user's approval: a rejected call comes back as an error, so adapt. \
+             Paths are relative to the project root. Prefer edit_file over write_file for existing \
+             files.",
             self.root.display(),
             std::env::consts::OS
         )
@@ -330,8 +392,8 @@ impl AgentPane {
         let request = ChatRequest {
             model: chat.model.clone(),
             system: self.system_prompt(),
-            messages: chat.messages.clone(),
-            tools: Vec::new(),
+            messages: merged_for_request(&chat.messages),
+            tools: tools::all(),
             effort: chat.effort.clone(),
             max_tokens: DEFAULT_MAX_TOKENS,
         };
@@ -353,18 +415,183 @@ impl AgentPane {
         Ok(())
     }
 
-    /// Handles the end of a stream and starts the next one when the model asked for tools.
-    fn finish(&mut self, index: usize, result: Result<crate::types::Turn, String>) {
-        if self.chats[index].on_done(result) {
-            if let Err(error) = self.launch(index) {
-                self.chats[index].rollback(error);
+    /// Handles the end of a stream. When the model asked for tools, its calls are dispatched.
+    fn finish(&mut self, index: usize, result: Result<crate::types::Turn, String>, ctx: &mut Ctx) {
+        if self.chats[index].on_done(result, self.max_tool_rounds) {
+            self.dispatch(index, ctx);
+        }
+    }
+
+    /// Hands the calls of a chat that have not been sent yet to the app: calls the user allowed
+    /// run now, calls that need a card ask for their preview. A round with every call answered
+    /// (refused or invalid calls) is sent on at once.
+    fn dispatch(&mut self, index: usize, ctx: &mut Ctx) {
+        let chat_id = self.chats[index].id;
+        let root = self.root.clone();
+        let mut card_lines: Vec<(String, Vec<String>)> = Vec::new();
+        {
+            let chat = &mut self.chats[index];
+            for call in chat.run.calls.iter_mut().filter(|c| c.result.is_none()) {
+                match call.decision {
+                    Some(_) if !call.sent => {
+                        call.sent = true;
+                        ctx.agent_tool(
+                            chat_id,
+                            call.id.clone(),
+                            call.name.clone(),
+                            call.input.clone(),
+                        );
+                    }
+                    None if !call.previewed && call.name == "run_command" => {
+                        call.previewed = true;
+                        card_lines
+                            .push((call.id.clone(), tools::command_preview(&root, &call.input)));
+                    }
+                    None if !call.previewed => {
+                        call.previewed = true;
+                        ctx.agent_preview(
+                            chat_id,
+                            call.id.clone(),
+                            call.name.clone(),
+                            call.input.clone(),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            for (call_id, lines) in card_lines {
+                chat.set_card_lines(&call_id, lines);
             }
         }
+        if self.chats[index].round_done() {
+            self.complete_round(index);
+        }
+    }
+
+    /// Adds the results of a finished round to the history and streams the next reply.
+    fn complete_round(&mut self, index: usize) {
+        self.chats[index].finish_round();
+        if let Err(error) = self.launch(index) {
+            self.chats[index].rollback(error);
+        }
+    }
+
+    /// The index of the chat with this id.
+    fn chat_index(&self, id: u64) -> Option<usize> {
+        self.chats.iter().position(|c| c.id == id)
+    }
+
+    /// The approval card of call `call_id` (the first waiting card when `None`) of the active
+    /// chat is answered: approved (for every call of its tool when `all`).
+    fn approve_call(&mut self, call_id: Option<&str>, all: bool, ctx: &mut Ctx) {
+        let index = self.active;
+        let chat = &mut self.chats[index];
+        let Some(pos) = (match call_id {
+            Some(id) => chat.call_index(id),
+            None => chat.awaiting(),
+        }) else {
+            return;
+        };
+        let id = chat.run.calls[pos].id.clone();
+        let name = chat.run.calls[pos].name.clone();
+        if !chat.approve(&id, all) {
+            return;
+        }
+        if all {
+            chat.approve_all.insert(name.clone());
+            let others: Vec<String> = chat
+                .run
+                .calls
+                .iter()
+                .filter(|c| c.decision.is_none() && c.result.is_none() && c.name == name)
+                .map(|c| c.id.clone())
+                .collect();
+            for other in others {
+                chat.approve(&other, true);
+            }
+        }
+        self.dispatch(index, ctx);
+    }
+
+    /// Rejects the call of an approval card of the active chat, with the user's reason when given.
+    fn reject_call(&mut self, call_id: Option<&str>, reason: Option<&str>, ctx: &mut Ctx) {
+        let index = self.active;
+        let chat = &mut self.chats[index];
+        let Some(id) = (match call_id {
+            Some(id) => Some(id.to_string()),
+            None => chat.awaiting().map(|pos| chat.run.calls[pos].id.clone()),
+        }) else {
+            return;
+        };
+        chat.run.reason_for = None;
+        if chat.reject(&id, reason) {
+            self.dispatch(index, ctx);
+        }
+    }
+
+    /// Keys while an approval card waits: Enter approves, Esc rejects, `a` approves the tool for
+    /// the chat and `r` takes a reason in the input box (Enter then rejects with it). The letters
+    /// only work while the input box is empty, so typing is not lost. `None` when no card needs the
+    /// key.
+    fn card_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Option<Handled> {
+        let chat = self.active_chat();
+        if let Some(call_id) = chat.run.reason_for.clone() {
+            return match key.code {
+                KeyCode::Enter => {
+                    let reason = chat.input.trim().to_string();
+                    self.clear_input();
+                    self.reject_call(Some(&call_id), Some(&reason), ctx);
+                    Some(Handled::Yes)
+                }
+                KeyCode::Esc => {
+                    self.clear_input();
+                    self.reject_call(Some(&call_id), None, ctx);
+                    Some(Handled::Yes)
+                }
+                _ => None,
+            };
+        }
+        let pos = chat.awaiting()?;
+        let call_id = chat.run.calls[pos].id.clone();
+        let empty = chat.input.is_empty();
+        let plain = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        match key.code {
+            KeyCode::Enter
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) =>
+            {
+                self.approve_call(Some(&call_id), false, ctx);
+                Some(Handled::Yes)
+            }
+            KeyCode::Esc => {
+                self.reject_call(Some(&call_id), None, ctx);
+                Some(Handled::Yes)
+            }
+            KeyCode::Char('a') if empty && plain => {
+                self.approve_call(Some(&call_id), true, ctx);
+                Some(Handled::Yes)
+            }
+            KeyCode::Char('r') if empty && plain => {
+                self.active_chat_mut().run.reason_for = Some(call_id);
+                Some(Handled::Yes)
+            }
+            _ => None,
+        }
+    }
+
+    /// Empties the input box of the active chat.
+    fn clear_input(&mut self) {
+        let chat = self.active_chat_mut();
+        chat.input.clear();
+        chat.cursor = 0;
     }
 
     /// Sends a message of the active chat whose mentions were expanded by the app.
     fn send_expanded(&mut self, display: &str, attachments: &[(String, String)], ctx: &mut Ctx) {
-        if self.active_chat().is_streaming() {
+        if self.active_chat().is_busy() {
             ctx.notify("a reply is still running: Esc stops it");
             return;
         }
@@ -402,6 +629,9 @@ impl AgentPane {
 
     /// Handles a key in the input box or the view.
     fn key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
+        if let Some(handled) = self.card_key(key, ctx) {
+            return handled;
+        }
         let shift_or_alt = key
             .modifiers
             .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT);
@@ -461,7 +691,7 @@ impl AgentPane {
     /// Enter: asks the app to send the input (after expanding its mentions).
     fn submit(&mut self, ctx: &mut Ctx) {
         let chat = self.active_chat();
-        if chat.is_streaming() {
+        if chat.is_busy() {
             ctx.notify("a reply is still running: Esc stops it");
             return;
         }
@@ -544,6 +774,43 @@ impl AgentPane {
         }
     }
 
+    /// `/compare <task>`: the same task on a new chat for every provider that can be built. The
+    /// providers that cannot (no key) are named in the status line.
+    fn compare(&mut self, task: &str, ctx: &mut Ctx) -> Result<(), String> {
+        let task = task.trim().to_string();
+        if task.is_empty() {
+            return Err("usage: /compare <task>".to_string());
+        }
+        let mut opened = Vec::new();
+        let mut skipped = Vec::new();
+        for cfg in self.providers.clone() {
+            match (self.factory)(&cfg) {
+                Ok(_) => {
+                    let index = self.push_chat(Some(&cfg.name))?;
+                    self.chats[index].push_user(&task, &[]);
+                    opened.push(index);
+                }
+                Err(err) => skipped.push(format!("{} ({})", cfg.name, err)),
+            }
+        }
+        if let Some(&first) = opened.first() {
+            self.active = first;
+            self.strip_shown = None;
+        }
+        for &index in &opened {
+            if let Err(error) = self.launch(index) {
+                self.chats[index].rollback(error);
+            }
+        }
+        let skipped = if skipped.is_empty() {
+            String::new()
+        } else {
+            format!("; skipped: {}", skipped.join(", "))
+        };
+        ctx.notify(format!("compare: {} chats{skipped}", opened.len()));
+        Ok(())
+    }
+
     /// Applies the `agent.*` commands. Returns false for an unknown one.
     fn command(&mut self, id: &str, args: &[String], ctx: &mut Ctx) -> bool {
         let rest = args.join(" ");
@@ -551,7 +818,7 @@ impl AgentPane {
             "agent.ask" => {
                 if rest.trim().is_empty() {
                     Err("usage: /ask <text>".to_string())
-                } else if self.active_chat().is_streaming() {
+                } else if self.active_chat().is_busy() {
                     Err("a reply is still running: Esc stops it".to_string())
                 } else {
                     ctx.agent_send(rest.trim().to_string());
@@ -579,6 +846,13 @@ impl AgentPane {
                 Some(level) => self.set_effort(level),
                 None => Err(format!("usage: /effort {}", EFFORTS.join("|"))),
             },
+            "agent.log" => {
+                let chat = self.active_chat();
+                let text = log_text(&chat.log);
+                ctx.open_scratch(format!("agent log · {}", chat.title), text, None);
+                Ok(())
+            }
+            "agent.compare" => self.compare(&rest, ctx),
             "agent.cancel" => {
                 if self.cancel_active() {
                     Ok(())
@@ -640,7 +914,7 @@ impl Pane for AgentPane {
         self.key(key, ctx)
     }
 
-    fn handle_mouse(&mut self, ev: MouseEvent, _ctx: &mut Ctx) -> Handled {
+    fn handle_mouse(&mut self, ev: MouseEvent, ctx: &mut Ctx) -> Handled {
         if ev.row == 0 {
             if matches!(
                 ev.kind,
@@ -657,6 +931,21 @@ impl Pane for AgentPane {
                 return Handled::Yes;
             }
             return Handled::No;
+        }
+        if ev.kind == MouseEventKind::Down(MouseButton::Left) {
+            let hit = self
+                .hits
+                .iter()
+                .find(|h| h.row == ev.row && ev.column >= h.x0 && ev.column < h.x1)
+                .map(|h| h.action.clone());
+            if let Some(action) = hit {
+                match action {
+                    CardAction::Approve(id) => self.approve_call(Some(&id), false, ctx),
+                    CardAction::ApproveAll(id) => self.approve_call(Some(&id), true, ctx),
+                    CardAction::Reject(id) => self.reject_call(Some(&id), None, ctx),
+                }
+                return Handled::Yes;
+            }
         }
         match ev.kind {
             MouseEventKind::ScrollUp => {
@@ -684,6 +973,28 @@ impl Pane for AgentPane {
                 display,
                 attachments,
             } => self.send_expanded(display, attachments, ctx),
+            PaneEvent::AgentToolResult {
+                chat_id,
+                call_id,
+                ok,
+                content,
+            } => {
+                if let Some(index) = self.chat_index(*chat_id) {
+                    let chat = &mut self.chats[index];
+                    if chat.set_result(call_id, *ok, content.clone()) && chat.round_done() {
+                        self.complete_round(index);
+                    }
+                }
+            }
+            PaneEvent::AgentPreview {
+                chat_id,
+                call_id,
+                lines,
+            } => {
+                if let Some(index) = self.chat_index(*chat_id) {
+                    self.chats[index].set_card_lines(call_id, lines.clone());
+                }
+            }
             PaneEvent::GitStatus(_) | PaneEvent::Lsp(_) | PaneEvent::Locations { .. } => {}
         }
     }
@@ -723,8 +1034,9 @@ impl Pane for AgentPane {
             .chats
             .iter()
             .map(|chat| {
-                // A streaming reply is not in the history yet: save up to its user message.
-                let keep = if chat.is_streaming() {
+                // A streaming reply or unanswered tool calls are not in the history yet: save up to
+                // the user message of the turn.
+                let keep = if chat.is_busy() {
                     chat.run.turn_start.min(chat.messages.len())
                 } else {
                     chat.messages.len()
@@ -736,7 +1048,8 @@ impl Pane for AgentPane {
                     model: chat.model.clone(),
                     effort: chat.effort.clone(),
                     messages: trim_history(&chat.messages[..keep]),
-                    view: chat.view[view_from..].to_vec(),
+                    view: settled(chat.view[view_from..].to_vec()),
+                    log: chat.log.clone(),
                 }
             })
             .collect();
@@ -749,6 +1062,10 @@ impl Pane for AgentPane {
     }
 
     fn tick(&mut self) -> bool {
+        self.tick_ctx(&mut Ctx::new())
+    }
+
+    fn tick_ctx(&mut self, ctx: &mut Ctx) -> bool {
         let mut changed = false;
         let mut streaming = false;
         for index in 0..self.chats.len() {
@@ -758,12 +1075,16 @@ impl Pane for AgentPane {
                 match received {
                     Ok(Event::Stream(event)) => self.chats[index].on_stream(event),
                     Ok(Event::Done(result)) => {
-                        self.finish(index, result);
+                        self.finish(index, result, ctx);
                         break;
                     }
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
-                        self.finish(index, Err("the reply stopped unexpectedly".to_string()));
+                        self.finish(
+                            index,
+                            Err("the reply stopped unexpectedly".to_string()),
+                            ctx,
+                        );
                         break;
                     }
                 }
@@ -778,14 +1099,24 @@ impl Pane for AgentPane {
     }
 
     fn status(&self) -> Option<String> {
-        self.active_chat()
-            .is_streaming()
-            .then(|| "streaming".to_string())
+        let chat = self.active_chat();
+        if chat.is_streaming() {
+            Some("streaming".to_string())
+        } else if chat.awaiting().is_some() {
+            Some("waiting for approval".to_string())
+        } else if !chat.run.calls.is_empty() {
+            Some("running tools".to_string())
+        } else {
+            None
+        }
     }
 
     fn wants_esc(&self) -> bool {
         let chat = self.active_chat();
-        chat.is_streaming() || !chat.input.is_empty()
+        chat.is_streaming()
+            || !chat.input.is_empty()
+            || chat.awaiting().is_some()
+            || chat.run.reason_for.is_some()
     }
 
     fn sub_tab_count(&self) -> usize {
@@ -795,6 +1126,44 @@ impl Pane for AgentPane {
     fn run_command(&mut self, id: &str, args: &[String], ctx: &mut Ctx) -> bool {
         self.command(id, args, ctx)
     }
+}
+
+/// Chats restored or saved while tool calls were open: such calls cannot be answered any more, so
+/// they are shown as interrupted and their cards are closed.
+fn settled(mut view: Vec<ViewItem>) -> Vec<ViewItem> {
+    for item in &mut view {
+        match item {
+            ViewItem::Tool { done, .. } if done.is_none() => {
+                *done = Some((false, "interrupted".to_string()));
+            }
+            ViewItem::Approval { state, .. } if *state == CardState::Pending => {
+                *state = CardState::Rejected;
+            }
+            _ => {}
+        }
+    }
+    view
+}
+
+/// The action log as text: one line per call, oldest first.
+fn log_text(log: &[LogEntry]) -> String {
+    if log.is_empty() {
+        return "no tool calls yet in this chat".to_string();
+    }
+    log.iter()
+        .map(|entry| {
+            format!(
+                "{}  {}  {:<13} {} {}  → {}",
+                entry.time,
+                if entry.ok { "ok " } else { "err" },
+                entry.decision,
+                entry.tool,
+                entry.args,
+                entry.result
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The factory of a real run: providers built from the environment.

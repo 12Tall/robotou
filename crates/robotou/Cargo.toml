@@ -17,6 +17,8 @@ robotou-files = { path = "../robotou-files" }
 robotou-git = { path = "../robotou-git" }
 robotou-lsp = { path = "../robotou-lsp" }
 robotou-term = { path = "../robotou-term" }
+ignore.workspace = true
+regex.workspace = true
 nucleo-matcher.workspace = true
 ratatui.workspace = true
 serde_json.workspace = true

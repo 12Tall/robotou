@@ -17,6 +17,9 @@ robotou-core = { path = "../robotou-core" }
 ratatui.workspace = true
 unicode-width.workspace = true
 
+[dev-dependencies]
+insta.workspace = true
+
 [features]
 # Scripted fake provider for tests of this crate and of the app.
 testing = []

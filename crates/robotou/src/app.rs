@@ -17,6 +17,7 @@ use robotou_core::{
 use robotou_lsp::{LspConfig, LspManager};
 use serde_json::Value;
 
+use crate::agent_tools::AgentJob;
 use crate::lsp::Place;
 use crate::modes::{CmdLineState, GotoState, Mode, PaletteState};
 use crate::mouse::Drag;
@@ -194,6 +195,10 @@ pub struct App {
     pub(crate) lsp_rename: bool,
     /// Places to go forward to with Ctrl+Alt+Right, most recent last.
     pub jumps_forward: Vec<Place>,
+    /// Tool calls of the agent that are still running.
+    pub(crate) agent_jobs: Vec<AgentJob>,
+    /// Counts the commands the agent runs, for their end markers.
+    pub(crate) agent_marker_seq: u64,
 }
 
 /// Where the parts of the body are drawn for one screen and tab.
@@ -253,6 +258,8 @@ impl App {
             lsp_origin: None,
             lsp_rename: false,
             jumps_forward: Vec::new(),
+            agent_jobs: Vec::new(),
+            agent_marker_seq: 0,
         }
     }
 
@@ -521,6 +528,7 @@ impl App {
         }
         self.process_requests(requests);
         dirty |= self.poll_lsp();
+        dirty |= self.poll_agent_jobs();
         if self
             .status
             .as_ref()
@@ -679,6 +687,25 @@ impl App {
                 Request::LspSync(sync) => self.lsp.sync(sync),
                 Request::WorkspaceEdit(edits) => self.apply_workspace_edit(edits),
                 Request::AgentSend { text } => self.send_to_agent(text),
+                Request::AgentTool {
+                    chat_id,
+                    call_id,
+                    name,
+                    input,
+                } => self.run_agent_tool(chat_id, call_id, name, input),
+                Request::AgentPreview {
+                    chat_id,
+                    call_id,
+                    name,
+                    input,
+                } => {
+                    let lines = self.agent_preview(&name, &input);
+                    self.broadcast(&PaneEvent::AgentPreview {
+                        chat_id,
+                        call_id,
+                        lines,
+                    });
+                }
             }
         }
     }
@@ -1027,7 +1054,7 @@ impl App {
         }
     }
 
-    fn split_focused(&mut self, dir: SplitDir) -> anyhow::Result<()> {
+    pub(crate) fn split_focused(&mut self, dir: SplitDir) -> anyhow::Result<()> {
         if self.focus != Focus::Center {
             bail!("focus a centre pane to split it");
         }
@@ -1212,6 +1239,8 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("agent.effort", "Agent: set effort").slash("effort"),
         CommandSpec::new("agent.cancel", "Agent: stop reply"),
         CommandSpec::new("agent.cycle_provider", "Agent: next provider"),
+        CommandSpec::new("agent.log", "Agent: action log of this chat").slash("agent log"),
+        CommandSpec::new("agent.compare", "Agent: same task on every provider").slash("compare"),
         CommandSpec::new("subtab.prev", "Previous sub-tab"),
         CommandSpec::new("subtab.next", "Next sub-tab"),
         CommandSpec::new("subtab.new", "New sub-tab"),

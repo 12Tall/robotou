@@ -1730,9 +1730,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "directories",
+ "ignore",
  "insta",
  "nucleo-matcher",
  "ratatui",
+ "regex",
  "robotou-agent",
  "robotou-core",
  "robotou-editor",
@@ -1751,6 +1753,7 @@ name = "robotou-agent"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "insta",
  "ratatui",
  "robotou-core",
  "serde",

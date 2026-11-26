@@ -55,7 +55,7 @@ Roadmap item M5 ("Agent v1") plus the multi-provider design from section 12 of t
   "reply cut off"; `refusal` → show the refusal (with `stop_details.category` if present) and do not run
   any tool from that turn; `end_turn` → done.
 - Opt into server-side fallbacks by default: header `anthropic-beta: server-side-fallback-2026-07-01`
-  and `"fallbacks": "default"` (config `agent.claude.fallbacks = false` turns it off). Tell the user in the
+  and `"fallbacks": "default"` (config `[providers.claude] fallbacks = false` turns it off). Tell the user in the
   model row when a fallback model served the turn (`model` in `message_start` differs).
 - Prompt caching: put `cache_control: {"type": "ephemeral"}` on the last tool definition and on the
   system prompt; keep the system prompt and tool list byte-stable within a chat.
@@ -79,6 +79,8 @@ Roadmap item M5 ("Agent v1") plus the multi-provider design from section 12 of t
   and the reply `PaneEvent::AgentToolResult { chat, call_id, ok, content }`.
 - Config `[agent]` in config.toml: `provider`, `effort`, `[providers.<name>] kind = "claude"|"openai",
   base_url, model, api_key_env`. Keys only from env vars in this milestone (keyring later).
+  `[agent] max_tool_rounds` (default 25, 1 to 100) caps the tool rounds one user message may take;
+  tool results are cut at 30 000 characters with a note.
 - System prompt: short, describes robotou, the project root, the OS, the tools, and that edits need
   approval. Stable per chat.
 
@@ -89,4 +91,4 @@ Roadmap item M5 ("Agent v1") plus the multi-provider design from section 12 of t
 2. Agent pane + app: chats as sub-tabs, streaming render, model row, `/provider` `/model` `/effort`
    `/new-chat` `/ask`, mentions, session save/restore. Tools not executed yet (tool calls are answered
    with "tools not enabled" errors).
-3. Tools: app-side execution, approval cards, editor highlighting, action log, `/compare`.
+3. Tools: app-side execution, approval cards, editor highlighting, action log, `/compare`. Done.

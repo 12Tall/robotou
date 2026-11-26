@@ -5,7 +5,7 @@ expression: screen(&mut app)
 " 1 code   2 sql   3 web   4 settings                                    files   git   term   agent  "
 "┌ 1 files ─────────────────┐┌ 3 editor ────────────────────┐┌ 5 agent ─────────────────────────────┐"
 "│▾ project                 ││Welcome to robotou.           ││ What is robotou? ×                   │"
-"│  ▸ src                   ││                              ││◆ claude · claude-opus-5-5 · effort me│"
+"│  ▸ src                   ││                              ││◆ claude-opus-5-5 · med               │"
 "│    .gitignore            ││Esc            menu           ││you › What is robotou?                │"
 "│    README.md             ││Esc /          commands       ││                                      │"
 "│                          ││Ctrl+Shift+A   palette        ││◆ robotou                             │"

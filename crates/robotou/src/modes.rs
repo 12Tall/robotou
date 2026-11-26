@@ -302,7 +302,7 @@ impl App {
     }
 
     /// Runs a command-line entry: records it in the history, then runs the slash command.
-    fn run_cmdline(&mut self, line: &str) {
+    pub(crate) fn run_cmdline(&mut self, line: &str) {
         self.mode = Mode::Normal;
         if line.trim().is_empty() {
             return;
@@ -313,9 +313,18 @@ impl App {
                 self.history.remove(0);
             }
         }
-        let Some((name, args)) = parse_cmdline(line) else {
+        let Some((name, mut args)) = parse_cmdline(line) else {
             return;
         };
+        // A command with a two-word name, such as `/agent log`, is looked up with its first argument.
+        if let Some(first) = args.first().cloned() {
+            let two_words = format!("{name} {first}");
+            if let Some(spec) = self.registry.find_slash(&two_words).map(|s| s.id.0.clone()) {
+                args.remove(0);
+                self.run_command(&spec, args);
+                return;
+            }
+        }
         match self.registry.find_slash(&name).map(|s| s.id.0.clone()) {
             Some(id) => self.run_command(&id, args),
             None => self.notify(format!("unknown command: /{name}")),

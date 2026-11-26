@@ -43,12 +43,18 @@ fn severity_color(severity: Severity) -> Color {
     }
 }
 
-/// Decorations drawn beside and over the text: git marks and diagnostics of the file.
+/// Background of the lines an agent just changed.
+const FLASH_BG: Color = Color::Rgb(70, 60, 20);
+
+/// Decorations drawn beside and over the text: git marks, diagnostics of the file and the lines
+/// highlighted after an agent change.
 pub struct Decor<'a> {
     /// Git gutter marks.
     pub git: &'a [LineMark],
     /// Diagnostics of the file.
     pub diagnostics: &'a [Diagnostic],
+    /// Zero-based lines to highlight (see [`crate::buffer::Buffer::flash_lines`]).
+    pub flash: &'a [usize],
 }
 
 /// The mark to draw for each line: added and modified win over deleted.
@@ -241,6 +247,14 @@ pub fn draw(
         }
         let number = format!("{:>number_width$} ", line + 1);
         screen.set_stringn(area.x + 1, y, &number, gutter as usize - 1, dim);
+
+        if decor.flash.contains(&line) {
+            for x in area.x..area.x + area.width {
+                if let Some(cell) = screen.cell_mut((x, y)) {
+                    cell.set_bg(FLASH_BG);
+                }
+            }
+        }
 
         let first_char = text.rope.line_to_char(line);
         let mut byte = text.rope.line_to_byte(line);

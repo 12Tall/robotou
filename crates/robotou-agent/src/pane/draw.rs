@@ -10,9 +10,14 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget};
 
-use super::AgentPane;
-use crate::chat::{Chat, ViewItem, TOOLS_DISABLED};
+use super::{AgentPane, CardAction, Hit};
+use crate::chat::{CardState, Chat, ViewItem};
 use crate::markdown;
+
+/// Preview lines an approval card shows before it says how many more there are.
+pub const CARD_LINES: usize = 40;
+/// Widest approval card, in cells.
+const CARD_WIDTH: usize = 100;
 
 /// Frames of the spinner, advanced once per tick while a reply streams.
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -57,7 +62,7 @@ pub(super) fn render(pane: &mut AgentPane, area: Rect, buf: &mut Buffer, focused
     let [msg_area, input_area] =
         Layout::vertical([Constraint::Min(0), Constraint::Length(input_h as u16)]).areas(rest);
 
-    let lines = view_lines(chat, width, pane.frame);
+    let (lines, buttons) = view_lines(chat, width, pane.frame);
     let height = usize::from(msg_area.height);
     pane.view_height = height.max(1);
     pane.max_scroll = lines.len().saturating_sub(height);
@@ -66,7 +71,21 @@ pub(super) fn render(pane: &mut AgentPane, area: Rect, buf: &mut Buffer, focused
     let end = lines.len() - chat.scroll;
     let start = end.saturating_sub(height);
     Paragraph::new(lines[start..end].to_vec()).render(msg_area, buf);
+    // Buttons are recorded relative to the pane, as mouse events are.
+    let offset_x = msg_area.x - area.x;
+    let offset_y = msg_area.y - area.y;
+    pane.hits = buttons
+        .into_iter()
+        .filter(|(line, _, _, _)| (start..end).contains(line))
+        .map(|(line, x0, x1, action)| Hit {
+            x0: offset_x + x0 as u16,
+            x1: offset_x + x1 as u16,
+            row: offset_y + (line - start) as u16,
+            action,
+        })
+        .collect();
 
+    let chat = &pane.chats[pane.active];
     draw_input(chat, &rows, cursor_row, input_h, input_area, buf, focused);
 }
 
@@ -84,7 +103,8 @@ fn draw_strip(pane: &mut AgentPane, area: Rect, buf: &mut Buffer) {
 }
 
 /// `◆ claude · claude-opus-5-5 · effort medium`, then the model that served the last turn when it
-/// differs, and a red note when the provider cannot be used.
+/// differs, and a red note when the provider cannot be used. In a narrow dock the row is compact:
+/// `◆ claude-opus-5-5 · med`.
 fn draw_model_row(pane: &AgentPane, area: Rect, buf: &mut Buffer) {
     let chat = &pane.chats[pane.active];
     let mut spans = vec![
@@ -108,18 +128,51 @@ fn draw_model_row(pane: &AgentPane, area: Rect, buf: &mut Buffer) {
         ));
     }
     let red = Style::default().fg(Color::Red);
-    if let Some(error) = pane.key_errors.get(&chat.provider) {
-        spans.push(Span::styled(format!("  {error}"), red));
+    let note = if let Some(error) = pane.key_errors.get(&chat.provider) {
+        Some(format!("  {error}"))
     } else if !pane.providers.iter().any(|p| p.name == chat.provider) {
-        spans.push(Span::styled("  unknown provider", red));
+        Some("  unknown provider".to_string())
+    } else {
+        None
+    };
+    if usize::from(area.width) < spans_width(&spans) {
+        spans = compact_row(chat);
+    }
+    if let Some(note) = note {
+        spans.push(Span::styled(note, red));
     }
     Paragraph::new(Line::from(spans)).render(area, buf);
 }
 
-/// Every line of the message view for `width` cells. `frame` drives the spinner.
-fn view_lines(chat: &Chat, width: usize, frame: usize) -> Vec<Line<'static>> {
+/// The narrow form of the model row: the model and the effort abbreviated.
+fn compact_row(chat: &Chat) -> Vec<Span<'static>> {
+    let mut spans = vec![Span::styled("◆ ", accent()), Span::raw(chat.model.clone())];
+    if let Some(effort) = &chat.effort {
+        let short = if effort == "medium" {
+            "med"
+        } else {
+            effort.as_str()
+        };
+        spans.push(Span::styled(" · ", dim()));
+        spans.push(Span::styled(short.to_string(), dim()));
+    }
+    spans
+}
+
+/// Cells the spans take on screen.
+fn spans_width(spans: &[Span<'_>]) -> usize {
+    spans.iter().map(|s| s.content.chars().count()).sum()
+}
+
+/// Clickable card buttons: (line, first column, last column, action).
+type Buttons = Vec<(usize, usize, usize, CardAction)>;
+
+/// Every line of the message view for `width` cells, and the buttons of the approval cards as
+/// `(line, x0, x1, action)`. `frame` drives the spinner.
+fn view_lines(chat: &Chat, width: usize, frame: usize) -> (Vec<Line<'static>>, Buttons) {
+    let mut buttons = Vec::new();
     if chat.view.is_empty() {
-        return vec![
+        let lines = vec![
             Line::from(Span::styled(
                 "Ask about this project. Enter sends, Shift+Enter adds a line.",
                 dim(),
@@ -129,6 +182,7 @@ fn view_lines(chat: &Chat, width: usize, frame: usize) -> Vec<Line<'static>> {
                 dim(),
             )),
         ];
+        return (lines, buttons);
     }
     let mut out: Vec<Line<'static>> = Vec::new();
     for (i, item) in chat.view.iter().enumerate() {
@@ -167,12 +221,66 @@ fn view_lines(chat: &Chat, width: usize, frame: usize) -> Vec<Line<'static>> {
                     ]));
                 }
             }
-            ViewItem::Tool { name } => out.push(Line::from(Span::styled(
-                format!("  ⚙ {name} · {TOOLS_DISABLED}"),
+            ViewItem::Tool {
+                label, done: None, ..
+            } => out.push(Line::from(Span::styled(
+                format!("  ⚙ {label} …"),
                 Style::default()
                     .fg(Color::Yellow)
                     .add_modifier(Modifier::DIM),
             ))),
+            ViewItem::Tool {
+                label,
+                done: Some((ok, summary)),
+                ..
+            } => {
+                let (mark, style) = if *ok {
+                    (
+                        "✓",
+                        Style::default()
+                            .fg(Color::Green)
+                            .add_modifier(Modifier::DIM),
+                    )
+                } else {
+                    ("✗", Style::default().fg(Color::Red))
+                };
+                out.push(Line::from(Span::styled(
+                    format!("  {mark} {label} · {summary}"),
+                    style,
+                )));
+            }
+            ViewItem::Approval {
+                call_id,
+                label,
+                lines,
+                state,
+            } => match state {
+                CardState::Pending => {
+                    let at = out.len();
+                    let card = approval_card(label, lines, width, call_id);
+                    for (row, x0, x1, action) in card.buttons {
+                        buttons.push((at + row, x0, x1, action));
+                    }
+                    out.extend(card.lines);
+                }
+                CardState::Approved | CardState::ApprovedAll | CardState::Rejected => {
+                    let (mark, word, style) = match state {
+                        CardState::Rejected => ("✗", "rejected", Style::default().fg(Color::Red)),
+                        CardState::ApprovedAll => (
+                            "✓",
+                            "approved all",
+                            Style::default()
+                                .fg(Color::Green)
+                                .add_modifier(Modifier::DIM),
+                        ),
+                        _ => ("✓", "approved", Style::default().fg(Color::Green)),
+                    };
+                    out.push(Line::from(Span::styled(
+                        format!("  {mark} {label} ({word})"),
+                        style,
+                    )));
+                }
+            },
             ViewItem::Notice { text, error } => {
                 let (mark, style) = if *error {
                     ("! ", Style::default().fg(Color::Red))
@@ -186,7 +294,106 @@ fn view_lines(chat: &Chat, width: usize, frame: usize) -> Vec<Line<'static>> {
             }
         }
     }
-    out
+    (out, buttons)
+}
+
+/// An approval card: a box with the preview and the buttons. `buttons` holds each button's row
+/// inside the card and its cells, with what it does.
+struct Card {
+    lines: Vec<Line<'static>>,
+    buttons: Vec<(usize, usize, usize, CardAction)>,
+}
+
+/// Draws the approval card of call `call_id`: the diff or command in `preview`, cut to
+/// [`CARD_LINES`] lines, then the buttons. Keys work on the same card.
+fn approval_card(label: &str, preview: &[String], width: usize, call_id: &str) -> Card {
+    let box_w = width.clamp(20, CARD_WIDTH);
+    let inner = box_w - 4;
+    let border = Style::default().fg(Color::Cyan);
+    let title = fit(&format!(" {label} "), box_w.saturating_sub(4));
+    let fill = box_w.saturating_sub(title.chars().count() + 3);
+    let mut lines = vec![Line::from(Span::styled(
+        format!("╭─{title}{}╮", "─".repeat(fill)),
+        border,
+    ))];
+    let body = |text: &str, style: Style| -> Line<'static> {
+        Line::from(vec![
+            Span::styled("│ ", border),
+            Span::styled(fit(text, inner), style),
+            Span::styled(" │", border),
+        ])
+    };
+    if preview.is_empty() {
+        lines.push(body("…", dim()));
+    }
+    for line in preview.iter().take(CARD_LINES) {
+        let style = match line.chars().next() {
+            Some('+') => Style::default().fg(Color::Green),
+            Some('-') => Style::default().fg(Color::Red),
+            Some('@') => Style::default().fg(Color::Cyan).add_modifier(Modifier::DIM),
+            _ => Style::default(),
+        };
+        lines.push(body(line, style));
+    }
+    if preview.len() > CARD_LINES {
+        lines.push(body(
+            &format!("(+{} more lines)", preview.len() - CARD_LINES),
+            dim(),
+        ));
+    }
+    let row = lines.len();
+    let mut spans = vec![Span::styled("│ ", border)];
+    let mut x = 2;
+    let mut buttons = Vec::new();
+    let options = [
+        (
+            "[Approve]",
+            Color::Green,
+            CardAction::Approve(call_id.to_string()),
+        ),
+        (
+            "[Reject]",
+            Color::Red,
+            CardAction::Reject(call_id.to_string()),
+        ),
+        (
+            "[Approve all]",
+            Color::Yellow,
+            CardAction::ApproveAll(call_id.to_string()),
+        ),
+    ];
+    for (text, color, action) in options {
+        let len = text.chars().count();
+        buttons.push((row, x, x + len, action));
+        spans.push(Span::styled(
+            text,
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::raw(" "));
+        x += len + 1;
+    }
+    let hint = "  r: reason";
+    spans.push(Span::styled(hint, dim()));
+    let used = x + hint.chars().count();
+    spans.push(Span::raw(" ".repeat((box_w - 1).saturating_sub(used))));
+    spans.push(Span::styled("│", border));
+    lines.push(Line::from(spans));
+    lines.push(Line::from(Span::styled(
+        format!("╰{}╯", "─".repeat(box_w - 2)),
+        border,
+    )));
+    Card { lines, buttons }
+}
+
+/// `text` cut or padded to exactly `width` chars.
+fn fit(text: &str, width: usize) -> String {
+    let count = text.chars().count();
+    if count > width {
+        let head: String = text.chars().take(width.saturating_sub(1)).collect();
+        format!("{head}…")
+    } else {
+        format!("{text}{}", " ".repeat(width - count))
+    }
 }
 
 /// The spinner line shown while a reply has no text yet.
