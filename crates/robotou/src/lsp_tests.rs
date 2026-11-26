@@ -359,7 +359,10 @@ fn lsp_command_lists_the_running_server() {
     assert_eq!(listing.len(), 1);
     assert_eq!(listing[0].language, "rust");
     let text = s.screen_text();
-    assert!(text.contains("3 lsp"), "a scratch buffer named lsp: {text}");
+    assert!(
+        text.contains("lsp [RO]"),
+        "a read-only tab named lsp: {text}"
+    );
     assert!(text.contains("rust  "), "{text}");
     assert!(text.contains("running"), "{text}");
 }

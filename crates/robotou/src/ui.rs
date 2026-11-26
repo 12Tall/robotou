@@ -197,7 +197,7 @@ fn render_status(frame: &mut Frame, area: Rect, app: &App) {
     let title = app
         .panes
         .get(&app.focused_id())
-        .map(|p| p.title())
+        .map(|p| p.status_title())
         .unwrap_or_default();
     let mut text = format!(" {tab} · {title}");
     let status = app.panes.get(&app.focused_id()).and_then(|p| p.status());

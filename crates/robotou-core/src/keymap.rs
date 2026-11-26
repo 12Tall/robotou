@@ -253,6 +253,9 @@ impl Keymap {
             ("shift+f6", "lsp.rename"),
             ("ctrl+alt+l", "lsp.format"),
             ("alt+enter", "lsp.code_action"),
+            ("ctrl+f4", "editor.close_tab"),
+            ("ctrl+tab", "editor.next_tab"),
+            ("ctrl+shift+tab", "editor.prev_tab"),
         ] {
             km.push_parsed(key, cmd, Some("editor"))
                 .expect("built-in key table must parse");
@@ -507,6 +510,43 @@ mod tests {
             cmd(KeyCode::F(2), KeyModifiers::SHIFT, None).as_deref(),
             Some("problems.prev")
         );
+    }
+
+    #[test]
+    fn editor_tab_keys_are_editor_scoped_and_ctrl_f4_keeps_the_pane_close_elsewhere() {
+        let km = Keymap::defaults();
+        let cmd = |code, mods, context| {
+            km.lookup(&ev(code, mods), context)
+                .map(|b| b.command.0.clone())
+        };
+        let ctrl = KeyModifiers::CONTROL;
+        let ctrl_shift = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
+        assert_eq!(
+            cmd(KeyCode::F(4), ctrl, Some("editor")).as_deref(),
+            Some("editor.close_tab")
+        );
+        assert_eq!(
+            cmd(KeyCode::F(4), ctrl, Some("git")).as_deref(),
+            Some("pane.close")
+        );
+        assert_eq!(
+            cmd(KeyCode::F(4), ctrl, None).as_deref(),
+            Some("pane.close")
+        );
+        assert_eq!(
+            cmd(KeyCode::Tab, ctrl, Some("editor")).as_deref(),
+            Some("editor.next_tab")
+        );
+        assert_eq!(
+            cmd(KeyCode::Tab, ctrl_shift, Some("editor")).as_deref(),
+            Some("editor.prev_tab")
+        );
+        assert_eq!(
+            cmd(KeyCode::BackTab, ctrl_shift, Some("editor")).as_deref(),
+            Some("editor.prev_tab"),
+            "a terminal reports Ctrl+Shift+Tab as BackTab"
+        );
+        assert_eq!(cmd(KeyCode::Tab, ctrl, Some("terminal")), None);
     }
 
     #[test]
