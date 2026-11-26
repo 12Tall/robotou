@@ -7,6 +7,7 @@ pub mod keymap;
 pub mod layout;
 pub mod pane;
 pub mod session;
+pub mod theme;
 pub mod workspace;
 
 pub use command::{CommandId, CommandRegistry, CommandSpec};

@@ -1,0 +1,9 @@
+---
+source: crates/robotou-editor/src/lib.rs
+expression: screen_text(&screen)
+---
+ Find: let    1/1   regex off (Alt+R)   Ente
+1 fn main() {
+2     let s = "hi";
+3 }
+4

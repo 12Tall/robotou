@@ -591,3 +591,73 @@ fn terminal_menu_r_prefills_the_rename_command_line() {
         "the sub-tab was renamed"
     );
 }
+
+#[test]
+fn editor_find_goto_and_replace_keys_reach_the_pane() {
+    let file = TempFile::new("keys.txt", "alpha beta alpha\nthird\n");
+    let mut app = App::new_default();
+    app.execute(
+        "editor.open",
+        vec![file.path.to_string_lossy().into_owned()],
+    )
+    .unwrap();
+    press(&mut app, KeyCode::Char('f'), KeyModifiers::CONTROL);
+    type_text(&mut app, "alpha");
+    assert!(
+        screen(&mut app).contains("1/2"),
+        "Ctrl+F opens the bar and counts"
+    );
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(matches!(app.mode, Mode::Normal));
+
+    press(&mut app, KeyCode::F(3), KeyModifiers::NONE);
+    assert!(
+        screen(&mut app).contains("Ln 1, Col 17"),
+        "F3 selects the second match"
+    );
+    press(&mut app, KeyCode::F(3), KeyModifiers::SHIFT);
+    assert!(
+        screen(&mut app).contains("Ln 1, Col 6"),
+        "Shift+F3 goes back to the first match"
+    );
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('g'), KeyModifiers::CONTROL);
+    type_text(&mut app, "2");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(
+        screen(&mut app).contains("Ln 2, Col 1"),
+        "Ctrl+G goes to line 2"
+    );
+
+    press(&mut app, KeyCode::Char('r'), KeyModifiers::CONTROL);
+    assert!(
+        screen(&mut app).contains("Replace:"),
+        "Ctrl+R shows the replace row"
+    );
+}
+
+#[test]
+fn find_command_from_the_command_line_and_menu_key_i() {
+    let file = TempFile::new("cmd.txt", "one two\n");
+    let mut app = App::new_default();
+    app.execute(
+        "editor.open",
+        vec![file.path.to_string_lossy().into_owned()],
+    )
+    .unwrap();
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+    type_text(&mut app, "find two");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(
+        screen(&mut app).contains("1/1"),
+        "/find runs and selects the match"
+    );
+
+    // Esc closes the bar, a second Esc drops the selected match, a third opens the menu.
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('i'), KeyModifiers::NONE);
+    assert!(screen(&mut app).contains("Find:"), "menu key i opens find");
+}
