@@ -10,6 +10,7 @@ name = "robotou"
 path = "src/main.rs"
 
 [dependencies]
+robotou-agent = { path = "../robotou-agent" }
 robotou-core = { path = "../robotou-core" }
 robotou-editor = { path = "../robotou-editor" }
 robotou-files = { path = "../robotou-files" }
@@ -27,4 +28,5 @@ directories.workspace = true
 
 [dev-dependencies]
 insta.workspace = true
+robotou-agent = { path = "../robotou-agent", features = ["testing"] }
 robotou-lsp = { path = "../robotou-lsp", features = ["testing"] }

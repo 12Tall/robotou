@@ -415,6 +415,11 @@ impl Pane for TerminalPane {
         self.mouse(ev)
     }
 
+    fn recent_output(&self, lines: usize) -> Option<String> {
+        let session = self.sessions.get(self.active)?;
+        Some(session.recent_lines(lines).join("\n"))
+    }
+
     fn handle_event(&mut self, ev: &PaneEvent, ctx: &mut Ctx) {
         let result = match ev {
             PaneEvent::SubTab(step) => {
@@ -423,7 +428,10 @@ impl Pane for TerminalPane {
             }
             PaneEvent::NewSubTab => self.open_session(None),
             PaneEvent::CloseSubTab => self.close_active(),
-            PaneEvent::GitStatus(_) | PaneEvent::Lsp(_) | PaneEvent::Locations { .. } => Ok(()),
+            PaneEvent::GitStatus(_)
+            | PaneEvent::Lsp(_)
+            | PaneEvent::Locations { .. }
+            | PaneEvent::AgentSendExpanded { .. } => Ok(()),
         };
         if let Err(message) = result {
             ctx.notify(message);

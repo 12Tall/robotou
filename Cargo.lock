@@ -1733,6 +1733,7 @@ dependencies = [
  "insta",
  "nucleo-matcher",
  "ratatui",
+ "robotou-agent",
  "robotou-core",
  "robotou-editor",
  "robotou-files",
@@ -1750,11 +1751,14 @@ name = "robotou-agent"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "ratatui",
+ "robotou-core",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "toml",
  "tracing",
+ "unicode-width",
  "ureq",
 ]
 
@@ -1769,6 +1773,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "toml",
+ "unicode-width",
 ]
 
 [[package]]

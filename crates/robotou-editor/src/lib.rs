@@ -734,7 +734,7 @@ impl Pane for EditorPane {
             }
             PaneEvent::GitStatus(_) => self.request_all_marks(),
             PaneEvent::Lsp(reply) => self.lsp_reply(reply, ctx),
-            PaneEvent::Locations { .. } => {}
+            PaneEvent::Locations { .. } | PaneEvent::AgentSendExpanded { .. } => {}
         }
     }
 
@@ -808,6 +808,10 @@ impl Pane for EditorPane {
             .count();
         let active = before.min(files.len().saturating_sub(1));
         serde_json::to_value(SavedState { files, active }).unwrap_or(Value::Null)
+    }
+
+    fn selection_text(&self) -> Option<String> {
+        self.active_buffer()?.selected_text()
     }
 
     fn wants_esc(&self) -> bool {

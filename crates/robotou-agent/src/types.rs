@@ -1,19 +1,20 @@
 //! Provider-neutral chat types. Each provider converts these to its wire format.
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Default `max_tokens` for a request (the Claude API is always streamed with this value).
 pub const DEFAULT_MAX_TOKENS: u32 = 64000;
 
 /// Who wrote a message.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Role {
     User,
     Assistant,
 }
 
 /// One message of the history.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Message {
     pub role: Role,
     pub blocks: Vec<Block>,
@@ -34,7 +35,7 @@ impl Message {
 }
 
 /// One block of a message.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Block {
     Text(String),
     /// A tool call. `input` is [`Value::Null`] when the model's JSON could not be parsed; such a

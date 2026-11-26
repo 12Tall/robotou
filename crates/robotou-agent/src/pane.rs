@@ -1,0 +1,910 @@
+//! The agent pane: chats as sub-tabs, each with its own provider and model, a message view that
+//! streams replies, and an input box at the bottom.
+//!
+//! The pane never reads the environment or the disk itself. Providers come from
+//! [`AgentPane::configure`] (the app passes the text of `config.toml`), keys are looked up by the
+//! factory, and sends that name `@` mentions go through the app (see [`Ctx::agent_send`]).
+
+mod draw;
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::{self, TryRecvError};
+use std::sync::Arc;
+
+use ratatui::buffer::Buffer;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::Rect;
+use robotou_core::tabstrip::{Click, Strip, TabInfo};
+use robotou_core::{Ctx, Handled, MenuItem, Pane, PaneEvent, PaneKind};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::chat::{trim_history, Chat, ChatState, Event, ViewItem, SAVED_VIEW};
+use crate::provider::{build, configured, presets, Provider, ProviderConfig};
+use crate::types::{ChatRequest, Message, StreamEvent, DEFAULT_MAX_TOKENS};
+
+/// Builds the provider for a configured provider. The default looks keys up in the environment.
+pub type Factory = Box<dyn Fn(&ProviderConfig) -> anyhow::Result<Box<dyn Provider>>>;
+
+/// The effort levels `/effort` accepts.
+pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+/// Lines scrolled by one wheel notch.
+const WHEEL_LINES: usize = 3;
+
+/// The saved form of the pane: its chats and the active one.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct SavedState {
+    root: Option<String>,
+    chats: Vec<SavedChat>,
+    active: usize,
+}
+
+/// The saved form of one chat. Keys are never saved.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct SavedChat {
+    title: String,
+    provider: String,
+    model: String,
+    effort: Option<String>,
+    messages: Vec<Message>,
+    view: Vec<ViewItem>,
+}
+
+/// The agent pane.
+pub struct AgentPane {
+    chats: Vec<Chat>,
+    active: usize,
+    providers: Vec<ProviderConfig>,
+    default_provider: String,
+    default_effort: Option<String>,
+    /// Why a provider cannot be built (missing key), shown in red in the model row.
+    key_errors: BTreeMap<String, String>,
+    factory: Factory,
+    /// Project root, named in the system prompt.
+    root: PathBuf,
+    /// Counts ticks while something streams; drives the spinner.
+    frame: usize,
+    strip_offset: usize,
+    strip_width: usize,
+    strip_shown: Option<usize>,
+    /// Rows of the message view at the last render, for PgUp and PgDn.
+    view_height: usize,
+    /// Most lines the active view can scroll up, at the last render.
+    max_scroll: usize,
+}
+
+impl AgentPane {
+    /// An empty pane with one chat, providers from the presets and keys from the environment.
+    pub fn new() -> Self {
+        Self::from_state(&Value::Null)
+    }
+
+    /// A pane rebuilt from its saved state, with keys from the environment.
+    pub fn from_state(state: &Value) -> Self {
+        Self::restore(state, default_factory())
+    }
+
+    /// A pane with one chat whose providers are built by `factory`. Provider keys are checked
+    /// through the factory straight away, so the model row shows missing keys.
+    pub fn with_factory(factory: Factory) -> Self {
+        let mut pane = Self::empty(factory, default_root());
+        pane.new_chat(None)
+            .expect("the default provider is a preset");
+        pane.refresh_keys();
+        pane
+    }
+
+    /// A pane rebuilt from `state` whose providers are built by `factory`.
+    pub fn restore(state: &Value, factory: Factory) -> Self {
+        let saved: SavedState = serde_json::from_value(state.clone()).unwrap_or_default();
+        let root = saved
+            .root
+            .filter(|r| !r.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(default_root);
+        let mut pane = Self::empty(factory, root);
+        for chat in saved.chats {
+            let mut restored = Chat::new(chat.title, chat.provider, chat.model, chat.effort);
+            restored.messages = chat.messages;
+            restored.view = chat.view;
+            pane.chats.push(restored);
+        }
+        if pane.chats.is_empty() {
+            pane.new_chat(None)
+                .expect("the default provider is a preset");
+        }
+        pane.active = saved.active.min(pane.chats.len() - 1);
+        pane
+    }
+
+    fn empty(factory: Factory, root: PathBuf) -> Self {
+        AgentPane {
+            chats: Vec::new(),
+            active: 0,
+            providers: presets(),
+            default_provider: "claude".to_string(),
+            default_effort: Some("medium".to_string()),
+            key_errors: BTreeMap::new(),
+            factory,
+            root,
+            frame: 0,
+            strip_offset: 0,
+            strip_width: 0,
+            strip_shown: None,
+            view_height: 1,
+            max_scroll: 0,
+        }
+    }
+
+    /// Applies the `[providers.*]` tables and `[agent]` section (`provider`, `effort`) of the
+    /// config file text, and sets the project root. Keys are checked again afterwards. On error
+    /// nothing changes.
+    pub fn configure(&mut self, config_toml: &str, root: &Path) -> Result<(), String> {
+        let providers = configured(config_toml).map_err(|e| format!("config.toml ignored: {e}"))?;
+        let table: toml::Value =
+            toml::from_str(config_toml).map_err(|e| format!("config.toml ignored: {e}"))?;
+        let agent = table.get("agent").and_then(toml::Value::as_table);
+        let text = |key: &str, default: &str| {
+            agent
+                .and_then(|a| a.get(key))
+                .and_then(toml::Value::as_str)
+                .unwrap_or(default)
+                .to_string()
+        };
+        let provider = text("provider", "claude");
+        let effort = text("effort", "medium");
+        if !providers.iter().any(|p| p.name == provider) {
+            return Err(format!("[agent] provider '{provider}' is not configured"));
+        }
+        validate_effort(&effort)?;
+        self.providers = providers;
+        self.default_provider = provider;
+        self.default_effort = Some(effort);
+        self.root = root.to_path_buf();
+        self.refresh_keys();
+        Ok(())
+    }
+
+    /// Checks every configured provider with the factory and remembers which cannot be built.
+    fn refresh_keys(&mut self) {
+        self.key_errors.clear();
+        for cfg in &self.providers {
+            if let Err(err) = (self.factory)(cfg) {
+                let message = match &cfg.api_key_env {
+                    Some(var) => format!("no key: set {var}"),
+                    None => format!("{err:#}"),
+                };
+                self.key_errors.insert(cfg.name.clone(), message);
+            }
+        }
+    }
+
+    /// The chats in sub-tab order.
+    pub fn chats(&self) -> &[Chat] {
+        &self.chats
+    }
+
+    /// Index of the active chat.
+    pub fn active_index(&self) -> usize {
+        self.active
+    }
+
+    /// The chats, for tests that build histories directly.
+    #[cfg(test)]
+    pub(crate) fn chats_mut(&mut self) -> &mut Vec<Chat> {
+        &mut self.chats
+    }
+
+    /// The configured providers.
+    pub fn providers(&self) -> &[ProviderConfig] {
+        &self.providers
+    }
+
+    /// Adds a chat with `provider` (the default when `None`) and makes it active.
+    pub fn new_chat(&mut self, provider: Option<&str>) -> Result<(), String> {
+        let name = provider.unwrap_or(&self.default_provider).to_string();
+        let cfg = self
+            .providers
+            .iter()
+            .find(|p| p.name == name)
+            .ok_or_else(|| format!("no provider named {name}; known: {}", self.provider_names()))?;
+        let chat = Chat::new(
+            format!("chat {}", self.chats.len() + 1),
+            cfg.name.clone(),
+            cfg.model.clone(),
+            self.default_effort.clone(),
+        );
+        self.chats.push(chat);
+        self.active = self.chats.len() - 1;
+        self.strip_shown = None;
+        Ok(())
+    }
+
+    fn provider_names(&self) -> String {
+        self.providers
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// Closes the chat at `index`, cancelling it if it streams. Closing the last chat starts a
+    /// fresh one.
+    fn close_chat(&mut self, index: usize) {
+        if index >= self.chats.len() {
+            return;
+        }
+        let gone = self.chats.remove(index);
+        if let ChatState::Streaming { cancel, .. } = &gone.state {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        if self.chats.is_empty() {
+            let _ = self.new_chat(None);
+            return;
+        }
+        self.active = index.saturating_sub(1).min(self.chats.len() - 1);
+        self.strip_shown = None;
+    }
+
+    /// Moves to the chat `delta` places away, wrapping around.
+    fn step(&mut self, delta: i32) {
+        let count = self.chats.len() as i64;
+        if count > 0 {
+            self.active = (self.active as i64 + i64::from(delta)).rem_euclid(count) as usize;
+        }
+    }
+
+    fn activate(&mut self, index: usize) {
+        if index < self.chats.len() {
+            self.active = index;
+        }
+    }
+
+    /// Sets the provider of the active chat; its model becomes that provider's model.
+    fn set_provider(&mut self, name: &str) -> Result<(), String> {
+        let cfg = self
+            .providers
+            .iter()
+            .find(|p| p.name == name)
+            .ok_or_else(|| format!("no provider named {name}; known: {}", self.provider_names()))?
+            .clone();
+        let chat = self.active_chat_mut();
+        chat.provider = cfg.name;
+        chat.model = cfg.model;
+        chat.served_by = None;
+        Ok(())
+    }
+
+    /// Next provider in the configured order, for the model row click and the menu.
+    fn cycle_provider(&mut self) {
+        if self.providers.is_empty() {
+            return;
+        }
+        let current = self.active_chat().provider.clone();
+        let next = self
+            .providers
+            .iter()
+            .position(|p| p.name == current)
+            .map_or(0, |i| (i + 1) % self.providers.len());
+        let name = self.providers[next].name.clone();
+        let _ = self.set_provider(&name);
+    }
+
+    fn active_chat(&self) -> &Chat {
+        &self.chats[self.active]
+    }
+
+    fn active_chat_mut(&mut self) -> &mut Chat {
+        &mut self.chats[self.active]
+    }
+
+    /// The system prompt. It is the same for every request of a pane, so it stays byte-stable
+    /// within a chat.
+    fn system_prompt(&self) -> String {
+        format!(
+            "You are the agent of robotou, a terminal workspace for coding with an editor, a \
+             terminal, git and this chat pane.\nProject root: {}\nOperating system: {}.\nAnswer \
+             concisely. Tools cannot be run yet, so work from the text the user gives you.",
+            self.root.display(),
+            std::env::consts::OS
+        )
+    }
+
+    /// Starts a worker thread that streams the active history of chat `index`. The provider is
+    /// built here, on the caller's thread.
+    fn launch(&mut self, index: usize) -> Result<(), String> {
+        let chat = &self.chats[index];
+        let cfg = self
+            .providers
+            .iter()
+            .find(|p| p.name == chat.provider)
+            .cloned()
+            .ok_or_else(|| format!("unknown provider {}", chat.provider))?;
+        let provider = (self.factory)(&cfg).map_err(|e| format!("{e:#}"))?;
+        let request = ChatRequest {
+            model: chat.model.clone(),
+            system: self.system_prompt(),
+            messages: chat.messages.clone(),
+            tools: Vec::new(),
+            effort: chat.effort.clone(),
+            max_tokens: DEFAULT_MAX_TOKENS,
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let flag = Arc::clone(&cancel);
+        std::thread::spawn(move || {
+            let mut sink = |event: StreamEvent| {
+                let _ = tx.send(Event::Stream(event));
+            };
+            let result = provider
+                .stream(&request, &flag, &mut sink)
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Event::Done(result));
+        });
+        let chat = &mut self.chats[index];
+        chat.state = ChatState::Streaming { cancel, rx };
+        chat.begin_stream();
+        Ok(())
+    }
+
+    /// Handles the end of a stream and starts the next one when the model asked for tools.
+    fn finish(&mut self, index: usize, result: Result<crate::types::Turn, String>) {
+        if self.chats[index].on_done(result) {
+            if let Err(error) = self.launch(index) {
+                self.chats[index].rollback(error);
+            }
+        }
+    }
+
+    /// Sends a message of the active chat whose mentions were expanded by the app.
+    fn send_expanded(&mut self, display: &str, attachments: &[(String, String)], ctx: &mut Ctx) {
+        if self.active_chat().is_streaming() {
+            ctx.notify("a reply is still running: Esc stops it");
+            return;
+        }
+        let index = self.active;
+        self.chats[index].push_user(display, attachments);
+        match self.launch(index) {
+            Ok(()) => {
+                let chat = &mut self.chats[index];
+                if chat.input.trim() == display.trim() {
+                    chat.input.clear();
+                    chat.cursor = 0;
+                }
+            }
+            Err(error) => self.chats[index].rollback(error),
+        }
+    }
+
+    /// Asks the active chat to stop its reply. The partial reply is kept and marked.
+    fn cancel_active(&mut self) -> bool {
+        match &self.active_chat().state {
+            ChatState::Streaming { cancel, .. } => {
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Validates an effort level and sets it on the active chat.
+    fn set_effort(&mut self, level: &str) -> Result<(), String> {
+        validate_effort(level)?;
+        self.active_chat_mut().effort = Some(level.to_string());
+        Ok(())
+    }
+
+    /// Handles a key in the input box or the view.
+    fn key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
+        let shift_or_alt = key
+            .modifiers
+            .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT);
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let page = self.view_height.max(2) - 1;
+        match key.code {
+            KeyCode::Esc => {
+                if self.active_chat().is_streaming() {
+                    self.cancel_active();
+                } else {
+                    self.active_chat_mut().input.clear();
+                    self.active_chat_mut().cursor = 0;
+                }
+            }
+            KeyCode::Enter if shift_or_alt => self.insert('\n'),
+            KeyCode::Enter => self.submit(ctx),
+            KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
+                self.insert(c)
+            }
+            KeyCode::Backspace => self.edit(|chat| {
+                if chat.cursor > 0 {
+                    remove_char(&mut chat.input, chat.cursor - 1);
+                    chat.cursor -= 1;
+                }
+            }),
+            KeyCode::Delete => self.edit(|chat| {
+                if chat.cursor < char_len(&chat.input) {
+                    remove_char(&mut chat.input, chat.cursor);
+                }
+            }),
+            KeyCode::Left => self.edit(|chat| chat.cursor = chat.cursor.saturating_sub(1)),
+            KeyCode::Right => self.edit(|chat| {
+                chat.cursor = (chat.cursor + 1).min(char_len(&chat.input));
+            }),
+            KeyCode::Home => self.edit(|chat| chat.cursor = line_start(&chat.input, chat.cursor)),
+            KeyCode::End => self.edit(|chat| chat.cursor = line_end(&chat.input, chat.cursor)),
+            KeyCode::Up => return self.up(),
+            KeyCode::Down => self.edit(|chat| chat.cursor = move_line(&chat.input, chat.cursor, 1)),
+            KeyCode::PageUp => self.scroll_up(page),
+            KeyCode::PageDown => self.scroll_down(page),
+            _ => return Handled::No,
+        }
+        Handled::Yes
+    }
+
+    /// Runs an edit of the active chat's input box.
+    fn edit(&mut self, f: impl FnOnce(&mut Chat)) {
+        f(self.active_chat_mut());
+    }
+
+    fn insert(&mut self, c: char) {
+        let chat = self.active_chat_mut();
+        insert_char(&mut chat.input, chat.cursor, c);
+        chat.cursor += 1;
+    }
+
+    /// Enter: asks the app to send the input (after expanding its mentions).
+    fn submit(&mut self, ctx: &mut Ctx) {
+        let chat = self.active_chat();
+        if chat.is_streaming() {
+            ctx.notify("a reply is still running: Esc stops it");
+            return;
+        }
+        let text = chat.input.trim().to_string();
+        if !text.is_empty() {
+            ctx.agent_send(text);
+        }
+    }
+
+    /// Up moves to the line above; on the first line it moves to the start, and from the start
+    /// it recalls the last message sent.
+    fn up(&mut self) -> Handled {
+        let chat = self.active_chat();
+        let line = chat.input[..byte_index(&chat.input, chat.cursor)]
+            .matches('\n')
+            .count();
+        if line > 0 {
+            let chat = self.active_chat_mut();
+            chat.cursor = move_line(&chat.input, chat.cursor, -1);
+            return Handled::Yes;
+        }
+        if chat.cursor > 0 {
+            self.active_chat_mut().cursor = 0;
+            return Handled::Yes;
+        }
+        let Some(last) = chat.last_sent().map(str::to_string) else {
+            return Handled::No;
+        };
+        let chat = self.active_chat_mut();
+        chat.cursor = char_len(&last);
+        chat.input = last;
+        Handled::Yes
+    }
+
+    fn scroll_up(&mut self, lines: usize) {
+        let max = self.max_scroll;
+        let chat = self.active_chat_mut();
+        chat.scroll = (chat.scroll + lines).min(max);
+    }
+
+    fn scroll_down(&mut self, lines: usize) {
+        let chat = self.active_chat_mut();
+        chat.scroll = chat.scroll.saturating_sub(lines);
+    }
+
+    /// The strip of chats, as the tab strip shows them.
+    fn strip(&self) -> Strip {
+        let items: Vec<TabInfo<'_>> = self
+            .chats
+            .iter()
+            .map(|c| TabInfo {
+                name: c.title.clone(),
+                path: None,
+                read_only: false,
+                dirty: c.is_streaming(),
+            })
+            .collect();
+        Strip::build(&items, self.active)
+    }
+
+    /// Mouse on the strip row: click switches or closes a chat, the wheel steps through them.
+    fn strip_mouse(&mut self, ev: MouseEvent) {
+        let strip = self.strip();
+        let click = strip.click(self.strip_width, self.strip_offset, usize::from(ev.column));
+        match (ev.kind, click) {
+            (MouseEventKind::ScrollUp, _) => self.step(-1),
+            (MouseEventKind::ScrollDown, _) => self.step(1),
+            (MouseEventKind::Down(MouseButton::Left), Some(Click::Back)) => {
+                self.strip_offset = strip.scroll_offset(self.strip_offset, false);
+            }
+            (MouseEventKind::Down(MouseButton::Left), Some(Click::Forward)) => {
+                self.strip_offset = strip.scroll_offset(self.strip_offset, true);
+            }
+            (MouseEventKind::Down(MouseButton::Left), Some(Click::Tab(i))) => self.activate(i),
+            (MouseEventKind::Down(MouseButton::Left), Some(Click::Close(i)))
+            | (MouseEventKind::Down(MouseButton::Middle), Some(Click::Tab(i) | Click::Close(i))) => {
+                self.close_chat(i)
+            }
+            _ => {}
+        }
+    }
+
+    /// Applies the `agent.*` commands. Returns false for an unknown one.
+    fn command(&mut self, id: &str, args: &[String], ctx: &mut Ctx) -> bool {
+        let rest = args.join(" ");
+        let result = match id {
+            "agent.ask" => {
+                if rest.trim().is_empty() {
+                    Err("usage: /ask <text>".to_string())
+                } else if self.active_chat().is_streaming() {
+                    Err("a reply is still running: Esc stops it".to_string())
+                } else {
+                    ctx.agent_send(rest.trim().to_string());
+                    Ok(())
+                }
+            }
+            "agent.new_chat" => {
+                let provider = args.first().map(String::as_str);
+                self.new_chat(provider)
+            }
+            "agent.provider" => match args.first() {
+                Some(name) => self.set_provider(name),
+                None => Err("usage: /provider <name>".to_string()),
+            },
+            "agent.model" => match rest.trim() {
+                "" => Err("usage: /model <id>".to_string()),
+                model => {
+                    let model = model.to_string();
+                    self.active_chat_mut().model = model;
+                    self.active_chat_mut().served_by = None;
+                    Ok(())
+                }
+            },
+            "agent.effort" => match args.first() {
+                Some(level) => self.set_effort(level),
+                None => Err(format!("usage: /effort {}", EFFORTS.join("|"))),
+            },
+            "agent.cancel" => {
+                if self.cancel_active() {
+                    Ok(())
+                } else {
+                    Err("nothing to stop".to_string())
+                }
+            }
+            "agent.cycle_provider" => {
+                self.cycle_provider();
+                Ok(())
+            }
+            "agent.configure" => {
+                let root = PathBuf::from(args.first().map_or("", String::as_str));
+                let text = args.get(1).map_or("", String::as_str);
+                self.configure(text, &root)
+            }
+            "agent.paste" => {
+                let text = args
+                    .first()
+                    .map_or("", String::as_str)
+                    .replace("\r\n", "\n");
+                for c in text.chars() {
+                    self.insert(c);
+                }
+                Ok(())
+            }
+            _ => return false,
+        };
+        if let Err(message) = result {
+            ctx.notify(message);
+        }
+        true
+    }
+}
+
+impl Default for AgentPane {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Pane for AgentPane {
+    fn kind(&self) -> PaneKind {
+        PaneKind::Agent
+    }
+
+    fn title(&self) -> String {
+        "agent".into()
+    }
+
+    fn render(&mut self, area: Rect, buf: &mut Buffer, focused: bool) {
+        draw::render(self, area, buf, focused);
+    }
+
+    fn handle_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
+        if key.kind == KeyEventKind::Release {
+            return Handled::No;
+        }
+        self.key(key, ctx)
+    }
+
+    fn handle_mouse(&mut self, ev: MouseEvent, _ctx: &mut Ctx) -> Handled {
+        if ev.row == 0 {
+            if matches!(
+                ev.kind,
+                MouseEventKind::Down(_) | MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+            ) {
+                self.strip_mouse(ev);
+                return Handled::Yes;
+            }
+            return Handled::No;
+        }
+        if ev.row == 1 {
+            if ev.kind == MouseEventKind::Down(MouseButton::Left) {
+                self.cycle_provider();
+                return Handled::Yes;
+            }
+            return Handled::No;
+        }
+        match ev.kind {
+            MouseEventKind::ScrollUp => {
+                self.scroll_up(WHEEL_LINES);
+                Handled::Yes
+            }
+            MouseEventKind::ScrollDown => {
+                self.scroll_down(WHEEL_LINES);
+                Handled::Yes
+            }
+            _ => Handled::No,
+        }
+    }
+
+    fn handle_event(&mut self, ev: &PaneEvent, ctx: &mut Ctx) {
+        match ev {
+            PaneEvent::SubTab(step) => self.step(*step),
+            PaneEvent::NewSubTab => {
+                if let Err(message) = self.new_chat(None) {
+                    ctx.notify(message);
+                }
+            }
+            PaneEvent::CloseSubTab => self.close_chat(self.active),
+            PaneEvent::AgentSendExpanded {
+                display,
+                attachments,
+            } => self.send_expanded(display, attachments, ctx),
+            PaneEvent::GitStatus(_) | PaneEvent::Lsp(_) | PaneEvent::Locations { .. } => {}
+        }
+    }
+
+    fn menu(&self) -> Vec<MenuItem> {
+        [
+            ("c", "new chat", "agent.new_chat"),
+            ("x", "close chat", "subtab.close"),
+            ("b", "stop reply", "agent.cancel"),
+            ("y", "next provider", "agent.cycle_provider"),
+        ]
+        .into_iter()
+        .map(|(key, label, command)| MenuItem {
+            key: key.to_string(),
+            label: label.to_string(),
+            command: command.into(),
+        })
+        .collect()
+    }
+
+    fn hints(&self) -> Vec<(String, String)> {
+        [
+            ("Enter", "send"),
+            ("Shift+Enter", "newline"),
+            ("Alt+T", "new chat"),
+            ("Alt+W", "close chat"),
+            ("Alt+←/→", "switch"),
+            ("PgUp", "scroll"),
+        ]
+        .into_iter()
+        .map(|(key, label)| (key.to_string(), label.to_string()))
+        .collect()
+    }
+
+    fn save_state(&self) -> Value {
+        let chats = self
+            .chats
+            .iter()
+            .map(|chat| {
+                // A streaming reply is not in the history yet: save up to its user message.
+                let keep = if chat.is_streaming() {
+                    chat.run.turn_start.min(chat.messages.len())
+                } else {
+                    chat.messages.len()
+                };
+                let view_from = chat.view.len().saturating_sub(SAVED_VIEW);
+                SavedChat {
+                    title: chat.title.clone(),
+                    provider: chat.provider.clone(),
+                    model: chat.model.clone(),
+                    effort: chat.effort.clone(),
+                    messages: trim_history(&chat.messages[..keep]),
+                    view: chat.view[view_from..].to_vec(),
+                }
+            })
+            .collect();
+        let saved = SavedState {
+            root: Some(self.root.to_string_lossy().into_owned()),
+            chats,
+            active: self.active,
+        };
+        serde_json::to_value(saved).unwrap_or(Value::Null)
+    }
+
+    fn tick(&mut self) -> bool {
+        let mut changed = false;
+        let mut streaming = false;
+        for index in 0..self.chats.len() {
+            while let ChatState::Streaming { rx, .. } = &self.chats[index].state {
+                let received = rx.try_recv();
+                changed = true;
+                match received {
+                    Ok(Event::Stream(event)) => self.chats[index].on_stream(event),
+                    Ok(Event::Done(result)) => {
+                        self.finish(index, result);
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        self.finish(index, Err("the reply stopped unexpectedly".to_string()));
+                        break;
+                    }
+                }
+            }
+            streaming |= self.chats[index].is_streaming();
+        }
+        if streaming {
+            self.frame = self.frame.wrapping_add(1);
+            changed = true;
+        }
+        changed
+    }
+
+    fn status(&self) -> Option<String> {
+        self.active_chat()
+            .is_streaming()
+            .then(|| "streaming".to_string())
+    }
+
+    fn wants_esc(&self) -> bool {
+        let chat = self.active_chat();
+        chat.is_streaming() || !chat.input.is_empty()
+    }
+
+    fn sub_tab_count(&self) -> usize {
+        self.chats.len()
+    }
+
+    fn run_command(&mut self, id: &str, args: &[String], ctx: &mut Ctx) -> bool {
+        self.command(id, args, ctx)
+    }
+}
+
+/// The factory of a real run: providers built from the environment.
+fn default_factory() -> Factory {
+    Box::new(build)
+}
+
+/// The project root when none is known: the working directory.
+fn default_root() -> PathBuf {
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+/// Checks an effort level against [`EFFORTS`].
+pub fn validate_effort(level: &str) -> Result<(), String> {
+    if EFFORTS.contains(&level) {
+        Ok(())
+    } else {
+        Err(format!("effort must be one of {}", EFFORTS.join(", ")))
+    }
+}
+
+fn char_len(text: &str) -> usize {
+    text.chars().count()
+}
+
+/// Byte index of char index `at` (clamped to the end).
+fn byte_index(text: &str, at: usize) -> usize {
+    text.char_indices().nth(at).map_or(text.len(), |(i, _)| i)
+}
+
+fn insert_char(text: &mut String, at: usize, c: char) {
+    text.insert(byte_index(text, at), c);
+}
+
+fn remove_char(text: &mut String, at: usize) {
+    let start = byte_index(text, at);
+    let end = byte_index(text, at + 1);
+    text.replace_range(start..end, "");
+}
+
+/// Char index of the start of the line holding char index `at`.
+fn line_start(text: &str, at: usize) -> usize {
+    text.chars()
+        .take(at)
+        .collect::<Vec<_>>()
+        .iter()
+        .rposition(|c| *c == '\n')
+        .map_or(0, |i| i + 1)
+}
+
+/// Char index of the end of the line holding char index `at`.
+fn line_end(text: &str, at: usize) -> usize {
+    text.chars()
+        .enumerate()
+        .skip(at)
+        .find(|(_, c)| *c == '\n')
+        .map_or(char_len(text), |(i, _)| i)
+}
+
+/// The char index one line up (`delta` -1) or down (`delta` 1) at the same column, clamped.
+fn move_line(text: &str, at: usize, delta: i32) -> usize {
+    let start = line_start(text, at);
+    let column = at - start;
+    if delta < 0 {
+        if start == 0 {
+            return at;
+        }
+        let prev_end = start - 1;
+        let prev_start = line_start(text, prev_end);
+        prev_start + column.min(prev_end - prev_start)
+    } else {
+        let end = line_end(text, at);
+        if end >= char_len(text) {
+            return at;
+        }
+        let next_start = end + 1;
+        let next_end = line_end(text, next_start);
+        next_start + column.min(next_end - next_start)
+    }
+}
+
+#[cfg(test)]
+mod edit_tests {
+    use super::*;
+
+    #[test]
+    fn cursor_moves_by_lines() {
+        let text = "ab\ncdef\ng";
+        assert_eq!(line_start(text, 5), 3);
+        assert_eq!(line_end(text, 4), 7);
+        // From column 3 of "cdef" up to "ab": the column is clamped to its end.
+        assert_eq!(move_line(text, 6, -1), 2);
+        // From "ab" column 1 down to "cdef" column 1.
+        assert_eq!(move_line(text, 1, 1), 4);
+        assert_eq!(move_line(text, 0, -1), 0);
+        assert_eq!(move_line(text, 8, 1), 8);
+    }
+
+    #[test]
+    fn multibyte_editing_uses_char_indices() {
+        let mut text = String::from("héllo");
+        remove_char(&mut text, 1);
+        assert_eq!(text, "hllo");
+        insert_char(&mut text, 1, 'é');
+        assert_eq!(text, "héllo");
+    }
+
+    #[test]
+    fn efforts_are_validated() {
+        assert!(validate_effort("xhigh").is_ok());
+        assert!(validate_effort("huge").unwrap_err().contains("low, medium"));
+    }
+}

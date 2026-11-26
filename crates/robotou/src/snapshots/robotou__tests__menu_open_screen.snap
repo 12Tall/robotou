@@ -4,9 +4,9 @@ expression: screen(&mut app)
 ---
 " 1 code   2 sql   3 web   4 settings                                    files   git   term   agent  "
 "┌ 1 files ─────────────────┐┌ 3 editor ────────────────────┐┌ 5 agent ─────────────────────────────┐"
-"│▾ project                 ││Welcome to robotou.           ││agent                                 │"
-"│  ▸ src                   ││                              ││                                      │"
-"│    .gitignore            ││Esc            menu           ││Agent: later milestone                │"
+"│▾ project                 ││Welcome to robotou.           ││ chat 1 ×                             │"
+"│  ▸ src                   ││                              ││◆ claude · claude-opus-5-5 · effort me│"
+"│    .gitignore            ││Esc            menu           ││Ask about this project. Enter sends, S│"
 "│    README.md             ││Esc /          commands       ┌ menu ─────────────────────────────────┐"
 "│                          ││Ctrl+Shift+A   palette        │ b       save                          │"
 "│                          ││Alt+PgUp/PgDn  tabs           │ d       duplicate line                │"

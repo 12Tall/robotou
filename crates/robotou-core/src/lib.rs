@@ -9,6 +9,7 @@ pub mod layout;
 pub mod lsp;
 pub mod pane;
 pub mod session;
+pub mod tabstrip;
 pub mod theme;
 pub mod workspace;
 

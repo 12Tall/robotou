@@ -13,3 +13,10 @@ thiserror.workspace = true
 tracing.workspace = true
 toml.workspace = true
 ureq.workspace = true
+robotou-core = { path = "../robotou-core" }
+ratatui.workspace = true
+unicode-width.workspace = true
+
+[features]
+# Scripted fake provider for tests of this crate and of the app.
+testing = []

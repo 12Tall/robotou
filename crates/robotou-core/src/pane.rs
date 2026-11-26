@@ -85,6 +85,13 @@ pub enum PaneEvent {
         /// The locations and the text of their lines.
         items: Vec<(Location, String)>,
     },
+    /// A message the agent pane asked to send, after the app expanded its `@` mentions. `display`
+    /// is the text as typed; each attachment is `(label, text)`, where the label is shown as a chip
+    /// such as `@file src/main.rs · 120 lines`.
+    AgentSendExpanded {
+        display: String,
+        attachments: Vec<(String, String)>,
+    },
 }
 
 /// One entry of a context menu (the Esc which-key menu).
@@ -137,6 +144,12 @@ pub enum Request {
     /// Apply edits to several files: open the files that are not open, then edit them as one
     /// undo step each, without saving.
     WorkspaceEdit(FileEdits),
+    /// The agent pane sends a message. The app expands its `@` mentions and delivers the result
+    /// back as [`PaneEvent::AgentSendExpanded`].
+    AgentSend {
+        /// The message as typed.
+        text: String,
+    },
 }
 
 impl Ctx {
@@ -195,6 +208,11 @@ impl Ctx {
     /// Requests that edits are applied to files (see [`Request::WorkspaceEdit`]).
     pub fn workspace_edit(&mut self, edits: FileEdits) {
         self.requests.push(Request::WorkspaceEdit(edits));
+    }
+
+    /// Requests that the agent sends `text` (see [`Request::AgentSend`]).
+    pub fn agent_send(&mut self, text: impl Into<String>) {
+        self.requests.push(Request::AgentSend { text: text.into() });
     }
 
     /// Removes and returns all requests recorded so far.
@@ -295,6 +313,16 @@ pub trait Pane {
     /// is more than one, and the pane otherwise.
     fn sub_tab_count(&self) -> usize {
         0
+    }
+    /// The selected text of the active editor buffer; `None` when nothing is selected or the
+    /// pane is not an editor.
+    fn selection_text(&self) -> Option<String> {
+        None
+    }
+    /// The last `lines` lines of the active terminal session's screen and scrollback, oldest
+    /// first; `None` for panes that are not terminals.
+    fn recent_output(&self, _lines: usize) -> Option<String> {
+        None
     }
 }
 
