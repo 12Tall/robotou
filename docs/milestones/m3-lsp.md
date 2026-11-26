@@ -8,8 +8,8 @@ Roadmap item M4 ("Smart editor via LSP"). Builds on milestones 1 and 2.
   server for that project root, if it is installed. If it is missing, the status line shows that once and
   the editor works as before.
 - Diagnostics: errors and warnings are underlined (red / yellow), marked in the gutter, listed in a
-  **Problems** view (a new sub-tab of the git dock is wrong; use a center pane opened with `/problems`
-  or Alt+6), and the message under the cursor shows in the status line. F2 / Shift+F2 jump to the next or
+  **Problems** view (a center pane opened with `/problems`)
+  and the message under the cursor shows in the status line. F2 / Shift+F2 jump to the next or
   previous problem (JetBrains).
 - Completion: popup while typing after an identifier character or a trigger character, and with
   Ctrl+Space. Up/Down select, Enter/Tab accept (text edits applied properly, including `textEdit`
