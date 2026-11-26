@@ -213,11 +213,11 @@ impl EditorPane {
     /// Opens a file as a sub-tab, or switches to it when it is already open. The error text
     /// is ready to show to the user.
     pub fn open(&mut self, path: &Path) -> Result<(), String> {
-        if let Some(index) = self
-            .buffers
-            .iter()
-            .position(|b| b.path.as_deref() == Some(path))
-        {
+        if let Some(index) = self.buffers.iter().position(|b| {
+            b.path
+                .as_deref()
+                .is_some_and(|p| robotou_core::same_file(p, path))
+        }) {
             self.active = index;
             return Ok(());
         }
@@ -228,6 +228,63 @@ impl EditorPane {
         let buffer = Buffer::open(path).map_err(|err| format!("cannot open {name}: {err}"))?;
         self.insert_after_active(buffer);
         self.request_marks(path);
+        Ok(())
+    }
+
+    /// Replaces the text of the file at `path` with `text` for an agent change: the buffer is opened
+    /// (or created when the file does not exist yet), only the changed part is replaced, as one undo
+    /// step, the file is saved and `changed` lines are flashed.
+    fn write_text(
+        &mut self,
+        path: &Path,
+        text: &str,
+        changed: &[usize],
+        ctx: &mut Ctx,
+    ) -> Result<(), String> {
+        let index = match self.buffers.iter().position(|b| {
+            b.path
+                .as_deref()
+                .is_some_and(|p| robotou_core::same_file(p, path))
+        }) {
+            Some(index) => index,
+            None => {
+                let buffer = if path.is_file() {
+                    Buffer::open(path)
+                        .map_err(|err| format!("cannot open {}: {err}", path.display()))?
+                } else {
+                    Buffer::from_text(Some(path.to_path_buf()), "")
+                };
+                self.insert_after_active(buffer);
+                self.active
+            }
+        };
+        if self.buffers[index].read_only {
+            return Err(format!("{} is read-only", path.display()));
+        }
+        // The servers must see the text that is written, so the pending edits go first.
+        self.flush_lsp(ctx);
+        let buf = &mut self.buffers[index];
+        let old: Vec<char> = buf.rope.to_string().chars().collect();
+        let new: Vec<char> = text.chars().collect();
+        if old != new {
+            let shortest = old.len().min(new.len());
+            let prefix = (0..shortest).take_while(|&i| old[i] == new[i]).count();
+            let suffix = (0..shortest - prefix)
+                .take_while(|&i| old[old.len() - 1 - i] == new[new.len() - 1 - i])
+                .count();
+            let old_end = old.len() - suffix;
+            let new_end = new.len() - suffix;
+            let piece: String = new[prefix..new_end].iter().collect();
+            buf.replace_char_ranges(&[(prefix..old_end, piece)]);
+            buf.save().map_err(|err| format!("save failed: {err}"))?;
+            if buf.lsp_opened() {
+                ctx.lsp_sync(DocSync::Save {
+                    path: path.to_path_buf(),
+                });
+            }
+            self.request_marks(path);
+        }
+        self.buffers[index].flash_lines(changed.to_vec());
         Ok(())
     }
 
@@ -650,6 +707,7 @@ impl Pane for EditorPane {
         let decor = view::Decor {
             git,
             diagnostics: &text.diagnostics,
+            flash: text.flashing(),
         };
         view::draw(
             text_area,
@@ -734,7 +792,10 @@ impl Pane for EditorPane {
             }
             PaneEvent::GitStatus(_) => self.request_all_marks(),
             PaneEvent::Lsp(reply) => self.lsp_reply(reply, ctx),
-            PaneEvent::Locations { .. } => {}
+            PaneEvent::Locations { .. }
+            | PaneEvent::AgentSendExpanded { .. }
+            | PaneEvent::AgentToolResult { .. }
+            | PaneEvent::AgentPreview { .. } => {}
         }
     }
 
@@ -748,6 +809,10 @@ impl Pane for EditorPane {
         while let Ok((path, marks)) = self.mark_rx.try_recv() {
             self.git_marks.insert(path, marks);
             changed = true;
+        }
+        for buf in &mut self.buffers {
+            // A highlight is drawn until it runs out, so the screen is redrawn until then.
+            changed |= buf.expire_flash() || !buf.flashing().is_empty();
         }
         changed
     }
@@ -810,6 +875,31 @@ impl Pane for EditorPane {
         serde_json::to_value(SavedState { files, active }).unwrap_or(Value::Null)
     }
 
+    fn selection_text(&self) -> Option<String> {
+        self.active_buffer()?.selected_text()
+    }
+
+    fn open_file_text(&self, path: &Path) -> Option<String> {
+        self.buffers
+            .iter()
+            .find(|b| {
+                b.path
+                    .as_deref()
+                    .is_some_and(|p| robotou_core::same_file(p, path))
+            })
+            .map(|b| b.rope.to_string())
+    }
+
+    fn agent_write(
+        &mut self,
+        path: &Path,
+        text: &str,
+        changed_lines: &[usize],
+        ctx: &mut Ctx,
+    ) -> Option<Result<(), String>> {
+        Some(self.write_text(path, text, changed_lines, ctx))
+    }
+
     fn wants_esc(&self) -> bool {
         self.find.open
             || self.goto.is_some()
@@ -837,10 +927,11 @@ impl Pane for EditorPane {
     }
 
     fn open_text_line(&self, path: &Path, line: u32) -> Option<String> {
-        let buf = self
-            .buffers
-            .iter()
-            .find(|b| b.path.as_deref() == Some(path))?;
+        let buf = self.buffers.iter().find(|b| {
+            b.path
+                .as_deref()
+                .is_some_and(|p| robotou_core::same_file(p, path))
+        })?;
         ((line as usize) < buf.line_count()).then(|| buf.line_text(line as usize))
     }
 

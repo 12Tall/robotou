@@ -1,0 +1,1269 @@
+//! The tools of the agent, run by the app: it owns the files root, the editors, the terminal, the
+//! diagnostics and git. Paths are relative to the files root and refused when they leave it.
+//! Reads that are quick run on the spot. Searches, git and commands run on a short-lived thread
+//! (commands in a terminal session when there is one) and their answers are delivered from `tick`.
+//!
+//! Every answer goes back to the agent pane as `PaneEvent::AgentToolResult`. The pure helpers here
+//! (path rules, numbering, listing, searching, marker parsing) need no app and are unit tested.
+
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
+use std::fs;
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, TryRecvError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use ignore::WalkBuilder;
+use regex::Regex;
+use robotou_agent::diff;
+use robotou_agent::tools::{DEFAULT_COMMAND_TIMEOUT_SECS, MAX_COMMAND_TIMEOUT_SECS};
+use robotou_core::{Ctx, Diagnostic, PaneEvent, PaneId, PaneKind, Severity, SplitDir};
+use serde_json::Value;
+
+use crate::app::{App, DockKind, Focus};
+
+/// Lines `read_file` returns in one call.
+pub const READ_LINES: usize = 2000;
+/// Entries `list_dir` returns.
+pub const LIST_ENTRIES: usize = 500;
+/// Largest file `search_text` reads.
+pub const SEARCH_FILE_BYTES: u64 = 1024 * 1024;
+/// Matches `search_text` returns when the call does not say.
+pub const SEARCH_DEFAULT: usize = 100;
+/// The most matches `search_text` returns.
+pub const SEARCH_MAX: usize = 1000;
+/// Lines of command output the agent gets.
+pub const OUTPUT_LINES: usize = 300;
+/// Lines of terminal scrollback read when looking for a command's end.
+const SCROLLBACK_LINES: usize = 5000;
+
+/// A tool call that is still running when the app is asked for its result.
+pub enum AgentJob {
+    /// A tool on a short-lived thread; its answer comes on `rx`.
+    Thread {
+        chat_id: u64,
+        call_id: String,
+        rx: Receiver<(bool, String)>,
+    },
+    /// A command typed into a terminal session. Its output is read until the end marker shows up,
+    /// or until the timeout, when the command is interrupted.
+    Terminal {
+        chat_id: u64,
+        call_id: String,
+        session: String,
+        marker: String,
+        started: Instant,
+        timeout: Duration,
+    },
+}
+
+/// The path of `rel` under `root`, or an error when it leaves the root. `writing` also refuses
+/// the `.git` directory. Symbolic links that point outside the root are refused too.
+pub fn resolve(root: &Path, rel: &str, writing: bool) -> Result<PathBuf, String> {
+    let rel = rel.trim();
+    if rel.is_empty() {
+        return Err("the path is empty".to_string());
+    }
+    let root = fs::canonicalize(root).unwrap_or_else(|_| lexical(root));
+    let joined = if Path::new(rel).is_absolute() {
+        PathBuf::from(rel)
+    } else {
+        root.join(rel)
+    };
+    let path = lexical(&joined);
+    let outside = || format!("{rel} is outside the project");
+    if !path.starts_with(&root) {
+        return Err(outside());
+    }
+    let mut existing = path.as_path();
+    while !existing.exists() {
+        match existing.parent() {
+            Some(parent) => existing = parent,
+            None => break,
+        }
+    }
+    if let Ok(real) = fs::canonicalize(existing) {
+        if !real.starts_with(&root) {
+            return Err(outside());
+        }
+    }
+    if writing {
+        let inside = path.strip_prefix(&root).unwrap_or(&path);
+        if inside
+            .components()
+            .any(|c| c.as_os_str() == OsStr::new(".git"))
+        {
+            return Err(format!(
+                "{rel}: the .git directory is not written by the agent"
+            ));
+        }
+    }
+    Ok(path)
+}
+
+/// `path` with `.` and `..` resolved by text alone.
+fn lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// The lines `start..=end` (1-based, inclusive; the defaults are the whole text) as `  12│ text`,
+/// at most [`READ_LINES`] of them, with a note on what is left.
+pub fn number_lines(
+    text: &str,
+    start: Option<usize>,
+    end: Option<usize>,
+) -> Result<String, String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let total = lines.len();
+    if total == 0 {
+        return Ok("(empty file)".to_string());
+    }
+    let start = start.unwrap_or(1).max(1);
+    if start > total {
+        return Err(format!(
+            "start_line {start} is past the end of the file ({total} lines)"
+        ));
+    }
+    let end = end.unwrap_or(total).min(total);
+    if end < start {
+        return Err("end_line is before start_line".to_string());
+    }
+    let shown_end = end.min(start + READ_LINES - 1);
+    let mut out = String::new();
+    for number in start..=shown_end {
+        out.push_str(&format!("{number:>4}│ {}\n", lines[number - 1]));
+    }
+    if shown_end < end {
+        out.push_str(&format!(
+            "… {} more lines: call read_file again with start_line {}",
+            end - shown_end,
+            shown_end + 1
+        ));
+    }
+    Ok(out.trim_end_matches('\n').to_string())
+}
+
+/// The entries of a directory: sub-directories end with `/`, sorted, respecting `.gitignore`.
+pub fn list_dir(dir: &Path) -> Result<String, String> {
+    if !dir.is_dir() {
+        return Err(format!("{} is not a directory", dir.display()));
+    }
+    let walk = WalkBuilder::new(dir)
+        .max_depth(Some(1))
+        .require_git(false)
+        .hidden(false)
+        .filter_entry(|e| e.file_name() != ".git")
+        .build();
+    let mut entries = Vec::new();
+    for entry in walk.flatten() {
+        if entry.depth() == 0 {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if entry.file_type().is_some_and(|t| t.is_dir()) {
+            entries.push(format!("{name}/"));
+        } else {
+            entries.push(name);
+        }
+    }
+    entries.sort();
+    if entries.is_empty() {
+        return Ok("(empty directory)".to_string());
+    }
+    let more = entries.len().saturating_sub(LIST_ENTRIES);
+    entries.truncate(LIST_ENTRIES);
+    let mut out = entries.join("\n");
+    if more > 0 {
+        out.push_str(&format!("\n… {more} more entries"));
+    }
+    Ok(out)
+}
+
+/// Lines of `dir` (and below) that match `pattern`, as `path:line: text`, respecting `.gitignore`.
+/// Binary files and files over [`SEARCH_FILE_BYTES`] are skipped. At most `max` matches.
+pub fn search(root: &Path, pattern: &str, dir: &Path, max: usize) -> Result<String, String> {
+    let re = Regex::new(pattern).map_err(|e| format!("bad pattern: {e}"))?;
+    let walk = WalkBuilder::new(dir)
+        .require_git(false)
+        .hidden(false)
+        .filter_entry(|e| e.file_name() != ".git")
+        .build();
+    let mut matches = Vec::new();
+    let mut stopped = false;
+    'files: for entry in walk.flatten() {
+        if !entry.file_type().is_some_and(|t| t.is_file()) {
+            continue;
+        }
+        let path = entry.path();
+        let small = fs::metadata(path).is_ok_and(|m| m.len() <= SEARCH_FILE_BYTES);
+        if !small {
+            continue;
+        }
+        let Ok(bytes) = fs::read(path) else {
+            continue;
+        };
+        let head = &bytes[..bytes.len().min(8192)];
+        if head.contains(&0) {
+            continue;
+        }
+        let Ok(text) = String::from_utf8(bytes) else {
+            continue;
+        };
+        let shown = path
+            .strip_prefix(root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        for (index, line) in text.lines().enumerate() {
+            if re.is_match(line) {
+                if matches.len() >= max {
+                    stopped = true;
+                    break 'files;
+                }
+                matches.push(format!(
+                    "{shown}:{}: {}",
+                    index + 1,
+                    cut(line.trim_end(), 200)
+                ));
+            }
+        }
+    }
+    if matches.is_empty() {
+        return Ok("no matches".to_string());
+    }
+    let mut out = matches.join("\n");
+    if stopped {
+        out.push_str(&format!("\n… stopped at {max} matches"));
+    }
+    Ok(out)
+}
+
+/// The diagnostics of one file, or of every file, as `path:line:col: severity: message`.
+pub fn diagnostics_text(
+    root: &Path,
+    problems: &BTreeMap<PathBuf, Vec<Diagnostic>>,
+    only: Option<&Path>,
+) -> String {
+    let mut lines = Vec::new();
+    for (path, diagnostics) in problems {
+        if only.is_some_and(|wanted| wanted != path.as_path()) {
+            continue;
+        }
+        let shown = path
+            .strip_prefix(root)
+            .unwrap_or(path)
+            .display()
+            .to_string();
+        for d in diagnostics {
+            lines.push(format!(
+                "{shown}:{}:{}: {}: {}",
+                d.range.start.line + 1,
+                d.range.start.col + 1,
+                severity_word(d.severity),
+                d.message
+            ));
+        }
+    }
+    if lines.is_empty() {
+        "no problems".to_string()
+    } else {
+        lines.join("\n")
+    }
+}
+
+fn severity_word(severity: Severity) -> &'static str {
+    match severity {
+        Severity::Error => "error",
+        Severity::Warning => "warning",
+        Severity::Information => "info",
+        Severity::Hint => "hint",
+    }
+}
+
+/// The git status of the project: the branch and one line per changed path.
+pub fn git_status_text(root: &Path) -> Result<String, String> {
+    let repo = robotou_git::GitRepo::discover(root).ok_or("the project is not a git repository")?;
+    let changes = repo.status().map_err(|e| format!("{e:#}"))?;
+    let mut lines = Vec::new();
+    if let Some(branch) = branch_of(&repo.root) {
+        lines.push(format!("branch {branch}"));
+    }
+    for change in &changes {
+        lines.push(format!(
+            "{}{} {}",
+            change.staged.unwrap_or(' '),
+            change.unstaged.unwrap_or(' '),
+            change.path.display()
+        ));
+    }
+    if changes.is_empty() {
+        lines.push("clean: no changed paths".to_string());
+    }
+    Ok(lines.join("\n"))
+}
+
+/// The uncommitted diff of one file, or of every changed file.
+pub fn git_diff_text(root: &Path, path: Option<&Path>) -> Result<String, String> {
+    let repo = robotou_git::GitRepo::discover(root).ok_or("the project is not a git repository")?;
+    let mut out = String::new();
+    match path {
+        Some(path) => {
+            out.push_str(&repo.diff_file(path, false).map_err(|e| format!("{e:#}"))?);
+        }
+        None => {
+            let changes = repo.status().map_err(|e| format!("{e:#}"))?;
+            for change in changes
+                .iter()
+                .filter(|c| c.unstaged.is_some() || c.staged.is_some())
+            {
+                let full = repo.root.join(&change.path);
+                let staged = change.unstaged.is_none();
+                out.push_str(
+                    &repo
+                        .diff_file(&full, staged)
+                        .map_err(|e| format!("{e:#}"))?,
+                );
+            }
+        }
+    }
+    if out.trim().is_empty() {
+        Ok("no changes".to_string())
+    } else {
+        Ok(out)
+    }
+}
+
+fn branch_of(root: &Path) -> Option<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (out.status.success() && !text.is_empty()).then_some(text)
+}
+
+/// Runs `command` with the platform shell in `root`, without a terminal. Output over the timeout
+/// is cut off by killing the process. The answer is `(ok, text)`: the exit code and the last
+/// [`OUTPUT_LINES`] lines of output. A timed-out command is an error.
+pub fn run_fallback(root: &Path, command: &str, timeout: Duration) -> (bool, String) {
+    let (shell, flag) = if cfg!(windows) {
+        ("cmd", "/C")
+    } else {
+        ("sh", "-c")
+    };
+    let mut command_line = Command::new(shell);
+    command_line
+        .arg(flag)
+        .arg(command)
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Its own process group, so a timeout stops the commands the shell started too.
+        command_line.process_group(0);
+    }
+    let mut child = match command_line.spawn() {
+        Ok(child) => child,
+        Err(err) => return (false, format!("cannot start {shell}: {err}")),
+    };
+    let out_reader = child.stdout.take().map(read_chunks);
+    let err_reader = child.stderr.take().map(read_chunks);
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if started.elapsed() >= timeout => {
+                kill_tree(&mut child);
+                break None;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(_) => break None,
+        }
+    };
+    let mut output = collect_output(out_reader);
+    output.push_str(&collect_output(err_reader));
+    let body = last_lines(&output, OUTPUT_LINES);
+    match status {
+        Some(status) => {
+            let code = status
+                .code()
+                .map_or_else(|| "unknown".to_string(), |c| c.to_string());
+            (true, format!("exit code {code}\n{body}"))
+        }
+        None => (
+            false,
+            format!(
+                "timed out after {} s; the command was stopped\n{body}",
+                timeout.as_secs()
+            ),
+        ),
+    }
+}
+
+/// Reads a pipe on a thread, sending each chunk of bytes as it comes.
+fn read_chunks<R: Read + Send + 'static>(mut reader: R) -> Receiver<Vec<u8>> {
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 8192];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if tx.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    rx
+}
+
+/// The text of a pipe. It ends when the pipe closes, or after a short wait with no more output,
+/// so a grandchild that keeps the pipe open cannot hold the answer back.
+fn collect_output(reader: Option<Receiver<Vec<u8>>>) -> String {
+    let Some(rx) = reader else {
+        return String::new();
+    };
+    let mut bytes = Vec::new();
+    let deadline = Instant::now() + Duration::from_millis(500);
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match rx.recv_timeout(left.min(Duration::from_millis(50))) {
+            Ok(chunk) => bytes.extend_from_slice(&chunk),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// Kills a command and the processes its shell started (on unix: its process group).
+fn kill_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill")
+            .arg("-KILL")
+            .arg(format!("-{}", child.id()))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// The command line typed into a terminal session: it prints `begin`, runs `command` and prints
+/// `end` followed by the exit code, so the output between them can be read back.
+pub fn wrap_for_terminal(marker: &str, command: &str, shell: &str) -> String {
+    if cfg!(windows) {
+        let shell = shell.to_ascii_lowercase();
+        if shell.contains("powershell") || shell.contains("pwsh") {
+            format!(
+                "Write-Output '__ROBOTOU_BEGIN_{marker}__'; {command}; Write-Output ('__ROBOTOU_END_{marker}__ ' + $LASTEXITCODE)"
+            )
+        } else {
+            format!("echo __ROBOTOU_BEGIN_{marker}__ & {command} & echo __ROBOTOU_END_{marker}__ %ERRORLEVEL%")
+        }
+    } else {
+        format!("echo __ROBOTOU_BEGIN_{marker}__; {command}; echo __ROBOTOU_END_{marker}__ $?")
+    }
+}
+
+/// The exit code and the output between the markers of a wrapped command, once the end marker is
+/// on screen. `None` while the command has not finished.
+pub fn parse_marked(output: &str, marker: &str) -> Option<(i32, String)> {
+    let begin = format!("__ROBOTOU_BEGIN_{marker}__");
+    let end_prefix = format!("__ROBOTOU_END_{marker}__ ");
+    let lines: Vec<&str> = output.lines().collect();
+    let start = lines.iter().position(|l| l.trim() == begin)?;
+    let (end, code) = lines
+        .iter()
+        .enumerate()
+        .skip(start + 1)
+        .find_map(|(i, l)| {
+            let rest = l.trim().strip_prefix(&end_prefix)?;
+            rest.trim().parse::<i32>().ok().map(|code| (i, code))
+        })?;
+    Some((
+        code,
+        last_lines(&lines[start + 1..end].join("\n"), OUTPUT_LINES),
+    ))
+}
+
+/// The lines of `text` after the first `count` from the end.
+fn last_lines(text: &str, count: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let skip = lines.len().saturating_sub(count);
+    lines[skip..].join("\n")
+}
+
+/// The lines around an edit, numbered, for the agent to check its change: three lines before the
+/// first changed line and three after the last one.
+pub fn edit_snippet(text: &str, first: usize, count: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let from = first.saturating_sub(3);
+    let to = (first + count + 3).min(lines.len());
+    (from..to)
+        .map(|i| format!("{:>4}│ {}", i + 1, lines[i]))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// `text` cut to `max` chars.
+fn cut(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        text.to_string()
+    } else {
+        let head: String = text.chars().take(max.saturating_sub(1)).collect();
+        format!("{head}…")
+    }
+}
+
+/// A string argument of a tool call.
+fn str_arg<'a>(input: &'a Value, key: &str) -> Result<&'a str, String> {
+    input
+        .get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("missing {key}"))
+}
+
+/// The timeout a command gets: the call's `timeout_secs`, within the limits.
+fn command_timeout(input: &Value) -> Duration {
+    let secs = input
+        .get("timeout_secs")
+        .and_then(Value::as_u64)
+        .unwrap_or(DEFAULT_COMMAND_TIMEOUT_SECS)
+        .clamp(1, MAX_COMMAND_TIMEOUT_SECS);
+    Duration::from_secs(secs)
+}
+
+/// A marker unique to one command: the time and a counter.
+fn new_marker(seq: u64) -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{nanos:x}{seq:x}")
+}
+
+/// The session name a command runs in: `agent`, or the first `agent N` no command is using.
+fn session_name(busy: &[String]) -> String {
+    if !busy.iter().any(|s| s == "agent") {
+        return "agent".to_string();
+    }
+    (2..)
+        .map(|n| format!("agent {n}"))
+        .find(|name| !busy.contains(name))
+        .unwrap_or_else(|| "agent".to_string())
+}
+
+impl App {
+    /// Runs one tool call of the agent. The answer goes back to the agent pane, now or later.
+    pub(crate) fn run_agent_tool(
+        &mut self,
+        chat_id: u64,
+        call_id: String,
+        name: String,
+        input: Value,
+    ) {
+        let root = self.files_root();
+        let answer = match name.as_str() {
+            "read_file" => self.read_file_tool(&root, &input),
+            "list_dir" => {
+                let path = str_arg(&input, "path").unwrap_or(".");
+                resolve(&root, path, false)
+                    .and_then(|dir| list_dir(&dir))
+                    .map(|text| (true, text))
+                    .unwrap_or_else(|e| (false, e))
+            }
+            "get_diagnostics" => match input.get("path").and_then(Value::as_str) {
+                Some(path) => match resolve(&root, path, false) {
+                    Ok(file) => (true, diagnostics_text(&root, &self.problems, Some(&file))),
+                    Err(e) => (false, e),
+                },
+                None => (true, diagnostics_text(&root, &self.problems, None)),
+            },
+            "open_in_editor" => self.open_tool(&root, &input),
+            "write_file" => self.write_tool(&root, &input),
+            "edit_file" => self.edit_tool(&root, &input),
+            "git_status" => {
+                self.spawn_job(chat_id, call_id, move || {
+                    git_status_text(&root)
+                        .map(|t| (true, t))
+                        .unwrap_or_else(|e| (false, e))
+                });
+                return;
+            }
+            "git_diff" => {
+                let path = input
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let file = match path.as_deref().map(|p| resolve(&root, p, false)) {
+                    Some(Err(e)) => {
+                        self.answer_agent(chat_id, call_id, false, e);
+                        return;
+                    }
+                    Some(Ok(file)) => Some(file),
+                    None => None,
+                };
+                self.spawn_job(chat_id, call_id, move || {
+                    git_diff_text(&root, file.as_deref())
+                        .map(|t| (true, t))
+                        .unwrap_or_else(|e| (false, e))
+                });
+                return;
+            }
+            "search_text" => {
+                let pattern = str_arg(&input, "pattern").unwrap_or("").to_string();
+                let max = input
+                    .get("max_results")
+                    .and_then(Value::as_u64)
+                    .map_or(SEARCH_DEFAULT, |n| (n as usize).clamp(1, SEARCH_MAX));
+                let dir = str_arg(&input, "path").unwrap_or(".").to_string();
+                match resolve(&root, &dir, false) {
+                    Ok(dir) => {
+                        self.spawn_job(chat_id, call_id, move || {
+                            search(&root, &pattern, &dir, max)
+                                .map(|t| (true, t))
+                                .unwrap_or_else(|e| (false, e))
+                        });
+                        return;
+                    }
+                    Err(e) => (false, e),
+                }
+            }
+            "run_command" => {
+                self.start_command(chat_id, call_id, &root, &input);
+                return;
+            }
+            other => (false, format!("unknown tool: {other}")),
+        };
+        self.answer_agent(chat_id, call_id, answer.0, answer.1);
+    }
+
+    /// Sends the answer of a tool call to the agent pane.
+    fn answer_agent(&mut self, chat_id: u64, call_id: String, ok: bool, content: String) {
+        self.broadcast(&PaneEvent::AgentToolResult {
+            chat_id,
+            call_id,
+            ok,
+            content,
+        });
+    }
+
+    /// Runs `work` on a short-lived thread; its answer is delivered from `tick`.
+    fn spawn_job(
+        &mut self,
+        chat_id: u64,
+        call_id: String,
+        work: impl FnOnce() -> (bool, String) + Send + 'static,
+    ) {
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(work());
+        });
+        self.agent_jobs.push(AgentJob::Thread {
+            chat_id,
+            call_id,
+            rx,
+        });
+    }
+
+    /// `read_file`: the open buffer when the file is open, else the disk.
+    fn read_file_tool(&self, root: &Path, input: &Value) -> (bool, String) {
+        let path = match str_arg(input, "path") {
+            Ok(path) => path,
+            Err(e) => return (false, e),
+        };
+        let file = match resolve(root, path, false) {
+            Ok(file) => file,
+            Err(e) => return (false, e),
+        };
+        let text = match self.current_text(&file) {
+            Some(text) => text,
+            None => return (false, format!("cannot read {path}: no such file")),
+        };
+        let start = input
+            .get("start_line")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize);
+        let end = input
+            .get("end_line")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize);
+        match number_lines(&text, start, end) {
+            Ok(text) => (true, text),
+            Err(e) => (false, e),
+        }
+    }
+
+    /// The text of a file as the editor has it (unsaved text included), else as the disk has it.
+    fn current_text(&self, file: &Path) -> Option<String> {
+        self.panes
+            .values()
+            .find_map(|pane| pane.open_file_text(file))
+            .or_else(|| fs::read_to_string(file).ok())
+    }
+
+    /// `open_in_editor`: shows the file at the line, and gives focus back to the agent.
+    fn open_tool(&mut self, root: &Path, input: &Value) -> (bool, String) {
+        let path = match str_arg(input, "path") {
+            Ok(path) => path,
+            Err(e) => return (false, e),
+        };
+        let file = match resolve(root, path, false) {
+            Ok(file) if file.is_file() => file,
+            Ok(_) => return (false, format!("{path} is not a file")),
+            Err(e) => return (false, e),
+        };
+        let line = input
+            .get("line")
+            .and_then(Value::as_u64)
+            .unwrap_or(1)
+            .max(1) as usize;
+        match self.reveal_editor() {
+            Ok(target) => {
+                let mut ctx = Ctx::new();
+                let args = [
+                    file.to_string_lossy().into_owned(),
+                    (line - 1).to_string(),
+                    "0".to_string(),
+                ];
+                if let Some(pane) = self.panes.get_mut(&target) {
+                    pane.run_command("editor.open_at", &args, &mut ctx);
+                }
+                self.process_requests(ctx.take_requests());
+                self.return_focus_to_agent();
+                (true, format!("opened {path}:{line}"))
+            }
+            Err(e) => (false, e),
+        }
+    }
+
+    /// `write_file`: the whole content of the file, through the editor.
+    fn write_tool(&mut self, root: &Path, input: &Value) -> (bool, String) {
+        let (path, content) = match (str_arg(input, "path"), str_arg(input, "content")) {
+            (Ok(path), Ok(content)) => (path, content),
+            (Err(e), _) | (_, Err(e)) => return (false, e),
+        };
+        let file = match resolve(root, path, true) {
+            Ok(file) => file,
+            Err(e) => return (false, e),
+        };
+        let old = self.current_text(&file).unwrap_or_default();
+        let changed = diff::changed_lines(&old, content);
+        if let Some(parent) = file.parent() {
+            if let Err(e) = fs::create_dir_all(parent) {
+                return (false, format!("cannot create {}: {e}", parent.display()));
+            }
+        }
+        match self.write_through_editor(&file, content, &changed) {
+            Ok(()) => (
+                true,
+                format!("wrote {} lines to {path}", content.lines().count()),
+            ),
+            Err(e) => (false, e),
+        }
+    }
+
+    /// `edit_file`: one exact replacement, through the editor. Answers with a snippet of the result.
+    fn edit_tool(&mut self, root: &Path, input: &Value) -> (bool, String) {
+        let (path, old_text, new_text) = match (
+            str_arg(input, "path"),
+            str_arg(input, "old_text"),
+            str_arg(input, "new_text"),
+        ) {
+            (Ok(p), Ok(o), Ok(n)) => (p, o, n),
+            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return (false, e),
+        };
+        let file = match resolve(root, path, true) {
+            Ok(file) => file,
+            Err(e) => return (false, e),
+        };
+        let Some(old) = self.current_text(&file) else {
+            return (false, format!("cannot read {path}: no such file"));
+        };
+        let count = old.matches(old_text).count();
+        if count != 1 {
+            return (
+                false,
+                format!("old_text occurs {count} times in {path}; it must occur exactly once"),
+            );
+        }
+        let new = old.replacen(old_text, new_text, 1);
+        let changed = diff::changed_lines(&old, &new);
+        let first = changed.first().copied().unwrap_or(0);
+        if let Err(e) = self.write_through_editor(&file, &new, &changed) {
+            return (false, e);
+        }
+        let snippet = edit_snippet(&new, first, changed.len());
+        (true, format!("edited {path}\n{snippet}"))
+    }
+
+    /// Replaces the text of a file through the editor: every editor that has the file open takes
+    /// the change, or the editor of the code tab does when none has it. The editor is shown first.
+    fn write_through_editor(
+        &mut self,
+        file: &Path,
+        text: &str,
+        changed: &[usize],
+    ) -> Result<(), String> {
+        let holders: Vec<PaneId> = self
+            .panes
+            .iter()
+            .filter(|(_, pane)| {
+                pane.kind() == PaneKind::Editor && pane.open_file_text(file).is_some()
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        let target = self.reveal_editor()?;
+        let targets = if holders.is_empty() {
+            vec![target]
+        } else {
+            holders
+        };
+        for id in targets {
+            let mut ctx = Ctx::new();
+            let result = self
+                .panes
+                .get_mut(&id)
+                .and_then(|pane| pane.agent_write(file, text, changed, &mut ctx));
+            self.process_requests(ctx.take_requests());
+            match result {
+                Some(Ok(())) => {}
+                Some(Err(e)) => {
+                    self.return_focus_to_agent();
+                    return Err(e);
+                }
+                None => return Err("no editor takes the change".to_string()),
+            }
+        }
+        self.return_focus_to_agent();
+        Ok(())
+    }
+
+    /// Shows the code tab with an editor focused: the editor that had focus last, or a new split.
+    /// Returns that editor.
+    pub(crate) fn reveal_editor(&mut self) -> Result<PaneId, String> {
+        if !self.ws.select_tab_named("code") {
+            return Err("no code tab to show the file in".to_string());
+        }
+        self.after_tab_change();
+        let target = match self.editor_target() {
+            Some(id) => id,
+            None => {
+                self.focus = Focus::Center;
+                self.split_focused(SplitDir::Right)
+                    .map_err(|e| e.to_string())?;
+                self.ws.active_tab().focus
+            }
+        };
+        self.focus_pane(target);
+        Ok(target)
+    }
+
+    /// Focus goes back to the agent dock, which is shown on the active tab.
+    fn return_focus_to_agent(&mut self) {
+        DockKind::Agent.set_visible(self.ws.active_tab_mut(), true);
+        self.focus = Focus::Dock(DockKind::Agent);
+    }
+
+    /// `run_command`: typed into a terminal session named `agent` (or a free `agent N`) when the
+    /// terminal can be used; otherwise run by the shell on a thread.
+    fn start_command(&mut self, chat_id: u64, call_id: String, root: &Path, input: &Value) {
+        let command = match str_arg(input, "command") {
+            Ok(command) => command.to_string(),
+            Err(e) => {
+                self.answer_agent(chat_id, call_id, false, e);
+                return;
+            }
+        };
+        let timeout = command_timeout(input);
+        let busy: Vec<String> = self
+            .agent_jobs
+            .iter()
+            .filter_map(|job| match job {
+                AgentJob::Terminal { session, .. } => Some(session.clone()),
+                AgentJob::Thread { .. } => None,
+            })
+            .collect();
+        let session = session_name(&busy);
+        self.agent_marker_seq += 1;
+        let marker = new_marker(self.agent_marker_seq);
+        let line = wrap_for_terminal(&marker, &command, &robotou_term::default_shell());
+        let terminal = self.docks.terminal;
+        let sent = self
+            .panes
+            .get_mut(&terminal)
+            .and_then(|pane| pane.run_in_named_session(&session, &line));
+        match sent {
+            Some(Ok(())) => {
+                DockKind::Terminal.set_visible(self.ws.active_tab_mut(), true);
+                self.agent_jobs.push(AgentJob::Terminal {
+                    chat_id,
+                    call_id,
+                    session,
+                    marker,
+                    started: Instant::now(),
+                    timeout,
+                });
+            }
+            Some(Err(e)) => self.answer_agent(chat_id, call_id, false, e),
+            None => {
+                let root = root.to_path_buf();
+                self.spawn_job(chat_id, call_id, move || {
+                    run_fallback(&root, &command, timeout)
+                });
+            }
+        }
+    }
+
+    /// The preview a call that needs approval shows: the diff for `write_file` and `edit_file`.
+    /// `run_command` previews are made by the agent pane itself.
+    pub(crate) fn agent_preview(&self, name: &str, input: &Value) -> Vec<String> {
+        let root = self.files_root();
+        let lines = match name {
+            "write_file" => {
+                let (Ok(path), Ok(content)) = (str_arg(input, "path"), str_arg(input, "content"))
+                else {
+                    return vec!["invalid input".to_string()];
+                };
+                match resolve(&root, path, true) {
+                    Ok(file) => {
+                        diff::preview(&self.current_text(&file).unwrap_or_default(), content)
+                    }
+                    Err(e) => vec![e],
+                }
+            }
+            "edit_file" => {
+                let (Ok(path), Ok(old_text), Ok(new_text)) = (
+                    str_arg(input, "path"),
+                    str_arg(input, "old_text"),
+                    str_arg(input, "new_text"),
+                ) else {
+                    return vec!["invalid input".to_string()];
+                };
+                match resolve(&root, path, true) {
+                    Ok(file) => {
+                        let old = self.current_text(&file).unwrap_or_default();
+                        let count = old.matches(old_text).count();
+                        if count == 1 {
+                            diff::preview(&old, &old.replacen(old_text, new_text, 1))
+                        } else {
+                            vec![format!("old_text occurs {count} times in {path}; it must occur exactly once")]
+                        }
+                    }
+                    Err(e) => vec![e],
+                }
+            }
+            _ => Vec::new(),
+        };
+        if lines.is_empty() {
+            vec!["(no change)".to_string()]
+        } else {
+            lines
+        }
+    }
+
+    /// Reads the answers of the jobs that finished, and delivers them. Called from `tick`.
+    pub(crate) fn poll_agent_jobs(&mut self) -> bool {
+        let terminal = self.docks.terminal;
+        let mut finished: Vec<(u64, String, bool, String)> = Vec::new();
+        let mut keep = Vec::new();
+        for job in std::mem::take(&mut self.agent_jobs) {
+            match job {
+                AgentJob::Thread {
+                    chat_id,
+                    call_id,
+                    rx,
+                } => match rx.try_recv() {
+                    Ok((ok, text)) => finished.push((chat_id, call_id, ok, text)),
+                    Err(TryRecvError::Empty) => keep.push(AgentJob::Thread {
+                        chat_id,
+                        call_id,
+                        rx,
+                    }),
+                    Err(TryRecvError::Disconnected) => finished.push((
+                        chat_id,
+                        call_id,
+                        false,
+                        "the tool stopped unexpectedly".to_string(),
+                    )),
+                },
+                AgentJob::Terminal {
+                    chat_id,
+                    call_id,
+                    session,
+                    marker,
+                    started,
+                    timeout,
+                } => {
+                    let output = self
+                        .panes
+                        .get(&terminal)
+                        .and_then(|pane| pane.recent_output_in(&session, SCROLLBACK_LINES));
+                    if let Some((code, body)) =
+                        output.as_deref().and_then(|o| parse_marked(o, &marker))
+                    {
+                        finished.push((
+                            chat_id,
+                            call_id,
+                            true,
+                            format!("exit code {code}\n{body}"),
+                        ));
+                    } else if started.elapsed() >= timeout {
+                        if let Some(pane) = self.panes.get_mut(&terminal) {
+                            pane.interrupt_session(&session);
+                        }
+                        let body = output
+                            .map(|o| last_lines(&o, OUTPUT_LINES))
+                            .unwrap_or_default();
+                        finished.push((
+                            chat_id,
+                            call_id,
+                            false,
+                            format!(
+                                "timed out after {} s; the command was interrupted\n{body}",
+                                timeout.as_secs()
+                            ),
+                        ));
+                    } else {
+                        keep.push(AgentJob::Terminal {
+                            chat_id,
+                            call_id,
+                            session,
+                            marker,
+                            started,
+                            timeout,
+                        });
+                    }
+                }
+            }
+        }
+        self.agent_jobs = keep;
+        let changed = !finished.is_empty();
+        for (chat_id, call_id, ok, content) in finished {
+            self.answer_agent(chat_id, call_id, ok, content);
+        }
+        changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("robotou-tools-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn paths_that_leave_the_root_are_refused() {
+        let root = dir("escape");
+        assert!(resolve(&root, "src/main.rs", false).is_ok());
+        assert!(resolve(&root, "../outside.txt", false).is_err());
+        assert!(resolve(&root, "a/../../outside.txt", true).is_err());
+        assert!(resolve(&root, "/etc/passwd", false).is_err());
+        assert!(resolve(&root, "", false).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn writes_into_git_internals_are_refused() {
+        let root = dir("git");
+        assert!(resolve(&root, ".git/config", true).is_err());
+        assert!(
+            resolve(&root, ".git/config", false).is_ok(),
+            "reads are fine"
+        );
+        assert!(resolve(&root, "src/.github/x.yml", true).is_ok());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_out_of_the_root_is_refused() {
+        let root = dir("link");
+        let outside = dir("link-target");
+        std::os::unix::fs::symlink(&outside, root.join("out")).unwrap();
+        assert!(resolve(&root, "out/file.txt", true).is_err());
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn numbered_lines_respect_ranges_and_the_limit() {
+        let text = "one\ntwo\nthree\n";
+        assert_eq!(
+            number_lines(text, None, None).unwrap(),
+            "   1│ one\n   2│ two\n   3│ three"
+        );
+        assert_eq!(number_lines(text, Some(2), Some(2)).unwrap(), "   2│ two");
+        assert!(number_lines(text, Some(9), None)
+            .unwrap_err()
+            .contains("past the end"));
+        let long: String = (1..=2500).map(|i| format!("l{i}\n")).collect();
+        let shown = number_lines(&long, None, None).unwrap();
+        assert!(shown.contains("2000│ l2000"));
+        assert!(shown.ends_with("… 500 more lines: call read_file again with start_line 2001"));
+        assert_eq!(number_lines("", None, None).unwrap(), "(empty file)");
+    }
+
+    #[test]
+    fn directories_list_dirs_with_a_slash_and_respect_gitignore() {
+        let root = dir("list");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("a.txt"), "x").unwrap();
+        fs::write(root.join("secret.log"), "x").unwrap();
+        fs::write(root.join(".gitignore"), "*.log\n").unwrap();
+        let text = list_dir(&root).unwrap();
+        assert!(text.contains("src/"), "{text}");
+        assert!(text.contains("a.txt"));
+        assert!(
+            !text.contains("secret.log"),
+            "ignored entries are not listed: {text}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn search_respects_gitignore_and_skips_binary_files() {
+        let root = dir("search");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("build")).unwrap();
+        fs::write(root.join("src/main.rs"), "fn main() {}\nlet needle = 1;\n").unwrap();
+        fs::write(root.join("build/out.rs"), "let needle = 2;\n").unwrap();
+        fs::write(root.join(".gitignore"), "build/\n").unwrap();
+        fs::write(root.join("blob.bin"), b"needle\0binary").unwrap();
+        let text = search(&root, "needle", &root, 100).unwrap();
+        assert_eq!(text, "src/main.rs:2: let needle = 1;");
+        assert_eq!(search(&root, "absent", &root, 100).unwrap(), "no matches");
+        assert!(search(&root, "(", &root, 100)
+            .unwrap_err()
+            .starts_with("bad pattern"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn search_stops_at_max_results() {
+        let root = dir("search-max");
+        fs::write(root.join("a.txt"), "x\nx\nx\n").unwrap();
+        let text = search(&root, "x", &root, 2).unwrap();
+        assert!(text.ends_with("… stopped at 2 matches"), "{text}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn markers_wrap_the_command_and_parse_back() {
+        let line = wrap_for_terminal("abc", "cargo test", "/bin/zsh");
+        if !cfg!(windows) {
+            assert_eq!(
+                line,
+                "echo __ROBOTOU_BEGIN_abc__; cargo test; echo __ROBOTOU_END_abc__ $?"
+            );
+        }
+        let screen = "$ echo __ROBOTOU_BEGIN_abc__; cargo test; echo __ROBOTOU_END_abc__ $?\n__ROBOTOU_BEGIN_abc__\nrunning 3 tests\nok\n__ROBOTOU_END_abc__ 0\n$ ";
+        assert_eq!(
+            parse_marked(screen, "abc"),
+            Some((0, "running 3 tests\nok".to_string()))
+        );
+        let unfinished = "__ROBOTOU_BEGIN_abc__\nstill running";
+        assert_eq!(parse_marked(unfinished, "abc"), None);
+        assert_eq!(parse_marked(screen, "other"), None);
+    }
+
+    #[test]
+    fn edit_snippets_show_three_lines_around_the_change() {
+        let text = "1\n2\n3\n4\n5\n6\n7\n8";
+        let snippet = edit_snippet(text, 3, 1);
+        assert_eq!(snippet.lines().count(), 7);
+        assert!(
+            snippet.starts_with("   1│ 1") && snippet.ends_with("   7│ 7"),
+            "{snippet}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_fallback_captures_output_and_exit_code_and_times_out() {
+        let root = dir("fallback");
+        let (ok, text) = run_fallback(
+            &root,
+            "echo hello; echo oops 1>&2; exit 3",
+            Duration::from_secs(20),
+        );
+        assert!(ok);
+        assert!(text.starts_with("exit code 3\n"), "{text}");
+        assert!(text.contains("hello") && text.contains("oops"), "{text}");
+        let started = Instant::now();
+        let (ok, text) = run_fallback(&root, "sleep 30", Duration::from_secs(1));
+        assert!(!ok, "{text}");
+        assert!(text.contains("timed out after 1 s"), "{text}");
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "the process was killed"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sessions_are_reused_only_when_idle() {
+        assert_eq!(session_name(&[]), "agent");
+        assert_eq!(session_name(&["agent".to_string()]), "agent 2");
+        assert_eq!(
+            session_name(&["agent".to_string(), "agent 2".to_string()]),
+            "agent 3"
+        );
+    }
+
+    #[test]
+    fn diagnostics_are_listed_per_file() {
+        let root = PathBuf::from("/work");
+        let mut problems = BTreeMap::new();
+        let d = Diagnostic {
+            range: robotou_core::LspRange::new(
+                robotou_core::LspPos::new(2, 4),
+                robotou_core::LspPos::new(2, 5),
+            ),
+            severity: Severity::Error,
+            message: "mismatched types".into(),
+            source: None,
+            code: None,
+        };
+        problems.insert(root.join("src/a.rs"), vec![d]);
+        assert_eq!(
+            diagnostics_text(&root, &problems, None),
+            "src/a.rs:3:5: error: mismatched types"
+        );
+        assert_eq!(
+            diagnostics_text(&root, &problems, Some(&root.join("src/b.rs"))),
+            "no problems"
+        );
+    }
+}

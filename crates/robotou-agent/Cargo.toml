@@ -1,0 +1,25 @@
+[package]
+name = "robotou-agent"
+version.workspace = true
+edition.workspace = true
+description = "AI agent core for robotou: provider-neutral chat types, Claude and OpenAI-compatible streaming providers, tool schemas"
+publish = false
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+toml.workspace = true
+ureq.workspace = true
+robotou-core = { path = "../robotou-core" }
+ratatui.workspace = true
+unicode-width.workspace = true
+
+[dev-dependencies]
+insta.workspace = true
+
+[features]
+# Scripted fake provider for tests of this crate and of the app.
+testing = []

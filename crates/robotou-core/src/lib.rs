@@ -9,6 +9,7 @@ pub mod layout;
 pub mod lsp;
 pub mod pane;
 pub mod session;
+pub mod tabstrip;
 pub mod theme;
 pub mod workspace;
 
@@ -23,3 +24,33 @@ pub use lsp::{
 pub use pane::{Ctx, Handled, MenuItem, Pane, PaneEvent, PaneId, PaneKind, Request};
 pub use session::{PaneRecord, SessionError, SessionFile};
 pub use workspace::{DockSizes, DockVisibility, Tab, Workspace};
+
+/// True when `a` and `b` name the same file: equal as written, or equal once both are
+/// canonicalised (so Windows short names such as `RUNNER~1`, `\\?\` prefixes and symlinks match).
+pub fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod same_file_tests {
+    #[test]
+    fn same_file_matches_equal_and_canonical_paths() {
+        let dir = std::env::temp_dir().join(format!("robotou-same-file-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("a")).unwrap();
+        let file = dir.join("a").join("f.txt");
+        std::fs::write(&file, "x").unwrap();
+        assert!(super::same_file(&file, &file));
+        assert!(super::same_file(
+            &file,
+            &dir.join("a").join("..").join("a").join("f.txt")
+        ));
+        assert!(!super::same_file(&file, &dir.join("a").join("g.txt")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

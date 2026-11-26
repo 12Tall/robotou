@@ -13,3 +13,4 @@ toml.workspace = true
 directories.workspace = true
 nucleo-matcher.workspace = true
 thiserror.workspace = true
+unicode-width.workspace = true

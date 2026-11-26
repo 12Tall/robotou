@@ -17,6 +17,7 @@ use robotou_core::{
 use robotou_lsp::{LspConfig, LspManager};
 use serde_json::Value;
 
+use crate::agent_tools::AgentJob;
 use crate::lsp::Place;
 use crate::modes::{CmdLineState, GotoState, Mode, PaletteState};
 use crate::mouse::Drag;
@@ -86,7 +87,7 @@ impl DockKind {
         }
     }
 
-    fn set_visible(self, tab: &mut Tab, on: bool) {
+    pub(crate) fn set_visible(self, tab: &mut Tab, on: bool) {
         match self {
             DockKind::Files => tab.docks.files = on,
             DockKind::Git => tab.docks.git = on,
@@ -194,6 +195,10 @@ pub struct App {
     pub(crate) lsp_rename: bool,
     /// Places to go forward to with Ctrl+Alt+Right, most recent last.
     pub jumps_forward: Vec<Place>,
+    /// Tool calls of the agent that are still running.
+    pub(crate) agent_jobs: Vec<AgentJob>,
+    /// Counts the commands the agent runs, for their end markers.
+    pub(crate) agent_marker_seq: u64,
 }
 
 /// Where the parts of the body are drawn for one screen and tab.
@@ -253,6 +258,8 @@ impl App {
             lsp_origin: None,
             lsp_rename: false,
             jumps_forward: Vec::new(),
+            agent_jobs: Vec::new(),
+            agent_marker_seq: 0,
         }
     }
 
@@ -315,6 +322,26 @@ impl App {
         let git = app.docks.git;
         app.panes
             .insert(git, Box::new(robotou_git::GitPane::new_detached()));
+        // The agent answers from an empty script unless a test gives it replies, so no test
+        // reaches a provider.
+        let agent = app.docks.agent;
+        let script = robotou_agent::testing::Fake::new();
+        app.panes.insert(
+            agent,
+            Box::new(robotou_agent::AgentPane::with_factory(script.factory(&[]))),
+        );
+        app
+    }
+
+    /// [`App::new_with_root`] with the agent answering from `fake`'s script.
+    #[cfg(test)]
+    pub fn new_with_agent(root: &std::path::Path, fake: &robotou_agent::testing::Fake) -> App {
+        let mut app = App::new_with_root(root);
+        let agent = app.docks.agent;
+        app.panes.insert(
+            agent,
+            Box::new(robotou_agent::AgentPane::with_factory(fake.factory(&[]))),
+        );
         app
     }
 
@@ -501,6 +528,7 @@ impl App {
         }
         self.process_requests(requests);
         dirty |= self.poll_lsp();
+        dirty |= self.poll_agent_jobs();
         if self
             .status
             .as_ref()
@@ -574,6 +602,7 @@ impl App {
             let command = match pane.kind() {
                 PaneKind::Editor => "editor.insert_text",
                 PaneKind::Terminal => "term.paste",
+                PaneKind::Agent => "agent.paste",
                 _ => return,
             };
             pane.run_command(command, &[text.to_string()], &mut ctx);
@@ -657,6 +686,26 @@ impl App {
                 Request::Lsp(call) => self.request_lsp(call),
                 Request::LspSync(sync) => self.lsp.sync(sync),
                 Request::WorkspaceEdit(edits) => self.apply_workspace_edit(edits),
+                Request::AgentSend { text } => self.send_to_agent(text),
+                Request::AgentTool {
+                    chat_id,
+                    call_id,
+                    name,
+                    input,
+                } => self.run_agent_tool(chat_id, call_id, name, input),
+                Request::AgentPreview {
+                    chat_id,
+                    call_id,
+                    name,
+                    input,
+                } => {
+                    let lines = self.agent_preview(&name, &input);
+                    self.broadcast(&PaneEvent::AgentPreview {
+                        chat_id,
+                        call_id,
+                        lines,
+                    });
+                }
             }
         }
     }
@@ -893,6 +942,7 @@ impl App {
             "cmdline.prefill" => self.prefill_cmdline(&args),
             id if id.starts_with("term.") => self.run_terminal_command(id, args)?,
             id if id.starts_with("git.") => self.run_git_command(id, args)?,
+            id if id.starts_with("agent.") => self.run_agent_command(id, args)?,
             "goto.file" => self.open_goto(),
             "palette.open" => self.mode = Mode::Palette(PaletteState::default()),
             "cmdline.open" => self.mode = Mode::CmdLine(CmdLineState::default()),
@@ -1004,7 +1054,7 @@ impl App {
         }
     }
 
-    fn split_focused(&mut self, dir: SplitDir) -> anyhow::Result<()> {
+    pub(crate) fn split_focused(&mut self, dir: SplitDir) -> anyhow::Result<()> {
         if self.focus != Focus::Center {
             bail!("focus a centre pane to split it");
         }
@@ -1182,6 +1232,15 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("panel.toggle_git", "Toggle git panel").slash("git"),
         CommandSpec::new("panel.toggle_terminal", "Toggle terminal panel").slash("term"),
         CommandSpec::new("panel.toggle_agent", "Toggle agent panel").slash("agent"),
+        CommandSpec::new("agent.ask", "Ask the agent").slash("ask"),
+        CommandSpec::new("agent.new_chat", "New agent chat").slash("new-chat"),
+        CommandSpec::new("agent.provider", "Agent: set provider").slash("provider"),
+        CommandSpec::new("agent.model", "Agent: set model").slash("model"),
+        CommandSpec::new("agent.effort", "Agent: set effort").slash("effort"),
+        CommandSpec::new("agent.cancel", "Agent: stop reply"),
+        CommandSpec::new("agent.cycle_provider", "Agent: next provider"),
+        CommandSpec::new("agent.log", "Agent: action log of this chat").slash("agent log"),
+        CommandSpec::new("agent.compare", "Agent: same task on every provider").slash("compare"),
         CommandSpec::new("subtab.prev", "Previous sub-tab"),
         CommandSpec::new("subtab.next", "Next sub-tab"),
         CommandSpec::new("subtab.new", "New sub-tab"),

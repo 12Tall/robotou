@@ -45,11 +45,26 @@ pub fn start(session_name: &str, fresh: bool) -> App {
     app.persist = true;
     let (config, lsp_notice) = user_lsp_config();
     let root = app.files_root();
-    app = app.with_lsp(LspManager::new(config, root));
+    app = app.with_lsp(LspManager::new(config, root.clone()));
+    // The agent reads its providers and `[agent]` section from the same config file.
+    let config_text = user_config_text();
+    app.run_command(
+        "agent.configure",
+        vec![root.to_string_lossy().into_owned(), config_text],
+    );
     if let Some(message) = notice.or(lsp_notice) {
         app.notify(message);
     }
     app
+}
+
+/// The text of `config.toml` in the config directory, or an empty text when there is none.
+fn user_config_text() -> String {
+    directories::ProjectDirs::from("", "", "robotou")
+        .map(|dirs| dirs.config_dir().join("config.toml"))
+        .filter(|path| path.exists())
+        .and_then(|path| fs::read_to_string(path).ok())
+        .unwrap_or_default()
 }
 
 /// The language-server table: the defaults with the `[lsp.*]` tables of `config.toml` in the

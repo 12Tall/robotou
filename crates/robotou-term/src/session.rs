@@ -160,6 +160,35 @@ impl TermSession {
         }
     }
 
+    /// The last `max` lines of the screen and the scrollback, oldest first, with trailing blank
+    /// rows of the live screen dropped. The view is put back where it was.
+    pub fn recent_lines(&self, max: usize) -> Vec<String> {
+        let mut parser = lock(&self.parser);
+        let saved = parser.screen().scrollback();
+        let screen = parser.screen_mut();
+        let cols = screen.size().1.get();
+        let rows = usize::from(screen.size().0.get());
+        let history = screen.scrollback_len();
+        // Pages go bottom up. The page starting at absolute line `start` (scrollback lines come
+        // first, then the live rows) is read with the view scrolled back `history - start` rows.
+        let mut lines: Vec<String> = Vec::new();
+        let mut end = history + rows;
+        while end > 0 && lines.len() < max {
+            let start = end.saturating_sub(rows);
+            screen.set_scrollback(history - start);
+            let page: Vec<String> = screen.rows(0, cols).collect();
+            lines.extend(page.iter().take(end - start).rev().cloned());
+            end = start;
+        }
+        screen.set_scrollback(saved);
+        lines.reverse();
+        while lines.last().is_some_and(|l| l.trim().is_empty()) {
+            lines.pop();
+        }
+        let keep = lines.len().saturating_sub(max);
+        lines.split_off(keep)
+    }
+
     /// Runs `f` with the current screen (scrollback offset applied).
     pub fn screen_with<R>(&self, f: impl FnOnce(&vt100::Screen) -> R) -> R {
         let parser = lock(&self.parser);

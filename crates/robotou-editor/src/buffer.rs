@@ -3,9 +3,9 @@
 
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
-
 use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use robotou_core::{Diagnostic, LspPos, LspRange, TextEditC};
 use ropey::Rope;
@@ -26,6 +26,8 @@ pub const MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;
 pub const TAB_WIDTH: usize = 4;
 /// Undo steps kept per buffer.
 const UNDO_LIMIT: usize = 1000;
+/// How long the lines changed by the agent stay highlighted.
+pub const FLASH_FOR: Duration = Duration::from_secs(2);
 
 /// Why a file could not be opened.
 #[derive(Debug)]
@@ -147,6 +149,8 @@ pub struct Buffer {
     goal_col: Option<usize>,
     /// Group of the last edit, so that consecutive edits can merge.
     last_group: Option<Group>,
+    /// Lines (zero based) highlighted after a change by the agent, until the instant passes.
+    flash: Option<(Instant, Vec<usize>)>,
 }
 
 /// Display width of one char. A tab is [`TAB_WIDTH`] cells.
@@ -208,6 +212,31 @@ impl Buffer {
             redo: Vec::new(),
             goal_col: None,
             last_group: None,
+            flash: None,
+        }
+    }
+
+    /// Highlights `lines` (zero based) for [`FLASH_FOR`], e.g. the lines an agent changed.
+    pub fn flash_lines(&mut self, lines: Vec<usize>) {
+        self.flash = Some((Instant::now() + FLASH_FOR, lines));
+    }
+
+    /// The lines still highlighted by [`Buffer::flash_lines`].
+    pub fn flashing(&self) -> &[usize] {
+        match &self.flash {
+            Some((until, lines)) if Instant::now() < *until => lines,
+            _ => &[],
+        }
+    }
+
+    /// Ends a highlight that has run out. Returns true when one was ended.
+    pub fn expire_flash(&mut self) -> bool {
+        match &self.flash {
+            Some((until, _)) if Instant::now() >= *until => {
+                self.flash = None;
+                true
+            }
+            _ => false,
         }
     }
 

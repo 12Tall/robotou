@@ -25,7 +25,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use vt100::MouseProtocolMode;
 
-use session::{clamp_size, default_shell, shell_name, Size, TermSession};
+use session::{clamp_size, Size, TermSession};
+
+pub use session::{default_shell, shell_name};
 
 /// Saved form of the sessions: names, directories and the active index.
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -251,6 +253,27 @@ impl TerminalPane {
         Ok(())
     }
 
+    /// Types `line` and Enter into the session called `name`, creating it in the files root when
+    /// it does not exist, and makes it the active session.
+    fn type_into_named(&mut self, name: &str, line: &str) -> Result<(), String> {
+        self.ensure_started();
+        let index = match self.sessions.iter().position(|s| s.name == name) {
+            Some(index) => index,
+            None => {
+                self.add_session(name.to_string(), self.root.clone())?;
+                self.sessions.len() - 1
+            }
+        };
+        self.active = index;
+        self.sessions[index].unread = false;
+        let mut bytes = line.as_bytes().to_vec();
+        bytes.push(b'\r');
+        let session = &mut self.sessions[index];
+        session.set_scrollback(0);
+        session.write(&bytes);
+        Ok(())
+    }
+
     fn open_if_empty(&mut self) -> Result<(), String> {
         if self.sessions.is_empty() {
             self.open_session(None)?;
@@ -415,6 +438,29 @@ impl Pane for TerminalPane {
         self.mouse(ev)
     }
 
+    fn recent_output(&self, lines: usize) -> Option<String> {
+        let session = self.sessions.get(self.active)?;
+        Some(session.recent_lines(lines).join("\n"))
+    }
+
+    fn run_in_named_session(&mut self, name: &str, line: &str) -> Option<Result<(), String>> {
+        if self.detached {
+            return None;
+        }
+        Some(self.type_into_named(name, line))
+    }
+
+    fn recent_output_in(&self, name: &str, lines: usize) -> Option<String> {
+        let session = self.sessions.iter().find(|s| s.name == name)?;
+        Some(session.recent_lines(lines).join("\n"))
+    }
+
+    fn interrupt_session(&mut self, name: &str) {
+        if let Some(session) = self.sessions.iter_mut().find(|s| s.name == name) {
+            session.write(&[0x03]);
+        }
+    }
+
     fn handle_event(&mut self, ev: &PaneEvent, ctx: &mut Ctx) {
         let result = match ev {
             PaneEvent::SubTab(step) => {
@@ -423,7 +469,12 @@ impl Pane for TerminalPane {
             }
             PaneEvent::NewSubTab => self.open_session(None),
             PaneEvent::CloseSubTab => self.close_active(),
-            PaneEvent::GitStatus(_) | PaneEvent::Lsp(_) | PaneEvent::Locations { .. } => Ok(()),
+            PaneEvent::GitStatus(_)
+            | PaneEvent::Lsp(_)
+            | PaneEvent::Locations { .. }
+            | PaneEvent::AgentSendExpanded { .. }
+            | PaneEvent::AgentToolResult { .. }
+            | PaneEvent::AgentPreview { .. } => Ok(()),
         };
         if let Err(message) = result {
             ctx.notify(message);

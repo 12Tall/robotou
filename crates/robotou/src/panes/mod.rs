@@ -6,6 +6,7 @@ pub mod placeholder;
 mod problems;
 mod usages;
 
+use robotou_agent::AgentPane;
 use robotou_core::PaneKind;
 use robotou_editor::EditorPane;
 use robotou_files::FilesPane;
@@ -24,7 +25,7 @@ pub fn make_pane(kind: &PaneKind, state: &Value) -> Box<dyn robotou_core::Pane> 
         PaneKind::Files => return Box::new(FilesPane::from_state(state)),
         PaneKind::Git => return Box::new(GitPane::from_state(state)),
         PaneKind::Terminal => return Box::new(TerminalPane::from_state(state)),
-        PaneKind::Agent => ("agent".into(), vec!["Agent: later milestone".into()]),
+        PaneKind::Agent => return Box::new(AgentPane::from_state(state)),
         PaneKind::Problems => return Box::new(ProblemsPane::from_state(state)),
         PaneKind::Usages => return Box::new(UsagesPane::from_state(state)),
         PaneKind::Placeholder(name) if name == "keys" => ("keys".into(), saved_lines(state)),

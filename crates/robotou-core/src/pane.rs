@@ -85,6 +85,27 @@ pub enum PaneEvent {
         /// The locations and the text of their lines.
         items: Vec<(Location, String)>,
     },
+    /// A message the agent pane asked to send, after the app expanded its `@` mentions. `display`
+    /// is the text as typed; each attachment is `(label, text)`, where the label is shown as a chip
+    /// such as `@file src/main.rs · 120 lines`.
+    AgentSendExpanded {
+        display: String,
+        attachments: Vec<(String, String)>,
+    },
+    /// The app finished a tool call of the agent. `ok` false makes it an error result.
+    AgentToolResult {
+        chat_id: u64,
+        call_id: String,
+        ok: bool,
+        content: String,
+    },
+    /// The preview of a call that waits for approval: a diff, or the command with its directory.
+    /// Each line starts with `+`, `-`, a space, `@` or is plain text.
+    AgentPreview {
+        chat_id: u64,
+        call_id: String,
+        lines: Vec<String>,
+    },
 }
 
 /// One entry of a context menu (the Esc which-key menu).
@@ -137,6 +158,27 @@ pub enum Request {
     /// Apply edits to several files: open the files that are not open, then edit them as one
     /// undo step each, without saving.
     WorkspaceEdit(FileEdits),
+    /// The agent pane sends a message. The app expands its `@` mentions and delivers the result
+    /// back as [`PaneEvent::AgentSendExpanded`].
+    AgentSend {
+        /// The message as typed.
+        text: String,
+    },
+    /// The agent runs a tool call; the app answers with [`PaneEvent::AgentToolResult`].
+    AgentTool {
+        chat_id: u64,
+        call_id: String,
+        name: String,
+        input: serde_json::Value,
+    },
+    /// The agent asks what a call that needs approval would change; the app answers with
+    /// [`PaneEvent::AgentPreview`].
+    AgentPreview {
+        chat_id: u64,
+        call_id: String,
+        name: String,
+        input: serde_json::Value,
+    },
 }
 
 impl Ctx {
@@ -195,6 +237,43 @@ impl Ctx {
     /// Requests that edits are applied to files (see [`Request::WorkspaceEdit`]).
     pub fn workspace_edit(&mut self, edits: FileEdits) {
         self.requests.push(Request::WorkspaceEdit(edits));
+    }
+
+    /// Requests that the agent sends `text` (see [`Request::AgentSend`]).
+    pub fn agent_send(&mut self, text: impl Into<String>) {
+        self.requests.push(Request::AgentSend { text: text.into() });
+    }
+
+    /// Requests that the app runs an agent tool call (see [`Request::AgentTool`]).
+    pub fn agent_tool(
+        &mut self,
+        chat_id: u64,
+        call_id: impl Into<String>,
+        name: impl Into<String>,
+        input: serde_json::Value,
+    ) {
+        self.requests.push(Request::AgentTool {
+            chat_id,
+            call_id: call_id.into(),
+            name: name.into(),
+            input,
+        });
+    }
+
+    /// Requests the preview of a call that needs approval (see [`Request::AgentPreview`]).
+    pub fn agent_preview(
+        &mut self,
+        chat_id: u64,
+        call_id: impl Into<String>,
+        name: impl Into<String>,
+        input: serde_json::Value,
+    ) {
+        self.requests.push(Request::AgentPreview {
+            chat_id,
+            call_id: call_id.into(),
+            name: name.into(),
+            input,
+        });
     }
 
     /// Removes and returns all requests recorded so far.
@@ -296,6 +375,45 @@ pub trait Pane {
     fn sub_tab_count(&self) -> usize {
         0
     }
+    /// The selected text of the active editor buffer; `None` when nothing is selected or the
+    /// pane is not an editor.
+    fn selection_text(&self) -> Option<String> {
+        None
+    }
+    /// The last `lines` lines of the active terminal session's screen and scrollback, oldest
+    /// first; `None` for panes that are not terminals.
+    fn recent_output(&self, _lines: usize) -> Option<String> {
+        None
+    }
+    /// The text of an open file of this editor pane, unsaved text included. `None` when the file
+    /// is not open here or the pane is not an editor.
+    fn open_file_text(&self, _path: &std::path::Path) -> Option<String> {
+        None
+    }
+    /// Replaces the whole text of a file through the editor: opens it (or creates its buffer), makes
+    /// the change one undo step, saves it and flashes `changed_lines` (zero based). `None` for panes
+    /// that are not editors.
+    fn agent_write(
+        &mut self,
+        _path: &std::path::Path,
+        _text: &str,
+        _changed_lines: &[usize],
+        _ctx: &mut Ctx,
+    ) -> Option<Result<(), String>> {
+        None
+    }
+    /// Types a command line into the terminal session called `name`, creating that session when it
+    /// does not exist, and makes it the active one. `None` when this pane is not a live terminal
+    /// (a detached pane in tests), so the caller runs the command another way.
+    fn run_in_named_session(&mut self, _name: &str, _line: &str) -> Option<Result<(), String>> {
+        None
+    }
+    /// The recent output of the terminal session called `name`, as [`Pane::recent_output`] gives it.
+    fn recent_output_in(&self, _name: &str, _lines: usize) -> Option<String> {
+        None
+    }
+    /// Sends Ctrl+C to the terminal session called `name`.
+    fn interrupt_session(&mut self, _name: &str) {}
 }
 
 #[cfg(test)]
