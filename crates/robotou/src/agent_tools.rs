@@ -1061,9 +1061,9 @@ impl App {
                     Err(e) => vec![e],
                 }
             }
-            "web_search" => vec![format!(
-                "sends the query to the search engine set in [browser] search_url"
-            )],
+            "web_search" => {
+                vec!["sends the query to the search engine set in [browser] search_url".to_string()]
+            }
             "read_page" => vec![format!(
                 "fetches {} and reads its text",
                 str_arg(input, "url").unwrap_or("")

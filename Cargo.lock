@@ -1902,7 +1902,6 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "toml",
- "tracing",
  "unicode-width",
  "ureq",
 ]
@@ -1921,7 +1920,6 @@ dependencies = [
  "serde",
  "serde_json",
  "toml",
- "tracing",
  "unicode-width",
  "ureq",
  "url",
@@ -1987,7 +1985,6 @@ dependencies = [
  "robotou-core",
  "serde",
  "serde_json",
- "tracing",
 ]
 
 [[package]]

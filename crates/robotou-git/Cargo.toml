@@ -10,7 +10,6 @@ robotou-core = { path = "../robotou-core" }
 ratatui.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tracing.workspace = true
 anyhow.workspace = true
 
 [dev-dependencies]
