@@ -1655,6 +1655,7 @@ dependencies = [
  "robotou-editor",
  "robotou-files",
  "robotou-git",
+ "robotou-lsp",
  "robotou-term",
  "serde_json",
  "tracing",

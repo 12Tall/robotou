@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use std::ops::Range;
 
+use robotou_core::{Diagnostic, LspPos, LspRange};
 use ropey::Rope;
 use unicode_width::UnicodeWidthChar;
 
@@ -57,6 +58,38 @@ struct HighlightCache {
     spans: Vec<Span>,
 }
 
+/// What the language servers have been told about this buffer.
+#[derive(Debug, Clone, Default)]
+struct LspSync {
+    /// The document was opened with the server (`DocSync::Open` was sent).
+    opened: bool,
+    /// Sequence number of the last change handed out; the next change gets a higher one.
+    seq: u64,
+    /// Edits since the last hand-out, in the order they were made.
+    pending: Vec<(Option<LspRange>, String)>,
+    /// Undo or redo replaced the whole text: send the full text instead of the edits.
+    full: bool,
+}
+
+/// A message for the language servers about this buffer, as [`Buffer::lsp_next`] returns it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LspNext {
+    /// The document is new to the servers: its full text and the version.
+    Open {
+        /// Version of the text.
+        version: u64,
+        /// The whole text.
+        text: String,
+    },
+    /// The text changed: the edits in order, with the version of the result.
+    Change {
+        /// Version of the text after the edits.
+        version: u64,
+        /// The edits; `None` as the range means the new text replaces everything.
+        changes: Vec<(Option<LspRange>, String)>,
+    },
+}
+
 /// Consecutive edits of the same kind share one undo step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Group {
@@ -99,6 +132,11 @@ pub struct Buffer {
     saved_version: u64,
     /// Last version handed out by [`Buffer::touch`].
     next_version: u64,
+    /// What the language servers know about the text.
+    lsp: LspSync,
+    /// Diagnostics of the file, as the language server last published them. Their ranges are not
+    /// moved by later edits; the next publish replaces them.
+    pub diagnostics: Vec<Diagnostic>,
     /// Highlights of a window of lines, computed by [`Buffer::refresh_highlights`].
     highlight_cache: Option<HighlightCache>,
     /// Undo steps, oldest first.
@@ -163,6 +201,8 @@ impl Buffer {
             version: 0,
             saved_version: 0,
             next_version: 0,
+            lsp: LspSync::default(),
+            diagnostics: Vec::new(),
             highlight_cache: None,
             undo: Vec::new(),
             redo: Vec::new(),
@@ -211,6 +251,48 @@ impl Buffer {
     fn touch(&mut self) {
         self.next_version += 1;
         self.version = self.next_version;
+    }
+
+    /// The next message for the language servers, or `None` when there is nothing new to say.
+    /// The first call gives the full text as the opening; later calls give the edits made since
+    /// the previous call. Untitled and read-only buffers have nothing to say.
+    pub fn lsp_next(&mut self) -> Option<LspNext> {
+        if self.path.is_none() || self.read_only {
+            return None;
+        }
+        if !self.lsp.opened {
+            self.lsp.opened = true;
+            self.lsp.pending.clear();
+            self.lsp.full = false;
+            return Some(LspNext::Open {
+                version: self.lsp.seq,
+                text: self.rope.to_string(),
+            });
+        }
+        if !self.lsp.full && self.lsp.pending.is_empty() {
+            return None;
+        }
+        self.lsp.seq += 1;
+        let changes = if std::mem::take(&mut self.lsp.full) {
+            self.lsp.pending.clear();
+            vec![(None, self.rope.to_string())]
+        } else {
+            std::mem::take(&mut self.lsp.pending)
+        };
+        Some(LspNext::Change {
+            version: self.lsp.seq,
+            changes,
+        })
+    }
+
+    /// The version the language servers have for this buffer after the last [`Buffer::lsp_next`].
+    pub fn lsp_version(&self) -> u64 {
+        self.lsp.seq
+    }
+
+    /// True when the language servers were told about this buffer and so should hear it closed.
+    pub fn lsp_opened(&self) -> bool {
+        self.lsp.opened
     }
 
     /// Highlights the lines `first..=last` (and [`HIGHLIGHT_CONTEXT_LINES`] around them) unless
@@ -441,6 +523,8 @@ impl Buffer {
     }
 
     fn restore(&mut self, edit: Edit) {
+        self.lsp.pending.clear();
+        self.lsp.full = true;
         self.rope = edit.text;
         self.cursor = edit.cursor;
         self.anchor = edit.anchor;
@@ -471,6 +555,27 @@ impl Buffer {
         true
     }
 
+    /// The position of a char index as a language-server position.
+    fn lsp_pos(&self, index: usize) -> LspPos {
+        let (line, col) = self.pos_at(index);
+        LspPos::new(line as u32, col as u32)
+    }
+
+    /// Replaces the chars `range` with `text` and records the edit for the language servers.
+    /// Every text change goes through here, so the servers hear about all of them.
+    fn splice(&mut self, range: Range<usize>, text: &str) {
+        if !self.read_only {
+            let range_lsp = LspRange::new(self.lsp_pos(range.start), self.lsp_pos(range.end));
+            self.lsp.pending.push((Some(range_lsp), text.to_string()));
+        }
+        if !range.is_empty() {
+            self.rope.remove(range.clone());
+        }
+        if !text.is_empty() {
+            self.rope.insert(range.start, text);
+        }
+    }
+
     /// Removes the selected text and puts the cursor where it started. Does not record undo.
     fn remove_selection_raw(&mut self) -> bool {
         let Some((start, end)) = self.selection() else {
@@ -479,7 +584,7 @@ impl Buffer {
         };
         let from = self.char_index(start);
         let to = self.char_index(end);
-        self.rope.remove(from..to);
+        self.splice(from..to, "");
         self.cursor = start;
         self.anchor = None;
         self.touch();
@@ -489,7 +594,7 @@ impl Buffer {
     /// Inserts text at the cursor and moves the cursor after it. Does not record undo.
     fn insert_raw(&mut self, text: &str) {
         let index = self.char_index(self.cursor);
-        self.rope.insert(index, text);
+        self.splice(index..index, text);
         self.cursor = self.pos_at(index + text.chars().count());
         self.touch();
     }
@@ -542,7 +647,7 @@ impl Buffer {
             return;
         }
         self.checkpoint(Some(Group::Deleting));
-        self.rope.remove(index - 1..index);
+        self.splice(index - 1..index, "");
         self.cursor = self.pos_at(index - 1);
         self.touch();
     }
@@ -559,7 +664,7 @@ impl Buffer {
             return;
         }
         self.checkpoint(Some(Group::Deleting));
-        self.rope.remove(index..index + 1);
+        self.splice(index..index + 1, "");
         self.touch();
     }
 
@@ -702,8 +807,7 @@ impl Buffer {
         };
         self.checkpoint(None);
         for (range, text) in edits.iter().rev() {
-            self.rope.remove(range.clone());
-            self.rope.insert(range.start, text);
+            self.splice(range.clone(), text);
         }
         self.touch();
         let end = first.start + first_text.chars().count();
@@ -730,7 +834,7 @@ impl Buffer {
         } else {
             format!("\n{block}")
         };
-        self.rope.insert(end, &copy);
+        self.splice(end..end, &copy);
         let n = last - first + 1;
         self.cursor = (self.cursor.0 + n, self.cursor.1);
         if let Some(anchor) = self.anchor {
@@ -757,7 +861,7 @@ impl Buffer {
                 start -= 1;
             }
         }
-        self.rope.remove(start..end);
+        self.splice(start..end, "");
         self.anchor = None;
         self.touch();
         let line = first.min(self.line_count() - 1);
@@ -829,11 +933,11 @@ impl Buffer {
         let start = self.rope.line_to_char(line) + at;
         let delta = match insert {
             Some(text) => {
-                self.rope.insert(start, text);
+                self.splice(start..start, text);
                 text.chars().count() as isize
             }
             None => {
-                self.rope.remove(start..start + remove);
+                self.splice(start..start + remove, "");
                 -(remove as isize)
             }
         };
@@ -848,6 +952,7 @@ impl Buffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use robotou_core::LspPos;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -1108,6 +1213,81 @@ mod tests {
         assert_eq!(b.col_at_display(0, 3), 1, "cell 3 is inside 本");
         assert_eq!(b.col_at_display(0, 4), 2);
         assert_eq!(b.col_at_display(0, 99), 5, "past the end gives the length");
+    }
+
+    #[test]
+    fn language_servers_hear_the_open_then_each_edit_with_its_range() {
+        let mut b = Buffer::from_text(Some(PathBuf::from("/x/a.rs")), "ab\ncd");
+        assert_eq!(
+            b.lsp_next(),
+            Some(LspNext::Open {
+                version: 0,
+                text: "ab\ncd".into()
+            })
+        );
+        assert_eq!(b.lsp_next(), None, "nothing changed since the open");
+        b.move_to((1, 1), false);
+        b.insert_char('X');
+        assert_eq!(
+            b.lsp_next(),
+            Some(LspNext::Change {
+                version: 1,
+                changes: vec![(Some(range((1, 1), (1, 1))), "X".into())],
+            })
+        );
+        b.backspace();
+        b.backspace();
+        assert_eq!(
+            b.lsp_next(),
+            Some(LspNext::Change {
+                version: 2,
+                changes: vec![
+                    (Some(range((1, 1), (1, 2))), String::new()),
+                    (Some(range((1, 0), (1, 1))), String::new()),
+                ],
+            }),
+            "each deletion is reported where it happened"
+        );
+        assert_eq!(b.lsp_version(), 2);
+    }
+
+    #[test]
+    fn undo_and_redo_send_the_whole_text_and_versions_keep_growing() {
+        let mut b = Buffer::from_text(Some(PathBuf::from("/x/a.rs")), "");
+        b.lsp_next();
+        b.insert_text("one");
+        b.lsp_next();
+        b.undo();
+        assert_eq!(
+            b.lsp_next(),
+            Some(LspNext::Change {
+                version: 2,
+                changes: vec![(None, String::new())],
+            })
+        );
+        b.redo();
+        match b.lsp_next() {
+            Some(LspNext::Change { version, changes }) => {
+                assert_eq!(version, 3, "undo does not reuse a version");
+                assert_eq!(changes, vec![(None, "one".to_string())]);
+            }
+            other => panic!("expected a full change, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn untitled_and_read_only_buffers_are_not_synced() {
+        let mut untitled = buf("text");
+        untitled.insert_char('x');
+        assert_eq!(untitled.lsp_next(), None);
+        let mut scratch = buf("text");
+        scratch.read_only = true;
+        scratch.path = Some(PathBuf::from("/x/a.rs"));
+        assert_eq!(scratch.lsp_next(), None);
+    }
+
+    fn range(start: (u32, u32), end: (u32, u32)) -> LspRange {
+        LspRange::new(LspPos::new(start.0, start.1), LspPos::new(end.0, end.1))
     }
 
     #[test]

@@ -26,6 +26,13 @@ fn words(list: &[&str]) -> Vec<String> {
 }
 
 impl LspConfig {
+    /// No servers at all: every language is left alone.
+    pub fn none() -> LspConfig {
+        LspConfig {
+            servers: BTreeMap::new(),
+        }
+    }
+
     /// The default servers from the milestone spec.
     pub fn defaults() -> LspConfig {
         let table: [(&str, &[&str]); 8] = [

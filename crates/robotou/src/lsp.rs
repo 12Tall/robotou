@@ -1,0 +1,351 @@
+//! Language support in the app. The language manager's replies are routed from here: diagnostics
+//! go to the Problems store and to every editor, hover to the editor showing the file, and
+//! locations to a jump or the Usages list. Also the jump list and `/lsp`.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use anyhow::{bail, Context};
+use robotou_core::{Ctx, Location, LocationKind, LspPos, LspReply, PaneEvent, PaneId, PaneKind};
+use robotou_lsp::ServerState;
+use serde_json::Value;
+
+use crate::app::{App, Focus};
+use crate::panes::make_pane;
+
+/// Most entries the jump list keeps in each direction.
+const JUMP_LIMIT: usize = 100;
+
+/// A file and a position in it.
+pub type Place = (PathBuf, LspPos);
+
+impl App {
+    /// Takes every reply the language servers have sent and routes it. Returns true when there
+    /// was anything to route, so that the screen gets redrawn.
+    pub(crate) fn poll_lsp(&mut self) -> bool {
+        let replies = self.lsp.poll();
+        let any = !replies.is_empty();
+        for reply in replies {
+            self.route_lsp(reply);
+        }
+        any
+    }
+
+    fn route_lsp(&mut self, reply: LspReply) {
+        match reply {
+            LspReply::Diagnostics {
+                path,
+                version,
+                items,
+            } => {
+                if items.is_empty() {
+                    self.problems.remove(&path);
+                } else {
+                    self.problems.insert(path.clone(), items.clone());
+                }
+                let event = PaneEvent::Lsp(Arc::new(LspReply::Diagnostics {
+                    path,
+                    version,
+                    items,
+                }));
+                self.broadcast(&event);
+            }
+            LspReply::Hover { ref path, .. } => {
+                if let Some(id) = self.editor_showing(path) {
+                    self.deliver(id, &PaneEvent::Lsp(Arc::new(reply)));
+                }
+            }
+            LspReply::Locations { kind, items, .. } => self.on_locations(kind, items),
+            LspReply::Status { message } | LspReply::Error { message } => self.notify(message),
+            // Completion, signature help, edits and code actions come in step 3.
+            _ => {}
+        }
+    }
+
+    /// Definitions: one jumps, several are listed. Usages are always listed.
+    fn on_locations(&mut self, kind: LocationKind, items: Vec<Location>) {
+        match kind {
+            LocationKind::Definition => match items.len() {
+                0 => self.notify("no definition found"),
+                1 => {
+                    let start = items[0].range.start;
+                    self.jump_to(items[0].path.clone(), start);
+                }
+                _ => self.show_locations("Definitions", items),
+            },
+            LocationKind::References => {
+                if items.is_empty() {
+                    self.notify("no usages found");
+                } else {
+                    self.show_locations("Usages", items);
+                }
+            }
+        }
+    }
+
+    /// Sends a request to the server of its file, or says why it cannot be answered.
+    pub(crate) fn request_lsp(&mut self, call: robotou_core::LspCall) {
+        let Some((language, root)) = self.lsp.key_for_path(&call.path) else {
+            self.notify("no language server for this file");
+            return;
+        };
+        let live = self.lsp.status().iter().any(|server| {
+            server.language == language
+                && server.root == root
+                && matches!(server.state, ServerState::Running | ServerState::Starting)
+        });
+        if live {
+            self.lsp.call(call);
+        } else {
+            self.notify(format!("no {language} language server running"));
+        }
+    }
+
+    /// Gives an editor that has just shown a file the diagnostics the servers last published.
+    pub(crate) fn replay_diagnostics(&mut self, id: PaneId, path: &Path) {
+        let Some(items) = self.problems.get(path).cloned() else {
+            return;
+        };
+        let event = PaneEvent::Lsp(Arc::new(LspReply::Diagnostics {
+            path: path.to_path_buf(),
+            version: None,
+            items,
+        }));
+        self.deliver(id, &event);
+    }
+
+    /// Delivers one event to one pane and runs what it asks for.
+    pub(crate) fn deliver(&mut self, id: PaneId, event: &PaneEvent) {
+        let mut ctx = Ctx::new();
+        if let Some(pane) = self.panes.get_mut(&id) {
+            pane.handle_event(event, &mut ctx);
+        }
+        self.process_requests(ctx.take_requests());
+    }
+
+    /// The pane that should show a hover for `path`: the editor with that file's cursor, first
+    /// the focused one, then the others.
+    fn editor_showing(&self, path: &Path) -> Option<PaneId> {
+        let mut candidates: Vec<PaneId> = self.location_pane().into_iter().collect();
+        let mut editors: Vec<PaneId> = self
+            .panes
+            .iter()
+            .filter(|(_, pane)| pane.kind() == PaneKind::Editor)
+            .map(|(id, _)| *id)
+            .collect();
+        editors.sort();
+        candidates.extend(editors);
+        candidates.into_iter().find(|id| {
+            self.panes
+                .get(id)
+                .and_then(|pane| pane.location())
+                .is_some_and(|(p, _)| p == path)
+        })
+    }
+
+    /// The editor a jump starts from: the focused editor, else the code tab's editor.
+    fn location_pane(&self) -> Option<PaneId> {
+        let focused = self.focused_id();
+        if self
+            .panes
+            .get(&focused)
+            .is_some_and(|pane| pane.kind() == PaneKind::Editor)
+        {
+            return Some(focused);
+        }
+        self.editor_target()
+    }
+
+    /// The file and cursor the jump list records for the current editor.
+    fn current_place(&self) -> Option<Place> {
+        let id = self.location_pane()?;
+        self.panes.get(&id)?.location()
+    }
+
+    /// Opens `path` at `pos`, remembering where the jump started.
+    pub(crate) fn jump_to(&mut self, path: PathBuf, pos: LspPos) {
+        if let Some(here) = self.current_place() {
+            self.jumps_back.push(here);
+            if self.jumps_back.len() > JUMP_LIMIT {
+                self.jumps_back.remove(0);
+            }
+            self.jumps_forward.clear();
+        }
+        self.open_place(&path, pos);
+    }
+
+    fn open_place(&mut self, path: &Path, pos: LspPos) {
+        let args = vec![
+            path.to_string_lossy().into_owned(),
+            pos.line.to_string(),
+            pos.col.to_string(),
+        ];
+        self.show_in_editor("editor.open_at", args);
+    }
+
+    /// Ctrl+Alt+Left: back to the place before the last jump.
+    pub(crate) fn nav_back(&mut self) {
+        let Some(target) = self.jumps_back.pop() else {
+            self.notify("no earlier position");
+            return;
+        };
+        if let Some(here) = self.current_place() {
+            self.jumps_forward.push(here);
+        }
+        self.open_place(&target.0, target.1);
+    }
+
+    /// Ctrl+Alt+Right: forward again after going back.
+    pub(crate) fn nav_forward(&mut self) {
+        let Some(target) = self.jumps_forward.pop() else {
+            self.notify("no later position");
+            return;
+        };
+        if let Some(here) = self.current_place() {
+            self.jumps_back.push(here);
+        }
+        self.open_place(&target.0, target.1);
+    }
+
+    /// The pane of `kind` in the active tab's centre, if there is one.
+    pub(crate) fn find_center_pane(&self, kind: &PaneKind) -> Option<PaneId> {
+        self.ws
+            .active_tab()
+            .layout
+            .pane_ids()
+            .into_iter()
+            .find(|id| self.panes.get(id).is_some_and(|pane| pane.kind() == *kind))
+    }
+
+    /// Splits the focused centre pane to the right and puts a new pane of `kind` in it.
+    pub(crate) fn open_center_pane(&mut self, kind: PaneKind) -> PaneId {
+        let id = self.ws.alloc_pane_id();
+        self.panes.insert(id, make_pane(&kind, &Value::Null));
+        let tab = self.ws.active_tab_mut();
+        let target = tab.focus;
+        if tab.layout.split(target, robotou_core::SplitDir::Right, id) {
+            tab.focus = id;
+        } else {
+            self.panes.remove(&id);
+            return target;
+        }
+        self.focus = Focus::Center;
+        id
+    }
+
+    /// `/problems`: shows the Problems pane, opening it when it is not there.
+    pub(crate) fn open_problems(&mut self) {
+        let id = match self.find_center_pane(&PaneKind::Problems) {
+            Some(id) => id,
+            None => {
+                let id = self.open_center_pane(PaneKind::Problems);
+                let stored: Vec<(PathBuf, Vec<robotou_core::Diagnostic>)> = self
+                    .problems
+                    .iter()
+                    .map(|(path, items)| (path.clone(), items.clone()))
+                    .collect();
+                for (path, items) in stored {
+                    let event = PaneEvent::Lsp(Arc::new(LspReply::Diagnostics {
+                        path,
+                        version: None,
+                        items,
+                    }));
+                    self.deliver(id, &event);
+                }
+                id
+            }
+        };
+        self.focus_pane(id);
+    }
+
+    /// Shows a list of locations in the Usages pane, replacing what it held.
+    fn show_locations(&mut self, title: &str, items: Vec<Location>) {
+        let mut disk: HashMap<PathBuf, Option<String>> = HashMap::new();
+        let with_text: Vec<(Location, String)> = items
+            .into_iter()
+            .map(|loc| {
+                let line = loc.range.start.line;
+                let text = self
+                    .open_line_text(&loc.path, line)
+                    .or_else(|| {
+                        disk.entry(loc.path.clone())
+                            .or_insert_with(|| std::fs::read_to_string(&loc.path).ok())
+                            .as_deref()
+                            .and_then(|text| text.lines().nth(line as usize))
+                            .map(str::to_string)
+                    })
+                    .unwrap_or_default();
+                (loc, text)
+            })
+            .collect();
+        let id = match self.find_center_pane(&PaneKind::Usages) {
+            Some(id) => id,
+            None => self.open_center_pane(PaneKind::Usages),
+        };
+        self.focus_pane(id);
+        self.deliver(
+            id,
+            &PaneEvent::Locations {
+                title: title.to_string(),
+                items: with_text,
+            },
+        );
+    }
+
+    /// The text of a line of a file that is open in an editor.
+    fn open_line_text(&self, path: &Path, line: u32) -> Option<String> {
+        self.panes
+            .values()
+            .find_map(|pane| pane.open_text_line(path, line))
+    }
+
+    /// `/lsp`: a read-only list of the language servers, or `/lsp restart` for the file in the
+    /// focused editor.
+    pub(crate) fn lsp_command(&mut self, args: &[String]) -> anyhow::Result<()> {
+        if args.first().map(String::as_str) == Some("restart") {
+            let (path, _) = self
+                .current_place()
+                .context("no file in an editor to restart its server for")?;
+            let Some((language, root)) = self.lsp.key_for_path(&path) else {
+                bail!("no language server for {}", path.display());
+            };
+            self.lsp.restart(&language, &root);
+            self.notify(format!("restarting the {language} server"));
+            return Ok(());
+        }
+        let text = self.lsp_status_text();
+        self.show_in_editor(
+            "editor.open_scratch",
+            vec!["lsp".into(), String::new(), text],
+        );
+        Ok(())
+    }
+
+    fn lsp_status_text(&self) -> String {
+        let servers = self.lsp.status();
+        if servers.is_empty() {
+            return "No language server has been started in this session.\n\
+                    A server starts when a file of its language is opened, if it is installed.\n"
+                .to_string();
+        }
+        let mut out = String::from("language  root  state\n");
+        for server in servers {
+            let state = match &server.state {
+                ServerState::Starting => "starting".to_string(),
+                ServerState::Running => "running".to_string(),
+                ServerState::Failed(reason) => format!("failed: {reason}"),
+                ServerState::Stopped => "stopped".to_string(),
+            };
+            out.push_str(&format!(
+                "{}  {}  {state}\n",
+                server.language,
+                server.root.display()
+            ));
+            if let Some(error) = &server.last_error {
+                out.push_str(&format!("  last error: {error}\n"));
+            }
+        }
+        out
+    }
+}

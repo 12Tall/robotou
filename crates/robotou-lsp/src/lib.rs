@@ -12,7 +12,9 @@ pub mod framing;
 pub mod manager;
 pub mod translate;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
+#[cfg(any(test, feature = "testing"))]
 mod testpipe;
 #[cfg(test)]
 mod tests;

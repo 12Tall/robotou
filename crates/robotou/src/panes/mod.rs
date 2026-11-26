@@ -1,7 +1,10 @@
 //! Pane construction. Every pane is created through [`make_pane`], so that the default
 //! workspace and restored sessions share one path.
 
+mod list;
 pub mod placeholder;
+mod problems;
+mod usages;
 
 use robotou_core::PaneKind;
 use robotou_editor::EditorPane;
@@ -11,6 +14,8 @@ use robotou_term::TerminalPane;
 use serde_json::Value;
 
 pub use placeholder::PlaceholderPane;
+pub use problems::ProblemsPane;
+pub use usages::UsagesPane;
 
 /// Creates the pane for `kind`. `state` is the pane's saved state (`Value::Null` when new).
 pub fn make_pane(kind: &PaneKind, state: &Value) -> Box<dyn robotou_core::Pane> {
@@ -20,6 +25,8 @@ pub fn make_pane(kind: &PaneKind, state: &Value) -> Box<dyn robotou_core::Pane> 
         PaneKind::Git => return Box::new(GitPane::from_state(state)),
         PaneKind::Terminal => return Box::new(TerminalPane::from_state(state)),
         PaneKind::Agent => ("agent".into(), vec!["Agent: later milestone".into()]),
+        PaneKind::Problems => return Box::new(ProblemsPane::new()),
+        PaneKind::Usages => return Box::new(UsagesPane::new()),
         PaneKind::Placeholder(name) if name == "keys" => ("keys".into(), saved_lines(state)),
         PaneKind::Placeholder(name) if name == "empty" => {
             ("empty".into(), vec!["Nothing here yet.".into()])

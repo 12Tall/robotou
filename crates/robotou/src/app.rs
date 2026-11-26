@@ -1,6 +1,6 @@
 //! Application state: tabs, panes, focus, modes and command dispatch.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -10,11 +10,14 @@ use ratatui::layout::{Constraint, Layout as RLayout, Rect};
 use robotou_core::keymap::Keymap;
 use robotou_core::layout::split_rect;
 use robotou_core::{
-    neighbor_in, CommandRegistry, CommandSpec, Ctx, Direction, DividerId, DockVisibility, HitMap,
-    Pane, PaneEvent, PaneId, PaneKind, Request, SplitDir, Tab, Workspace,
+    neighbor_in, CommandRegistry, CommandSpec, Ctx, Diagnostic, Direction, DividerId,
+    DockVisibility, HitMap, LspPos, Pane, PaneEvent, PaneId, PaneKind, Request, SplitDir, Tab,
+    Workspace,
 };
+use robotou_lsp::{LspConfig, LspManager};
 use serde_json::Value;
 
+use crate::lsp::Place;
 use crate::modes::{CmdLineState, GotoState, Mode, PaletteState};
 use crate::mouse::Drag;
 use crate::panes::make_pane;
@@ -178,6 +181,14 @@ pub struct App {
     pub press_target: Option<PaneId>,
     /// Cell and time of the last left press, for double clicks.
     pub last_click: Option<(u16, u16, Instant)>,
+    /// The language servers of this session.
+    pub lsp: LspManager,
+    /// Diagnostics of every file, as the servers last published them.
+    pub problems: BTreeMap<PathBuf, Vec<Diagnostic>>,
+    /// Places to go back to with Ctrl+Alt+Left, most recent last.
+    pub jumps_back: Vec<Place>,
+    /// Places to go forward to with Ctrl+Alt+Right, most recent last.
+    pub jumps_forward: Vec<Place>,
 }
 
 /// Where the parts of the body are drawn for one screen and tab.
@@ -231,7 +242,17 @@ impl App {
             drag: None,
             press_target: None,
             last_click: None,
+            lsp: LspManager::new(LspConfig::none(), PathBuf::from(".")),
+            problems: BTreeMap::new(),
+            jumps_back: Vec::new(),
+            jumps_forward: Vec::new(),
         }
+    }
+
+    /// Replaces the language manager, e.g. with one that has the user's server table.
+    pub fn with_lsp(mut self, lsp: LspManager) -> App {
+        self.lsp = lsp;
+        self
     }
 
     /// The default workspace with the given keymap and the files tree at the working
@@ -472,6 +493,7 @@ impl App {
             requests.extend(ctx.take_requests());
         }
         self.process_requests(requests);
+        dirty |= self.poll_lsp();
         if self
             .status
             .as_ref()
@@ -612,8 +634,8 @@ impl App {
                     self.show_in_editor("editor.open_scratch", args);
                 }
                 Request::Broadcast(event) => self.broadcast(&event),
-                // Routed to the language manager and the editor in step 2 of milestone 3.
-                Request::Lsp(_) | Request::LspSync(_) => {}
+                Request::Lsp(call) => self.request_lsp(call),
+                Request::LspSync(sync) => self.lsp.sync(sync),
             }
         }
     }
@@ -640,7 +662,7 @@ impl App {
 
     /// Shows the code tab, focuses the editor that takes files and runs the editor command
     /// `command` with `args` in it (`editor.open_path` or `editor.open_scratch`).
-    fn show_in_editor(&mut self, command: &str, args: Vec<String>) {
+    pub(crate) fn show_in_editor(&mut self, command: &str, args: Vec<String>) {
         if !self.ws.select_tab_named("code") {
             self.notify("no code tab to open the file in");
             return;
@@ -658,15 +680,21 @@ impl App {
             }
         };
         self.focus_pane(target);
+        let opened = args.first().map(PathBuf::from);
         let mut ctx = Ctx::new();
         if let Some(pane) = self.panes.get_mut(&target) {
             pane.run_command(command, &args, &mut ctx);
         }
         self.process_requests(ctx.take_requests());
+        if let Some(path) =
+            opened.filter(|_| matches!(command, "editor.open_path" | "editor.open_at"))
+        {
+            self.replay_diagnostics(target, &path);
+        }
     }
 
     /// Delivers an event to every pane, the ones that send it included.
-    fn broadcast(&mut self, event: &PaneEvent) {
+    pub(crate) fn broadcast(&mut self, event: &PaneEvent) {
         let mut requests = Vec::new();
         for pane in self.panes.values_mut() {
             let mut ctx = Ctx::new();
@@ -678,7 +706,7 @@ impl App {
 
     /// The editor in the code tab that should receive files and commands: the one that had
     /// focus last, else the first editor of that tab.
-    fn editor_target(&self) -> Option<PaneId> {
+    pub(crate) fn editor_target(&self) -> Option<PaneId> {
         let index = self.ws.tabs.iter().position(|t| t.name == "code")?;
         let ids = self.ws.tabs[index].layout.pane_ids();
         if let Some(last) = self.last_editor.filter(|id| ids.contains(id)) {
@@ -866,7 +894,7 @@ impl App {
                 if !unsaved.is_empty() && !self.quit_armed {
                     self.quit_armed = true;
                     self.notify(format!(
-                        "unsaved files: {} — Ctrl+Q again to quit",
+                        "unsaved files: {} — quit again to confirm",
                         unsaved.join(", ")
                     ));
                     return Ok(());
@@ -874,9 +902,22 @@ impl App {
                 if let Err(err) = self.save_now() {
                     self.notify(format!("save failed: {err}"));
                 }
+                self.lsp.shutdown_all();
                 self.quit = true;
             }
             "keys.show" => self.show_keys(),
+            "lsp.jump" => {
+                let path = args
+                    .first()
+                    .context("usage: lsp.jump <path> <line> <col>")?;
+                let number = |i: usize| args.get(i).and_then(|s| s.parse::<u32>().ok());
+                let pos = LspPos::new(number(1).unwrap_or(0), number(2).unwrap_or(0));
+                self.jump_to(PathBuf::from(path), pos);
+            }
+            "lsp.status" => self.lsp_command(&args)?,
+            "problems.open" => self.open_problems(),
+            "nav.back" => self.nav_back(),
+            "nav.forward" => self.nav_forward(),
             other => {
                 if !self.offer_to_panes(other, &args) {
                     bail!("unknown command: {other}");
@@ -1155,6 +1196,15 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("git.commit", "Git commit").slash("commit"),
         CommandSpec::new("git.push", "Git push").slash("push"),
         CommandSpec::new("git.refresh", "Refresh git panel"),
+        CommandSpec::new("editor.hover", "Show documentation"),
+        CommandSpec::new("lsp.goto_definition", "Go to definition"),
+        CommandSpec::new("lsp.references", "Find usages").slash("usages"),
+        CommandSpec::new("nav.back", "Navigate back"),
+        CommandSpec::new("nav.forward", "Navigate forward"),
+        CommandSpec::new("problems.open", "Show problems").slash("problems"),
+        CommandSpec::new("problems.next", "Next problem"),
+        CommandSpec::new("problems.prev", "Previous problem"),
+        CommandSpec::new("lsp.status", "Language servers").slash("lsp"),
     ];
     for spec in specs {
         r.register(spec);

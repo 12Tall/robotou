@@ -8,6 +8,7 @@ use anyhow::Context;
 use robotou_core::keymap::{user_keymap_path, Keymap};
 use robotou_core::session::{load_session, save_session, session_path, PaneRecord, SessionFile};
 use robotou_core::{Pane, PaneId, PaneKind, Workspace};
+use robotou_lsp::{LspConfig, LspManager};
 
 use crate::app::{App, DockKind, DockPanes};
 use crate::modes::Mode;
@@ -42,10 +43,36 @@ pub fn start(session_name: &str, fresh: bool) -> App {
         }
     };
     app.persist = true;
-    if let Some(message) = notice {
+    let (config, lsp_notice) = user_lsp_config();
+    let root = app.files_root();
+    app = app.with_lsp(LspManager::new(config, root));
+    if let Some(message) = notice.or(lsp_notice) {
         app.notify(message);
     }
     app
+}
+
+/// The language-server table: the defaults with the `[lsp.*]` tables of `config.toml` in the
+/// config directory applied. A file that does not parse is ignored with a notice.
+fn user_lsp_config() -> (LspConfig, Option<String>) {
+    let path = directories::ProjectDirs::from("", "", "robotou")
+        .map(|dirs| dirs.config_dir().join("config.toml"));
+    let Some(path) = path.filter(|p| p.exists()) else {
+        return (LspConfig::defaults(), None);
+    };
+    let parsed = fs::read_to_string(&path)
+        .map_err(|e| e.to_string())
+        .and_then(|text| LspConfig::from_toml(&text).map_err(|e| e.to_string()));
+    match parsed {
+        Ok(config) => (config, None),
+        Err(err) => {
+            tracing::warn!("config.toml ignored: {err}");
+            (
+                LspConfig::defaults(),
+                Some(format!("config.toml ignored: {err}")),
+            )
+        }
+    }
 }
 
 /// Reads the session file of `name`. `Ok(None)` when there is no such file yet.
