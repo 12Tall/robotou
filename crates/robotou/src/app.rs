@@ -201,6 +201,8 @@ pub struct App {
     pub(crate) agent_marker_seq: u64,
     /// The `config.toml` text the browser reads its `[browser]` section from.
     pub(crate) browser_config: String,
+    /// Whether pages the agent reads are shown in a background browser tab (`[agent] show_pages`).
+    pub(crate) show_pages: bool,
 }
 
 /// Where the parts of the body are drawn for one screen and tab.
@@ -263,6 +265,7 @@ impl App {
             agent_jobs: Vec::new(),
             agent_marker_seq: 0,
             browser_config: String::new(),
+            show_pages: true,
         }
     }
 
@@ -1355,6 +1358,7 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("git.push", "Git push").slash("push"),
         CommandSpec::new("git.refresh", "Refresh git panel"),
         CommandSpec::new("editor.hover", "Show documentation"),
+        CommandSpec::new("editor.open_url", "Open URL under cursor in browser"),
         CommandSpec::new("lsp.goto_definition", "Go to definition"),
         CommandSpec::new("lsp.references", "Find usages").slash("usages"),
         CommandSpec::new("nav.back", "Navigate back"),

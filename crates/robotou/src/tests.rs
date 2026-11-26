@@ -1250,3 +1250,89 @@ fn browser_commands_switch_to_the_web_tab() {
     wait_for(&mut app, |app| screen(app).contains("Fixture page"));
     assert!(app.execute("browser.nope", Vec::new()).is_err());
 }
+
+#[test]
+fn browser_pane_title_is_browser() {
+    let app = App::new_default();
+    let pane = app
+        .panes
+        .values()
+        .find(|pane| pane.kind() == PaneKind::Browser)
+        .expect("browser pane");
+    assert_eq!(pane.title(), "browser");
+}
+
+#[test]
+fn ctrl_click_and_ctrl_enter_on_a_url_in_the_editor_open_it_in_the_browser() {
+    robotou_browser::testing::install_test_agent();
+    let base = robotou_browser::testing::serve(|_| {
+        robotou_browser::testing::Reply::text(200, "<title>Opened</title><p>Opened page</p>")
+    });
+    let fixture = Fixture::new();
+    let mut app = App::new_with_root(&fixture.root());
+    let file = fixture.root().join("links.md");
+    std::fs::write(&file, format!("see {base}/x\nline two\nline three\n")).expect("file");
+    app.open_file(file);
+    screen(&mut app);
+    let editor_rect = app
+        .hitmap
+        .entries
+        .iter()
+        .find_map(|(rect, hit)| match hit {
+            Hit::Pane(id)
+                if app
+                    .panes
+                    .get(id)
+                    .is_some_and(|pane| pane.kind() == PaneKind::Editor) =>
+            {
+                Some(*rect)
+            }
+            _ => None,
+        })
+        .expect("the editor is on screen");
+    // Inside the border, row 1 is the first line (row 0 is the tab strip); the gutter of a
+    // three-line file is three cells, and column 8 of the text is inside the URL.
+    let (column, row) = (editor_rect.x + 1 + 3 + 8, editor_rect.y + 2);
+    let ctrl_down = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column,
+        row,
+        modifiers: KeyModifiers::CONTROL,
+    };
+    app.handle_mouse_at(ctrl_down, Instant::now());
+    wait_for(&mut app, |app| screen(app).contains("Opened page"));
+    assert_eq!(app.ws.active_tab().name, "web");
+    let browser = app
+        .panes
+        .values()
+        .find(|pane| pane.kind() == PaneKind::Browser)
+        .expect("browser pane");
+    assert_eq!(
+        browser.sub_tab_count(),
+        2,
+        "the URL opened in a new page tab"
+    );
+
+    // Ctrl+Enter with the cursor on a URL does the same; without one it says so.
+    app.execute("tab.goto", vec!["code".into()])
+        .expect("code tab");
+    app.focus = Focus::Center;
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL));
+    assert_eq!(
+        app.status.as_ref().map(|(m, _)| m.as_str()),
+        Some("no URL under the cursor")
+    );
+    press(&mut app, KeyCode::Right, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Right, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Right, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Right, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Right, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Right, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Enter, KeyModifiers::CONTROL);
+    wait_for(&mut app, |app| {
+        app.panes
+            .values()
+            .find(|pane| pane.kind() == PaneKind::Browser)
+            .is_some_and(|pane| pane.sub_tab_count() == 3)
+    });
+}

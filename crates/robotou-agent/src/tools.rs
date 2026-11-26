@@ -144,6 +144,25 @@ pub fn all() -> Vec<ToolDef> {
             &["command"],
             Risk::Exec,
         ),
+        def(
+            "web_search",
+            "Search the web and return the top results (title, URL, snippet). The user must approve the search first.",
+            json!({
+                "query": {"type": "string", "description": "The search terms."},
+                "max_results": {"type": "integer", "description": "How many results to return (default 8, at most 20)."}
+            }),
+            &["query"],
+            Risk::Network,
+        ),
+        def(
+            "read_page",
+            "Fetch a web page and return its readable text with numbered links (max 30 000 characters). The user must approve the request first.",
+            json!({
+                "url": {"type": "string", "description": "Absolute http or https URL of the page."}
+            }),
+            &["url"],
+            Risk::Network,
+        ),
     ]
 }
 
@@ -201,8 +220,10 @@ mod tests {
                 "list_dir",
                 "open_in_editor",
                 "read_file",
+                "read_page",
                 "run_command",
                 "search_text",
+                "web_search",
                 "write_file"
             ]
         );
@@ -224,6 +245,8 @@ mod tests {
         assert_eq!(find("write_file").risk, Risk::Write);
         assert_eq!(find("edit_file").risk, Risk::Write);
         assert_eq!(find("run_command").risk, Risk::Exec);
+        assert_eq!(find("web_search").risk, Risk::Network);
+        assert_eq!(find("read_page").risk, Risk::Network);
     }
 
     #[test]
@@ -274,6 +297,8 @@ mod tests {
                 "run_command",
                 json!({"command": "cargo test", "timeout_secs": 60}),
             ),
+            ("web_search", json!({"query": "rust tui", "max_results": 5})),
+            ("read_page", json!({"url": "https://example.org/"})),
         ];
         for (name, input) in cases {
             assert_eq!(validate(&find(name).schema, input), Ok(()), "{name}");
@@ -294,5 +319,7 @@ mod tests {
             &json!({"path": "a", "old_text": "a"})
         )
         .is_err());
+        assert!(validate(&find("web_search").schema, &json!({"max_results": 3})).is_err());
+        assert!(validate(&find("read_page").schema, &json!({})).is_err());
     }
 }

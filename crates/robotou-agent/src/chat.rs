@@ -756,11 +756,19 @@ pub fn fmt_tokens(n: u64) -> String {
 
 /// `read_file src/main.rs`: the tool name and its main argument, for the view.
 pub fn label_for(name: &str, input: &Value) -> String {
-    let target = ["path", "command", "pattern"]
+    let target = ["path", "command", "pattern", "query", "url"]
         .iter()
         .find_map(|key| input.get(*key).and_then(Value::as_str));
     match target {
-        Some(text) => format!("{name} {}", cut(&one_line(text), 60)),
+        Some(text) => {
+            // The web tools name their target with a colon: `web_search: rust tui`.
+            let sep = if matches!(name, "web_search" | "read_page") {
+                ": "
+            } else {
+                " "
+            };
+            format!("{name}{sep}{}", cut(&one_line(text), 60))
+        }
         None => name.to_string(),
     }
 }

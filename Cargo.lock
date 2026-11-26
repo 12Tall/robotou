@@ -1884,6 +1884,7 @@ dependencies = [
  "robotou-lsp",
  "robotou-term",
  "serde_json",
+ "toml",
  "tracing",
  "tracing-appender",
  "tracing-subscriber",

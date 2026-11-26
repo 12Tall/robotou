@@ -2,7 +2,7 @@
 //! that run on the dock whether or not it has focus.
 
 use anyhow::bail;
-use robotou_core::{Ctx, LspPos, PaneEvent, Severity};
+use robotou_core::{Ctx, LspPos, PageSnapshot, PaneEvent, Severity};
 
 use crate::app::{App, DockKind, Focus};
 use crate::mentions::{self, Sources};
@@ -51,6 +51,10 @@ impl Sources for AppSources<'_> {
             .get(&self.app.docks.terminal)?
             .recent_output(mentions::TERMINAL_LINES)
     }
+
+    fn page(&self) -> Option<PageSnapshot> {
+        self.app.panes.values().find_map(|pane| pane.page())
+    }
 }
 
 fn severity_word(severity: Severity) -> &'static str {
@@ -84,14 +88,19 @@ impl App {
         self.process_requests(ctx.take_requests());
     }
 
-    /// Runs an `agent.*` command on the agent dock. `/ask` also shows and focuses the dock.
+    /// Runs an `agent.*` command on the agent dock. `/ask` also shows and focuses the dock, and so
+    /// does `agent.prefill` (the web tab's "send page" key).
     pub(crate) fn run_agent_command(&mut self, id: &str, args: Vec<String>) -> anyhow::Result<()> {
-        if id == "agent.ask" {
-            if args.is_empty() {
-                bail!("usage: /ask <text>");
-            }
+        if id == "agent.ask" && args.is_empty() {
+            bail!("usage: /ask <text>");
+        }
+        if id == "agent.ask" || id == "agent.prefill" {
             DockKind::Agent.set_visible(self.ws.active_tab_mut(), true);
             self.focus = Focus::Dock(DockKind::Agent);
+        }
+        if id == "agent.configure" {
+            let text = args.get(1).map_or("", String::as_str);
+            self.show_pages = crate::agent_tools::show_pages_from_config(text);
         }
         let target = self.docks.agent;
         let mut ctx = Ctx::new();

@@ -18,8 +18,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ignore::WalkBuilder;
 use regex::Regex;
 use robotou_agent::diff;
+use robotou_agent::tools::truncate_result;
 use robotou_agent::tools::{DEFAULT_COMMAND_TIMEOUT_SECS, MAX_COMMAND_TIMEOUT_SECS};
-use robotou_core::{Ctx, Diagnostic, PaneEvent, PaneId, PaneKind, Severity, SplitDir};
+use robotou_browser::{Fetcher, Response};
+use robotou_core::{Ctx, Diagnostic, PageLoad, PaneEvent, PaneId, PaneKind, Severity, SplitDir};
 use serde_json::Value;
 
 use crate::app::{App, DockKind, Focus};
@@ -38,6 +40,8 @@ pub const SEARCH_MAX: usize = 1000;
 pub const OUTPUT_LINES: usize = 300;
 /// Lines of terminal scrollback read when looking for a command's end.
 const SCROLLBACK_LINES: usize = 5000;
+/// The answer of a `read_page` call: ok, the text, and the page when it was fetched.
+type ReadAnswer = (bool, String, Option<Response>);
 
 /// A tool call that is still running when the app is asked for its result.
 pub enum AgentJob {
@@ -46,6 +50,13 @@ pub enum AgentJob {
         chat_id: u64,
         call_id: String,
         rx: Receiver<(bool, String)>,
+    },
+    /// A `read_page` call: the page is fetched on a thread and its answer comes on `rx`. The page
+    /// is then also shown in a background browser tab when `[agent] show_pages` is on.
+    Read {
+        chat_id: u64,
+        call_id: String,
+        rx: Receiver<ReadAnswer>,
     },
     /// A command typed into a terminal session. Its output is read until the end marker shows up,
     /// or until the timeout, when the command is interrupted.
@@ -549,6 +560,15 @@ fn str_arg<'a>(input: &'a Value, key: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("missing {key}"))
 }
 
+/// Whether the agent shows the pages it reads in a browser tab: `[agent] show_pages`, on by
+/// default.
+pub fn show_pages_from_config(config_toml: &str) -> bool {
+    toml::from_str::<toml::Value>(config_toml)
+        .ok()
+        .and_then(|table| table.get("agent")?.get("show_pages")?.as_bool())
+        .unwrap_or(true)
+}
+
 /// The timeout a command gets: the call's `timeout_secs`, within the limits.
 fn command_timeout(input: &Value) -> Duration {
     let secs = input
@@ -659,9 +679,71 @@ impl App {
                 self.start_command(chat_id, call_id, &root, &input);
                 return;
             }
+            "web_search" => match str_arg(&input, "query").map(str::trim) {
+                Ok(query) if !query.is_empty() => {
+                    let query = query.to_string();
+                    let max = input
+                        .get("max_results")
+                        .and_then(Value::as_u64)
+                        .map_or(robotou_browser::search::DEFAULT_RESULTS, |n| {
+                            (n as usize).clamp(1, robotou_browser::search::MAX_RESULTS)
+                        });
+                    let template = robotou_browser::pane::search_template(&self.browser_config);
+                    self.spawn_job(chat_id, call_id, move || {
+                        let mut fetcher = Fetcher::new();
+                        robotou_browser::search::run_search(&mut fetcher, &template, &query, max)
+                            .map(|t| (true, t))
+                            .unwrap_or_else(|e| (false, e))
+                    });
+                    return;
+                }
+                _ => (false, "missing query".to_string()),
+            },
+            "read_page" => match str_arg(&input, "url").map(str::trim) {
+                Ok(url) if !url.is_empty() => {
+                    self.start_read(chat_id, call_id, url.to_string());
+                    return;
+                }
+                _ => (false, "missing url".to_string()),
+            },
             other => (false, format!("unknown tool: {other}")),
         };
         self.answer_agent(chat_id, call_id, answer.0, answer.1);
+    }
+
+    /// `read_page`: fetches the page on a thread. The text is cut to the result limit; the page
+    /// is shown in a background tab when the answer comes back (see `poll_agent_jobs`).
+    fn start_read(&mut self, chat_id: u64, call_id: String, url: String) {
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let mut fetcher = Fetcher::new();
+            let answer = match robotou_browser::read_page(&mut fetcher, &url) {
+                Ok(read) => (true, truncate_result(&read.text), Some(read.response)),
+                Err(e) => (false, e, None),
+            };
+            let _ = tx.send(answer);
+        });
+        self.agent_jobs.push(AgentJob::Read {
+            chat_id,
+            call_id,
+            rx,
+        });
+    }
+
+    /// Shows a page the agent read in a background tab of the browser pane. The web tab stays
+    /// as it is.
+    fn show_page_in_background(&mut self, response: Response) {
+        let page = PageLoad {
+            url: response.final_url.to_string(),
+            status: response.status,
+            content_type: response.content_type,
+            body: response.body,
+            truncated: response.truncated,
+        };
+        let id = self.browser_pane_id();
+        if let Some(pane) = self.panes.get_mut(&id) {
+            pane.show_page_in_background(page);
+        }
     }
 
     /// Sends the answer of a tool call to the agent pane.
@@ -907,7 +989,7 @@ impl App {
             .iter()
             .filter_map(|job| match job {
                 AgentJob::Terminal { session, .. } => Some(session.clone()),
-                AgentJob::Thread { .. } => None,
+                AgentJob::Thread { .. } | AgentJob::Read { .. } => None,
             })
             .collect();
         let session = session_name(&busy);
@@ -979,6 +1061,13 @@ impl App {
                     Err(e) => vec![e],
                 }
             }
+            "web_search" => vec![format!(
+                "sends the query to the search engine set in [browser] search_url"
+            )],
+            "read_page" => vec![format!(
+                "fetches {} and reads its text",
+                str_arg(input, "url").unwrap_or("")
+            )],
             _ => Vec::new(),
         };
         if lines.is_empty() {
@@ -1002,6 +1091,29 @@ impl App {
                 } => match rx.try_recv() {
                     Ok((ok, text)) => finished.push((chat_id, call_id, ok, text)),
                     Err(TryRecvError::Empty) => keep.push(AgentJob::Thread {
+                        chat_id,
+                        call_id,
+                        rx,
+                    }),
+                    Err(TryRecvError::Disconnected) => finished.push((
+                        chat_id,
+                        call_id,
+                        false,
+                        "the tool stopped unexpectedly".to_string(),
+                    )),
+                },
+                AgentJob::Read {
+                    chat_id,
+                    call_id,
+                    rx,
+                } => match rx.try_recv() {
+                    Ok((ok, text, page)) => {
+                        if let (true, Some(response), true) = (ok, page, self.show_pages) {
+                            self.show_page_in_background(response);
+                        }
+                        finished.push((chat_id, call_id, ok, text));
+                    }
+                    Err(TryRecvError::Empty) => keep.push(AgentJob::Read {
                         chat_id,
                         call_id,
                         rx,

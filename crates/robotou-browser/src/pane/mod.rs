@@ -17,14 +17,14 @@ use std::time::Instant;
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyEvent, KeyEventKind, MouseEvent};
 use ratatui::layout::Rect;
-use robotou_core::{Ctx, Handled, MenuItem, Pane, PaneEvent, PaneKind};
+use robotou_core::{Ctx, Handled, MenuItem, PageLoad, PageSnapshot, Pane, PaneEvent, PaneKind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
 
 use crate::about;
 use crate::address::{classify, search_url, Target, DEFAULT_SEARCH_URL};
-use crate::fetch::{FetchRequest, Fetcher, Method};
+use crate::fetch::{FetchRequest, Fetcher, Method, Response};
 use crate::layout::SpanRef;
 
 pub use page::{layout_raw, Body, HistoryEntry, LineEdit, Load, PageTab, Raw};
@@ -221,6 +221,25 @@ impl BrowserPane {
     /// The global history, newest first.
     pub fn history(&self) -> &[HistoryItem] {
         &self.global_history
+    }
+
+    /// The page the active tab shows, as plain text, once it is loaded.
+    pub fn page_text(&self) -> Option<PageSnapshot> {
+        let tab = self.active_tab();
+        let doc = tab.doc.as_ref()?;
+        Some(PageSnapshot {
+            title: tab.title(),
+            url: tab.current().url.to_string(),
+            text: doc.plain_text(),
+        })
+    }
+
+    /// Shows a page the agent read in a new background tab: it is laid out here and the active
+    /// tab stays as it is.
+    pub fn open_background_page(&mut self, resp: Response) {
+        self.tabs.push(PageTab::new(resp.final_url.clone()));
+        let i = self.tabs.len() - 1;
+        self.install(i, Raw::from_response(resp), true);
     }
 
     fn home_url(&self) -> Url {
@@ -624,6 +643,7 @@ impl BrowserPane {
                 self.navigate(FetchRequest::get(home));
             }
             "browser.focus_address" => self.focus_address(),
+            "browser.send_page" => ctx.run("agent.prefill", vec!["@page ".to_string()]),
             "browser.copy_url" => self.copy_url(ctx),
             "browser.configure" => {
                 if let Err(message) = self.configure(args.first().map_or("", String::as_str)) {
@@ -673,6 +693,21 @@ fn restore_tab(saved: &SavedTab) -> Option<PageTab> {
     tab.hscroll = saved.hscroll;
     tab.stale = true;
     Some(tab)
+}
+
+/// The search URL template of the `[browser]` section of a config text; the default when the
+/// text has none or it is invalid.
+pub fn search_template(config_toml: &str) -> String {
+    let table: toml::Value = match toml::from_str(config_toml) {
+        Ok(table) => table,
+        Err(_) => return DEFAULT_SEARCH_URL.to_string(),
+    };
+    table
+        .get("browser")
+        .and_then(|b| b.get("search_url"))
+        .and_then(toml::Value::as_str)
+        .filter(|template| search_url(template, "x").is_ok())
+        .map_or_else(|| DEFAULT_SEARCH_URL.to_string(), str::to_string)
 }
 
 /// The folder `s` saves into: the user's Downloads folder, else robotou's data folder.
@@ -738,7 +773,7 @@ impl Pane for BrowserPane {
     }
 
     fn title(&self) -> String {
-        "web".into()
+        "browser".into()
     }
 
     fn render(&mut self, area: Rect, buf: &mut Buffer, focused: bool) {
@@ -773,6 +808,7 @@ impl Pane for BrowserPane {
             ("r", "reload", "browser.reload"),
             ("y", "copy URL", "browser.copy_url"),
             ("u", "home", "browser.home"),
+            ("i", "send page to agent", "browser.send_page"),
         ]
         .into_iter()
         .map(|(key, label, command)| MenuItem {
@@ -857,5 +893,25 @@ impl Pane for BrowserPane {
 
     fn sub_tab_count(&self) -> usize {
         self.tabs.len()
+    }
+
+    fn page(&self) -> Option<PageSnapshot> {
+        self.page_text()
+    }
+
+    fn show_page_in_background(&mut self, page: PageLoad) -> bool {
+        let Ok(url) = Url::parse(&page.url) else {
+            return false;
+        };
+        let response = Response {
+            final_url: url,
+            status: page.status,
+            content_type: page.content_type,
+            body: page.body,
+            redirects: Vec::new(),
+            truncated: page.truncated,
+        };
+        self.open_background_page(response);
+        true
     }
 }

@@ -372,7 +372,8 @@ impl AgentPane {
              and edit_file change files and run_command runs a command in a terminal. Changes and \
              commands need the user's approval: a rejected call comes back as an error, so adapt. \
              Paths are relative to the project root. Prefer edit_file over write_file for existing \
-             files.",
+             files. web_search and read_page fetch web pages: each request needs the user's approval \
+             too. Use them for facts the project cannot answer.",
             self.root.display(),
             std::env::consts::OS
         )
@@ -868,6 +869,14 @@ impl AgentPane {
                 let root = PathBuf::from(args.first().map_or("", String::as_str));
                 let text = args.get(1).map_or("", String::as_str);
                 self.configure(text, &root)
+            }
+            "agent.prefill" => {
+                // The input of the active chat becomes `rest`, with the cursor after it. A
+                // reply in progress is not touched by it; the text waits for the next send.
+                let chat = self.active_chat_mut();
+                chat.input = rest.clone();
+                chat.cursor = rest.chars().count();
+                Ok(())
             }
             "agent.paste" => {
                 let text = args

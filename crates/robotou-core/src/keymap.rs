@@ -255,6 +255,7 @@ impl Keymap {
             ("alt+enter", "lsp.code_action"),
             ("ctrl+f4", "editor.close_tab"),
             ("ctrl+tab", "editor.next_tab"),
+            ("ctrl+enter", "editor.open_url"),
             ("ctrl+shift+tab", "editor.prev_tab"),
         ] {
             km.push_parsed(key, cmd, Some("editor"))
@@ -501,6 +502,10 @@ mod tests {
         assert_eq!(
             cmd(KeyCode::Char('b'), KeyModifiers::CONTROL, Some("editor")).as_deref(),
             Some("lsp.goto_definition")
+        );
+        assert_eq!(
+            cmd(KeyCode::Enter, KeyModifiers::CONTROL, Some("editor")).as_deref(),
+            Some("editor.open_url")
         );
         assert_eq!(
             cmd(KeyCode::F(7), KeyModifiers::ALT, Some("editor")).as_deref(),

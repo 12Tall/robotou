@@ -606,3 +606,175 @@ fn agent_log_and_compare_run_from_the_command_line() {
     let (status, _) = app.status.clone().expect("a status line");
     assert!(status.starts_with("compare: 5 chats"), "{status}");
 }
+
+// The web tools and `@page`: the engine and the pages are a local test server, never the internet.
+
+const ENGINE_PAGE: &str = "<div class=\"result\"><h2><a class=\"result__a\" \
+    href=\"//duckduckgo.com/l/?uddg=https%3A%2F%2Fratatui.rs%2F\">ratatui</a></h2>\
+    <a class=\"result__snippet\">Terminal UIs.</a></div>";
+
+#[test]
+fn web_search_waits_for_approval_then_reads_the_configured_engine() {
+    robotou_browser::testing::install_test_agent();
+    let base = robotou_browser::testing::serve(|req| {
+        if req.target.contains("q=rust") {
+            robotou_browser::testing::Reply::text(200, ENGINE_PAGE)
+        } else {
+            robotou_browser::testing::Reply::text(404, "")
+        }
+    });
+    let fixture = Fixture::new();
+    let fake = Fake::new();
+    fake.push(tool_reply(vec![(
+        "t1",
+        "web_search",
+        json!({"query": "rust"}),
+    )]));
+    fake.push(Reply::text(&["found it"]));
+    let mut app = agent_app(&fixture, &fake);
+    app.execute(
+        "browser.configure",
+        vec![format!("[browser]\nsearch_url = \"{base}/html/?q={{}}\"")],
+    )
+    .expect("configure");
+    type_text(&mut app, "search rust");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    wait_for_text(&mut app, "web_search: rust");
+    assert!(fake.requests().len() == 1, "nothing ran before approval");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    wait_idle(&mut app);
+    let results = result_text(&fake, 1);
+    assert_eq!(results.len(), 1);
+    assert!(!results[0].0, "{results:?}");
+    assert!(
+        results[0]
+            .1
+            .starts_with("1. ratatui\n   https://ratatui.rs/\n   Terminal UIs."),
+        "{}",
+        results[0].1
+    );
+}
+
+/// Asks for `read_page` of `url`, approves the card and waits for the answer.
+fn read_page_in_app(app: &mut App, fake: &Fake, url: &str) -> String {
+    fake.push(tool_reply(vec![("t1", "read_page", json!({ "url": url }))]));
+    fake.push(Reply::text(&["ok"]));
+    type_text(app, "read it");
+    press(app, KeyCode::Enter, KeyModifiers::NONE);
+    wait_for_text(app, "read_page: http");
+    press(app, KeyCode::Enter, KeyModifiers::NONE);
+    wait_idle(app);
+    let results = result_text(fake, 1);
+    assert!(!results[0].0, "{results:?}");
+    results[0].1.clone()
+}
+
+/// The number of page tabs of the browser pane.
+fn page_tabs(app: &App) -> usize {
+    app.panes
+        .values()
+        .find(|pane| pane.kind() == robotou_core::PaneKind::Browser)
+        .map_or(0, |pane| pane.sub_tab_count())
+}
+
+#[test]
+fn read_page_answers_with_the_text_and_opens_the_page_in_a_background_tab() {
+    robotou_browser::testing::install_test_agent();
+    let base = robotou_browser::testing::serve(|req| {
+        if req.target == "/docs" {
+            robotou_browser::testing::Reply::text(
+                200,
+                "<title>Docs</title><p>Read me, see <a href=\"/more\">more</a>.</p>",
+            )
+        } else {
+            robotou_browser::testing::Reply::text(404, "")
+        }
+    });
+    let fixture = Fixture::new();
+    let fake = Fake::new();
+    let mut app = agent_app(&fixture, &fake);
+    let text = read_page_in_app(&mut app, &fake, &format!("{base}/docs"));
+    assert!(text.starts_with("Title: Docs\nURL: "), "{text}");
+    assert!(
+        text.ends_with(&format!("\n\nLinks:\n[1] {base}/more")),
+        "{text}"
+    );
+    assert_eq!(page_tabs(&app), 2, "the page is in a new background tab");
+    assert_ne!(app.ws.active_tab().name, "web", "the web tab is not shown");
+}
+
+#[test]
+fn read_page_skips_the_background_tab_when_show_pages_is_off() {
+    robotou_browser::testing::install_test_agent();
+    let base = robotou_browser::testing::serve(|_| {
+        robotou_browser::testing::Reply::text(200, "<title>Docs</title><p>Text</p>")
+    });
+    let fixture = Fixture::new();
+    let fake = Fake::new();
+    let mut app = agent_app(&fixture, &fake);
+    app.run_command(
+        "agent.configure",
+        vec![
+            fixture.root().to_string_lossy().into_owned(),
+            "[agent]\nshow_pages = false".into(),
+        ],
+    );
+    let text = read_page_in_app(&mut app, &fake, &format!("{base}/docs"));
+    assert!(text.contains("Text"), "{text}");
+    assert_eq!(page_tabs(&app), 1, "no background tab");
+}
+
+#[test]
+fn page_mention_attaches_the_text_of_the_web_tabs_page() {
+    robotou_browser::testing::install_test_agent();
+    let base = robotou_browser::testing::serve(|_| {
+        robotou_browser::testing::Reply::text(
+            200,
+            "<title>Fixture</title><h1>Fixture page</h1><p>Some text.</p>",
+        )
+    });
+    let fixture = Fixture::new();
+    let fake = Fake::new();
+    fake.push(Reply::text(&["noted"]));
+    let mut app = agent_app(&fixture, &fake);
+    app.execute("browser.open", vec![format!("{base}/")])
+        .expect("browser.open");
+    wait_for_text(&mut app, "Fixture page");
+    app.execute("tab.goto", vec!["code".into()])
+        .expect("code tab");
+    app.ws.active_tab_mut().docks.agent = true;
+    app.focus = Focus::Dock(DockKind::Agent);
+    type_text(&mut app, "summarise @page");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    wait_idle(&mut app);
+    let requests = fake.requests();
+    match &requests[0].messages[0].blocks[1] {
+        Block::Text(text) => {
+            assert!(text.contains("Fixture page"), "{text}");
+            assert!(text.contains(&format!("{base}/")), "{text}");
+        }
+        other => panic!("expected the page text, got {other:?}"),
+    }
+    let shown = screen(&mut app);
+    assert!(shown.contains("[@page Fixture ·"), "{shown}");
+}
+
+#[test]
+fn esc_menu_i_on_the_web_tab_prefills_at_page_in_the_agent_input() {
+    robotou_browser::testing::install_test_agent();
+    let base = robotou_browser::testing::serve(|_| {
+        robotou_browser::testing::Reply::text(200, "<title>Fixture</title><p>Hello</p>")
+    });
+    let fixture = Fixture::new();
+    let fake = Fake::new();
+    let mut app = App::new_with_agent(&fixture.root(), &fake);
+    app.execute("browser.open", vec![format!("{base}/")])
+        .expect("browser.open");
+    wait_for_text(&mut app, "Hello");
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('i'), KeyModifiers::NONE);
+    assert_eq!(app.focus, Focus::Dock(DockKind::Agent));
+    assert!(screen(&mut app).contains("@page"), "{}", screen(&mut app));
+    let shown = screen(&mut app);
+    assert!(shown.contains("@page "), "{shown}");
+}

@@ -300,6 +300,27 @@ impl Ctx {
     }
 }
 
+/// The page a browser pane shows: its title, URL and plain text (for the agent's `@page`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageSnapshot {
+    pub title: String,
+    pub url: String,
+    pub text: String,
+}
+
+/// A page the agent fetched, handed to the browser pane to show in a background tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageLoad {
+    /// The URL after redirects.
+    pub url: String,
+    pub status: u16,
+    /// The `Content-Type` header as sent; empty when absent.
+    pub content_type: String,
+    pub body: Vec<u8>,
+    /// The body was cut off at the fetch limit.
+    pub truncated: bool,
+}
+
 /// The contract every pane implements.
 pub trait Pane {
     /// The kind of this pane.
@@ -392,6 +413,16 @@ pub trait Pane {
     /// is not open here or the pane is not an editor.
     fn open_file_text(&self, _path: &std::path::Path) -> Option<String> {
         None
+    }
+    /// The page the active page tab shows, once it is loaded. `None` for panes that are not
+    /// browsers, or while the page loads.
+    fn page(&self) -> Option<PageSnapshot> {
+        None
+    }
+    /// Shows a page the agent read in a new background tab, without switching to it. Returns
+    /// false for panes that are not browsers.
+    fn show_page_in_background(&mut self, _page: PageLoad) -> bool {
+        false
     }
     /// Replaces the whole text of a file through the editor: opens it (or creates its buffer), makes
     /// the change one undo step, saves it and flashes `changed_lines` (zero based). `None` for panes

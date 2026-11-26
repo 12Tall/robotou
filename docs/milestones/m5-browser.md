@@ -54,3 +54,26 @@ Roadmap item M6 ("Browser text mode") plus the browser page tabs from section 12
 2. Browser pane in the web tab: address bar, links, scrolling, page tabs, history, find, forms,
    about: pages, session, `/web` `/open-url`.
 3. Agent tools `web_search` / `read_page` with the Network risk level, `@page` mention, Ctrl+click URLs.
+
+## Notes
+
+Decisions made while building (steps 1–3):
+
+- One shared `Fetcher` serialises the pane's loads: pages load one at a time on worker threads.
+  Agent calls (`web_search`, `read_page`) use their own `Fetcher`, so they share no cookies with the
+  web tab.
+- Shift+digit opens links 1–9 only (`!`–`(`); higher numbers are followed with Enter or the mouse.
+- A POST entry restored from a session is fetched again with GET (its form data is not kept).
+- The Esc menu of the web tab has the keys c (new page tab), x (close), b (back), r (reload),
+  y (copy URL), u (home) and i (send page to the agent as `@page`).
+- `text/*` responses other than HTML are laid out with `layout_text`, which wraps long lines.
+- `y` copies the URL with arboard directly, not through the app clipboard.
+- The agent's `read_page` lays the page out 100 columns wide, lists at most 200 links, and cuts the
+  text at 30 000 characters. Non-web URLs (`file:`, `about:`) are refused before any request.
+  `read_page` shows the page in a background tab unless `[agent] show_pages = false`.
+- `web_search` reads the `[browser] search_url` engine page; DuckDuckGo's `uddg` redirects are
+  decoded to the target. Other engines get their external links, without snippets.
+- `@page` attaches the title, URL and text of the active page tab (200 KB cap).
+- Ctrl+click (editor and terminal) and Ctrl+Enter (editor) open a URL under the pointer or cursor in
+  a new page tab. Elsewhere Ctrl+click is the plain click: the editor has no Ctrl+click
+  go-to-definition (that is Ctrl+B). A terminal program that uses the mouse itself gets the click.

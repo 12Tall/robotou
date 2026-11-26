@@ -20,7 +20,9 @@ use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::Rect;
-use robotou_core::{CommandId, Ctx, DocSync, Handled, LspPos, MenuItem, Pane, PaneEvent, PaneKind};
+use robotou_core::{
+    find_url_at, CommandId, Ctx, DocSync, Handled, LspPos, MenuItem, Pane, PaneEvent, PaneKind,
+};
 use robotou_git::LineMark;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -565,6 +567,11 @@ fn is_edit_key(key: &KeyEvent) -> bool {
     }
 }
 
+/// Asks the app to show `url` in a new page tab of the browser (and to switch to the web tab).
+pub(crate) fn open_in_browser(url: &str, ctx: &mut Ctx) {
+    ctx.run("browser.new_tab", vec![url.to_string()]);
+}
+
 /// Lines the wheel moves the view by.
 const WHEEL_LINES: usize = 3;
 
@@ -584,6 +591,25 @@ impl EditorPane {
         let x = (column as usize).saturating_sub(gutter) + buf.scroll.1;
         let line = (buf.scroll.0 + text_row).min(buf.line_count() - 1);
         Some((line, buf.col_at_display(line, x)))
+    }
+
+    /// The `http(s)://` URL that covers `pos` in the active buffer, if any.
+    fn url_at(&self, pos: buffer::Pos) -> Option<String> {
+        let buf = self.buffers.get(self.active)?;
+        let (line, col) = pos;
+        let text: String = buf.line_chars(line).collect();
+        find_url_at(&text, col)
+    }
+
+    /// Ctrl+Enter: opens the URL under the cursor in the browser.
+    fn open_url_at_cursor(&self, ctx: &mut Ctx) {
+        let Some(buf) = self.buffers.get(self.active) else {
+            return;
+        };
+        match self.url_at(buf.cursor) {
+            Some(url) => open_in_browser(&url, ctx),
+            None => ctx.notify("no URL under the cursor"),
+        }
     }
 
     /// Selects the word under `pos`. Nothing is selected when `pos` is not on a word.
@@ -749,6 +775,12 @@ impl Pane for EditorPane {
                 let Some(pos) = self.text_pos_at(ev.column, ev.row) else {
                     return Handled::No;
                 };
+                if ev.modifiers.contains(KeyModifiers::CONTROL) {
+                    if let Some(url) = self.url_at(pos) {
+                        open_in_browser(&url, ctx);
+                        return Handled::Yes;
+                    }
+                }
                 if ctx.double_click() {
                     self.select_word_at(pos);
                 } else if let Some(buf) = self.buffers.get_mut(self.active) {
@@ -976,6 +1008,7 @@ impl Pane for EditorPane {
                 }
             }
             "editor.hover" => self.request_hover(ctx),
+            "editor.open_url" => self.open_url_at_cursor(ctx),
             "lsp.goto_definition" => self.request_definition(ctx),
             "lsp.references" => self.request_references(ctx),
             "editor.complete" => self.request_completion(ctx, None, true),
@@ -1168,6 +1201,38 @@ mod find_tests {
             false,
         );
         assert_eq!(pane.active_buffer().map(|b| b.cursor), Some((3, 0)));
+    }
+
+    #[test]
+    fn ctrl_click_on_a_url_opens_it_and_a_plain_ctrl_click_only_moves_the_cursor() {
+        use robotou_core::Request;
+        let file = Scratch::file("ctrl_click.md", "see https://example.org/docs now\n");
+        let mut pane = pane_on(&file.0);
+        render(&mut pane, 60, 7);
+        let ctrl_click = |column: u16| MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column,
+            row: 1,
+            modifiers: KeyModifiers::CONTROL,
+        };
+        // Row 1 is line 1; the gutter is 3 cells, so column 3 + 8 is inside the URL.
+        let mut ctx = Ctx::new();
+        assert_eq!(pane.handle_mouse(ctrl_click(11), &mut ctx), Handled::Yes);
+        let requests = ctx.take_requests();
+        assert!(
+            matches!(
+                &requests[..],
+                [Request::Run { command, args }]
+                    if command.0 == "browser.new_tab"
+                        && *args == vec!["https://example.org/docs".to_string()]
+            ),
+            "{requests:?}"
+        );
+        // Ctrl+click on the word `see` asks for nothing; the cursor goes there as a plain click.
+        let mut ctx = Ctx::new();
+        pane.handle_mouse(ctrl_click(4), &mut ctx);
+        assert!(ctx.take_requests().is_empty());
+        assert_eq!(pane.active_buffer().map(|b| b.cursor), Some((0, 1)));
     }
 
     #[test]
