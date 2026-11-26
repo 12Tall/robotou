@@ -1,0 +1,249 @@
+//! The tools the agent may call. The schemas and risk levels are defined here; the app executes
+//! them (it owns the files, editors, terminal, LSP and git).
+
+use serde_json::{json, Value};
+
+use crate::types::{Risk, ToolDef};
+
+/// Every tool, in the order the model is shown them.
+pub fn all() -> Vec<ToolDef> {
+    vec![
+        def(
+            "read_file",
+            "Read a text file of the project. Lines are 1-based and inclusive; omit both to read the whole file. Long files are truncated, so use a line range to read further.",
+            json!({
+                "path": {"type": "string", "description": "Path relative to the project root."},
+                "start_line": {"type": "integer", "description": "First line to return (1-based)."},
+                "end_line": {"type": "integer", "description": "Last line to return (1-based, inclusive)."}
+            }),
+            &["path"],
+            Risk::ReadOnly,
+        ),
+        def(
+            "list_dir",
+            "List the entries of a directory of the project. Directories end with a slash. Respects .gitignore.",
+            json!({
+                "path": {"type": "string", "description": "Directory relative to the project root; use \".\" for the root."}
+            }),
+            &["path"],
+            Risk::ReadOnly,
+        ),
+        def(
+            "search_text",
+            "Search the project for a regular expression and return matching lines as path:line: text. Respects .gitignore.",
+            json!({
+                "pattern": {"type": "string", "description": "Regular expression (Rust regex syntax)."},
+                "path": {"type": "string", "description": "Only search below this path. Defaults to the project root."},
+                "max_results": {"type": "integer", "description": "Stop after this many matches."}
+            }),
+            &["pattern"],
+            Risk::ReadOnly,
+        ),
+        def(
+            "get_diagnostics",
+            "Return the language server diagnostics (errors and warnings) for one file, or for the whole project when no path is given.",
+            json!({
+                "path": {"type": "string", "description": "File relative to the project root."}
+            }),
+            &[],
+            Risk::ReadOnly,
+        ),
+        def(
+            "git_status",
+            "Show the git status of the project: branch and changed paths.",
+            json!({}),
+            &[],
+            Risk::ReadOnly,
+        ),
+        def(
+            "git_diff",
+            "Show the uncommitted diff of the project, or of one file.",
+            json!({
+                "path": {"type": "string", "description": "Only the diff of this file."}
+            }),
+            &[],
+            Risk::ReadOnly,
+        ),
+        def(
+            "open_in_editor",
+            "Open a file in the editor so the user sees it, optionally at a line. Does not change the file.",
+            json!({
+                "path": {"type": "string", "description": "File relative to the project root."},
+                "line": {"type": "integer", "description": "Line to put the cursor on (1-based)."}
+            }),
+            &["path"],
+            Risk::ReadOnly,
+        ),
+        def(
+            "write_file",
+            "Create a file or replace the whole content of an existing file. The user must approve the change first.",
+            json!({
+                "path": {"type": "string", "description": "File relative to the project root."},
+                "content": {"type": "string", "description": "The complete new content of the file."}
+            }),
+            &["path", "content"],
+            Risk::Write,
+        ),
+        def(
+            "edit_file",
+            "Replace one exact occurrence of old_text with new_text in a file. old_text must match the file exactly, including whitespace, and occur once. The user must approve the change first.",
+            json!({
+                "path": {"type": "string", "description": "File relative to the project root."},
+                "old_text": {"type": "string", "description": "Exact text to replace; must occur exactly once."},
+                "new_text": {"type": "string", "description": "Replacement text (may be empty)."}
+            }),
+            &["path", "old_text", "new_text"],
+            Risk::Write,
+        ),
+        def(
+            "run_command",
+            "Run a shell command in a terminal session of the project and return its output. The user must approve the exact command first. Use for builds and tests, not for long-running servers.",
+            json!({
+                "command": {"type": "string", "description": "The command line to run."},
+                "timeout_secs": {"type": "integer", "description": "Give up after this many seconds (the output so far is returned)."}
+            }),
+            &["command"],
+            Risk::Exec,
+        ),
+    ]
+}
+
+fn def(name: &str, description: &str, properties: Value, required: &[&str], risk: Risk) -> ToolDef {
+    ToolDef {
+        name: name.to_string(),
+        description: description.to_string(),
+        schema: json!({
+            "type": "object",
+            "properties": properties,
+            "required": required,
+            "additionalProperties": false
+        }),
+        risk,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schema::validate;
+
+    fn find(name: &str) -> ToolDef {
+        all()
+            .into_iter()
+            .find(|t| t.name == name)
+            .expect("tool exists")
+    }
+
+    #[test]
+    fn names_are_unique_and_complete() {
+        let tools = all();
+        let mut names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
+        names.sort_unstable();
+        let before = names.len();
+        names.dedup();
+        assert_eq!(before, names.len());
+        assert_eq!(
+            names,
+            vec![
+                "edit_file",
+                "get_diagnostics",
+                "git_diff",
+                "git_status",
+                "list_dir",
+                "open_in_editor",
+                "read_file",
+                "run_command",
+                "search_text",
+                "write_file"
+            ]
+        );
+    }
+
+    #[test]
+    fn risk_levels_match_the_spec() {
+        for name in [
+            "read_file",
+            "list_dir",
+            "search_text",
+            "get_diagnostics",
+            "git_status",
+            "git_diff",
+            "open_in_editor",
+        ] {
+            assert_eq!(find(name).risk, Risk::ReadOnly, "{name}");
+        }
+        assert_eq!(find("write_file").risk, Risk::Write);
+        assert_eq!(find("edit_file").risk, Risk::Write);
+        assert_eq!(find("run_command").risk, Risk::Exec);
+    }
+
+    #[test]
+    fn every_schema_is_a_closed_object_with_descriptions() {
+        for t in all() {
+            assert!(!t.description.is_empty(), "{}", t.name);
+            assert_eq!(t.schema["type"], "object", "{}", t.name);
+            assert_eq!(t.schema["additionalProperties"], false, "{}", t.name);
+            for (prop, s) in t.schema["properties"].as_object().unwrap() {
+                assert!(s.get("type").is_some(), "{}.{prop}", t.name);
+                assert!(s.get("description").is_some(), "{}.{prop}", t.name);
+            }
+        }
+    }
+
+    #[test]
+    fn required_fields_are_declared_properties() {
+        for t in all() {
+            let props = t.schema["properties"].as_object().unwrap();
+            for r in t.schema["required"].as_array().unwrap() {
+                assert!(props.contains_key(r.as_str().unwrap()), "{}", t.name);
+            }
+        }
+    }
+
+    #[test]
+    fn sample_inputs_validate() {
+        let cases: &[(&str, Value)] = &[
+            (
+                "read_file",
+                json!({"path": "src/a.rs", "start_line": 1, "end_line": 9}),
+            ),
+            ("list_dir", json!({"path": "."})),
+            (
+                "search_text",
+                json!({"pattern": "fn \\w+", "max_results": 20}),
+            ),
+            ("get_diagnostics", json!({})),
+            ("git_status", json!({})),
+            ("git_diff", json!({"path": "a.rs"})),
+            ("open_in_editor", json!({"path": "a.rs", "line": 4})),
+            ("write_file", json!({"path": "a.txt", "content": "x"})),
+            (
+                "edit_file",
+                json!({"path": "a.txt", "old_text": "a", "new_text": ""}),
+            ),
+            (
+                "run_command",
+                json!({"command": "cargo test", "timeout_secs": 60}),
+            ),
+        ];
+        for (name, input) in cases {
+            assert_eq!(validate(&find(name).schema, input), Ok(()), "{name}");
+        }
+    }
+
+    #[test]
+    fn bad_inputs_are_rejected() {
+        assert!(validate(&find("read_file").schema, &json!({})).is_err());
+        assert!(validate(
+            &find("read_file").schema,
+            &json!({"path": "a", "start_line": "1"})
+        )
+        .is_err());
+        assert!(validate(&find("git_status").schema, &json!({"path": "a"})).is_err());
+        assert!(validate(
+            &find("edit_file").schema,
+            &json!({"path": "a", "old_text": "a"})
+        )
+        .is_err());
+    }
+}

@@ -34,6 +34,7 @@ tree-sitter-bash = "0.25"
 tree-sitter-md = "0.5"
 regex = "1"
 arboard = { version = "3", default-features = false }
+ureq = { version = "3", default-features = false, features = ["rustls", "json"] }
 
 [profile.release]
 lto = "thin"
