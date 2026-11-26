@@ -199,6 +199,8 @@ pub struct App {
     pub(crate) agent_jobs: Vec<AgentJob>,
     /// Counts the commands the agent runs, for their end markers.
     pub(crate) agent_marker_seq: u64,
+    /// The `config.toml` text the browser reads its `[browser]` section from.
+    pub(crate) browser_config: String,
 }
 
 /// Where the parts of the body are drawn for one screen and tab.
@@ -260,6 +262,7 @@ impl App {
             jumps_forward: Vec::new(),
             agent_jobs: Vec::new(),
             agent_marker_seq: 0,
+            browser_config: String::new(),
         }
     }
 
@@ -283,6 +286,14 @@ impl App {
             let id = tab.layout.pane_ids()[0];
             if tab.name == "code" {
                 panes.insert(id, make_pane(&PaneKind::Editor, &Value::Null));
+            } else if tab.name == "web" {
+                panes.insert(id, make_pane(&PaneKind::Browser, &Value::Null));
+                tab.docks = DockVisibility {
+                    files: false,
+                    git: false,
+                    terminal: false,
+                    agent: false,
+                };
             } else {
                 tab.docks = DockVisibility {
                     files: false,
@@ -833,6 +844,60 @@ impl App {
         false
     }
 
+    /// The browser pane of the web tab, created (and configured from `[browser]`) when the tab
+    /// does not have one yet.
+    pub(crate) fn browser_pane_id(&mut self) -> PaneId {
+        let ids = self
+            .ws
+            .tabs
+            .iter()
+            .find(|tab| tab.name == "web")
+            .map(|tab| tab.layout.pane_ids())
+            .unwrap_or_default();
+        if let Some(id) = ids.iter().copied().find(|id| {
+            self.panes
+                .get(id)
+                .is_some_and(|pane| pane.kind() == PaneKind::Browser)
+        }) {
+            return id;
+        }
+        let id = ids
+            .first()
+            .copied()
+            .unwrap_or_else(|| self.ws.alloc_pane_id());
+        let mut pane = make_pane(&PaneKind::Browser, &Value::Null);
+        let config = [self.browser_config.clone()];
+        pane.run_command("browser.configure", &config, &mut Ctx::new());
+        self.panes.insert(id, pane);
+        id
+    }
+
+    /// Runs a `browser.*` command on the web tab's browser pane. Every command but `configure`
+    /// shows the web tab and focuses the pane first.
+    fn run_browser_command(&mut self, id: &str, args: Vec<String>) -> anyhow::Result<()> {
+        if id == "browser.configure" {
+            self.browser_config = args.first().cloned().unwrap_or_default();
+        }
+        let pane_id = self.browser_pane_id();
+        if id != "browser.configure" {
+            if !self.ws.select_tab_named("web") {
+                bail!("there is no web tab");
+            }
+            self.after_tab_change();
+            self.focus_pane(pane_id);
+        }
+        let mut ctx = Ctx::new();
+        let handled = self
+            .panes
+            .get_mut(&pane_id)
+            .is_some_and(|pane| pane.run_command(id, &args, &mut ctx));
+        self.process_requests(ctx.take_requests());
+        if !handled {
+            bail!("unknown command: {id}");
+        }
+        Ok(())
+    }
+
     /// Runs a `term.*` command on the terminal dock, whether or not it has focus. `/run` also
     /// shows and focuses the dock so the output can be seen.
     fn run_terminal_command(&mut self, id: &str, args: Vec<String>) -> anyhow::Result<()> {
@@ -943,6 +1008,7 @@ impl App {
             id if id.starts_with("term.") => self.run_terminal_command(id, args)?,
             id if id.starts_with("git.") => self.run_git_command(id, args)?,
             id if id.starts_with("agent.") => self.run_agent_command(id, args)?,
+            id if id.starts_with("browser.") => self.run_browser_command(id, args)?,
             "goto.file" => self.open_goto(),
             "palette.open" => self.mode = Mode::Palette(PaletteState::default()),
             "cmdline.open" => self.mode = Mode::CmdLine(CmdLineState::default()),
@@ -1241,6 +1307,15 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("agent.cycle_provider", "Agent: next provider"),
         CommandSpec::new("agent.log", "Agent: action log of this chat").slash("agent log"),
         CommandSpec::new("agent.compare", "Agent: same task on every provider").slash("compare"),
+        CommandSpec::new("browser.open", "Browser: open URL").slash("open-url"),
+        CommandSpec::new("browser.search", "Browser: search the web").slash("web"),
+        CommandSpec::new("browser.new_tab", "Browser: new page tab"),
+        CommandSpec::new("browser.back", "Browser: back"),
+        CommandSpec::new("browser.forward", "Browser: forward"),
+        CommandSpec::new("browser.reload", "Browser: reload"),
+        CommandSpec::new("browser.home", "Browser: home page"),
+        CommandSpec::new("browser.copy_url", "Browser: copy URL"),
+        CommandSpec::new("browser.focus_address", "Browser: focus address bar"),
         CommandSpec::new("subtab.prev", "Previous sub-tab"),
         CommandSpec::new("subtab.next", "Next sub-tab"),
         CommandSpec::new("subtab.new", "New sub-tab"),

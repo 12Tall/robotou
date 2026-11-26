@@ -16,6 +16,13 @@ serde_json.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 unicode-width.workspace = true
+arboard.workspace = true
+directories.workspace = true
+toml.workspace = true
+
+[features]
+# The local test server and the test agent, for the tests of other crates.
+testing = []
 
 [dev-dependencies]
 insta.workspace = true

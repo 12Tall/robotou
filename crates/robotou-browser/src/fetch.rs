@@ -92,6 +92,10 @@ impl Fetcher {
     /// A fetcher with the default agent (proxy from the environment, 20 s timeout, no automatic
     /// redirects, non-2xx statuses returned as responses).
     pub fn new() -> Self {
+        #[cfg(any(test, feature = "testing"))]
+        if let Some(agent) = TEST_AGENT.get() {
+            return Self::with_agent(agent.clone());
+        }
         Self::with_agent(default_agent())
     }
 
@@ -213,6 +217,10 @@ impl Fetcher {
         })
     }
 }
+
+/// Set by [`crate::testing::install_test_agent`]: tests reach their local server through it.
+#[cfg(any(test, feature = "testing"))]
+pub(crate) static TEST_AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
 
 fn default_agent() -> ureq::Agent {
     ureq::Agent::new_with_config(
@@ -375,7 +383,7 @@ fn meta_charset(head: &[u8]) -> Option<String> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::test_support::{serve, test_agent, Reply, Req};
+    use crate::testing::{serve, test_agent, Reply, Req};
 
     fn fetcher() -> Fetcher {
         Fetcher::with_agent(test_agent())

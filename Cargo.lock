@@ -1876,6 +1876,7 @@ dependencies = [
  "ratatui",
  "regex",
  "robotou-agent",
+ "robotou-browser",
  "robotou-core",
  "robotou-editor",
  "robotou-files",
@@ -1910,12 +1911,15 @@ name = "robotou-browser"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "arboard",
+ "directories",
  "insta",
  "ratatui",
  "robotou-core",
  "scraper",
  "serde",
  "serde_json",
+ "toml",
  "tracing",
  "unicode-width",
  "ureq",

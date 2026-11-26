@@ -627,11 +627,13 @@ fn menu_context_keys_do_not_shadow_global_keys() {
     let editor = robotou_editor::EditorPane::new();
     let terminal = robotou_term::TerminalPane::new_detached();
     let git = robotou_git::GitPane::new_detached();
+    let browser = robotou_browser::BrowserPane::new();
     for item in editor
         .menu()
         .into_iter()
         .chain(terminal.menu())
         .chain(git.menu())
+        .chain(browser.menu())
     {
         assert!(
             !global.contains(&item.key.as_str()),
@@ -1177,4 +1179,74 @@ fn a_click_closes_the_menu_without_running_anything() {
     click(&mut app, 50, 15);
     assert!(matches!(app.mode, Mode::Normal));
     assert_eq!(app.focus, focus);
+}
+
+// The web tab: a browser pane on a local fixture server. Nothing reaches the internet.
+
+const FIXTURE_PAGE: &str = "<!doctype html><html><head><title>Fixture</title></head><body>\
+<h1>Fixture page</h1>\
+<p>Some text with a <a href=\"/docs\">link to the docs</a> and <a href=\"/about\">about</a>.</p>\
+<ul><li>first item</li><li>second item</li></ul>\
+<form action=\"/search\" method=\"get\"><input type=\"text\" name=\"q\">\
+<input type=\"submit\" value=\"Search\"></form></body></html>";
+
+/// A local server that serves the fixture page at `/` and search results at `/search`. Returns
+/// its base URL, `http://127.0.0.1:<port>`.
+fn fixture_server() -> String {
+    robotou_browser::testing::install_test_agent();
+    robotou_browser::testing::serve(|req| {
+        if req.target == "/" {
+            robotou_browser::testing::Reply::text(200, FIXTURE_PAGE)
+        } else if req.target.starts_with("/search") {
+            robotou_browser::testing::Reply::text(
+                200,
+                "<title>Results</title><p>results for rust</p>",
+            )
+        } else {
+            robotou_browser::testing::Reply::text(404, "<title>Not found</title>")
+        }
+    })
+}
+
+#[test]
+fn web_tab_shows_a_fixture_page() {
+    let base = fixture_server();
+    let mut app = App::new_default();
+    app.execute("browser.open", vec![format!("{base}/")])
+        .expect("browser.open");
+    wait_for(&mut app, |app| screen(app).contains("Fixture page"));
+    assert_eq!(app.ws.active_tab().name, "web");
+    let port = base.rsplit(':').next().unwrap_or_default();
+    let text = screen(&mut app).replace(&format!(":{port}"), ":PORT");
+    insta::assert_snapshot!(text);
+}
+
+#[test]
+fn slash_web_searches_with_the_configured_engine() {
+    let base = fixture_server();
+    let mut app = App::new_default();
+    app.execute(
+        "browser.configure",
+        vec![format!("[browser]\nsearch_url = \"{base}/search?q={{}}\"")],
+    )
+    .expect("configure");
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+    type_text(&mut app, "web rust");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    wait_for(&mut app, |app| screen(app).contains("results for rust"));
+    assert!(screen(&mut app).contains("/search?q=rust"));
+}
+
+#[test]
+fn browser_commands_switch_to_the_web_tab() {
+    let base = fixture_server();
+    let mut app = App::new_default();
+    app.execute("tab.goto", vec!["code".into()])
+        .expect("code tab");
+    app.execute("browser.open", vec![format!("{base}/")])
+        .expect("browser.open");
+    assert_eq!(app.ws.active_tab().name, "web");
+    wait_for(&mut app, |app| screen(app).contains("Fixture page"));
+    assert!(app.execute("browser.nope", Vec::new()).is_err());
 }

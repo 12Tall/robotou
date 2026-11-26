@@ -48,6 +48,7 @@ pub fn start(session_name: &str, fresh: bool) -> App {
     app = app.with_lsp(LspManager::new(config, root.clone()));
     // The agent reads its providers and `[agent]` section from the same config file.
     let config_text = user_config_text();
+    app.run_command("browser.configure", vec![config_text.clone()]);
     app.run_command(
         "agent.configure",
         vec![root.to_string_lossy().into_owned(), config_text],

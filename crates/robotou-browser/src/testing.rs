@@ -1,6 +1,9 @@
-//! A local HTTP server for tests. It binds 127.0.0.1 only, answers each connection with the
-//! handler's reply and closes it. Big bodies are written lazily, so no large fixture lives in the
-//! repository or in memory.
+//! A local HTTP server for tests, also used by the app's tests through the `testing` feature. It
+//! binds 127.0.0.1 only, answers each connection with the handler's reply and closes it. Big bodies
+//! are written lazily, so no large fixture lives in the repository or in memory.
+//!
+//! [`install_test_agent`] makes every [`crate::Fetcher::new`] use an agent that ignores proxy
+//! variables, so 127.0.0.1 is reached directly.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
@@ -96,6 +99,11 @@ pub fn test_agent() -> ureq::Agent {
             .max_redirects_will_error(false)
             .build(),
     )
+}
+
+/// The agent [`crate::Fetcher::new`] uses from now on, in place of the default one. Idempotent.
+pub fn install_test_agent() {
+    let _ = crate::fetch::TEST_AGENT.set(test_agent());
 }
 
 fn read_request(stream: &TcpStream) -> Req {
