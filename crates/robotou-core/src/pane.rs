@@ -1,0 +1,243 @@
+//! The pane API: identifiers, the `Pane` trait and the request context panes use.
+
+use std::path::PathBuf;
+
+use ratatui::buffer::Buffer;
+use ratatui::crossterm::event::KeyEvent;
+use ratatui::layout::Rect;
+use serde::{Deserialize, Serialize};
+
+use crate::command::{CommandId, CommandSpec};
+
+/// Stable identifier of a pane inside a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct PaneId(pub u64);
+
+/// What kind of pane this is. `Placeholder` is used for panes without an implementation yet.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PaneKind {
+    /// Text editor.
+    Editor,
+    /// Project file tree.
+    Files,
+    /// Git status panel.
+    Git,
+    /// Terminal with sub-tabs.
+    Terminal,
+    /// Agent panel.
+    Agent,
+    /// Stand-in pane with a label.
+    Placeholder(String),
+}
+
+impl PaneKind {
+    /// Context name used by keymap `when` conditions, e.g. `editor`.
+    pub fn context(&self) -> &str {
+        match self {
+            PaneKind::Editor => "editor",
+            PaneKind::Files => "files",
+            PaneKind::Git => "git",
+            PaneKind::Terminal => "terminal",
+            PaneKind::Agent => "agent",
+            PaneKind::Placeholder(name) => name,
+        }
+    }
+}
+
+/// Whether a pane used a key press.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Handled {
+    /// The pane consumed the key.
+    Yes,
+    /// The key was not used; the app may try other bindings.
+    No,
+}
+
+/// Events the app sends to a pane that are not raw key presses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaneEvent {
+    /// Move to another sub-tab by a relative offset (negative = previous).
+    SubTab(i32),
+    /// Create a new sub-tab.
+    NewSubTab,
+    /// Close the active sub-tab.
+    CloseSubTab,
+}
+
+/// One entry of a context menu (the Esc which-key menu).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MenuItem {
+    /// Key shown and pressed in the menu, e.g. `s`.
+    pub key: String,
+    /// Human-readable label.
+    pub label: String,
+    /// Command run when the entry is chosen.
+    pub command: CommandId,
+}
+
+/// Requests a pane makes while handling input. The app drains them after the call.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Ctx {
+    requests: Vec<Request>,
+}
+
+/// A single request recorded in a [`Ctx`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Request {
+    /// Run a command with arguments.
+    Run {
+        /// Command to run.
+        command: CommandId,
+        /// Arguments, already split.
+        args: Vec<String>,
+    },
+    /// Show a notification in the status line.
+    Notify(String),
+    /// Open a file in the editor.
+    OpenFile(PathBuf),
+}
+
+impl Ctx {
+    /// Creates an empty context.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Requests that a command runs.
+    pub fn run(&mut self, command: impl Into<CommandId>, args: Vec<String>) {
+        self.requests.push(Request::Run {
+            command: command.into(),
+            args,
+        });
+    }
+
+    /// Requests a notification.
+    pub fn notify(&mut self, message: impl Into<String>) {
+        self.requests.push(Request::Notify(message.into()));
+    }
+
+    /// Requests that a file is opened.
+    pub fn open_file(&mut self, path: impl Into<PathBuf>) {
+        self.requests.push(Request::OpenFile(path.into()));
+    }
+
+    /// Removes and returns all requests recorded so far.
+    pub fn take_requests(&mut self) -> Vec<Request> {
+        std::mem::take(&mut self.requests)
+    }
+
+    /// True when no requests are pending.
+    pub fn is_empty(&self) -> bool {
+        self.requests.is_empty()
+    }
+}
+
+/// The contract every pane implements.
+pub trait Pane {
+    /// The kind of this pane.
+    fn kind(&self) -> PaneKind;
+    /// Title shown in the pane header.
+    fn title(&self) -> String;
+    /// Draws the pane into `area`. `focused` selects the accent border.
+    fn render(&mut self, area: Rect, buf: &mut Buffer, focused: bool);
+    /// Handles a key press while focused.
+    fn handle_key(&mut self, _key: KeyEvent, _ctx: &mut Ctx) -> Handled {
+        Handled::No
+    }
+    /// Handles a non-key event such as a sub-tab change.
+    fn handle_event(&mut self, _ev: &PaneEvent, _ctx: &mut Ctx) {}
+    /// Pane-local commands, listed before global ones in menus.
+    fn commands(&self) -> Vec<CommandSpec> {
+        Vec::new()
+    }
+    /// Entries for the context group of the Esc menu.
+    fn menu(&self) -> Vec<MenuItem> {
+        Vec::new()
+    }
+    /// `(key, label)` pairs for the hint line.
+    fn hints(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+    /// Serialisable state saved in a session.
+    fn save_state(&self) -> serde_json::Value {
+        serde_json::Value::Null
+    }
+    /// Periodic update; returns true when the pane needs a redraw.
+    fn tick(&mut self) -> bool {
+        false
+    }
+    /// True when the pane has something to cancel (e.g. a selection), so Esc goes to it.
+    fn wants_esc(&self) -> bool {
+        false
+    }
+    /// Text for the status line while this pane has focus, e.g. the cursor position.
+    fn status(&self) -> Option<String> {
+        None
+    }
+    /// Runs a command the app does not know itself. Returns true when the pane handled it.
+    fn run_command(&mut self, _id: &str, _args: &[String], _ctx: &mut Ctx) -> bool {
+        false
+    }
+    /// Names of unsaved buffers, checked before the app quits.
+    fn unsaved_files(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Dummy;
+
+    impl Pane for Dummy {
+        fn kind(&self) -> PaneKind {
+            PaneKind::Placeholder("dummy".into())
+        }
+        fn title(&self) -> String {
+            "dummy".into()
+        }
+        fn render(&mut self, _area: Rect, _buf: &mut Buffer, _focused: bool) {}
+    }
+
+    #[test]
+    fn trait_is_object_safe_and_defaults_apply() {
+        let mut pane: Box<dyn Pane> = Box::new(Dummy);
+        let mut ctx = Ctx::new();
+        let key = KeyEvent::new(
+            ratatui::crossterm::event::KeyCode::Char('x'),
+            ratatui::crossterm::event::KeyModifiers::NONE,
+        );
+        assert_eq!(pane.handle_key(key, &mut ctx), Handled::No);
+        assert!(pane.commands().is_empty());
+        assert!(!pane.wants_esc());
+        assert!(!pane.tick());
+    }
+
+    #[test]
+    fn ctx_collects_and_drains_requests() {
+        let mut ctx = Ctx::new();
+        assert!(ctx.is_empty());
+        ctx.run("tab.next", vec!["2".into()]);
+        ctx.notify("saved");
+        ctx.open_file("src/main.rs");
+        let requests = ctx.take_requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(
+            requests[0],
+            Request::Run {
+                command: CommandId::from("tab.next"),
+                args: vec!["2".into()],
+            }
+        );
+        assert!(ctx.is_empty());
+    }
+
+    #[test]
+    fn pane_kind_context_names() {
+        assert_eq!(PaneKind::Editor.context(), "editor");
+        assert_eq!(PaneKind::Terminal.context(), "terminal");
+        assert_eq!(PaneKind::Placeholder("sql".into()).context(), "sql");
+    }
+}

@@ -1,0 +1,521 @@
+//! Key chords, `when` contexts, the default key table and user overrides from TOML.
+
+use std::fmt;
+use std::path::PathBuf;
+
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use serde::Deserialize;
+use thiserror::Error;
+
+use crate::command::CommandId;
+
+/// Errors from parsing chords or keymap files.
+#[derive(Debug, Error)]
+pub enum KeymapError {
+    /// A chord string could not be parsed.
+    #[error("invalid key `{0}`")]
+    BadChord(String),
+    /// The keymap file is not valid TOML or has the wrong shape.
+    #[error("invalid keymap: {0}")]
+    Toml(#[from] toml::de::Error),
+}
+
+/// A key press: a key code plus modifiers, normalised so that equal presses compare equal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Chord {
+    /// The key.
+    pub code: KeyCode,
+    /// Held modifiers.
+    pub mods: KeyModifiers,
+}
+
+impl Chord {
+    /// Parses a chord such as `ctrl+shift+a`, `alt+pagedown`, `f12` or `ctrl+alt+\`.
+    /// Modifiers are `ctrl`, `alt` and `shift`; the last part is the key.
+    pub fn parse(text: &str) -> Result<Chord, KeymapError> {
+        let bad = || KeymapError::BadChord(text.to_string());
+        let parts: Vec<&str> = text.split('+').collect();
+        let (key, mods) = parts.split_last().ok_or_else(bad)?;
+        let mut mods_flags = KeyModifiers::NONE;
+        for m in mods {
+            mods_flags |= match m.trim().to_ascii_lowercase().as_str() {
+                "ctrl" | "control" => KeyModifiers::CONTROL,
+                "alt" => KeyModifiers::ALT,
+                "shift" => KeyModifiers::SHIFT,
+                _ => return Err(bad()),
+            };
+        }
+        let code = parse_key(key.trim()).ok_or_else(bad)?;
+        Ok(Chord::normalized(code, mods_flags))
+    }
+
+    /// Normalises a press so letters are lowercase and Shift is carried in the modifiers.
+    fn normalized(code: KeyCode, mut mods: KeyModifiers) -> Chord {
+        let code = match code {
+            KeyCode::Char(c) if c.is_uppercase() => {
+                mods |= KeyModifiers::SHIFT;
+                KeyCode::Char(c.to_lowercase().next().unwrap_or(c))
+            }
+            KeyCode::BackTab => {
+                mods |= KeyModifiers::SHIFT;
+                KeyCode::Tab
+            }
+            other => other,
+        };
+        Chord { code, mods }
+    }
+
+    /// The chord of a key event received from the terminal.
+    pub fn from_event(key: &KeyEvent) -> Chord {
+        Chord::normalized(key.code, key.modifiers)
+    }
+}
+
+fn parse_key(name: &str) -> Option<KeyCode> {
+    let lower = name.to_ascii_lowercase();
+    let code = match lower.as_str() {
+        "left" => KeyCode::Left,
+        "right" => KeyCode::Right,
+        "up" => KeyCode::Up,
+        "down" => KeyCode::Down,
+        "home" => KeyCode::Home,
+        "end" => KeyCode::End,
+        "pageup" | "pgup" => KeyCode::PageUp,
+        "pagedown" | "pgdn" | "pgdown" => KeyCode::PageDown,
+        "enter" | "return" => KeyCode::Enter,
+        "esc" | "escape" => KeyCode::Esc,
+        "tab" => KeyCode::Tab,
+        "backtab" => KeyCode::BackTab,
+        "backspace" => KeyCode::Backspace,
+        "delete" | "del" => KeyCode::Delete,
+        "insert" | "ins" => KeyCode::Insert,
+        "space" => KeyCode::Char(' '),
+        "plus" => KeyCode::Char('+'),
+        "minus" => KeyCode::Char('-'),
+        "backslash" => KeyCode::Char('\\'),
+        _ => {
+            if let Some(n) = lower.strip_prefix('f').and_then(|n| n.parse::<u8>().ok()) {
+                return (1..=24).contains(&n).then_some(KeyCode::F(n));
+            }
+            let mut chars = name.chars();
+            let c = chars.next()?;
+            if chars.next().is_some() {
+                return None;
+            }
+            KeyCode::Char(c)
+        }
+    };
+    Some(code)
+}
+
+impl fmt::Display for Chord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.mods.contains(KeyModifiers::CONTROL) {
+            f.write_str("Ctrl+")?;
+        }
+        if self.mods.contains(KeyModifiers::ALT) {
+            f.write_str("Alt+")?;
+        }
+        if self.mods.contains(KeyModifiers::SHIFT) {
+            f.write_str("Shift+")?;
+        }
+        match self.code {
+            KeyCode::Char(c) => write!(f, "{}", c.to_uppercase()),
+            KeyCode::F(n) => write!(f, "F{n}"),
+            KeyCode::PageUp => f.write_str("PgUp"),
+            KeyCode::PageDown => f.write_str("PgDn"),
+            other => write!(f, "{other:?}"),
+        }
+    }
+}
+
+/// A pane-kind condition for a binding, such as `editor` or `terminal`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct When(pub String);
+
+/// One key binding. `args` come from the command text (`"pane.focus 1"` gives `pane.focus`
+/// with `["1"]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Binding {
+    /// The key press.
+    pub chord: Chord,
+    /// Command to run.
+    pub command: CommandId,
+    /// Arguments passed to the command.
+    pub args: Vec<String>,
+    /// Pane-kind condition; `None` applies everywhere.
+    pub when: Option<When>,
+}
+
+/// The full set of bindings. Later bindings override earlier ones for the same chord.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Keymap {
+    /// All bindings in definition order.
+    pub bindings: Vec<Binding>,
+}
+
+#[derive(Debug, Deserialize)]
+struct KeymapFile {
+    #[serde(default)]
+    bind: Vec<BindEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BindEntry {
+    key: String,
+    command: String,
+    #[serde(default)]
+    when: Option<String>,
+}
+
+impl Default for Keymap {
+    fn default() -> Self {
+        Keymap::defaults()
+    }
+}
+
+impl Keymap {
+    /// An empty keymap.
+    pub fn empty() -> Self {
+        Keymap {
+            bindings: Vec::new(),
+        }
+    }
+
+    /// The built-in key table (JetBrains-style, see the milestone spec).
+    pub fn defaults() -> Self {
+        let mut km = Keymap::empty();
+        let add = |km: &mut Keymap, key: &str, cmd: &str| {
+            km.push_parsed(key, cmd, None)
+                .expect("built-in key table must parse");
+        };
+        for key in ["alt+pageup", "ctrl+pageup"] {
+            add(&mut km, key, "tab.prev");
+        }
+        for key in ["alt+pagedown", "ctrl+pagedown"] {
+            add(&mut km, key, "tab.next");
+        }
+        for n in 1..=9 {
+            add(&mut km, &format!("alt+{n}"), &format!("pane.focus {n}"));
+        }
+        add(&mut km, "alt+left", "subtab.prev");
+        add(&mut km, "alt+right", "subtab.next");
+        add(&mut km, "alt+t", "subtab.new");
+        add(&mut km, "alt+w", "subtab.close");
+        for (dir, key) in [
+            ("left", "left"),
+            ("right", "right"),
+            ("up", "up"),
+            ("down", "down"),
+        ] {
+            add(
+                &mut km,
+                &format!("alt+shift+{key}"),
+                &format!("focus.{dir}"),
+            );
+            add(&mut km, &format!("ctrl+alt+{key}"), &format!("focus.{dir}"));
+            add(
+                &mut km,
+                &format!("ctrl+alt+shift+{key}"),
+                &format!("pane.resize {dir}"),
+            );
+        }
+        add(&mut km, "ctrl+alt+\\", "pane.split_right");
+        add(&mut km, "ctrl+alt+-", "pane.split_down");
+        add(&mut km, "ctrl+f4", "pane.close");
+        add(&mut km, "alt+f12", "panel.toggle_terminal");
+        add(&mut km, "ctrl+shift+a", "palette.open");
+        add(&mut km, "alt+a", "palette.open");
+        add(&mut km, "ctrl+shift+n", "goto.file");
+        add(&mut km, "alt+n", "goto.file");
+        add(&mut km, "ctrl+alt+s", "session.save");
+        add(&mut km, "ctrl+q", "app.quit");
+        km
+    }
+
+    /// Adds a binding from its textual parts. `command` may carry arguments after a space.
+    pub fn push_parsed(
+        &mut self,
+        key: &str,
+        command: &str,
+        when: Option<&str>,
+    ) -> Result<(), KeymapError> {
+        let chord = Chord::parse(key)?;
+        let mut words = command.split_whitespace();
+        let id = words
+            .next()
+            .ok_or_else(|| KeymapError::BadChord(key.to_string()))?;
+        self.bindings.push(Binding {
+            chord,
+            command: CommandId::from(id),
+            args: words.map(str::to_string).collect(),
+            when: when.map(|w| When(w.to_string())),
+        });
+        Ok(())
+    }
+
+    /// Applies user overrides from a TOML document with `[[bind]]` entries:
+    ///
+    /// ```toml
+    /// [[bind]]
+    /// key = "ctrl+shift+a"
+    /// command = "palette.open"
+    /// when = "editor"   # optional
+    /// ```
+    ///
+    /// An entry with an empty `command` removes the existing binding for that key and
+    /// condition. Other entries are appended, so they win over the defaults.
+    pub fn merge_toml(&mut self, src: &str) -> Result<(), KeymapError> {
+        let file: KeymapFile = toml::from_str(src)?;
+        for entry in file.bind {
+            let chord = Chord::parse(&entry.key)?;
+            let when = entry.when.as_deref().map(|w| When(w.to_string()));
+            if entry.command.trim().is_empty() {
+                self.bindings
+                    .retain(|b| !(b.chord == chord && b.when == when));
+            } else {
+                self.push_parsed(&entry.key, &entry.command, entry.when.as_deref())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Finds the binding for a key press in the pane context `context` (the focused pane's
+    /// `PaneKind::context`, or `None`). A binding whose `when` matches the context beats a
+    /// global one; among equal candidates the last defined wins.
+    pub fn lookup(&self, key: &KeyEvent, context: Option<&str>) -> Option<&Binding> {
+        let chord = Chord::from_event(key);
+        let scoped = context.and_then(|ctx| {
+            self.bindings
+                .iter()
+                .rfind(|b| b.chord == chord && b.when.as_ref().is_some_and(|w| w.0 == ctx))
+        });
+        scoped.or_else(|| {
+            self.bindings
+                .iter()
+                .rfind(|b| b.chord == chord && b.when.is_none())
+        })
+    }
+
+    /// The chord shown for a command in hints and menus (first binding that has no `when`,
+    /// else the first binding at all).
+    pub fn chord_for(&self, command: &str) -> Option<String> {
+        let mine = self
+            .bindings
+            .iter()
+            .filter(|b| b.command.as_str() == command);
+        mine.clone()
+            .find(|b| b.when.is_none())
+            .or_else(|| mine.clone().next())
+            .map(|b| b.chord.to_string())
+    }
+}
+
+/// Path of the user keymap: `<config dir>/robotou/keymap.toml`.
+pub fn user_keymap_path() -> Option<PathBuf> {
+    directories::ProjectDirs::from("", "", "robotou").map(|d| d.config_dir().join("keymap.toml"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::crossterm::event::KeyEventKind;
+
+    fn ev(code: KeyCode, mods: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, mods)
+    }
+
+    #[test]
+    fn parses_spec_chords() {
+        assert_eq!(
+            Chord::parse("ctrl+alt+\\").unwrap(),
+            Chord {
+                code: KeyCode::Char('\\'),
+                mods: KeyModifiers::CONTROL | KeyModifiers::ALT
+            }
+        );
+        assert_eq!(
+            Chord::parse("alt+pagedown").unwrap(),
+            Chord {
+                code: KeyCode::PageDown,
+                mods: KeyModifiers::ALT
+            }
+        );
+        assert_eq!(
+            Chord::parse("f12").unwrap(),
+            Chord {
+                code: KeyCode::F(12),
+                mods: KeyModifiers::NONE
+            }
+        );
+        assert_eq!(
+            Chord::parse("ctrl+/").unwrap(),
+            Chord {
+                code: KeyCode::Char('/'),
+                mods: KeyModifiers::CONTROL
+            }
+        );
+    }
+
+    #[test]
+    fn uppercase_letters_normalise_to_shift() {
+        let a = Chord::parse("ctrl+shift+a").unwrap();
+        let b = Chord::from_event(&ev(
+            KeyCode::Char('A'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ));
+        assert_eq!(a, b);
+        let back_tab = Chord::from_event(&ev(KeyCode::BackTab, KeyModifiers::NONE));
+        assert_eq!(back_tab, Chord::parse("shift+tab").unwrap());
+    }
+
+    #[test]
+    fn rejects_bad_chords() {
+        assert!(Chord::parse("hyper+a").is_err());
+        assert!(Chord::parse("ctrl+nosuchkey").is_err());
+        assert!(Chord::parse("f99").is_err());
+        assert!(Chord::parse("").is_err());
+    }
+
+    #[test]
+    fn chord_display_is_readable() {
+        assert_eq!(
+            Chord::parse("ctrl+shift+a").unwrap().to_string(),
+            "Ctrl+Shift+A"
+        );
+        assert_eq!(
+            Chord::parse("alt+pagedown").unwrap().to_string(),
+            "Alt+PgDn"
+        );
+    }
+
+    #[test]
+    fn lookup_prefers_when_over_global() {
+        let mut km = Keymap::empty();
+        km.push_parsed("ctrl+s", "session.save", None).unwrap();
+        km.push_parsed("ctrl+s", "editor.save", Some("editor"))
+            .unwrap();
+        let key = ev(KeyCode::Char('s'), KeyModifiers::CONTROL);
+        assert_eq!(
+            km.lookup(&key, Some("editor")).unwrap().command.as_str(),
+            "editor.save"
+        );
+        assert_eq!(
+            km.lookup(&key, Some("terminal")).unwrap().command.as_str(),
+            "session.save"
+        );
+        assert_eq!(
+            km.lookup(&key, None).unwrap().command.as_str(),
+            "session.save"
+        );
+    }
+
+    #[test]
+    fn lookup_last_definition_wins_and_carries_args() {
+        let km = Keymap::defaults();
+        let b = km
+            .lookup(&ev(KeyCode::Char('3'), KeyModifiers::ALT), Some("editor"))
+            .unwrap();
+        assert_eq!(b.command.as_str(), "pane.focus");
+        assert_eq!(b.args, vec!["3".to_string()]);
+        assert!(km
+            .lookup(&ev(KeyCode::F(2), KeyModifiers::NONE), None)
+            .is_none());
+    }
+
+    #[test]
+    fn defaults_cover_spec_keys() {
+        let km = Keymap::defaults();
+        let cmd = |code, mods| {
+            km.lookup(&ev(code, mods), None)
+                .map(|b| b.command.0.clone())
+        };
+        assert_eq!(
+            cmd(KeyCode::PageUp, KeyModifiers::ALT).as_deref(),
+            Some("tab.prev")
+        );
+        assert_eq!(
+            cmd(KeyCode::F(12), KeyModifiers::ALT).as_deref(),
+            Some("panel.toggle_terminal")
+        );
+        assert_eq!(
+            cmd(
+                KeyCode::Char('a'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT
+            )
+            .as_deref(),
+            Some("palette.open")
+        );
+        assert_eq!(
+            cmd(
+                KeyCode::Char('\\'),
+                KeyModifiers::CONTROL | KeyModifiers::ALT
+            )
+            .as_deref(),
+            Some("pane.split_right")
+        );
+        assert_eq!(km.chord_for("app.quit").as_deref(), Some("Ctrl+Q"));
+    }
+
+    #[test]
+    fn merge_toml_overrides_and_unbinds() {
+        let mut km = Keymap::defaults();
+        km.merge_toml(
+            r#"
+            [[bind]]
+            key = "ctrl+shift+a"
+            command = "goto.file"
+
+            [[bind]]
+            key = "ctrl+q"
+            command = ""
+
+            [[bind]]
+            key = "ctrl+k"
+            command = "editor.delete_line"
+            when = "editor"
+            "#,
+        )
+        .unwrap();
+        let cmd = |km: &Keymap, code, mods, ctx| {
+            km.lookup(&ev(code, mods), ctx).map(|b| b.command.0.clone())
+        };
+        let ca = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
+        assert_eq!(
+            cmd(&km, KeyCode::Char('a'), ca, None).as_deref(),
+            Some("goto.file")
+        );
+        assert_eq!(
+            cmd(&km, KeyCode::Char('q'), KeyModifiers::CONTROL, None),
+            None
+        );
+        assert_eq!(
+            cmd(
+                &km,
+                KeyCode::Char('k'),
+                KeyModifiers::CONTROL,
+                Some("editor")
+            )
+            .as_deref(),
+            Some("editor.delete_line")
+        );
+    }
+
+    #[test]
+    fn merge_toml_reports_bad_input() {
+        let mut km = Keymap::defaults();
+        assert!(km
+            .merge_toml("[[bind]]\nkey = \"ctrl+??\"\ncommand = \"x\"\n")
+            .is_err());
+        assert!(km.merge_toml("this is not toml = = =").is_err());
+        assert!(km.merge_toml("").is_ok());
+    }
+
+    #[test]
+    fn release_events_are_not_special() {
+        // Chords are built from the code and modifiers only, independent of the event kind.
+        let mut key = ev(KeyCode::Char('q'), KeyModifiers::CONTROL);
+        key.kind = KeyEventKind::Release;
+        assert_eq!(Chord::from_event(&key), Chord::parse("ctrl+q").unwrap());
+    }
+}

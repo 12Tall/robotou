@@ -1,0 +1,223 @@
+//! Session model: what is saved on quit or `/save` and how it is read back.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::pane::{PaneId, PaneKind};
+use crate::workspace::{DockSizes, Tab, Workspace};
+
+/// Current session file format version.
+pub const SESSION_VERSION: u32 = 1;
+
+/// Errors from reading or writing a session file.
+#[derive(Debug, Error)]
+pub enum SessionError {
+    /// The file could not be read or written.
+    #[error("session i/o: {0}")]
+    Io(#[from] std::io::Error),
+    /// The file is not valid session JSON.
+    #[error("session json: {0}")]
+    Json(#[from] serde_json::Error),
+    /// The file was written by a different format version.
+    #[error("unsupported session version {0}")]
+    UnsupportedVersion(u32),
+}
+
+/// The saved state of one pane: its id, kind and whatever the pane chooses to store.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PaneRecord {
+    /// Pane id, matching the layout.
+    pub id: PaneId,
+    /// What kind of pane to recreate.
+    pub kind: PaneKind,
+    /// Pane-specific state (see `Pane::save_state`).
+    #[serde(default)]
+    pub state: serde_json::Value,
+}
+
+/// A saved session: workspace layout plus pane records.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionFile {
+    /// Format version, always [`SESSION_VERSION`] when written.
+    pub version: u32,
+    /// Tabs with their layouts and docks.
+    pub tabs: Vec<Tab>,
+    /// Active tab index.
+    pub active: usize,
+    /// Dock sizes.
+    pub docks: DockSizes,
+    /// Pane id counter at save time.
+    pub next_pane: u64,
+    /// Every pane, including docked ones.
+    pub panes: Vec<PaneRecord>,
+}
+
+impl SessionFile {
+    /// Captures a workspace and its pane records.
+    pub fn capture(ws: &Workspace, panes: Vec<PaneRecord>) -> Self {
+        SessionFile {
+            version: SESSION_VERSION,
+            tabs: ws.tabs.clone(),
+            active: ws.active,
+            docks: ws.docks,
+            next_pane: ws.next_pane,
+            panes,
+        }
+    }
+
+    /// Rebuilds a workspace from the saved parts. The active index is clamped and a hidden
+    /// active tab is replaced by the first visible one; the id counter stays above every
+    /// id in use.
+    pub fn into_parts(self) -> (Workspace, Vec<PaneRecord>) {
+        let mut ws = Workspace::new(self.tabs);
+        ws.docks = self.docks;
+        ws.active = self.active.min(ws.tabs.len() - 1);
+        if ws.tabs[ws.active].hidden {
+            if let Some(first) = ws.visible_indices().first() {
+                ws.active = *first;
+            }
+        }
+        let max_pane = self.panes.iter().map(|p| p.id.0).max().unwrap_or(0);
+        ws.next_pane = ws.next_pane.max(self.next_pane).max(max_pane + 1);
+        (ws, self.panes)
+    }
+}
+
+/// `<data dir>/sessions/<name>.json`, where the data dir comes from `directories`
+/// (`ProjectDirs::from("", "", "robotou")`). Returns `None` if there is no home directory
+/// or the name is not a plain file name (letters, digits, `-`, `_`, `.`; no leading dot).
+pub fn session_path(name: &str) -> Option<PathBuf> {
+    let valid = !name.is_empty()
+        && !name.starts_with('.')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    if !valid {
+        return None;
+    }
+    let dirs = directories::ProjectDirs::from("", "", "robotou")?;
+    Some(
+        dirs.data_dir()
+            .join("sessions")
+            .join(format!("{name}.json")),
+    )
+}
+
+/// Writes a session as pretty JSON, creating parent folders. The file is written to a
+/// temporary sibling first and then renamed, so a crash never leaves a half-written session.
+pub fn save_session(path: &Path, file: &SessionFile) -> Result<(), SessionError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string_pretty(file)?;
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, json)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Reads a session file. Fails if the version is not [`SESSION_VERSION`].
+pub fn load_session(path: &Path) -> Result<SessionFile, SessionError> {
+    let text = fs::read_to_string(path)?;
+    let file: SessionFile = serde_json::from_str(&text)?;
+    if file.version != SESSION_VERSION {
+        return Err(SessionError::UnsupportedVersion(file.version));
+    }
+    Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::SplitDir;
+
+    fn sample() -> SessionFile {
+        let mut ws = Workspace::default_tabs();
+        let extra = ws.alloc_pane_id();
+        let first = ws.tabs[0].layout.pane_ids()[0];
+        ws.tabs[0].layout.split(first, SplitDir::Right, extra);
+        ws.tabs[0].focus = extra;
+        ws.tabs[0].docks.agent = false;
+        ws.active = 1;
+        let panes = vec![
+            PaneRecord {
+                id: first,
+                kind: PaneKind::Editor,
+                state: serde_json::json!({ "path": "src/main.rs", "cursor": [3, 4] }),
+            },
+            PaneRecord {
+                id: extra,
+                kind: PaneKind::Placeholder("sql".into()),
+                state: serde_json::Value::Null,
+            },
+        ];
+        SessionFile::capture(&ws, panes)
+    }
+
+    #[test]
+    fn json_round_trip_keeps_everything() {
+        let file = sample();
+        let json = serde_json::to_string(&file).unwrap();
+        let back: SessionFile = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, file);
+        assert_eq!(back.version, SESSION_VERSION);
+    }
+
+    #[test]
+    fn into_parts_restores_workspace() {
+        let file = sample();
+        let (ws, panes) = file.clone().into_parts();
+        assert_eq!(ws.active, 1);
+        assert!(!ws.tabs[0].docks.agent);
+        assert_eq!(ws.tabs[0].layout, file.tabs[0].layout);
+        assert_eq!(panes, file.panes);
+        assert!(ws.next_pane > 6);
+    }
+
+    #[test]
+    fn into_parts_clamps_bad_active_index() {
+        let mut file = sample();
+        file.active = 99;
+        file.tabs[4].hidden = true;
+        let (ws, _) = file.into_parts();
+        assert_eq!(ws.active, 0);
+    }
+
+    #[test]
+    fn save_and_load_in_temp_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "robotou-session-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let path = dir.join("nested").join("work.json");
+        let file = sample();
+        save_session(&path, &file).unwrap();
+        assert_eq!(load_session(&path).unwrap(), file);
+
+        let mut wrong = file.clone();
+        wrong.version = 99;
+        save_session(&path, &wrong).unwrap();
+        assert!(matches!(
+            load_session(&path),
+            Err(SessionError::UnsupportedVersion(99))
+        ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_path_uses_sessions_folder_and_rejects_bad_names() {
+        let path = session_path("work").expect("home dir available");
+        assert!(path.ends_with(Path::new("sessions").join("work.json")));
+        assert!(session_path("../escape").is_none());
+        assert!(session_path("a/b").is_none());
+        assert!(session_path("").is_none());
+        assert!(session_path(".hidden").is_none());
+    }
+}

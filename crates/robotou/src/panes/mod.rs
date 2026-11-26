@@ -1,0 +1,58 @@
+//! Pane construction. Every pane is created through [`make_pane`], so that the default
+//! workspace and restored sessions share one path.
+
+pub mod placeholder;
+
+use robotou_core::PaneKind;
+use robotou_editor::EditorPane;
+use robotou_files::FilesPane;
+use robotou_term::TerminalPane;
+use serde_json::Value;
+
+pub use placeholder::PlaceholderPane;
+
+/// Creates the pane for `kind`. `state` is the pane's saved state (`Value::Null` when new).
+pub fn make_pane(kind: &PaneKind, state: &Value) -> Box<dyn robotou_core::Pane> {
+    let (title, lines): (String, Vec<String>) = match kind {
+        PaneKind::Editor => return Box::new(EditorPane::from_state(state)),
+        PaneKind::Files => return Box::new(FilesPane::from_state(state)),
+        PaneKind::Git => ("git".into(), vec!["Git status: placeholder".into()]),
+        PaneKind::Terminal => return Box::new(TerminalPane::from_state(state)),
+        PaneKind::Agent => ("agent".into(), vec!["Agent: later milestone".into()]),
+        PaneKind::Placeholder(name) if name == "keys" => ("keys".into(), saved_lines(state)),
+        PaneKind::Placeholder(name) if name == "empty" => {
+            ("empty".into(), vec!["Nothing here yet.".into()])
+        }
+        PaneKind::Placeholder(name) => (
+            name.clone(),
+            vec![format!("{} — coming in a later milestone", label(name))],
+        ),
+    };
+    Box::new(PlaceholderPane::new(kind.clone(), title, lines))
+}
+
+fn saved_lines(state: &Value) -> Vec<String> {
+    state
+        .get("lines")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn label(name: &str) -> String {
+    match name {
+        "sql" => "SQL".to_string(),
+        other => {
+            let mut chars = other.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().chain(chars).collect(),
+                None => String::new(),
+            }
+        }
+    }
+}

@@ -1,0 +1,543 @@
+//! The text editor pane. Each open file is a sub-tab. The pane handles editing keys and the
+//! `editor.*` commands; the text logic lives in [`buffer`] and the drawing in `view`.
+
+pub mod buffer;
+mod view;
+
+use std::path::Path;
+
+use ratatui::buffer::Buffer as Screen;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::layout::Rect;
+use robotou_core::{CommandId, Ctx, Handled, MenuItem, Pane, PaneEvent, PaneKind};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use buffer::Buffer;
+
+/// Saved form of the open files: their paths with cursor and scroll, and the active index.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct SavedState {
+    #[serde(default)]
+    files: Vec<SavedFile>,
+    #[serde(default)]
+    active: usize,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct SavedFile {
+    path: String,
+    #[serde(default)]
+    line: usize,
+    #[serde(default)]
+    col: usize,
+    #[serde(default)]
+    scroll_top: usize,
+    #[serde(default)]
+    scroll_left: usize,
+}
+
+/// `Ln 3, Col 7` for the cursor of a buffer, counted from 1.
+fn cursor_position(buf: &Buffer) -> String {
+    let (line, col) = buf.cursor;
+    format!("Ln {}, Col {}", line + 1, col + 1)
+}
+
+/// The editor pane: a list of open buffers, one of them active.
+pub struct EditorPane {
+    buffers: Vec<Buffer>,
+    active: usize,
+    clipboard: String,
+    /// The clipboard holds a whole line copied without a selection; paste then inserts it
+    /// above the cursor line.
+    clipboard_is_line: bool,
+    /// The first Close on a dirty buffer was pressed; a second one discards it.
+    close_armed: bool,
+    /// Text lines shown at the last render, used by PgUp and PgDn.
+    page_height: usize,
+}
+
+impl Default for EditorPane {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EditorPane {
+    /// An editor with no file open.
+    pub fn new() -> Self {
+        EditorPane {
+            buffers: Vec::new(),
+            active: 0,
+            clipboard: String::new(),
+            clipboard_is_line: false,
+            close_armed: false,
+            page_height: 1,
+        }
+    }
+
+    /// Rebuilds the open files from a saved state. Files that no longer exist are skipped.
+    pub fn from_state(state: &Value) -> Self {
+        let mut pane = EditorPane::new();
+        let saved: SavedState = serde_json::from_value(state.clone()).unwrap_or_default();
+        for file in &saved.files {
+            if pane.open(Path::new(&file.path)).is_err() {
+                continue;
+            }
+            let index = pane.active;
+            let buf = &mut pane.buffers[index];
+            buf.cursor = buf.clamp((file.line, file.col));
+            buf.scroll = (file.scroll_top, file.scroll_left);
+        }
+        if !pane.buffers.is_empty() {
+            pane.active = saved.active.min(pane.buffers.len() - 1);
+        }
+        pane
+    }
+
+    /// Opens a file as a sub-tab, or switches to it when it is already open. The error text
+    /// is ready to show to the user.
+    pub fn open(&mut self, path: &Path) -> Result<(), String> {
+        if let Some(index) = self
+            .buffers
+            .iter()
+            .position(|b| b.path.as_deref() == Some(path))
+        {
+            self.active = index;
+            return Ok(());
+        }
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        let buffer = Buffer::open(path).map_err(|err| format!("cannot open {name}: {err}"))?;
+        self.buffers.push(buffer);
+        self.active = self.buffers.len() - 1;
+        Ok(())
+    }
+
+    /// Inserts pasted text at the cursor, replacing the selection.
+    pub fn insert_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.with_buf(|b| b.insert_text(text));
+    }
+
+    /// The active buffer, if any file is open.
+    pub fn active_buffer(&self) -> Option<&Buffer> {
+        self.buffers.get(self.active)
+    }
+
+    /// All open buffers in sub-tab order.
+    pub fn buffers(&self) -> &[Buffer] {
+        &self.buffers
+    }
+
+    /// `name  Ln 3, Col 7` for the active buffer; empty when nothing is open.
+    pub fn cursor_info(&self) -> String {
+        match self.active_buffer() {
+            Some(buf) => format!("{}  {}", buf.name(), cursor_position(buf)),
+            None => String::new(),
+        }
+    }
+
+    fn with_buf(&mut self, f: impl FnOnce(&mut Buffer)) {
+        if let Some(buf) = self.buffers.get_mut(self.active) {
+            f(buf);
+        }
+    }
+
+    fn save(&mut self, ctx: &mut Ctx) {
+        let Some(buf) = self.buffers.get_mut(self.active) else {
+            return;
+        };
+        match buf.path.clone() {
+            None => ctx.notify("untitled file: no file name to save to"),
+            Some(path) => match buf.save() {
+                Ok(()) => ctx.notify(format!("saved {}", path.display())),
+                Err(err) => ctx.notify(format!("save failed: {err}")),
+            },
+        }
+    }
+
+    fn copy(&mut self) {
+        if let Some(buf) = self.buffers.get(self.active) {
+            self.clipboard_is_line = !buf.has_selection();
+            self.clipboard = buf.copy_text();
+        }
+    }
+
+    fn cut(&mut self) {
+        if let Some(buf) = self.buffers.get_mut(self.active) {
+            self.clipboard_is_line = !buf.has_selection();
+            self.clipboard = buf.cut_text();
+        }
+    }
+
+    fn paste(&mut self) {
+        if self.clipboard.is_empty() {
+            return;
+        }
+        let text = self.clipboard.clone();
+        let whole_line = self.clipboard_is_line;
+        self.with_buf(|b| {
+            if whole_line && !b.has_selection() {
+                b.move_to_line_start();
+            }
+            b.insert_text(&text);
+        });
+    }
+
+    fn undo(&mut self) {
+        self.with_buf(|b| {
+            b.undo();
+        });
+    }
+
+    fn redo(&mut self) {
+        self.with_buf(|b| {
+            b.redo();
+        });
+    }
+
+    fn close_active(&mut self, ctx: &mut Ctx) {
+        let Some(buf) = self.buffers.get(self.active) else {
+            return;
+        };
+        if buf.dirty && !self.close_armed {
+            self.close_armed = true;
+            ctx.notify("unsaved changes — press again to discard");
+            return;
+        }
+        self.buffers.remove(self.active);
+        self.close_armed = false;
+        if self.active >= self.buffers.len() {
+            self.active = self.buffers.len().saturating_sub(1);
+        }
+    }
+
+    /// Editing keys. Returns `No` for keys the editor does not use, such as Alt+arrows.
+    fn key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
+        let mods = key.modifiers;
+        let ctrl = mods.contains(KeyModifiers::CONTROL);
+        let alt = mods.contains(KeyModifiers::ALT);
+        let shift = mods.contains(KeyModifiers::SHIFT);
+        let extend = shift;
+        let is_z = matches!(key.code, KeyCode::Char('z' | 'Z'));
+        if alt && !(shift && is_z) {
+            return Handled::No;
+        }
+        let page = self.page_height.max(1) as isize;
+        match key.code {
+            KeyCode::Char(c) if ctrl => match c.to_ascii_lowercase() {
+                'c' => self.copy(),
+                'x' => self.cut(),
+                'v' => self.paste(),
+                'z' if shift => self.redo(),
+                'z' => self.undo(),
+                'y' => self.with_buf(Buffer::delete_lines),
+                's' => self.save(ctx),
+                'd' => self.with_buf(Buffer::duplicate_line),
+                'a' => self.with_buf(Buffer::select_all),
+                '/' | '_' => self.with_buf(Buffer::toggle_comment),
+                _ => return Handled::No,
+            },
+            KeyCode::Char(c) => {
+                if self.buffers.is_empty() {
+                    return Handled::No;
+                }
+                if alt {
+                    self.redo();
+                } else {
+                    self.with_buf(|b| b.insert_char(c));
+                }
+            }
+            KeyCode::Enter => self.with_buf(Buffer::newline),
+            KeyCode::Tab => self.with_buf(Buffer::tab),
+            KeyCode::Backspace => self.with_buf(Buffer::backspace),
+            KeyCode::Delete => self.with_buf(Buffer::delete),
+            KeyCode::Esc => {
+                if !self.active_buffer().is_some_and(Buffer::has_selection) {
+                    return Handled::No;
+                }
+                self.with_buf(Buffer::clear_selection);
+            }
+            KeyCode::Left if ctrl => self.with_buf(|b| b.word_left(extend)),
+            KeyCode::Right if ctrl => self.with_buf(|b| b.word_right(extend)),
+            KeyCode::Left => self.with_buf(|b| b.move_left(extend)),
+            KeyCode::Right => self.with_buf(|b| b.move_right(extend)),
+            KeyCode::Up => self.with_buf(|b| b.move_vertical(-1, extend)),
+            KeyCode::Down => self.with_buf(|b| b.move_vertical(1, extend)),
+            KeyCode::PageUp => self.with_buf(|b| b.move_vertical(-page, extend)),
+            KeyCode::PageDown => self.with_buf(|b| b.move_vertical(page, extend)),
+            KeyCode::Home if ctrl => self.with_buf(|b| b.move_to((0, 0), extend)),
+            KeyCode::End if ctrl => self.with_buf(|b| {
+                let end = b.end_of_text();
+                b.move_to(end, extend);
+            }),
+            KeyCode::Home => self.with_buf(|b| b.home(extend)),
+            KeyCode::End => self.with_buf(|b| b.end(extend)),
+            _ => return Handled::No,
+        }
+        Handled::Yes
+    }
+}
+
+impl Pane for EditorPane {
+    fn kind(&self) -> PaneKind {
+        PaneKind::Editor
+    }
+
+    fn title(&self) -> String {
+        match self.active_buffer() {
+            None => "editor".to_string(),
+            Some(buf) if buf.dirty => format!("{} ●", buf.name()),
+            Some(buf) => buf.name(),
+        }
+    }
+
+    fn render(&mut self, area: Rect, screen: &mut Screen, focused: bool) {
+        let Some(text) = self.buffers.get_mut(self.active) else {
+            view::welcome(area, screen);
+            return;
+        };
+        let gutter = view::gutter_width(text.line_count());
+        let width = (area.width as usize).saturating_sub(gutter as usize).max(1);
+        let height = area.height as usize;
+        self.page_height = height.max(1);
+        text.ensure_visible(height, width);
+        view::draw(area, screen, text, focused);
+    }
+
+    fn handle_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
+        self.close_armed = false;
+        if self.buffers.is_empty() {
+            return Handled::No;
+        }
+        self.key(key, ctx)
+    }
+
+    fn handle_event(&mut self, ev: &PaneEvent, ctx: &mut Ctx) {
+        match *ev {
+            PaneEvent::SubTab(step) => {
+                self.close_armed = false;
+                let count = self.buffers.len() as i64;
+                if count > 0 {
+                    self.active = (self.active as i64 + i64::from(step)).rem_euclid(count) as usize;
+                }
+            }
+            PaneEvent::NewSubTab => {
+                self.close_armed = false;
+                self.buffers.push(Buffer::untitled());
+                self.active = self.buffers.len() - 1;
+            }
+            PaneEvent::CloseSubTab => self.close_active(ctx),
+        }
+    }
+
+    fn menu(&self) -> Vec<MenuItem> {
+        [
+            ("b", "save", "editor.save"),
+            ("d", "duplicate line", "editor.duplicate_line"),
+            ("c", "toggle comment", "editor.toggle_comment"),
+            ("u", "undo", "editor.undo"),
+            ("r", "redo", "editor.redo"),
+        ]
+        .into_iter()
+        .map(|(key, label, command)| MenuItem {
+            key: key.to_string(),
+            label: label.to_string(),
+            command: CommandId::from(command),
+        })
+        .collect()
+    }
+
+    fn hints(&self) -> Vec<(String, String)> {
+        [
+            ("Ctrl+S", "save"),
+            ("Ctrl+Z", "undo"),
+            ("Ctrl+D", "dup"),
+            ("Ctrl+/", "comment"),
+            ("Alt+←/→", "files"),
+        ]
+        .into_iter()
+        .map(|(key, label)| (key.to_string(), label.to_string()))
+        .collect()
+    }
+
+    fn save_state(&self) -> Value {
+        let files = self
+            .buffers
+            .iter()
+            .filter_map(|b| {
+                b.path.as_ref().map(|path| SavedFile {
+                    path: path.to_string_lossy().into_owned(),
+                    line: b.cursor.0,
+                    col: b.cursor.1,
+                    scroll_top: b.scroll.0,
+                    scroll_left: b.scroll.1,
+                })
+            })
+            .collect::<Vec<_>>();
+        // The active index counts only the files that are saved; untitled buffers are skipped.
+        let before = self.buffers[..self.active.min(self.buffers.len())]
+            .iter()
+            .filter(|b| b.path.is_some())
+            .count();
+        let active = before.min(files.len().saturating_sub(1));
+        serde_json::to_value(SavedState { files, active }).unwrap_or(Value::Null)
+    }
+
+    fn wants_esc(&self) -> bool {
+        self.active_buffer().is_some_and(Buffer::has_selection)
+    }
+
+    fn status(&self) -> Option<String> {
+        self.active_buffer().map(cursor_position)
+    }
+
+    fn unsaved_files(&self) -> Vec<String> {
+        self.buffers
+            .iter()
+            .filter(|b| b.dirty)
+            .map(Buffer::name)
+            .collect()
+    }
+
+    fn run_command(&mut self, id: &str, args: &[String], ctx: &mut Ctx) -> bool {
+        match id {
+            "editor.save" => self.save(ctx),
+            "editor.undo" => self.undo(),
+            "editor.redo" => self.redo(),
+            "editor.duplicate_line" => self.with_buf(Buffer::duplicate_line),
+            "editor.toggle_comment" => self.with_buf(Buffer::toggle_comment),
+            "editor.open_path" => {
+                if let Some(path) = args.first() {
+                    if let Err(message) = self.open(Path::new(path)) {
+                        ctx.notify(message);
+                    }
+                }
+            }
+            "editor.insert_text" => {
+                if let Some(text) = args.first() {
+                    self.insert_text(text);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn press(pane: &mut EditorPane, code: KeyCode, mods: KeyModifiers) -> Ctx {
+        let mut ctx = Ctx::new();
+        pane.handle_key(KeyEvent::new(code, mods), &mut ctx);
+        ctx
+    }
+
+    fn text_of(pane: &EditorPane) -> String {
+        pane.active_buffer()
+            .map(|b| b.rope.to_string())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn typing_undo_and_selection_escape_through_keys() {
+        let mut pane = EditorPane::new();
+        pane.handle_event(&PaneEvent::NewSubTab, &mut Ctx::new());
+        for c in "hey".chars() {
+            press(&mut pane, KeyCode::Char(c), KeyModifiers::NONE);
+        }
+        assert_eq!(text_of(&pane), "hey");
+        assert!(!pane.wants_esc());
+        press(&mut pane, KeyCode::Left, KeyModifiers::SHIFT);
+        assert!(pane.wants_esc(), "a selection makes Esc belong to the pane");
+        assert_eq!(
+            pane.handle_key(
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+                &mut Ctx::new()
+            ),
+            Handled::Yes
+        );
+        assert!(!pane.wants_esc());
+        press(&mut pane, KeyCode::Char('z'), KeyModifiers::CONTROL);
+        assert_eq!(text_of(&pane), "");
+        press(
+            &mut pane,
+            KeyCode::Char('Z'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        );
+        assert_eq!(text_of(&pane), "hey");
+    }
+
+    #[test]
+    fn close_on_dirty_buffer_needs_two_presses() {
+        let mut pane = EditorPane::new();
+        pane.handle_event(&PaneEvent::NewSubTab, &mut Ctx::new());
+        press(&mut pane, KeyCode::Char('x'), KeyModifiers::NONE);
+        let mut ctx = Ctx::new();
+        pane.handle_event(&PaneEvent::CloseSubTab, &mut ctx);
+        assert_eq!(pane.buffers().len(), 1, "first press only warns");
+        assert_eq!(
+            ctx.take_requests(),
+            vec![robotou_core::Request::Notify(
+                "unsaved changes — press again to discard".into()
+            )]
+        );
+        pane.handle_event(&PaneEvent::CloseSubTab, &mut Ctx::new());
+        assert!(pane.buffers().is_empty());
+        assert_eq!(pane.title(), "editor");
+    }
+
+    #[test]
+    fn save_state_skips_untitled_and_keeps_active_file() {
+        let dir = std::env::temp_dir().join(format!("robotou-editor-lib-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "one\ntwo\n").unwrap();
+        let mut pane = EditorPane::new();
+        pane.open(&file).unwrap();
+        pane.handle_event(&PaneEvent::NewSubTab, &mut Ctx::new());
+        press(&mut pane, KeyCode::Char('u'), KeyModifiers::NONE);
+        pane.handle_event(&PaneEvent::SubTab(-1), &mut Ctx::new());
+        let state = pane.save_state();
+        let back = EditorPane::from_state(&state);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(back.buffers().len(), 1);
+        assert_eq!(back.active_buffer().unwrap().name(), "a.txt");
+        assert_eq!(back.active_buffer().unwrap().cursor, (0, 0));
+    }
+
+    #[test]
+    fn whole_line_copy_pastes_above_the_cursor_line() {
+        let mut pane = EditorPane::from_state(&Value::Null);
+        pane.handle_event(&PaneEvent::NewSubTab, &mut Ctx::new());
+        pane.insert_text("one\ntwo");
+        press(&mut pane, KeyCode::Up, KeyModifiers::NONE);
+        press(&mut pane, KeyCode::Char('c'), KeyModifiers::CONTROL);
+        press(&mut pane, KeyCode::Char('v'), KeyModifiers::CONTROL);
+        assert_eq!(text_of(&pane), "one\none\ntwo");
+        press(&mut pane, KeyCode::Char('z'), KeyModifiers::CONTROL);
+        assert_eq!(text_of(&pane), "one\ntwo");
+        press(
+            &mut pane,
+            KeyCode::Char('z'),
+            KeyModifiers::ALT | KeyModifiers::SHIFT,
+        );
+        assert_eq!(text_of(&pane), "one\none\ntwo", "Alt+Shift+Z redoes");
+    }
+
+    #[test]
+    fn editor_commands_run_by_id() {
+        let mut pane = EditorPane::new();
+        let mut ctx = Ctx::new();
+        assert!(pane.run_command("editor.undo", &[], &mut ctx));
+        assert!(!pane.run_command("tab.next", &[], &mut ctx));
+        assert!(!pane.wants_esc());
+    }
+}

@@ -1,0 +1,27 @@
+[package]
+name = "robotou"
+version.workspace = true
+edition.workspace = true
+description = "A terminal workspace for coding, agents, SQL and office work"
+publish = false
+
+[[bin]]
+name = "robotou"
+path = "src/main.rs"
+
+[dependencies]
+robotou-core = { path = "../robotou-core" }
+robotou-editor = { path = "../robotou-editor" }
+robotou-files = { path = "../robotou-files" }
+robotou-term = { path = "../robotou-term" }
+nucleo-matcher.workspace = true
+ratatui.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-appender.workspace = true
+tracing-subscriber.workspace = true
+directories.workspace = true
+
+[dev-dependencies]
+insta.workspace = true

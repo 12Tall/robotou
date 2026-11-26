@@ -1,0 +1,410 @@
+//! The modal input layers on top of normal editing: the Esc menu, the command line with
+//! completion and history, the fuzzy command palette and the go-to-file popup.
+
+use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
+use nucleo_matcher::{Config, Matcher, Utf32Str};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use robotou_core::cmdline::parse_cmdline;
+use robotou_core::{CommandSpec, MenuItem};
+use std::path::PathBuf;
+
+use crate::app::App;
+
+/// Which input layer owns the keyboard.
+#[derive(Debug, Clone, Default)]
+pub enum Mode {
+    /// Keys go to the keymap and the focused pane.
+    #[default]
+    Normal,
+    /// The which-key menu is open.
+    Menu,
+    /// The command line is open.
+    CmdLine(CmdLineState),
+    /// The command palette is open.
+    Palette(PaletteState),
+    /// The go-to-file popup is open.
+    GotoFile(GotoState),
+}
+
+/// State of the go-to-file popup: the project files listed when it opened, and the filter.
+#[derive(Debug, Clone, Default)]
+pub struct GotoState {
+    /// What has been typed to filter the files.
+    pub query: String,
+    /// Highlighted row among the matches.
+    pub selected: usize,
+    /// Project files, relative to the files root.
+    pub files: Vec<PathBuf>,
+}
+
+impl GotoState {
+    /// A popup over `files` with no filter.
+    pub fn new(files: Vec<PathBuf>) -> Self {
+        GotoState {
+            files,
+            ..GotoState::default()
+        }
+    }
+
+    /// Indexes into `files` that match the query, best match first.
+    pub fn matches(&self) -> Vec<usize> {
+        goto_matches(&self.files, &self.query)
+    }
+}
+
+/// Fuzzy-matches `query` against the file paths. An empty query keeps every file in order.
+pub fn goto_matches(files: &[PathBuf], query: &str) -> Vec<usize> {
+    let query = query.trim();
+    if query.is_empty() {
+        return (0..files.len()).collect();
+    }
+    let mut matcher = Matcher::new(Config::DEFAULT);
+    let pattern = Pattern::parse(query, CaseMatching::Smart, Normalization::Smart);
+    let mut buf = Vec::new();
+    let mut scored: Vec<(u32, usize)> = files
+        .iter()
+        .enumerate()
+        .filter_map(|(i, file)| {
+            let text = file.to_string_lossy();
+            let hay = Utf32Str::new(&text, &mut buf);
+            pattern.score(hay, &mut matcher).map(|s| (s, i))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    scored.into_iter().map(|(_, i)| i).collect()
+}
+
+/// Text and cursor of the command line, plus completion and history browsing state.
+#[derive(Debug, Clone, Default)]
+pub struct CmdLineState {
+    /// Text after the leading slash, one entry per character.
+    pub text: Vec<char>,
+    /// Cursor as a character index into `text`.
+    pub cursor: usize,
+    /// Candidates of the last Tab, shown above the input line.
+    pub completions: Vec<String>,
+    /// Index of the candidate Tab last put in the line.
+    pub completion_idx: usize,
+    /// Position in the history while browsing with Up/Down.
+    pub history_pos: Option<usize>,
+    /// Text typed before browsing the history, restored on Down past the newest entry.
+    pub draft: Vec<char>,
+}
+
+impl CmdLineState {
+    /// The current line as a string, without the leading slash.
+    pub fn text(&self) -> String {
+        self.text.iter().collect()
+    }
+
+    fn set_text(&mut self, text: &str) {
+        self.text = text.chars().collect();
+        self.cursor = self.text.len();
+    }
+}
+
+/// State of the command palette.
+#[derive(Debug, Clone, Default)]
+pub struct PaletteState {
+    /// What has been typed to filter the commands.
+    pub query: String,
+    /// Highlighted row.
+    pub selected: usize,
+}
+
+/// The global entries of the Esc menu as `(keys, label)`. The keys are handled in
+/// [`App::menu_action`].
+pub const MENU_GLOBAL: &[(&str, &str)] = &[
+    ("/", "command line"),
+    ("f g t a", "panels: files git term agent"),
+    ("1-9", "focus pane"),
+    ("h j k l", "focus by direction"),
+    ("s v", "split down, right"),
+    ("e", "send Esc to pane"),
+    ("z", "zoom"),
+    ("w", "close pane"),
+    ("[ ]", "previous, next tab"),
+    ("?", "all keys"),
+    ("q", "quit"),
+];
+
+const HISTORY_MAX: usize = 100;
+
+fn has_ctrl_or_alt(key: &KeyEvent) -> bool {
+    key.modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+}
+
+impl App {
+    /// Entries of the focused pane's context group in the Esc menu.
+    pub fn menu_context(&self) -> Vec<MenuItem> {
+        self.panes
+            .get(&self.focused_id())
+            .map(|p| p.menu())
+            .unwrap_or_default()
+    }
+
+    /// The command a menu key runs, with its arguments. Context entries come first.
+    fn menu_action(&self, key: &KeyEvent) -> Option<(String, Vec<String>)> {
+        let KeyCode::Char(c) = key.code else {
+            return None;
+        };
+        if has_ctrl_or_alt(key) {
+            return None;
+        }
+        if let Some(item) = self
+            .menu_context()
+            .into_iter()
+            .find(|item| item.key == c.to_string())
+        {
+            return Some((item.command.0, Vec::new()));
+        }
+        let (id, args) = match c {
+            '/' => ("cmdline.open", Vec::new()),
+            'f' => ("panel.toggle_files", Vec::new()),
+            'g' => ("panel.toggle_git", Vec::new()),
+            't' => ("panel.toggle_terminal", Vec::new()),
+            'a' => ("panel.toggle_agent", Vec::new()),
+            '1'..='9' => ("pane.focus", vec![c.to_string()]),
+            'h' => ("focus.left", Vec::new()),
+            'j' => ("focus.down", Vec::new()),
+            'k' => ("focus.up", Vec::new()),
+            'l' => ("focus.right", Vec::new()),
+            's' => ("pane.split_down", Vec::new()),
+            'v' => ("pane.split_right", Vec::new()),
+            'e' => ("pane.send_esc", Vec::new()),
+            'z' => ("pane.zoom", Vec::new()),
+            'w' => ("pane.close", Vec::new()),
+            '[' => ("tab.prev", Vec::new()),
+            ']' => ("tab.next", Vec::new()),
+            '?' => ("keys.show", Vec::new()),
+            'q' => ("app.quit", Vec::new()),
+            _ => return None,
+        };
+        Some((id.to_string(), args))
+    }
+
+    /// A key in the menu runs its entry and closes the menu. Esc closes it. Any other key
+    /// closes the menu and is handled normally.
+    pub fn handle_menu_key(&mut self, key: KeyEvent) {
+        self.mode = Mode::Normal;
+        if key.code == KeyCode::Esc {
+            return;
+        }
+        match self.menu_action(&key) {
+            Some((id, args)) => self.run_command(&id, args),
+            None => self.handle_normal_key(key),
+        }
+    }
+
+    /// Completes a command name from the registered slash names.
+    fn completion_candidates(&self, text: &str) -> Vec<String> {
+        let prefix = text.trim_start_matches('/');
+        if prefix.contains(char::is_whitespace) {
+            return Vec::new();
+        }
+        let mut names: Vec<String> = self
+            .registry
+            .list()
+            .iter()
+            .filter_map(|spec| spec.slash.clone())
+            .filter(|name| name.starts_with(prefix))
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Keys in the command line: editing, Tab completion, history and Enter to run.
+    pub fn handle_cmdline_key(&mut self, key: KeyEvent) {
+        let mut st = match std::mem::take(&mut self.mode) {
+            Mode::CmdLine(state) => state,
+            other => {
+                self.mode = other;
+                return;
+            }
+        };
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let len = st.text.len();
+        let mut keep_completions = false;
+        match key.code {
+            KeyCode::Esc => return,
+            KeyCode::Enter => {
+                let line = st.text();
+                self.run_cmdline(&line);
+                return;
+            }
+            KeyCode::Tab => {
+                keep_completions = true;
+                if st.completions.is_empty() {
+                    st.completions = self.completion_candidates(&st.text());
+                    st.completion_idx = 0;
+                } else {
+                    st.completion_idx = (st.completion_idx + 1) % st.completions.len();
+                }
+                if let Some(name) = st.completions.get(st.completion_idx).cloned() {
+                    st.set_text(&name);
+                }
+            }
+            KeyCode::Up => {
+                if !self.history.is_empty() {
+                    let pos = match st.history_pos {
+                        None => {
+                            st.draft = st.text.clone();
+                            self.history.len() - 1
+                        }
+                        Some(p) => p.saturating_sub(1),
+                    };
+                    st.history_pos = Some(pos);
+                    st.set_text(&self.history[pos]);
+                }
+            }
+            KeyCode::Down => {
+                if let Some(p) = st.history_pos {
+                    if p + 1 < self.history.len() {
+                        st.history_pos = Some(p + 1);
+                        st.set_text(&self.history[p + 1]);
+                    } else {
+                        st.history_pos = None;
+                        st.text = st.draft.clone();
+                        st.cursor = st.text.len();
+                    }
+                }
+            }
+            KeyCode::Left => st.cursor = st.cursor.saturating_sub(1),
+            KeyCode::Right => st.cursor = (st.cursor + 1).min(len),
+            KeyCode::Home => st.cursor = 0,
+            KeyCode::End => st.cursor = len,
+            KeyCode::Backspace => {
+                if st.cursor > 0 {
+                    st.cursor -= 1;
+                    st.text.remove(st.cursor);
+                }
+            }
+            KeyCode::Delete => {
+                if st.cursor < len {
+                    st.text.remove(st.cursor);
+                }
+            }
+            KeyCode::Char('u') if ctrl => {
+                st.text.clear();
+                st.cursor = 0;
+            }
+            KeyCode::Char(c) if !ctrl && !has_ctrl_or_alt(&key) => {
+                st.text.insert(st.cursor, c);
+                st.cursor += 1;
+            }
+            _ => {}
+        }
+        if !keep_completions {
+            st.completions.clear();
+        }
+        self.mode = Mode::CmdLine(st);
+    }
+
+    /// Runs a command-line entry: records it in the history, then runs the slash command.
+    fn run_cmdline(&mut self, line: &str) {
+        self.mode = Mode::Normal;
+        if line.trim().is_empty() {
+            return;
+        }
+        if self.history.last().map(String::as_str) != Some(line) {
+            self.history.push(line.to_string());
+            if self.history.len() > HISTORY_MAX {
+                self.history.remove(0);
+            }
+        }
+        let Some((name, args)) = parse_cmdline(line) else {
+            return;
+        };
+        match self.registry.find_slash(&name).map(|s| s.id.0.clone()) {
+            Some(id) => self.run_command(&id, args),
+            None => self.notify(format!("unknown command: /{name}")),
+        }
+    }
+
+    /// The palette list for a query: fuzzy matches, best first.
+    pub fn palette_items(&self, query: &str) -> Vec<CommandSpec> {
+        self.registry.fuzzy(query).into_iter().cloned().collect()
+    }
+
+    /// Keys in the palette: type to filter, Up/Down to select, Enter to run, Esc to close.
+    pub fn handle_palette_key(&mut self, key: KeyEvent) {
+        let mut st = match std::mem::take(&mut self.mode) {
+            Mode::Palette(state) => state,
+            other => {
+                self.mode = other;
+                return;
+            }
+        };
+        let count = self.palette_items(&st.query).len();
+        match key.code {
+            KeyCode::Esc => return,
+            KeyCode::Enter => {
+                let chosen = self
+                    .palette_items(&st.query)
+                    .get(st.selected)
+                    .map(|spec| spec.id.0.clone());
+                if let Some(id) = chosen {
+                    self.run_command(&id, Vec::new());
+                }
+                return;
+            }
+            KeyCode::Up => st.selected = st.selected.saturating_sub(1),
+            KeyCode::Down => st.selected = (st.selected + 1).min(count.saturating_sub(1)),
+            KeyCode::Backspace => {
+                st.query.pop();
+                st.selected = 0;
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                st.query.clear();
+                st.selected = 0;
+            }
+            KeyCode::Char(c) if !has_ctrl_or_alt(&key) => {
+                st.query.push(c);
+                st.selected = 0;
+            }
+            _ => {}
+        }
+        self.mode = Mode::Palette(st);
+    }
+
+    /// Keys in the go-to-file popup: type to filter, Up/Down to select, Enter to open the
+    /// file, Esc to close.
+    pub fn handle_goto_key(&mut self, key: KeyEvent) {
+        let mut st = match std::mem::take(&mut self.mode) {
+            Mode::GotoFile(state) => state,
+            other => {
+                self.mode = other;
+                return;
+            }
+        };
+        let count = st.matches().len();
+        match key.code {
+            KeyCode::Esc => return,
+            KeyCode::Enter => {
+                let chosen = st.matches().get(st.selected).map(|&i| st.files[i].clone());
+                if let Some(rel) = chosen {
+                    let path = self.files_root().join(rel);
+                    self.open_file(path);
+                }
+                return;
+            }
+            KeyCode::Up => st.selected = st.selected.saturating_sub(1),
+            KeyCode::Down => st.selected = (st.selected + 1).min(count.saturating_sub(1)),
+            KeyCode::Backspace => {
+                st.query.pop();
+                st.selected = 0;
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                st.query.clear();
+                st.selected = 0;
+            }
+            KeyCode::Char(c) if !has_ctrl_or_alt(&key) => {
+                st.query.push(c);
+                st.selected = 0;
+            }
+            _ => {}
+        }
+        self.mode = Mode::GotoFile(st);
+    }
+}

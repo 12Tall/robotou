@@ -1,0 +1,593 @@
+//! App-level tests: rendered screens (snapshots) and key sequences. Nothing here touches the
+//! real data directory; `App::new_default` has persistence switched off.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use ratatui::backend::TestBackend;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::Terminal;
+use robotou_core::keymap::Keymap;
+use robotou_core::session::{load_session, save_session};
+
+use crate::app::{App, DockKind, Focus};
+use crate::modes::Mode;
+use crate::ui;
+
+static FIXTURE_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+/// A small project in a unique temp dir, removed when dropped. Its root folder is always
+/// called `project`, so screens show that name and nothing machine-specific.
+pub struct Fixture {
+    dir: PathBuf,
+}
+
+impl Fixture {
+    pub fn new() -> Fixture {
+        let n = FIXTURE_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("robotou-fixture-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("project");
+        std::fs::create_dir_all(root.join("src")).expect("fixture dirs");
+        std::fs::create_dir_all(root.join("target")).expect("fixture dirs");
+        std::fs::write(root.join("README.md"), "# project\n").expect("fixture file");
+        std::fs::write(root.join("src").join("main.rs"), "fn main() {}\n").expect("fixture file");
+        std::fs::write(root.join(".gitignore"), "target/\n").expect("fixture file");
+        std::fs::write(root.join("target").join("debug.txt"), "").expect("fixture file");
+        Fixture { dir }
+    }
+
+    /// The project root (`<temp>/project`).
+    pub fn root(&self) -> PathBuf {
+        self.dir.join("project")
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// A unique file under the temp dir with `text` in it, removed when dropped.
+struct TempFile {
+    dir: PathBuf,
+    path: PathBuf,
+}
+
+impl TempFile {
+    fn new(name: &str, text: &str) -> TempFile {
+        let n = FIXTURE_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("robotou-open-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join(name);
+        std::fs::write(&path, text).expect("temp file");
+        TempFile { dir, path }
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn press(app: &mut App, code: KeyCode, mods: KeyModifiers) {
+    app.handle_key(KeyEvent::new(code, mods));
+}
+
+fn type_text(app: &mut App, text: &str) {
+    for c in text.chars() {
+        press(app, KeyCode::Char(c), KeyModifiers::NONE);
+    }
+}
+
+/// Renders the app into a 100x30 test buffer and returns its text.
+fn screen(app: &mut App) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("test backend");
+    terminal.draw(|frame| ui::render(frame, app)).expect("draw");
+    format!("{}", terminal.backend())
+}
+
+/// The transient status message, if one is showing.
+fn status_text(app: &App) -> Option<&str> {
+    app.status.as_ref().map(|(m, _)| m.as_str())
+}
+
+#[test]
+fn open_edit_save_from_the_command_line() {
+    let file = TempFile::new("notes.txt", "hello\n");
+    let mut app = App::new_default();
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+    type_text(&mut app, &format!("open {}", file.path.display()));
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(active_name(&app), "code");
+    assert!(matches!(app.focus, Focus::Center));
+    assert!(screen(&mut app).contains("notes.txt"));
+
+    press(&mut app, KeyCode::Char('X'), KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+
+    assert_eq!(
+        status_text(&app).map(|s| s.starts_with("saved ")),
+        Some(true)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&file.path).unwrap(),
+        "Xhello\n",
+        "the typed char is on disk after Ctrl+S"
+    );
+}
+
+#[test]
+fn open_same_file_again_switches_to_its_sub_tab() {
+    let file = TempFile::new("a.txt", "a\n");
+    let mut app = App::new_default();
+    let path = file.path.to_string_lossy().into_owned();
+    app.execute("editor.open", vec![path.clone()]).unwrap();
+    app.execute("subtab.new", Vec::new()).unwrap();
+    app.execute("editor.open", vec![path]).unwrap();
+    assert!(screen(&mut app).contains("a.txt"));
+    press(&mut app, KeyCode::Char('Q'), KeyModifiers::NONE);
+    assert_eq!(
+        std::fs::read_to_string(&file.path).unwrap(),
+        "a\n",
+        "not saved yet; the file was not opened twice"
+    );
+}
+
+#[test]
+fn bad_files_are_refused_with_a_message() {
+    let file = TempFile::new("bin.dat", "");
+    std::fs::write(&file.path, [0xffu8, 0xfe, 0x00]).unwrap();
+    let mut app = App::new_default();
+    app.execute(
+        "editor.open",
+        vec![file.path.to_string_lossy().into_owned()],
+    )
+    .unwrap();
+    assert_eq!(
+        status_text(&app),
+        Some("cannot open bin.dat: not UTF-8 text")
+    );
+    assert!(
+        screen(&mut app).contains("Welcome to robotou"),
+        "nothing was opened"
+    );
+}
+
+#[test]
+fn goto_file_filters_and_opens_the_match() {
+    let fixture = Fixture::new();
+    let mut app = App::new_with_root(&fixture.root());
+    app.execute("goto.file", Vec::new()).unwrap();
+    assert!(matches!(app.mode, Mode::GotoFile(_)));
+    type_text(&mut app, "main");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(matches!(app.mode, Mode::Normal));
+    assert_eq!(active_name(&app), "code");
+    assert!(screen(&mut app).contains("main.rs"));
+}
+
+#[test]
+fn goto_file_popup_renders_matches() {
+    let fixture = Fixture::new();
+    let mut app = App::new_with_root(&fixture.root());
+    app.execute("goto.file", Vec::new()).unwrap();
+    type_text(&mut app, "read");
+    let text = screen(&mut app);
+    assert!(text.contains("Go to file"));
+    assert!(text.contains("README.md"));
+    assert!(!text.contains("target"), "ignored paths are not listed");
+}
+
+#[test]
+fn paste_inserts_into_the_focused_editor() {
+    let mut app = App::new_default();
+    app.execute("subtab.new", Vec::new()).unwrap();
+    app.handle_paste("pasted line");
+    assert!(screen(&mut app).contains("pasted line"));
+}
+
+#[test]
+fn quit_with_unsaved_files_asks_once_more() {
+    let file = TempFile::new("unsaved.txt", "x\n");
+    let mut app = App::new_default();
+    app.execute(
+        "editor.open",
+        vec![file.path.to_string_lossy().into_owned()],
+    )
+    .unwrap();
+    press(&mut app, KeyCode::Char('!'), KeyModifiers::NONE);
+
+    press(&mut app, KeyCode::Char('q'), KeyModifiers::CONTROL);
+    assert!(!app.quit);
+    assert_eq!(
+        status_text(&app),
+        Some("unsaved files: unsaved.txt — Ctrl+Q again to quit")
+    );
+    press(&mut app, KeyCode::Char('q'), KeyModifiers::CONTROL);
+    assert!(app.quit);
+}
+
+#[test]
+fn editor_sub_tabs_switch_and_close_with_confirmation() {
+    let file = TempFile::new("one.txt", "1\n");
+    let mut app = App::new_default();
+    app.execute(
+        "editor.open",
+        vec![file.path.to_string_lossy().into_owned()],
+    )
+    .unwrap();
+    app.execute("subtab.new", Vec::new()).unwrap();
+    assert!(screen(&mut app).contains("untitled"));
+    press(&mut app, KeyCode::Left, KeyModifiers::ALT);
+    assert!(
+        screen(&mut app).contains("one.txt"),
+        "Alt+Left goes back to the file"
+    );
+    app.execute("subtab.close", Vec::new()).unwrap();
+    assert_eq!(
+        status_text(&app),
+        None,
+        "a clean buffer closes without a prompt"
+    );
+    assert!(screen(&mut app).contains("untitled"));
+}
+
+#[test]
+fn default_app_shows_fixture_tree_without_machine_paths() {
+    let mut app = App::new_default();
+    let text = screen(&mut app);
+    assert!(text.contains("project"));
+    assert!(!text.contains("/tmp"));
+    assert!(!text.contains("robotou-fixture"));
+}
+
+fn active_name(app: &App) -> &str {
+    &app.ws.active_tab().name
+}
+
+#[test]
+fn default_screen() {
+    let mut app = App::new_default();
+    insta::assert_snapshot!(screen(&mut app));
+}
+
+#[test]
+fn menu_open_screen() {
+    let mut app = App::new_default();
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    insta::assert_snapshot!(screen(&mut app));
+}
+
+#[test]
+fn command_line_after_tab_completion_screen() {
+    let mut app = App::new_default();
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+    type_text(&mut app, "spl");
+    press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+    insta::assert_snapshot!(screen(&mut app));
+}
+
+#[test]
+fn alt_page_down_skips_hidden_office_when_wrapping() {
+    let mut app = App::new_default();
+    for _ in 0..3 {
+        press(&mut app, KeyCode::PageDown, KeyModifiers::ALT);
+    }
+    assert_eq!(active_name(&app), "settings");
+    press(&mut app, KeyCode::PageDown, KeyModifiers::ALT);
+    assert_eq!(
+        active_name(&app),
+        "code",
+        "settings -> office is hidden, so wrap to code"
+    );
+    press(&mut app, KeyCode::PageDown, KeyModifiers::ALT);
+    assert_eq!(active_name(&app), "sql");
+    press(&mut app, KeyCode::PageUp, KeyModifiers::ALT);
+    assert_eq!(active_name(&app), "code");
+    press(&mut app, KeyCode::PageUp, KeyModifiers::ALT);
+    assert_eq!(active_name(&app), "settings", "prev from code skips office");
+}
+
+#[test]
+fn esc_then_slash_opens_command_line() {
+    let mut app = App::new_default();
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(matches!(app.mode, Mode::Menu));
+    press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+    assert!(matches!(app.mode, Mode::CmdLine(_)));
+}
+
+#[test]
+fn vsplit_command_adds_and_focuses_center_pane() {
+    let mut app = App::new_default();
+    let before = app.ws.active_tab().focus;
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+    type_text(&mut app, "vsplit");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+
+    let tab = app.ws.active_tab();
+    assert_eq!(tab.layout.pane_ids().len(), 2);
+    assert_ne!(tab.focus, before);
+    assert!(tab.layout.contains(tab.focus));
+    assert_eq!(app.focus, Focus::Center);
+    assert!(matches!(app.mode, Mode::Normal));
+}
+
+#[test]
+fn ctrl_f4_closes_center_pane() {
+    let mut app = App::new_default();
+    app.execute("pane.split_right", Vec::new()).unwrap();
+    assert_eq!(app.ws.active_tab().layout.pane_ids().len(), 2);
+    press(&mut app, KeyCode::F(4), KeyModifiers::CONTROL);
+    assert_eq!(app.ws.active_tab().layout.pane_ids().len(), 1);
+}
+
+#[test]
+fn closing_the_last_center_pane_is_refused() {
+    let mut app = App::new_default();
+    press(&mut app, KeyCode::F(4), KeyModifiers::CONTROL);
+    assert_eq!(app.ws.active_tab().layout.pane_ids().len(), 1);
+    assert_eq!(
+        app.status.as_ref().map(|(m, _)| m.as_str()),
+        Some("cannot close the last pane")
+    );
+}
+
+#[test]
+fn alt_f12_focuses_then_hides_then_shows_terminal() {
+    let mut app = App::new_default();
+    press(&mut app, KeyCode::F(12), KeyModifiers::ALT);
+    assert_eq!(app.focus, Focus::Dock(DockKind::Terminal));
+    assert!(app.ws.active_tab().docks.terminal);
+
+    press(&mut app, KeyCode::F(12), KeyModifiers::ALT);
+    assert!(!app.ws.active_tab().docks.terminal);
+    assert_eq!(app.focus, Focus::Center);
+
+    press(&mut app, KeyCode::F(12), KeyModifiers::ALT);
+    assert!(app.ws.active_tab().docks.terminal);
+    assert_eq!(app.focus, Focus::Dock(DockKind::Terminal));
+}
+
+#[test]
+fn alt_2_focuses_git() {
+    let mut app = App::new_default();
+    press(&mut app, KeyCode::Char('2'), KeyModifiers::ALT);
+    assert_eq!(app.focus, Focus::Dock(DockKind::Git));
+}
+
+#[test]
+fn focus_right_from_files_goes_to_center_pane() {
+    let mut app = App::new_default();
+    press(&mut app, KeyCode::Char('1'), KeyModifiers::ALT);
+    assert_eq!(app.focus, Focus::Dock(DockKind::Files));
+    let center = app.ws.active_tab().focus;
+    press(
+        &mut app,
+        KeyCode::Right,
+        KeyModifiers::ALT | KeyModifiers::SHIFT,
+    );
+    assert_eq!(app.focus, Focus::Center);
+    assert_eq!(app.ws.active_tab().focus, center);
+}
+
+#[test]
+fn panel_visibility_is_per_tab() {
+    let mut app = App::new_default();
+    app.execute("tab.next", Vec::new()).unwrap();
+    assert!(!app.ws.active_tab().docks.files);
+    app.execute("tab.prev", Vec::new()).unwrap();
+    assert!(app.ws.active_tab().docks.files);
+}
+
+#[test]
+fn palette_opens_with_ctrl_shift_a_and_runs_a_command() {
+    let mut app = App::new_default();
+    press(
+        &mut app,
+        KeyCode::Char('a'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    );
+    assert!(matches!(app.mode, Mode::Palette(_)));
+    type_text(&mut app, "split_right");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(matches!(app.mode, Mode::Normal));
+    assert_eq!(app.ws.active_tab().layout.pane_ids().len(), 2);
+}
+
+#[test]
+fn unknown_command_line_entry_reports_status() {
+    let mut app = App::new_default();
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+    type_text(&mut app, "nope");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(
+        app.status.as_ref().map(|(m, _)| m.as_str()),
+        Some("unknown command: /nope")
+    );
+}
+
+#[test]
+fn session_round_trip_rebuilds_tabs_layouts_and_docks() {
+    let mut app = App::new_default();
+    app.execute("pane.split_right", Vec::new()).unwrap();
+    app.ws.tabs[0].docks.agent = false;
+    app.execute("tab.next", Vec::new()).unwrap();
+
+    let dir = std::env::temp_dir().join(format!("robotou-app-test-{}", std::process::id()));
+    let path = dir.join("roundtrip.json");
+    save_session(&path, &app.capture()).expect("save");
+    let loaded = load_session(&path).expect("load");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let back = App::from_session(loaded, "roundtrip", Keymap::defaults());
+    assert_eq!(back.ws.tabs.len(), app.ws.tabs.len());
+    for (a, b) in app.ws.tabs.iter().zip(&back.ws.tabs) {
+        assert_eq!(a.name, b.name);
+        assert_eq!(a.layout, b.layout);
+        assert_eq!(a.docks, b.docks);
+        assert_eq!(a.hidden, b.hidden);
+    }
+    assert_eq!(back.ws.active_tab().name, "sql");
+    assert!(!back.ws.tabs[0].docks.agent);
+    assert_eq!(back.docks, app.docks, "dock ids survive the round trip");
+    assert_eq!(back.panes.len(), app.panes.len());
+}
+
+#[test]
+fn editor_with_small_file_screen() {
+    let file = TempFile::new("hello.rs", "fn main() {\n    println!(\"hi\");\n}\n");
+    let mut app = App::new_default();
+    app.execute(
+        "editor.open",
+        vec![file.path.to_string_lossy().into_owned()],
+    )
+    .unwrap();
+    press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    press(&mut app, KeyCode::End, KeyModifiers::NONE);
+    insta::assert_snapshot!(screen(&mut app));
+}
+
+#[test]
+fn session_restores_open_file_with_its_cursor() {
+    let file = TempFile::new("saved.txt", "alpha\nbeta\n");
+    let mut app = App::new_default();
+    app.execute(
+        "editor.open",
+        vec![file.path.to_string_lossy().into_owned()],
+    )
+    .unwrap();
+    press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    press(&mut app, KeyCode::End, KeyModifiers::NONE);
+    let mut back = App::from_session(app.capture(), "roundtrip", Keymap::defaults());
+    let text = screen(&mut back);
+    assert!(text.contains("saved.txt"));
+    assert!(text.contains("Ln 2, Col 5"), "cursor position comes back");
+}
+
+#[test]
+fn run_in_terminal_shows_the_dock_and_types_the_command() {
+    let mut app = App::new_default();
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+    type_text(&mut app, "run echo hi");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(app.focus, Focus::Dock(DockKind::Terminal));
+    assert!(
+        app.ws.active_tab().docks.terminal,
+        "/run shows the terminal"
+    );
+    let text = screen(&mut app);
+    assert!(text.contains("shell 1"), "the first shell was started");
+    assert!(text.contains("echo hi"), "the command was typed into it");
+}
+
+#[test]
+fn terminal_commands_reach_the_dock_while_it_is_hidden() {
+    let mut app = App::new_default();
+    press(&mut app, KeyCode::F(12), KeyModifiers::ALT);
+    press(&mut app, KeyCode::F(12), KeyModifiers::ALT);
+    assert!(!app.ws.active_tab().docks.terminal, "the dock is hidden");
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+    type_text(&mut app, "new build");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(
+        !app.ws.active_tab().docks.terminal,
+        "/new leaves the dock hidden"
+    );
+    assert!(status_text(&app).is_none(), "no unknown-command message");
+
+    press(&mut app, KeyCode::F(12), KeyModifiers::ALT);
+    assert!(
+        screen(&mut app).contains(" 1 build"),
+        "the new session is there"
+    );
+}
+
+#[test]
+fn paste_goes_to_the_focused_terminal() {
+    let mut app = App::new_default();
+    press(&mut app, KeyCode::F(12), KeyModifiers::ALT);
+    app.handle_paste("pasted text");
+    assert!(screen(&mut app).contains("pasted text"));
+}
+
+#[test]
+fn esc_then_e_sends_esc_to_the_focused_pane() {
+    let mut app = App::new_default();
+    press(&mut app, KeyCode::F(12), KeyModifiers::ALT);
+    press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+    type_text(&mut app, "run echo before");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(matches!(app.mode, Mode::Menu));
+    press(&mut app, KeyCode::Char('e'), KeyModifiers::NONE);
+    assert!(matches!(app.mode, Mode::Normal), "the menu closed");
+    assert!(status_text(&app).is_none());
+}
+
+#[test]
+fn menu_context_keys_do_not_shadow_global_keys() {
+    let global = [
+        "/", "f", "g", "t", "a", "1", "h", "j", "k", "l", "s", "v", "e", "z", "w", "[", "]", "?",
+        "q",
+    ];
+    use robotou_core::Pane;
+    let editor = robotou_editor::EditorPane::new();
+    let terminal = robotou_term::TerminalPane::new_detached();
+    for item in editor.menu().into_iter().chain(terminal.menu()) {
+        assert!(
+            !global.contains(&item.key.as_str()),
+            "context key {} shadows a global key",
+            item.key
+        );
+        assert!(
+            item.key.len() == 1 && "bcdimruxy".contains(&item.key),
+            "key {}",
+            item.key
+        );
+    }
+}
+
+#[test]
+fn editor_menu_save_is_b() {
+    let file = TempFile::new("menu.txt", "one\n");
+    let mut app = App::new_default();
+    app.execute(
+        "editor.open",
+        vec![file.path.to_string_lossy().into_owned()],
+    )
+    .unwrap();
+    press(&mut app, KeyCode::Char('X'), KeyModifiers::NONE);
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('b'), KeyModifiers::NONE);
+    assert_eq!(std::fs::read_to_string(&file.path).unwrap(), "Xone\n");
+}
+
+#[test]
+fn terminal_menu_r_prefills_the_rename_command_line() {
+    let mut app = App::new_default();
+    app.execute("term.new", vec!["first".into()]).unwrap();
+    press(&mut app, KeyCode::F(12), KeyModifiers::ALT);
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('r'), KeyModifiers::NONE);
+    match &app.mode {
+        Mode::CmdLine(state) => assert_eq!(state.text(), "rename "),
+        other => panic!("expected the command line, got {other:?}"),
+    }
+    type_text(&mut app, "logs");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(status_text(&app).is_none());
+    assert!(
+        screen(&mut app).contains(" 1 logs"),
+        "the sub-tab was renamed"
+    );
+}

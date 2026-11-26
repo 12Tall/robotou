@@ -1,0 +1,302 @@
+//! Workspace state: tabs (each with its own split tree and dock visibility) and dock sizes.
+
+use serde::{Deserialize, Serialize};
+
+use crate::layout::Layout;
+use crate::pane::PaneId;
+
+/// Which docked panels a tab shows. Visibility is per tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DockVisibility {
+    /// Project file tree (left, top).
+    pub files: bool,
+    /// Git panel (left, under files).
+    pub git: bool,
+    /// Terminal (bottom of the centre column).
+    pub terminal: bool,
+    /// Agent (right).
+    pub agent: bool,
+}
+
+impl Default for DockVisibility {
+    fn default() -> Self {
+        DockVisibility {
+            files: true,
+            git: true,
+            terminal: true,
+            agent: true,
+        }
+    }
+}
+
+/// One workspace tab: a name, a centre split tree and the docks it shows.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Tab {
+    /// Name shown in the tab bar and used by `/tab`.
+    pub name: String,
+    /// Hidden tabs are skipped by tab switching and numbering.
+    #[serde(default)]
+    pub hidden: bool,
+    /// Centre split tree.
+    pub layout: Layout,
+    /// Focused pane; always a leaf of `layout`.
+    pub focus: PaneId,
+    /// Docks shown on this tab.
+    #[serde(default)]
+    pub docks: DockVisibility,
+}
+
+impl Tab {
+    /// A visible tab with a single pane, which is focused.
+    pub fn new(name: &str, pane: PaneId) -> Self {
+        Tab {
+            name: name.to_string(),
+            hidden: false,
+            layout: Layout::leaf(pane),
+            focus: pane,
+            docks: DockVisibility::default(),
+        }
+    }
+}
+
+/// Sizes of the dock panels, shared by all tabs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DockSizes {
+    /// Width of the left column (files and git).
+    pub left_width: u16,
+    /// Width of the agent dock on the right.
+    pub right_width: u16,
+    /// Height of the terminal dock at the bottom of the centre column.
+    pub bottom_height: u16,
+}
+
+impl Default for DockSizes {
+    fn default() -> Self {
+        DockSizes {
+            left_width: 28,
+            right_width: 40,
+            bottom_height: 12,
+        }
+    }
+}
+
+/// The whole workspace: tabs, the active tab index, dock sizes and the pane id counter.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Workspace {
+    /// All tabs, hidden ones included.
+    pub tabs: Vec<Tab>,
+    /// Index into `tabs` of the active tab.
+    pub active: usize,
+    /// Dock sizes.
+    pub docks: DockSizes,
+    /// Next value handed out by [`Workspace::alloc_pane_id`].
+    pub next_pane: u64,
+}
+
+impl Workspace {
+    /// Builds a workspace from tabs. Active is the first tab; an empty list gives the
+    /// default tabs. The pane id counter starts above the largest id in use.
+    pub fn new(tabs: Vec<Tab>) -> Self {
+        if tabs.is_empty() {
+            return Workspace::default_tabs();
+        }
+        let max = tabs
+            .iter()
+            .flat_map(|t| t.layout.pane_ids())
+            .map(|p| p.0)
+            .max()
+            .unwrap_or(0);
+        Workspace {
+            tabs,
+            active: 0,
+            docks: DockSizes::default(),
+            next_pane: max + 1,
+        }
+    }
+
+    /// The default tabs: code, sql, web, settings, and office (hidden). Each holds one pane
+    /// with a fresh id; the caller maps ids to pane kinds.
+    pub fn default_tabs() -> Self {
+        let mut ws = Workspace {
+            tabs: Vec::new(),
+            active: 0,
+            docks: DockSizes::default(),
+            next_pane: 1,
+        };
+        for name in ["code", "sql", "web", "settings", "office"] {
+            let pane = ws.alloc_pane_id();
+            let mut tab = Tab::new(name, pane);
+            tab.hidden = name == "office";
+            ws.tabs.push(tab);
+        }
+        ws
+    }
+
+    /// Returns a fresh pane id.
+    pub fn alloc_pane_id(&mut self) -> PaneId {
+        let id = PaneId(self.next_pane);
+        self.next_pane += 1;
+        id
+    }
+
+    /// The active tab.
+    pub fn active_tab(&self) -> &Tab {
+        &self.tabs[self.active]
+    }
+
+    /// The active tab, mutably.
+    pub fn active_tab_mut(&mut self) -> &mut Tab {
+        &mut self.tabs[self.active]
+    }
+
+    /// Indices of the tabs that are not hidden, in order.
+    pub fn visible_indices(&self) -> Vec<usize> {
+        self.tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| !t.hidden)
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// The number shown for tab `index` in the tab bar (1-based, hidden tabs skipped), or
+    /// `None` if the tab is hidden or missing.
+    pub fn tab_number(&self, index: usize) -> Option<usize> {
+        self.visible_indices()
+            .iter()
+            .position(|&i| i == index)
+            .map(|p| p + 1)
+    }
+
+    /// Activates the next visible tab, wrapping around. Returns true if the active tab changed.
+    pub fn next_tab(&mut self) -> bool {
+        let vis = self.visible_indices();
+        let target = vis
+            .iter()
+            .copied()
+            .find(|&i| i > self.active)
+            .or_else(|| vis.first().copied());
+        self.activate(target)
+    }
+
+    /// Activates the previous visible tab, wrapping around. Returns true if the active tab changed.
+    pub fn prev_tab(&mut self) -> bool {
+        let vis = self.visible_indices();
+        let target = vis
+            .iter()
+            .rev()
+            .copied()
+            .find(|&i| i < self.active)
+            .or_else(|| vis.last().copied());
+        self.activate(target)
+    }
+
+    fn activate(&mut self, target: Option<usize>) -> bool {
+        match target {
+            Some(i) if i != self.active => {
+                self.active = i;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Activates the tab with this name (case-insensitive). A hidden tab is shown first.
+    /// Returns false if no tab has that name.
+    pub fn select_tab_named(&mut self, name: &str) -> bool {
+        match self
+            .tabs
+            .iter()
+            .position(|t| t.name.eq_ignore_ascii_case(name))
+        {
+            Some(i) => {
+                self.tabs[i].hidden = false;
+                self.active = i;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Every pane id that appears in any tab, in tab order.
+    pub fn pane_ids(&self) -> Vec<PaneId> {
+        self.tabs.iter().flat_map(|t| t.layout.pane_ids()).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_tabs_have_spec_names_and_hidden_office() {
+        let ws = Workspace::default_tabs();
+        let names: Vec<&str> = ws.tabs.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["code", "sql", "web", "settings", "office"]);
+        assert!(ws.tabs[4].hidden);
+        assert_eq!(ws.active, 0);
+        assert_eq!(ws.pane_ids().len(), 5);
+    }
+
+    #[test]
+    fn next_and_prev_skip_hidden_tabs_and_wrap() {
+        let mut ws = Workspace::default_tabs();
+        assert_eq!(ws.active_tab().name, "code");
+        assert!(ws.next_tab());
+        assert_eq!(ws.active_tab().name, "sql");
+        assert!(ws.next_tab());
+        assert!(ws.next_tab());
+        assert_eq!(ws.active_tab().name, "settings");
+        // office is hidden, so next wraps to code.
+        assert!(ws.next_tab());
+        assert_eq!(ws.active_tab().name, "code");
+        // prev from code skips hidden office and lands on settings.
+        assert!(ws.prev_tab());
+        assert_eq!(ws.active_tab().name, "settings");
+    }
+
+    #[test]
+    fn numbering_skips_hidden_tabs() {
+        let mut ws = Workspace::default_tabs();
+        assert_eq!(ws.tab_number(0), Some(1));
+        assert_eq!(ws.tab_number(3), Some(4));
+        assert_eq!(ws.tab_number(4), None);
+        ws.tabs[4].hidden = false;
+        assert_eq!(ws.tab_number(4), Some(5));
+    }
+
+    #[test]
+    fn single_visible_tab_does_not_change() {
+        let mut ws = Workspace::new(vec![Tab::new("only", PaneId(1))]);
+        assert!(!ws.next_tab());
+        assert!(!ws.prev_tab());
+    }
+
+    #[test]
+    fn select_by_name_unhides_and_activates() {
+        let mut ws = Workspace::default_tabs();
+        assert!(ws.select_tab_named("OFFICE"));
+        assert_eq!(ws.active_tab().name, "office");
+        assert!(!ws.active_tab().hidden);
+        assert!(!ws.select_tab_named("nope"));
+    }
+
+    #[test]
+    fn alloc_ids_are_unique_and_above_existing() {
+        let mut ws = Workspace::new(vec![Tab::new("a", PaneId(7))]);
+        let first = ws.alloc_pane_id();
+        let second = ws.alloc_pane_id();
+        assert_eq!(first, PaneId(8));
+        assert_eq!(second, PaneId(9));
+    }
+
+    #[test]
+    fn docks_are_per_tab() {
+        let mut ws = Workspace::default_tabs();
+        ws.tabs[1].docks.terminal = false;
+        assert!(ws.tabs[0].docks.terminal);
+        assert!(!ws.tabs[1].docks.terminal);
+    }
+}
