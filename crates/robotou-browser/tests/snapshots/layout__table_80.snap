@@ -1,0 +1,15 @@
+---
+source: crates/robotou-browser/tests/layout.rs
+expression: "page(\"table.html\", 80).plain_text()"
+---
+Before the table.
+
+Quarterly figures
+Name                                                               │ Qty │ Price
+───────────────────────────────────────────────────────────────────┼─────┼──────
+Apple                                                              │ 3   │ 1.20
+Crème brûlée                                                       │ 12  │ 4.50
+A much longer product description that will need to wrap inside    │ 1   │ 10.00
+its column                                                         │     │
+
+After the table.

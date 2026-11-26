@@ -7,6 +7,7 @@ mod problems;
 mod usages;
 
 use robotou_agent::AgentPane;
+use robotou_browser::BrowserPane;
 use robotou_core::PaneKind;
 use robotou_editor::EditorPane;
 use robotou_files::FilesPane;
@@ -26,6 +27,7 @@ pub fn make_pane(kind: &PaneKind, state: &Value) -> Box<dyn robotou_core::Pane> 
         PaneKind::Git => return Box::new(GitPane::from_state(state)),
         PaneKind::Terminal => return Box::new(TerminalPane::from_state(state)),
         PaneKind::Agent => return Box::new(AgentPane::from_state(state)),
+        PaneKind::Browser => return Box::new(BrowserPane::from_state(state)),
         PaneKind::Problems => return Box::new(ProblemsPane::from_state(state)),
         PaneKind::Usages => return Box::new(UsagesPane::from_state(state)),
         PaneKind::Placeholder(name) if name == "keys" => ("keys".into(), saved_lines(state)),

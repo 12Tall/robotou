@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>  The   Rust   Book &mdash; an article </title>
+  <style>body { color: red; }</style>
+  <script>var secret = "should not show";</script>
+</head>
+<body>
+  <nav aria-label="main"><a href="/">Home</a> | <a href="/docs/">Docs</a></nav>
+  <main>
+    <article>
+      <h1>Ownership in   Rust</h1>
+      <p>Rust   uses <strong>ownership</strong> to manage memory. Each value has a single owner, and
+      the value is dropped when the owner goes out of scope. See <a href="/docs/ownership.html">the chapter on ownership</a> for details.</p>
+      <p>Borrowing is <em>read-only</em> by default; <code>&amp;T</code> is a shared borrow.</p>
+      <h2 id="section-2">Lists</h2>
+      <ul>
+        <li>Stack values are <b>copied</b>.
+          <ul>
+            <li>Nested item with a longer text that will need to wrap across the line at eighty columns wide.</li>
+          </ul>
+        </li>
+        <li>Heap values are moved.</li>
+      </ul>
+      <ol start="3">
+        <li>Third step</li>
+        <li>Fourth <a href="https://example.org/q?a=1&amp;b=2">step link</a></li>
+      </ol>
+      <blockquote><p>Memory safety without a garbage collector.</p><p>Second quoted paragraph.</p></blockquote>
+      <h3>Code</h3>
+      <pre>fn main() {
+    let s = String::from("hi");   // owned
+    println!("{}", s);
+}</pre>
+      <p>Logo: <img src="logo.png" alt="Rust logo"> and a decorative <img src="x.png" alt="">. Linked image: <a href="/big"><img src="big.png"></a>.</p>
+      <hr>
+      <dl><dt>Term</dt><dd>Definition text that is indented.</dd></dl>
+      <p hidden>Hidden paragraph.</p>
+      <div aria-hidden="true">Aria hidden text.</div>
+      <p>Visible <span style="display: none">invisible span</span> end. <a href="#section-2">jump</a> <a href="javascript:void(0)">script link</a> <a name="top">top anchor</a></p>
+      <noscript>No script text.</noscript>
+    </article>
+  </main>
+  <footer><p>Footer line</p></footer>
+</body>
+</html>

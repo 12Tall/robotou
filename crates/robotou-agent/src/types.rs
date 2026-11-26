@@ -64,6 +64,8 @@ pub enum Risk {
     ReadOnly,
     Write,
     Exec,
+    /// Sends requests to the web (search, page reads): needs approval like the others.
+    Network,
 }
 
 /// A tool the model may call.

@@ -1381,3 +1381,68 @@ fn the_action_log_is_saved_with_the_chat() {
     assert_eq!(back.chats()[0].log, pane.chats()[0].log);
     assert_eq!(back.chats()[0].log[0].tool, "list_dir");
 }
+
+#[test]
+fn web_calls_wait_for_approval_and_the_card_names_the_query() {
+    let fake = Fake::new();
+    fake.push(tool_turn(vec![(
+        "t1",
+        "web_search",
+        json!({"query": "rust tui"}),
+    )]));
+    fake.push(Reply::text(&["ok, I will not search"]));
+    let mut pane = fake_pane(&fake);
+    send(&mut pane, "search");
+    let requests = collect_until(&mut pane, "the card", |p| p.chats()[0].awaiting().is_some());
+    assert!(
+        !requests
+            .iter()
+            .any(|r| matches!(r, Request::AgentTool { .. })),
+        "nothing runs before approval"
+    );
+    let shown = screen(&mut pane, 60, 14);
+    assert!(shown.contains("web_search: rust tui"), "{shown}");
+    let ctx = press(&mut pane, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(ctx.is_empty(), "Esc rejects the card");
+    wait_idle(&mut pane);
+    let results = results_of(&fake.requests()[1].messages[2]);
+    assert_eq!(
+        results,
+        vec![("t1".into(), "the user rejected this call".into(), true)]
+    );
+}
+
+#[test]
+fn approve_all_lets_later_read_page_calls_skip_the_card() {
+    let fake = Fake::new();
+    fake.push(tool_turn(vec![(
+        "t1",
+        "read_page",
+        json!({"url": "https://a.test/one"}),
+    )]));
+    fake.push(tool_turn(vec![(
+        "t2",
+        "read_page",
+        json!({"url": "https://a.test/two"}),
+    )]));
+    fake.push(Reply::text(&["done"]));
+    let mut pane = fake_pane(&fake);
+    send(&mut pane, "two pages");
+    collect_until(&mut pane, "card", |p| p.chats()[0].awaiting().is_some());
+    let mut ctx = press(&mut pane, KeyCode::Char('a'), KeyModifiers::NONE);
+    let mut served = Vec::new();
+    let mut answer_with = |name: &str, input: &Value| {
+        served.push(format!("{name} {}", input["url"]));
+        (true, "page".to_string())
+    };
+    serve(&mut pane, ctx.take_requests(), &mut answer_with);
+    serve_tools(&mut pane, &mut answer_with);
+    assert_eq!(
+        served,
+        [
+            r#"read_page "https://a.test/one""#,
+            r#"read_page "https://a.test/two""#
+        ]
+    );
+    assert!(pane.chats()[0].approve_all.contains("read_page"));
+}

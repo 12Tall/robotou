@@ -20,7 +20,7 @@ use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Constraint, Layout, Rect};
-use robotou_core::{Ctx, Handled, MenuItem, Pane, PaneEvent, PaneKind};
+use robotou_core::{find_url_at, Ctx, Handled, MenuItem, Pane, PaneEvent, PaneKind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use vt100::MouseProtocolMode;
@@ -321,7 +321,7 @@ impl TerminalPane {
     /// Mouse on the pane. Row 0 is the sub-tab strip. In the body, the wheel scrolls the
     /// scrollback unless the program asked for mouse reporting, in which case every event the
     /// program wants is sent to it as an SGR sequence.
-    fn mouse(&mut self, ev: MouseEvent) -> Handled {
+    fn mouse(&mut self, ev: MouseEvent, ctx: &mut Ctx) -> Handled {
         if self.sessions.is_empty() {
             return Handled::No;
         }
@@ -347,6 +347,21 @@ impl TerminalPane {
             row: ev.row - 1,
             ..ev
         };
+        // Ctrl+click on a URL on screen opens it in the browser, unless the program asked for the
+        // mouse itself.
+        if ev.kind == MouseEventKind::Down(MouseButton::Left)
+            && ev.modifiers.contains(KeyModifiers::CONTROL)
+            && mode == MouseProtocolMode::None
+        {
+            let line = session.screen_with(|s| {
+                let cols = s.size().1.get();
+                s.rows(0, cols).nth(usize::from(body.row))
+            });
+            if let Some(url) = line.and_then(|text| find_url_at(&text, usize::from(body.column))) {
+                ctx.run("browser.new_tab", vec![url]);
+                return Handled::Yes;
+            }
+        }
         match (ev.kind, mode) {
             (MouseEventKind::ScrollUp, MouseProtocolMode::None) => self.scroll(3),
             (MouseEventKind::ScrollDown, MouseProtocolMode::None) => self.scroll(-3),
@@ -434,8 +449,8 @@ impl Pane for TerminalPane {
         Handled::Yes
     }
 
-    fn handle_mouse(&mut self, ev: MouseEvent, _ctx: &mut Ctx) -> Handled {
-        self.mouse(ev)
+    fn handle_mouse(&mut self, ev: MouseEvent, ctx: &mut Ctx) -> Handled {
+        self.mouse(ev, ctx)
     }
 
     fn recent_output(&self, lines: usize) -> Option<String> {

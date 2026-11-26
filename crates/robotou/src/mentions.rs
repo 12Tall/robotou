@@ -1,11 +1,17 @@
-//! `@` mentions in agent messages. `@file <path>`, `@selection`, `@problems` and `@terminal` attach
-//! text to the message: the user sees each one as a chip, and the model gets the text as an extra
-//! block. The app supplies the data through [`Sources`]; this module only finds and formats it.
+//! `@` mentions in agent messages. `@file <path>`, `@selection`, `@problems`, `@terminal` and `@page`
+//! attach text to the message: the user sees each one as a chip, and the model gets the text as an
+//! extra block. The app supplies the data through [`Sources`]; this module only finds and formats it.
+
+use robotou_core::PageSnapshot;
 
 /// Largest file `@file` attaches.
 pub const MAX_FILE_BYTES: u64 = 200 * 1024;
 /// Lines `@terminal` attaches, the most recent ones.
 pub const TERMINAL_LINES: usize = 200;
+/// Largest page `@page` attaches, in bytes of its title, URL and text.
+pub const MAX_PAGE_BYTES: usize = 200 * 1024;
+/// Longest title shown in a `@page` chip.
+const CHIP_TITLE_CHARS: usize = 40;
 
 /// Where the mentions get their text.
 pub trait Sources {
@@ -17,6 +23,8 @@ pub trait Sources {
     fn problems(&self) -> String;
     /// The recent output of the active terminal session, if there is one.
     fn terminal(&self) -> Option<String>;
+    /// The page the web tab shows, if one is loaded.
+    fn page(&self) -> Option<PageSnapshot>;
 }
 
 /// Attachments of a message as `(label, text)`. The label is the chip text, for example
@@ -72,6 +80,17 @@ pub fn expand(text: &str, sources: &dyn Sources) -> Result<Attachments, String> 
                     body,
                 )
             }
+            "@page" => {
+                let page = sources.page().ok_or_else(|| {
+                    "no page to attach: open a page in the web tab first".to_string()
+                })?;
+                let label = format!(
+                    "@page {} · {}",
+                    cut_title(&page.title),
+                    lines_label(count_lines(&page.text))
+                );
+                (label, page_body(&page))
+            }
             _ => continue,
         };
         if !out.iter().any(|(l, _)| *l == label) {
@@ -79,6 +98,29 @@ pub fn expand(text: &str, sources: &dyn Sources) -> Result<Attachments, String> 
         }
     }
     Ok(out)
+}
+
+/// The title and URL of a page, then its text, cut to [`MAX_PAGE_BYTES`].
+fn page_body(page: &PageSnapshot) -> String {
+    let full = format!("{}\n{}\n\n{}", page.title, page.url, page.text);
+    if full.len() <= MAX_PAGE_BYTES {
+        return full;
+    }
+    let mut end = MAX_PAGE_BYTES;
+    while !full.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n… page cut at 200 KB", &full[..end])
+}
+
+/// The title as it fits in a chip.
+fn cut_title(title: &str) -> String {
+    let title = title.trim();
+    if title.chars().count() <= CHIP_TITLE_CHARS {
+        return title.to_string();
+    }
+    let head: String = title.chars().take(CHIP_TITLE_CHARS - 1).collect();
+    format!("{head}…")
 }
 
 /// Number of lines in `text`; an empty text has none.
@@ -112,6 +154,7 @@ mod tests {
         selection: Option<String>,
         terminal: Option<String>,
         problems: String,
+        page: Option<PageSnapshot>,
     }
 
     impl Sources for Fake {
@@ -130,6 +173,9 @@ mod tests {
         fn terminal(&self) -> Option<String> {
             self.terminal.clone()
         }
+        fn page(&self) -> Option<PageSnapshot> {
+            self.page.clone()
+        }
     }
 
     fn none() -> Fake {
@@ -137,7 +183,50 @@ mod tests {
             selection: None,
             terminal: None,
             problems: String::new(),
+            page: None,
         }
+    }
+
+    fn page(text: &str) -> PageSnapshot {
+        PageSnapshot {
+            title: "Fixture".into(),
+            url: "http://127.0.0.1/".into(),
+            text: text.into(),
+        }
+    }
+
+    #[test]
+    fn page_mentions_attach_title_url_and_text_as_one_chip() {
+        let fake = Fake {
+            page: Some(page("Hello\nworld")),
+            ..none()
+        };
+        let got = expand("read @page please", &fake).unwrap();
+        assert_eq!(
+            got,
+            vec![(
+                "@page Fixture · 2 lines".to_string(),
+                "Fixture\nhttp://127.0.0.1/\n\nHello\nworld".to_string()
+            )]
+        );
+        let err = expand("@page", &none()).unwrap_err();
+        assert!(err.contains("open a page in the web tab"), "{err}");
+    }
+
+    #[test]
+    fn long_pages_are_cut_to_the_limit_and_long_titles_in_the_chip() {
+        let big = "é".repeat(MAX_PAGE_BYTES);
+        let fake = Fake {
+            page: Some(PageSnapshot {
+                title: "t".repeat(60),
+                ..page(&big)
+            }),
+            ..none()
+        };
+        let got = expand("@page", &fake).unwrap();
+        assert!(got[0].1.len() <= MAX_PAGE_BYTES + 40, "{}", got[0].1.len());
+        assert!(got[0].1.ends_with("… page cut at 200 KB"));
+        assert_eq!(got[0].0, format!("@page {}… · 1 line", "t".repeat(39)));
     }
 
     #[test]
@@ -171,6 +260,7 @@ mod tests {
             selection: Some("a\nb".into()),
             terminal: Some("$ echo hi\nhi".into()),
             problems: String::new(),
+            page: None,
         };
         let got = expand("@selection @terminal", &fake).unwrap();
         assert_eq!(got[0].0, "@selection · 2 lines");

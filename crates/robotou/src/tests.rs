@@ -627,11 +627,13 @@ fn menu_context_keys_do_not_shadow_global_keys() {
     let editor = robotou_editor::EditorPane::new();
     let terminal = robotou_term::TerminalPane::new_detached();
     let git = robotou_git::GitPane::new_detached();
+    let browser = robotou_browser::BrowserPane::new();
     for item in editor
         .menu()
         .into_iter()
         .chain(terminal.menu())
         .chain(git.menu())
+        .chain(browser.menu())
     {
         assert!(
             !global.contains(&item.key.as_str()),
@@ -1177,4 +1179,160 @@ fn a_click_closes_the_menu_without_running_anything() {
     click(&mut app, 50, 15);
     assert!(matches!(app.mode, Mode::Normal));
     assert_eq!(app.focus, focus);
+}
+
+// The web tab: a browser pane on a local fixture server. Nothing reaches the internet.
+
+const FIXTURE_PAGE: &str = "<!doctype html><html><head><title>Fixture</title></head><body>\
+<h1>Fixture page</h1>\
+<p>Some text with a <a href=\"/docs\">link to the docs</a> and <a href=\"/about\">about</a>.</p>\
+<ul><li>first item</li><li>second item</li></ul>\
+<form action=\"/search\" method=\"get\"><input type=\"text\" name=\"q\">\
+<input type=\"submit\" value=\"Search\"></form></body></html>";
+
+/// A local server that serves the fixture page at `/` and search results at `/search`. Returns
+/// its base URL, `http://127.0.0.1:<port>`.
+fn fixture_server() -> String {
+    robotou_browser::testing::install_test_agent();
+    robotou_browser::testing::serve(|req| {
+        if req.target == "/" {
+            robotou_browser::testing::Reply::text(200, FIXTURE_PAGE)
+        } else if req.target.starts_with("/search") {
+            robotou_browser::testing::Reply::text(
+                200,
+                "<title>Results</title><p>results for rust</p>",
+            )
+        } else {
+            robotou_browser::testing::Reply::text(404, "<title>Not found</title>")
+        }
+    })
+}
+
+#[test]
+fn web_tab_shows_a_fixture_page() {
+    let base = fixture_server();
+    let mut app = App::new_default();
+    app.execute("browser.open", vec![format!("{base}/")])
+        .expect("browser.open");
+    wait_for(&mut app, |app| screen(app).contains("Fixture page"));
+    assert_eq!(app.ws.active_tab().name, "web");
+    let port = base.rsplit(':').next().unwrap_or_default();
+    let text = screen(&mut app).replace(&format!(":{port}"), ":PORT");
+    insta::assert_snapshot!(text);
+}
+
+#[test]
+fn slash_web_searches_with_the_configured_engine() {
+    let base = fixture_server();
+    let mut app = App::new_default();
+    app.execute(
+        "browser.configure",
+        vec![format!("[browser]\nsearch_url = \"{base}/search?q={{}}\"")],
+    )
+    .expect("configure");
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+    type_text(&mut app, "web rust");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    wait_for(&mut app, |app| screen(app).contains("results for rust"));
+    assert!(screen(&mut app).contains("/search?q=rust"));
+}
+
+#[test]
+fn browser_commands_switch_to_the_web_tab() {
+    let base = fixture_server();
+    let mut app = App::new_default();
+    app.execute("tab.goto", vec!["code".into()])
+        .expect("code tab");
+    app.execute("browser.open", vec![format!("{base}/")])
+        .expect("browser.open");
+    assert_eq!(app.ws.active_tab().name, "web");
+    wait_for(&mut app, |app| screen(app).contains("Fixture page"));
+    assert!(app.execute("browser.nope", Vec::new()).is_err());
+}
+
+#[test]
+fn browser_pane_title_is_browser() {
+    let app = App::new_default();
+    let pane = app
+        .panes
+        .values()
+        .find(|pane| pane.kind() == PaneKind::Browser)
+        .expect("browser pane");
+    assert_eq!(pane.title(), "browser");
+}
+
+#[test]
+fn ctrl_click_and_ctrl_enter_on_a_url_in_the_editor_open_it_in_the_browser() {
+    robotou_browser::testing::install_test_agent();
+    let base = robotou_browser::testing::serve(|_| {
+        robotou_browser::testing::Reply::text(200, "<title>Opened</title><p>Opened page</p>")
+    });
+    let fixture = Fixture::new();
+    let mut app = App::new_with_root(&fixture.root());
+    let file = fixture.root().join("links.md");
+    std::fs::write(&file, format!("see {base}/x\nline two\nline three\n")).expect("file");
+    app.open_file(file);
+    screen(&mut app);
+    let editor_rect = app
+        .hitmap
+        .entries
+        .iter()
+        .find_map(|(rect, hit)| match hit {
+            Hit::Pane(id)
+                if app
+                    .panes
+                    .get(id)
+                    .is_some_and(|pane| pane.kind() == PaneKind::Editor) =>
+            {
+                Some(*rect)
+            }
+            _ => None,
+        })
+        .expect("the editor is on screen");
+    // Inside the border, row 1 is the first line (row 0 is the tab strip); the gutter of a
+    // three-line file is three cells, and column 8 of the text is inside the URL.
+    let (column, row) = (editor_rect.x + 1 + 3 + 8, editor_rect.y + 2);
+    let ctrl_down = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column,
+        row,
+        modifiers: KeyModifiers::CONTROL,
+    };
+    app.handle_mouse_at(ctrl_down, Instant::now());
+    wait_for(&mut app, |app| screen(app).contains("Opened page"));
+    assert_eq!(app.ws.active_tab().name, "web");
+    let browser = app
+        .panes
+        .values()
+        .find(|pane| pane.kind() == PaneKind::Browser)
+        .expect("browser pane");
+    assert_eq!(
+        browser.sub_tab_count(),
+        2,
+        "the URL opened in a new page tab"
+    );
+
+    // Ctrl+Enter with the cursor on a URL does the same; without one it says so.
+    app.execute("tab.goto", vec!["code".into()])
+        .expect("code tab");
+    app.focus = Focus::Center;
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL));
+    assert_eq!(
+        app.status.as_ref().map(|(m, _)| m.as_str()),
+        Some("no URL under the cursor")
+    );
+    press(&mut app, KeyCode::Right, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Right, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Right, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Right, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Right, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Right, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Enter, KeyModifiers::CONTROL);
+    wait_for(&mut app, |app| {
+        app.panes
+            .values()
+            .find(|pane| pane.kind() == PaneKind::Browser)
+            .is_some_and(|pane| pane.sub_tab_count() == 3)
+    });
 }

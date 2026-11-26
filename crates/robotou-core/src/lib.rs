@@ -6,6 +6,7 @@ pub mod command;
 pub mod hitmap;
 pub mod keymap;
 pub mod layout;
+pub mod links;
 pub mod lsp;
 pub mod pane;
 pub mod session;
@@ -17,11 +18,14 @@ pub use command::{CommandId, CommandRegistry, CommandSpec};
 pub use hitmap::{DividerId, Hit, HitMap};
 pub use keymap::{Binding, Chord, Keymap, KeymapError, When};
 pub use layout::{neighbor_in, Direction, Layout, SplitDir};
+pub use links::find_url_at;
 pub use lsp::{
     CodeActionC, CompletionItem, Diagnostic, DocSync, FileEdits, Location, LocationKind, LspCall,
     LspCallKind, LspPos, LspRange, LspReply, Severity, SignatureInfo, SignatureParam, TextEditC,
 };
-pub use pane::{Ctx, Handled, MenuItem, Pane, PaneEvent, PaneId, PaneKind, Request};
+pub use pane::{
+    Ctx, Handled, MenuItem, PageLoad, PageSnapshot, Pane, PaneEvent, PaneId, PaneKind, Request,
+};
 pub use session::{PaneRecord, SessionError, SessionFile};
 pub use workspace::{DockSizes, DockVisibility, Tab, Workspace};
 

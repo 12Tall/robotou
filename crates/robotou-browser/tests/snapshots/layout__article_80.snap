@@ -1,0 +1,45 @@
+---
+source: crates/robotou-browser/tests/layout.rs
+expression: "page(\"article.html\", 80).plain_text()"
+---
+Home[1] | Docs[2]
+
+Ownership in Rust
+
+Rust uses ownership to manage memory. Each value has a single owner, and the
+value is dropped when the owner goes out of scope. See the chapter on
+ownership[3] for details.
+
+Borrowing is read-only by default; &T is a shared borrow.
+
+Lists
+
+• Stack values are copied.
+  • Nested item with a longer text that will need to wrap across the line at
+    eighty columns wide.
+• Heap values are moved.
+
+3. Third step
+4. Fourth step link[4]
+
+│ Memory safety without a garbage collector.
+│
+│ Second quoted paragraph.
+
+Code
+
+fn main() {
+    let s = String::from("hi");   // owned
+    println!("{}", s);
+}
+
+Logo: [img: Rust logo] and a decorative . Linked image: [5].
+
+────────────────────────────────────────────────────────────────────────────────
+
+Term
+  Definition text that is indented.
+
+Visible end. jump[6] script link top anchor
+
+Footer line
