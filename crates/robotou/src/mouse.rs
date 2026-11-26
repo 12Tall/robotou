@@ -1,0 +1,265 @@
+//! Mouse input: clicks focus panes, pick tabs and dock toggles, start divider drags and
+//! forward pane events in pane-local coordinates. Double clicks, the wheel and the modal
+//! layers (menu, command line, palette, go-to-file) are handled here too.
+
+use std::time::{Duration, Instant};
+
+use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::Rect;
+use robotou_core::hitmap::contains;
+use robotou_core::layout::{MAX_RATIO, MIN_RATIO};
+use robotou_core::{Ctx, DividerId, DockSizes, Handled, Hit, PaneId, SplitDir};
+
+use crate::app::{App, DockKind};
+use crate::modes::Mode;
+use crate::ui;
+
+/// Two presses at the same cell within this long make a double click.
+pub const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+
+/// A divider drag in progress: which divider, and the area it divides, which fixes the ratio.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Drag {
+    /// The divider being dragged.
+    pub id: DividerId,
+    /// The area the divider splits; the drag position is measured inside it.
+    pub area: Rect,
+}
+
+/// The area inside a pane's border.
+fn inner_of(rect: Rect) -> Rect {
+    Rect {
+        x: rect.x.saturating_add(1),
+        y: rect.y.saturating_add(1),
+        width: rect.width.saturating_sub(2),
+        height: rect.height.saturating_sub(2),
+    }
+}
+
+/// `pos` as a share of `start..start + len`, which may be below 0 or above 1 (the caller clamps).
+fn share(pos: u16, start: u16, len: u16) -> f32 {
+    if len == 0 {
+        return 0.5;
+    }
+    (f32::from(pos) - f32::from(start)) / f32::from(len)
+}
+
+/// Clamps a dock size to `lo..=hi`, as the keyboard resize does.
+fn dock_size(value: i32, lo: u16, hi: u16) -> u16 {
+    value.clamp(i32::from(lo), i32::from(hi)) as u16
+}
+
+impl App {
+    /// Handles a mouse event using the current time for double clicks.
+    pub fn handle_mouse(&mut self, ev: MouseEvent) {
+        self.handle_mouse_at(ev, Instant::now());
+    }
+
+    /// Handles a mouse event; `now` is the time of the event, taken as an argument so that
+    /// double clicks can be tested.
+    pub fn handle_mouse_at(&mut self, ev: MouseEvent, now: Instant) {
+        if !matches!(self.mode, Mode::Normal) {
+            if ev.kind == MouseEventKind::Down(MouseButton::Left) {
+                self.click_in_overlay(ev);
+            }
+            return;
+        }
+        match ev.kind {
+            MouseEventKind::Down(MouseButton::Left) => self.mouse_down(ev, now),
+            MouseEventKind::Drag(MouseButton::Left) => self.mouse_drag(ev),
+            MouseEventKind::Up(MouseButton::Left) => {
+                self.drag = None;
+                self.press_target = None;
+            }
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => self.mouse_scroll(ev),
+            _ => {}
+        }
+    }
+
+    /// A left press. Tabs and dock toggles act at once; a divider starts a drag (and resets on
+    /// a double click); a pane takes focus and gets the press when it is inside the border.
+    fn mouse_down(&mut self, ev: MouseEvent, now: Instant) {
+        let double = self.register_click(ev.column, ev.row, now);
+        self.press_target = None;
+        let hit = self.hitmap.hit(ev.column, ev.row).cloned();
+        match hit {
+            Some(Hit::Tab(index)) => {
+                if self.ws.tabs.get(index).is_some_and(|tab| !tab.hidden) {
+                    self.ws.active = index;
+                    self.after_tab_change();
+                }
+            }
+            Some(Hit::DockToggle(name)) => {
+                if let Some(kind) = DockKind::ALL.into_iter().find(|k| k.label() == name) {
+                    self.toggle_dock(kind);
+                }
+            }
+            Some(Hit::Divider(id)) => {
+                if double {
+                    self.reset_divider(&id);
+                }
+                if let Some(area) = self.divider_area(&id) {
+                    self.drag = Some(Drag { id, area });
+                }
+            }
+            Some(Hit::Pane(id)) => self.click_pane(id, ev, double),
+            None => {}
+        }
+    }
+
+    /// Focuses the pane and, when the press is inside its border, forwards it.
+    fn click_pane(&mut self, id: PaneId, ev: MouseEvent, double: bool) {
+        self.focus_pane(id);
+        let Some(inner) = self.pane_inner(id) else {
+            return;
+        };
+        if contains(inner, ev.column, ev.row) {
+            self.press_target = Some(id);
+            self.forward(id, ev, double);
+        }
+    }
+
+    /// A drag moves the divider being dragged, or else goes to the pane that got the press.
+    fn mouse_drag(&mut self, ev: MouseEvent) {
+        if let Some(drag) = self.drag.clone() {
+            self.drag_divider(&drag, ev.column, ev.row);
+        } else if let Some(id) = self.press_target {
+            self.forward(id, ev, false);
+        }
+    }
+
+    /// The wheel goes to the pane under the pointer, focused or not, when it is inside a border.
+    fn mouse_scroll(&mut self, ev: MouseEvent) {
+        let Some(Hit::Pane(id)) = self.hitmap.hit(ev.column, ev.row).cloned() else {
+            return;
+        };
+        if self
+            .pane_inner(id)
+            .is_some_and(|inner| contains(inner, ev.column, ev.row))
+        {
+            self.forward(id, ev, false);
+        }
+    }
+
+    /// Sends `ev` to pane `id` with its coordinates relative to the pane's inner area, then
+    /// runs the requests the pane made.
+    fn forward(&mut self, id: PaneId, ev: MouseEvent, double: bool) -> Handled {
+        let Some(inner) = self.pane_inner(id) else {
+            return Handled::No;
+        };
+        let local = MouseEvent {
+            column: ev.column.saturating_sub(inner.x),
+            row: ev.row.saturating_sub(inner.y),
+            ..ev
+        };
+        let mut ctx = Ctx::new();
+        ctx.set_double_click(double);
+        let handled = match self.panes.get_mut(&id) {
+            Some(pane) => pane.handle_mouse(local, &mut ctx),
+            None => Handled::No,
+        };
+        self.process_requests(ctx.take_requests());
+        handled
+    }
+
+    /// The inner area of a visible pane on the current screen.
+    fn pane_inner(&self, id: PaneId) -> Option<Rect> {
+        self.pane_rects(self.screen)
+            .into_iter()
+            .find(|(p, _)| *p == id)
+            .map(|(_, rect)| inner_of(rect))
+    }
+
+    /// The area a divider divides on the current screen.
+    fn divider_area(&self, id: &DividerId) -> Option<Rect> {
+        self.dividers(self.screen)
+            .into_iter()
+            .find(|(d, _, _)| d == id)
+            .map(|(_, _, area)| area)
+    }
+
+    /// Sets the size a divider controls from the pointer position.
+    fn drag_divider(&mut self, drag: &Drag, column: u16, row: u16) {
+        let area = drag.area;
+        match &drag.id {
+            DividerId::Split { path, dir } => {
+                let ratio = match dir {
+                    SplitDir::Right => share(column, area.x, area.width),
+                    SplitDir::Down => share(row, area.y, area.height),
+                };
+                self.ws.active_tab_mut().layout.set_ratio_at(path, ratio);
+            }
+            DividerId::LeftWidth => {
+                let width = i32::from(column) - i32::from(area.x);
+                self.ws.docks.left_width = dock_size(width, 10, 120);
+            }
+            DividerId::RightWidth => {
+                let width = i32::from(area.right()) - i32::from(column);
+                self.ws.docks.right_width = dock_size(width, 10, 120);
+            }
+            DividerId::BottomHeight => {
+                let height = i32::from(area.bottom()) - i32::from(row);
+                self.ws.docks.bottom_height = dock_size(height, 3, 60);
+            }
+            DividerId::LeftSplit => {
+                self.ws.docks.left_split =
+                    share(row, area.y, area.height).clamp(MIN_RATIO, MAX_RATIO);
+            }
+        }
+    }
+
+    /// Double click on a divider: back to 50% for a split, the default size for a dock.
+    fn reset_divider(&mut self, id: &DividerId) {
+        let defaults = DockSizes::default();
+        match id {
+            DividerId::Split { path, .. } => {
+                self.ws.active_tab_mut().layout.set_ratio_at(path, 0.5);
+            }
+            DividerId::LeftWidth => self.ws.docks.left_width = defaults.left_width,
+            DividerId::RightWidth => self.ws.docks.right_width = defaults.right_width,
+            DividerId::BottomHeight => self.ws.docks.bottom_height = defaults.bottom_height,
+            DividerId::LeftSplit => self.ws.docks.left_split = defaults.left_split,
+        }
+    }
+
+    /// Notes a left press and reports whether it completes a double click. A third press in
+    /// a row is a new click, not another double.
+    fn register_click(&mut self, column: u16, row: u16, now: Instant) -> bool {
+        let double = matches!(
+            self.last_click,
+            Some((c, r, at))
+                if c == column && r == row && now.saturating_duration_since(at) <= DOUBLE_CLICK
+        );
+        self.last_click = if double {
+            None
+        } else {
+            Some((column, row, now))
+        };
+        double
+    }
+
+    /// A click while the menu, command line, palette or go-to-file popup is open closes it.
+    /// A click on a palette or go-to-file row also runs or opens that row.
+    fn click_in_overlay(&mut self, ev: MouseEvent) {
+        let area = ui::popup_area(self.screen);
+        match std::mem::take(&mut self.mode) {
+            Mode::Palette(state) => {
+                let items = self.palette_items(&state.query);
+                let row = ui::popup_row_at(area, state.selected, items.len(), ev.column, ev.row);
+                if let Some(spec) = row.and_then(|i| items.get(i)) {
+                    let id = spec.id.0.clone();
+                    self.run_command(&id, Vec::new());
+                }
+            }
+            Mode::GotoFile(state) => {
+                let matches = state.matches();
+                let row = ui::popup_row_at(area, state.selected, matches.len(), ev.column, ev.row);
+                if let Some(rel) = row.map(|i| state.files[matches[i]].clone()) {
+                    let path = self.files_root().join(rel);
+                    self.open_file(path);
+                }
+            }
+            _ => {}
+        }
+    }
+}

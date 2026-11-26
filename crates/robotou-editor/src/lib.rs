@@ -13,7 +13,9 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 
 use ratatui::buffer::Buffer as Screen;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::layout::Rect;
 use robotou_core::{CommandId, Ctx, Handled, MenuItem, Pane, PaneEvent, PaneKind};
 use robotou_git::LineMark;
@@ -415,6 +417,72 @@ fn is_edit_key(key: &KeyEvent) -> bool {
     }
 }
 
+/// Lines the wheel moves the view by.
+const WHEEL_LINES: usize = 3;
+
+/// True for characters that make up a word for double-click selection.
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+impl EditorPane {
+    /// The text position under a cell of the pane's inner area, for the active buffer. Rows
+    /// above the text (the find bar) count as the first text row, so a drag that leaves the top
+    /// keeps extending. `None` when no buffer is open.
+    fn text_pos_at(&self, column: u16, row: u16) -> Option<buffer::Pos> {
+        let buf = self.buffers.get(self.active)?;
+        let text_row = row.saturating_sub(self.bar_rows()) as usize;
+        let gutter = view::gutter_width(buf.line_count()) as usize;
+        let x = (column as usize).saturating_sub(gutter) + buf.scroll.1;
+        let line = (buf.scroll.0 + text_row).min(buf.line_count() - 1);
+        Some((line, buf.col_at_display(line, x)))
+    }
+
+    /// Selects the word under `pos`. Nothing is selected when `pos` is not on a word.
+    fn select_word_at(&mut self, pos: buffer::Pos) {
+        let Some(buf) = self.buffers.get_mut(self.active) else {
+            return;
+        };
+        let (line, col) = buf.clamp(pos);
+        let chars: Vec<char> = buf.line_chars(line).collect();
+        if col >= chars.len() || !is_word_char(chars[col]) {
+            buf.move_to((line, col), false);
+            return;
+        }
+        let start = (0..col)
+            .rev()
+            .take_while(|&i| is_word_char(chars[i]))
+            .last()
+            .unwrap_or(col);
+        let end = (col..chars.len())
+            .take_while(|&i| is_word_char(chars[i]))
+            .last()
+            .map_or(col, |i| i + 1);
+        buf.move_to((line, start), false);
+        buf.move_to((line, end), true);
+    }
+
+    /// Moves the view by the wheel. The cursor follows only when the view leaves it.
+    fn wheel(&mut self, up: bool) {
+        let height = self.page_height.max(1);
+        let Some(buf) = self.buffers.get_mut(self.active) else {
+            return;
+        };
+        let last = buf.line_count() - 1;
+        buf.scroll.0 = if up {
+            buf.scroll.0.saturating_sub(WHEEL_LINES)
+        } else {
+            (buf.scroll.0 + WHEEL_LINES).min(last)
+        };
+        let top = buf.scroll.0;
+        let bottom = (top + height - 1).min(last);
+        let (line, col) = buf.cursor;
+        if line < top || line > bottom {
+            buf.cursor = buf.clamp((line.clamp(top, bottom), col));
+        }
+    }
+}
+
 impl Pane for EditorPane {
     fn kind(&self) -> PaneKind {
         PaneKind::Editor
@@ -475,6 +543,36 @@ impl Pane for EditorPane {
         if bar > 0 {
             self.draw_bar(bar_area, screen);
         }
+    }
+
+    fn handle_mouse(&mut self, ev: MouseEvent, ctx: &mut Ctx) -> Handled {
+        match ev.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if u32::from(ev.row) < u32::from(self.bar_rows()) {
+                    return Handled::No;
+                }
+                let Some(pos) = self.text_pos_at(ev.column, ev.row) else {
+                    return Handled::No;
+                };
+                if ctx.double_click() {
+                    self.select_word_at(pos);
+                } else if let Some(buf) = self.buffers.get_mut(self.active) {
+                    buf.move_to(pos, false);
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                let Some(pos) = self.text_pos_at(ev.column, ev.row) else {
+                    return Handled::No;
+                };
+                if let Some(buf) = self.buffers.get_mut(self.active) {
+                    buf.move_to(pos, true);
+                }
+            }
+            MouseEventKind::ScrollUp => self.wheel(true),
+            MouseEventKind::ScrollDown => self.wheel(false),
+            _ => return Handled::No,
+        }
+        Handled::Yes
     }
 
     fn handle_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
@@ -747,6 +845,125 @@ mod find_tests {
     use std::path::PathBuf;
 
     /// A file under a per-test temp dir; the dir is removed when dropped.
+    fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    fn mouse_ctx(pane: &mut EditorPane, ev: MouseEvent, double: bool) {
+        let mut ctx = Ctx::new();
+        ctx.set_double_click(double);
+        pane.handle_mouse(ev, &mut ctx);
+    }
+
+    #[test]
+    fn click_places_the_cursor_after_the_gutter_and_scroll() {
+        let file = Scratch::file("mouse_click.rs", "fn main() {\n    let answer = 42;\n}\n");
+        let mut pane = pane_on(&file.0);
+        // Three lines give a 3-cell gutter: git mark, line number, gap.
+        render(&mut pane, 40, 6);
+        // Row 1 is line 2; column 11 is 3 + 8, the `a` of `answer`.
+        mouse_ctx(
+            &mut pane,
+            mouse(MouseEventKind::Down(MouseButton::Left), 11, 1),
+            false,
+        );
+        assert_eq!(pane.active_buffer().map(|b| b.cursor), Some((1, 8)));
+        // Clicks inside the gutter go to the start of the line.
+        mouse_ctx(
+            &mut pane,
+            mouse(MouseEventKind::Down(MouseButton::Left), 0, 2),
+            false,
+        );
+        assert_eq!(pane.active_buffer().map(|b| b.cursor), Some((2, 0)));
+        // Below the text the cursor goes to the last line (the empty one after the final newline).
+        mouse_ctx(
+            &mut pane,
+            mouse(MouseEventKind::Down(MouseButton::Left), 30, 5),
+            false,
+        );
+        assert_eq!(pane.active_buffer().map(|b| b.cursor), Some((3, 0)));
+    }
+
+    #[test]
+    fn click_maps_tabs_and_scrolled_columns_to_chars() {
+        let file = Scratch::file("mouse_tab.rs", "\tx = 1\n");
+        let mut pane = pane_on(&file.0);
+        render(&mut pane, 40, 4);
+        // A tab is four cells, so the `x` after it starts at cell 4 of the text.
+        mouse_ctx(
+            &mut pane,
+            mouse(MouseEventKind::Down(MouseButton::Left), 3 + 4, 0),
+            false,
+        );
+        assert_eq!(pane.active_buffer().map(|b| b.cursor), Some((0, 1)));
+        mouse_ctx(
+            &mut pane,
+            mouse(MouseEventKind::Down(MouseButton::Left), 3 + 2, 0),
+            false,
+        );
+        assert_eq!(
+            pane.active_buffer().map(|b| b.cursor),
+            Some((0, 0)),
+            "inside the tab"
+        );
+    }
+
+    #[test]
+    fn drag_extends_the_selection_and_double_click_selects_a_word() {
+        let file = Scratch::file("mouse_drag.rs", "fn main() {\n    let answer = 42;\n}\n");
+        let mut pane = pane_on(&file.0);
+        render(&mut pane, 40, 6);
+        mouse_ctx(
+            &mut pane,
+            mouse(MouseEventKind::Down(MouseButton::Left), 11, 1),
+            false,
+        );
+        mouse_ctx(
+            &mut pane,
+            mouse(MouseEventKind::Drag(MouseButton::Left), 14, 1),
+            false,
+        );
+        assert_eq!(selected(&pane).as_deref(), Some("ans"));
+
+        mouse_ctx(
+            &mut pane,
+            mouse(MouseEventKind::Down(MouseButton::Left), 13, 1),
+            true,
+        );
+        assert_eq!(selected(&pane).as_deref(), Some("answer"));
+        // Double-clicking a space (char 2 of the line, cell 5) selects nothing.
+        mouse_ctx(
+            &mut pane,
+            mouse(MouseEventKind::Down(MouseButton::Left), 5, 1),
+            true,
+        );
+        assert_eq!(selected(&pane), None);
+    }
+
+    #[test]
+    fn wheel_scrolls_three_lines_and_moves_the_cursor_only_out_of_view() {
+        let text: String = (1..=100).map(|n| format!("line {n}\n")).collect();
+        let file = Scratch::file("mouse_wheel.txt", &text);
+        let mut pane = pane_on(&file.0);
+        render(&mut pane, 40, 6);
+        mouse_ctx(&mut pane, mouse(MouseEventKind::ScrollDown, 5, 2), false);
+        let buf = pane.active_buffer().expect("buffer");
+        assert_eq!(buf.scroll.0, 3);
+        assert_eq!(
+            buf.cursor,
+            (3, 0),
+            "the cursor was above the view and follows it"
+        );
+        mouse_ctx(&mut pane, mouse(MouseEventKind::ScrollUp, 5, 2), false);
+        mouse_ctx(&mut pane, mouse(MouseEventKind::ScrollUp, 5, 2), false);
+        assert_eq!(pane.active_buffer().map(|b| b.scroll.0), Some(0));
+    }
+
     struct Scratch(PathBuf);
 
     impl Scratch {

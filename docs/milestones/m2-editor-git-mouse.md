@@ -62,3 +62,18 @@ tool window from section 5.7, and the mouse support from section 4.3. LSP stays 
 2. Git: `GitRepo`, git panel with log and changes, diff buffers, stage/commit/push, files-tree colours,
    editor gutter.
 3. Mouse: HitMap, routing, pane `handle_mouse` for editor, files, git, terminal; divider dragging.
+
+## Notes (mouse)
+
+- `Hit` has no `SubTab` variant: the git and terminal panes read clicks on their own row 0 (the
+  strip) in `handle_mouse`, so the hit map only holds panes, tabs, dock toggles and dividers.
+- Double clicks reach panes as `Ctx::double_click()`; the app keeps the last press and takes the
+  time as an argument (`handle_mouse_at`), so tests need no clock.
+- A divider is two cells wide: the last cell of one child and the first of the other, both
+  borders. A press there starts a drag.
+- The wheel scrolls the view; the cursor (editor) or selection (lists) moves only when it leaves
+  the view. The terminal sends SGR sequences only, never X10 or UTF-8 encoding.
+- The editor draws no sub-tab strip, so it has no strip click. The go-to-file popup works like the
+  palette: a click on a row opens it, a click elsewhere closes it.
+- The files and git panels split the left column by `DockSizes.left_split` (default 0.5), which
+  the divider between them drags.

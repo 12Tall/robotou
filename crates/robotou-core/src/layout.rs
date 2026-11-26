@@ -192,6 +192,72 @@ impl Layout {
     }
 }
 
+/// One split of a layout as drawn in an area: the child path from the root (`false` = `a`,
+/// `true` = `b`), the split direction, the 2-cell boundary and the split's whole area.
+pub type DividerSpot = (Vec<bool>, SplitDir, Rect, Rect);
+
+/// Width of a divider in cells: the last cell of child `a` and the first of child `b`. Both
+/// children draw their own border there, so the divider covers exactly the two borders.
+const DIVIDER_CELLS: u16 = 2;
+
+impl Layout {
+    /// Every split of the tree drawn in `area`, root first. The boundary rectangle is
+    /// [`DIVIDER_CELLS`] cells wide (or tall) and straddles the children's borders.
+    pub fn dividers(&self, area: Rect) -> Vec<DividerSpot> {
+        let mut out = Vec::new();
+        self.collect_dividers(area, &mut Vec::new(), &mut out);
+        out
+    }
+
+    fn collect_dividers(&self, area: Rect, path: &mut Vec<bool>, out: &mut Vec<DividerSpot>) {
+        let Layout::Split { dir, ratio, a, b } = self else {
+            return;
+        };
+        let (ra, rb) = split_rect(area, *dir, *ratio);
+        let boundary = match dir {
+            SplitDir::Right => Rect {
+                x: (area.x + ra.width).saturating_sub(1),
+                width: DIVIDER_CELLS.min(area.width),
+                ..area
+            },
+            SplitDir::Down => Rect {
+                y: (area.y + ra.height).saturating_sub(1),
+                height: DIVIDER_CELLS.min(area.height),
+                ..area
+            },
+        };
+        out.push((path.clone(), *dir, boundary, area));
+        path.push(false);
+        a.collect_dividers(ra, path, out);
+        path.pop();
+        path.push(true);
+        b.collect_dividers(rb, path, out);
+        path.pop();
+    }
+
+    /// Sets the ratio of the split found by following `path` from the root (`false` = `a`,
+    /// `true` = `b`). The ratio is clamped to `MIN_RATIO..=MAX_RATIO`. Returns false when the
+    /// path does not lead to a split.
+    pub fn set_ratio_at(&mut self, path: &[bool], ratio: f32) -> bool {
+        match self {
+            Layout::Leaf { .. } => false,
+            Layout::Split {
+                ratio: current,
+                a,
+                b,
+                ..
+            } => match path.split_first() {
+                None => {
+                    *current = ratio.clamp(MIN_RATIO, MAX_RATIO);
+                    true
+                }
+                Some((false, rest)) => a.set_ratio_at(rest, ratio),
+                Some((true, rest)) => b.set_ratio_at(rest, ratio),
+            },
+        }
+    }
+}
+
 /// The pane next to `id` in direction `dir`, chosen among `rects`. `rects` may come from any
 /// source (the centre tree plus visible docks, for example). Among several candidates the
 /// nearest one wins, then the one most aligned with `id`.
@@ -237,7 +303,8 @@ fn overlap(a_start: u16, a_len: u16, b_start: u16, b_len: u16) -> bool {
     a_start < b_end && b_start < a_end
 }
 
-fn split_rect(area: Rect, dir: SplitDir, ratio: f32) -> (Rect, Rect) {
+/// Cuts `area` into the two children of a split with `ratio` as the share of the first.
+pub fn split_rect(area: Rect, dir: SplitDir, ratio: f32) -> (Rect, Rect) {
     let ratio = ratio.clamp(MIN_RATIO, MAX_RATIO);
     match dir {
         SplitDir::Right => {
@@ -394,6 +461,43 @@ mod tests {
         let mut l = Layout::leaf(p(1));
         assert!(!l.remove(p(1)));
         assert!(!three().remove(p(42)));
+    }
+
+    #[test]
+    fn dividers_of_nested_splits_and_their_boundaries() {
+        let l = three();
+        let spots = l.dividers(area());
+        assert_eq!(spots.len(), 2);
+        // Root: 1 | (2 over 3). The boundary is the last column of pane 1 and the first of the right side.
+        let (path, dir, boundary, whole) = &spots[0];
+        assert!(path.is_empty());
+        assert_eq!(*dir, SplitDir::Right);
+        assert_eq!(*whole, area());
+        assert_eq!(*boundary, Rect::new(49, 0, 2, 30));
+        // The nested split sits in the right half and is reached by path [true].
+        let (path, dir, boundary, whole) = &spots[1];
+        assert_eq!(path, &vec![true]);
+        assert_eq!(*dir, SplitDir::Down);
+        assert_eq!(*whole, Rect::new(50, 0, 50, 30));
+        assert_eq!(*boundary, Rect::new(50, 14, 50, 2));
+    }
+
+    #[test]
+    fn set_ratio_at_follows_the_path_and_clamps() {
+        let mut l = three();
+        assert!(l.set_ratio_at(&[], 0.3));
+        assert!(matches!(l, Layout::Split { ratio, .. } if (ratio - 0.3).abs() < 1e-6));
+        assert!(l.set_ratio_at(&[true], 0.95));
+        let spots = l.dividers(area());
+        assert_eq!(
+            spots[1].2.y, 26,
+            "first child is 27 rows: boundary on its last row"
+        );
+        assert!(l.set_ratio_at(&[], 0.0));
+        assert!(matches!(l, Layout::Split { ratio, .. } if (ratio - MIN_RATIO).abs() < 1e-6));
+        // A path that ends on a leaf, or leaves the tree, is refused.
+        assert!(!l.set_ratio_at(&[false, true], 0.5));
+        assert!(!l.set_ratio_at(&[true, true, true], 0.5));
     }
 
     #[test]

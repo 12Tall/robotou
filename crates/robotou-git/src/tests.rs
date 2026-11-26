@@ -474,3 +474,68 @@ fn discovery_of_a_missing_path_finds_nothing() {
     ));
     assert!(GitRepo::discover(&missing).is_none());
 }
+
+fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+    MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    }
+}
+
+fn mouse_ctx(pane: &mut GitPane, ev: MouseEvent, double: bool) -> Vec<Request> {
+    let mut ctx = Ctx::new();
+    ctx.set_double_click(double);
+    pane.handle_mouse(ev, &mut ctx);
+    ctx.take_requests()
+}
+
+#[test]
+fn strip_click_switches_sub_tab() {
+    let mut pane = GitPane::preloaded(Path::new("/repo"), sample_commits(), sample_changes());
+    let left = MouseEventKind::Down(MouseButton::Left);
+    mouse_ctx(&mut pane, mouse(left, 8, 0), false);
+    assert_eq!(
+        pane.sub,
+        SubTab::Changes,
+        "column 8 is on the Changes label"
+    );
+    mouse_ctx(&mut pane, mouse(left, 1, 0), false);
+    assert_eq!(pane.sub, SubTab::Log, "column 1 is on the Log label");
+    // Clicks past the labels do nothing.
+    mouse_ctx(&mut pane, mouse(left, 40, 0), false);
+    assert_eq!(pane.sub, SubTab::Log);
+}
+
+#[test]
+fn click_selects_a_change_and_double_click_asks_for_its_diff() {
+    let mut pane = GitPane::preloaded(Path::new("/repo"), sample_commits(), sample_changes());
+    let left = MouseEventKind::Down(MouseButton::Left);
+    mouse_ctx(&mut pane, mouse(left, 8, 0), false);
+    let file = pane
+        .rows
+        .iter()
+        .position(|r| r.kind == RowKind::File && r.label == "main.rs")
+        .expect("a file row");
+    // Row 1 of the body is the first visible row of the list.
+    let row = file as u16 + 1;
+    assert!(mouse_ctx(&mut pane, mouse(left, 3, row), false).is_empty());
+    assert_eq!(pane.changes_sel, file);
+    // Without a worker the diff request reports that git is not running here.
+    assert_eq!(
+        mouse_ctx(&mut pane, mouse(left, 3, row), true),
+        vec![Request::Notify("git is not running in this pane".into())]
+    );
+}
+
+#[test]
+fn wheel_scrolls_the_list_without_running_anything() {
+    let mut pane = GitPane::preloaded(Path::new("/repo"), sample_commits(), sample_changes());
+    pane.page = 2;
+    assert!(mouse_ctx(&mut pane, mouse(MouseEventKind::ScrollDown, 3, 1), false).is_empty());
+    assert_eq!(pane.log_top, 1.min(pane.commits.len() - 1));
+    assert!(pane.log_sel >= pane.log_top);
+    mouse_ctx(&mut pane, mouse(MouseEventKind::ScrollUp, 3, 1), false);
+    assert_eq!(pane.log_top, 0);
+}

@@ -3,12 +3,18 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use ratatui::backend::TestBackend;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::buffer::Buffer;
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::layout::Rect;
 use ratatui::Terminal;
 use robotou_core::keymap::Keymap;
 use robotou_core::session::{load_session, save_session};
+use robotou_core::{DividerId, Hit, Layout, PaneKind, SplitDir};
 
 use crate::app::{App, DockKind, Focus};
 use crate::modes::Mode;
@@ -767,4 +773,332 @@ fn wait_for(app: &mut App, done: impl Fn(&mut App) -> bool) {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     panic!("the app did not reach the expected state in time");
+}
+
+// Mouse: clicks, drags, double clicks and the wheel, driven through a real render so that the
+// hit map is the one the app builds while drawing.
+
+/// Renders the app into a 100x30 buffer, which also refreshes the app's hit map.
+fn draw(app: &mut App) -> Buffer {
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("test backend");
+    terminal.draw(|frame| ui::render(frame, app)).expect("draw");
+    terminal.backend().buffer().clone()
+}
+
+fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+    MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    }
+}
+
+fn press_at(app: &mut App, column: u16, row: u16, at: Instant) {
+    app.handle_mouse_at(
+        mouse(MouseEventKind::Down(MouseButton::Left), column, row),
+        at,
+    );
+}
+
+fn click(app: &mut App, column: u16, row: u16) {
+    press_at(app, column, row, Instant::now());
+    app.handle_mouse_at(
+        mouse(MouseEventKind::Up(MouseButton::Left), column, row),
+        Instant::now(),
+    );
+}
+
+/// The rectangle the hit map gives to `hit`. Panics when it is not on screen.
+fn rect_of(app: &App, hit: &Hit) -> Rect {
+    app.hitmap
+        .entries
+        .iter()
+        .rev()
+        .find(|(_, h)| h == hit)
+        .map(|(rect, _)| *rect)
+        .unwrap_or_else(|| panic!("{hit:?} is not on screen"))
+}
+
+/// The root split ratio of the active tab's centre layout.
+fn root_ratio(app: &App) -> f32 {
+    match app.ws.active_tab().layout {
+        Layout::Split { ratio, .. } => ratio,
+        Layout::Leaf { .. } => panic!("the centre is not split"),
+    }
+}
+
+/// The text of the first row of `buf` that contains `needle`, as the cell where it starts.
+fn find_text(buf: &Buffer, needle: &str) -> Option<(u16, u16)> {
+    let area = buf.area;
+    for y in 0..area.height {
+        let line: String = (0..area.width).map(|x| buf[(x, y)].symbol()).collect();
+        if let Some(byte) = line.find(needle) {
+            return Some((line[..byte].chars().count() as u16, y));
+        }
+    }
+    None
+}
+
+#[test]
+fn clicking_a_tab_label_switches_tab() {
+    let mut app = App::new_default();
+    draw(&mut app);
+    let sql = rect_of(&app, &Hit::Tab(1));
+    click(&mut app, sql.x + 1, sql.y);
+    assert_eq!(active_name(&app), "sql");
+    // Hidden tabs have no label, so they cannot be clicked.
+    assert!(!app.hitmap.entries.iter().any(|(_, h)| *h == Hit::Tab(4)));
+}
+
+#[test]
+fn clicking_a_dock_toggle_focuses_then_hides_the_dock() {
+    let mut app = App::new_default();
+    draw(&mut app);
+    let git = rect_of(&app, &Hit::DockToggle("git"));
+    click(&mut app, git.x, git.y);
+    assert_eq!(
+        app.focus,
+        Focus::Dock(DockKind::Git),
+        "visible but not focused: focus it"
+    );
+    draw(&mut app);
+    let git = rect_of(&app, &Hit::DockToggle("git"));
+    click(&mut app, git.x, git.y);
+    assert!(
+        !app.ws.active_tab().docks.git,
+        "focused: the click hides it"
+    );
+    assert_eq!(app.focus, Focus::Center);
+}
+
+#[test]
+fn clicking_inside_a_pane_focuses_it() {
+    let mut app = App::new_default();
+    draw(&mut app);
+    let files = app
+        .pane_rects(app.screen)
+        .into_iter()
+        .find(|(id, _)| *id == app.docks.files)
+        .map(|(_, rect)| rect)
+        .expect("files pane");
+    click(&mut app, files.x + 3, files.y + 3);
+    assert_eq!(app.focus, Focus::Dock(DockKind::Files));
+    // A press on the top border of a centre pane focuses it. (Its left border is under the
+    // dock divider, where a press starts a drag instead.)
+    let editor = app.ws.active_tab().focus;
+    draw(&mut app);
+    let centre = rect_of(&app, &Hit::Pane(editor));
+    click(&mut app, centre.x + 5, centre.y);
+    assert_eq!(
+        app.focused_id(),
+        editor,
+        "the border still focuses the pane"
+    );
+}
+
+#[test]
+fn dragging_the_centre_divider_changes_the_ratio() {
+    let mut app = App::new_default();
+    app.run_command("pane.split_right", Vec::new());
+    draw(&mut app);
+    let divider = DividerId::Split {
+        path: Vec::new(),
+        dir: SplitDir::Right,
+    };
+    let boundary = rect_of(&app, &Hit::Divider(divider.clone()));
+    let area = app
+        .dividers(app.screen)
+        .into_iter()
+        .find(|(id, _, _)| *id == divider)
+        .map(|(_, _, area)| area)
+        .expect("the split's area");
+    assert!((root_ratio(&app) - 0.5).abs() < 1e-6);
+
+    let t = Instant::now();
+    press_at(&mut app, boundary.x, boundary.y + 3, t);
+    let target = area.x + area.width * 3 / 4;
+    app.handle_mouse_at(
+        mouse(
+            MouseEventKind::Drag(MouseButton::Left),
+            target,
+            boundary.y + 3,
+        ),
+        t,
+    );
+    let expected = f32::from(target - area.x) / f32::from(area.width);
+    assert!(
+        (root_ratio(&app) - expected).abs() < 1e-6,
+        "ratio {}",
+        root_ratio(&app)
+    );
+    app.handle_mouse_at(mouse(MouseEventKind::Up(MouseButton::Left), target, 0), t);
+    assert_eq!(app.drag, None);
+}
+
+#[test]
+fn dragging_the_left_dock_edge_changes_its_width() {
+    let mut app = App::new_default();
+    draw(&mut app);
+    let edge = rect_of(&app, &Hit::Divider(DividerId::LeftWidth));
+    assert_eq!(app.ws.docks.left_width, 28);
+    let t = Instant::now();
+    press_at(&mut app, edge.x, 5, t);
+    app.handle_mouse_at(mouse(MouseEventKind::Drag(MouseButton::Left), 40, 5), t);
+    assert_eq!(app.ws.docks.left_width, 40);
+    // Dragging past the limit stops at it, as the keys do.
+    app.handle_mouse_at(mouse(MouseEventKind::Drag(MouseButton::Left), 500, 5), t);
+    assert_eq!(app.ws.docks.left_width, 120);
+}
+
+#[test]
+fn dragging_the_files_git_divider_changes_the_left_column_split() {
+    let mut app = App::new_default();
+    draw(&mut app);
+    let divider = rect_of(&app, &Hit::Divider(DividerId::LeftSplit));
+    let column = app
+        .dividers(app.screen)
+        .iter()
+        .find(|(id, _, _)| *id == DividerId::LeftSplit)
+        .map(|(_, _, area)| *area)
+        .expect("left column");
+    let t = Instant::now();
+    press_at(&mut app, column.x + 2, divider.y, t);
+    let row = column.y + column.height / 4;
+    app.handle_mouse_at(
+        mouse(MouseEventKind::Drag(MouseButton::Left), column.x + 2, row),
+        t,
+    );
+    let expected = f32::from(row - column.y) / f32::from(column.height);
+    assert!((app.ws.docks.left_split - expected).abs() < 1e-6);
+    draw(&mut app);
+    let files = app
+        .pane_rects(app.screen)
+        .into_iter()
+        .find(|(id, _)| *id == app.docks.files)
+        .map(|(_, r)| r)
+        .expect("files");
+    assert_eq!(
+        files.height,
+        (f32::from(column.height) * app.ws.docks.left_split).round() as u16
+    );
+}
+
+#[test]
+fn double_click_on_a_divider_resets_it() {
+    let mut app = App::new_default();
+    app.run_command("pane.split_right", Vec::new());
+    app.ws.docks.left_width = 40;
+    draw(&mut app);
+    let edge = rect_of(&app, &Hit::Divider(DividerId::LeftWidth));
+    let split_id = DividerId::Split {
+        path: Vec::new(),
+        dir: SplitDir::Right,
+    };
+    let split = rect_of(&app, &Hit::Divider(split_id));
+
+    let t = Instant::now();
+    press_at(&mut app, split.x, split.y + 3, t);
+    app.handle_mouse_at(
+        mouse(
+            MouseEventKind::Drag(MouseButton::Left),
+            split.x + 8,
+            split.y + 3,
+        ),
+        t,
+    );
+    app.handle_mouse_at(
+        mouse(MouseEventKind::Up(MouseButton::Left), split.x + 8, 0),
+        t,
+    );
+    assert!(
+        (root_ratio(&app) - 0.5).abs() > 0.05,
+        "the drag moved the split"
+    );
+
+    // Two presses in the same cell within 400 ms are a double click; the second resets.
+    press_at(&mut app, split.x, split.y + 3, t);
+    press_at(
+        &mut app,
+        split.x,
+        split.y + 3,
+        t + Duration::from_millis(300),
+    );
+    app.handle_mouse_at(
+        mouse(MouseEventKind::Up(MouseButton::Left), split.x, split.y + 3),
+        t,
+    );
+    assert!((root_ratio(&app) - 0.5).abs() < 1e-6, "back to 50%");
+
+    // The dock edge resets to its default width.
+    press_at(&mut app, edge.x, 5, t);
+    press_at(&mut app, edge.x, 5, t + Duration::from_millis(100));
+    assert_eq!(app.ws.docks.left_width, 28);
+}
+
+#[test]
+fn presses_further_apart_than_400_ms_are_not_a_double_click() {
+    let mut app = App::new_default();
+    draw(&mut app);
+    let edge = rect_of(&app, &Hit::Divider(DividerId::LeftWidth));
+    let t = Instant::now();
+    app.ws.docks.left_width = 40;
+    press_at(&mut app, edge.x, 5, t);
+    press_at(&mut app, edge.x, 5, t + Duration::from_millis(401));
+    assert_eq!(app.ws.docks.left_width, 40);
+}
+
+#[test]
+fn scrolling_an_unfocused_files_pane_leaves_focus_alone() {
+    let mut app = App::new_default();
+    draw(&mut app);
+    let files = app
+        .pane_rects(app.screen)
+        .into_iter()
+        .find(|(id, _)| *id == app.docks.files)
+        .map(|(_, rect)| rect)
+        .expect("files pane");
+    let before = app.panes[&app.docks.files].save_state();
+    let focus = app.focus;
+    app.handle_mouse_at(
+        mouse(MouseEventKind::ScrollDown, files.x + 2, files.y + 2),
+        Instant::now(),
+    );
+    assert_eq!(app.focus, focus, "the wheel does not move focus");
+    let after = app.panes[&app.docks.files].save_state();
+    assert_ne!(
+        before["selected"], after["selected"],
+        "the wheel reached the tree"
+    );
+}
+
+#[test]
+fn double_clicking_a_file_in_the_tree_opens_it() {
+    // The fixture must outlive the test: the editor reads the file from disk.
+    let fixture = Fixture::new();
+    let mut app = App::new_with_root(&fixture.root());
+    let buf = draw(&mut app);
+    let (x, y) = find_text(&buf, "README.md").expect("README.md in the tree");
+    let t = Instant::now();
+    press_at(&mut app, x + 1, y, t);
+    assert_eq!(app.ws.active_tab().name, "code", "one click only selects");
+    assert_ne!(app.focused_kind(), PaneKind::Editor);
+    press_at(&mut app, x + 1, y, t + Duration::from_millis(150));
+    assert_eq!(app.focused_kind(), PaneKind::Editor);
+    assert_eq!(
+        app.panes[&app.focused_id()].title(),
+        "README.md",
+        "the file is open in the focused editor"
+    );
+}
+
+#[test]
+fn a_click_closes_the_menu_without_running_anything() {
+    let mut app = App::new_default();
+    draw(&mut app);
+    app.mode = Mode::Menu;
+    let focus = app.focus;
+    click(&mut app, 50, 15);
+    assert!(matches!(app.mode, Mode::Normal));
+    assert_eq!(app.focus, focus);
 }

@@ -6,6 +6,7 @@
 //! shell; it is what the tests use.
 
 mod keys;
+mod mouse;
 mod session;
 mod view;
 
@@ -17,10 +18,12 @@ use std::path::PathBuf;
 
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Constraint, Layout, Rect};
 use robotou_core::{Ctx, Handled, MenuItem, Pane, PaneEvent, PaneKind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use vt100::MouseProtocolMode;
 
 use session::{clamp_size, default_shell, shell_name, Size, TermSession};
 
@@ -292,6 +295,51 @@ impl TerminalPane {
         }
     }
 
+    /// Mouse on the pane. Row 0 is the sub-tab strip. In the body, the wheel scrolls the
+    /// scrollback unless the program asked for mouse reporting, in which case every event the
+    /// program wants is sent to it as an SGR sequence.
+    fn mouse(&mut self, ev: MouseEvent) -> Handled {
+        if self.sessions.is_empty() {
+            return Handled::No;
+        }
+        if ev.row == 0 {
+            if ev.kind == MouseEventKind::Down(MouseButton::Left) {
+                let widths: Vec<usize> = self
+                    .tab_labels()
+                    .iter()
+                    .map(|(text, _)| text.chars().count())
+                    .collect();
+                if let Some(index) = mouse::strip_index(&widths, ev.column) {
+                    self.active = index;
+                    self.sessions[index].unread = false;
+                }
+            }
+            return Handled::Yes;
+        }
+        let Some(session) = self.sessions.get(self.active) else {
+            return Handled::No;
+        };
+        let mode = session.screen_with(|s| s.mouse_protocol_mode());
+        let body = MouseEvent {
+            row: ev.row - 1,
+            ..ev
+        };
+        match (ev.kind, mode) {
+            (MouseEventKind::ScrollUp, MouseProtocolMode::None) => self.scroll(3),
+            (MouseEventKind::ScrollDown, MouseProtocolMode::None) => self.scroll(-3),
+            _ => {
+                let Some(bytes) = mouse::report(&body, mode) else {
+                    return Handled::No;
+                };
+                if let Some(session) = self.sessions.get_mut(self.active) {
+                    session.set_scrollback(0);
+                    session.write(&bytes);
+                }
+            }
+        }
+        Handled::Yes
+    }
+
     /// Whether the active program is on the alternate screen (vim, less, htop and so on).
     fn alternate_screen(&self) -> bool {
         self.sessions
@@ -361,6 +409,10 @@ impl Pane for TerminalPane {
         session.set_scrollback(0);
         session.write(&bytes);
         Handled::Yes
+    }
+
+    fn handle_mouse(&mut self, ev: MouseEvent, _ctx: &mut Ctx) -> Handled {
+        self.mouse(ev)
     }
 
     fn handle_event(&mut self, ev: &PaneEvent, ctx: &mut Ctx) {

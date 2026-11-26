@@ -6,7 +6,8 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 use ratatui::Frame;
-use robotou_core::Pane;
+use robotou_core::hitmap::contains;
+use robotou_core::{Hit, HitMap, Pane};
 
 use crate::app::{App, DockKind};
 use crate::modes::{CmdLineState, GotoState, Mode, PaletteState, MENU_GLOBAL};
@@ -49,14 +50,24 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     let focused = app.focused_id();
     let numbers = app.numbered_panes();
 
-    for (id, rect) in rects {
+    let mut hits = HitMap::new();
+    for &(id, rect) in &rects {
+        hits.push(rect, Hit::Pane(id));
         let number = numbers.iter().position(|p| *p == id).map(|i| i + 1);
         if let Some(pane) = app.panes.get_mut(&id) {
             draw_pane(frame, rect, pane.as_mut(), number, id == focused);
         }
     }
 
-    render_tab_bar(frame, r.tabs, app);
+    for (rect, hit) in render_tab_bar(frame, r.tabs, app) {
+        hits.push(rect, hit);
+    }
+    // Dividers go last so that they win over the borders they cover.
+    for (id, boundary, _) in app.dividers(area) {
+        hits.push(boundary, Hit::Divider(id));
+    }
+    app.hitmap = hits;
+
     render_status(frame, r.status, app);
     match &app.mode {
         Mode::CmdLine(state) => render_cmdline(frame, r.hint, r.status, state),
@@ -100,9 +111,34 @@ fn draw_pane(
     pane.render(inner, frame.buffer_mut(), focused);
 }
 
-fn render_tab_bar(frame: &mut Frame, area: Rect, app: &App) {
-    let mut spans = Vec::new();
-    let mut used = 0usize;
+/// Adds one label followed by a space at column `x` of row `y`. Returns the column after it.
+fn push_label(
+    spans: &mut Vec<Span<'_>>,
+    hits: &mut Vec<(Rect, Hit)>,
+    x: u16,
+    y: u16,
+    text: String,
+    style: Style,
+    hit: Hit,
+) -> u16 {
+    let width = text.chars().count() as u16;
+    hits.push((
+        Rect {
+            x,
+            y,
+            width,
+            height: 1,
+        },
+        hit,
+    ));
+    spans.push(Span::styled(text, style));
+    spans.push(Span::raw(" "));
+    x.saturating_add(width + 1)
+}
+
+/// Draws the tab bar and returns the rectangle of every tab label and dock toggle.
+fn render_tab_bar(frame: &mut Frame, area: Rect, app: &App) -> Vec<(Rect, Hit)> {
+    let mut tabs = Vec::new();
     for index in app.ws.visible_indices() {
         let number = app.ws.tab_number(index).unwrap_or(0);
         let name = &app.ws.tabs[index].name;
@@ -114,14 +150,11 @@ fn render_tab_bar(frame: &mut Frame, area: Rect, app: &App) {
         } else {
             Style::default().fg(Color::Gray)
         };
-        let text = format!(" {number} {name} ");
-        used += text.chars().count() + 1;
-        spans.push(Span::styled(text, style));
-        spans.push(Span::raw(" "));
+        tabs.push((format!(" {number} {name} "), style, Hit::Tab(index)));
     }
 
     let tab = app.ws.active_tab();
-    let mut right = Vec::new();
+    let mut docks = Vec::new();
     for kind in DockKind::ALL {
         let style = if kind.visible(tab) {
             Style::default()
@@ -130,16 +163,33 @@ fn render_tab_bar(frame: &mut Frame, area: Rect, app: &App) {
         } else {
             Style::default().fg(Color::DarkGray)
         };
-        let text = format!(" {} ", kind.label());
-        used += text.chars().count() + 1;
-        right.push(Span::styled(text, style));
-        right.push(Span::raw(" "));
+        docks.push((
+            format!(" {} ", kind.label()),
+            style,
+            Hit::DockToggle(kind.label()),
+        ));
     }
 
+    let used: usize = tabs
+        .iter()
+        .chain(&docks)
+        .map(|(text, _, _)| text.chars().count() + 1)
+        .sum();
     let pad = (area.width as usize).saturating_sub(used);
+
+    let mut spans = Vec::new();
+    let mut hits = Vec::new();
+    let mut x = area.x;
+    for (text, style, hit) in tabs {
+        x = push_label(&mut spans, &mut hits, x, area.y, text, style, hit);
+    }
     spans.push(Span::raw(" ".repeat(pad)));
-    spans.extend(right);
+    x = x.saturating_add(pad as u16);
+    for (text, style, hit) in docks {
+        x = push_label(&mut spans, &mut hits, x, area.y, text, style, hit);
+    }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    hits
 }
 
 fn render_status(frame: &mut Frame, area: Rect, app: &App) {
@@ -265,6 +315,41 @@ fn render_goto(frame: &mut Frame, screen: Rect, state: &GotoState) {
     );
 }
 
+/// The box of a popup (palette, go-to-file) centred on `screen`.
+pub fn popup_area(screen: Rect) -> Rect {
+    let width = screen.width.min(72);
+    let height = screen.height.min(18);
+    Rect {
+        x: screen.x + (screen.width - width) / 2,
+        y: screen.y + (screen.height - height) / 2,
+        width,
+        height,
+    }
+}
+
+/// The first list row shown in a popup with `visible` rows, so that `selected` is the last one
+/// when the list does not fit.
+fn popup_first(selected: usize, visible: usize) -> usize {
+    (selected + 1).saturating_sub(visible)
+}
+
+/// The index of the list row of popup `area` under cell `(x, y)`, if that cell is a row of
+/// the list (the query line is not one). `count` is the number of rows in the list.
+pub fn popup_row_at(area: Rect, selected: usize, count: usize, x: u16, y: u16) -> Option<usize> {
+    let inner = Rect {
+        x: area.x.saturating_add(1),
+        y: area.y.saturating_add(1),
+        width: area.width.saturating_sub(2),
+        height: area.height.saturating_sub(2),
+    };
+    if !contains(inner, x, y) || y == inner.y {
+        return None;
+    }
+    let visible = inner.height.saturating_sub(1) as usize;
+    let index = popup_first(selected, visible) + usize::from(y - inner.y - 1);
+    (index < count).then_some(index)
+}
+
 /// A centred box with a query line and a list of rows; the selected row is reversed.
 fn render_popup(
     frame: &mut Frame,
@@ -274,14 +359,7 @@ fn render_popup(
     rows: &[String],
     selected: usize,
 ) {
-    let width = screen.width.min(72);
-    let height = screen.height.min(18);
-    let area = Rect {
-        x: screen.x + (screen.width - width) / 2,
-        y: screen.y + (screen.height - height) / 2,
-        width,
-        height,
-    };
+    let area = popup_area(screen);
     frame.render_widget(Clear, area);
     let block = Block::bordered().title(title);
     let inner = block.inner(area);
@@ -289,7 +367,7 @@ fn render_popup(
 
     let mut lines = vec![Line::from(format!("> {query}"))];
     let visible = inner.height.saturating_sub(1) as usize;
-    let first = (selected + 1).saturating_sub(visible);
+    let first = popup_first(selected, visible);
     for (i, text) in rows.iter().enumerate().skip(first).take(visible) {
         let style = if i == selected {
             Style::default().add_modifier(Modifier::REVERSED)

@@ -3,6 +3,7 @@
 mod app;
 mod logging;
 mod modes;
+mod mouse;
 mod panes;
 mod persist;
 mod run;

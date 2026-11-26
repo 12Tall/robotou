@@ -21,7 +21,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ratatui::buffer::Buffer;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::layout::{Constraint, Layout, Rect};
 use robotou_core::{CommandId, Ctx, Handled, MenuItem, Pane, PaneEvent, PaneKind};
 use serde::{Deserialize, Serialize};
@@ -316,6 +318,73 @@ impl GitPane {
         }
     }
 
+    /// Mouse on the panel. Row 0 is the sub-tab strip; the lists start on row 1. A click
+    /// selects a row, a double click activates it (Enter), and the wheel scrolls the list.
+    fn mouse(&mut self, ev: MouseEvent, ctx: &mut Ctx) -> Handled {
+        if !matches!(self.state, RepoState::Ready(_)) {
+            return Handled::No;
+        }
+        let double = ctx.double_click();
+        if ev.row == 0 {
+            if ev.kind == MouseEventKind::Down(MouseButton::Left) {
+                if let Some(sub) = strip_sub_at(ev.column) {
+                    self.sub = sub;
+                }
+            }
+            return Handled::Yes;
+        }
+        let height = self.page;
+        match ev.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                let offset = (ev.row - 1) as usize;
+                match self.sub {
+                    SubTab::Log => {
+                        let index = self.log_top + offset;
+                        if index >= self.commits.len() {
+                            return Handled::No;
+                        }
+                        self.log_sel = index;
+                    }
+                    SubTab::Changes => {
+                        let index = self.changes_top + offset;
+                        if index >= self.rows.len() {
+                            return Handled::No;
+                        }
+                        self.changes_sel = index;
+                    }
+                }
+                if double {
+                    self.activate(ctx);
+                }
+            }
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                let delta = if ev.kind == MouseEventKind::ScrollUp {
+                    -WHEEL_ROWS
+                } else {
+                    WHEEL_ROWS
+                };
+                match self.sub {
+                    SubTab::Log => scroll_list(
+                        &mut self.log_top,
+                        &mut self.log_sel,
+                        self.commits.len(),
+                        height,
+                        delta,
+                    ),
+                    SubTab::Changes => scroll_list(
+                        &mut self.changes_top,
+                        &mut self.changes_sel,
+                        self.rows.len(),
+                        height,
+                        delta,
+                    ),
+                }
+            }
+            _ => return Handled::No,
+        }
+        Handled::Yes
+    }
+
     fn move_selection(&mut self, delta: isize) {
         match self.sub {
             SubTab::Log => {
@@ -540,6 +609,10 @@ impl Pane for GitPane {
         }
     }
 
+    fn handle_mouse(&mut self, ev: MouseEvent, ctx: &mut Ctx) -> Handled {
+        self.mouse(ev, ctx)
+    }
+
     fn handle_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
         let mods = key.modifiers;
         let ctrl = mods.contains(KeyModifiers::CONTROL);
@@ -696,6 +769,38 @@ impl Pane for GitPane {
             _ => return false,
         }
         true
+    }
+}
+
+/// Rows the wheel moves a list by.
+const WHEEL_ROWS: isize = 3;
+
+/// The sub-tab a click on the strip at `column` selects. The labels are ` Log ` and
+/// ` Changes `, each followed by a space.
+fn strip_sub_at(column: u16) -> Option<SubTab> {
+    let log = " Log ".chars().count() as u16 + 1;
+    let changes = " Changes ".chars().count() as u16 + 1;
+    if column < log {
+        Some(SubTab::Log)
+    } else if column < log + changes {
+        Some(SubTab::Changes)
+    } else {
+        None
+    }
+}
+
+/// Moves the window of a list by `delta` rows. The selection is pulled into the window only
+/// when the window has moved past it.
+fn scroll_list(top: &mut usize, selected: &mut usize, len: usize, height: usize, delta: isize) {
+    let Some(last) = len.checked_sub(1) else {
+        return;
+    };
+    let height = height.max(1);
+    *top = (*top as isize + delta).clamp(0, last as isize) as usize;
+    if *selected < *top {
+        *selected = *top;
+    } else if *selected >= *top + height {
+        *selected = (*top + height - 1).min(last);
     }
 }
 

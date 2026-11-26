@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 
 use ignore::WalkBuilder;
 use ratatui::buffer::Buffer as Screen;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use robotou_core::{CommandId, Ctx, Handled, MenuItem, Pane, PaneEvent, PaneKind};
@@ -162,6 +164,50 @@ impl FilesPane {
         self.selected = rows[index].path.clone();
     }
 
+    /// Rows the wheel moves the view by.
+    const WHEEL_ROWS: isize = 3;
+
+    /// Click: select the row; a second click on a selected folder opens or folds it; a double
+    /// click on a file opens it. Wheel: moves the view, and the selection follows only when it
+    /// leaves the view.
+    fn mouse(&mut self, ev: MouseEvent, ctx: &mut Ctx) -> Handled {
+        let rows = self.tree.rows();
+        match ev.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                let Some(row) = rows.get(self.top + ev.row as usize).cloned() else {
+                    return Handled::No;
+                };
+                let was_selected = row.path == self.selected;
+                self.selected = row.path.clone();
+                if row.is_dir {
+                    if was_selected {
+                        self.tree.set_expanded(&row.path, !row.expanded);
+                    }
+                } else if ctx.double_click() {
+                    ctx.open_file(row.path);
+                }
+            }
+            MouseEventKind::ScrollUp => self.wheel(&rows, -Self::WHEEL_ROWS),
+            MouseEventKind::ScrollDown => self.wheel(&rows, Self::WHEEL_ROWS),
+            _ => return Handled::No,
+        }
+        Handled::Yes
+    }
+
+    fn wheel(&mut self, rows: &[Row], delta: isize) {
+        let Some(last) = rows.len().checked_sub(1) else {
+            return;
+        };
+        let height = self.page_height.max(1);
+        self.top = (self.top as isize + delta).clamp(0, last as isize) as usize;
+        let index = self.index_in(rows);
+        if index < self.top {
+            self.selected = rows[self.top].path.clone();
+        } else if index >= self.top + height {
+            self.selected = rows[(self.top + height - 1).min(last)].path.clone();
+        }
+    }
+
     fn key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
         if key
             .modifiers
@@ -272,6 +318,10 @@ impl Pane for FilesPane {
         self.key(key, ctx)
     }
 
+    fn handle_mouse(&mut self, ev: MouseEvent, ctx: &mut Ctx) -> Handled {
+        self.mouse(ev, ctx)
+    }
+
     fn handle_event(&mut self, ev: &PaneEvent, _ctx: &mut Ctx) {
         if let PaneEvent::GitStatus(map) = ev {
             self.set_git_status(map.as_ref().clone());
@@ -374,6 +424,106 @@ mod tests {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default()
+    }
+
+    fn mouse(kind: MouseEventKind, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column: 1,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    fn click(pane: &mut FilesPane, row: u16, double: bool) -> Vec<Request> {
+        let mut ctx = Ctx::new();
+        ctx.set_double_click(double);
+        pane.handle_mouse(
+            mouse(MouseEventKind::Down(MouseButton::Left), row),
+            &mut ctx,
+        );
+        ctx.take_requests()
+    }
+
+    /// Index of the row named `name` in the visible tree.
+    fn row_of(pane: &FilesPane, name: &str) -> u16 {
+        pane.tree
+            .rows()
+            .iter()
+            .position(|r| r.name == name)
+            .expect("row") as u16
+    }
+
+    #[test]
+    fn click_selects_then_a_second_click_toggles_a_folder() {
+        let project = Project::new("click-dir");
+        let mut pane = FilesPane::new(&project.0);
+        pane.render(
+            Rect::new(0, 0, 30, 10),
+            &mut Screen::empty(Rect::new(0, 0, 30, 10)),
+            true,
+        );
+        let src = row_of(&pane, "src");
+        click(&mut pane, src, false);
+        assert_eq!(selected_name(&pane), "src");
+        assert!(
+            !pane.tree.rows().iter().any(|r| r.name == "main.rs"),
+            "still folded"
+        );
+        click(&mut pane, src, false);
+        assert!(
+            pane.tree.rows().iter().any(|r| r.name == "main.rs"),
+            "second click expands"
+        );
+    }
+
+    #[test]
+    fn double_click_on_a_file_opens_it() {
+        let project = Project::new("click-file");
+        let mut pane = FilesPane::new(&project.0);
+        pane.render(
+            Rect::new(0, 0, 30, 10),
+            &mut Screen::empty(Rect::new(0, 0, 30, 10)),
+            true,
+        );
+        press(&mut pane, KeyCode::Down);
+        press(&mut pane, KeyCode::Enter);
+        let readme = row_of(&pane, "README.md");
+        assert!(
+            click(&mut pane, readme, false).is_empty(),
+            "one click only selects"
+        );
+        assert_eq!(selected_name(&pane), "README.md");
+        assert_eq!(
+            click(&mut pane, readme, true),
+            vec![Request::OpenFile(project.0.join("README.md"))]
+        );
+    }
+
+    #[test]
+    fn wheel_scrolls_the_view_and_keeps_the_selection_visible() {
+        let project = Project::new("wheel");
+        let mut pane = FilesPane::new(&project.0);
+        // Expand src and deep so there are more rows than the view shows.
+        press(&mut pane, KeyCode::Down);
+        press(&mut pane, KeyCode::Enter);
+        pane.render(
+            Rect::new(0, 0, 30, 2),
+            &mut Screen::empty(Rect::new(0, 0, 30, 2)),
+            true,
+        );
+        let before = selected_name(&pane);
+        let mut ctx = Ctx::new();
+        pane.handle_mouse(mouse(MouseEventKind::ScrollDown, 0), &mut ctx);
+        assert_eq!(pane.top, 3.min(pane.tree.rows().len() - 1));
+        assert_ne!(
+            selected_name(&pane),
+            before,
+            "the selection left the view and moved"
+        );
+        pane.handle_mouse(mouse(MouseEventKind::ScrollUp, 0), &mut ctx);
+        assert_eq!(pane.top, 0);
+        assert!(ctx.is_empty());
     }
 
     #[test]

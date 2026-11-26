@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use ratatui::buffer::Buffer;
-use ratatui::crossterm::event::KeyEvent;
+use ratatui::crossterm::event::{KeyEvent, MouseEvent};
 use ratatui::layout::Rect;
 use serde::{Deserialize, Serialize};
 
@@ -85,6 +85,7 @@ pub struct MenuItem {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Ctx {
     requests: Vec<Request>,
+    double_click: bool,
 }
 
 /// A single request recorded in a [`Ctx`].
@@ -166,6 +167,16 @@ impl Ctx {
     pub fn is_empty(&self) -> bool {
         self.requests.is_empty()
     }
+
+    /// Set by the app while it forwards a mouse press that completes a double click.
+    pub fn set_double_click(&mut self, on: bool) {
+        self.double_click = on;
+    }
+
+    /// True when the mouse event being handled is the second press of a double click.
+    pub fn double_click(&self) -> bool {
+        self.double_click
+    }
 }
 
 /// The contract every pane implements.
@@ -178,6 +189,12 @@ pub trait Pane {
     fn render(&mut self, area: Rect, buf: &mut Buffer, focused: bool);
     /// Handles a key press while focused.
     fn handle_key(&mut self, _key: KeyEvent, _ctx: &mut Ctx) -> Handled {
+        Handled::No
+    }
+    /// Handles a mouse event. `ev` is relative to the pane's inner area (the rectangle inside
+    /// its border), so `(0, 0)` is the top-left cell of the content. Scroll events arrive
+    /// whether or not the pane has focus.
+    fn handle_mouse(&mut self, _ev: MouseEvent, _ctx: &mut Ctx) -> Handled {
         Handled::No
     }
     /// Handles a non-key event such as a sub-tab change.

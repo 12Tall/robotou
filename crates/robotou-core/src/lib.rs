@@ -3,6 +3,7 @@
 
 pub mod cmdline;
 pub mod command;
+pub mod hitmap;
 pub mod keymap;
 pub mod layout;
 pub mod pane;
@@ -11,6 +12,7 @@ pub mod theme;
 pub mod workspace;
 
 pub use command::{CommandId, CommandRegistry, CommandSpec};
+pub use hitmap::{DividerId, Hit, HitMap};
 pub use keymap::{Binding, Chord, Keymap, KeymapError, When};
 pub use layout::{neighbor_in, Direction, Layout, SplitDir};
 pub use pane::{Ctx, Handled, MenuItem, Pane, PaneEvent, PaneId, PaneKind, Request};
