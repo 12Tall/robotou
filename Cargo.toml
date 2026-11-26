@@ -37,6 +37,7 @@ arboard = { version = "3", default-features = false }
 ureq = { version = "3", default-features = false, features = ["rustls", "json"] }
 scraper = "0.29"
 url = "2"
+rusqlite = { version = "0.43", features = ["bundled", "column_metadata", "column_decltype"] }
 
 [profile.release]
 lto = "thin"
