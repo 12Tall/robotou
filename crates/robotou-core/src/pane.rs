@@ -10,6 +10,7 @@ use ratatui::layout::Rect;
 use serde::{Deserialize, Serialize};
 
 use crate::command::{CommandId, CommandSpec};
+use crate::lsp::{DocSync, FileEdits, Location, LspCall, LspPos, LspReply};
 
 /// Stable identifier of a pane inside a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -29,6 +30,10 @@ pub enum PaneKind {
     Terminal,
     /// Agent panel.
     Agent,
+    /// Diagnostics of every file, grouped by file.
+    Problems,
+    /// A list of locations: find usages or definitions.
+    Usages,
     /// Stand-in pane with a label.
     Placeholder(String),
 }
@@ -42,6 +47,8 @@ impl PaneKind {
             PaneKind::Git => "git",
             PaneKind::Terminal => "terminal",
             PaneKind::Agent => "agent",
+            PaneKind::Problems => "problems",
+            PaneKind::Usages => "usages",
             PaneKind::Placeholder(name) => name,
         }
     }
@@ -68,6 +75,16 @@ pub enum PaneEvent {
     /// Git status of the repository: absolute path to a status letter (`M`, `A`, `?`, `D`, ...).
     /// Sent to every pane when it changes.
     GitStatus(Arc<HashMap<PathBuf, char>>),
+    /// An answer from a language server. Diagnostics go to every pane; other answers only to the
+    /// pane they concern.
+    Lsp(Arc<LspReply>),
+    /// A list of locations for the usages pane, with the text of each location's line.
+    Locations {
+        /// Heading of the list, e.g. `Usages` or `Definitions`.
+        title: String,
+        /// The locations and the text of their lines.
+        items: Vec<(Location, String)>,
+    },
 }
 
 /// One entry of a context menu (the Esc which-key menu).
@@ -113,6 +130,13 @@ pub enum Request {
     },
     /// Deliver an event to every pane, the sender included.
     Broadcast(PaneEvent),
+    /// Ask a language server for something about a document.
+    Lsp(LspCall),
+    /// Tell the language servers about a document change, open, save or close.
+    LspSync(DocSync),
+    /// Apply edits to several files: open the files that are not open, then edit them as one
+    /// undo step each, without saving.
+    WorkspaceEdit(FileEdits),
 }
 
 impl Ctx {
@@ -156,6 +180,21 @@ impl Ctx {
     /// Requests that an event is delivered to every pane.
     pub fn broadcast(&mut self, event: PaneEvent) {
         self.requests.push(Request::Broadcast(event));
+    }
+
+    /// Requests a language-server call.
+    pub fn lsp(&mut self, call: LspCall) {
+        self.requests.push(Request::Lsp(call));
+    }
+
+    /// Reports a document change to the language servers.
+    pub fn lsp_sync(&mut self, sync: DocSync) {
+        self.requests.push(Request::LspSync(sync));
+    }
+
+    /// Requests that edits are applied to files (see [`Request::WorkspaceEdit`]).
+    pub fn workspace_edit(&mut self, edits: FileEdits) {
+        self.requests.push(Request::WorkspaceEdit(edits));
     }
 
     /// Removes and returns all requests recorded so far.
@@ -235,6 +274,14 @@ pub trait Pane {
     /// Runs a command the app does not know itself. Returns true when the pane handled it.
     fn run_command(&mut self, _id: &str, _args: &[String], _ctx: &mut Ctx) -> bool {
         false
+    }
+    /// The file and cursor position of an editor pane; `None` for other panes.
+    fn location(&self) -> Option<(PathBuf, LspPos)> {
+        None
+    }
+    /// The text of line `line` (zero based) of an open file in this pane, if it has that file.
+    fn open_text_line(&self, _path: &std::path::Path, _line: u32) -> Option<String> {
+        None
     }
     /// Names of unsaved buffers, checked before the app quits.
     fn unsaved_files(&self) -> Vec<String> {

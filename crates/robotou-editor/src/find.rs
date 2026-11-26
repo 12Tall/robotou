@@ -111,7 +111,7 @@ impl FindState {
 impl EditorPane {
     /// Rows the bar takes at the top of the editor: find, replace, and the go-to prompt.
     pub(crate) fn bar_rows(&self) -> u16 {
-        self.find.rows() + u16::from(self.goto.is_some())
+        self.find.rows() + u16::from(self.goto.is_some()) + u16::from(self.rename.is_some())
     }
 
     /// Recomputes the matches when the query, regex mode, buffer or buffer version changed.
@@ -466,6 +466,14 @@ impl EditorPane {
                 TextSpan::raw(text.clone()),
                 TextSpan::styled(" ", caret),
                 TextSpan::styled("   line or line:col · Enter go · Esc cancel", dim),
+            ]));
+        }
+        if let Some(text) = &self.rename {
+            lines.push(Line::from(vec![
+                TextSpan::styled(" Rename to: ", bold),
+                TextSpan::raw(text.clone()),
+                TextSpan::styled(" ", caret),
+                TextSpan::styled("   Enter rename · Esc cancel", dim),
             ]));
         }
         Paragraph::new(lines).render(area, screen);

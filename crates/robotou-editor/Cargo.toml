@@ -22,6 +22,7 @@ tree-sitter-toml-ng.workspace = true
 tree-sitter-bash.workspace = true
 tree-sitter-md.workspace = true
 regex.workspace = true
+nucleo-matcher.workspace = true
 arboard.workspace = true
 
 [dev-dependencies]

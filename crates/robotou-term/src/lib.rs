@@ -423,7 +423,7 @@ impl Pane for TerminalPane {
             }
             PaneEvent::NewSubTab => self.open_session(None),
             PaneEvent::CloseSubTab => self.close_active(),
-            PaneEvent::GitStatus(_) => Ok(()),
+            PaneEvent::GitStatus(_) | PaneEvent::Lsp(_) | PaneEvent::Locations { .. } => Ok(()),
         };
         if let Err(message) = result {
             ctx.notify(message);

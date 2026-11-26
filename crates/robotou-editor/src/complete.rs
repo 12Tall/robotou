@@ -1,0 +1,984 @@
+//! The language popups of the editor: completion, signature help, the rename prompt, and the
+//! code-action list, plus the formatting and workspace edits that come back from the servers.
+//! Each popup is a small state on [`EditorPane`]; keys reach it through [`EditorPane::popup_key`]
+//! and it closes itself when the text under it moves away.
+
+use std::ops::Range;
+use std::path::Path;
+
+use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
+use nucleo_matcher::{Config, Matcher, Utf32Str};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use robotou_core::{
+    CodeActionC, CompletionItem, Ctx, FileEdits, Handled, LspCall, LspCallKind, LspPos, LspRange,
+    SignatureInfo, SignatureParam, TextEditC,
+};
+
+use ratatui::buffer::Buffer as Screen;
+use ratatui::layout::Rect;
+
+use crate::lsp::cursor_lsp_pos;
+use crate::{view, EditorPane};
+
+/// Rows a popup list shows at most.
+pub const MAX_ROWS: usize = 10;
+
+/// Identifier characters: the ones a completion word is made of.
+pub fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// Char column where the identifier that ends at `col` starts (`col` itself when none).
+pub fn word_start(chars: &[char], col: usize) -> usize {
+    let col = col.min(chars.len());
+    (0..col)
+        .rev()
+        .take_while(|&i| is_word_char(chars[i]))
+        .last()
+        .unwrap_or(col)
+}
+
+/// Indices of the items matching `prefix`, best score first and server order among equal
+/// scores. An empty prefix keeps every item in server order.
+pub fn rank(items: &[CompletionItem], prefix: &str) -> Vec<usize> {
+    if prefix.is_empty() {
+        return (0..items.len()).collect();
+    }
+    let mut matcher = Matcher::new(Config::DEFAULT);
+    let pattern = Pattern::parse(prefix, CaseMatching::Smart, Normalization::Smart);
+    let mut scratch = Vec::new();
+    let mut scored: Vec<(u32, usize)> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(index, item)| {
+            let haystack = Utf32Str::new(&item.label, &mut scratch);
+            pattern
+                .score(haystack, &mut matcher)
+                .map(|score| (score, index))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    scored.into_iter().map(|(_, index)| index).collect()
+}
+
+/// Text to insert with snippet syntax removed: `$0` and `$1` go, `${1:name}` leaves `name`.
+pub fn strip_snippet(text: &str) -> String {
+    if !text.contains('$') {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' if chars
+                .get(i + 1)
+                .is_some_and(|c| matches!(c, '$' | '}' | '\\')) =>
+            {
+                out.push(chars[i + 1]);
+                i += 2;
+            }
+            '$' if chars.get(i + 1) == Some(&'{') => {
+                match chars[i + 2..].iter().position(|c| *c == '}') {
+                    Some(close) => {
+                        let inner: String = chars[i + 2..i + 2 + close].iter().collect();
+                        if let Some((_, placeholder)) = inner.split_once(':') {
+                            out.push_str(placeholder);
+                        }
+                        i += close + 3;
+                    }
+                    None => {
+                        out.extend(&chars[i..]);
+                        break;
+                    }
+                }
+            }
+            '$' => {
+                i += 1;
+                while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
+                    i += 1;
+                }
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// The range of an accepted completion: the server's range, with its end moved to the cursor
+/// when the user typed more on that line since the request.
+fn accept_range(range: LspRange, cursor: LspPos) -> LspRange {
+    let mut range = range;
+    if range.start.line == cursor.line
+        && range.end.line == cursor.line
+        && cursor.col > range.end.col
+    {
+        range.end = cursor;
+    }
+    range
+}
+
+/// Moves `selected` by `delta` within `0..len` and keeps it inside the `top` window of
+/// [`MAX_ROWS`] rows.
+fn move_in_window(selected: &mut usize, top: &mut usize, len: usize, delta: isize) {
+    if len == 0 {
+        return;
+    }
+    let target = (*selected as isize + delta).clamp(0, len as isize - 1) as usize;
+    *selected = target;
+    let rows = MAX_ROWS.min(len);
+    if target < *top {
+        *top = target;
+    } else if target >= *top + rows {
+        *top = target + 1 - rows;
+    }
+}
+
+/// The completion popup: candidates of the word under the cursor, filtered by what was typed.
+#[derive(Debug, Clone)]
+pub struct Completion {
+    /// Line of the word being completed.
+    pub line: usize,
+    /// Char column where the word starts.
+    pub start: usize,
+    /// Every candidate, in server order.
+    pub items: Vec<CompletionItem>,
+    /// Indices into `items` that match the prefix, best first.
+    pub shown: Vec<usize>,
+    /// Index into `shown` of the selected row.
+    pub selected: usize,
+    /// Index into `shown` of the first visible row.
+    pub top: usize,
+}
+
+impl Completion {
+    fn refilter(&mut self, prefix: &str) {
+        self.shown = rank(&self.items, prefix);
+        self.selected = 0;
+        self.top = 0;
+    }
+
+    fn move_by(&mut self, delta: isize) {
+        move_in_window(&mut self.selected, &mut self.top, self.shown.len(), delta);
+    }
+
+    fn selected_item(&self) -> Option<&CompletionItem> {
+        self.shown.get(self.selected).map(|&i| &self.items[i])
+    }
+
+    /// The visible rows as text: label, kind, detail.
+    pub fn rows(&self) -> Vec<String> {
+        let end = (self.top + MAX_ROWS).min(self.shown.len());
+        let items: Vec<&CompletionItem> = self.shown[self.top..end]
+            .iter()
+            .map(|&i| &self.items[i])
+            .collect();
+        let label_width = items
+            .iter()
+            .map(|item| item.label.chars().count())
+            .max()
+            .unwrap_or(0)
+            .min(40);
+        items
+            .iter()
+            .map(|item| {
+                let label: String = item.label.chars().take(label_width).collect();
+                format!(
+                    "{label:<label_width$}  {kind:<11}{detail}",
+                    kind = item.kind,
+                    detail = item.detail
+                )
+            })
+            .collect()
+    }
+}
+
+/// The signature popup: the signature of the call the cursor is in, once the server answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Signature {
+    /// Line of the call; the popup closes when the cursor leaves it.
+    pub line: usize,
+    /// Open parentheses not yet closed.
+    pub depth: usize,
+    /// The answer to show, when there is one.
+    pub shown: Option<SignatureShown>,
+}
+
+/// A signature label and the char range of its active parameter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignatureShown {
+    /// The whole signature.
+    pub label: String,
+    /// Char range of the active parameter within `label`.
+    pub active: Option<Range<usize>>,
+}
+
+/// The code-action list.
+#[derive(Debug, Clone)]
+pub struct Actions {
+    /// The actions, in server order.
+    pub items: Vec<CodeActionC>,
+    /// Selected action.
+    pub selected: usize,
+    /// First visible action.
+    pub top: usize,
+}
+
+impl Actions {
+    /// Titles of the visible actions.
+    pub fn rows(&self) -> Vec<String> {
+        let end = (self.top + MAX_ROWS).min(self.items.len());
+        self.items[self.top..end]
+            .iter()
+            .map(|action| action.title.clone())
+            .collect()
+    }
+}
+
+/// The char range of parameter `index` in a signature label. Parameters are searched in order,
+/// so a name that appears twice finds its own occurrence.
+fn param_range(label: &str, params: &[SignatureParam], index: usize) -> Option<Range<usize>> {
+    let chars: Vec<char> = label.chars().collect();
+    let mut from = 0;
+    for (i, param) in params.iter().enumerate() {
+        let needle: Vec<char> = param.label.chars().collect();
+        if needle.is_empty() || needle.len() > chars.len() {
+            if i == index {
+                return None;
+            }
+            continue;
+        }
+        let at =
+            (from..=chars.len() - needle.len()).find(|&p| chars[p..p + needle.len()] == needle[..]);
+        match at {
+            Some(at) if i == index => return Some(at..at + needle.len()),
+            Some(at) => from = at + needle.len(),
+            None if i == index => return None,
+            None => {}
+        }
+    }
+    None
+}
+
+/// Position of a char pos as the server sees it.
+fn lsp_of(pos: (usize, usize)) -> LspPos {
+    LspPos::new(pos.0 as u32, pos.1 as u32)
+}
+
+impl EditorPane {
+    /// Draws the completion, signature and code-action popups around the cursor.
+    pub(crate) fn draw_popups(&self, area: Rect, screen: &mut Screen) {
+        let Some(buf) = self.active_buffer() else {
+            return;
+        };
+        let gutter = view::gutter_width(buf.line_count());
+        let (line, col) = buf.cursor;
+        let x = area.x + gutter + buf.display_col(line, col).saturating_sub(buf.scroll.1) as u16;
+        let y = area.y + line.saturating_sub(buf.scroll.0) as u16;
+        let anchor = (x, y);
+        if let Some(shown) = self.signature.as_ref().and_then(|sig| sig.shown.as_ref()) {
+            view::signature_popup(area, screen, anchor, shown);
+        }
+        if let Some(popup) = &self.completion {
+            let rows = popup.rows();
+            let selected = popup.selected - popup.top;
+            view::list_popup(area, screen, anchor, "completion", &rows, Some(selected));
+        }
+        if let Some(list) = &self.actions {
+            let selected = list.selected - list.top;
+            view::list_popup(
+                area,
+                screen,
+                anchor,
+                "code actions",
+                &list.rows(),
+                Some(selected),
+            );
+        }
+    }
+
+    /// Closes every language popup. Used when the file in view changes.
+    pub(crate) fn close_popups(&mut self) {
+        self.completion = None;
+        self.signature = None;
+        self.actions = None;
+        self.rename = None;
+    }
+
+    /// Ctrl+Space and `/complete` (`explicit`), or a typed trigger (`trigger` is the character).
+    pub(crate) fn request_completion(
+        &mut self,
+        ctx: &mut Ctx,
+        trigger: Option<char>,
+        explicit: bool,
+    ) {
+        self.completion_explicit = explicit;
+        if !self.lsp_at_cursor(ctx, |pos| LspCallKind::Completion { pos, trigger }) {
+            self.completion_explicit = false;
+            if explicit {
+                ctx.notify("no completions");
+            }
+        }
+    }
+
+    /// Asks for parameter help at the cursor.
+    pub(crate) fn request_signature(&mut self, ctx: &mut Ctx) {
+        self.lsp_at_cursor(ctx, |pos| LspCallKind::SignatureHelp { pos });
+    }
+
+    /// `/signature` and the palette: parameter help for the call around the cursor.
+    pub(crate) fn signature_help_command(&mut self, ctx: &mut Ctx) {
+        let Some(buf) = self.active_buffer() else {
+            return;
+        };
+        let line = buf.cursor.0;
+        self.signature = Some(Signature {
+            line,
+            depth: 1,
+            shown: None,
+        });
+        self.request_signature(ctx);
+    }
+
+    /// Completion answer for the active file. Dropped when the text moved on since the request.
+    pub(crate) fn lsp_completion(
+        &mut self,
+        path: &Path,
+        version: u64,
+        items: &[CompletionItem],
+        ctx: &mut Ctx,
+    ) {
+        let explicit = std::mem::take(&mut self.completion_explicit);
+        if self.active_path() != Some(path) {
+            return;
+        }
+        let Some(buf) = self.buffers.get(self.active) else {
+            return;
+        };
+        if version < buf.lsp_version() {
+            return;
+        }
+        let (line, col) = buf.cursor;
+        let chars: Vec<char> = buf.line_chars(line).collect();
+        let start = word_start(&chars, col);
+        let prefix: String = chars[start..col.min(chars.len())].iter().collect();
+        let mut popup = Completion {
+            line,
+            start,
+            items: items.to_vec(),
+            shown: Vec::new(),
+            selected: 0,
+            top: 0,
+        };
+        popup.refilter(&prefix);
+        if popup.shown.is_empty() {
+            self.completion = None;
+            if explicit {
+                ctx.notify("no completions");
+            }
+            return;
+        }
+        self.completion = Some(popup);
+    }
+
+    /// Parameter help answer for the active file.
+    pub(crate) fn lsp_signature(
+        &mut self,
+        path: &Path,
+        version: u64,
+        signatures: &[SignatureInfo],
+        active_signature: Option<usize>,
+        active_param: Option<usize>,
+    ) {
+        if self.active_path() != Some(path) || self.signature.is_none() {
+            return;
+        }
+        if self
+            .buffers
+            .get(self.active)
+            .is_none_or(|b| version < b.lsp_version())
+        {
+            return;
+        }
+        if signatures.is_empty() {
+            self.signature = None;
+            return;
+        }
+        let index = active_signature.unwrap_or(0).min(signatures.len() - 1);
+        let info = &signatures[index];
+        let active = active_param.and_then(|p| param_range(&info.label, &info.params, p));
+        if let Some(sig) = self.signature.as_mut() {
+            sig.shown = Some(SignatureShown {
+                label: info.label.clone(),
+                active,
+            });
+        }
+    }
+
+    /// Formatting answer: applied as one undo step, with the cursor kept on its line.
+    pub(crate) fn lsp_format(
+        &mut self,
+        path: &Path,
+        version: u64,
+        edits: &[TextEditC],
+        ctx: &mut Ctx,
+    ) {
+        let Some(buf) = self
+            .buffers
+            .iter_mut()
+            .find(|b| b.path.as_deref() == Some(path))
+        else {
+            return;
+        };
+        if version < buf.lsp_version() {
+            return;
+        }
+        if edits.is_empty() {
+            ctx.notify("nothing to format");
+            return;
+        }
+        let (line, col) = buf.cursor;
+        buf.apply_edits(edits);
+        buf.move_to((line, col), false);
+        ctx.notify("formatted");
+    }
+
+    /// Edits to files from a rename, a code action or the server: each file's buffer in this
+    /// pane takes its own edits. Files not open here are ignored.
+    pub(crate) fn apply_files(&mut self, edits: &FileEdits) {
+        for (path, list) in edits {
+            if let Some(buf) = self
+                .buffers
+                .iter_mut()
+                .find(|b| b.path.as_deref() == Some(path.as_path()))
+            {
+                buf.apply_edits(list);
+            }
+        }
+    }
+
+    /// Code-action answer: the list pops up, or the status says there is none.
+    pub(crate) fn lsp_actions(&mut self, items: &[CodeActionC], ctx: &mut Ctx) {
+        if items.is_empty() {
+            ctx.notify("no actions");
+            return;
+        }
+        self.close_popups();
+        self.actions = Some(Actions {
+            items: items.to_vec(),
+            selected: 0,
+            top: 0,
+        });
+    }
+
+    /// Keeps the popups in step after a key that went to the editor: closes what the key moved
+    /// away from, and asks the servers when the key was a trigger. `before` is the buffer version
+    /// before the key.
+    pub(crate) fn after_key(&mut self, key: &KeyEvent, before: u64, ctx: &mut Ctx) {
+        let Some(buf) = self.buffers.get(self.active) else {
+            return;
+        };
+        let changed = buf.version() != before;
+        let (line, col) = buf.cursor;
+        let plain = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        let typed = match key.code {
+            KeyCode::Char(c) if plain => Some(c),
+            _ => None,
+        };
+        let chars: Vec<char> = buf.line_chars(line).collect();
+        let word_before = col >= 2 && is_word_char(chars[col - 2]);
+
+        if let Some(popup) = self.completion.as_mut() {
+            let keeps =
+                changed && (typed.is_some_and(is_word_char) || key.code == KeyCode::Backspace);
+            let prefix = (line == popup.line && col >= popup.start).then(|| {
+                chars[popup.start.min(chars.len())..col.min(chars.len())]
+                    .iter()
+                    .collect::<String>()
+            });
+            match prefix {
+                Some(prefix) if keeps => popup.refilter(&prefix),
+                _ => self.completion = None,
+            }
+        }
+        if self
+            .completion
+            .as_ref()
+            .is_some_and(|popup| popup.shown.is_empty())
+        {
+            self.completion = None;
+        }
+        if self.signature.as_ref().is_some_and(|sig| sig.line != line) {
+            self.signature = None;
+        }
+        if !changed {
+            return;
+        }
+        match typed {
+            Some(c) if is_word_char(c) => {
+                if word_before {
+                    self.request_completion(ctx, None, false);
+                }
+            }
+            Some(c @ ('.' | ':' | '>')) => self.request_completion(ctx, Some(c), false),
+            Some('(') => {
+                match self.signature.as_mut() {
+                    Some(sig) if sig.line == line => sig.depth += 1,
+                    _ => {
+                        self.signature = Some(Signature {
+                            line,
+                            depth: 1,
+                            shown: None,
+                        })
+                    }
+                }
+                self.request_signature(ctx);
+            }
+            Some(',') if self.signature.is_some() => self.request_signature(ctx),
+            Some(')') => {
+                if let Some(sig) = self.signature.as_mut() {
+                    sig.depth = sig.depth.saturating_sub(1);
+                    if sig.depth == 0 {
+                        self.signature = None;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Keys of the popups that take them: the rename prompt takes every key, the code-action list
+    /// and the completion popup take their navigation keys, and Esc closes the signature popup.
+    /// Returns `None` for keys that go on to the text.
+    pub(crate) fn popup_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Option<Handled> {
+        if self.rename.is_some() {
+            return Some(self.rename_key(key, ctx));
+        }
+        if self.actions.is_some() {
+            return Some(self.actions_key(key, ctx));
+        }
+        if self.completion.is_some() {
+            if let Some(handled) = self.completion_key(key) {
+                return Some(handled);
+            }
+        }
+        if key.code == KeyCode::Esc && self.signature.is_some() {
+            self.signature = None;
+            return Some(Handled::Yes);
+        }
+        None
+    }
+
+    fn completion_key(&mut self, key: KeyEvent) -> Option<Handled> {
+        let popup = self.completion.as_mut()?;
+        match key.code {
+            KeyCode::Up => popup.move_by(-1),
+            KeyCode::Down => popup.move_by(1),
+            KeyCode::PageUp => popup.move_by(-(MAX_ROWS as isize)),
+            KeyCode::PageDown => popup.move_by(MAX_ROWS as isize),
+            KeyCode::Esc => self.completion = None,
+            KeyCode::Enter | KeyCode::Tab if !popup.shown.is_empty() => self.accept_completion(),
+            _ => return None,
+        }
+        Some(Handled::Yes)
+    }
+
+    /// Inserts the selected candidate: its `insert` edit and `extra_edits`, as one undo step.
+    fn accept_completion(&mut self) {
+        let Some(popup) = self.completion.take() else {
+            return;
+        };
+        let Some(item) = popup.selected_item().cloned() else {
+            return;
+        };
+        let Some(buf) = self.buffers.get_mut(self.active) else {
+            return;
+        };
+        let cursor = lsp_of(buf.cursor);
+        let mut edits = vec![TextEditC {
+            range: accept_range(item.insert.range, cursor),
+            text: strip_snippet(&item.insert.text),
+        }];
+        edits.extend(item.extra_edits.iter().map(|edit| TextEditC {
+            range: edit.range,
+            text: strip_snippet(&edit.text),
+        }));
+        buf.apply_edits(&edits);
+    }
+
+    fn actions_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
+        let Some(list) = self.actions.as_mut() else {
+            return Handled::No;
+        };
+        match key.code {
+            KeyCode::Up => move_in_window(&mut list.selected, &mut list.top, list.items.len(), -1),
+            KeyCode::Down => move_in_window(&mut list.selected, &mut list.top, list.items.len(), 1),
+            KeyCode::PageUp => move_in_window(
+                &mut list.selected,
+                &mut list.top,
+                list.items.len(),
+                -(MAX_ROWS as isize),
+            ),
+            KeyCode::PageDown => move_in_window(
+                &mut list.selected,
+                &mut list.top,
+                list.items.len(),
+                MAX_ROWS as isize,
+            ),
+            KeyCode::Esc => self.actions = None,
+            KeyCode::Enter => {
+                if let Some(list) = self.actions.take() {
+                    let index = list.selected;
+                    if let Some(action) = list.items.into_iter().nth(index) {
+                        self.run_action(action, ctx);
+                    }
+                }
+            }
+            _ => {}
+        }
+        Handled::Yes
+    }
+
+    /// Applies a chosen code action: its edit goes through the app, its command to the server.
+    fn run_action(&mut self, action: CodeActionC, ctx: &mut Ctx) {
+        if let Some(edits) = action.edit {
+            ctx.workspace_edit(edits);
+        }
+        if let Some((command, arguments)) = action.command {
+            let Some(buf) = self.active_buffer() else {
+                return;
+            };
+            let Some(path) = buf.path.clone() else {
+                return;
+            };
+            let version = buf.lsp_version();
+            ctx.lsp(LspCall {
+                path,
+                version,
+                kind: LspCallKind::ExecuteCommand { command, arguments },
+            });
+        }
+    }
+
+    /// `lsp.rename` (Shift+F6): the prompt, prefilled with the identifier under the cursor.
+    pub(crate) fn open_rename(&mut self) {
+        let Some(buf) = self.buffers.get(self.active) else {
+            return;
+        };
+        let (line, col) = buf.cursor;
+        let chars: Vec<char> = buf.line_chars(line).collect();
+        let col = col.min(chars.len());
+        let start = word_start(&chars, col);
+        let end = (col..chars.len())
+            .take_while(|&i| is_word_char(chars[i]))
+            .last()
+            .map_or(col, |i| i + 1);
+        let name: String = chars[start..end].iter().collect();
+        self.close_popups();
+        self.rename = Some(name);
+    }
+
+    fn rename_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
+        let Some(text) = self.rename.as_mut() else {
+            return Handled::No;
+        };
+        match key.code {
+            KeyCode::Esc => self.rename = None,
+            KeyCode::Backspace => {
+                text.pop();
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                text.push(c);
+            }
+            KeyCode::Enter => {
+                let name = text.trim().to_string();
+                self.rename = None;
+                if !name.is_empty() {
+                    self.request_rename(name, ctx);
+                }
+            }
+            _ => {}
+        }
+        Handled::Yes
+    }
+
+    fn request_rename(&mut self, name: String, ctx: &mut Ctx) {
+        if !self.lsp_at_cursor(ctx, move |pos| LspCallKind::Rename {
+            pos,
+            new_name: name,
+        }) {
+            ctx.notify("rename needs a file on disk");
+        }
+    }
+
+    /// `lsp.format` (Ctrl+Alt+L): the selection when there is one, else the whole file.
+    pub(crate) fn request_format(&mut self, ctx: &mut Ctx) {
+        let range = self.active_buffer().and_then(|buf| {
+            buf.selection()
+                .map(|(start, end)| LspRange::new(lsp_of(start), lsp_of(end)))
+        });
+        if !self.lsp_at_cursor(ctx, move |_| LspCallKind::Format { range }) {
+            ctx.notify("format needs a file on disk");
+        }
+    }
+
+    /// `lsp.code_action` (Alt+Enter): actions for the selection, or for the cursor.
+    pub(crate) fn request_actions(&mut self, ctx: &mut Ctx) {
+        let Some(buf) = self.active_buffer() else {
+            return;
+        };
+        let range = match buf.selection() {
+            Some((start, end)) => LspRange::new(lsp_of(start), lsp_of(end)),
+            None => {
+                let pos = cursor_lsp_pos(buf);
+                LspRange::new(pos, pos)
+            }
+        };
+        if !self.lsp_at_cursor(ctx, move |_| LspCallKind::CodeActions { range }) {
+            ctx.notify("no code actions here");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use robotou_core::{LspReply, Pane, PaneEvent};
+
+    fn item(label: &str) -> CompletionItem {
+        CompletionItem {
+            label: label.into(),
+            kind: "function".into(),
+            detail: String::new(),
+            insert: TextEditC {
+                range: LspRange::new(LspPos::new(0, 0), LspPos::new(0, 0)),
+                text: label.into(),
+            },
+            extra_edits: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn word_start_finds_the_identifier_before_the_cursor() {
+        let chars: Vec<char> = "os.path_x".chars().collect();
+        assert_eq!(word_start(&chars, 9), 3);
+        assert_eq!(word_start(&chars, 3), 3, "after a dot the word is empty");
+        assert_eq!(word_start(&chars, 2), 0);
+    }
+
+    #[test]
+    fn rank_filters_fuzzily_and_keeps_server_order_on_ties() {
+        let items: Vec<CompletionItem> = ["print", "pprint", "append", "pop"]
+            .iter()
+            .map(|l| item(l))
+            .collect();
+        assert_eq!(rank(&items, ""), vec![0, 1, 2, 3]);
+        let found = rank(&items, "pr");
+        assert_eq!(found.first(), Some(&0), "print ranks first");
+        assert!(!found.contains(&2), "append does not match pr");
+        assert!(rank(&items, "zz").is_empty());
+    }
+
+    #[test]
+    fn snippet_syntax_is_stripped() {
+        assert_eq!(strip_snippet("print($0)"), "print()");
+        assert_eq!(strip_snippet("f(${1:arg}, $2)"), "f(arg, )");
+        assert_eq!(strip_snippet("a\\$b"), "a$b");
+        assert_eq!(strip_snippet("plain"), "plain");
+        assert_eq!(strip_snippet("${broken"), "${broken");
+    }
+
+    #[test]
+    fn accepted_range_reaches_the_cursor_when_the_user_typed_more() {
+        let range = LspRange::new(LspPos::new(0, 3), LspPos::new(0, 5));
+        assert_eq!(
+            accept_range(range, LspPos::new(0, 7)).end,
+            LspPos::new(0, 7)
+        );
+        assert_eq!(
+            accept_range(range, LspPos::new(0, 5)).end,
+            LspPos::new(0, 5)
+        );
+        assert_eq!(
+            accept_range(range, LspPos::new(1, 0)).end,
+            LspPos::new(0, 5)
+        );
+    }
+
+    #[test]
+    fn param_range_finds_each_parameter_in_order() {
+        let params = vec![
+            SignatureParam { label: "x".into() },
+            SignatureParam { label: "x".into() },
+        ];
+        assert_eq!(param_range("f(x, x)", &params, 0), Some(2..3));
+        assert_eq!(param_range("f(x, x)", &params, 1), Some(5..6));
+        assert_eq!(param_range("f(a)", &params, 0), None);
+    }
+
+    #[test]
+    fn move_in_window_keeps_the_selection_visible() {
+        let (mut selected, mut top) = (0, 0);
+        for _ in 0..12 {
+            move_in_window(&mut selected, &mut top, 12, 1);
+        }
+        assert_eq!((selected, top), (11, 2));
+        move_in_window(&mut selected, &mut top, 12, -11);
+        assert_eq!((selected, top), (0, 0));
+    }
+
+    fn scratch(name: &str, text: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "robotou-editor-complete-{}-{name}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join(name);
+        std::fs::write(&path, text).expect("fixture");
+        path
+    }
+
+    fn pane_with(path: &std::path::Path) -> EditorPane {
+        let mut pane = EditorPane::new();
+        pane.open(path).expect("open");
+        pane
+    }
+
+    fn press(pane: &mut EditorPane, code: KeyCode, mods: KeyModifiers) -> Ctx {
+        let mut ctx = Ctx::new();
+        pane.handle_key(KeyEvent::new(code, mods), &mut ctx);
+        ctx
+    }
+
+    fn make_value() -> CompletionItem {
+        CompletionItem {
+            label: "make_value".into(),
+            kind: "function".into(),
+            detail: String::new(),
+            insert: TextEditC {
+                range: LspRange::new(LspPos::new(0, 0), LspPos::new(0, 2)),
+                text: "make_value".into(),
+            },
+            extra_edits: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_completion_answer_for_an_older_text_is_ignored() {
+        let path = scratch("stale.rs", "ma\n");
+        let mut pane = pane_with(&path);
+        let mut ctx = Ctx::new();
+        // The servers hear the open, then the typing: their version moves on.
+        pane.tick_ctx(&mut ctx);
+        press(&mut pane, KeyCode::End, KeyModifiers::NONE);
+        press(&mut pane, KeyCode::Char('k'), KeyModifiers::NONE);
+        pane.tick_ctx(&mut ctx);
+        let current = pane.active_buffer().map(|b| b.lsp_version()).unwrap_or(0);
+        assert!(current > 0);
+        let stale = PaneEvent::Lsp(std::sync::Arc::new(LspReply::Completion {
+            path: path.clone(),
+            version: current - 1,
+            items: vec![make_value()],
+        }));
+        pane.handle_event(&stale, &mut Ctx::new());
+        assert!(!pane.wants_esc(), "the stale answer opens nothing");
+        let fresh = PaneEvent::Lsp(std::sync::Arc::new(LspReply::Completion {
+            path: path.clone(),
+            version: current,
+            items: vec![make_value()],
+        }));
+        pane.handle_event(&fresh, &mut Ctx::new());
+        assert!(
+            pane.wants_esc(),
+            "the answer for the current text opens the list"
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn cursor_moves_close_the_list() {
+        let path = scratch("moves.rs", "ma\n");
+        let mut pane = pane_with(&path);
+        let mut ctx = Ctx::new();
+        pane.tick_ctx(&mut ctx);
+        let reply = PaneEvent::Lsp(std::sync::Arc::new(LspReply::Completion {
+            path: path.clone(),
+            version: 0,
+            items: vec![make_value()],
+        }));
+        pane.handle_event(&reply, &mut Ctx::new());
+        assert!(pane.wants_esc());
+        press(&mut pane, KeyCode::Left, KeyModifiers::NONE);
+        assert!(!pane.wants_esc(), "moving the cursor closes the list");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn rename_prompt_takes_keys_and_is_prefilled_with_the_word() {
+        let path = scratch("rename.rs", "let value = 1;\n");
+        let mut pane = pane_with(&path);
+        for _ in 0..5 {
+            press(&mut pane, KeyCode::Right, KeyModifiers::NONE);
+        }
+        let mut ctx = Ctx::new();
+        pane.run_command("lsp.rename", &[], &mut ctx);
+        assert_eq!(pane.rename.as_deref(), Some("value"));
+        assert!(pane.wants_esc());
+        press(&mut pane, KeyCode::Char('x'), KeyModifiers::NONE);
+        assert_eq!(pane.rename.as_deref(), Some("valuex"));
+        press(&mut pane, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(pane.rename.is_none(), "Esc cancels");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn format_answer_for_an_older_text_is_dropped_and_the_cursor_stays_on_its_line() {
+        let path = scratch("format.rs", "a  =  1\nb\n");
+        let mut pane = pane_with(&path);
+        let mut ctx = Ctx::new();
+        pane.tick_ctx(&mut ctx);
+        press(&mut pane, KeyCode::End, KeyModifiers::NONE);
+        press(&mut pane, KeyCode::Char('!'), KeyModifiers::NONE);
+        pane.tick_ctx(&mut ctx);
+        let edit = TextEditC {
+            range: LspRange::new(LspPos::new(0, 0), LspPos::new(0, 8)),
+            text: "a = 1".into(),
+        };
+        let current = pane.active_buffer().map(|b| b.lsp_version()).unwrap_or(0);
+        pane.handle_event(
+            &PaneEvent::Lsp(std::sync::Arc::new(LspReply::FormatEdits {
+                path: path.clone(),
+                version: current - 1,
+                edits: vec![edit.clone()],
+            })),
+            &mut Ctx::new(),
+        );
+        assert_eq!(
+            pane.active_buffer().unwrap().rope.to_string(),
+            "a  =  1!\nb\n",
+            "the stale answer changes nothing"
+        );
+        let line = pane.active_buffer().unwrap().cursor.0;
+        pane.handle_event(
+            &PaneEvent::Lsp(std::sync::Arc::new(LspReply::FormatEdits {
+                path: path.clone(),
+                version: current,
+                edits: vec![edit],
+            })),
+            &mut Ctx::new(),
+        );
+        let buf = pane.active_buffer().unwrap();
+        assert!(buf.rope.to_string().starts_with("a = 1"));
+        assert_eq!(buf.cursor.0, line, "the cursor keeps its line");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+}

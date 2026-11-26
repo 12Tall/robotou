@@ -11,7 +11,7 @@ expression: screen(&mut app)
 "│                          ││Ctrl+Shift+A   palette        ││                                      │"
 "│                          ││Alt+PgUp/PgDn  tabs           ││                                      │"
 "│                          ││Ctrl+Q         quit           ││                                      │"
-"│                          ││                              ││                                      │"
+"│                          ││               (Ctrl+Shift+Q /││                                      │"
 "│                          ││                              ││                                      │"
 "│                          ││                              ││                                      │"
 "│                          ││                              ││                                      │"

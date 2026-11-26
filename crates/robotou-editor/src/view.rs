@@ -9,12 +9,15 @@ use ratatui::buffer::Buffer as Screen;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Line;
-use ratatui::widgets::{Paragraph, Widget};
+use ratatui::widgets::{Block, Clear, Paragraph, Widget};
 use robotou_core::theme::style_for_capture;
+use robotou_core::{Diagnostic, Severity};
 use robotou_git::{LineMark, MarkKind};
 
 use crate::buffer::{char_width, Buffer, Pos, TAB_WIDTH};
+use crate::complete::SignatureShown;
 use crate::highlight::Span;
+use crate::lsp::severity_rank;
 
 /// Columns used by the gutter for a file of `lines` lines: one column for git marks, then the
 /// line numbers and a gap.
@@ -29,6 +32,23 @@ fn mark_glyph(kind: MarkKind) -> (&'static str, Style) {
         MarkKind::Modified => ("▎", Style::default().fg(Color::Blue)),
         MarkKind::Deleted => ("▁", Style::default().fg(Color::Red)),
     }
+}
+
+/// Colour of a diagnostic: red for errors, yellow for warnings, blue for the rest.
+fn severity_color(severity: Severity) -> Color {
+    match severity {
+        Severity::Error => Color::Red,
+        Severity::Warning => Color::Yellow,
+        Severity::Information | Severity::Hint => Color::Blue,
+    }
+}
+
+/// Decorations drawn beside and over the text: git marks and diagnostics of the file.
+pub struct Decor<'a> {
+    /// Git gutter marks.
+    pub git: &'a [LineMark],
+    /// Diagnostics of the file.
+    pub diagnostics: &'a [Diagnostic],
 }
 
 /// The mark to draw for each line: added and modified win over deleted.
@@ -57,12 +77,16 @@ pub fn welcome(area: Rect, screen: &mut Screen) {
         "Ctrl+Shift+A   palette",
         "Alt+PgUp/PgDn  tabs",
         "Ctrl+Q         quit",
+        "               (Ctrl+Shift+Q / Alt+Q in the editor)",
     ]
     .iter()
     .map(|s| Line::raw(*s))
     .collect::<Vec<_>>();
     Paragraph::new(lines).render(area, screen);
 }
+
+/// A diagnostic range in text positions, with its severity.
+type Problem = (Pos, Pos, Severity);
 
 /// Find matches to mark. Ranges are char indices, sorted and non-overlapping.
 pub struct Marks<'a> {
@@ -81,6 +105,7 @@ struct Body<'a> {
     focused: bool,
     spans: &'a [Span],
     marks: Marks<'a>,
+    problems: &'a [Problem],
 }
 
 /// The style of the syntax span covering byte `byte`, if any. Spans are sorted by start.
@@ -93,6 +118,15 @@ fn syntax_style(spans: &[Span], byte: usize) -> Style {
 }
 
 impl Body<'_> {
+    /// The most serious diagnostic covering `at`. A zero-width diagnostic covers its start.
+    fn problem_at(&self, at: Pos) -> Option<Severity> {
+        self.problems
+            .iter()
+            .filter(|(start, end, _)| *start <= at && (at < *end || at == *start))
+            .map(|(_, _, severity)| *severity)
+            .max_by_key(|severity| severity_rank(*severity))
+    }
+
     /// Index of the find match covering char `index`, if any.
     fn mark_at(&self, index: usize) -> Option<usize> {
         let matches = self.marks.matches;
@@ -122,6 +156,11 @@ impl Body<'_> {
         }
         let x = self.x + (start - self.left) as u16;
         let mut style = syntax_style(self.spans, byte);
+        if let Some(severity) = self.problem_at(at) {
+            style = style
+                .add_modifier(Modifier::UNDERLINED)
+                .underline_color(severity_color(severity));
+        }
         match self.mark_at(char_index) {
             Some(i) if self.marks.current == Some(i) => {
                 style = style.bg(Color::LightMagenta).fg(Color::Black);
@@ -142,19 +181,39 @@ impl Body<'_> {
 }
 
 /// Draws the visible lines of `text` into `area`. The caller has already scrolled `text` and
-/// refreshed its highlights. `git` holds the gutter marks of the file.
+/// refreshed its highlights. Diagnostics are underlined; a line with a diagnostic and no git
+/// mark shows a dot in the gutter.
 pub fn draw(
     area: Rect,
     screen: &mut Screen,
     text: &Buffer,
     spans: &[Span],
     marks: Marks<'_>,
-    git: &[LineMark],
+    decor: Decor<'_>,
     focused: bool,
 ) {
     let gutter = gutter_width(text.line_count());
     let number_width = gutter as usize - 2;
-    let git = marks_by_line(git);
+    let git = marks_by_line(decor.git);
+    let problems: Vec<Problem> = decor
+        .diagnostics
+        .iter()
+        .map(|d| {
+            let to_pos = |p: robotou_core::LspPos| (p.line as usize, p.col as usize);
+            (to_pos(d.range.start), to_pos(d.range.end), d.severity)
+        })
+        .collect();
+    let mut problem_lines: HashMap<usize, Severity> = HashMap::new();
+    for (start, _, severity) in &problems {
+        problem_lines
+            .entry(start.0)
+            .and_modify(|kept| {
+                if severity_rank(*severity) > severity_rank(*kept) {
+                    *kept = *severity;
+                }
+            })
+            .or_insert(*severity);
+    }
     let body = Body {
         x: area.x + gutter,
         width: area.width.saturating_sub(gutter) as usize,
@@ -164,6 +223,7 @@ pub fn draw(
         focused,
         spans,
         marks,
+        problems: &problems,
     };
     let dim = Style::default().fg(Color::DarkGray);
     for row in 0..area.height as usize {
@@ -175,6 +235,9 @@ pub fn draw(
         if let Some(kind) = git.get(&line) {
             let (glyph, style) = mark_glyph(*kind);
             screen.set_stringn(area.x, y, glyph, 1, style);
+        } else if let Some(severity) = problem_lines.get(&line) {
+            let style = Style::default().fg(severity_color(*severity));
+            screen.set_stringn(area.x, y, "●", 1, style);
         }
         let number = format!("{:>number_width$} ", line + 1);
         screen.set_stringn(area.x + 1, y, &number, gutter as usize - 1, dim);
@@ -206,4 +269,164 @@ pub fn draw(
             );
         }
     }
+}
+
+/// Hover popup: at most 60 by 15 cells, next to `anchor` (the cursor cell), below it when that
+/// fits and above it otherwise. `scroll` is the first visible wrapped line; PgUp and PgDn move it.
+pub fn hover_popup(
+    area: Rect,
+    screen: &mut Screen,
+    anchor: (u16, u16),
+    text: &str,
+    scroll: &mut usize,
+) {
+    const WIDTH: u16 = 60;
+    const ROWS: u16 = 15;
+    let width = WIDTH.min(area.width);
+    if width < 6 || area.height < 4 {
+        return;
+    }
+    let lines = wrap_text(text, usize::from(width - 2));
+    let height = (lines.len() as u16 + 2).clamp(3, ROWS).min(area.height);
+    let visible = usize::from(height - 2);
+    *scroll = (*scroll).min(lines.len().saturating_sub(visible));
+    let ax = anchor.0.clamp(area.x, area.right() - 1);
+    let ay = anchor.1.clamp(area.y, area.bottom() - 1);
+    let below = ay + 1;
+    let y = if below + height <= area.bottom() {
+        below
+    } else if ay >= area.y + height {
+        ay - height
+    } else {
+        area.bottom() - height
+    };
+    let x = ax.min(area.right() - width);
+    let rect = Rect::new(x, y, width, height);
+    Clear.render(rect, screen);
+    let block = Block::bordered().title(" documentation ");
+    let inner = block.inner(rect);
+    block.render(rect, screen);
+    let rows: Vec<Line> = lines
+        .iter()
+        .skip(*scroll)
+        .take(visible)
+        .map(|line| Line::raw(line.clone()))
+        .collect();
+    Paragraph::new(rows).render(inner, screen);
+}
+
+/// A list popup (completion, code actions) next to `anchor`, a cell: below its row when the list
+/// fits there, else above. `rows` are the visible rows; `selected` is the highlighted one.
+pub fn list_popup(
+    area: Rect,
+    screen: &mut Screen,
+    anchor: (u16, u16),
+    title: &str,
+    rows: &[String],
+    selected: Option<usize>,
+) {
+    if rows.is_empty() || area.width < 8 || area.height < 3 {
+        return;
+    }
+    let widest = rows
+        .iter()
+        .map(|row| row.chars().count())
+        .max()
+        .unwrap_or(0);
+    let wanted = widest.max(title.chars().count()) + 4;
+    let width = (wanted as u16).min(area.width);
+    let height = (rows.len() as u16 + 2).min(area.height);
+    let ax = anchor.0.clamp(area.x, area.right() - 1);
+    let ay = anchor.1.clamp(area.y, area.bottom() - 1);
+    let y = if ay + 1 + height <= area.bottom() {
+        ay + 1
+    } else if ay >= area.y + height {
+        ay - height
+    } else {
+        area.bottom() - height
+    };
+    let x = ax.min(area.right() - width);
+    let rect = Rect::new(x, y, width, height);
+    Clear.render(rect, screen);
+    let block = Block::bordered().title(format!(" {title} "));
+    let inner = block.inner(rect);
+    block.render(rect, screen);
+    let fitted = inner.width as usize;
+    let lines: Vec<Line> = rows
+        .iter()
+        .enumerate()
+        .map(|(index, row)| {
+            let text: String = row.chars().take(fitted).collect();
+            let text = format!("{text:<fitted$}");
+            if selected == Some(index) {
+                Line::from(ratatui::text::Span::styled(
+                    text,
+                    Style::default().add_modifier(Modifier::REVERSED),
+                ))
+            } else {
+                Line::raw(text)
+            }
+        })
+        .collect();
+    Paragraph::new(lines).render(inner, screen);
+}
+
+/// Signature popup: three rows above `anchor` (the cursor cell), so that its bottom border sits on
+/// the row above the cursor line; below the cursor when there is no room above. The active
+/// parameter is bold.
+pub fn signature_popup(
+    area: Rect,
+    screen: &mut Screen,
+    anchor: (u16, u16),
+    shown: &SignatureShown,
+) {
+    if area.width < 8 || area.height < 3 {
+        return;
+    }
+    let width = ((shown.label.chars().count() + 2) as u16).min(area.width);
+    let height = 3;
+    let ax = anchor.0.clamp(area.x, area.right() - 1);
+    let ay = anchor.1.clamp(area.y, area.bottom() - 1);
+    let y = if ay >= area.y + height {
+        ay - height
+    } else {
+        (ay + 1).min(area.bottom() - height)
+    };
+    let x = ax.min(area.right() - width);
+    let rect = Rect::new(x, y, width, height);
+    Clear.render(rect, screen);
+    let block = Block::bordered();
+    let inner = block.inner(rect);
+    block.render(rect, screen);
+    let chars: Vec<char> = shown.label.chars().take(inner.width as usize).collect();
+    let (start, end) = match &shown.active {
+        Some(range) => (range.start.min(chars.len()), range.end.min(chars.len())),
+        None => (chars.len(), chars.len()),
+    };
+    let plain = |text: &[char]| text.iter().collect::<String>();
+    let line = Line::from(vec![
+        ratatui::text::Span::raw(plain(&chars[..start])),
+        ratatui::text::Span::styled(
+            plain(&chars[start..end]),
+            Style::default().add_modifier(Modifier::BOLD),
+        ),
+        ratatui::text::Span::raw(plain(&chars[end..])),
+    ]);
+    Paragraph::new(line).render(inner, screen);
+}
+
+/// Splits text into lines of at most `width` chars, keeping the existing line breaks.
+pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let chars: Vec<char> = line.chars().collect();
+        if chars.is_empty() {
+            out.push(String::new());
+        }
+        for chunk in chars.chunks(width) {
+            out.push(chunk.iter().collect());
+        }
+    }
+    out
 }

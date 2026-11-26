@@ -213,7 +213,10 @@ impl Keymap {
                 &format!("alt+shift+{key}"),
                 &format!("focus.{dir}"),
             );
-            add(&mut km, &format!("ctrl+alt+{key}"), &format!("focus.{dir}"));
+            // Ctrl+Alt+Left and Right are the jump list; focus moves with Alt+Shift only.
+            if dir == "up" || dir == "down" {
+                add(&mut km, &format!("ctrl+alt+{key}"), &format!("focus.{dir}"));
+            }
             add(
                 &mut km,
                 &format!("ctrl+alt+shift+{key}"),
@@ -230,12 +233,26 @@ impl Keymap {
         add(&mut km, "alt+n", "goto.file");
         add(&mut km, "ctrl+alt+s", "session.save");
         add(&mut km, "ctrl+q", "app.quit");
+        add(&mut km, "ctrl+shift+q", "app.quit");
+        add(&mut km, "alt+q", "app.quit");
+        add(&mut km, "ctrl+alt+left", "nav.back");
+        add(&mut km, "ctrl+alt+right", "nav.forward");
+        add(&mut km, "f2", "problems.next");
+        add(&mut km, "shift+f2", "problems.prev");
         for (key, cmd) in [
             ("ctrl+f", "editor.find"),
             ("ctrl+r", "editor.replace"),
             ("ctrl+g", "editor.goto_line"),
             ("f3", "editor.find_next"),
             ("shift+f3", "editor.find_prev"),
+            ("ctrl+q", "editor.hover"),
+            ("ctrl+b", "lsp.goto_definition"),
+            ("alt+f7", "lsp.references"),
+            ("ctrl+space", "editor.complete"),
+            ("ctrl+@", "editor.complete"),
+            ("shift+f6", "lsp.rename"),
+            ("ctrl+alt+l", "lsp.format"),
+            ("alt+enter", "lsp.code_action"),
         ] {
             km.push_parsed(key, cmd, Some("editor"))
                 .expect("built-in key table must parse");
@@ -428,8 +445,105 @@ mod tests {
             .unwrap();
         assert_eq!(b.command.as_str(), "pane.focus");
         assert_eq!(b.args, vec!["3".to_string()]);
+        assert_eq!(
+            km.lookup(&ev(KeyCode::F(2), KeyModifiers::NONE), None)
+                .unwrap()
+                .command
+                .as_str(),
+            "problems.next"
+        );
+    }
+
+    #[test]
+    fn quit_moves_out_of_the_editor_and_jump_keys_are_ctrl_alt_arrows() {
+        let km = Keymap::defaults();
+        let cmd = |code, mods, context| {
+            km.lookup(&ev(code, mods), context)
+                .map(|b| b.command.0.clone())
+        };
+        let ctrl_alt = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        assert_eq!(
+            cmd(KeyCode::Char('q'), KeyModifiers::CONTROL, None).as_deref(),
+            Some("app.quit")
+        );
+        assert_eq!(
+            cmd(KeyCode::Char('q'), KeyModifiers::CONTROL, Some("editor")).as_deref(),
+            Some("editor.hover")
+        );
+        assert_eq!(
+            cmd(
+                KeyCode::Char('q'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+                Some("editor")
+            )
+            .as_deref(),
+            Some("app.quit")
+        );
+        assert_eq!(
+            cmd(KeyCode::Char('q'), KeyModifiers::ALT, Some("editor")).as_deref(),
+            Some("app.quit")
+        );
+        assert_eq!(
+            cmd(KeyCode::Left, ctrl_alt, Some("editor")).as_deref(),
+            Some("nav.back")
+        );
+        assert_eq!(
+            cmd(KeyCode::Right, ctrl_alt, None).as_deref(),
+            Some("nav.forward")
+        );
+        assert_eq!(
+            cmd(KeyCode::Left, KeyModifiers::ALT | KeyModifiers::SHIFT, None).as_deref(),
+            Some("focus.left")
+        );
+        assert_eq!(
+            cmd(KeyCode::Char('b'), KeyModifiers::CONTROL, Some("editor")).as_deref(),
+            Some("lsp.goto_definition")
+        );
+        assert_eq!(
+            cmd(KeyCode::F(7), KeyModifiers::ALT, Some("editor")).as_deref(),
+            Some("lsp.references")
+        );
+        assert_eq!(
+            cmd(KeyCode::F(2), KeyModifiers::SHIFT, None).as_deref(),
+            Some("problems.prev")
+        );
+    }
+
+    #[test]
+    fn language_keys_are_editor_bindings() {
+        let km = Keymap::defaults();
+        let cmd = |code, mods| {
+            km.lookup(&ev(code, mods), Some("editor"))
+                .map(|b| b.command.0.clone())
+        };
+        assert_eq!(
+            cmd(KeyCode::Char(' '), KeyModifiers::CONTROL).as_deref(),
+            Some("editor.complete"),
+            "Ctrl+Space"
+        );
+        assert_eq!(
+            cmd(KeyCode::Char('@'), KeyModifiers::CONTROL).as_deref(),
+            Some("editor.complete"),
+            "Ctrl+@ is NUL on some terminals"
+        );
+        assert_eq!(
+            cmd(KeyCode::F(6), KeyModifiers::SHIFT).as_deref(),
+            Some("lsp.rename")
+        );
+        assert_eq!(
+            cmd(
+                KeyCode::Char('l'),
+                KeyModifiers::CONTROL | KeyModifiers::ALT
+            )
+            .as_deref(),
+            Some("lsp.format")
+        );
+        assert_eq!(
+            cmd(KeyCode::Enter, KeyModifiers::ALT).as_deref(),
+            Some("lsp.code_action")
+        );
         assert!(km
-            .lookup(&ev(KeyCode::F(2), KeyModifiers::NONE), None)
+            .lookup(&ev(KeyCode::Char(' '), KeyModifiers::CONTROL), None)
             .is_none());
     }
 

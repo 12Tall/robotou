@@ -2,6 +2,7 @@
 
 mod app;
 mod logging;
+mod lsp;
 mod modes;
 mod mouse;
 mod panes;
@@ -10,6 +11,8 @@ mod run;
 mod term_setup;
 mod ui;
 
+#[cfg(test)]
+mod lsp_tests;
 #[cfg(test)]
 mod tests;
 

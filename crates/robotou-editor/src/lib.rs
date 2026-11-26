@@ -3,8 +3,10 @@
 
 pub mod buffer;
 mod clipboard;
+mod complete;
 mod find;
 pub mod highlight;
+mod lsp;
 pub mod search;
 mod view;
 
@@ -17,13 +19,14 @@ use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::Rect;
-use robotou_core::{CommandId, Ctx, Handled, MenuItem, Pane, PaneEvent, PaneKind};
+use robotou_core::{CommandId, Ctx, DocSync, Handled, LspPos, MenuItem, Pane, PaneEvent, PaneKind};
 use robotou_git::LineMark;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use buffer::Buffer;
 use clipboard::Clipboard;
+use complete::{Actions, Completion, Signature};
 use find::{FindState, GotoPrompt};
 use highlight::Language;
 
@@ -77,6 +80,18 @@ pub struct EditorPane {
     mark_rx: Receiver<(PathBuf, Vec<LineMark>)>,
     /// The one-time "read-only" notice was shown for the scratch buffer in view.
     read_only_warned: bool,
+    /// Documentation popup of the last hover request.
+    hover: Option<lsp::Hover>,
+    /// Completion candidates popup.
+    completion: Option<Completion>,
+    /// The last completion request was typed by the user (Ctrl+Space): say when nothing came.
+    completion_explicit: bool,
+    /// Parameter help popup.
+    signature: Option<Signature>,
+    /// Code actions list.
+    actions: Option<Actions>,
+    /// The rename prompt, with the new name typed so far.
+    rename: Option<String>,
 }
 
 impl Default for EditorPane {
@@ -107,6 +122,12 @@ impl EditorPane {
             mark_tx,
             mark_rx,
             read_only_warned: false,
+            hover: None,
+            completion: None,
+            completion_explicit: false,
+            signature: None,
+            actions: None,
+            rename: None,
         }
     }
 
@@ -235,18 +256,26 @@ impl EditorPane {
     }
 
     fn save(&mut self, ctx: &mut Ctx) {
-        let Some(buf) = self.buffers.get_mut(self.active) else {
+        if self.buffers.get(self.active).is_none() {
             return;
-        };
-        if buf.read_only {
+        }
+        if self.active_read_only() {
             ctx.notify("read-only: cannot save");
             return;
         }
+        // The servers must see the text that is written, so the pending edits go first.
+        self.flush_lsp(ctx);
+        let Some(buf) = self.buffers.get_mut(self.active) else {
+            return;
+        };
         match buf.path.clone() {
             None => ctx.notify("untitled file: no file name to save to"),
             Some(path) => match buf.save() {
                 Ok(()) => {
                     ctx.notify(format!("saved {}", path.display()));
+                    if buf.lsp_opened() {
+                        ctx.lsp_sync(DocSync::Save { path: path.clone() });
+                    }
                     self.request_marks(&path);
                 }
                 Err(err) => ctx.notify(format!("save failed: {err}")),
@@ -306,7 +335,10 @@ impl EditorPane {
             ctx.notify("unsaved changes — press again to discard");
             return;
         }
-        self.buffers.remove(self.active);
+        let removed = self.buffers.remove(self.active);
+        if let Some(path) = removed.path.clone().filter(|_| removed.lsp_opened()) {
+            ctx.lsp_sync(DocSync::Close { path });
+        }
         self.close_armed = false;
         if self.active >= self.buffers.len() {
             self.active = self.buffers.len().saturating_sub(1);
@@ -315,6 +347,12 @@ impl EditorPane {
 
     /// Editing keys. Returns `No` for keys the editor does not use, such as Alt+arrows.
     fn key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
+        if self.hover.is_some() && self.hover_key(key) {
+            return Handled::Yes;
+        }
+        if let Some(handled) = self.popup_key(key, ctx) {
+            return handled;
+        }
         if self.goto.is_some() {
             return self.goto_key(key, ctx);
         }
@@ -323,6 +361,14 @@ impl EditorPane {
                 return handled;
             }
         }
+        let before = self.active_buffer().map_or(0, Buffer::version);
+        let handled = self.edit_key(key, ctx);
+        self.after_key(&key, before, ctx);
+        handled
+    }
+
+    /// The keys that edit or move in the text, after the bars and popups had their turn.
+    fn edit_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
         if is_edit_key(&key) && self.refuse_edit(ctx) {
             return Handled::Yes;
         }
@@ -531,15 +577,28 @@ impl Pane for EditorPane {
             matches: &self.find.matches,
             current,
         };
+        let decor = view::Decor {
+            git,
+            diagnostics: &text.diagnostics,
+        };
         view::draw(
             text_area,
             screen,
             text,
             text.highlight_spans(),
             marks,
-            git,
+            decor,
             focused,
         );
+        if let Some(hover) = self.hover.as_mut() {
+            let (line, col) = text.cursor;
+            let x = text_area.x
+                + gutter
+                + text.display_col(line, col).saturating_sub(text.scroll.1) as u16;
+            let y = text_area.y + line.saturating_sub(text.scroll.0) as u16;
+            view::hover_popup(text_area, screen, (x, y), &hover.text, &mut hover.scroll);
+        }
+        self.draw_popups(text_area, screen);
         if bar > 0 {
             self.draw_bar(bar_area, screen);
         }
@@ -551,6 +610,7 @@ impl Pane for EditorPane {
                 if u32::from(ev.row) < u32::from(self.bar_rows()) {
                     return Handled::No;
                 }
+                self.close_popups();
                 let Some(pos) = self.text_pos_at(ev.column, ev.row) else {
                     return Handled::No;
                 };
@@ -584,22 +644,35 @@ impl Pane for EditorPane {
     }
 
     fn handle_event(&mut self, ev: &PaneEvent, ctx: &mut Ctx) {
-        match *ev {
+        match ev {
             PaneEvent::SubTab(step) => {
                 self.close_armed = false;
+                self.close_popups();
                 let count = self.buffers.len() as i64;
                 if count > 0 {
-                    self.active = (self.active as i64 + i64::from(step)).rem_euclid(count) as usize;
+                    self.active =
+                        (self.active as i64 + i64::from(*step)).rem_euclid(count) as usize;
                 }
             }
             PaneEvent::NewSubTab => {
                 self.close_armed = false;
+                self.close_popups();
                 self.buffers.push(Buffer::untitled());
                 self.active = self.buffers.len() - 1;
             }
-            PaneEvent::CloseSubTab => self.close_active(ctx),
+            PaneEvent::CloseSubTab => {
+                self.close_popups();
+                self.close_active(ctx);
+            }
             PaneEvent::GitStatus(_) => self.request_all_marks(),
+            PaneEvent::Lsp(reply) => self.lsp_reply(reply, ctx),
+            PaneEvent::Locations { .. } => {}
         }
+    }
+
+    fn tick_ctx(&mut self, ctx: &mut Ctx) -> bool {
+        self.flush_lsp(ctx);
+        self.tick()
     }
 
     fn tick(&mut self) -> bool {
@@ -621,6 +694,7 @@ impl Pane for EditorPane {
             ("i", "find", "editor.find"),
             ("x", "replace", "editor.replace"),
             ("m", "go to line", "editor.goto_line"),
+            ("y", "usages", "lsp.references"),
         ]
         .into_iter()
         .map(|(key, label, command)| MenuItem {
@@ -671,11 +745,35 @@ impl Pane for EditorPane {
     fn wants_esc(&self) -> bool {
         self.find.open
             || self.goto.is_some()
+            || self.hover.is_some()
+            || self.completion.is_some()
+            || self.signature.is_some()
+            || self.actions.is_some()
+            || self.rename.is_some()
             || self.active_buffer().is_some_and(Buffer::has_selection)
     }
 
     fn status(&self) -> Option<String> {
-        self.active_buffer().map(cursor_position)
+        let buf = self.active_buffer()?;
+        let mut text = cursor_position(buf);
+        if let Some(problem) = lsp::status_for_cursor(buf) {
+            text.push_str(" · ");
+            text.push_str(&problem);
+        }
+        Some(text)
+    }
+
+    fn location(&self) -> Option<(PathBuf, LspPos)> {
+        let buf = self.active_buffer()?;
+        Some((buf.path.clone()?, lsp::cursor_lsp_pos(buf)))
+    }
+
+    fn open_text_line(&self, path: &Path, line: u32) -> Option<String> {
+        let buf = self
+            .buffers
+            .iter()
+            .find(|b| b.path.as_deref() == Some(path))?;
+        ((line as usize) < buf.line_count()).then(|| buf.line_text(line as usize))
     }
 
     fn unsaved_files(&self) -> Vec<String> {
@@ -710,6 +808,23 @@ impl Pane for EditorPane {
                 }
                 if let Some(text) = args.first() {
                     self.insert_text(text);
+                }
+            }
+            "editor.hover" => self.request_hover(ctx),
+            "lsp.goto_definition" => self.request_definition(ctx),
+            "lsp.references" => self.request_references(ctx),
+            "editor.complete" => self.request_completion(ctx, None, true),
+            "editor.signature_help" => self.signature_help_command(ctx),
+            "lsp.rename" => self.open_rename(),
+            "lsp.format" => self.request_format(ctx),
+            "lsp.code_action" => self.request_actions(ctx),
+            "problems.next" => self.step_problem(true, ctx),
+            "problems.prev" => self.step_problem(false, ctx),
+            "editor.open_at" => {
+                let number = |i: usize| args.get(i).and_then(|s| s.parse::<u32>().ok());
+                if let Some(path) = args.first() {
+                    let pos = LspPos::new(number(1).unwrap_or(0), number(2).unwrap_or(0));
+                    self.open_at(Path::new(path), pos, ctx);
                 }
             }
             "editor.open_scratch" => {

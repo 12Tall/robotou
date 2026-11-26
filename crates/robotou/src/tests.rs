@@ -207,13 +207,14 @@ fn quit_with_unsaved_files_asks_once_more() {
     .unwrap();
     press(&mut app, KeyCode::Char('!'), KeyModifiers::NONE);
 
-    press(&mut app, KeyCode::Char('q'), KeyModifiers::CONTROL);
+    // Ctrl+Q is hover inside an editor, so quitting from here uses Alt+Q.
+    press(&mut app, KeyCode::Char('q'), KeyModifiers::ALT);
     assert!(!app.quit);
     assert_eq!(
         status_text(&app),
-        Some("unsaved files: unsaved.txt — Ctrl+Q again to quit")
+        Some("unsaved files: unsaved.txt — quit again to confirm")
     );
-    press(&mut app, KeyCode::Char('q'), KeyModifiers::CONTROL);
+    press(&mut app, KeyCode::Char('q'), KeyModifiers::ALT);
     assert!(app.quit);
 }
 
