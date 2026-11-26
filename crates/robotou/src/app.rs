@@ -612,6 +612,8 @@ impl App {
                     self.show_in_editor("editor.open_scratch", args);
                 }
                 Request::Broadcast(event) => self.broadcast(&event),
+                // Routed to the language manager and the editor in step 2 of milestone 3.
+                Request::Lsp(_) | Request::LspSync(_) => {}
             }
         }
     }

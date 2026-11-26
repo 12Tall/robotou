@@ -599,6 +599,8 @@ impl Pane for EditorPane {
             }
             PaneEvent::CloseSubTab => self.close_active(ctx),
             PaneEvent::GitStatus(_) => self.request_all_marks(),
+            // Language replies are handled once the editor shows diagnostics and hover (step 2).
+            PaneEvent::Lsp(_) => {}
         }
     }
 

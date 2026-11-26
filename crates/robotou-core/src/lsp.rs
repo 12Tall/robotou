@@ -1,0 +1,350 @@
+//! Language-server message types shared by the editor and the app. They are plain data, with no
+//! dependency on `lsp-types`. Every position is a line plus a column counted in Rust `char`s;
+//! the conversion to and from the protocol's UTF-16 or UTF-8 offsets happens in `robotou-lsp`.
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+/// A position in a document: zero-based line and zero-based char column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct LspPos {
+    /// Zero-based line.
+    pub line: u32,
+    /// Zero-based column in chars (not bytes, not UTF-16 units).
+    pub col: u32,
+}
+
+impl LspPos {
+    /// Creates a position.
+    pub fn new(line: u32, col: u32) -> Self {
+        Self { line, col }
+    }
+}
+
+/// A half-open range between two positions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct LspRange {
+    /// Start, inclusive.
+    pub start: LspPos,
+    /// End, exclusive.
+    pub end: LspPos,
+}
+
+impl LspRange {
+    /// Creates a range.
+    pub fn new(start: LspPos, end: LspPos) -> Self {
+        Self { start, end }
+    }
+}
+
+/// A request from the editor to a language server. `version` is the buffer version the request
+/// was made for; replies for older versions are dropped.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LspCall {
+    /// The document.
+    pub path: PathBuf,
+    /// Buffer version when the request was made.
+    pub version: u64,
+    /// What to ask for.
+    pub kind: LspCallKind,
+}
+
+/// The kinds of request an editor can make.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LspCallKind {
+    /// Documentation of the symbol at a position.
+    Hover {
+        /// Cursor position.
+        pos: LspPos,
+    },
+    /// Where the symbol at a position is defined.
+    Definition {
+        /// Cursor position.
+        pos: LspPos,
+    },
+    /// Every use of the symbol at a position.
+    References {
+        /// Cursor position.
+        pos: LspPos,
+    },
+    /// Completion candidates at a position.
+    Completion {
+        /// Cursor position.
+        pos: LspPos,
+        /// The trigger character that opened the popup, if any.
+        trigger: Option<char>,
+    },
+    /// Parameter help for the call around a position.
+    SignatureHelp {
+        /// Cursor position.
+        pos: LspPos,
+    },
+    /// Rename the symbol at a position.
+    Rename {
+        /// Cursor position.
+        pos: LspPos,
+        /// The new name.
+        new_name: String,
+    },
+    /// Format the document, or a range of it when `range` is given.
+    Format {
+        /// Range to format; `None` formats the whole document.
+        range: Option<LspRange>,
+    },
+    /// Actions available for a range (usually the cursor, widened to diagnostics).
+    CodeActions {
+        /// The range to ask about.
+        range: LspRange,
+    },
+    /// Run a server command, as returned by a code action.
+    ExecuteCommand {
+        /// Command identifier.
+        command: String,
+        /// Arguments, passed through unchanged.
+        arguments: Vec<serde_json::Value>,
+    },
+}
+
+/// Document synchronisation sent by the editor. The manager keeps its own copy of each open
+/// document's text, so it can convert positions and build full-text changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DocSync {
+    /// The document was opened (or created) with this text.
+    Open {
+        /// The document.
+        path: PathBuf,
+        /// Buffer version.
+        version: u64,
+        /// Full text.
+        text: String,
+        /// Language name, e.g. `rust`.
+        language: String,
+    },
+    /// The document changed.
+    Change {
+        /// The document.
+        path: PathBuf,
+        /// New buffer version.
+        version: u64,
+        /// Edits in order. `None` as the range means the new text replaces the whole document.
+        changes: Vec<(Option<LspRange>, String)>,
+    },
+    /// The document was saved.
+    Save {
+        /// The document.
+        path: PathBuf,
+    },
+    /// The document was closed.
+    Close {
+        /// The document.
+        path: PathBuf,
+    },
+}
+
+/// Severity of a diagnostic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Severity {
+    /// A failure the language tool reports.
+    Error,
+    /// A likely problem.
+    Warning,
+    /// Information.
+    Information,
+    /// A hint or suggestion.
+    Hint,
+}
+
+/// One diagnostic of a document.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Diagnostic {
+    /// Where it applies.
+    pub range: LspRange,
+    /// How serious it is.
+    pub severity: Severity,
+    /// Message text.
+    pub message: String,
+    /// Which tool reported it, e.g. `rustc`.
+    pub source: Option<String>,
+    /// The tool's code for it, e.g. `E0308`.
+    pub code: Option<String>,
+}
+
+/// A location in a file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Location {
+    /// The file.
+    pub path: PathBuf,
+    /// The range inside it.
+    pub range: LspRange,
+}
+
+/// Whether a location list holds definitions or references.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LocationKind {
+    /// Result of go to definition.
+    Definition,
+    /// Result of find usages.
+    References,
+}
+
+/// Kind of a completion candidate, as text (`function`, `variable`, ...).
+pub type CompletionKind = String;
+
+/// A text replacement.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextEditC {
+    /// The range to replace.
+    pub range: LspRange,
+    /// The replacement text.
+    pub text: String,
+}
+
+/// One completion candidate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompletionItem {
+    /// The label shown in the popup.
+    pub label: String,
+    /// Kind, as text.
+    pub kind: CompletionKind,
+    /// Short detail, e.g. the type. Empty when the server gave none.
+    pub detail: String,
+    /// What to insert and where.
+    pub insert: TextEditC,
+    /// Further edits applied with the insertion (e.g. an import), in the same undo step.
+    pub extra_edits: Vec<TextEditC>,
+}
+
+/// One parameter of a signature.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignatureParam {
+    /// The parameter label, as shown in the signature.
+    pub label: String,
+}
+
+/// One signature of a call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignatureInfo {
+    /// The whole signature text.
+    pub label: String,
+    /// Documentation as plain text. Empty when none.
+    pub doc: String,
+    /// Parameters in order.
+    pub params: Vec<SignatureParam>,
+}
+
+/// Edits to apply to each file, keyed by path.
+pub type FileEdits = Vec<(PathBuf, Vec<TextEditC>)>;
+
+/// A code action offered by the server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeActionC {
+    /// Title shown in the list.
+    pub title: String,
+    /// Edit to apply, if the action carries one.
+    pub edit: Option<FileEdits>,
+    /// Command to run through `workspace/executeCommand`, if any.
+    pub command: Option<(String, Vec<serde_json::Value>)>,
+}
+
+/// What the language servers answer. Sent to the editor as `PaneEvent::Lsp`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LspReply {
+    /// Diagnostics of a document; replaces the previous set for that document.
+    Diagnostics {
+        /// The document.
+        path: PathBuf,
+        /// Version the diagnostics were computed for, when the server says.
+        version: Option<u64>,
+        /// The diagnostics.
+        items: Vec<Diagnostic>,
+    },
+    /// Hover documentation, as plain text.
+    Hover {
+        /// The document.
+        path: PathBuf,
+        /// Version of the request.
+        version: u64,
+        /// Plain text; code fences are kept as indented lines.
+        text: String,
+    },
+    /// Definitions or references.
+    Locations {
+        /// The document the request was made in.
+        path: PathBuf,
+        /// Version of the request.
+        version: u64,
+        /// Which kind of list this is.
+        kind: LocationKind,
+        /// The locations.
+        items: Vec<Location>,
+    },
+    /// Completion candidates.
+    Completion {
+        /// The document.
+        path: PathBuf,
+        /// Version of the request.
+        version: u64,
+        /// The candidates.
+        items: Vec<CompletionItem>,
+    },
+    /// Parameter help.
+    SignatureHelp {
+        /// The document.
+        path: PathBuf,
+        /// Version of the request.
+        version: u64,
+        /// The signatures; empty when there is no call at the position.
+        signatures: Vec<SignatureInfo>,
+        /// Index into `signatures` of the active one.
+        active_signature: Option<usize>,
+        /// Index into the active signature's `params` of the active parameter.
+        active_param: Option<usize>,
+    },
+    /// Edits the server wants applied across files (rename, format, code action).
+    WorkspaceEdit {
+        /// The edits.
+        edits: FileEdits,
+    },
+    /// Code actions for a range.
+    CodeActions {
+        /// The actions, in server order.
+        items: Vec<CodeActionC>,
+    },
+    /// A short status for the status line, e.g. `rust-analyzer not found`.
+    Status {
+        /// The text.
+        message: String,
+    },
+    /// An error to show the user.
+    Error {
+        /// The text.
+        message: String,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn types_round_trip_through_json() {
+        let call = LspCall {
+            path: PathBuf::from("src/main.rs"),
+            version: 7,
+            kind: LspCallKind::Completion {
+                pos: LspPos::new(3, 4),
+                trigger: Some('.'),
+            },
+        };
+        let text = serde_json::to_string(&call).unwrap();
+        let back: LspCall = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, call);
+
+        let reply = LspReply::Status {
+            message: "rust-analyzer not found".into(),
+        };
+        let text = serde_json::to_string(&reply).unwrap();
+        assert_eq!(serde_json::from_str::<LspReply>(&text).unwrap(), reply);
+    }
+}

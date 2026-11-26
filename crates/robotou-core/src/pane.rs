@@ -10,6 +10,7 @@ use ratatui::layout::Rect;
 use serde::{Deserialize, Serialize};
 
 use crate::command::{CommandId, CommandSpec};
+use crate::lsp::{DocSync, LspCall, LspReply};
 
 /// Stable identifier of a pane inside a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -68,6 +69,8 @@ pub enum PaneEvent {
     /// Git status of the repository: absolute path to a status letter (`M`, `A`, `?`, `D`, ...).
     /// Sent to every pane when it changes.
     GitStatus(Arc<HashMap<PathBuf, char>>),
+    /// An answer from a language server. Sent to the editor pane of the document it concerns.
+    Lsp(Arc<LspReply>),
 }
 
 /// One entry of a context menu (the Esc which-key menu).
@@ -113,6 +116,10 @@ pub enum Request {
     },
     /// Deliver an event to every pane, the sender included.
     Broadcast(PaneEvent),
+    /// Ask a language server for something about a document.
+    Lsp(LspCall),
+    /// Tell the language servers about a document change, open, save or close.
+    LspSync(DocSync),
 }
 
 impl Ctx {
@@ -156,6 +163,16 @@ impl Ctx {
     /// Requests that an event is delivered to every pane.
     pub fn broadcast(&mut self, event: PaneEvent) {
         self.requests.push(Request::Broadcast(event));
+    }
+
+    /// Requests a language-server call.
+    pub fn lsp(&mut self, call: LspCall) {
+        self.requests.push(Request::Lsp(call));
+    }
+
+    /// Reports a document change to the language servers.
+    pub fn lsp_sync(&mut self, sync: DocSync) {
+        self.requests.push(Request::LspSync(sync));
     }
 
     /// Removes and returns all requests recorded so far.
