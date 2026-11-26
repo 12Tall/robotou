@@ -4,14 +4,15 @@
 
 pub mod tree;
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use ignore::WalkBuilder;
 use ratatui::buffer::Buffer as Screen;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
-use robotou_core::{CommandId, Ctx, Handled, MenuItem, Pane, PaneKind};
+use ratatui::style::{Color, Modifier, Style};
+use robotou_core::{CommandId, Ctx, Handled, MenuItem, Pane, PaneEvent, PaneKind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -37,6 +38,10 @@ pub struct FilesPane {
     top: usize,
     /// Rows shown at the last render, used by PgUp and PgDn.
     page_height: usize,
+    /// Git status letter of each changed file, by full path.
+    git_status: HashMap<PathBuf, char>,
+    /// Every directory above a changed file, tinted as containing changes.
+    git_dirty_dirs: HashSet<PathBuf>,
 }
 
 /// Lists the files under `root`, relative to it and sorted, for the go-to-file popup. Stops
@@ -74,7 +79,39 @@ impl FilesPane {
             tree,
             top: 0,
             page_height: 1,
+            git_status: HashMap::new(),
+            git_dirty_dirs: HashSet::new(),
         }
+    }
+
+    /// Replaces the git status shown on the tree: status letter by full path. Files are coloured
+    /// by letter; folders above a changed file are tinted blue.
+    pub fn set_git_status(&mut self, map: HashMap<PathBuf, char>) {
+        self.git_dirty_dirs = map
+            .keys()
+            .flat_map(|path| path.ancestors().skip(1).map(Path::to_path_buf))
+            .collect();
+        self.git_status = map;
+    }
+
+    /// Colour of a row: by status letter for files, blue for folders that contain changes.
+    fn row_style(&self, row: &Row) -> Style {
+        if row.is_dir {
+            return if self.git_dirty_dirs.contains(&row.path) {
+                Style::default().fg(Color::Blue)
+            } else {
+                Style::default()
+            };
+        }
+        let colour = match self.git_status.get(&row.path) {
+            Some('M') => Color::Blue,
+            Some('A') => Color::Green,
+            Some('?' | 'D' | 'U') => Color::Red,
+            Some('R' | 'C') => Color::Cyan,
+            Some('!') => Color::DarkGray,
+            _ => return Style::default(),
+        };
+        Style::default().fg(colour)
     }
 
     /// Rebuilds the pane from a saved state. A root that no longer exists falls back to the
@@ -213,11 +250,11 @@ impl Pane for FilesPane {
                 (false, _) => "  ",
             };
             let text = format!("{}{marker}{}", "  ".repeat(row.depth), row.name);
-            let style = if self.top + offset == index {
+            let style = self.row_style(row).patch(if self.top + offset == index {
                 selected_style
             } else {
                 Style::default()
-            };
+            });
             screen.set_style(
                 Rect {
                     x: area.x,
@@ -233,6 +270,12 @@ impl Pane for FilesPane {
 
     fn handle_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
         self.key(key, ctx)
+    }
+
+    fn handle_event(&mut self, ev: &PaneEvent, _ctx: &mut Ctx) {
+        if let PaneEvent::GitStatus(map) = ev {
+            self.set_git_status(map.as_ref().clone());
+        }
     }
 
     fn menu(&self) -> Vec<MenuItem> {
@@ -293,6 +336,7 @@ impl Pane for FilesPane {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::buffer::Buffer as Screen;
     use robotou_core::Request;
 
     /// A unique temp project, removed when dropped.
@@ -431,5 +475,58 @@ mod tests {
         assert_eq!(back.root(), project.0.as_path());
         assert_eq!(back.selected, project.0.join("src").join("deep"));
         assert!(back.tree.rows().iter().any(|r| r.name == "main.rs"));
+    }
+
+    #[test]
+    fn git_status_colours_files_and_tints_their_folders() {
+        let project = Project::new("colours");
+        let mut pane = FilesPane::new(&project.0);
+        press(&mut pane, KeyCode::Down);
+        press(&mut pane, KeyCode::Enter);
+        let main = project.0.join("src").join("main.rs");
+        let readme = project.0.join("README.md");
+        let mut map = HashMap::new();
+        map.insert(main.clone(), 'M');
+        map.insert(readme.clone(), '?');
+        pane.handle_event(
+            &PaneEvent::GitStatus(std::sync::Arc::new(map)),
+            &mut Ctx::new(),
+        );
+        let area = Rect::new(0, 0, 60, 8);
+        let mut screen = Screen::empty(area);
+        pane.render(area, &mut screen, false);
+        let row_of = |name: &str| {
+            (0..area.height)
+                .find(|y| {
+                    (0..area.width)
+                        .map(|x| screen[(x, *y)].symbol())
+                        .collect::<String>()
+                        .contains(name)
+                })
+                .expect("row is drawn")
+        };
+        assert_eq!(screen[(2, row_of("main.rs"))].fg, Color::Blue);
+        assert_eq!(screen[(2, row_of("README.md"))].fg, Color::Red);
+        assert_eq!(
+            screen[(2, row_of(".gitignore"))].fg,
+            Color::Reset,
+            "clean file"
+        );
+        assert_eq!(
+            screen[(2, row_of("▾ src"))].fg,
+            Color::Blue,
+            "folder tinted"
+        );
+        let root_name = project
+            .0
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            screen[(2, row_of(&root_name))].fg,
+            Color::Blue,
+            "root tinted"
+        );
     }
 }

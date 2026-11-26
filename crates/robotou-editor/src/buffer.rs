@@ -88,6 +88,10 @@ pub struct Buffer {
     pub scroll: (usize, usize),
     /// Language used for highlighting; `None` means plain text.
     pub language: Option<Language>,
+    /// Name shown instead of the file name, e.g. `diff: src/main.rs` for a scratch buffer.
+    pub title: Option<String>,
+    /// A read-only buffer (a diff): edits are refused and it cannot be saved.
+    pub read_only: bool,
     /// Identifies the current text. Every edit gives a new value, and undo or redo gives back the
     /// value of the state it restores, so equal values always mean equal text.
     version: u64,
@@ -150,6 +154,8 @@ impl Buffer {
         Buffer {
             language: path.as_deref().and_then(Language::from_path),
             path,
+            title: None,
+            read_only: false,
             rope: Rope::from_str(text),
             cursor: (0, 0),
             anchor: None,
@@ -178,6 +184,9 @@ impl Buffer {
 
     /// Writes the text to its file and clears the dirty flag. Untitled buffers cannot be saved.
     pub fn save(&mut self) -> io::Result<()> {
+        if self.read_only {
+            return Err(io::Error::other("read-only buffer cannot be saved"));
+        }
         let path = self
             .path
             .as_ref()
@@ -260,6 +269,9 @@ impl Buffer {
 
     /// The file name, or `untitled`.
     pub fn name(&self) -> String {
+        if let Some(title) = &self.title {
+            return title.clone();
+        }
         match &self.path {
             Some(path) => path
                 .file_name()

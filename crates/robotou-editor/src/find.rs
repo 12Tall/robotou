@@ -229,6 +229,9 @@ impl EditorPane {
 
     /// Replaces the current match and moves on to the next one. One undo step.
     fn replace_current(&mut self) {
+        if self.active_read_only() {
+            return;
+        }
         self.refresh_matches();
         let Some(index) = self.current_match() else {
             return;
@@ -254,6 +257,9 @@ impl EditorPane {
 
     /// Replaces every match in one undo step. Returns how many were replaced.
     fn replace_all(&mut self) -> usize {
+        if self.active_read_only() {
+            return 0;
+        }
         self.refresh_matches();
         let Ok(Some(matcher)) = Matcher::new(&self.find.query, self.find.regex) else {
             return 0;

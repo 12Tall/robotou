@@ -364,13 +364,14 @@ impl Pane for TerminalPane {
     }
 
     fn handle_event(&mut self, ev: &PaneEvent, ctx: &mut Ctx) {
-        let result = match *ev {
+        let result = match ev {
             PaneEvent::SubTab(step) => {
-                self.step(step);
+                self.step(*step);
                 Ok(())
             }
             PaneEvent::NewSubTab => self.open_session(None),
             PaneEvent::CloseSubTab => self.close_active(),
+            PaneEvent::GitStatus(_) => Ok(()),
         };
         if let Err(message) = result {
             ctx.notify(message);

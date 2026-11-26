@@ -1,6 +1,8 @@
 //! The pane API: identifiers, the `Pane` trait and the request context panes use.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::KeyEvent;
@@ -55,7 +57,7 @@ pub enum Handled {
 }
 
 /// Events the app sends to a pane that are not raw key presses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaneEvent {
     /// Move to another sub-tab by a relative offset (negative = previous).
     SubTab(i32),
@@ -63,6 +65,9 @@ pub enum PaneEvent {
     NewSubTab,
     /// Close the active sub-tab.
     CloseSubTab,
+    /// Git status of the repository: absolute path to a status letter (`M`, `A`, `?`, `D`, ...).
+    /// Sent to every pane when it changes.
+    GitStatus(Arc<HashMap<PathBuf, char>>),
 }
 
 /// One entry of a context menu (the Esc which-key menu).
@@ -96,6 +101,17 @@ pub enum Request {
     Notify(String),
     /// Open a file in the editor.
     OpenFile(PathBuf),
+    /// Open a read-only text buffer in the editor, e.g. a diff.
+    OpenScratch {
+        /// Title shown in the sub-tab, e.g. `diff: src/main.rs`.
+        title: String,
+        /// The text.
+        text: String,
+        /// Language name for highlighting, e.g. `diff`; `None` for plain text.
+        language: Option<String>,
+    },
+    /// Deliver an event to every pane, the sender included.
+    Broadcast(PaneEvent),
 }
 
 impl Ctx {
@@ -120,6 +136,25 @@ impl Ctx {
     /// Requests that a file is opened.
     pub fn open_file(&mut self, path: impl Into<PathBuf>) {
         self.requests.push(Request::OpenFile(path.into()));
+    }
+
+    /// Requests that a read-only scratch buffer is opened in the editor.
+    pub fn open_scratch(
+        &mut self,
+        title: impl Into<String>,
+        text: impl Into<String>,
+        language: Option<&str>,
+    ) {
+        self.requests.push(Request::OpenScratch {
+            title: title.into(),
+            text: text.into(),
+            language: language.map(str::to_string),
+        });
+    }
+
+    /// Requests that an event is delivered to every pane.
+    pub fn broadcast(&mut self, event: PaneEvent) {
+        self.requests.push(Request::Broadcast(event));
     }
 
     /// Removes and returns all requests recorded so far.
@@ -166,6 +201,11 @@ pub trait Pane {
     /// Periodic update; returns true when the pane needs a redraw.
     fn tick(&mut self) -> bool {
         false
+    }
+    /// Periodic update that may also make requests (e.g. a broadcast). The app calls this one;
+    /// the default calls [`Pane::tick`].
+    fn tick_ctx(&mut self, _ctx: &mut Ctx) -> bool {
+        self.tick()
     }
     /// True when the pane has something to cancel (e.g. a selection), so Esc goes to it.
     fn wants_esc(&self) -> bool {

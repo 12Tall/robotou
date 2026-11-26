@@ -8,18 +8,22 @@ pub mod highlight;
 pub mod search;
 mod view;
 
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver, Sender};
 
 use ratatui::buffer::Buffer as Screen;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
 use robotou_core::{CommandId, Ctx, Handled, MenuItem, Pane, PaneEvent, PaneKind};
+use robotou_git::LineMark;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use buffer::Buffer;
 use clipboard::Clipboard;
 use find::{FindState, GotoPrompt};
+use highlight::Language;
 
 /// Saved form of the open files: their paths with cursor and scroll, and the active index.
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -65,6 +69,12 @@ pub struct EditorPane {
     close_armed: bool,
     /// Text lines shown at the last render, used by PgUp and PgDn.
     page_height: usize,
+    /// Git gutter marks by file, filled by threads started in [`EditorPane::request_marks`].
+    git_marks: HashMap<PathBuf, Vec<LineMark>>,
+    mark_tx: Sender<(PathBuf, Vec<LineMark>)>,
+    mark_rx: Receiver<(PathBuf, Vec<LineMark>)>,
+    /// The one-time "read-only" notice was shown for the scratch buffer in view.
+    read_only_warned: bool,
 }
 
 impl Default for EditorPane {
@@ -81,6 +91,7 @@ impl EditorPane {
 
     /// An editor with no file open and the given clipboard.
     fn with_clipboard(clipboard: Clipboard) -> Self {
+        let (mark_tx, mark_rx) = channel();
         EditorPane {
             buffers: Vec::new(),
             active: 0,
@@ -90,7 +101,62 @@ impl EditorPane {
             goto: None,
             close_armed: false,
             page_height: 1,
+            git_marks: HashMap::new(),
+            mark_tx,
+            mark_rx,
+            read_only_warned: false,
         }
+    }
+
+    /// Computes the git gutter marks of `path` on a short-lived thread. The result arrives in
+    /// [`Pane::tick`].
+    fn request_marks(&self, path: &Path) {
+        let tx = self.mark_tx.clone();
+        let path = path.to_path_buf();
+        std::thread::spawn(move || {
+            let marks = robotou_git::line_marks_for(&path);
+            let _ = tx.send((path, marks));
+        });
+    }
+
+    /// Asks for the marks of every open file.
+    fn request_all_marks(&self) {
+        for buf in &self.buffers {
+            if let Some(path) = &buf.path {
+                self.request_marks(path);
+            }
+        }
+    }
+
+    /// Opens a read-only buffer (a diff or other generated text) as a new sub-tab. `language`
+    /// is an extension such as `diff` for highlighting.
+    pub fn open_scratch(&mut self, title: &str, text: &str, language: Option<&str>) {
+        let mut buf = Buffer::from_text(None, text);
+        buf.title = Some(title.to_string());
+        buf.read_only = true;
+        buf.language = language.and_then(Language::from_extension);
+        self.buffers.push(buf);
+        self.active = self.buffers.len() - 1;
+        self.close_armed = false;
+        self.read_only_warned = false;
+    }
+
+    /// True when the active buffer is read-only.
+    fn active_read_only(&self) -> bool {
+        self.active_buffer().is_some_and(|b| b.read_only)
+    }
+
+    /// Refuses an edit on a read-only buffer. The first refusal says so in the status line.
+    /// Returns true when the edit must not happen.
+    fn refuse_edit(&mut self, ctx: &mut Ctx) -> bool {
+        if !self.active_read_only() {
+            return false;
+        }
+        if !self.read_only_warned {
+            self.read_only_warned = true;
+            ctx.notify("read-only");
+        }
+        true
     }
 
     /// Rebuilds the open files from a saved state. Files that no longer exist are skipped.
@@ -130,6 +196,7 @@ impl EditorPane {
         let buffer = Buffer::open(path).map_err(|err| format!("cannot open {name}: {err}"))?;
         self.buffers.push(buffer);
         self.active = self.buffers.len() - 1;
+        self.request_marks(path);
         Ok(())
     }
 
@@ -169,10 +236,17 @@ impl EditorPane {
         let Some(buf) = self.buffers.get_mut(self.active) else {
             return;
         };
+        if buf.read_only {
+            ctx.notify("read-only: cannot save");
+            return;
+        }
         match buf.path.clone() {
             None => ctx.notify("untitled file: no file name to save to"),
             Some(path) => match buf.save() {
-                Ok(()) => ctx.notify(format!("saved {}", path.display())),
+                Ok(()) => {
+                    ctx.notify(format!("saved {}", path.display()));
+                    self.request_marks(&path);
+                }
                 Err(err) => ctx.notify(format!("save failed: {err}")),
             },
         }
@@ -247,6 +321,9 @@ impl EditorPane {
                 return handled;
             }
         }
+        if is_edit_key(&key) && self.refuse_edit(ctx) {
+            return Handled::Yes;
+        }
         let mods = key.modifiers;
         let ctrl = mods.contains(KeyModifiers::CONTROL);
         let alt = mods.contains(KeyModifiers::ALT);
@@ -312,6 +389,32 @@ impl EditorPane {
     }
 }
 
+/// Gutter marks of the buffer's file, or none for a buffer without one.
+fn text_marks<'a>(
+    marks: &'a HashMap<PathBuf, Vec<LineMark>>,
+    buf: Option<&Buffer>,
+) -> &'a [LineMark] {
+    buf.and_then(|b| b.path.as_ref())
+        .and_then(|path| marks.get(path))
+        .map_or(&[], Vec::as_slice)
+}
+
+/// Keys that change text: typing, Enter, Tab, deletes, and the editing shortcuts. Movement,
+/// copy, find and go-to keep working on read-only buffers.
+fn is_edit_key(key: &KeyEvent) -> bool {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    match key.code {
+        KeyCode::Char(c) if ctrl => matches!(
+            c.to_ascii_lowercase(),
+            'v' | 'x' | 'y' | 'd' | '/' | '_' | 's' | 'z'
+        ),
+        KeyCode::Char(_) => !ctrl || alt,
+        KeyCode::Enter | KeyCode::Tab | KeyCode::Backspace | KeyCode::Delete => true,
+        _ => false,
+    }
+}
+
 impl Pane for EditorPane {
     fn kind(&self) -> PaneKind {
         PaneKind::Editor
@@ -344,6 +447,7 @@ impl Pane for EditorPane {
         let selection = self.selection_range();
         let caret = self.caret_char();
         let current = find::current_index(&self.find.matches, selection.as_ref(), caret);
+        let git = text_marks(&self.git_marks, self.buffers.get(self.active));
         let text = &mut self.buffers[self.active];
         let gutter = view::gutter_width(text.line_count());
         let width = (text_area.width as usize)
@@ -365,6 +469,7 @@ impl Pane for EditorPane {
             text,
             text.highlight_spans(),
             marks,
+            git,
             focused,
         );
         if bar > 0 {
@@ -395,7 +500,17 @@ impl Pane for EditorPane {
                 self.active = self.buffers.len() - 1;
             }
             PaneEvent::CloseSubTab => self.close_active(ctx),
+            PaneEvent::GitStatus(_) => self.request_all_marks(),
         }
+    }
+
+    fn tick(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok((path, marks)) = self.mark_rx.try_recv() {
+            self.git_marks.insert(path, marks);
+            changed = true;
+        }
+        changed
     }
 
     fn menu(&self) -> Vec<MenuItem> {
@@ -481,6 +596,7 @@ impl Pane for EditorPane {
             "editor.save" => self.save(ctx),
             "editor.undo" => self.undo(),
             "editor.redo" => self.redo(),
+            "editor.duplicate_line" | "editor.toggle_comment" if self.refuse_edit(ctx) => {}
             "editor.duplicate_line" => self.with_buf(Buffer::duplicate_line),
             "editor.toggle_comment" => self.with_buf(Buffer::toggle_comment),
             "editor.open_path" => {
@@ -491,9 +607,18 @@ impl Pane for EditorPane {
                 }
             }
             "editor.insert_text" => {
+                if self.refuse_edit(ctx) {
+                    return true;
+                }
                 if let Some(text) = args.first() {
                     self.insert_text(text);
                 }
+            }
+            "editor.open_scratch" => {
+                let title = args.first().map_or("scratch", String::as_str);
+                let language = args.get(1).map(String::as_str).filter(|l| !l.is_empty());
+                let text = args.get(2).map_or("", String::as_str);
+                self.open_scratch(title, text, language);
             }
             _ => return false,
         }
@@ -711,17 +836,18 @@ mod find_tests {
         let screen = render(&mut pane, 44, 6);
         insta::assert_snapshot!(screen_text(&screen));
 
-        // Row 0 is the find bar; text row 1 is `fn main() {`, with a 2-cell gutter.
-        assert_eq!(screen[(2, 1)].symbol(), "f");
-        assert_eq!(screen[(2, 1)].fg, Color::Magenta, "fn is a keyword");
-        assert_eq!(screen[(5, 1)].symbol(), "m");
-        assert_eq!(screen[(5, 1)].fg, Color::Blue, "main is a function");
+        // Row 0 is the find bar; text row 1 is `fn main() {`, after a 3-cell gutter (git mark
+        // column, line number, gap).
+        assert_eq!(screen[(3, 1)].symbol(), "f");
+        assert_eq!(screen[(3, 1)].fg, Color::Magenta, "fn is a keyword");
+        assert_eq!(screen[(6, 1)].symbol(), "m");
+        assert_eq!(screen[(6, 1)].fg, Color::Blue, "main is a function");
         // Row 2 is `    let s = "hi";`; the selected match `let` is the current one.
-        assert_eq!(screen[(6, 2)].symbol(), "l");
-        assert_eq!(screen[(6, 2)].bg, Color::LightMagenta);
-        assert_eq!(screen[(14, 2)].symbol(), "\"");
+        assert_eq!(screen[(7, 2)].symbol(), "l");
+        assert_eq!(screen[(7, 2)].bg, Color::LightMagenta);
+        assert_eq!(screen[(15, 2)].symbol(), "\"");
         assert_eq!(
-            screen[(14, 2)].fg,
+            screen[(15, 2)].fg,
             Color::Green,
             "string literals are green"
         );
@@ -1090,5 +1216,105 @@ mod find_tests {
             "word\nword\n",
             "select-all copies the newline too"
         );
+    }
+
+    #[test]
+    fn scratch_buffers_are_read_only_and_not_saved() {
+        let mut pane = EditorPane::with_clipboard(Clipboard::internal_only());
+        pane.open_scratch("diff: a.rs", "+new line\n", Some("diff"));
+        assert_eq!(pane.title(), "diff: a.rs");
+        assert_eq!(text_of(&pane), "+new line\n");
+
+        let requests = press(&mut pane, KeyCode::Char('X'), KeyModifiers::NONE).take_requests();
+        assert_eq!(
+            requests,
+            vec![robotou_core::Request::Notify("read-only".into())]
+        );
+        assert_eq!(text_of(&pane), "+new line\n", "typing changes nothing");
+        let requests = press(&mut pane, KeyCode::Enter, KeyModifiers::NONE).take_requests();
+        assert!(requests.is_empty(), "the notice is shown once");
+
+        let mut ctx = Ctx::new();
+        assert!(pane.run_command("editor.insert_text", &["pasted".into()], &mut ctx));
+        assert_eq!(text_of(&pane), "+new line\n");
+        press(&mut pane, KeyCode::Char('s'), KeyModifiers::CONTROL);
+        assert!(pane.unsaved_files().is_empty());
+        assert_eq!(
+            pane.save_state()["files"].as_array().map(Vec::len),
+            Some(0),
+            "scratch buffers are not restored"
+        );
+        // Movement and copy still work.
+        press(&mut pane, KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(pane.active_buffer().unwrap().cursor.0, 1);
+    }
+
+    #[test]
+    fn scratch_diff_is_highlighted_line_by_line() {
+        let mut pane = EditorPane::with_clipboard(Clipboard::internal_only());
+        pane.open_scratch("diff: a.rs", "@@ -1 +1 @@\n-old\n+new\n", Some("diff"));
+        let screen = render(&mut pane, 30, 4);
+        assert_eq!(screen[(3, 0)].fg, Color::Cyan, "hunk header");
+        assert_eq!(screen[(3, 1)].fg, Color::Red, "removed line");
+        assert_eq!(screen[(3, 2)].fg, Color::Green, "added line");
+    }
+
+    #[test]
+    fn git_marks_are_drawn_in_the_gutter_of_their_lines() {
+        let file = Scratch::file("marks.txt", "a\nb\nc\nd\n");
+        let mut pane = pane_on(&file.0);
+        pane.git_marks.insert(
+            file.0.clone(),
+            vec![
+                LineMark {
+                    line: 0,
+                    kind: robotou_git::MarkKind::Added,
+                },
+                LineMark {
+                    line: 1,
+                    kind: robotou_git::MarkKind::Modified,
+                },
+                LineMark {
+                    line: 2,
+                    kind: robotou_git::MarkKind::Deleted,
+                },
+            ],
+        );
+        let screen = render(&mut pane, 20, 5);
+        assert_eq!(screen[(0, 0)].symbol(), "▎");
+        assert_eq!(screen[(0, 0)].fg, Color::Green);
+        assert_eq!(screen[(0, 1)].fg, Color::Blue);
+        assert_eq!(screen[(0, 2)].symbol(), "▁");
+        assert_eq!(screen[(0, 2)].fg, Color::Red);
+        assert_eq!(screen[(0, 3)].symbol(), " ", "unchanged line has no mark");
+        assert_eq!(
+            screen[(1, 0)].symbol(),
+            "1",
+            "numbers follow the mark column"
+        );
+    }
+
+    #[test]
+    fn marks_arrive_from_the_background_and_are_polled_in_tick() {
+        let file = Scratch::file("polled.txt", "one\n");
+        let mut pane = pane_on(&file.0);
+        // A temp file is not in a repository, so the thread reports no marks; tick still stores
+        // the answer for that file.
+        let mut polled = false;
+        for _ in 0..300 {
+            if pane.tick() {
+                polled = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(polled, "tick picked up the thread's answer");
+        assert!(pane.git_marks.contains_key(&file.0));
+    }
+
+    #[test]
+    fn gutter_grows_by_one_column_for_the_mark_column() {
+        assert_eq!(view::gutter_width(3), 3);
+        assert_eq!(view::gutter_width(120), 5);
     }
 }

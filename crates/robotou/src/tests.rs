@@ -543,7 +543,13 @@ fn menu_context_keys_do_not_shadow_global_keys() {
     use robotou_core::Pane;
     let editor = robotou_editor::EditorPane::new();
     let terminal = robotou_term::TerminalPane::new_detached();
-    for item in editor.menu().into_iter().chain(terminal.menu()) {
+    let git = robotou_git::GitPane::new_detached();
+    for item in editor
+        .menu()
+        .into_iter()
+        .chain(terminal.menu())
+        .chain(git.menu())
+    {
         assert!(
             !global.contains(&item.key.as_str()),
             "context key {} shadows a global key",
@@ -660,4 +666,105 @@ fn find_command_from_the_command_line_and_menu_key_i() {
     press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
     press(&mut app, KeyCode::Char('i'), KeyModifiers::NONE);
     assert!(screen(&mut app).contains("Find:"), "menu key i opens find");
+}
+
+/// A temp git repository with one commit, removed when dropped. Tests that use it return early
+/// when there is no `git` program.
+struct GitFixture {
+    dir: PathBuf,
+}
+
+impl GitFixture {
+    fn new(tag: &str) -> Option<GitFixture> {
+        if !robotou_git::git_available() {
+            eprintln!("skipped {tag}: no git program");
+            return None;
+        }
+        let n = FIXTURE_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir =
+            std::env::temp_dir().join(format!("robotou-app-git-{tag}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let fixture = GitFixture { dir };
+        fixture.git(&["init", "-q"]);
+        fixture.git(&["config", "user.name", "Test User"]);
+        fixture.git(&["config", "user.email", "test@example.invalid"]);
+        fixture.git(&["config", "commit.gpgsign", "false"]);
+        std::fs::write(fixture.dir.join("notes.txt"), "one\n").expect("file");
+        fixture.git(&["add", "-A"]);
+        fixture.git(&["commit", "-q", "-m", "start"]);
+        Some(fixture)
+    }
+
+    fn git(&self, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&self.dir)
+            .args(args)
+            .output()
+            .expect("git runs");
+        assert!(out.status.success(), "git {args:?} failed");
+    }
+}
+
+impl Drop for GitFixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[test]
+fn slash_commit_without_a_message_says_so() {
+    let mut app = App::new_default();
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+    type_text(&mut app, "commit");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(status_text(&app), Some("commit message required"));
+}
+
+#[test]
+fn ctrl_k_prefills_the_commit_command_line() {
+    let mut app = App::new_default();
+    app.execute("panel.toggle_git", Vec::new()).unwrap();
+    press(&mut app, KeyCode::Char('k'), KeyModifiers::CONTROL);
+    match &app.mode {
+        Mode::CmdLine(state) => assert_eq!(state.text(), "commit "),
+        other => panic!("expected the command line, got {other:?}"),
+    }
+}
+
+#[test]
+fn diff_from_the_changes_list_opens_a_read_only_buffer() {
+    let Some(repo) = GitFixture::new("diff") else {
+        return;
+    };
+    std::fs::write(repo.dir.join("notes.txt"), "one\ntwo\n").expect("edit");
+    let mut app = App::new_with_root(&repo.dir);
+    app.panes.insert(
+        app.docks.git,
+        Box::new(robotou_git::GitPane::new(&repo.dir)),
+    );
+    app.execute("panel.toggle_git", Vec::new()).unwrap();
+    app.execute("subtab.next", Vec::new()).unwrap();
+    wait_for(&mut app, |app| screen(app).contains("Changes (1)"));
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    wait_for(&mut app, |app| screen(app).contains("diff: notes.txt"));
+    assert_eq!(active_name(&app), "code", "the diff opens in the code tab");
+
+    press(&mut app, KeyCode::Char('X'), KeyModifiers::NONE);
+    assert_eq!(status_text(&app), Some("read-only"));
+    assert!(screen(&mut app).contains("+two"), "the diff text is shown");
+}
+
+/// Ticks the app until `done` holds, for up to ten seconds.
+fn wait_for(app: &mut App, done: impl Fn(&mut App) -> bool) {
+    for _ in 0..1000 {
+        app.tick();
+        if done(app) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("the app did not reach the expected state in time");
 }

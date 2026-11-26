@@ -226,12 +226,13 @@ impl App {
                 panes.insert(id, make_pane(&kind, &Value::Null));
             }
         }
-        // The terminal starts in the files root; its shells start on the first render.
-        let term_state = serde_json::json!({ "root": files_state.get("root").cloned() });
+        // The terminal and the git panel start in the files root; shells and git start on the
+        // first render.
+        let root_state = serde_json::json!({ "root": files_state.get("root").cloned() });
         let docks = DockPanes {
             files: new_dock(&mut ws, &mut panes, DockKind::Files, files_state),
-            git: new_dock(&mut ws, &mut panes, DockKind::Git, &Value::Null),
-            terminal: new_dock(&mut ws, &mut panes, DockKind::Terminal, &term_state),
+            git: new_dock(&mut ws, &mut panes, DockKind::Git, &root_state),
+            terminal: new_dock(&mut ws, &mut panes, DockKind::Terminal, &root_state),
             agent: new_dock(&mut ws, &mut panes, DockKind::Agent, &Value::Null),
         };
         App::assemble(ws, panes, docks, keymap, session_name.to_string())
@@ -249,6 +250,10 @@ impl App {
             terminal,
             Box::new(robotou_term::TerminalPane::new_detached()),
         );
+        // No git in tests either: the panel answers with a fixed message.
+        let git = app.docks.git;
+        app.panes
+            .insert(git, Box::new(robotou_git::GitPane::new_detached()));
         app
     }
 
@@ -363,9 +368,13 @@ impl App {
     /// needs a redraw.
     pub fn tick(&mut self) -> bool {
         let mut dirty = false;
+        let mut requests = Vec::new();
         for pane in self.panes.values_mut() {
-            dirty |= pane.tick();
+            let mut ctx = Ctx::new();
+            dirty |= pane.tick_ctx(&mut ctx);
+            requests.extend(ctx.take_requests());
         }
+        self.process_requests(requests);
         if self
             .status
             .as_ref()
@@ -497,6 +506,15 @@ impl App {
                 Request::Run { command, args } => self.run_command(command.as_str(), args),
                 Request::Notify(message) => self.notify(message),
                 Request::OpenFile(path) => self.open_file(path),
+                Request::OpenScratch {
+                    title,
+                    text,
+                    language,
+                } => {
+                    let args = vec![title, language.unwrap_or_default(), text];
+                    self.show_in_editor("editor.open_scratch", args);
+                }
+                Request::Broadcast(event) => self.broadcast(&event),
             }
         }
     }
@@ -517,6 +535,13 @@ impl App {
         } else {
             self.files_root().join(path)
         };
+        let arg = path.to_string_lossy().into_owned();
+        self.show_in_editor("editor.open_path", vec![arg]);
+    }
+
+    /// Shows the code tab, focuses the editor that takes files and runs the editor command
+    /// `command` with `args` in it (`editor.open_path` or `editor.open_scratch`).
+    fn show_in_editor(&mut self, command: &str, args: Vec<String>) {
         if !self.ws.select_tab_named("code") {
             self.notify("no code tab to open the file in");
             return;
@@ -536,10 +561,20 @@ impl App {
         self.focus_pane(target);
         let mut ctx = Ctx::new();
         if let Some(pane) = self.panes.get_mut(&target) {
-            let arg = path.to_string_lossy().into_owned();
-            pane.run_command("editor.open_path", &[arg], &mut ctx);
+            pane.run_command(command, &args, &mut ctx);
         }
         self.process_requests(ctx.take_requests());
+    }
+
+    /// Delivers an event to every pane, the ones that send it included.
+    fn broadcast(&mut self, event: &PaneEvent) {
+        let mut requests = Vec::new();
+        for pane in self.panes.values_mut() {
+            let mut ctx = Ctx::new();
+            pane.handle_event(event, &mut ctx);
+            requests.extend(ctx.take_requests());
+        }
+        self.process_requests(requests);
     }
 
     /// The editor in the code tab that should receive files and commands: the one that had
@@ -624,6 +659,21 @@ impl App {
         Ok(())
     }
 
+    /// Runs a `git.*` command on the git dock, whether or not it has focus.
+    fn run_git_command(&mut self, id: &str, args: Vec<String>) -> anyhow::Result<()> {
+        let target = self.docks.git;
+        let mut ctx = Ctx::new();
+        let handled = self
+            .panes
+            .get_mut(&target)
+            .is_some_and(|pane| pane.run_command(id, &args, &mut ctx));
+        self.process_requests(ctx.take_requests());
+        if !handled {
+            bail!("unknown command: {id}");
+        }
+        Ok(())
+    }
+
     /// Opens the command line with `args` joined as its text (a leading slash is dropped).
     fn prefill_cmdline(&mut self, args: &[String]) {
         let line = args.join(" ");
@@ -694,6 +744,7 @@ impl App {
             }
             "cmdline.prefill" => self.prefill_cmdline(&args),
             id if id.starts_with("term.") => self.run_terminal_command(id, args)?,
+            id if id.starts_with("git.") => self.run_git_command(id, args)?,
             "goto.file" => self.open_goto(),
             "palette.open" => self.mode = Mode::Palette(PaletteState::default()),
             "cmdline.open" => self.mode = Mode::CmdLine(CmdLineState::default()),
@@ -766,13 +817,23 @@ impl App {
     /// Focuses a pane by id; a dock id focuses that dock, anything else the centre.
     pub fn focus_pane(&mut self, id: PaneId) {
         match self.docks.kind_of(id) {
-            Some(kind) => self.focus = Focus::Dock(kind),
+            Some(kind) => {
+                self.focus = Focus::Dock(kind);
+                self.refresh_git_on_focus();
+            }
             None => {
                 self.focus = Focus::Center;
                 self.ws.active_tab_mut().focus = id;
             }
         }
         self.note_editor_focus();
+    }
+
+    /// The git panel refreshes when it gets focus, so the log and changes are current.
+    fn refresh_git_on_focus(&mut self) {
+        if self.focus == Focus::Dock(DockKind::Git) {
+            let _ = self.run_git_command("git.refresh", Vec::new());
+        }
     }
 
     fn move_focus(&mut self, dir: Direction) {
@@ -872,6 +933,7 @@ impl App {
             kind.set_visible(self.ws.active_tab_mut(), false);
             self.focus = Focus::Center;
         }
+        self.refresh_git_on_focus();
     }
 
     fn show_keys(&mut self) {
@@ -986,6 +1048,9 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("session.load", "Load session").slash("load"),
         CommandSpec::new("app.quit", "Quit").slash("quit"),
         CommandSpec::new("keys.show", "Show all keys").slash("keys"),
+        CommandSpec::new("git.commit", "Git commit").slash("commit"),
+        CommandSpec::new("git.push", "Git push").slash("push"),
+        CommandSpec::new("git.refresh", "Refresh git panel"),
     ];
     for spec in specs {
         r.register(spec);
