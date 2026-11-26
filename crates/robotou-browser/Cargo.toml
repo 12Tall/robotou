@@ -1,0 +1,21 @@
+[package]
+name = "robotou-browser"
+description = "Text-mode web browser engine for robotou: HTTP fetching with redirects and cookies, charset decoding, HTML to styled text layout"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+robotou-core = { path = "../robotou-core" }
+ratatui.workspace = true
+ureq.workspace = true
+scraper = "0.29"
+url = "2"
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+unicode-width.workspace = true
+
+[dev-dependencies]
+insta.workspace = true

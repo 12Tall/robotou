@@ -35,6 +35,8 @@ tree-sitter-md = "0.5"
 regex = "1"
 arboard = { version = "3", default-features = false }
 ureq = { version = "3", default-features = false, features = ["rustls", "json"] }
+scraper = "0.29"
+url = "2"
 
 [profile.release]
 lto = "thin"

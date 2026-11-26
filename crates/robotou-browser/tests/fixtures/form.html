@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html>
+<head><title>Sign in</title></head>
+<body>
+<h1>Sign in</h1>
+<form action="/login" method="post">
+  <label>User <input type="text" name="user" value="alice"></label>
+  <label>Password <input type="password" name="pw" value="secret"></label>
+  <input type="hidden" name="csrf" value="tok123">
+  <input type="checkbox" name="remember" value="yes" checked> Remember me
+  <input type="checkbox" name="news"> Newsletter
+  <input type="radio" name="plan" value="free"> Free
+  <input type="radio" name="plan" value="pro" checked> Pro
+  <select name="country"><option value="de">Germany</option><option value="fr" selected>France</option><option value="us">USA</option></select>
+  <textarea name="note">Hello
+world</textarea>
+  <input type="submit" name="action" value="Log in">
+  <input type="submit" name="action" value="Cancel">
+  <button type="button">Help</button>
+</form>
+<form action="/search" method="get">
+  <input type="search" name="q" size="20">
+  <input type="submit" value="Go">
+</form>
+</body>
+</html>
