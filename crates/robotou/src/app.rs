@@ -187,6 +187,11 @@ pub struct App {
     pub problems: BTreeMap<PathBuf, Vec<Diagnostic>>,
     /// Places to go back to with Ctrl+Alt+Left, most recent last.
     pub jumps_back: Vec<Place>,
+    /// The editor that asked the servers last; their answers for edits, actions and signatures
+    /// go to it.
+    pub(crate) lsp_origin: Option<PaneId>,
+    /// The last language-server request was a rename: its edits are reported as a rename.
+    pub(crate) lsp_rename: bool,
     /// Places to go forward to with Ctrl+Alt+Right, most recent last.
     pub jumps_forward: Vec<Place>,
 }
@@ -245,6 +250,8 @@ impl App {
             lsp: LspManager::new(LspConfig::none(), PathBuf::from(".")),
             problems: BTreeMap::new(),
             jumps_back: Vec::new(),
+            lsp_origin: None,
+            lsp_rename: false,
             jumps_forward: Vec::new(),
         }
     }
@@ -636,6 +643,7 @@ impl App {
                 Request::Broadcast(event) => self.broadcast(&event),
                 Request::Lsp(call) => self.request_lsp(call),
                 Request::LspSync(sync) => self.lsp.sync(sync),
+                Request::WorkspaceEdit(edits) => self.apply_workspace_edit(edits),
             }
         }
     }
@@ -1205,6 +1213,11 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("problems.next", "Next problem"),
         CommandSpec::new("problems.prev", "Previous problem"),
         CommandSpec::new("lsp.status", "Language servers").slash("lsp"),
+        CommandSpec::new("editor.complete", "Complete"),
+        CommandSpec::new("editor.signature_help", "Signature help").slash("signature"),
+        CommandSpec::new("lsp.rename", "Rename symbol"),
+        CommandSpec::new("lsp.format", "Format document").slash("format"),
+        CommandSpec::new("lsp.code_action", "Code actions"),
     ];
     for spec in specs {
         r.register(spec);

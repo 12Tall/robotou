@@ -15,6 +15,7 @@ use robotou_core::{Diagnostic, Severity};
 use robotou_git::{LineMark, MarkKind};
 
 use crate::buffer::{char_width, Buffer, Pos, TAB_WIDTH};
+use crate::complete::SignatureShown;
 use crate::highlight::Span;
 use crate::lsp::severity_rank;
 
@@ -312,6 +313,106 @@ pub fn hover_popup(
         .map(|line| Line::raw(line.clone()))
         .collect();
     Paragraph::new(rows).render(inner, screen);
+}
+
+/// A list popup (completion, code actions) next to `anchor`, a cell: below its row when the list
+/// fits there, else above. `rows` are the visible rows; `selected` is the highlighted one.
+pub fn list_popup(
+    area: Rect,
+    screen: &mut Screen,
+    anchor: (u16, u16),
+    title: &str,
+    rows: &[String],
+    selected: Option<usize>,
+) {
+    if rows.is_empty() || area.width < 8 || area.height < 3 {
+        return;
+    }
+    let widest = rows
+        .iter()
+        .map(|row| row.chars().count())
+        .max()
+        .unwrap_or(0);
+    let wanted = widest.max(title.chars().count()) + 4;
+    let width = (wanted as u16).min(area.width);
+    let height = (rows.len() as u16 + 2).min(area.height);
+    let ax = anchor.0.clamp(area.x, area.right() - 1);
+    let ay = anchor.1.clamp(area.y, area.bottom() - 1);
+    let y = if ay + 1 + height <= area.bottom() {
+        ay + 1
+    } else if ay >= area.y + height {
+        ay - height
+    } else {
+        area.bottom() - height
+    };
+    let x = ax.min(area.right() - width);
+    let rect = Rect::new(x, y, width, height);
+    Clear.render(rect, screen);
+    let block = Block::bordered().title(format!(" {title} "));
+    let inner = block.inner(rect);
+    block.render(rect, screen);
+    let fitted = inner.width as usize;
+    let lines: Vec<Line> = rows
+        .iter()
+        .enumerate()
+        .map(|(index, row)| {
+            let text: String = row.chars().take(fitted).collect();
+            let text = format!("{text:<fitted$}");
+            if selected == Some(index) {
+                Line::from(ratatui::text::Span::styled(
+                    text,
+                    Style::default().add_modifier(Modifier::REVERSED),
+                ))
+            } else {
+                Line::raw(text)
+            }
+        })
+        .collect();
+    Paragraph::new(lines).render(inner, screen);
+}
+
+/// Signature popup: three rows above `anchor` (the cursor cell), so that its bottom border sits on
+/// the row above the cursor line; below the cursor when there is no room above. The active
+/// parameter is bold.
+pub fn signature_popup(
+    area: Rect,
+    screen: &mut Screen,
+    anchor: (u16, u16),
+    shown: &SignatureShown,
+) {
+    if area.width < 8 || area.height < 3 {
+        return;
+    }
+    let width = ((shown.label.chars().count() + 2) as u16).min(area.width);
+    let height = 3;
+    let ax = anchor.0.clamp(area.x, area.right() - 1);
+    let ay = anchor.1.clamp(area.y, area.bottom() - 1);
+    let y = if ay >= area.y + height {
+        ay - height
+    } else {
+        (ay + 1).min(area.bottom() - height)
+    };
+    let x = ax.min(area.right() - width);
+    let rect = Rect::new(x, y, width, height);
+    Clear.render(rect, screen);
+    let block = Block::bordered();
+    let inner = block.inner(rect);
+    block.render(rect, screen);
+    let chars: Vec<char> = shown.label.chars().take(inner.width as usize).collect();
+    let (start, end) = match &shown.active {
+        Some(range) => (range.start.min(chars.len()), range.end.min(chars.len())),
+        None => (chars.len(), chars.len()),
+    };
+    let plain = |text: &[char]| text.iter().collect::<String>();
+    let line = Line::from(vec![
+        ratatui::text::Span::raw(plain(&chars[..start])),
+        ratatui::text::Span::styled(
+            plain(&chars[start..end]),
+            Style::default().add_modifier(Modifier::BOLD),
+        ),
+        ratatui::text::Span::raw(plain(&chars[end..])),
+    ]);
+    Paragraph::new(line).render(inner, screen);
 }
 
 /// Splits text into lines of at most `width` chars, keeping the existing line breaks.

@@ -157,6 +157,25 @@ impl EditorPane {
                     });
                 }
             }
+            LspReply::Completion {
+                path,
+                version,
+                items,
+            } => self.lsp_completion(path, *version, items, ctx),
+            LspReply::SignatureHelp {
+                path,
+                version,
+                signatures,
+                active_signature,
+                active_param,
+            } => self.lsp_signature(path, *version, signatures, *active_signature, *active_param),
+            LspReply::FormatEdits {
+                path,
+                version,
+                edits,
+            } => self.lsp_format(path, *version, edits, ctx),
+            LspReply::WorkspaceEdit { edits } => self.apply_files(edits),
+            LspReply::CodeActions { items } => self.lsp_actions(items, ctx),
             _ => {}
         }
     }

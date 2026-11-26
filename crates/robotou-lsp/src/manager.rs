@@ -481,7 +481,14 @@ impl LspManager {
             Ok(value) => value,
             Err(err) => {
                 // Content modified: the server is busy with a newer version; nothing to show.
-                if err.code != -32801 {
+                if err.code == -32801 {
+                    return;
+                }
+                if err.code == -32601 {
+                    self.out.push(LspReply::Status {
+                        message: unsupported_message(&call.kind),
+                    });
+                } else {
                     self.out.push(LspReply::Error {
                         message: err.message,
                     });
@@ -489,11 +496,15 @@ impl LspManager {
                 return;
             }
         };
+        // Answers about positions in an older text would land in the wrong place.
         let stale_for_text = matches!(
             call.kind,
             LspCallKind::Hover { .. }
                 | LspCallKind::Completion { .. }
                 | LspCallKind::SignatureHelp { .. }
+                | LspCallKind::Rename { .. }
+                | LspCallKind::Format { .. }
+                | LspCallKind::CodeActions { .. }
         );
         if stale_for_text && call.version < doc.version {
             return;
@@ -649,6 +660,21 @@ impl Drop for LspManager {
 }
 
 /// The text of a document: the open copy, else the file on disk.
+/// What to tell the user when a server does not implement the request.
+fn unsupported_message(kind: &LspCallKind) -> String {
+    match kind {
+        LspCallKind::Format { .. } => {
+            "no formatter: the language server cannot format this file".into()
+        }
+        LspCallKind::Rename { .. } => "the language server cannot rename here".into(),
+        LspCallKind::CodeActions { .. } => "the language server has no code actions here".into(),
+        LspCallKind::SignatureHelp { .. } => {
+            "the language server has no signature help here".into()
+        }
+        _ => "the language server does not support this request".into(),
+    }
+}
+
 fn read_text<'a>(docs: &'a HashMap<PathBuf, Doc>, path: &Path) -> Option<Cow<'a, str>> {
     match docs.get(path) {
         Some(doc) => Some(Cow::Borrowed(doc.text.as_str())),

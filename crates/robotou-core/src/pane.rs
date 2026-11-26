@@ -10,7 +10,7 @@ use ratatui::layout::Rect;
 use serde::{Deserialize, Serialize};
 
 use crate::command::{CommandId, CommandSpec};
-use crate::lsp::{DocSync, Location, LspCall, LspPos, LspReply};
+use crate::lsp::{DocSync, FileEdits, Location, LspCall, LspPos, LspReply};
 
 /// Stable identifier of a pane inside a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -134,6 +134,9 @@ pub enum Request {
     Lsp(LspCall),
     /// Tell the language servers about a document change, open, save or close.
     LspSync(DocSync),
+    /// Apply edits to several files: open the files that are not open, then edit them as one
+    /// undo step each, without saving.
+    WorkspaceEdit(FileEdits),
 }
 
 impl Ctx {
@@ -187,6 +190,11 @@ impl Ctx {
     /// Reports a document change to the language servers.
     pub fn lsp_sync(&mut self, sync: DocSync) {
         self.requests.push(Request::LspSync(sync));
+    }
+
+    /// Requests that edits are applied to files (see [`Request::WorkspaceEdit`]).
+    pub fn workspace_edit(&mut self, edits: FileEdits) {
+        self.requests.push(Request::WorkspaceEdit(edits));
     }
 
     /// Removes and returns all requests recorded so far.

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use std::ops::Range;
 
-use robotou_core::{Diagnostic, LspPos, LspRange};
+use robotou_core::{Diagnostic, LspPos, LspRange, TextEditC};
 use ropey::Rope;
 use unicode_width::UnicodeWidthChar;
 
@@ -816,6 +816,60 @@ impl Buffer {
         self.goal_col = None;
     }
 
+    /// Applies edits from a language server as one undo step. The ranges refer to the text as it
+    /// is now. Edits are spliced from the end of the text backwards, so each position is still
+    /// valid when its edit runs; an edit that overlaps an earlier one is dropped. The cursor moves
+    /// with the text: an edit that ends before it shifts it, one that contains it puts it after
+    /// the new text.
+    pub fn apply_edits(&mut self, edits: &[TextEditC]) {
+        if edits.is_empty() || self.read_only {
+            return;
+        }
+        let mut ranges: Vec<(Range<usize>, &str)> = edits
+            .iter()
+            .map(|edit| {
+                let start = self.clamp((
+                    edit.range.start.line as usize,
+                    edit.range.start.col as usize,
+                ));
+                let end = self.clamp((edit.range.end.line as usize, edit.range.end.col as usize));
+                let (start, end) = (self.char_index(start), self.char_index(end));
+                (start.min(end)..start.max(end), edit.text.as_str())
+            })
+            .collect();
+        ranges.sort_by_key(|(range, _)| (range.start, range.end));
+        let mut kept: Vec<(Range<usize>, &str)> = Vec::new();
+        for item in ranges {
+            if kept.last().is_some_and(|last| item.0.start < last.0.end) {
+                continue;
+            }
+            kept.push(item);
+        }
+
+        let cursor = self.char_index(self.cursor) as isize;
+        let mut delta: isize = 0;
+        let mut inside = None;
+        for (range, text) in &kept {
+            let grown = text.chars().count() as isize - range.len() as isize;
+            if range.end as isize <= cursor {
+                delta += grown;
+            } else if (range.start as isize) < cursor {
+                inside = Some(range.start as isize + delta + text.chars().count() as isize);
+                break;
+            }
+        }
+        let new_cursor = inside.unwrap_or(cursor + delta).max(0) as usize;
+
+        self.checkpoint(None);
+        for (range, text) in kept.iter().rev() {
+            self.splice(range.clone(), text);
+        }
+        self.touch();
+        self.anchor = None;
+        self.cursor = self.pos_at(new_cursor);
+        self.goal_col = None;
+    }
+
     /// Ctrl+D: copies the selected lines (or the cursor line) below themselves. The cursor
     /// moves with the text it was on.
     pub fn duplicate_line(&mut self) {
@@ -1288,6 +1342,91 @@ mod tests {
 
     fn range(start: (u32, u32), end: (u32, u32)) -> LspRange {
         LspRange::new(LspPos::new(start.0, start.1), LspPos::new(end.0, end.1))
+    }
+
+    fn edit(start: (u32, u32), end: (u32, u32), text: &str) -> TextEditC {
+        TextEditC {
+            range: range(start, end),
+            text: text.into(),
+        }
+    }
+
+    #[test]
+    fn apply_edits_splices_from_the_end_and_is_one_undo_step() {
+        let mut b = buf("let a = 1;
+let b = a;
+end
+");
+        b.move_to((2, 0), false);
+        let before = b.undo.len();
+        b.apply_edits(&[
+            edit((0, 4), (0, 5), "first"),
+            edit((1, 8), (1, 9), "first"),
+            edit((0, 0), (0, 0), "// header\n"),
+            edit((2, 0), (2, 3), "stop\nnow"),
+        ]);
+        assert_eq!(
+            b.rope.to_string(),
+            "// header\nlet first = 1;\nlet b = first;\nstop\nnow\n"
+        );
+        assert_eq!(b.undo.len(), before + 1, "all edits are one undo step");
+        assert!(b.undo());
+        assert_eq!(b.rope.to_string(), "let a = 1;\nlet b = a;\nend\n");
+    }
+
+    #[test]
+    fn apply_edits_moves_the_cursor_with_the_text() {
+        // Insert before the cursor on another line: the cursor line shifts down.
+        let mut b = buf("x\nabc");
+        b.move_to((1, 2), false);
+        b.apply_edits(&[edit((0, 0), (0, 0), "import os\n")]);
+        assert_eq!(b.cursor, (2, 2));
+        // The edit that ends at the cursor (a completion) leaves the cursor after its text.
+        let mut b = buf("os.pa");
+        b.move_to((0, 5), false);
+        b.apply_edits(&[edit((0, 3), (0, 5), "path")]);
+        assert_eq!(b.rope.to_string(), "os.path");
+        assert_eq!(b.cursor, (0, 7));
+    }
+
+    #[test]
+    fn apply_edits_drops_overlaps_and_clamps_out_of_range_positions() {
+        let mut b = buf("abcdef");
+        b.apply_edits(&[edit((0, 1), (0, 4), "X"), edit((0, 2), (0, 3), "Y")]);
+        assert_eq!(
+            b.rope.to_string(),
+            "aXef",
+            "the later overlapping edit is dropped"
+        );
+        b.apply_edits(&[edit((0, 0), (9, 99), "")]);
+        assert_eq!(b.rope.to_string(), "", "an end past the text clamps to it");
+    }
+
+    #[test]
+    fn apply_edits_sends_each_splice_to_the_servers_in_order() {
+        let mut b = Buffer::from_text(Some(PathBuf::from("/x/a.rs")), "ab\ncd");
+        let _ = b.lsp_next();
+        b.apply_edits(&[edit((0, 0), (0, 1), "A"), edit((1, 1), (1, 2), "D")]);
+        assert_eq!(
+            b.lsp_next(),
+            Some(LspNext::Change {
+                version: 1,
+                changes: vec![
+                    (Some(range((1, 1), (1, 2))), "D".into()),
+                    (Some(range((0, 0), (0, 1))), "A".into()),
+                ],
+            }),
+            "the edits go out from the end, each with the range it had"
+        );
+    }
+
+    #[test]
+    fn apply_edits_is_refused_on_read_only_buffers() {
+        let mut b = buf("abc");
+        b.read_only = true;
+        b.apply_edits(&[edit((0, 0), (0, 1), "")]);
+        assert_eq!(b.rope.to_string(), "abc");
+        assert!(b.undo.is_empty());
     }
 
     #[test]

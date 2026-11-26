@@ -301,10 +301,19 @@ pub enum LspReply {
         /// Index into the active signature's `params` of the active parameter.
         active_param: Option<usize>,
     },
-    /// Edits the server wants applied across files (rename, format, code action).
+    /// Edits the server wants applied across files (rename, code action, `workspace/applyEdit`).
     WorkspaceEdit {
         /// The edits.
         edits: FileEdits,
+    },
+    /// Formatting edits of one document. Dropped by the editor when the text has changed since.
+    FormatEdits {
+        /// The document.
+        path: PathBuf,
+        /// Version of the request.
+        version: u64,
+        /// The edits, in the text as it was at the request.
+        edits: Vec<TextEditC>,
     },
     /// Code actions for a range.
     CodeActions {

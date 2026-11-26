@@ -438,3 +438,329 @@ fn go_to_definition_with_no_answer_says_so() {
     });
     assert!(s.app.jumps_back.is_empty(), "nothing was jumped from");
 }
+
+/// Ticks the app until the screen shows `needle`.
+fn wait_text(s: &mut Session, needle: &str) {
+    let start = Instant::now();
+    loop {
+        s.app.tick();
+        if s.screen_text().contains(needle) {
+            return;
+        }
+        assert!(
+            start.elapsed() < TIMEOUT,
+            "timed out waiting for {needle:?}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Lets the app run for a moment so that answers already on their way are handled.
+fn settle(s: &mut Session) {
+    for _ in 0..20 {
+        s.app.tick();
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The text the screen shows on the row with `needle`, for assertions on one line.
+fn row_with(s: &mut Session, needle: &str) -> Option<String> {
+    rows(&s.screen())
+        .into_iter()
+        .find(|row| row.contains(needle))
+}
+
+fn completion_reply(make_value_import: bool) -> Value {
+    let mut item = json!({
+        "label": "make_value",
+        "kind": 3,
+        "detail": "fn() -> u8",
+        "textEdit": {
+            "range": range((1, 8), (1, 10)),
+            "newText": "make_value",
+        },
+    });
+    if make_value_import {
+        item["additionalTextEdits"] = json!([{
+            "range": range((0, 0), (0, 0)),
+            "newText": "use x::make_value;\n",
+        }]);
+    }
+    json!([item, {
+        "label": "zeta",
+        "kind": 6,
+        "detail": "",
+        "textEdit": {"range": range((1, 8), (1, 10)), "newText": "zeta"},
+    }])
+}
+
+#[test]
+fn ctrl_space_completion_inserts_the_text_edit_and_its_import_as_one_undo_step() {
+    let mut opts = FakeOpts::default();
+    opts.canned
+        .insert("textDocument/completion".into(), completion_reply(true));
+    let mut s = session(
+        "completion-accept",
+        opts,
+        &[("src/main.rs", "fn main() {}\nlet v = ma\n")],
+    );
+    s.open("src/main.rs");
+    s.wait_for("textDocument/didOpen");
+    s.press(KeyCode::Down, KeyModifiers::NONE);
+    s.press(KeyCode::End, KeyModifiers::NONE);
+    s.press(KeyCode::Char(' '), KeyModifiers::CONTROL);
+    wait_text(&mut s, "make_value");
+    let text = s.screen_text();
+    assert!(text.contains("function"), "kind is shown: {text}");
+    assert!(
+        !text.contains("zeta"),
+        "a candidate that does not match is filtered out: {text}"
+    );
+    s.press(KeyCode::Enter, KeyModifiers::NONE);
+    let text = s.screen_text();
+    assert!(text.contains("let v = make_value"), "{text}");
+    assert!(text.contains("use x::make_value;"), "{text}");
+    assert!(!text.contains("let v = ma\n"), "{text}");
+    s.press(KeyCode::Char('z'), KeyModifiers::CONTROL);
+    let text = s.screen_text();
+    assert!(
+        text.contains("let v = ma"),
+        "one undo restores the text: {text}"
+    );
+    assert!(!text.contains("use x::"), "and the import: {text}");
+}
+
+#[test]
+fn completion_filters_as_you_type_and_esc_closes_it() {
+    let mut opts = FakeOpts::default();
+    opts.canned
+        .insert("textDocument/completion".into(), completion_reply(false));
+    let mut s = session(
+        "completion-filter",
+        opts,
+        &[("src/main.rs", "fn main() {}\nlet v = ma\n")],
+    );
+    s.open("src/main.rs");
+    s.wait_for("textDocument/didOpen");
+    s.press(KeyCode::Down, KeyModifiers::NONE);
+    s.press(KeyCode::End, KeyModifiers::NONE);
+    s.press(KeyCode::Char(' '), KeyModifiers::CONTROL);
+    wait_text(&mut s, "make_value");
+
+    s.press(KeyCode::Char('k'), KeyModifiers::NONE);
+    settle(&mut s);
+    assert!(
+        s.screen_text().contains("make_value"),
+        "typing keeps it open"
+    );
+    assert!(s.screen_text().contains("let v = mak"));
+
+    s.press(KeyCode::Esc, KeyModifiers::NONE);
+    settle(&mut s);
+    assert!(
+        !s.screen_text().contains("make_value"),
+        "Esc closes the list"
+    );
+    assert!(
+        s.screen_text().contains("let v = mak"),
+        "Esc inserts nothing"
+    );
+}
+
+#[test]
+fn typing_a_dot_asks_the_server_with_the_trigger_character() {
+    let mut s = session(
+        "completion-dot",
+        FakeOpts::default(),
+        &[("src/main.rs", "fn main() {}\n")],
+    );
+    s.open("src/main.rs");
+    s.wait_for("textDocument/didOpen");
+    s.press(KeyCode::End, KeyModifiers::NONE);
+    s.press(KeyCode::Char('.'), KeyModifiers::NONE);
+    let request = s.wait_for("textDocument/completion");
+    assert_eq!(request["params"]["context"]["triggerCharacter"], ".");
+    assert_eq!(request["params"]["context"]["triggerKind"], 2);
+}
+
+#[test]
+fn signature_help_opens_after_a_paren_and_closes_after_the_matching_close() {
+    let mut opts = FakeOpts::default();
+    opts.canned.insert(
+        "textDocument/signatureHelp".into(),
+        json!({
+            "signatures": [{
+                "label": "fn add(a: i32, b: i32) -> i32",
+                "parameters": [{"label": "a: i32"}, {"label": "b: i32"}],
+            }],
+            "activeSignature": 0,
+            "activeParameter": 1,
+        }),
+    );
+    let mut s = session("signature", opts, &[("src/main.rs", "let v = add\n")]);
+    s.open("src/main.rs");
+    s.wait_for("textDocument/didOpen");
+    s.press(KeyCode::End, KeyModifiers::NONE);
+    s.press(KeyCode::Char('('), KeyModifiers::NONE);
+    s.wait_for("textDocument/signatureHelp");
+    wait_text(&mut s, "fn add(a: i32, b: i32) -> i32");
+
+    // The active parameter is bold.
+    let screen = s.screen();
+    let (x, y) = find(&screen, "b: i32").expect("parameter drawn");
+    assert!(screen[(x, y)].modifier.contains(Modifier::BOLD));
+    let (ax, ay) = find(&screen, "a: i32").expect("first parameter drawn");
+    assert!(
+        !screen[(ax, ay)].modifier.contains(Modifier::BOLD),
+        "only the active one"
+    );
+
+    // The popup does not take ordinary keys.
+    s.press(KeyCode::Char('1'), KeyModifiers::NONE);
+    assert!(s.screen_text().contains("let v = add(1"));
+    assert!(s.screen_text().contains("fn add(a: i32"), "still open");
+
+    s.press(KeyCode::Char(')'), KeyModifiers::NONE);
+    assert!(
+        !s.screen_text().contains("fn add(a: i32"),
+        "the matching `)` closes it"
+    );
+}
+
+#[test]
+fn shift_f6_renames_in_two_files_opening_the_second_and_one_undo_per_file() {
+    let dir = session_dir("rename-two");
+    let main_uri = path_to_uri(&dir.join("src/main.rs")).expect("uri");
+    let other_uri = path_to_uri(&dir.join("src/other.rs")).expect("uri");
+    let mut opts = FakeOpts::default();
+    opts.canned.insert(
+        "textDocument/rename".into(),
+        json!({"changes": {
+            main_uri: [{"range": range((0, 3), (0, 7)), "newText": "entry"}],
+            other_uri: [{"range": range((0, 12), (0, 16)), "newText": "entry"}],
+        }}),
+    );
+    let mut s = session(
+        "rename-two",
+        opts,
+        &[
+            ("src/main.rs", "fn main() {}\n"),
+            ("src/other.rs", "fn call() { main(); }\n"),
+        ],
+    );
+    s.open("src/main.rs");
+    s.wait_for("textDocument/didOpen");
+    for _ in 0..3 {
+        s.press(KeyCode::Right, KeyModifiers::NONE);
+    }
+    s.press(KeyCode::F(6), KeyModifiers::SHIFT);
+    assert!(s.screen_text().contains("Rename to: main"), "prefilled");
+    for _ in 0..4 {
+        s.press(KeyCode::Backspace, KeyModifiers::NONE);
+    }
+    for c in "entry".chars() {
+        s.press(KeyCode::Char(c), KeyModifiers::NONE);
+    }
+    s.press(KeyCode::Enter, KeyModifiers::NONE);
+    s.wait_for("textDocument/rename");
+    wait_text(&mut s, "renamed in 2 files");
+
+    let text = s.screen_text();
+    assert!(
+        text.contains("fn call() { entry(); }"),
+        "second file opened: {text}"
+    );
+    assert!(
+        row_with(&mut s, "other.rs ●").is_some(),
+        "the file is dirty: {text}"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("src/main.rs")).unwrap(),
+        "fn main() {}\n",
+        "nothing is saved"
+    );
+
+    s.press(KeyCode::Char('z'), KeyModifiers::CONTROL);
+    assert!(
+        s.screen_text().contains("fn call() { main(); }"),
+        "one undo"
+    );
+    s.press(KeyCode::Left, KeyModifiers::ALT);
+    let text = s.screen_text();
+    assert!(text.contains("fn entry() {}"), "first file renamed: {text}");
+    assert!(row_with(&mut s, "main.rs ●").is_some(), "and dirty");
+    s.press(KeyCode::Char('z'), KeyModifiers::CONTROL);
+    assert!(
+        s.screen_text().contains("fn main() {}"),
+        "one undo for that file too"
+    );
+}
+
+#[test]
+fn ctrl_alt_l_formats_as_one_undo_step_and_keeps_the_line() {
+    let mut opts = FakeOpts::default();
+    opts.canned.insert(
+        "textDocument/formatting".into(),
+        json!([{"range": range((0, 0), (0, 12)), "newText": "fn main() {}\n"}]),
+    );
+    let mut s = session("format", opts, &[("src/main.rs", "fn main(){}\n")]);
+    s.open("src/main.rs");
+    s.wait_for("textDocument/didOpen");
+    for _ in 0..3 {
+        s.press(KeyCode::Right, KeyModifiers::NONE);
+    }
+    s.press(
+        KeyCode::Char('l'),
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    );
+    s.wait_for("textDocument/formatting");
+    wait_text(&mut s, "formatted");
+    let text = s.screen_text();
+    assert!(text.contains("fn main() {}"), "{text}");
+    assert!(
+        text.contains("Ln 1, Col 4"),
+        "the cursor stays on its line: {text}"
+    );
+    s.press(KeyCode::Char('z'), KeyModifiers::CONTROL);
+    assert!(s.screen_text().contains("fn main(){}"), "one undo");
+}
+
+#[test]
+fn alt_enter_lists_actions_and_runs_the_edit_or_the_command() {
+    let dir = session_dir("code-actions");
+    let uri = path_to_uri(&dir.join("src/main.rs")).expect("uri");
+    let mut opts = FakeOpts::default();
+    opts.canned.insert(
+        "textDocument/codeAction".into(),
+        json!([
+            {
+                "title": "Add import",
+                "kind": "quickfix",
+                "edit": {"changes": {uri: [{
+                    "range": range((0, 0), (0, 0)),
+                    "newText": "use std::fmt;\n",
+                }]}},
+            },
+            {"title": "Run fixer", "command": "fixer.run", "arguments": [1]},
+        ]),
+    );
+    let mut s = session("code-actions", opts, &[("src/main.rs", "fn main() {}\n")]);
+    s.open("src/main.rs");
+    s.wait_for("textDocument/didOpen");
+    s.press(KeyCode::Enter, KeyModifiers::ALT);
+    wait_text(&mut s, "Run fixer");
+    assert!(s.screen_text().contains("Add import"));
+    s.press(KeyCode::Enter, KeyModifiers::NONE);
+    assert!(
+        s.screen_text().contains("use std::fmt;"),
+        "the edit of the first action is applied"
+    );
+
+    s.press(KeyCode::Enter, KeyModifiers::ALT);
+    wait_text(&mut s, "Run fixer");
+    s.press(KeyCode::Down, KeyModifiers::NONE);
+    s.press(KeyCode::Enter, KeyModifiers::NONE);
+    let command = s.wait_for("workspace/executeCommand");
+    assert_eq!(command["params"]["command"], "fixer.run");
+    assert_eq!(command["params"]["arguments"], json!([1]));
+}

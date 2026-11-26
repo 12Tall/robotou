@@ -3,6 +3,7 @@
 
 pub mod buffer;
 mod clipboard;
+mod complete;
 mod find;
 pub mod highlight;
 mod lsp;
@@ -25,6 +26,7 @@ use serde_json::Value;
 
 use buffer::Buffer;
 use clipboard::Clipboard;
+use complete::{Actions, Completion, Signature};
 use find::{FindState, GotoPrompt};
 use highlight::Language;
 
@@ -80,6 +82,16 @@ pub struct EditorPane {
     read_only_warned: bool,
     /// Documentation popup of the last hover request.
     hover: Option<lsp::Hover>,
+    /// Completion candidates popup.
+    completion: Option<Completion>,
+    /// The last completion request was typed by the user (Ctrl+Space): say when nothing came.
+    completion_explicit: bool,
+    /// Parameter help popup.
+    signature: Option<Signature>,
+    /// Code actions list.
+    actions: Option<Actions>,
+    /// The rename prompt, with the new name typed so far.
+    rename: Option<String>,
 }
 
 impl Default for EditorPane {
@@ -111,6 +123,11 @@ impl EditorPane {
             mark_rx,
             read_only_warned: false,
             hover: None,
+            completion: None,
+            completion_explicit: false,
+            signature: None,
+            actions: None,
+            rename: None,
         }
     }
 
@@ -333,6 +350,9 @@ impl EditorPane {
         if self.hover.is_some() && self.hover_key(key) {
             return Handled::Yes;
         }
+        if let Some(handled) = self.popup_key(key, ctx) {
+            return handled;
+        }
         if self.goto.is_some() {
             return self.goto_key(key, ctx);
         }
@@ -341,6 +361,14 @@ impl EditorPane {
                 return handled;
             }
         }
+        let before = self.active_buffer().map_or(0, Buffer::version);
+        let handled = self.edit_key(key, ctx);
+        self.after_key(&key, before, ctx);
+        handled
+    }
+
+    /// The keys that edit or move in the text, after the bars and popups had their turn.
+    fn edit_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
         if is_edit_key(&key) && self.refuse_edit(ctx) {
             return Handled::Yes;
         }
@@ -570,6 +598,7 @@ impl Pane for EditorPane {
             let y = text_area.y + line.saturating_sub(text.scroll.0) as u16;
             view::hover_popup(text_area, screen, (x, y), &hover.text, &mut hover.scroll);
         }
+        self.draw_popups(text_area, screen);
         if bar > 0 {
             self.draw_bar(bar_area, screen);
         }
@@ -581,6 +610,7 @@ impl Pane for EditorPane {
                 if u32::from(ev.row) < u32::from(self.bar_rows()) {
                     return Handled::No;
                 }
+                self.close_popups();
                 let Some(pos) = self.text_pos_at(ev.column, ev.row) else {
                     return Handled::No;
                 };
@@ -617,6 +647,7 @@ impl Pane for EditorPane {
         match ev {
             PaneEvent::SubTab(step) => {
                 self.close_armed = false;
+                self.close_popups();
                 let count = self.buffers.len() as i64;
                 if count > 0 {
                     self.active =
@@ -625,10 +656,14 @@ impl Pane for EditorPane {
             }
             PaneEvent::NewSubTab => {
                 self.close_armed = false;
+                self.close_popups();
                 self.buffers.push(Buffer::untitled());
                 self.active = self.buffers.len() - 1;
             }
-            PaneEvent::CloseSubTab => self.close_active(ctx),
+            PaneEvent::CloseSubTab => {
+                self.close_popups();
+                self.close_active(ctx);
+            }
             PaneEvent::GitStatus(_) => self.request_all_marks(),
             PaneEvent::Lsp(reply) => self.lsp_reply(reply, ctx),
             PaneEvent::Locations { .. } => {}
@@ -711,6 +746,10 @@ impl Pane for EditorPane {
         self.find.open
             || self.goto.is_some()
             || self.hover.is_some()
+            || self.completion.is_some()
+            || self.signature.is_some()
+            || self.actions.is_some()
+            || self.rename.is_some()
             || self.active_buffer().is_some_and(Buffer::has_selection)
     }
 
@@ -774,6 +813,11 @@ impl Pane for EditorPane {
             "editor.hover" => self.request_hover(ctx),
             "lsp.goto_definition" => self.request_definition(ctx),
             "lsp.references" => self.request_references(ctx),
+            "editor.complete" => self.request_completion(ctx, None, true),
+            "editor.signature_help" => self.signature_help_command(ctx),
+            "lsp.rename" => self.open_rename(),
+            "lsp.format" => self.request_format(ctx),
+            "lsp.code_action" => self.request_actions(ctx),
             "problems.next" => self.step_problem(true, ctx),
             "problems.prev" => self.step_problem(false, ctx),
             "editor.open_at" => {

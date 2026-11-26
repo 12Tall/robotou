@@ -337,17 +337,16 @@ pub fn reply_for(
         }
         LspCallKind::Format { .. } => {
             let edits: Option<Vec<TextEdit>> = parse(value, "formatting")?;
-            let edits = edits.unwrap_or_default();
-            let converted = edits
+            let edits = edits
+                .unwrap_or_default()
                 .iter()
                 .map(|edit| text_edit(own, edit, enc))
-                .collect::<Vec<_>>();
-            let files = if converted.is_empty() {
-                Vec::new()
-            } else {
-                vec![(path, converted)]
-            };
-            Ok(Some(LspReply::WorkspaceEdit { edits: files }))
+                .collect();
+            Ok(Some(LspReply::FormatEdits {
+                path,
+                version,
+                edits,
+            }))
         }
         LspCallKind::CodeActions { .. } => {
             let actions: Option<Vec<CodeActionOrCommand>> = parse(value, "code action")?;

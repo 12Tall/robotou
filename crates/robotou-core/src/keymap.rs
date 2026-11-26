@@ -248,6 +248,11 @@ impl Keymap {
             ("ctrl+q", "editor.hover"),
             ("ctrl+b", "lsp.goto_definition"),
             ("alt+f7", "lsp.references"),
+            ("ctrl+space", "editor.complete"),
+            ("ctrl+@", "editor.complete"),
+            ("shift+f6", "lsp.rename"),
+            ("ctrl+alt+l", "lsp.format"),
+            ("alt+enter", "lsp.code_action"),
         ] {
             km.push_parsed(key, cmd, Some("editor"))
                 .expect("built-in key table must parse");
@@ -502,6 +507,44 @@ mod tests {
             cmd(KeyCode::F(2), KeyModifiers::SHIFT, None).as_deref(),
             Some("problems.prev")
         );
+    }
+
+    #[test]
+    fn language_keys_are_editor_bindings() {
+        let km = Keymap::defaults();
+        let cmd = |code, mods| {
+            km.lookup(&ev(code, mods), Some("editor"))
+                .map(|b| b.command.0.clone())
+        };
+        assert_eq!(
+            cmd(KeyCode::Char(' '), KeyModifiers::CONTROL).as_deref(),
+            Some("editor.complete"),
+            "Ctrl+Space"
+        );
+        assert_eq!(
+            cmd(KeyCode::Char('@'), KeyModifiers::CONTROL).as_deref(),
+            Some("editor.complete"),
+            "Ctrl+@ is NUL on some terminals"
+        );
+        assert_eq!(
+            cmd(KeyCode::F(6), KeyModifiers::SHIFT).as_deref(),
+            Some("lsp.rename")
+        );
+        assert_eq!(
+            cmd(
+                KeyCode::Char('l'),
+                KeyModifiers::CONTROL | KeyModifiers::ALT
+            )
+            .as_deref(),
+            Some("lsp.format")
+        );
+        assert_eq!(
+            cmd(KeyCode::Enter, KeyModifiers::ALT).as_deref(),
+            Some("lsp.code_action")
+        );
+        assert!(km
+            .lookup(&ev(KeyCode::Char(' '), KeyModifiers::CONTROL), None)
+            .is_none());
     }
 
     #[test]

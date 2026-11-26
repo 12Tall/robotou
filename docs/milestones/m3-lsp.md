@@ -59,3 +59,25 @@ Roadmap item M4 ("Smart editor via LSP"). Builds on milestones 1 and 2.
 2. Editor + app: diagnostics (underline, gutter, Problems pane, F2), hover, go to definition with jump
    list, find usages pane, `/lsp`, quit key change.
 3. Editor + app: completion, signature help, rename, format, code actions; smoke run with pyright.
+
+## Notes
+
+Build step 3 deviations from the text above:
+
+- Triggers: the editor treats `.`, `:` and `>` as completion triggers and `(` and `,` as signature
+  help triggers for every language. The server's `triggerCharacters` are not read.
+- Snippets are off, and any snippet syntax that still comes back (`$0`, `${1:name}`) is stripped to
+  its plain text when a completion is accepted.
+- Rename's prompt is a row of the editor bar, drawn like the go-to-line prompt, not the same
+  widget. Rename, format and code actions all answer for the editor that asked (the focused one).
+- Files that a rename, a code action or a server `workspace/applyEdit` touches but that are not open
+  are opened in that editor first. Nothing is saved.
+- Editor menu: every letter the spec allows except `e` is taken, and `e` is a global menu key, so the
+  editor menu gets no LSP entry. Code actions are on Alt+Enter and in the palette.
+- Keys without a default: signature help has no key (palette and `/signature`).
+  `/format` is the slash form of Ctrl+Alt+L.
+- Automatic requests (typing and triggers) are silent when no server runs for the file. Ctrl+Space
+  with no server also says nothing; Format, Rename and Code actions still say why they cannot run.
+- A server that does not implement a request (`-32601`) shows a status line, not an error.
+- Replies for rename, format and code actions are dropped when the text moved on since the request,
+  like hover and completion.

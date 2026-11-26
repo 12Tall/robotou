@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{bail, Context};
-use robotou_core::{Ctx, Location, LocationKind, LspPos, LspReply, PaneEvent, PaneId, PaneKind};
+use robotou_core::{
+    Ctx, Location, LocationKind, LspCallKind, LspPos, LspReply, PaneEvent, PaneId, PaneKind,
+};
 use robotou_lsp::ServerState;
 use serde_json::Value;
 
@@ -51,15 +53,72 @@ impl App {
                 }));
                 self.broadcast(&event);
             }
-            LspReply::Hover { ref path, .. } => {
+            LspReply::Hover { ref path, .. }
+            | LspReply::Completion { ref path, .. }
+            | LspReply::SignatureHelp { ref path, .. }
+            | LspReply::FormatEdits { ref path, .. } => {
                 if let Some(id) = self.editor_showing(path) {
                     self.deliver(id, &PaneEvent::Lsp(Arc::new(reply)));
                 }
             }
+            LspReply::CodeActions { .. } => {
+                if let Some(id) = self.origin_editor() {
+                    self.deliver(id, &PaneEvent::Lsp(Arc::new(reply)));
+                }
+            }
+            LspReply::WorkspaceEdit { edits } => self.apply_workspace_edit(edits),
             LspReply::Locations { kind, items, .. } => self.on_locations(kind, items),
             LspReply::Status { message } | LspReply::Error { message } => self.notify(message),
-            // Completion, signature help, edits and code actions come in step 3.
-            _ => {}
+        }
+    }
+
+    /// The editor that asked the servers last, if it still exists; else the code tab's editor.
+    fn origin_editor(&self) -> Option<PaneId> {
+        self.lsp_origin
+            .filter(|id| {
+                self.panes
+                    .get(id)
+                    .is_some_and(|p| p.kind() == PaneKind::Editor)
+            })
+            .or_else(|| self.editor_target())
+    }
+
+    /// Applies edits to files: a file that is not open is opened in the origin editor first, then
+    /// every editor applies the edits to the buffers it holds. Nothing is saved.
+    pub(crate) fn apply_workspace_edit(&mut self, edits: robotou_core::FileEdits) {
+        let files: Vec<PathBuf> = edits
+            .iter()
+            .filter(|(_, list)| !list.is_empty())
+            .map(|(path, _)| path.clone())
+            .collect();
+        if files.is_empty() {
+            return;
+        }
+        if let Some(target) = self.origin_editor() {
+            for path in &files {
+                let open = self
+                    .panes
+                    .values()
+                    .any(|pane| pane.open_text_line(path, 0).is_some());
+                if open {
+                    continue;
+                }
+                let mut ctx = Ctx::new();
+                if let Some(pane) = self.panes.get_mut(&target) {
+                    let arg = path.to_string_lossy().into_owned();
+                    pane.run_command("editor.open_path", &[arg], &mut ctx);
+                }
+                self.process_requests(ctx.take_requests());
+            }
+        }
+        let count = files.len();
+        let renamed = std::mem::take(&mut self.lsp_rename);
+        let event = PaneEvent::Lsp(Arc::new(LspReply::WorkspaceEdit { edits }));
+        self.broadcast(&event);
+        if renamed {
+            self.notify(format!("renamed in {count} files — Ctrl+S to save each"));
+        } else {
+            self.notify(format!("edited {count} files — Ctrl+S to save each"));
         }
     }
 
@@ -86,8 +145,17 @@ impl App {
 
     /// Sends a request to the server of its file, or says why it cannot be answered.
     pub(crate) fn request_lsp(&mut self, call: robotou_core::LspCall) {
+        self.lsp_origin = self.location_pane();
+        self.lsp_rename = matches!(call.kind, LspCallKind::Rename { .. });
+        let auto = matches!(
+            call.kind,
+            LspCallKind::Completion { .. } | LspCallKind::SignatureHelp { .. }
+        );
         let Some((language, root)) = self.lsp.key_for_path(&call.path) else {
-            self.notify("no language server for this file");
+            // Completion and signature help are asked for while typing: no server, no message.
+            if !auto {
+                self.notify("no language server for this file");
+            }
             return;
         };
         let live = self.lsp.status().iter().any(|server| {
