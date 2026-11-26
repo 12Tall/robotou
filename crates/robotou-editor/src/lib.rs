@@ -8,6 +8,7 @@ mod find;
 pub mod highlight;
 mod lsp;
 pub mod search;
+mod tabs;
 mod view;
 
 use std::collections::HashMap;
@@ -70,8 +71,14 @@ pub struct EditorPane {
     find: FindState,
     /// The go-to-line prompt, when open, with the text typed so far.
     goto: GotoPrompt,
-    /// The first Close on a dirty buffer was pressed; a second one discards it.
-    close_armed: bool,
+    /// The first Close on a dirty buffer was pressed, for the buffer at this index; a second
+    /// Close of that buffer discards it.
+    close_armed: Option<usize>,
+    /// First tab column shown by the strip, and the active index the strip last scrolled to.
+    strip_offset: usize,
+    strip_shown: Option<usize>,
+    /// Width of the strip at the last render, for clicks.
+    strip_width: usize,
     /// Text lines shown at the last render, used by PgUp and PgDn.
     page_height: usize,
     /// Git gutter marks by file, filled by threads started in [`EditorPane::request_marks`].
@@ -116,7 +123,10 @@ impl EditorPane {
             line_copy: None,
             find: FindState::default(),
             goto: None,
-            close_armed: false,
+            close_armed: None,
+            strip_offset: 0,
+            strip_shown: None,
+            strip_width: 0,
             page_height: 1,
             git_marks: HashMap::new(),
             mark_tx,
@@ -158,9 +168,8 @@ impl EditorPane {
         buf.title = Some(title.to_string());
         buf.read_only = true;
         buf.language = language.and_then(Language::from_extension);
-        self.buffers.push(buf);
-        self.active = self.buffers.len() - 1;
-        self.close_armed = false;
+        self.insert_after_active(buf);
+        self.close_armed = None;
         self.read_only_warned = false;
     }
 
@@ -217,8 +226,7 @@ impl EditorPane {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
         let buffer = Buffer::open(path).map_err(|err| format!("cannot open {name}: {err}"))?;
-        self.buffers.push(buffer);
-        self.active = self.buffers.len() - 1;
+        self.insert_after_active(buffer);
         self.request_marks(path);
         Ok(())
     }
@@ -246,6 +254,37 @@ impl EditorPane {
         match self.active_buffer() {
             Some(buf) => format!("{}  {}", buf.name(), cursor_position(buf)),
             None => String::new(),
+        }
+    }
+
+    /// Adds a new buffer as the tab to the right of the active one (or first, when none is open)
+    /// and makes it active.
+    fn insert_after_active(&mut self, buf: Buffer) {
+        let at = if self.buffers.is_empty() {
+            0
+        } else {
+            self.active + 1
+        };
+        self.buffers.insert(at, buf);
+        self.active = at;
+    }
+
+    /// Makes the tab at `index` the active one. Clears the pending close confirmation.
+    fn activate(&mut self, index: usize) {
+        if index >= self.buffers.len() {
+            return;
+        }
+        self.close_armed = None;
+        self.close_popups();
+        self.active = index;
+    }
+
+    /// Moves to the tab `delta` places along, wrapping around.
+    fn step_tab(&mut self, delta: i64) {
+        let count = self.buffers.len() as i64;
+        if count > 0 {
+            let index = (self.active as i64 + delta).rem_euclid(count) as usize;
+            self.activate(index);
         }
     }
 
@@ -326,20 +365,26 @@ impl EditorPane {
         });
     }
 
-    fn close_active(&mut self, ctx: &mut Ctx) {
-        let Some(buf) = self.buffers.get(self.active) else {
+    /// Closes the tab at `index`. A dirty buffer needs a second close of the same tab to be
+    /// discarded; the first one only warns. The active tab stays on the same buffer, or the
+    /// one that moved into its place.
+    fn close_at(&mut self, index: usize, ctx: &mut Ctx) {
+        let Some(buf) = self.buffers.get(index) else {
             return;
         };
-        if buf.dirty() && !self.close_armed {
-            self.close_armed = true;
+        if buf.dirty() && self.close_armed != Some(index) {
+            self.close_armed = Some(index);
             ctx.notify("unsaved changes — press again to discard");
             return;
         }
-        let removed = self.buffers.remove(self.active);
+        let removed = self.buffers.remove(index);
         if let Some(path) = removed.path.clone().filter(|_| removed.lsp_opened()) {
             ctx.lsp_sync(DocSync::Close { path });
         }
-        self.close_armed = false;
+        self.close_armed = None;
+        if index < self.active {
+            self.active -= 1;
+        }
         if self.active >= self.buffers.len() {
             self.active = self.buffers.len().saturating_sub(1);
         }
@@ -477,7 +522,7 @@ impl EditorPane {
     /// keeps extending. `None` when no buffer is open.
     fn text_pos_at(&self, column: u16, row: u16) -> Option<buffer::Pos> {
         let buf = self.buffers.get(self.active)?;
-        let text_row = row.saturating_sub(self.bar_rows()) as usize;
+        let text_row = row.saturating_sub(self.head_rows()) as usize;
         let gutter = view::gutter_width(buf.line_count()) as usize;
         let x = (column as usize).saturating_sub(gutter) + buf.scroll.1;
         let line = (buf.scroll.0 + text_row).min(buf.line_count() - 1);
@@ -536,10 +581,23 @@ impl Pane for EditorPane {
 
     fn title(&self) -> String {
         match self.active_buffer() {
+            Some(buf) if buf.dirty() => "editor ●".to_string(),
+            _ => "editor".to_string(),
+        }
+    }
+
+    /// The name of the active file, with the dirty dot; the tab strip shows the names, so the
+    /// pane title is only the label.
+    fn status_title(&self) -> String {
+        match self.active_buffer() {
             None => "editor".to_string(),
             Some(buf) if buf.dirty() => format!("{} ●", buf.name()),
             Some(buf) => buf.name(),
         }
+    }
+
+    fn sub_tab_count(&self) -> usize {
+        self.buffers.len()
     }
 
     fn render(&mut self, area: Rect, screen: &mut Screen, focused: bool) {
@@ -547,6 +605,18 @@ impl Pane for EditorPane {
             view::welcome(area, screen);
             return;
         }
+        // Row 0 is the tab strip; the bars and the text are below it.
+        let strip_height = self.strip_rows().min(area.height);
+        let strip_area = Rect {
+            height: strip_height,
+            ..area
+        };
+        self.draw_strip(strip_area, screen);
+        let area = Rect {
+            y: area.y + strip_height,
+            height: area.height - strip_height,
+            ..area
+        };
         let bar = self.bar_rows().min(area.height.saturating_sub(1));
         let bar_area = Rect {
             height: bar,
@@ -605,9 +675,16 @@ impl Pane for EditorPane {
     }
 
     fn handle_mouse(&mut self, ev: MouseEvent, ctx: &mut Ctx) -> Handled {
+        let presses = matches!(
+            ev.kind,
+            MouseEventKind::Down(_) | MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+        );
+        if ev.row == 0 && presses && self.strip_rows() > 0 {
+            return self.strip_mouse(ev, ctx);
+        }
         match ev.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                if u32::from(ev.row) < u32::from(self.bar_rows()) {
+                if u32::from(ev.row) < u32::from(self.head_rows()) {
                     return Handled::No;
                 }
                 self.close_popups();
@@ -636,7 +713,7 @@ impl Pane for EditorPane {
     }
 
     fn handle_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
-        self.close_armed = false;
+        self.close_armed = None;
         if self.buffers.is_empty() {
             return Handled::No;
         }
@@ -645,24 +722,15 @@ impl Pane for EditorPane {
 
     fn handle_event(&mut self, ev: &PaneEvent, ctx: &mut Ctx) {
         match ev {
-            PaneEvent::SubTab(step) => {
-                self.close_armed = false;
-                self.close_popups();
-                let count = self.buffers.len() as i64;
-                if count > 0 {
-                    self.active =
-                        (self.active as i64 + i64::from(*step)).rem_euclid(count) as usize;
-                }
-            }
+            PaneEvent::SubTab(step) => self.step_tab(i64::from(*step)),
             PaneEvent::NewSubTab => {
-                self.close_armed = false;
+                self.close_armed = None;
                 self.close_popups();
-                self.buffers.push(Buffer::untitled());
-                self.active = self.buffers.len() - 1;
+                self.insert_after_active(Buffer::untitled());
             }
             PaneEvent::CloseSubTab => {
                 self.close_popups();
-                self.close_active(ctx);
+                self.close_at(self.active, ctx);
             }
             PaneEvent::GitStatus(_) => self.request_all_marks(),
             PaneEvent::Lsp(reply) => self.lsp_reply(reply, ctx),
@@ -790,6 +858,12 @@ impl Pane for EditorPane {
         }
         match id {
             "editor.save" => self.save(ctx),
+            "editor.next_tab" => self.step_tab(1),
+            "editor.prev_tab" => self.step_tab(-1),
+            "editor.close_tab" => {
+                self.close_popups();
+                self.close_at(self.active, ctx);
+            }
             "editor.undo" => self.undo(),
             "editor.redo" => self.redo(),
             "editor.duplicate_line" | "editor.toggle_comment" if self.refuse_edit(ctx) => {}
@@ -979,26 +1053,27 @@ mod find_tests {
     fn click_places_the_cursor_after_the_gutter_and_scroll() {
         let file = Scratch::file("mouse_click.rs", "fn main() {\n    let answer = 42;\n}\n");
         let mut pane = pane_on(&file.0);
-        // Three lines give a 3-cell gutter: git mark, line number, gap.
-        render(&mut pane, 40, 6);
-        // Row 1 is line 2; column 11 is 3 + 8, the `a` of `answer`.
+        // Three lines give a 3-cell gutter: git mark, line number, gap. Row 0 is the tab strip,
+        // so the text starts on row 1.
+        render(&mut pane, 40, 7);
+        // Row 2 is line 2; column 11 is 3 + 8, the `a` of `answer`.
         mouse_ctx(
             &mut pane,
-            mouse(MouseEventKind::Down(MouseButton::Left), 11, 1),
+            mouse(MouseEventKind::Down(MouseButton::Left), 11, 2),
             false,
         );
         assert_eq!(pane.active_buffer().map(|b| b.cursor), Some((1, 8)));
         // Clicks inside the gutter go to the start of the line.
         mouse_ctx(
             &mut pane,
-            mouse(MouseEventKind::Down(MouseButton::Left), 0, 2),
+            mouse(MouseEventKind::Down(MouseButton::Left), 0, 3),
             false,
         );
         assert_eq!(pane.active_buffer().map(|b| b.cursor), Some((2, 0)));
         // Below the text the cursor goes to the last line (the empty one after the final newline).
         mouse_ctx(
             &mut pane,
-            mouse(MouseEventKind::Down(MouseButton::Left), 30, 5),
+            mouse(MouseEventKind::Down(MouseButton::Left), 30, 6),
             false,
         );
         assert_eq!(pane.active_buffer().map(|b| b.cursor), Some((3, 0)));
@@ -1008,17 +1083,18 @@ mod find_tests {
     fn click_maps_tabs_and_scrolled_columns_to_chars() {
         let file = Scratch::file("mouse_tab.rs", "\tx = 1\n");
         let mut pane = pane_on(&file.0);
-        render(&mut pane, 40, 4);
-        // A tab is four cells, so the `x` after it starts at cell 4 of the text.
+        render(&mut pane, 40, 5);
+        // A tab is four cells, so the `x` after it starts at cell 4 of the text. The text is on
+        // row 1, under the tab strip.
         mouse_ctx(
             &mut pane,
-            mouse(MouseEventKind::Down(MouseButton::Left), 3 + 4, 0),
+            mouse(MouseEventKind::Down(MouseButton::Left), 3 + 4, 1),
             false,
         );
         assert_eq!(pane.active_buffer().map(|b| b.cursor), Some((0, 1)));
         mouse_ctx(
             &mut pane,
-            mouse(MouseEventKind::Down(MouseButton::Left), 3 + 2, 0),
+            mouse(MouseEventKind::Down(MouseButton::Left), 3 + 2, 1),
             false,
         );
         assert_eq!(
@@ -1032,29 +1108,29 @@ mod find_tests {
     fn drag_extends_the_selection_and_double_click_selects_a_word() {
         let file = Scratch::file("mouse_drag.rs", "fn main() {\n    let answer = 42;\n}\n");
         let mut pane = pane_on(&file.0);
-        render(&mut pane, 40, 6);
+        render(&mut pane, 40, 7);
         mouse_ctx(
             &mut pane,
-            mouse(MouseEventKind::Down(MouseButton::Left), 11, 1),
+            mouse(MouseEventKind::Down(MouseButton::Left), 11, 2),
             false,
         );
         mouse_ctx(
             &mut pane,
-            mouse(MouseEventKind::Drag(MouseButton::Left), 14, 1),
+            mouse(MouseEventKind::Drag(MouseButton::Left), 14, 2),
             false,
         );
         assert_eq!(selected(&pane).as_deref(), Some("ans"));
 
         mouse_ctx(
             &mut pane,
-            mouse(MouseEventKind::Down(MouseButton::Left), 13, 1),
+            mouse(MouseEventKind::Down(MouseButton::Left), 13, 2),
             true,
         );
         assert_eq!(selected(&pane).as_deref(), Some("answer"));
         // Double-clicking a space (char 2 of the line, cell 5) selects nothing.
         mouse_ctx(
             &mut pane,
-            mouse(MouseEventKind::Down(MouseButton::Left), 5, 1),
+            mouse(MouseEventKind::Down(MouseButton::Left), 5, 2),
             true,
         );
         assert_eq!(selected(&pane), None);
@@ -1077,6 +1153,227 @@ mod find_tests {
         mouse_ctx(&mut pane, mouse(MouseEventKind::ScrollUp, 5, 2), false);
         mouse_ctx(&mut pane, mouse(MouseEventKind::ScrollUp, 5, 2), false);
         assert_eq!(pane.active_buffer().map(|b| b.scroll.0), Some(0));
+    }
+
+    /// The text of row `y` of a rendered screen.
+    fn row_text(screen: &ratatui::buffer::Buffer, y: u16) -> String {
+        (0..screen.area.width)
+            .map(|x| screen[(x, y)].symbol())
+            .collect()
+    }
+
+    /// The columns where `needle` starts on row `y`.
+    fn columns_of(screen: &ratatui::buffer::Buffer, y: u16, needle: &str) -> Vec<u16> {
+        let row = row_text(screen, y);
+        row.match_indices(needle)
+            .map(|(byte, _)| row[..byte].chars().count() as u16)
+            .collect()
+    }
+
+    /// The first column where `needle` starts on row `y`. Panics when it is not there.
+    fn column_of(screen: &ratatui::buffer::Buffer, y: u16, needle: &str) -> u16 {
+        *columns_of(screen, y, needle)
+            .first()
+            .unwrap_or_else(|| panic!("{needle:?} is not on row {y}: {}", row_text(screen, y)))
+    }
+
+    fn names(pane: &EditorPane) -> Vec<String> {
+        pane.buffers().iter().map(Buffer::name).collect()
+    }
+
+    /// Two files open, `beta` active, in the tests' temp dir.
+    fn two_files(alpha: &str, beta: &str) -> (Scratch, Scratch, EditorPane) {
+        let a = Scratch::file(alpha, "a\n");
+        let b = Scratch::file(beta, "b\n");
+        let mut pane = pane_on(&a.0);
+        pane.open(&b.0).expect("open");
+        (a, b, pane)
+    }
+
+    #[test]
+    fn tab_strip_lists_files_with_a_dirty_dot_and_highlights_the_active_one() {
+        let (_a, _b, mut pane) = two_files("strip_alpha.rs", "strip_beta.rs");
+        type_into(&mut pane, "x");
+        let screen = render(&mut pane, 60, 4);
+        let strip = row_text(&screen, 0);
+        assert!(strip.contains(" strip_alpha.rs × "), "{strip}");
+        assert!(strip.contains(" strip_beta.rs ● × "), "{strip}");
+        let on = &screen[(column_of(&screen, 0, "strip_beta"), 0)];
+        assert_eq!(on.bg, Color::Cyan, "the active tab is highlighted");
+        let off = &screen[(column_of(&screen, 0, "strip_alpha"), 0)];
+        assert_ne!(off.bg, Color::Cyan, "the other tabs are not");
+        assert_eq!(pane.title(), "editor ●", "the dirty dot stays in the title");
+    }
+
+    #[test]
+    fn three_file_tabs_screen() {
+        let one = Scratch::file("tabs_one.rs", "fn one() {}\n");
+        let two = Scratch::file("tabs_two.rs", "fn two() {}\n");
+        let three = Scratch::file("tabs_three.rs", "fn three() {}\n");
+        let mut pane = pane_on(&one.0);
+        pane.open(&two.0).expect("open");
+        pane.open(&three.0).expect("open");
+        pane.handle_event(&PaneEvent::SubTab(-1), &mut Ctx::new());
+        type_into(&mut pane, "x");
+        let screen = render(&mut pane, 70, 6);
+        insta::assert_snapshot!(screen_text(&screen));
+    }
+
+    #[test]
+    fn the_strip_has_no_row_while_no_file_is_open() {
+        let mut pane = EditorPane::with_clipboard(Clipboard::internal_only());
+        let screen = render(&mut pane, 40, 3);
+        assert!(row_text(&screen, 0).contains("Welcome to robotou"));
+    }
+
+    #[test]
+    fn duplicate_names_get_folders_and_read_only_tabs_are_marked() {
+        let root = std::env::temp_dir().join(format!("robotou-editor-tabs-{}", std::process::id()));
+        let core = root.join("core");
+        let ui = root.join("ui");
+        std::fs::create_dir_all(&core).expect("dir");
+        std::fs::create_dir_all(&ui).expect("dir");
+        std::fs::write(core.join("mod.rs"), "core\n").expect("file");
+        std::fs::write(ui.join("mod.rs"), "ui\n").expect("file");
+        let mut pane = pane_on(&core.join("mod.rs"));
+        pane.open(&ui.join("mod.rs")).expect("open");
+        pane.open_scratch("diff: mod.rs", "+x\n", Some("diff"));
+        let screen = render(&mut pane, 80, 4);
+        let _ = std::fs::remove_dir_all(&root);
+        let strip = row_text(&screen, 0);
+        assert!(strip.contains(" mod.rs · core × "), "{strip}");
+        assert!(strip.contains(" mod.rs · ui × "), "{strip}");
+        assert!(strip.contains(" diff: mod.rs [RO] × "), "{strip}");
+    }
+
+    #[test]
+    fn a_long_strip_scrolls_to_the_active_tab_and_arrows_mark_hidden_tabs() {
+        let mut pane = EditorPane::with_clipboard(Clipboard::internal_only());
+        for n in 0..6 {
+            pane.open_scratch(&format!("scratch-{n}"), "", None);
+        }
+        // Each tab is 18 cells, so six do not fit in 30: the last one is active.
+        let screen = render(&mut pane, 30, 4);
+        let strip = row_text(&screen, 0);
+        assert!(strip.starts_with('‹'), "{strip}");
+        assert!(!strip.ends_with('›'), "the last tab is at the end: {strip}");
+        assert!(strip.contains("scratch-5 [RO] ×"), "{strip}");
+
+        // The left arrow scrolls back one tab.
+        mouse_ctx(
+            &mut pane,
+            mouse(MouseEventKind::Down(MouseButton::Left), 0, 0),
+            false,
+        );
+        let screen = render(&mut pane, 30, 4);
+        let strip = row_text(&screen, 0);
+        assert!(strip.contains("scratch-4"), "{strip}");
+        assert!(
+            strip.ends_with('›'),
+            "tabs are hidden to the right: {strip}"
+        );
+        assert_eq!(pane.active, 5, "the arrow does not change the tab");
+    }
+
+    #[test]
+    fn clicking_a_tab_switches_and_clicking_its_x_closes_it() {
+        let (_a, _b, mut pane) = two_files("click_a.rs", "click_b.rs");
+        let screen = render(&mut pane, 60, 4);
+        let a_name = column_of(&screen, 0, "click_a");
+        mouse_ctx(
+            &mut pane,
+            mouse(MouseEventKind::Down(MouseButton::Left), a_name + 1, 0),
+            false,
+        );
+        assert_eq!(pane.active, 0, "the click switches to the tab");
+        // The second × belongs to click_b; it is clean, so it closes at once.
+        let x_of_b = columns_of(&screen, 0, "×")[1];
+        mouse_ctx(
+            &mut pane,
+            mouse(MouseEventKind::Down(MouseButton::Left), x_of_b, 0),
+            false,
+        );
+        assert_eq!(names(&pane), vec!["click_a.rs".to_string()]);
+        assert_eq!(pane.active, 0);
+    }
+
+    #[test]
+    fn a_dirty_tab_needs_two_clicks_on_its_x() {
+        let (_a, _b, mut pane) = two_files("dirty_a.rs", "dirty_b.rs");
+        type_into(&mut pane, "x");
+        let screen = render(&mut pane, 60, 4);
+        let x_of_b = columns_of(&screen, 0, "×")[1];
+        mouse_ctx(
+            &mut pane,
+            mouse(MouseEventKind::Down(MouseButton::Left), x_of_b, 0),
+            false,
+        );
+        assert_eq!(pane.buffers().len(), 2, "the first click only warns");
+        mouse_ctx(
+            &mut pane,
+            mouse(MouseEventKind::Down(MouseButton::Left), x_of_b, 0),
+            false,
+        );
+        assert_eq!(names(&pane), vec!["dirty_a.rs".to_string()]);
+    }
+
+    #[test]
+    fn the_middle_button_closes_a_tab_and_the_wheel_switches_them() {
+        let (_a, _b, mut pane) = two_files("mid_a.rs", "mid_b.rs");
+        let screen = render(&mut pane, 60, 4);
+        assert_eq!(pane.active, 1);
+        mouse_ctx(&mut pane, mouse(MouseEventKind::ScrollUp, 3, 0), false);
+        assert_eq!(pane.active, 0, "the wheel up goes to the previous tab");
+        mouse_ctx(&mut pane, mouse(MouseEventKind::ScrollDown, 3, 0), false);
+        assert_eq!(pane.active, 1);
+        let b_name = column_of(&screen, 0, "mid_b");
+        mouse_ctx(
+            &mut pane,
+            mouse(MouseEventKind::Down(MouseButton::Middle), b_name, 0),
+            false,
+        );
+        assert_eq!(names(&pane), vec!["mid_a.rs".to_string()]);
+    }
+
+    #[test]
+    fn new_files_and_untitled_tabs_open_right_of_the_active_one() {
+        let (a, _b, mut pane) = two_files("order_a.rs", "order_b.rs");
+        let c = Scratch::file("order_c.rs", "c\n");
+        pane.handle_event(&PaneEvent::SubTab(-1), &mut Ctx::new());
+        pane.open(&c.0).expect("open");
+        assert_eq!(names(&pane), vec!["order_a.rs", "order_c.rs", "order_b.rs"]);
+        assert_eq!(pane.active, 1, "the new file is active");
+        pane.handle_event(&PaneEvent::SubTab(-1), &mut Ctx::new());
+        pane.handle_event(&PaneEvent::NewSubTab, &mut Ctx::new());
+        assert_eq!(pane.active, 1);
+        assert_eq!(pane.buffers()[1].name(), "untitled");
+        assert_eq!(pane.buffers().len(), 4);
+        drop(a);
+    }
+
+    #[test]
+    fn saved_state_keeps_the_tab_order_and_the_active_tab() {
+        let (_a, _b, mut pane) = two_files("saved_a.rs", "saved_b.rs");
+        let c = Scratch::file("saved_c.rs", "c\n");
+        pane.open(&c.0).expect("open");
+        pane.handle_event(&PaneEvent::SubTab(-2), &mut Ctx::new());
+        let state = pane.save_state();
+        let restored = EditorPane::from_state(&state);
+        assert_eq!(
+            names(&restored),
+            vec!["saved_a.rs", "saved_b.rs", "saved_c.rs"]
+        );
+        assert_eq!(restored.active, 0);
+    }
+
+    #[test]
+    fn closing_the_active_tab_keeps_the_active_index_on_the_next_one() {
+        let (_a, _b, mut pane) = two_files("close_a.rs", "close_b.rs");
+        pane.handle_event(&PaneEvent::SubTab(-1), &mut Ctx::new());
+        let mut ctx = Ctx::new();
+        pane.handle_event(&PaneEvent::CloseSubTab, &mut ctx);
+        assert_eq!(names(&pane), vec!["close_b.rs".to_string()]);
+        assert_eq!(pane.active, 0);
     }
 
     struct Scratch(PathBuf);
@@ -1168,18 +1465,18 @@ mod find_tests {
         let screen = render(&mut pane, 44, 6);
         insta::assert_snapshot!(screen_text(&screen));
 
-        // Row 0 is the find bar; text row 1 is `fn main() {`, after a 3-cell gutter (git mark
-        // column, line number, gap).
-        assert_eq!(screen[(3, 1)].symbol(), "f");
-        assert_eq!(screen[(3, 1)].fg, Color::Magenta, "fn is a keyword");
-        assert_eq!(screen[(6, 1)].symbol(), "m");
-        assert_eq!(screen[(6, 1)].fg, Color::Blue, "main is a function");
-        // Row 2 is `    let s = "hi";`; the selected match `let` is the current one.
-        assert_eq!(screen[(7, 2)].symbol(), "l");
-        assert_eq!(screen[(7, 2)].bg, Color::LightMagenta);
-        assert_eq!(screen[(15, 2)].symbol(), "\"");
+        // Row 0 is the tab strip and row 1 the find bar; text row 2 is `fn main() {`, after a
+        // 3-cell gutter (git mark column, line number, gap).
+        assert_eq!(screen[(3, 2)].symbol(), "f");
+        assert_eq!(screen[(3, 2)].fg, Color::Magenta, "fn is a keyword");
+        assert_eq!(screen[(6, 2)].symbol(), "m");
+        assert_eq!(screen[(6, 2)].fg, Color::Blue, "main is a function");
+        // Row 3 is `    let s = "hi";`; the selected match `let` is the current one.
+        assert_eq!(screen[(7, 3)].symbol(), "l");
+        assert_eq!(screen[(7, 3)].bg, Color::LightMagenta);
+        assert_eq!(screen[(15, 3)].symbol(), "\"");
         assert_eq!(
-            screen[(15, 2)].fg,
+            screen[(15, 3)].fg,
             Color::Green,
             "string literals are green"
         );
@@ -1278,14 +1575,15 @@ mod find_tests {
         let mut pane = pane_on(&file.0);
         command(&mut pane, "editor.find", &["one"]);
         press(&mut pane, KeyCode::Enter, KeyModifiers::NONE);
-        let screen = render(&mut pane, 120, 4);
-        let top = screen_text(&screen)
+        let screen = render(&mut pane, 120, 5);
+        // Row 0 is the tab strip; the find bar is row 1.
+        let bar = screen_text(&screen)
             .lines()
-            .next()
+            .nth(1)
             .unwrap_or_default()
             .to_string();
-        assert!(top.contains("2/3"), "{top}");
-        assert!(top.contains("Esc close"), "{top}");
+        assert!(bar.contains("2/3"), "{bar}");
+        assert!(bar.contains("Esc close"), "{bar}");
     }
 
     #[test]
@@ -1554,7 +1852,7 @@ mod find_tests {
     fn scratch_buffers_are_read_only_and_not_saved() {
         let mut pane = EditorPane::with_clipboard(Clipboard::internal_only());
         pane.open_scratch("diff: a.rs", "+new line\n", Some("diff"));
-        assert_eq!(pane.title(), "diff: a.rs");
+        assert_eq!(pane.title(), "editor", "the tab strip shows the name");
         assert_eq!(text_of(&pane), "+new line\n");
 
         let requests = press(&mut pane, KeyCode::Char('X'), KeyModifiers::NONE).take_requests();
@@ -1585,10 +1883,10 @@ mod find_tests {
     fn scratch_diff_is_highlighted_line_by_line() {
         let mut pane = EditorPane::with_clipboard(Clipboard::internal_only());
         pane.open_scratch("diff: a.rs", "@@ -1 +1 @@\n-old\n+new\n", Some("diff"));
-        let screen = render(&mut pane, 30, 4);
-        assert_eq!(screen[(3, 0)].fg, Color::Cyan, "hunk header");
-        assert_eq!(screen[(3, 1)].fg, Color::Red, "removed line");
-        assert_eq!(screen[(3, 2)].fg, Color::Green, "added line");
+        let screen = render(&mut pane, 30, 5);
+        assert_eq!(screen[(3, 1)].fg, Color::Cyan, "hunk header");
+        assert_eq!(screen[(3, 2)].fg, Color::Red, "removed line");
+        assert_eq!(screen[(3, 3)].fg, Color::Green, "added line");
     }
 
     #[test]
@@ -1612,15 +1910,16 @@ mod find_tests {
                 },
             ],
         );
-        let screen = render(&mut pane, 20, 5);
-        assert_eq!(screen[(0, 0)].symbol(), "▎");
-        assert_eq!(screen[(0, 0)].fg, Color::Green);
-        assert_eq!(screen[(0, 1)].fg, Color::Blue);
-        assert_eq!(screen[(0, 2)].symbol(), "▁");
-        assert_eq!(screen[(0, 2)].fg, Color::Red);
-        assert_eq!(screen[(0, 3)].symbol(), " ", "unchanged line has no mark");
+        let screen = render(&mut pane, 20, 6);
+        // Row 0 is the tab strip; the text starts on row 1.
+        assert_eq!(screen[(0, 1)].symbol(), "▎");
+        assert_eq!(screen[(0, 1)].fg, Color::Green);
+        assert_eq!(screen[(0, 2)].fg, Color::Blue);
+        assert_eq!(screen[(0, 3)].symbol(), "▁");
+        assert_eq!(screen[(0, 3)].fg, Color::Red);
+        assert_eq!(screen[(0, 4)].symbol(), " ", "unchanged line has no mark");
         assert_eq!(
-            screen[(1, 0)].symbol(),
+            screen[(1, 1)].symbol(),
             "1",
             "numbers follow the mark column"
         );

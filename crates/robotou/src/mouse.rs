@@ -67,6 +67,7 @@ impl App {
         match ev.kind {
             MouseEventKind::Down(MouseButton::Left) => self.mouse_down(ev, now),
             MouseEventKind::Drag(MouseButton::Left) => self.mouse_drag(ev),
+            MouseEventKind::Down(MouseButton::Middle) => self.mouse_middle(ev),
             MouseEventKind::Up(MouseButton::Left) => {
                 self.drag = None;
                 self.press_target = None;
@@ -124,6 +125,21 @@ impl App {
         if let Some(drag) = self.drag.clone() {
             self.drag_divider(&drag, ev.column, ev.row);
         } else if let Some(id) = self.press_target {
+            self.forward(id, ev, false);
+        }
+    }
+
+    /// A middle press goes to the pane under it, which may close a sub-tab with it. It does not
+    /// start a drag.
+    fn mouse_middle(&mut self, ev: MouseEvent) {
+        let Some(Hit::Pane(id)) = self.hitmap.hit(ev.column, ev.row).cloned() else {
+            return;
+        };
+        if self
+            .pane_inner(id)
+            .is_some_and(|inner| contains(inner, ev.column, ev.row))
+        {
+            self.focus_pane(id);
             self.forward(id, ev, false);
         }
     }

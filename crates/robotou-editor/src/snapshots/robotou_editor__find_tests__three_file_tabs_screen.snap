@@ -1,0 +1,7 @@
+---
+source: crates/robotou-editor/src/lib.rs
+expression: screen_text(&screen)
+---
+ tabs_one.rs ×  tabs_two.rs ● ×  tabs_three.rs ×
+ 1 xfn two() {}
+ 2
