@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use anyhow::Result;
-use ratatui::crossterm::event::{self, Event};
+use ratatui::crossterm::event::{self, Event, MouseEventKind};
 
 use crate::app::App;
 use crate::term_setup::Term;
@@ -26,6 +26,11 @@ pub fn run(terminal: &mut Term, app: &mut App) -> Result<()> {
                 Event::Paste(text) => {
                     app.handle_paste(&text);
                     dirty = true;
+                }
+                Event::Mouse(ev) => {
+                    app.handle_mouse(ev);
+                    // Pointer movement without a button changes nothing on screen.
+                    dirty |= ev.kind != MouseEventKind::Moved;
                 }
                 Event::Resize(..) => dirty = true,
                 _ => {}

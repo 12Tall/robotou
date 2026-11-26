@@ -230,6 +230,16 @@ impl Keymap {
         add(&mut km, "alt+n", "goto.file");
         add(&mut km, "ctrl+alt+s", "session.save");
         add(&mut km, "ctrl+q", "app.quit");
+        for (key, cmd) in [
+            ("ctrl+f", "editor.find"),
+            ("ctrl+r", "editor.replace"),
+            ("ctrl+g", "editor.goto_line"),
+            ("f3", "editor.find_next"),
+            ("shift+f3", "editor.find_prev"),
+        ] {
+            km.push_parsed(key, cmd, Some("editor"))
+                .expect("built-in key table must parse");
+        }
         km
     }
 

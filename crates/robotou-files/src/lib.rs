@@ -4,14 +4,17 @@
 
 pub mod tree;
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use ignore::WalkBuilder;
 use ratatui::buffer::Buffer as Screen;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
-use robotou_core::{CommandId, Ctx, Handled, MenuItem, Pane, PaneKind};
+use ratatui::style::{Color, Modifier, Style};
+use robotou_core::{CommandId, Ctx, Handled, MenuItem, Pane, PaneEvent, PaneKind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -37,6 +40,10 @@ pub struct FilesPane {
     top: usize,
     /// Rows shown at the last render, used by PgUp and PgDn.
     page_height: usize,
+    /// Git status letter of each changed file, by full path.
+    git_status: HashMap<PathBuf, char>,
+    /// Every directory above a changed file, tinted as containing changes.
+    git_dirty_dirs: HashSet<PathBuf>,
 }
 
 /// Lists the files under `root`, relative to it and sorted, for the go-to-file popup. Stops
@@ -74,7 +81,39 @@ impl FilesPane {
             tree,
             top: 0,
             page_height: 1,
+            git_status: HashMap::new(),
+            git_dirty_dirs: HashSet::new(),
         }
+    }
+
+    /// Replaces the git status shown on the tree: status letter by full path. Files are coloured
+    /// by letter; folders above a changed file are tinted blue.
+    pub fn set_git_status(&mut self, map: HashMap<PathBuf, char>) {
+        self.git_dirty_dirs = map
+            .keys()
+            .flat_map(|path| path.ancestors().skip(1).map(Path::to_path_buf))
+            .collect();
+        self.git_status = map;
+    }
+
+    /// Colour of a row: by status letter for files, blue for folders that contain changes.
+    fn row_style(&self, row: &Row) -> Style {
+        if row.is_dir {
+            return if self.git_dirty_dirs.contains(&row.path) {
+                Style::default().fg(Color::Blue)
+            } else {
+                Style::default()
+            };
+        }
+        let colour = match self.git_status.get(&row.path) {
+            Some('M') => Color::Blue,
+            Some('A') => Color::Green,
+            Some('?' | 'D' | 'U') => Color::Red,
+            Some('R' | 'C') => Color::Cyan,
+            Some('!') => Color::DarkGray,
+            _ => return Style::default(),
+        };
+        Style::default().fg(colour)
     }
 
     /// Rebuilds the pane from a saved state. A root that no longer exists falls back to the
@@ -123,6 +162,50 @@ impl FilesPane {
     fn select(&mut self, rows: &[Row], index: isize) {
         let index = index.clamp(0, rows.len() as isize - 1) as usize;
         self.selected = rows[index].path.clone();
+    }
+
+    /// Rows the wheel moves the view by.
+    const WHEEL_ROWS: isize = 3;
+
+    /// Click: select the row; a second click on a selected folder opens or folds it; a double
+    /// click on a file opens it. Wheel: moves the view, and the selection follows only when it
+    /// leaves the view.
+    fn mouse(&mut self, ev: MouseEvent, ctx: &mut Ctx) -> Handled {
+        let rows = self.tree.rows();
+        match ev.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                let Some(row) = rows.get(self.top + ev.row as usize).cloned() else {
+                    return Handled::No;
+                };
+                let was_selected = row.path == self.selected;
+                self.selected = row.path.clone();
+                if row.is_dir {
+                    if was_selected {
+                        self.tree.set_expanded(&row.path, !row.expanded);
+                    }
+                } else if ctx.double_click() {
+                    ctx.open_file(row.path);
+                }
+            }
+            MouseEventKind::ScrollUp => self.wheel(&rows, -Self::WHEEL_ROWS),
+            MouseEventKind::ScrollDown => self.wheel(&rows, Self::WHEEL_ROWS),
+            _ => return Handled::No,
+        }
+        Handled::Yes
+    }
+
+    fn wheel(&mut self, rows: &[Row], delta: isize) {
+        let Some(last) = rows.len().checked_sub(1) else {
+            return;
+        };
+        let height = self.page_height.max(1);
+        self.top = (self.top as isize + delta).clamp(0, last as isize) as usize;
+        let index = self.index_in(rows);
+        if index < self.top {
+            self.selected = rows[self.top].path.clone();
+        } else if index >= self.top + height {
+            self.selected = rows[(self.top + height - 1).min(last)].path.clone();
+        }
     }
 
     fn key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
@@ -213,11 +296,11 @@ impl Pane for FilesPane {
                 (false, _) => "  ",
             };
             let text = format!("{}{marker}{}", "  ".repeat(row.depth), row.name);
-            let style = if self.top + offset == index {
+            let style = self.row_style(row).patch(if self.top + offset == index {
                 selected_style
             } else {
                 Style::default()
-            };
+            });
             screen.set_style(
                 Rect {
                     x: area.x,
@@ -233,6 +316,16 @@ impl Pane for FilesPane {
 
     fn handle_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
         self.key(key, ctx)
+    }
+
+    fn handle_mouse(&mut self, ev: MouseEvent, ctx: &mut Ctx) -> Handled {
+        self.mouse(ev, ctx)
+    }
+
+    fn handle_event(&mut self, ev: &PaneEvent, _ctx: &mut Ctx) {
+        if let PaneEvent::GitStatus(map) = ev {
+            self.set_git_status(map.as_ref().clone());
+        }
     }
 
     fn menu(&self) -> Vec<MenuItem> {
@@ -293,6 +386,7 @@ impl Pane for FilesPane {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::buffer::Buffer as Screen;
     use robotou_core::Request;
 
     /// A unique temp project, removed when dropped.
@@ -330,6 +424,106 @@ mod tests {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default()
+    }
+
+    fn mouse(kind: MouseEventKind, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column: 1,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    fn click(pane: &mut FilesPane, row: u16, double: bool) -> Vec<Request> {
+        let mut ctx = Ctx::new();
+        ctx.set_double_click(double);
+        pane.handle_mouse(
+            mouse(MouseEventKind::Down(MouseButton::Left), row),
+            &mut ctx,
+        );
+        ctx.take_requests()
+    }
+
+    /// Index of the row named `name` in the visible tree.
+    fn row_of(pane: &FilesPane, name: &str) -> u16 {
+        pane.tree
+            .rows()
+            .iter()
+            .position(|r| r.name == name)
+            .expect("row") as u16
+    }
+
+    #[test]
+    fn click_selects_then_a_second_click_toggles_a_folder() {
+        let project = Project::new("click-dir");
+        let mut pane = FilesPane::new(&project.0);
+        pane.render(
+            Rect::new(0, 0, 30, 10),
+            &mut Screen::empty(Rect::new(0, 0, 30, 10)),
+            true,
+        );
+        let src = row_of(&pane, "src");
+        click(&mut pane, src, false);
+        assert_eq!(selected_name(&pane), "src");
+        assert!(
+            !pane.tree.rows().iter().any(|r| r.name == "main.rs"),
+            "still folded"
+        );
+        click(&mut pane, src, false);
+        assert!(
+            pane.tree.rows().iter().any(|r| r.name == "main.rs"),
+            "second click expands"
+        );
+    }
+
+    #[test]
+    fn double_click_on_a_file_opens_it() {
+        let project = Project::new("click-file");
+        let mut pane = FilesPane::new(&project.0);
+        pane.render(
+            Rect::new(0, 0, 30, 10),
+            &mut Screen::empty(Rect::new(0, 0, 30, 10)),
+            true,
+        );
+        press(&mut pane, KeyCode::Down);
+        press(&mut pane, KeyCode::Enter);
+        let readme = row_of(&pane, "README.md");
+        assert!(
+            click(&mut pane, readme, false).is_empty(),
+            "one click only selects"
+        );
+        assert_eq!(selected_name(&pane), "README.md");
+        assert_eq!(
+            click(&mut pane, readme, true),
+            vec![Request::OpenFile(project.0.join("README.md"))]
+        );
+    }
+
+    #[test]
+    fn wheel_scrolls_the_view_and_keeps_the_selection_visible() {
+        let project = Project::new("wheel");
+        let mut pane = FilesPane::new(&project.0);
+        // Expand src and deep so there are more rows than the view shows.
+        press(&mut pane, KeyCode::Down);
+        press(&mut pane, KeyCode::Enter);
+        pane.render(
+            Rect::new(0, 0, 30, 2),
+            &mut Screen::empty(Rect::new(0, 0, 30, 2)),
+            true,
+        );
+        let before = selected_name(&pane);
+        let mut ctx = Ctx::new();
+        pane.handle_mouse(mouse(MouseEventKind::ScrollDown, 0), &mut ctx);
+        assert_eq!(pane.top, 3.min(pane.tree.rows().len() - 1));
+        assert_ne!(
+            selected_name(&pane),
+            before,
+            "the selection left the view and moved"
+        );
+        pane.handle_mouse(mouse(MouseEventKind::ScrollUp, 0), &mut ctx);
+        assert_eq!(pane.top, 0);
+        assert!(ctx.is_empty());
     }
 
     #[test]
@@ -431,5 +625,58 @@ mod tests {
         assert_eq!(back.root(), project.0.as_path());
         assert_eq!(back.selected, project.0.join("src").join("deep"));
         assert!(back.tree.rows().iter().any(|r| r.name == "main.rs"));
+    }
+
+    #[test]
+    fn git_status_colours_files_and_tints_their_folders() {
+        let project = Project::new("colours");
+        let mut pane = FilesPane::new(&project.0);
+        press(&mut pane, KeyCode::Down);
+        press(&mut pane, KeyCode::Enter);
+        let main = project.0.join("src").join("main.rs");
+        let readme = project.0.join("README.md");
+        let mut map = HashMap::new();
+        map.insert(main.clone(), 'M');
+        map.insert(readme.clone(), '?');
+        pane.handle_event(
+            &PaneEvent::GitStatus(std::sync::Arc::new(map)),
+            &mut Ctx::new(),
+        );
+        let area = Rect::new(0, 0, 60, 8);
+        let mut screen = Screen::empty(area);
+        pane.render(area, &mut screen, false);
+        let row_of = |name: &str| {
+            (0..area.height)
+                .find(|y| {
+                    (0..area.width)
+                        .map(|x| screen[(x, *y)].symbol())
+                        .collect::<String>()
+                        .contains(name)
+                })
+                .expect("row is drawn")
+        };
+        assert_eq!(screen[(2, row_of("main.rs"))].fg, Color::Blue);
+        assert_eq!(screen[(2, row_of("README.md"))].fg, Color::Red);
+        assert_eq!(
+            screen[(2, row_of(".gitignore"))].fg,
+            Color::Reset,
+            "clean file"
+        );
+        assert_eq!(
+            screen[(2, row_of("▾ src"))].fg,
+            Color::Blue,
+            "folder tinted"
+        );
+        let root_name = project
+            .0
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            screen[(2, row_of(&root_name))].fg,
+            Color::Blue,
+            "root tinted"
+        );
     }
 }

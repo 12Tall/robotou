@@ -1,0 +1,414 @@
+//! The repository behind the panel. Everything goes through the `git` CLI, run from the
+//! repository root, so paths in the output are always relative to that root. Nothing here
+//! touches the screen; the worker thread calls these methods and sends the results back.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+use anyhow::{bail, Context, Result};
+
+/// One commit of the log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Commit {
+    /// Full hash.
+    pub hash: String,
+    /// Full hashes of the parents, first parent first.
+    pub parents: Vec<String>,
+    /// Ref names pointing at the commit, e.g. `main`, `origin/main`, `HEAD`, `tag: v1.0`.
+    pub refs: Vec<String>,
+    /// Author name.
+    pub author: String,
+    /// Author time as seconds since the epoch.
+    pub time: i64,
+    /// First line of the message.
+    pub subject: String,
+}
+
+/// One path from `git status`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Change {
+    /// Path relative to the repository root, `/`-separated.
+    pub path: PathBuf,
+    /// Status letter in the index, if the index differs from HEAD.
+    pub staged: Option<char>,
+    /// Status letter in the working tree (`?` for untracked), if it differs from the index.
+    pub unstaged: Option<char>,
+    /// Former path of a rename or copy.
+    pub orig_path: Option<PathBuf>,
+}
+
+/// How a line of the working file differs from the index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkKind {
+    /// New lines.
+    Added,
+    /// Lines that replaced others.
+    Modified,
+    /// Lines were removed just above this line.
+    Deleted,
+}
+
+/// A gutter mark. `line` is zero based.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LineMark {
+    /// Zero-based line of the working file.
+    pub line: usize,
+    /// What happened to it.
+    pub kind: MarkKind,
+}
+
+/// A repository whose root directory is known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitRepo {
+    /// Top-level directory of the working tree.
+    pub root: PathBuf,
+}
+
+impl GitRepo {
+    /// The repository that contains `path` (a file or a directory), or `None` when there is no
+    /// repository or no `git` program.
+    pub fn discover(path: &Path) -> Option<GitRepo> {
+        let dir = if path.is_dir() { path } else { path.parent()? };
+        let out = base_command(dir)
+            .args(["rev-parse", "--show-toplevel"])
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let text = text.trim_end_matches(['\r', '\n']);
+        (!text.is_empty()).then(|| GitRepo {
+            root: PathBuf::from(text),
+        })
+    }
+
+    /// The newest `limit` commits of HEAD, newest first. An empty list for a repository with no
+    /// commits yet.
+    pub fn log(&self, limit: usize) -> Result<Vec<Commit>> {
+        if self
+            .output(&["rev-parse", "--verify", "-q", "HEAD"])
+            .is_err()
+        {
+            return Ok(Vec::new());
+        }
+        let count = limit.max(1).to_string();
+        let format = "--format=%H%x1f%P%x1f%D%x1f%an%x1f%at%x1f%s%x1e";
+        let out = self.output(&["log", "-n", &count, format])?;
+        Ok(parse_log(&String::from_utf8_lossy(&out)))
+    }
+
+    /// Every changed path: staged, unstaged and untracked (each file listed on its own).
+    pub fn status(&self) -> Result<Vec<Change>> {
+        let out = self.output(&["status", "--porcelain=v1", "-z", "--untracked-files=all"])?;
+        Ok(parse_porcelain(&out))
+    }
+
+    /// The diff of one file, against the index (`staged` false) or against HEAD (`staged`
+    /// true). An untracked file is shown as a new file. Empty when nothing differs.
+    pub fn diff_file(&self, path: &Path, staged: bool) -> Result<String> {
+        let rel = self.relative(path);
+        let mut args = vec!["diff", "--no-ext-diff", "--no-color"];
+        if staged {
+            args.push("--cached");
+        }
+        args.extend(["--", rel.as_str()]);
+        let text = String::from_utf8_lossy(&self.output(&args)?).into_owned();
+        if !text.is_empty() || staged || !self.root.join(&rel).is_file() {
+            return Ok(text);
+        }
+        if self
+            .output(&["ls-files", "--error-unmatch", "--", rel.as_str()])
+            .is_ok()
+        {
+            return Ok(text);
+        }
+        let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+        let out = self.output_with(
+            &[
+                "diff",
+                "--no-index",
+                "--no-ext-diff",
+                "--no-color",
+                "--",
+                null,
+                rel.as_str(),
+            ],
+            &[0, 1],
+        )?;
+        Ok(String::from_utf8_lossy(&out).into_owned())
+    }
+
+    /// Message, stat and patch of one commit.
+    pub fn show(&self, hash: &str) -> Result<String> {
+        if hash.is_empty() || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            bail!("not a commit id: {hash}");
+        }
+        let out = self.output(&[
+            "show",
+            "--stat",
+            "--patch",
+            "--no-color",
+            "--no-ext-diff",
+            hash,
+        ])?;
+        Ok(String::from_utf8_lossy(&out).into_owned())
+    }
+
+    /// Gutter marks for the working file at `path`, from `git diff -U0` against the index.
+    pub fn diff_lines(&self, path: &Path) -> Result<Vec<LineMark>> {
+        let rel = self.relative(path);
+        let out = self.output(&[
+            "diff",
+            "-U0",
+            "--no-ext-diff",
+            "--no-color",
+            "--",
+            rel.as_str(),
+        ])?;
+        Ok(parse_hunks(&String::from_utf8_lossy(&out)))
+    }
+
+    /// Stages the given paths (`git add -A`), deletions included.
+    pub fn stage(&self, paths: &[PathBuf]) -> Result<()> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        self.run_paths(&["add", "-A"], paths)
+    }
+
+    /// Removes the given paths from the index. Falls back to `git reset` when `git restore` is
+    /// not available or cannot run (old git, no commits yet).
+    pub fn unstage(&self, paths: &[PathBuf]) -> Result<()> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        match self.run_paths(&["restore", "--staged"], paths) {
+            Ok(()) => Ok(()),
+            Err(_) => self.run_paths(&["reset", "-q"], paths),
+        }
+    }
+
+    /// Commits the index with `message`.
+    pub fn commit(&self, message: &str) -> Result<()> {
+        if message.trim().is_empty() {
+            bail!("commit message required");
+        }
+        self.output(&["commit", "-q", "-m", message])?;
+        Ok(())
+    }
+
+    /// Pushes the current branch with `git push`. Never prompts for credentials.
+    pub fn push(&self) -> Result<()> {
+        self.output(&["push"])?;
+        Ok(())
+    }
+
+    /// `path` as git wants it: relative to the root, `/`-separated.
+    fn relative(&self, path: &Path) -> String {
+        let rel = if path.is_absolute() {
+            path.strip_prefix(&self.root).unwrap_or(path)
+        } else {
+            path
+        };
+        let text = rel.to_string_lossy().into_owned();
+        if cfg!(windows) {
+            text.replace('\\', "/")
+        } else {
+            text
+        }
+    }
+
+    fn run_paths(&self, head: &[&str], paths: &[PathBuf]) -> Result<()> {
+        let rels: Vec<String> = paths.iter().map(|p| self.relative(p)).collect();
+        let mut args: Vec<&str> = head.to_vec();
+        args.push("--");
+        args.extend(rels.iter().map(String::as_str));
+        self.output(&args)?;
+        Ok(())
+    }
+
+    fn output(&self, args: &[&str]) -> Result<Vec<u8>> {
+        self.output_with(args, &[0])
+    }
+
+    /// Runs `git args` and returns stdout when the exit code is one of `ok_codes`. Otherwise the
+    /// error carries git's own message.
+    fn output_with(&self, args: &[&str], ok_codes: &[i32]) -> Result<Vec<u8>> {
+        let out = self
+            .command()
+            .args(args)
+            .output()
+            .with_context(|| format!("cannot run git {}", args.first().unwrap_or(&"")))?;
+        let code = out.status.code().unwrap_or(-1);
+        if ok_codes.contains(&code) {
+            return Ok(out.stdout);
+        }
+        bail!("{}", failure_text(args, &out))
+    }
+
+    fn command(&self) -> Command {
+        let mut cmd = base_command(&self.root);
+        cmd.stdin(Stdio::null());
+        cmd
+    }
+}
+
+/// A `git` command with the flags every call uses: no quoting of paths, no pager, no prompts.
+fn base_command(dir: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(dir)
+        .args(["-c", "core.quotepath=off", "--no-pager"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0");
+    cmd
+}
+
+/// The message for a failed git call: stderr, else stdout, else a generic text.
+fn failure_text(args: &[&str], out: &Output) -> String {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let detail = [stderr.trim(), stdout.trim()]
+        .into_iter()
+        .find(|text| !text.is_empty())
+        .unwrap_or("failed");
+    format!("git {}: {detail}", args.first().unwrap_or(&""))
+}
+
+/// True when a `git` program can be run at all.
+pub fn git_available() -> bool {
+    Command::new("git")
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Reads the output of `git log --format=%H%x1f%P%x1f%D%x1f%an%x1f%at%x1f%s%x1e`.
+pub fn parse_log(text: &str) -> Vec<Commit> {
+    text.split('\x1e')
+        .map(|record| record.trim_start_matches(['\n', '\r']))
+        .filter(|record| !record.trim().is_empty())
+        .filter_map(|record| {
+            let fields: Vec<&str> = record.splitn(6, '\x1f').collect();
+            if fields.len() != 6 {
+                return None;
+            }
+            Some(Commit {
+                hash: fields[0].trim().to_string(),
+                parents: fields[1].split_whitespace().map(str::to_string).collect(),
+                refs: parse_refs(fields[2]),
+                author: fields[3].to_string(),
+                time: fields[4].trim().parse().unwrap_or(0),
+                subject: fields[5].trim_end_matches(['\r', '\n']).to_string(),
+            })
+        })
+        .collect()
+}
+
+/// Splits the `%D` decoration: `HEAD -> main, tag: v1` becomes `HEAD`, `main`, `tag: v1`.
+fn parse_refs(text: &str) -> Vec<String> {
+    let mut refs = Vec::new();
+    for item in text.split(", ").map(str::trim).filter(|s| !s.is_empty()) {
+        match item.strip_prefix("HEAD -> ") {
+            Some(branch) => {
+                refs.push("HEAD".to_string());
+                refs.push(branch.to_string());
+            }
+            None => refs.push(item.to_string()),
+        }
+    }
+    refs
+}
+
+/// Reads `git status --porcelain=v1 -z`: `XY path` entries separated by NUL, where a rename or
+/// copy is followed by its former path as one more NUL-separated field.
+pub fn parse_porcelain(bytes: &[u8]) -> Vec<Change> {
+    let mut fields = bytes.split(|b| *b == 0).filter(|f| !f.is_empty());
+    let mut changes = Vec::new();
+    while let Some(entry) = fields.next() {
+        if entry.len() < 4 {
+            continue;
+        }
+        let x = entry[0] as char;
+        let y = entry[1] as char;
+        let path = PathBuf::from(String::from_utf8_lossy(&entry[3..]).into_owned());
+        let renamed = matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C');
+        let orig_path = renamed
+            .then(|| fields.next())
+            .flatten()
+            .map(|f| PathBuf::from(String::from_utf8_lossy(f).into_owned()));
+        changes.push(Change {
+            path,
+            staged: (x != ' ' && x != '?').then_some(x),
+            unstaged: (y != ' ').then_some(y),
+            orig_path,
+        });
+    }
+    changes
+}
+
+/// Reads `git diff -U0` output: every hunk header becomes gutter marks. Hunks that only add
+/// lines are `Added`; hunks that replace lines are `Modified`, and surplus removed lines become
+/// a `Deleted` mark just below the hunk.
+pub fn parse_hunks(text: &str) -> Vec<LineMark> {
+    let mut marks = Vec::new();
+    for line in text.lines() {
+        let Some(rest) = line.strip_prefix("@@ ") else {
+            continue;
+        };
+        let spec = rest.split(" @@").next().unwrap_or("");
+        let mut parts = spec.split_whitespace();
+        let (Some(old), Some(new)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let (_, old_count) = parse_range(old.trim_start_matches('-'));
+        let (start, count) = parse_range(new.trim_start_matches('+'));
+        if count == 0 {
+            // Lines were removed after line `start` (1-based), so the mark sits on the next line.
+            marks.push(LineMark {
+                line: start,
+                kind: MarkKind::Deleted,
+            });
+            continue;
+        }
+        let modified = old_count.min(count);
+        for i in 0..count {
+            let kind = if i < modified {
+                MarkKind::Modified
+            } else {
+                MarkKind::Added
+            };
+            marks.push(LineMark {
+                line: start.saturating_sub(1) + i,
+                kind,
+            });
+        }
+        if old_count > count {
+            marks.push(LineMark {
+                line: start.saturating_sub(1) + count,
+                kind: MarkKind::Deleted,
+            });
+        }
+    }
+    marks
+}
+
+/// `start,count` of a hunk range; the count defaults to 1 when omitted.
+fn parse_range(text: &str) -> (usize, usize) {
+    match text.split_once(',') {
+        Some((start, count)) => (start.parse().unwrap_or(0), count.parse().unwrap_or(0)),
+        None => (text.parse().unwrap_or(0), 1),
+    }
+}
+
+/// Gutter marks for the file at `path`, found by discovering its repository. Empty when the file
+/// is not in a repository or git fails. Meant to run on a short-lived thread.
+pub fn line_marks_for(path: &Path) -> Vec<LineMark> {
+    GitRepo::discover(path)
+        .and_then(|repo| repo.diff_lines(path).ok())
+        .unwrap_or_default()
+}

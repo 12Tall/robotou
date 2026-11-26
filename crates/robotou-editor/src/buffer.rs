@@ -5,8 +5,16 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use std::ops::Range;
+
 use ropey::Rope;
 use unicode_width::UnicodeWidthChar;
+
+use crate::highlight::{self, Language, Span, MAX_HIGHLIGHT_BYTES};
+
+/// Lines above and below the visible lines that are highlighted too, so that scrolling a little
+/// does not need a new highlight pass.
+pub const HIGHLIGHT_CONTEXT_LINES: usize = 200;
 
 /// A position as `(line, column)`, both zero based. The column counts chars, not cells.
 pub type Pos = (usize, usize);
@@ -39,6 +47,16 @@ impl std::fmt::Display for OpenError {
     }
 }
 
+/// Highlight spans of the lines `lines`, valid for one text version and language. The spans hold
+/// absolute byte offsets into the whole text.
+#[derive(Debug, Clone)]
+struct HighlightCache {
+    version: u64,
+    language: Option<Language>,
+    lines: Range<usize>,
+    spans: Vec<Span>,
+}
+
 /// Consecutive edits of the same kind share one undo step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Group {
@@ -52,6 +70,7 @@ pub struct Edit {
     text: Rope,
     cursor: Pos,
     anchor: Option<Pos>,
+    version: u64,
 }
 
 /// One open file and its editing state.
@@ -67,8 +86,21 @@ pub struct Buffer {
     pub anchor: Option<Pos>,
     /// Top line and left display cell of the view.
     pub scroll: (usize, usize),
-    /// Changed since it was loaded or last saved.
-    pub dirty: bool,
+    /// Language used for highlighting; `None` means plain text.
+    pub language: Option<Language>,
+    /// Name shown instead of the file name, e.g. `diff: src/main.rs` for a scratch buffer.
+    pub title: Option<String>,
+    /// A read-only buffer (a diff): edits are refused and it cannot be saved.
+    pub read_only: bool,
+    /// Identifies the current text. Every edit gives a new value, and undo or redo gives back the
+    /// value of the state it restores, so equal values always mean equal text.
+    version: u64,
+    /// The version at load or the last save. The buffer is dirty while the two differ.
+    saved_version: u64,
+    /// Last version handed out by [`Buffer::touch`].
+    next_version: u64,
+    /// Highlights of a window of lines, computed by [`Buffer::refresh_highlights`].
+    highlight_cache: Option<HighlightCache>,
     /// Undo steps, oldest first.
     pub undo: Vec<Edit>,
     /// Redo steps, most recent undo last.
@@ -120,12 +152,18 @@ impl Buffer {
     /// A buffer holding `text`, not dirty, cursor at the start.
     pub fn from_text(path: Option<PathBuf>, text: &str) -> Buffer {
         Buffer {
+            language: path.as_deref().and_then(Language::from_path),
             path,
+            title: None,
+            read_only: false,
             rope: Rope::from_str(text),
             cursor: (0, 0),
             anchor: None,
             scroll: (0, 0),
-            dirty: false,
+            version: 0,
+            saved_version: 0,
+            next_version: 0,
+            highlight_cache: None,
             undo: Vec::new(),
             redo: Vec::new(),
             goal_col: None,
@@ -146,17 +184,94 @@ impl Buffer {
 
     /// Writes the text to its file and clears the dirty flag. Untitled buffers cannot be saved.
     pub fn save(&mut self) -> io::Result<()> {
+        if self.read_only {
+            return Err(io::Error::other("read-only buffer cannot be saved"));
+        }
         let path = self
             .path
             .as_ref()
             .ok_or_else(|| io::Error::other("untitled buffer has no file name"))?;
         fs::write(path, self.rope.to_string())?;
-        self.dirty = false;
+        self.saved_version = self.version;
         Ok(())
+    }
+
+    /// True when the text differs from what was loaded or last saved. Undoing back to the saved
+    /// text makes the buffer clean again.
+    pub fn dirty(&self) -> bool {
+        self.version != self.saved_version
+    }
+
+    /// Identifier of the current text; changes with every edit.
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    /// Marks the text as changed: gives it a new version.
+    fn touch(&mut self) {
+        self.next_version += 1;
+        self.version = self.next_version;
+    }
+
+    /// Highlights the lines `first..=last` (and [`HIGHLIGHT_CONTEXT_LINES`] around them) unless
+    /// the cache already covers them for this text and language. Files of 1 MB or more and plain
+    /// text get no spans.
+    pub fn refresh_highlights(&mut self, first: usize, last: usize) {
+        let count = self.line_count();
+        let first = first.min(count - 1);
+        let last = last.min(count - 1).max(first);
+        let fresh = self.highlight_cache.as_ref().is_some_and(|c| {
+            c.version == self.version
+                && c.language == self.language
+                && c.lines.start <= first
+                && last < c.lines.end
+        });
+        if fresh {
+            return;
+        }
+        let cache = match self.language {
+            Some(lang) if self.rope.len_bytes() < MAX_HIGHLIGHT_BYTES => {
+                let start = first.saturating_sub(HIGHLIGHT_CONTEXT_LINES);
+                let end = (last + 1 + HIGHLIGHT_CONTEXT_LINES).min(count);
+                let from = self.rope.line_to_char(start);
+                let to = self.rope.line_to_char(end);
+                let base = self.rope.line_to_byte(start);
+                let text = self.rope.slice(from..to).to_string();
+                let spans = highlight::highlight(lang, &text)
+                    .into_iter()
+                    .map(|(range, capture)| (range.start + base..range.end + base, capture))
+                    .collect();
+                HighlightCache {
+                    version: self.version,
+                    language: self.language,
+                    lines: start..end,
+                    spans,
+                }
+            }
+            _ => HighlightCache {
+                version: self.version,
+                language: self.language,
+                lines: 0..count,
+                spans: Vec::new(),
+            },
+        };
+        self.highlight_cache = Some(cache);
+    }
+
+    /// Highlight spans (absolute byte ranges, sorted) of the last window computed by
+    /// [`Buffer::refresh_highlights`] for the current text. Empty when there is none.
+    pub fn highlight_spans(&self) -> &[Span] {
+        match &self.highlight_cache {
+            Some(c) if c.version == self.version && c.language == self.language => &c.spans,
+            _ => &[],
+        }
     }
 
     /// The file name, or `untitled`.
     pub fn name(&self) -> String {
+        if let Some(title) = &self.title {
+            return title.clone();
+        }
         match &self.path {
             Some(path) => path
                 .file_name()
@@ -209,11 +324,13 @@ impl Buffer {
         (line, col.min(self.line_len(line)))
     }
 
-    fn char_index(&self, (line, col): Pos) -> usize {
+    /// Char index in the rope of a position.
+    pub fn char_index(&self, (line, col): Pos) -> usize {
         self.rope.line_to_char(line) + col
     }
 
-    fn pos_at(&self, index: usize) -> Pos {
+    /// Position of a char index in the rope.
+    pub fn pos_at(&self, index: usize) -> Pos {
         let line = self.rope.char_to_line(index);
         (line, index - self.rope.line_to_char(line))
     }
@@ -303,6 +420,7 @@ impl Buffer {
             text: self.rope.clone(),
             cursor: self.cursor,
             anchor: self.anchor,
+            version: self.version,
         }
     }
 
@@ -326,7 +444,7 @@ impl Buffer {
         self.rope = edit.text;
         self.cursor = edit.cursor;
         self.anchor = edit.anchor;
-        self.dirty = true;
+        self.version = edit.version;
         self.goal_col = None;
         self.last_group = None;
     }
@@ -364,7 +482,7 @@ impl Buffer {
         self.rope.remove(from..to);
         self.cursor = start;
         self.anchor = None;
-        self.dirty = true;
+        self.touch();
         true
     }
 
@@ -373,7 +491,7 @@ impl Buffer {
         let index = self.char_index(self.cursor);
         self.rope.insert(index, text);
         self.cursor = self.pos_at(index + text.chars().count());
-        self.dirty = true;
+        self.touch();
     }
 
     fn insert_grouped(&mut self, text: &str, group: Option<Group>) {
@@ -426,7 +544,7 @@ impl Buffer {
         self.checkpoint(Some(Group::Deleting));
         self.rope.remove(index - 1..index);
         self.cursor = self.pos_at(index - 1);
-        self.dirty = true;
+        self.touch();
     }
 
     /// Delete: deletes the selection, or the char under the cursor.
@@ -442,7 +560,7 @@ impl Buffer {
         }
         self.checkpoint(Some(Group::Deleting));
         self.rope.remove(index..index + 1);
-        self.dirty = true;
+        self.touch();
     }
 
     /// Sets the cursor. With `extend` the selection grows from the anchor, otherwise it is
@@ -568,6 +686,32 @@ impl Buffer {
         self.anchor = None;
     }
 
+    /// Selects the chars `range` (char indices) and puts the cursor at its end.
+    pub fn select_chars(&mut self, range: Range<usize>) {
+        self.last_group = None;
+        self.goal_col = None;
+        self.anchor = Some(self.pos_at(range.start));
+        self.cursor = self.pos_at(range.end);
+    }
+
+    /// Replaces char ranges in one undo step. `edits` are sorted by start and do not overlap.
+    /// The cursor goes to the end of the first replacement.
+    pub fn replace_char_ranges(&mut self, edits: &[(Range<usize>, String)]) {
+        let Some((first, first_text)) = edits.first() else {
+            return;
+        };
+        self.checkpoint(None);
+        for (range, text) in edits.iter().rev() {
+            self.rope.remove(range.clone());
+            self.rope.insert(range.start, text);
+        }
+        self.touch();
+        let end = first.start + first_text.chars().count();
+        self.anchor = None;
+        self.cursor = self.pos_at(end);
+        self.goal_col = None;
+    }
+
     /// Ctrl+D: copies the selected lines (or the cursor line) below themselves. The cursor
     /// moves with the text it was on.
     pub fn duplicate_line(&mut self) {
@@ -592,7 +736,7 @@ impl Buffer {
         if let Some(anchor) = self.anchor {
             self.anchor = Some((anchor.0 + n, anchor.1));
         }
-        self.dirty = true;
+        self.touch();
     }
 
     /// Ctrl+Y: deletes the selected lines (or the cursor line), with their line break.
@@ -615,7 +759,7 @@ impl Buffer {
         }
         self.rope.remove(start..end);
         self.anchor = None;
-        self.dirty = true;
+        self.touch();
         let line = first.min(self.line_count() - 1);
         self.cursor = (line, self.cursor.1.min(self.line_len(line)));
     }
@@ -697,7 +841,7 @@ impl Buffer {
         if let Some(anchor) = self.anchor.as_mut() {
             shift(anchor, line, at, delta);
         }
-        self.dirty = true;
+        self.touch();
     }
 }
 
@@ -742,7 +886,7 @@ mod tests {
         assert_eq!(b.cursor, (1, 4));
         b.insert_char('x');
         assert_eq!(b.line_text(1), "    x");
-        assert!(b.dirty);
+        assert!(b.dirty());
     }
 
     #[test]
@@ -932,15 +1076,15 @@ mod tests {
         let file = TempFile::new("notes.txt");
         let mut b = Buffer::from_text(Some(file.0.clone()), "");
         b.insert_text("first\nsecond");
-        assert!(b.dirty);
+        assert!(b.dirty());
         b.save().expect("save");
-        assert!(!b.dirty);
+        assert!(!b.dirty());
         assert_eq!(fs::read_to_string(&file.0).unwrap(), "first\nsecond");
 
         let back = Buffer::open(&file.0).expect("reopen");
         assert_eq!(back.rope.to_string(), "first\nsecond");
         assert_eq!(back.name(), "notes.txt");
-        assert!(!back.dirty);
+        assert!(!back.dirty());
     }
 
     #[test]

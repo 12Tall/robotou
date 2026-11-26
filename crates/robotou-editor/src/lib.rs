@@ -2,18 +2,30 @@
 //! `editor.*` commands; the text logic lives in [`buffer`] and the drawing in `view`.
 
 pub mod buffer;
+mod clipboard;
+mod find;
+pub mod highlight;
+pub mod search;
 mod view;
 
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver, Sender};
 
 use ratatui::buffer::Buffer as Screen;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::layout::Rect;
 use robotou_core::{CommandId, Ctx, Handled, MenuItem, Pane, PaneEvent, PaneKind};
+use robotou_git::LineMark;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use buffer::Buffer;
+use clipboard::Clipboard;
+use find::{FindState, GotoPrompt};
+use highlight::Language;
 
 /// Saved form of the open files: their paths with cursor and scroll, and the active index.
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -47,14 +59,24 @@ fn cursor_position(buf: &Buffer) -> String {
 pub struct EditorPane {
     buffers: Vec<Buffer>,
     active: usize,
-    clipboard: String,
-    /// The clipboard holds a whole line copied without a selection; paste then inserts it
-    /// above the cursor line.
-    clipboard_is_line: bool,
+    clipboard: Clipboard,
+    /// Text copied from a whole line (no selection). Paste of exactly this text inserts it above
+    /// the cursor line.
+    line_copy: Option<String>,
+    /// The find and replace bar and its matches.
+    find: FindState,
+    /// The go-to-line prompt, when open, with the text typed so far.
+    goto: GotoPrompt,
     /// The first Close on a dirty buffer was pressed; a second one discards it.
     close_armed: bool,
     /// Text lines shown at the last render, used by PgUp and PgDn.
     page_height: usize,
+    /// Git gutter marks by file, filled by threads started in [`EditorPane::request_marks`].
+    git_marks: HashMap<PathBuf, Vec<LineMark>>,
+    mark_tx: Sender<(PathBuf, Vec<LineMark>)>,
+    mark_rx: Receiver<(PathBuf, Vec<LineMark>)>,
+    /// The one-time "read-only" notice was shown for the scratch buffer in view.
+    read_only_warned: bool,
 }
 
 impl Default for EditorPane {
@@ -64,16 +86,79 @@ impl Default for EditorPane {
 }
 
 impl EditorPane {
-    /// An editor with no file open.
+    /// An editor with no file open, using the system clipboard when there is one.
     pub fn new() -> Self {
+        Self::with_clipboard(Clipboard::new())
+    }
+
+    /// An editor with no file open and the given clipboard.
+    fn with_clipboard(clipboard: Clipboard) -> Self {
+        let (mark_tx, mark_rx) = channel();
         EditorPane {
             buffers: Vec::new(),
             active: 0,
-            clipboard: String::new(),
-            clipboard_is_line: false,
+            clipboard,
+            line_copy: None,
+            find: FindState::default(),
+            goto: None,
             close_armed: false,
             page_height: 1,
+            git_marks: HashMap::new(),
+            mark_tx,
+            mark_rx,
+            read_only_warned: false,
         }
+    }
+
+    /// Computes the git gutter marks of `path` on a short-lived thread. The result arrives in
+    /// [`Pane::tick`].
+    fn request_marks(&self, path: &Path) {
+        let tx = self.mark_tx.clone();
+        let path = path.to_path_buf();
+        std::thread::spawn(move || {
+            let marks = robotou_git::line_marks_for(&path);
+            let _ = tx.send((path, marks));
+        });
+    }
+
+    /// Asks for the marks of every open file.
+    fn request_all_marks(&self) {
+        for buf in &self.buffers {
+            if let Some(path) = &buf.path {
+                self.request_marks(path);
+            }
+        }
+    }
+
+    /// Opens a read-only buffer (a diff or other generated text) as a new sub-tab. `language`
+    /// is an extension such as `diff` for highlighting.
+    pub fn open_scratch(&mut self, title: &str, text: &str, language: Option<&str>) {
+        let mut buf = Buffer::from_text(None, text);
+        buf.title = Some(title.to_string());
+        buf.read_only = true;
+        buf.language = language.and_then(Language::from_extension);
+        self.buffers.push(buf);
+        self.active = self.buffers.len() - 1;
+        self.close_armed = false;
+        self.read_only_warned = false;
+    }
+
+    /// True when the active buffer is read-only.
+    fn active_read_only(&self) -> bool {
+        self.active_buffer().is_some_and(|b| b.read_only)
+    }
+
+    /// Refuses an edit on a read-only buffer. The first refusal says so in the status line.
+    /// Returns true when the edit must not happen.
+    fn refuse_edit(&mut self, ctx: &mut Ctx) -> bool {
+        if !self.active_read_only() {
+            return false;
+        }
+        if !self.read_only_warned {
+            self.read_only_warned = true;
+            ctx.notify("read-only");
+        }
+        true
     }
 
     /// Rebuilds the open files from a saved state. Files that no longer exist are skipped.
@@ -113,6 +198,7 @@ impl EditorPane {
         let buffer = Buffer::open(path).map_err(|err| format!("cannot open {name}: {err}"))?;
         self.buffers.push(buffer);
         self.active = self.buffers.len() - 1;
+        self.request_marks(path);
         Ok(())
     }
 
@@ -152,10 +238,17 @@ impl EditorPane {
         let Some(buf) = self.buffers.get_mut(self.active) else {
             return;
         };
+        if buf.read_only {
+            ctx.notify("read-only: cannot save");
+            return;
+        }
         match buf.path.clone() {
             None => ctx.notify("untitled file: no file name to save to"),
             Some(path) => match buf.save() {
-                Ok(()) => ctx.notify(format!("saved {}", path.display())),
+                Ok(()) => {
+                    ctx.notify(format!("saved {}", path.display()));
+                    self.request_marks(&path);
+                }
                 Err(err) => ctx.notify(format!("save failed: {err}")),
             },
         }
@@ -163,24 +256,27 @@ impl EditorPane {
 
     fn copy(&mut self) {
         if let Some(buf) = self.buffers.get(self.active) {
-            self.clipboard_is_line = !buf.has_selection();
-            self.clipboard = buf.copy_text();
+            let whole_line = !buf.has_selection();
+            let text = buf.copy_text();
+            self.line_copy = whole_line.then(|| text.clone());
+            self.clipboard.set(&text);
         }
     }
 
     fn cut(&mut self) {
         if let Some(buf) = self.buffers.get_mut(self.active) {
-            self.clipboard_is_line = !buf.has_selection();
-            self.clipboard = buf.cut_text();
+            let whole_line = !buf.has_selection();
+            let text = buf.cut_text();
+            self.line_copy = whole_line.then(|| text.clone());
+            self.clipboard.set(&text);
         }
     }
 
     fn paste(&mut self) {
-        if self.clipboard.is_empty() {
+        let Some(text) = self.clipboard.get() else {
             return;
-        }
-        let text = self.clipboard.clone();
-        let whole_line = self.clipboard_is_line;
+        };
+        let whole_line = self.line_copy.as_deref() == Some(text.as_str());
         self.with_buf(|b| {
             if whole_line && !b.has_selection() {
                 b.move_to_line_start();
@@ -205,7 +301,7 @@ impl EditorPane {
         let Some(buf) = self.buffers.get(self.active) else {
             return;
         };
-        if buf.dirty && !self.close_armed {
+        if buf.dirty() && !self.close_armed {
             self.close_armed = true;
             ctx.notify("unsaved changes — press again to discard");
             return;
@@ -219,6 +315,17 @@ impl EditorPane {
 
     /// Editing keys. Returns `No` for keys the editor does not use, such as Alt+arrows.
     fn key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
+        if self.goto.is_some() {
+            return self.goto_key(key, ctx);
+        }
+        if self.find.open {
+            if let Some(handled) = self.find_key(key, ctx) {
+                return handled;
+            }
+        }
+        if is_edit_key(&key) && self.refuse_edit(ctx) {
+            return Handled::Yes;
+        }
         let mods = key.modifiers;
         let ctrl = mods.contains(KeyModifiers::CONTROL);
         let alt = mods.contains(KeyModifiers::ALT);
@@ -284,6 +391,98 @@ impl EditorPane {
     }
 }
 
+/// Gutter marks of the buffer's file, or none for a buffer without one.
+fn text_marks<'a>(
+    marks: &'a HashMap<PathBuf, Vec<LineMark>>,
+    buf: Option<&Buffer>,
+) -> &'a [LineMark] {
+    buf.and_then(|b| b.path.as_ref())
+        .and_then(|path| marks.get(path))
+        .map_or(&[], Vec::as_slice)
+}
+
+/// Keys that change text: typing, Enter, Tab, deletes, and the editing shortcuts. Movement,
+/// copy, find and go-to keep working on read-only buffers.
+fn is_edit_key(key: &KeyEvent) -> bool {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    match key.code {
+        KeyCode::Char(c) if ctrl => matches!(
+            c.to_ascii_lowercase(),
+            'v' | 'x' | 'y' | 'd' | '/' | '_' | 's' | 'z'
+        ),
+        KeyCode::Char(_) => !ctrl || alt,
+        KeyCode::Enter | KeyCode::Tab | KeyCode::Backspace | KeyCode::Delete => true,
+        _ => false,
+    }
+}
+
+/// Lines the wheel moves the view by.
+const WHEEL_LINES: usize = 3;
+
+/// True for characters that make up a word for double-click selection.
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+impl EditorPane {
+    /// The text position under a cell of the pane's inner area, for the active buffer. Rows
+    /// above the text (the find bar) count as the first text row, so a drag that leaves the top
+    /// keeps extending. `None` when no buffer is open.
+    fn text_pos_at(&self, column: u16, row: u16) -> Option<buffer::Pos> {
+        let buf = self.buffers.get(self.active)?;
+        let text_row = row.saturating_sub(self.bar_rows()) as usize;
+        let gutter = view::gutter_width(buf.line_count()) as usize;
+        let x = (column as usize).saturating_sub(gutter) + buf.scroll.1;
+        let line = (buf.scroll.0 + text_row).min(buf.line_count() - 1);
+        Some((line, buf.col_at_display(line, x)))
+    }
+
+    /// Selects the word under `pos`. Nothing is selected when `pos` is not on a word.
+    fn select_word_at(&mut self, pos: buffer::Pos) {
+        let Some(buf) = self.buffers.get_mut(self.active) else {
+            return;
+        };
+        let (line, col) = buf.clamp(pos);
+        let chars: Vec<char> = buf.line_chars(line).collect();
+        if col >= chars.len() || !is_word_char(chars[col]) {
+            buf.move_to((line, col), false);
+            return;
+        }
+        let start = (0..col)
+            .rev()
+            .take_while(|&i| is_word_char(chars[i]))
+            .last()
+            .unwrap_or(col);
+        let end = (col..chars.len())
+            .take_while(|&i| is_word_char(chars[i]))
+            .last()
+            .map_or(col, |i| i + 1);
+        buf.move_to((line, start), false);
+        buf.move_to((line, end), true);
+    }
+
+    /// Moves the view by the wheel. The cursor follows only when the view leaves it.
+    fn wheel(&mut self, up: bool) {
+        let height = self.page_height.max(1);
+        let Some(buf) = self.buffers.get_mut(self.active) else {
+            return;
+        };
+        let last = buf.line_count() - 1;
+        buf.scroll.0 = if up {
+            buf.scroll.0.saturating_sub(WHEEL_LINES)
+        } else {
+            (buf.scroll.0 + WHEEL_LINES).min(last)
+        };
+        let top = buf.scroll.0;
+        let bottom = (top + height - 1).min(last);
+        let (line, col) = buf.cursor;
+        if line < top || line > bottom {
+            buf.cursor = buf.clamp((line.clamp(top, bottom), col));
+        }
+    }
+}
+
 impl Pane for EditorPane {
     fn kind(&self) -> PaneKind {
         PaneKind::Editor
@@ -292,22 +491,88 @@ impl Pane for EditorPane {
     fn title(&self) -> String {
         match self.active_buffer() {
             None => "editor".to_string(),
-            Some(buf) if buf.dirty => format!("{} ●", buf.name()),
+            Some(buf) if buf.dirty() => format!("{} ●", buf.name()),
             Some(buf) => buf.name(),
         }
     }
 
     fn render(&mut self, area: Rect, screen: &mut Screen, focused: bool) {
-        let Some(text) = self.buffers.get_mut(self.active) else {
+        if self.buffers.get(self.active).is_none() {
             view::welcome(area, screen);
             return;
+        }
+        let bar = self.bar_rows().min(area.height.saturating_sub(1));
+        let bar_area = Rect {
+            height: bar,
+            ..area
         };
+        let text_area = Rect {
+            y: area.y + bar,
+            height: area.height - bar,
+            ..area
+        };
+        self.refresh_matches();
+        let selection = self.selection_range();
+        let caret = self.caret_char();
+        let current = find::current_index(&self.find.matches, selection.as_ref(), caret);
+        let git = text_marks(&self.git_marks, self.buffers.get(self.active));
+        let text = &mut self.buffers[self.active];
         let gutter = view::gutter_width(text.line_count());
-        let width = (area.width as usize).saturating_sub(gutter as usize).max(1);
-        let height = area.height as usize;
+        let width = (text_area.width as usize)
+            .saturating_sub(gutter as usize)
+            .max(1);
+        let height = text_area.height as usize;
         self.page_height = height.max(1);
         text.ensure_visible(height, width);
-        view::draw(area, screen, text, focused);
+        let first = text.scroll.0;
+        text.refresh_highlights(first, first + height.max(1) - 1);
+        let text: &Buffer = text;
+        let marks = view::Marks {
+            matches: &self.find.matches,
+            current,
+        };
+        view::draw(
+            text_area,
+            screen,
+            text,
+            text.highlight_spans(),
+            marks,
+            git,
+            focused,
+        );
+        if bar > 0 {
+            self.draw_bar(bar_area, screen);
+        }
+    }
+
+    fn handle_mouse(&mut self, ev: MouseEvent, ctx: &mut Ctx) -> Handled {
+        match ev.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if u32::from(ev.row) < u32::from(self.bar_rows()) {
+                    return Handled::No;
+                }
+                let Some(pos) = self.text_pos_at(ev.column, ev.row) else {
+                    return Handled::No;
+                };
+                if ctx.double_click() {
+                    self.select_word_at(pos);
+                } else if let Some(buf) = self.buffers.get_mut(self.active) {
+                    buf.move_to(pos, false);
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                let Some(pos) = self.text_pos_at(ev.column, ev.row) else {
+                    return Handled::No;
+                };
+                if let Some(buf) = self.buffers.get_mut(self.active) {
+                    buf.move_to(pos, true);
+                }
+            }
+            MouseEventKind::ScrollUp => self.wheel(true),
+            MouseEventKind::ScrollDown => self.wheel(false),
+            _ => return Handled::No,
+        }
+        Handled::Yes
     }
 
     fn handle_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
@@ -333,7 +598,17 @@ impl Pane for EditorPane {
                 self.active = self.buffers.len() - 1;
             }
             PaneEvent::CloseSubTab => self.close_active(ctx),
+            PaneEvent::GitStatus(_) => self.request_all_marks(),
         }
+    }
+
+    fn tick(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok((path, marks)) = self.mark_rx.try_recv() {
+            self.git_marks.insert(path, marks);
+            changed = true;
+        }
+        changed
     }
 
     fn menu(&self) -> Vec<MenuItem> {
@@ -343,6 +618,9 @@ impl Pane for EditorPane {
             ("c", "toggle comment", "editor.toggle_comment"),
             ("u", "undo", "editor.undo"),
             ("r", "redo", "editor.redo"),
+            ("i", "find", "editor.find"),
+            ("x", "replace", "editor.replace"),
+            ("m", "go to line", "editor.goto_line"),
         ]
         .into_iter()
         .map(|(key, label, command)| MenuItem {
@@ -359,6 +637,7 @@ impl Pane for EditorPane {
             ("Ctrl+Z", "undo"),
             ("Ctrl+D", "dup"),
             ("Ctrl+/", "comment"),
+            ("Ctrl+F", "find"),
             ("Alt+←/→", "files"),
         ]
         .into_iter()
@@ -390,7 +669,9 @@ impl Pane for EditorPane {
     }
 
     fn wants_esc(&self) -> bool {
-        self.active_buffer().is_some_and(Buffer::has_selection)
+        self.find.open
+            || self.goto.is_some()
+            || self.active_buffer().is_some_and(Buffer::has_selection)
     }
 
     fn status(&self) -> Option<String> {
@@ -400,16 +681,20 @@ impl Pane for EditorPane {
     fn unsaved_files(&self) -> Vec<String> {
         self.buffers
             .iter()
-            .filter(|b| b.dirty)
+            .filter(|b| b.dirty())
             .map(Buffer::name)
             .collect()
     }
 
     fn run_command(&mut self, id: &str, args: &[String], ctx: &mut Ctx) -> bool {
+        if find::run_find_command(self, id, args, ctx) {
+            return true;
+        }
         match id {
             "editor.save" => self.save(ctx),
             "editor.undo" => self.undo(),
             "editor.redo" => self.redo(),
+            "editor.duplicate_line" | "editor.toggle_comment" if self.refuse_edit(ctx) => {}
             "editor.duplicate_line" => self.with_buf(Buffer::duplicate_line),
             "editor.toggle_comment" => self.with_buf(Buffer::toggle_comment),
             "editor.open_path" => {
@@ -420,9 +705,18 @@ impl Pane for EditorPane {
                 }
             }
             "editor.insert_text" => {
+                if self.refuse_edit(ctx) {
+                    return true;
+                }
                 if let Some(text) = args.first() {
                     self.insert_text(text);
                 }
+            }
+            "editor.open_scratch" => {
+                let title = args.first().map_or("scratch", String::as_str);
+                let language = args.get(1).map(String::as_str).filter(|l| !l.is_empty());
+                let text = args.get(2).map_or("", String::as_str);
+                self.open_scratch(title, text, language);
             }
             _ => return false,
         }
@@ -515,7 +809,7 @@ mod tests {
 
     #[test]
     fn whole_line_copy_pastes_above_the_cursor_line() {
-        let mut pane = EditorPane::from_state(&Value::Null);
+        let mut pane = EditorPane::with_clipboard(Clipboard::internal_only());
         pane.handle_event(&PaneEvent::NewSubTab, &mut Ctx::new());
         pane.insert_text("one\ntwo");
         press(&mut pane, KeyCode::Up, KeyModifiers::NONE);
@@ -539,5 +833,705 @@ mod tests {
         assert!(pane.run_command("editor.undo", &[], &mut ctx));
         assert!(!pane.run_command("tab.next", &[], &mut ctx));
         assert!(!pane.wants_esc());
+    }
+}
+
+#[cfg(test)]
+mod find_tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+    use ratatui::style::Color;
+    use ratatui::Terminal;
+    use std::path::PathBuf;
+
+    /// A file under a per-test temp dir; the dir is removed when dropped.
+    fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    fn mouse_ctx(pane: &mut EditorPane, ev: MouseEvent, double: bool) {
+        let mut ctx = Ctx::new();
+        ctx.set_double_click(double);
+        pane.handle_mouse(ev, &mut ctx);
+    }
+
+    #[test]
+    fn click_places_the_cursor_after_the_gutter_and_scroll() {
+        let file = Scratch::file("mouse_click.rs", "fn main() {\n    let answer = 42;\n}\n");
+        let mut pane = pane_on(&file.0);
+        // Three lines give a 3-cell gutter: git mark, line number, gap.
+        render(&mut pane, 40, 6);
+        // Row 1 is line 2; column 11 is 3 + 8, the `a` of `answer`.
+        mouse_ctx(
+            &mut pane,
+            mouse(MouseEventKind::Down(MouseButton::Left), 11, 1),
+            false,
+        );
+        assert_eq!(pane.active_buffer().map(|b| b.cursor), Some((1, 8)));
+        // Clicks inside the gutter go to the start of the line.
+        mouse_ctx(
+            &mut pane,
+            mouse(MouseEventKind::Down(MouseButton::Left), 0, 2),
+            false,
+        );
+        assert_eq!(pane.active_buffer().map(|b| b.cursor), Some((2, 0)));
+        // Below the text the cursor goes to the last line (the empty one after the final newline).
+        mouse_ctx(
+            &mut pane,
+            mouse(MouseEventKind::Down(MouseButton::Left), 30, 5),
+            false,
+        );
+        assert_eq!(pane.active_buffer().map(|b| b.cursor), Some((3, 0)));
+    }
+
+    #[test]
+    fn click_maps_tabs_and_scrolled_columns_to_chars() {
+        let file = Scratch::file("mouse_tab.rs", "\tx = 1\n");
+        let mut pane = pane_on(&file.0);
+        render(&mut pane, 40, 4);
+        // A tab is four cells, so the `x` after it starts at cell 4 of the text.
+        mouse_ctx(
+            &mut pane,
+            mouse(MouseEventKind::Down(MouseButton::Left), 3 + 4, 0),
+            false,
+        );
+        assert_eq!(pane.active_buffer().map(|b| b.cursor), Some((0, 1)));
+        mouse_ctx(
+            &mut pane,
+            mouse(MouseEventKind::Down(MouseButton::Left), 3 + 2, 0),
+            false,
+        );
+        assert_eq!(
+            pane.active_buffer().map(|b| b.cursor),
+            Some((0, 0)),
+            "inside the tab"
+        );
+    }
+
+    #[test]
+    fn drag_extends_the_selection_and_double_click_selects_a_word() {
+        let file = Scratch::file("mouse_drag.rs", "fn main() {\n    let answer = 42;\n}\n");
+        let mut pane = pane_on(&file.0);
+        render(&mut pane, 40, 6);
+        mouse_ctx(
+            &mut pane,
+            mouse(MouseEventKind::Down(MouseButton::Left), 11, 1),
+            false,
+        );
+        mouse_ctx(
+            &mut pane,
+            mouse(MouseEventKind::Drag(MouseButton::Left), 14, 1),
+            false,
+        );
+        assert_eq!(selected(&pane).as_deref(), Some("ans"));
+
+        mouse_ctx(
+            &mut pane,
+            mouse(MouseEventKind::Down(MouseButton::Left), 13, 1),
+            true,
+        );
+        assert_eq!(selected(&pane).as_deref(), Some("answer"));
+        // Double-clicking a space (char 2 of the line, cell 5) selects nothing.
+        mouse_ctx(
+            &mut pane,
+            mouse(MouseEventKind::Down(MouseButton::Left), 5, 1),
+            true,
+        );
+        assert_eq!(selected(&pane), None);
+    }
+
+    #[test]
+    fn wheel_scrolls_three_lines_and_moves_the_cursor_only_out_of_view() {
+        let text: String = (1..=100).map(|n| format!("line {n}\n")).collect();
+        let file = Scratch::file("mouse_wheel.txt", &text);
+        let mut pane = pane_on(&file.0);
+        render(&mut pane, 40, 6);
+        mouse_ctx(&mut pane, mouse(MouseEventKind::ScrollDown, 5, 2), false);
+        let buf = pane.active_buffer().expect("buffer");
+        assert_eq!(buf.scroll.0, 3);
+        assert_eq!(
+            buf.cursor,
+            (3, 0),
+            "the cursor was above the view and follows it"
+        );
+        mouse_ctx(&mut pane, mouse(MouseEventKind::ScrollUp, 5, 2), false);
+        mouse_ctx(&mut pane, mouse(MouseEventKind::ScrollUp, 5, 2), false);
+        assert_eq!(pane.active_buffer().map(|b| b.scroll.0), Some(0));
+    }
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn file(name: &str, text: &str) -> Scratch {
+            let dir = std::env::temp_dir()
+                .join(format!("robotou-editor-find-{}-{name}", std::process::id()));
+            std::fs::create_dir_all(&dir).expect("temp dir");
+            let path = dir.join(name);
+            std::fs::write(&path, text).expect("fixture file");
+            Scratch(path)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            if let Some(dir) = self.0.parent() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    /// An editor on `path` with the internal clipboard, so tests never touch the system one.
+    fn pane_on(path: &std::path::Path) -> EditorPane {
+        let mut pane = EditorPane::with_clipboard(Clipboard::internal_only());
+        pane.open(path).expect("open fixture");
+        pane
+    }
+
+    fn press(pane: &mut EditorPane, code: KeyCode, mods: KeyModifiers) -> Ctx {
+        let mut ctx = Ctx::new();
+        pane.handle_key(KeyEvent::new(code, mods), &mut ctx);
+        ctx
+    }
+
+    fn type_into(pane: &mut EditorPane, text: &str) {
+        for c in text.chars() {
+            press(pane, KeyCode::Char(c), KeyModifiers::NONE);
+        }
+    }
+
+    fn command(pane: &mut EditorPane, id: &str, args: &[&str]) -> Ctx {
+        let mut ctx = Ctx::new();
+        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        assert!(pane.run_command(id, &args, &mut ctx), "{id} is handled");
+        ctx
+    }
+
+    fn text_of(pane: &EditorPane) -> String {
+        pane.active_buffer()
+            .map(|b| b.rope.to_string())
+            .unwrap_or_default()
+    }
+
+    /// The selected match as text, if any.
+    fn selected(pane: &EditorPane) -> Option<String> {
+        pane.active_buffer().and_then(Buffer::selected_text)
+    }
+
+    /// Renders the pane into a `width` x `height` test screen.
+    fn render(pane: &mut EditorPane, width: u16, height: u16) -> ratatui::buffer::Buffer {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
+        terminal
+            .draw(|frame| pane.render(frame.area(), frame.buffer_mut(), true))
+            .expect("draw");
+        terminal.backend().buffer().clone()
+    }
+
+    fn screen_text(screen: &ratatui::buffer::Buffer) -> String {
+        let area = screen.area;
+        (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| screen[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn rust_file_shows_keyword_and_string_colours_and_the_find_bar() {
+        let file = Scratch::file("hello.rs", "fn main() {\n    let s = \"hi\";\n}\n");
+        let mut pane = pane_on(&file.0);
+        command(&mut pane, "editor.find", &["let"]);
+        let screen = render(&mut pane, 44, 6);
+        insta::assert_snapshot!(screen_text(&screen));
+
+        // Row 0 is the find bar; text row 1 is `fn main() {`, after a 3-cell gutter (git mark
+        // column, line number, gap).
+        assert_eq!(screen[(3, 1)].symbol(), "f");
+        assert_eq!(screen[(3, 1)].fg, Color::Magenta, "fn is a keyword");
+        assert_eq!(screen[(6, 1)].symbol(), "m");
+        assert_eq!(screen[(6, 1)].fg, Color::Blue, "main is a function");
+        // Row 2 is `    let s = "hi";`; the selected match `let` is the current one.
+        assert_eq!(screen[(7, 2)].symbol(), "l");
+        assert_eq!(screen[(7, 2)].bg, Color::LightMagenta);
+        assert_eq!(screen[(15, 2)].symbol(), "\"");
+        assert_eq!(
+            screen[(15, 2)].fg,
+            Color::Green,
+            "string literals are green"
+        );
+    }
+
+    #[test]
+    fn find_is_incremental_smart_case_and_counts() {
+        let file = Scratch::file("find.txt", "Foo foo FOO\nfoo\n");
+        let mut pane = pane_on(&file.0);
+        command(&mut pane, "editor.find", &[]);
+        type_into(&mut pane, "foo");
+        assert_eq!(pane.find.matches.len(), 4, "lowercase query ignores case");
+        assert_eq!(
+            selected(&pane).as_deref(),
+            Some("Foo"),
+            "incremental: first match selected"
+        );
+        for _ in 0..3 {
+            press(&mut pane, KeyCode::Backspace, KeyModifiers::NONE);
+        }
+        type_into(&mut pane, "Foo");
+        assert_eq!(
+            pane.find.matches.len(),
+            1,
+            "a capital makes it case sensitive"
+        );
+    }
+
+    #[test]
+    fn enter_and_shift_enter_step_and_wrap() {
+        let file = Scratch::file("steps.txt", "ab ab ab\n");
+        let mut pane = pane_on(&file.0);
+        command(&mut pane, "editor.find", &["ab"]);
+        assert_eq!(pane.find.matches.len(), 3);
+        assert_eq!(
+            pane.selection_range(),
+            Some(0..2),
+            "the first match is selected"
+        );
+        press(&mut pane, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(pane.selection_range(), Some(3..5));
+        press(&mut pane, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(pane.selection_range(), Some(6..8));
+        press(&mut pane, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(pane.selection_range(), Some(0..2), "wraps to the first");
+        press(&mut pane, KeyCode::Enter, KeyModifiers::SHIFT);
+        assert_eq!(
+            pane.selection_range(),
+            Some(6..8),
+            "Shift+Enter goes back, wrapping"
+        );
+        press(&mut pane, KeyCode::F(3), KeyModifiers::NONE);
+        press(&mut pane, KeyCode::F(3), KeyModifiers::NONE);
+        assert_eq!(pane.selection_range(), Some(3..5), "F3 goes forward too");
+    }
+
+    #[test]
+    fn f3_works_with_the_bar_closed_using_the_last_query() {
+        let file = Scratch::file("f3.txt", "x y x\n");
+        let mut pane = pane_on(&file.0);
+        command(&mut pane, "editor.find_next", &[]);
+        assert!(pane.find.open, "with no query yet F3 opens the bar");
+        command(&mut pane, "editor.find", &["x"]);
+        press(&mut pane, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(!pane.find.open);
+        assert!(pane.wants_esc(), "the selected match still holds Esc");
+        press(&mut pane, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(!pane.wants_esc(), "second Esc drops the selection");
+        command(&mut pane, "editor.find_next", &[]);
+        assert_eq!(pane.selection_range(), Some(4..5));
+        command(&mut pane, "editor.find_prev", &[]);
+        assert_eq!(pane.selection_range(), Some(0..1));
+    }
+
+    #[test]
+    fn alt_r_toggles_regex_and_an_invalid_pattern_shows_an_error() {
+        let file = Scratch::file("regex.txt", "a1 a22 b\n");
+        let mut pane = pane_on(&file.0);
+        command(&mut pane, "editor.find", &["a(\\d+"]);
+        assert_eq!(pane.find.matches.len(), 0, "literal: nothing matches");
+        press(&mut pane, KeyCode::Char('r'), KeyModifiers::ALT);
+        assert!(pane.find.regex);
+        assert!(pane.find.error.is_some(), "invalid regex is reported");
+        assert!(pane.find.matches.is_empty());
+        for _ in 0.."a(\\d+".chars().count() {
+            press(&mut pane, KeyCode::Backspace, KeyModifiers::NONE);
+        }
+        type_into(&mut pane, "\\d+");
+        assert!(pane.find.error.is_none());
+        assert_eq!(pane.find.matches.len(), 2, "1 and 22");
+    }
+
+    #[test]
+    fn find_bar_shows_count_and_error_on_screen() {
+        let file = Scratch::file("count.txt", "one two one three one\n");
+        let mut pane = pane_on(&file.0);
+        command(&mut pane, "editor.find", &["one"]);
+        press(&mut pane, KeyCode::Enter, KeyModifiers::NONE);
+        let screen = render(&mut pane, 120, 4);
+        let top = screen_text(&screen)
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        assert!(top.contains("2/3"), "{top}");
+        assert!(top.contains("Esc close"), "{top}");
+    }
+
+    #[test]
+    fn replace_current_then_moves_on() {
+        let file = Scratch::file("replace.txt", "cat cat cat\n");
+        let mut pane = pane_on(&file.0);
+        command(&mut pane, "editor.replace", &[]);
+        type_into(&mut pane, "cat");
+        press(&mut pane, KeyCode::Tab, KeyModifiers::NONE);
+        type_into(&mut pane, "dog");
+        press(&mut pane, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            text_of(&pane),
+            "dog cat cat\n",
+            "the first match is replaced"
+        );
+        assert_eq!(
+            selected(&pane).as_deref(),
+            Some("cat"),
+            "the next match is selected"
+        );
+        assert_eq!(pane.selection_range(), Some(4..7));
+        assert_eq!(pane.find.matches.len(), 2);
+        press(&mut pane, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(text_of(&pane), "dog dog cat\n");
+    }
+
+    #[test]
+    fn replace_all_is_one_undo_step_that_restores_the_text_before_it() {
+        let file = Scratch::file("replace_undo.txt", "cat cat cat\n");
+        let mut pane = pane_on(&file.0);
+        command(&mut pane, "editor.replace", &[]);
+        type_into(&mut pane, "cat");
+        press(&mut pane, KeyCode::Tab, KeyModifiers::NONE);
+        type_into(&mut pane, "dog");
+        let before = pane.active_buffer().map(|b| b.undo.len()).unwrap_or(0);
+        press(
+            &mut pane,
+            KeyCode::Enter,
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        );
+        assert_eq!(text_of(&pane), "dog dog dog\n", "replace all");
+        let after = pane.active_buffer().map(|b| b.undo.len()).unwrap_or(0);
+        assert_eq!(
+            after,
+            before + 1,
+            "all three replacements are one undo step"
+        );
+        press(&mut pane, KeyCode::Char('z'), KeyModifiers::CONTROL);
+        assert_eq!(text_of(&pane), "cat cat cat\n");
+    }
+
+    #[test]
+    fn replace_all_reverts_with_a_single_undo() {
+        let file = Scratch::file("replace_all.txt", "a-a-a\n");
+        let mut pane = pane_on(&file.0);
+        command(&mut pane, "editor.replace", &[]);
+        type_into(&mut pane, "a");
+        press(&mut pane, KeyCode::Tab, KeyModifiers::NONE);
+        type_into(&mut pane, "bb");
+        press(
+            &mut pane,
+            KeyCode::Enter,
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        );
+        assert_eq!(text_of(&pane), "bb-bb-bb\n");
+        press(&mut pane, KeyCode::Char('z'), KeyModifiers::CONTROL);
+        assert_eq!(
+            text_of(&pane),
+            "a-a-a\n",
+            "a single undo restores all three"
+        );
+    }
+
+    #[test]
+    fn regex_replacement_expands_groups() {
+        let file = Scratch::file("groups.txt", "x1 x22\n");
+        let mut pane = pane_on(&file.0);
+        command(&mut pane, "editor.replace", &[]);
+        press(&mut pane, KeyCode::Char('r'), KeyModifiers::ALT);
+        type_into(&mut pane, "x(\\d+)");
+        press(&mut pane, KeyCode::Tab, KeyModifiers::NONE);
+        type_into(&mut pane, "y$1");
+        press(
+            &mut pane,
+            KeyCode::Enter,
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        );
+        assert_eq!(text_of(&pane), "y1 y22\n");
+    }
+
+    #[test]
+    fn esc_closes_the_bar_and_holds_esc_while_open() {
+        let file = Scratch::file("esc.txt", "abc\n");
+        let mut pane = pane_on(&file.0);
+        command(&mut pane, "editor.find", &["b"]);
+        assert!(pane.wants_esc());
+        press(&mut pane, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(!pane.find.open);
+        assert!(pane.wants_esc(), "the selected match still holds Esc");
+        press(&mut pane, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(!pane.wants_esc());
+    }
+
+    #[test]
+    fn go_to_line_clamps_and_takes_a_column() {
+        let file = Scratch::file("goto.txt", "one\ntwo\nthree\n");
+        let mut pane = pane_on(&file.0);
+        command(&mut pane, "editor.goto_line", &["3:2"]);
+        assert_eq!(pane.active_buffer().unwrap().cursor, (2, 1));
+        command(&mut pane, "editor.goto_line", &["99"]);
+        assert_eq!(
+            pane.active_buffer().unwrap().cursor.0,
+            3,
+            "clamped to the last line"
+        );
+        command(&mut pane, "editor.goto_line", &["0"]);
+        assert_eq!(
+            pane.active_buffer().unwrap().cursor,
+            (0, 0),
+            "line 0 is the first line"
+        );
+        command(&mut pane, "editor.goto_line", &["2:99"]);
+        assert_eq!(
+            pane.active_buffer().unwrap().cursor,
+            (1, 3),
+            "column clamped to the line"
+        );
+    }
+
+    #[test]
+    fn go_to_line_prompt_takes_digits_and_escape_cancels() {
+        let file = Scratch::file("prompt.txt", "one\ntwo\nthree\n");
+        let mut pane = pane_on(&file.0);
+        command(&mut pane, "editor.goto_line", &[]);
+        assert!(pane.goto.is_some());
+        assert!(pane.wants_esc());
+        type_into(&mut pane, "2");
+        press(&mut pane, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(pane.active_buffer().unwrap().cursor.0, 1);
+        assert!(pane.goto.is_none());
+
+        command(&mut pane, "editor.goto_line", &[]);
+        type_into(&mut pane, "3");
+        press(&mut pane, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(pane.goto.is_none());
+        assert_eq!(
+            pane.active_buffer().unwrap().cursor.0,
+            1,
+            "Esc did not move"
+        );
+    }
+
+    #[test]
+    fn dirty_clears_on_save_and_on_undo_back_to_the_saved_text() {
+        let file = Scratch::file("dirty.txt", "a\n");
+        let mut pane = pane_on(&file.0);
+        assert!(!pane.unsaved_files().contains(&"dirty.txt".to_string()));
+        pane.insert_text("x");
+        assert!(pane.title().ends_with('●'));
+        command(&mut pane, "editor.save", &[]);
+        assert!(!pane.title().ends_with('●'));
+
+        // A separate edit (the cursor moved, so it is its own undo step).
+        press(&mut pane, KeyCode::End, KeyModifiers::NONE);
+        press(&mut pane, KeyCode::Char('y'), KeyModifiers::NONE);
+        assert!(pane.title().ends_with('●'));
+        press(&mut pane, KeyCode::Char('z'), KeyModifiers::CONTROL);
+        assert!(
+            !pane.title().ends_with('●'),
+            "undo back to the saved text is clean"
+        );
+        press(
+            &mut pane,
+            KeyCode::Char('Z'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        );
+        assert!(pane.title().ends_with('●'), "redo is dirty again");
+    }
+
+    #[test]
+    fn a_new_edit_after_undo_past_save_is_not_clean_even_at_the_same_depth() {
+        let file = Scratch::file("branch.txt", "a\n");
+        let mut pane = pane_on(&file.0);
+        pane.insert_text("x"); // "xa\n"
+        command(&mut pane, "editor.save", &[]);
+        press(&mut pane, KeyCode::Char('z'), KeyModifiers::CONTROL); // back to "a\n": dirty
+        assert!(pane.title().ends_with('●'));
+        press(&mut pane, KeyCode::Char('q'), KeyModifiers::NONE); // different text, same undo depth
+        assert!(pane.title().ends_with('●'), "different text is dirty");
+        press(&mut pane, KeyCode::Char('z'), KeyModifiers::CONTROL);
+        assert!(pane.title().ends_with('●'), "still not the saved text");
+    }
+
+    #[test]
+    fn highlight_window_for_a_3000_line_file_is_measured() {
+        let file = Scratch::file(
+            "big.rs",
+            &"pub fn compute(a: u32) -> u32 { a * 2 }\n".repeat(3000),
+        );
+        let mut pane = pane_on(&file.0);
+        let buf = &mut pane.buffers[0];
+        // The first call also compiles the grammar's query; time a warm call.
+        buf.refresh_highlights(0, 0);
+        let start = std::time::Instant::now();
+        buf.refresh_highlights(1500, 1540);
+        let elapsed = start.elapsed();
+        eprintln!("visible-window highlight (40 lines + 200 context each side) in {elapsed:?}");
+        let byte = buf.rope.line_to_byte(1500);
+        let fn_at = byte + 4;
+        let span = buf
+            .highlight_spans()
+            .iter()
+            .find(|(r, _)| r.contains(&fn_at));
+        assert_eq!(
+            span.map(|(_, c)| *c),
+            Some("keyword"),
+            "fn on a visible line is a keyword"
+        );
+        assert!(buf
+            .highlight_spans()
+            .iter()
+            .all(|(r, _)| r.start >= buf.rope.line_to_byte(1300)));
+    }
+
+    #[test]
+    fn highlight_cache_is_reused_until_the_text_changes() {
+        let file = Scratch::file("cache.rs", "fn a() {}\n");
+        let mut pane = pane_on(&file.0);
+        let buf = &mut pane.buffers[0];
+        buf.refresh_highlights(0, 0);
+        let before = buf.highlight_spans().len();
+        assert!(before > 0);
+        buf.move_to((0, 3), false);
+        buf.refresh_highlights(0, 0);
+        assert_eq!(
+            buf.highlight_spans().len(),
+            before,
+            "cursor moves keep the cache"
+        );
+        buf.insert_char('x');
+        assert!(
+            buf.highlight_spans().is_empty(),
+            "an edit invalidates until refreshed"
+        );
+        buf.refresh_highlights(0, 0);
+        assert!(!buf.highlight_spans().is_empty());
+    }
+
+    #[test]
+    fn copy_and_paste_work_through_the_clipboard_fallback() {
+        let file = Scratch::file("clip.txt", "word\n");
+        let mut pane = pane_on(&file.0);
+        press(&mut pane, KeyCode::Char('a'), KeyModifiers::CONTROL);
+        press(&mut pane, KeyCode::Char('c'), KeyModifiers::CONTROL);
+        press(&mut pane, KeyCode::End, KeyModifiers::NONE);
+        press(&mut pane, KeyCode::Char('v'), KeyModifiers::CONTROL);
+        assert_eq!(
+            text_of(&pane),
+            "word\nword\n",
+            "select-all copies the newline too"
+        );
+    }
+
+    #[test]
+    fn scratch_buffers_are_read_only_and_not_saved() {
+        let mut pane = EditorPane::with_clipboard(Clipboard::internal_only());
+        pane.open_scratch("diff: a.rs", "+new line\n", Some("diff"));
+        assert_eq!(pane.title(), "diff: a.rs");
+        assert_eq!(text_of(&pane), "+new line\n");
+
+        let requests = press(&mut pane, KeyCode::Char('X'), KeyModifiers::NONE).take_requests();
+        assert_eq!(
+            requests,
+            vec![robotou_core::Request::Notify("read-only".into())]
+        );
+        assert_eq!(text_of(&pane), "+new line\n", "typing changes nothing");
+        let requests = press(&mut pane, KeyCode::Enter, KeyModifiers::NONE).take_requests();
+        assert!(requests.is_empty(), "the notice is shown once");
+
+        let mut ctx = Ctx::new();
+        assert!(pane.run_command("editor.insert_text", &["pasted".into()], &mut ctx));
+        assert_eq!(text_of(&pane), "+new line\n");
+        press(&mut pane, KeyCode::Char('s'), KeyModifiers::CONTROL);
+        assert!(pane.unsaved_files().is_empty());
+        assert_eq!(
+            pane.save_state()["files"].as_array().map(Vec::len),
+            Some(0),
+            "scratch buffers are not restored"
+        );
+        // Movement and copy still work.
+        press(&mut pane, KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(pane.active_buffer().unwrap().cursor.0, 1);
+    }
+
+    #[test]
+    fn scratch_diff_is_highlighted_line_by_line() {
+        let mut pane = EditorPane::with_clipboard(Clipboard::internal_only());
+        pane.open_scratch("diff: a.rs", "@@ -1 +1 @@\n-old\n+new\n", Some("diff"));
+        let screen = render(&mut pane, 30, 4);
+        assert_eq!(screen[(3, 0)].fg, Color::Cyan, "hunk header");
+        assert_eq!(screen[(3, 1)].fg, Color::Red, "removed line");
+        assert_eq!(screen[(3, 2)].fg, Color::Green, "added line");
+    }
+
+    #[test]
+    fn git_marks_are_drawn_in_the_gutter_of_their_lines() {
+        let file = Scratch::file("marks.txt", "a\nb\nc\nd\n");
+        let mut pane = pane_on(&file.0);
+        pane.git_marks.insert(
+            file.0.clone(),
+            vec![
+                LineMark {
+                    line: 0,
+                    kind: robotou_git::MarkKind::Added,
+                },
+                LineMark {
+                    line: 1,
+                    kind: robotou_git::MarkKind::Modified,
+                },
+                LineMark {
+                    line: 2,
+                    kind: robotou_git::MarkKind::Deleted,
+                },
+            ],
+        );
+        let screen = render(&mut pane, 20, 5);
+        assert_eq!(screen[(0, 0)].symbol(), "▎");
+        assert_eq!(screen[(0, 0)].fg, Color::Green);
+        assert_eq!(screen[(0, 1)].fg, Color::Blue);
+        assert_eq!(screen[(0, 2)].symbol(), "▁");
+        assert_eq!(screen[(0, 2)].fg, Color::Red);
+        assert_eq!(screen[(0, 3)].symbol(), " ", "unchanged line has no mark");
+        assert_eq!(
+            screen[(1, 0)].symbol(),
+            "1",
+            "numbers follow the mark column"
+        );
+    }
+
+    #[test]
+    fn marks_arrive_from_the_background_and_are_polled_in_tick() {
+        let file = Scratch::file("polled.txt", "one\n");
+        let mut pane = pane_on(&file.0);
+        // A temp file is not in a repository, so the thread reports no marks; tick still stores
+        // the answer for that file.
+        let mut polled = false;
+        for _ in 0..300 {
+            if pane.tick() {
+                polled = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(polled, "tick picked up the thread's answer");
+        assert!(pane.git_marks.contains_key(&file.0));
+    }
+
+    #[test]
+    fn gutter_grows_by_one_column_for_the_mark_column() {
+        assert_eq!(view::gutter_width(3), 3);
+        assert_eq!(view::gutter_width(120), 5);
     }
 }

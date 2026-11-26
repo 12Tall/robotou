@@ -61,7 +61,7 @@ impl Tab {
 }
 
 /// Sizes of the dock panels, shared by all tabs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DockSizes {
     /// Width of the left column (files and git).
@@ -70,6 +70,8 @@ pub struct DockSizes {
     pub right_width: u16,
     /// Height of the terminal dock at the bottom of the centre column.
     pub bottom_height: u16,
+    /// Share of the left column given to the files panel; git gets the rest.
+    pub left_split: f32,
 }
 
 impl Default for DockSizes {
@@ -78,6 +80,7 @@ impl Default for DockSizes {
             left_width: 28,
             right_width: 40,
             bottom_height: 12,
+            left_split: 0.5,
         }
     }
 }

@@ -1,0 +1,541 @@
+//! Parsers, pane keys and an integration test on a temporary repository. The integration test
+//! skips itself when there is no `git` program.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use robotou_core::{Ctx, Request};
+
+use super::*;
+
+static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+/// A temp repository with one commit (`notes.txt`), removed when dropped. `None` when git is
+/// missing.
+struct TempRepo {
+    dir: PathBuf,
+}
+
+impl TempRepo {
+    fn new(tag: &str) -> Option<TempRepo> {
+        if !git_available() {
+            eprintln!("skipped: no git program");
+            return None;
+        }
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir =
+            std::env::temp_dir().join(format!("robotou-git-{tag}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let repo = TempRepo { dir };
+        repo.git(&["init", "-q"]);
+        repo.git(&["config", "user.name", "Test User"]);
+        repo.git(&["config", "user.email", "test@example.invalid"]);
+        repo.git(&["config", "commit.gpgsign", "false"]);
+        Some(repo)
+    }
+
+    fn git(&self, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&self.dir)
+            .args(args)
+            .output()
+            .expect("git runs");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    fn write(&self, name: &str, text: &str) {
+        let path = self.dir.join(name);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("dirs");
+        }
+        std::fs::write(path, text).expect("write");
+    }
+
+    fn path(&self) -> &Path {
+        &self.dir
+    }
+}
+
+impl Drop for TempRepo {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[test]
+fn porcelain_parses_each_status_shape() {
+    // Modified in the index, modified in the tree, both, untracked, and a rename whose former
+    // path follows as its own NUL-separated field.
+    let bytes =
+        b"M  staged.rs\0 M tree.rs\0MM both.rs\0?? new dir/x.txt\0R  new name.rs\0old name.rs\0";
+    let changes = parse_porcelain(bytes);
+    assert_eq!(changes.len(), 5);
+    assert_eq!(changes[0].path, PathBuf::from("staged.rs"));
+    assert_eq!((changes[0].staged, changes[0].unstaged), (Some('M'), None));
+    assert_eq!((changes[1].staged, changes[1].unstaged), (None, Some('M')));
+    assert_eq!(
+        (changes[2].staged, changes[2].unstaged),
+        (Some('M'), Some('M'))
+    );
+    assert_eq!(changes[3].path, PathBuf::from("new dir/x.txt"));
+    assert_eq!((changes[3].staged, changes[3].unstaged), (None, Some('?')));
+    assert_eq!(changes[4].path, PathBuf::from("new name.rs"));
+    assert_eq!(changes[4].staged, Some('R'));
+    assert_eq!(changes[4].orig_path, Some(PathBuf::from("old name.rs")));
+    assert_eq!(changes[0].orig_path, None);
+}
+
+#[test]
+fn porcelain_keeps_paths_with_spaces_and_unicode_and_ignores_junk() {
+    let bytes = "A  résumé notes.md\0\0 D gone.txt\0".as_bytes();
+    let changes = parse_porcelain(bytes);
+    assert_eq!(changes.len(), 2);
+    assert_eq!(changes[0].path, PathBuf::from("résumé notes.md"));
+    assert_eq!(changes[1].unstaged, Some('D'));
+}
+
+#[test]
+fn log_records_parse_with_refs_and_merges() {
+    let text = "\
+aaaa111\x1fbbbb222 cccc333\x1fHEAD -> main, tag: v1.0, origin/main\x1fAda\x1f1700000000\x1fMerge branch 'x'\x1e
+\nbbbb222\x1f\x1f\x1fLin\x1f1699990000\x1fFirst, with a comma\x1e\n";
+    let commits = parse_log(text);
+    assert_eq!(commits.len(), 2);
+    let merge = &commits[0];
+    assert_eq!(merge.hash, "aaaa111");
+    assert_eq!(merge.parents, vec!["bbbb222", "cccc333"]);
+    assert_eq!(merge.refs, vec!["HEAD", "main", "tag: v1.0", "origin/main"]);
+    assert_eq!(merge.author, "Ada");
+    assert_eq!(merge.time, 1_700_000_000);
+    assert_eq!(merge.subject, "Merge branch 'x'");
+    let root = &commits[1];
+    assert!(root.parents.is_empty());
+    assert!(root.refs.is_empty());
+    assert_eq!(root.subject, "First, with a comma");
+}
+
+#[test]
+fn hunk_headers_become_line_marks() {
+    let diff = "\
+diff --git a/f b/f
+--- a/f
++++ b/f
+@@ -2,0 +3,2 @@ context
++new one
++new two
+@@ -5 +6 @@
+-old
++changed
+@@ -8,3 +9,1 @@
+-a
+-b
+-c
++replaced
+@@ -12,2 +10,0 @@
+-gone
+-gone too
+@@ -1,0 +1 @@
++top line
+";
+    let marks = parse_hunks(diff);
+    let at = |line: usize, kind: MarkKind| LineMark { line, kind };
+    assert_eq!(
+        marks,
+        vec![
+            at(2, MarkKind::Added),
+            at(3, MarkKind::Added),
+            at(5, MarkKind::Modified),
+            at(8, MarkKind::Modified),
+            at(9, MarkKind::Deleted),
+            at(10, MarkKind::Deleted),
+            at(0, MarkKind::Added),
+        ]
+    );
+}
+
+#[test]
+fn a_pane_without_git_says_so_and_refuses_empty_commits() {
+    let mut pane = GitPane::new_detached();
+    let mut buf = Buffer::empty(Rect::new(0, 0, 40, 4));
+    pane.render(Rect::new(0, 0, 40, 4), &mut buf, true);
+    let text: String = (0..40).map(|x| buf[(x, 0)].symbol().to_string()).collect();
+    assert!(text.starts_with("git: not started"), "{text}");
+
+    let mut ctx = Ctx::new();
+    assert!(pane.run_command("git.commit", &[], &mut ctx));
+    assert_eq!(
+        ctx.take_requests(),
+        vec![Request::Notify("commit message required".into())]
+    );
+    let mut ctx = Ctx::new();
+    pane.run_command("git.commit", &["fix".into(), "it".into()], &mut ctx);
+    assert_eq!(
+        ctx.take_requests(),
+        vec![Request::Notify("not started".into())]
+    );
+}
+
+fn key(code: KeyCode, mods: KeyModifiers) -> KeyEvent {
+    KeyEvent::new(code, mods)
+}
+
+fn sample_changes() -> Vec<Change> {
+    vec![
+        Change {
+            path: PathBuf::from("crates/app/src/main.rs"),
+            staged: None,
+            unstaged: Some('M'),
+            orig_path: None,
+        },
+        Change {
+            path: PathBuf::from("crates/app/src/lib.rs"),
+            staged: Some('A'),
+            unstaged: None,
+            orig_path: None,
+        },
+        Change {
+            path: PathBuf::from("notes.md"),
+            staged: None,
+            unstaged: Some('?'),
+            orig_path: None,
+        },
+    ]
+}
+
+fn sample_commits() -> Vec<Commit> {
+    vec![Commit {
+        hash: "0123456789abcdef".into(),
+        parents: Vec::new(),
+        refs: vec!["HEAD".into(), "main".into()],
+        author: "Ada".into(),
+        time: 0,
+        subject: "first".into(),
+    }]
+}
+
+#[test]
+fn changes_keys_navigate_fold_and_switch_views() {
+    let mut pane = GitPane::preloaded(Path::new("/repo"), sample_commits(), sample_changes());
+    let mut ctx = Ctx::new();
+    pane.handle_event(&PaneEvent::SubTab(1), &mut ctx);
+    let label = |p: &GitPane| p.rows[p.changes_sel].label.clone();
+    assert_eq!(
+        label(&pane),
+        "lib.rs",
+        "starts on the first file, the staged one"
+    );
+
+    // Left goes to the parent folder, Left again folds it, Right unfolds it.
+    pane.handle_key(key(KeyCode::Left, KeyModifiers::NONE), &mut ctx);
+    assert_eq!(
+        pane.rows[pane.changes_sel].kind,
+        RowKind::Folder { collapsed: false }
+    );
+    pane.handle_key(key(KeyCode::Left, KeyModifiers::NONE), &mut ctx);
+    assert!(pane.rows[pane.changes_sel].kind == RowKind::Folder { collapsed: true });
+    assert!(!pane.rows.iter().any(|r| r.label == "lib.rs"));
+    pane.handle_key(key(KeyCode::Right, KeyModifiers::NONE), &mut ctx);
+    assert!(pane.rows.iter().any(|r| r.label == "lib.rs"));
+
+    pane.handle_key(key(KeyCode::Char('v'), KeyModifiers::NONE), &mut ctx);
+    assert!(pane.flat);
+    assert!(pane.rows.iter().any(|r| r.label == "crates/app/src/lib.rs"));
+    pane.handle_key(key(KeyCode::Char('v'), KeyModifiers::NONE), &mut ctx);
+    assert!(!pane.flat);
+
+    pane.handle_key(key(KeyCode::End, KeyModifiers::NONE), &mut ctx);
+    assert_eq!(label(&pane), "notes.md");
+    pane.handle_key(key(KeyCode::Home, KeyModifiers::NONE), &mut ctx);
+    assert_eq!(pane.changes_sel, 0);
+}
+
+#[test]
+fn ctrl_k_prefills_the_command_line_and_ctrl_shift_k_pushes() {
+    let mut pane = GitPane::preloaded(Path::new("/repo"), sample_commits(), sample_changes());
+    let mut ctx = Ctx::new();
+    let handled = pane.handle_key(key(KeyCode::Char('k'), KeyModifiers::CONTROL), &mut ctx);
+    assert_eq!(handled, Handled::Yes);
+    assert_eq!(
+        ctx.take_requests(),
+        vec![Request::Run {
+            command: "cmdline.prefill".into(),
+            args: vec!["/commit ".into()],
+        }]
+    );
+    let mut ctx = Ctx::new();
+    pane.handle_key(
+        key(
+            KeyCode::Char('K'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ),
+        &mut ctx,
+    );
+    assert_eq!(
+        ctx.take_requests(),
+        vec![Request::Notify("git is not running in this pane".into())],
+        "push reaches the worker path"
+    );
+}
+
+#[test]
+fn space_without_a_worker_reports_instead_of_failing() {
+    let mut pane = GitPane::preloaded(Path::new("/repo"), sample_commits(), sample_changes());
+    let mut ctx = Ctx::new();
+    pane.handle_event(&PaneEvent::SubTab(1), &mut ctx);
+    pane.handle_key(key(KeyCode::Char(' '), KeyModifiers::NONE), &mut ctx);
+    assert_eq!(
+        ctx.take_requests(),
+        vec![Request::Notify("git is not running in this pane".into())]
+    );
+}
+
+#[test]
+fn saved_state_round_trips_view_flags_and_folds() {
+    let mut pane = GitPane::preloaded(Path::new("/repo"), sample_commits(), sample_changes());
+    pane.sub = SubTab::Changes;
+    pane.flat = true;
+    pane.collapsed
+        .insert(changes::folder_key(Section::Changes, "crates/app"));
+    let state = pane.save_state();
+    let back = GitPane::from_state(&state);
+    assert_eq!(back.sub, SubTab::Changes);
+    assert!(back.flat);
+    assert!(back.collapsed.contains("D:changes:crates/app"));
+    assert_eq!(back.root, PathBuf::from("/repo"));
+}
+
+#[test]
+fn log_and_changes_draw_from_known_data() {
+    let mut pane = GitPane::preloaded(Path::new("/repo"), sample_commits(), sample_changes());
+    let area = Rect::new(0, 0, 60, 6);
+    let mut buf = Buffer::empty(area);
+    pane.render(area, &mut buf, true);
+    let line = |buf: &Buffer, y: u16| -> String {
+        (0..60).map(|x| buf[(x, y)].symbol().to_string()).collect()
+    };
+    assert!(
+        line(&buf, 0).starts_with(" Log   Changes"),
+        "{:?}",
+        line(&buf, 0)
+    );
+    assert!(
+        line(&buf, 1).contains("0123456 [HEAD] [main] first"),
+        "{}",
+        line(&buf, 1)
+    );
+    assert!(line(&buf, 1).starts_with("* 0123456"), "{}", line(&buf, 1));
+
+    pane.handle_event(&PaneEvent::SubTab(1), &mut Ctx::new());
+    let tall = Rect::new(0, 0, 60, 12);
+    let mut buf = Buffer::empty(tall);
+    pane.render(tall, &mut buf, true);
+    let line = |buf: &Buffer, y: u16| -> String {
+        (0..60).map(|x| buf[(x, y)].symbol().to_string()).collect()
+    };
+    assert!(line(&buf, 1).starts_with("Staged (1)"), "{}", line(&buf, 1));
+    assert!(
+        line(&buf, 2).contains("▾ crates/app/src"),
+        "{}",
+        line(&buf, 2)
+    );
+    let shown: Vec<String> = (1..12).map(|y| line(&buf, y)).collect();
+    assert!(
+        shown.iter().any(|l| l.starts_with("Changes (2)")),
+        "{shown:?}"
+    );
+    assert!(shown.iter().any(|l| l.contains("M main.rs")), "{shown:?}");
+}
+
+#[test]
+fn repository_round_trip_in_a_temp_repo() {
+    let Some(repo) = TempRepo::new("round") else {
+        return;
+    };
+    repo.write("notes.txt", "one\ntwo\nthree\n");
+    repo.git(&["add", "-A"]);
+    repo.git(&["commit", "-q", "-m", "first commit"]);
+    let git = GitRepo::discover(repo.path()).expect("a repository");
+    assert_eq!(
+        git.root.canonicalize().ok(),
+        repo.path().canonicalize().ok()
+    );
+
+    let log = git.log(10).expect("log");
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0].subject, "first commit");
+    assert_eq!(log[0].author, "Test User");
+    assert!(log[0].refs.contains(&"HEAD".to_string()));
+    assert!(git.status().expect("status").is_empty());
+
+    // An edit shows as an unstaged change and as a modified gutter line.
+    repo.write("notes.txt", "one\n2 changed\nthree\nfour\n");
+    let changes = git.status().expect("status");
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].unstaged, Some('M'));
+    assert_eq!(changes[0].staged, None);
+    let marks = git
+        .diff_lines(&repo.path().join("notes.txt"))
+        .expect("lines");
+    assert_eq!(
+        marks,
+        vec![
+            LineMark {
+                line: 1,
+                kind: MarkKind::Modified
+            },
+            LineMark {
+                line: 3,
+                kind: MarkKind::Added
+            },
+        ]
+    );
+    let diff = git.diff_file(Path::new("notes.txt"), false).expect("diff");
+    assert!(
+        diff.contains("+2 changed") && diff.contains("-two"),
+        "{diff}"
+    );
+
+    // Stage, check the staged diff, then unstage again.
+    git.stage(&[PathBuf::from("notes.txt")]).expect("stage");
+    let staged = git.status().expect("status");
+    assert_eq!(staged[0].staged, Some('M'));
+    assert!(git
+        .diff_file(Path::new("notes.txt"), true)
+        .expect("staged diff")
+        .contains("+four"));
+    git.unstage(&[PathBuf::from("notes.txt")]).expect("unstage");
+    assert_eq!(git.status().expect("status")[0].staged, None);
+
+    // Commit, then the log has two commits and the status is clean again.
+    git.stage(&[PathBuf::from("notes.txt")]).expect("stage");
+    git.commit("second commit").expect("commit");
+    let log = git.log(10).expect("log");
+    assert_eq!(log.len(), 2);
+    assert_eq!(log[0].subject, "second commit");
+    assert_eq!(log[0].parents, vec![log[1].hash.clone()]);
+    assert!(git.status().expect("status").is_empty());
+    assert!(git.show(&log[0].hash).expect("show").contains("+2 changed"));
+    assert!(git.show("not-a-hash").is_err());
+    assert!(git.commit("   ").is_err());
+}
+
+#[test]
+fn untracked_files_are_listed_and_diffed_as_new() {
+    let Some(repo) = TempRepo::new("untracked") else {
+        return;
+    };
+    repo.write("base.txt", "base\n");
+    repo.git(&["add", "-A"]);
+    repo.git(&["commit", "-q", "-m", "base"]);
+    repo.write("fresh/new.rs", "fn main() {}\n");
+    let git = GitRepo::discover(repo.path()).expect("repo");
+    let changes = git.status().expect("status");
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].path, PathBuf::from("fresh/new.rs"));
+    assert_eq!(changes[0].unstaged, Some('?'));
+    let diff = git
+        .diff_file(Path::new("fresh/new.rs"), false)
+        .expect("diff");
+    assert!(diff.contains("+fn main() {}"), "{diff}");
+    git.stage(&[PathBuf::from("fresh")]).expect("stage folder");
+    assert_eq!(git.status().expect("status")[0].staged, Some('A'));
+}
+
+#[test]
+fn unborn_repository_has_an_empty_log_and_no_panics() {
+    let Some(repo) = TempRepo::new("unborn") else {
+        return;
+    };
+    let git = GitRepo::discover(repo.path()).expect("repo");
+    assert!(git.log(5).expect("log").is_empty());
+    repo.write("a.txt", "a\n");
+    let changes = git.status().expect("status");
+    assert_eq!(changes[0].unstaged, Some('?'));
+    git.stage(&[PathBuf::from("a.txt")]).expect("stage");
+    git.unstage(&[PathBuf::from("a.txt")])
+        .expect("unstage falls back to reset");
+}
+
+#[test]
+fn discovery_of_a_missing_path_finds_nothing() {
+    let missing = std::env::temp_dir().join(format!(
+        "robotou-git-missing-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::SeqCst)
+    ));
+    assert!(GitRepo::discover(&missing).is_none());
+}
+
+fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+    MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    }
+}
+
+fn mouse_ctx(pane: &mut GitPane, ev: MouseEvent, double: bool) -> Vec<Request> {
+    let mut ctx = Ctx::new();
+    ctx.set_double_click(double);
+    pane.handle_mouse(ev, &mut ctx);
+    ctx.take_requests()
+}
+
+#[test]
+fn strip_click_switches_sub_tab() {
+    let mut pane = GitPane::preloaded(Path::new("/repo"), sample_commits(), sample_changes());
+    let left = MouseEventKind::Down(MouseButton::Left);
+    mouse_ctx(&mut pane, mouse(left, 8, 0), false);
+    assert_eq!(
+        pane.sub,
+        SubTab::Changes,
+        "column 8 is on the Changes label"
+    );
+    mouse_ctx(&mut pane, mouse(left, 1, 0), false);
+    assert_eq!(pane.sub, SubTab::Log, "column 1 is on the Log label");
+    // Clicks past the labels do nothing.
+    mouse_ctx(&mut pane, mouse(left, 40, 0), false);
+    assert_eq!(pane.sub, SubTab::Log);
+}
+
+#[test]
+fn click_selects_a_change_and_double_click_asks_for_its_diff() {
+    let mut pane = GitPane::preloaded(Path::new("/repo"), sample_commits(), sample_changes());
+    let left = MouseEventKind::Down(MouseButton::Left);
+    mouse_ctx(&mut pane, mouse(left, 8, 0), false);
+    let file = pane
+        .rows
+        .iter()
+        .position(|r| r.kind == RowKind::File && r.label == "main.rs")
+        .expect("a file row");
+    // Row 1 of the body is the first visible row of the list.
+    let row = file as u16 + 1;
+    assert!(mouse_ctx(&mut pane, mouse(left, 3, row), false).is_empty());
+    assert_eq!(pane.changes_sel, file);
+    // Without a worker the diff request reports that git is not running here.
+    assert_eq!(
+        mouse_ctx(&mut pane, mouse(left, 3, row), true),
+        vec![Request::Notify("git is not running in this pane".into())]
+    );
+}
+
+#[test]
+fn wheel_scrolls_the_list_without_running_anything() {
+    let mut pane = GitPane::preloaded(Path::new("/repo"), sample_commits(), sample_changes());
+    pane.page = 2;
+    assert!(mouse_ctx(&mut pane, mouse(MouseEventKind::ScrollDown, 3, 1), false).is_empty());
+    assert_eq!(pane.log_top, 1.min(pane.commits.len() - 1));
+    assert!(pane.log_sel >= pane.log_top);
+    mouse_ctx(&mut pane, mouse(MouseEventKind::ScrollUp, 3, 1), false);
+    assert_eq!(pane.log_top, 0);
+}

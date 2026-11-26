@@ -8,13 +8,15 @@ use anyhow::{bail, Context};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout as RLayout, Rect};
 use robotou_core::keymap::Keymap;
+use robotou_core::layout::split_rect;
 use robotou_core::{
-    neighbor_in, CommandRegistry, CommandSpec, Ctx, Direction, DockVisibility, Pane, PaneEvent,
-    PaneId, PaneKind, Request, SplitDir, Tab, Workspace,
+    neighbor_in, CommandRegistry, CommandSpec, Ctx, Direction, DividerId, DockVisibility, HitMap,
+    Pane, PaneEvent, PaneId, PaneKind, Request, SplitDir, Tab, Workspace,
 };
 use serde_json::Value;
 
 use crate::modes::{CmdLineState, GotoState, Mode, PaletteState};
+use crate::mouse::Drag;
 use crate::panes::make_pane;
 use crate::ui;
 
@@ -168,6 +170,33 @@ pub struct App {
     pub last_editor: Option<PaneId>,
     /// The first Ctrl+Q with unsaved files was shown; a second one quits.
     pub quit_armed: bool,
+    /// Rectangles of the last render, for mouse hit testing.
+    pub hitmap: HitMap,
+    /// A divider is being dragged.
+    pub drag: Option<Drag>,
+    /// The pane that received the last left press, which keeps getting its drags.
+    pub press_target: Option<PaneId>,
+    /// Cell and time of the last left press, for double clicks.
+    pub last_click: Option<(u16, u16, Instant)>,
+}
+
+/// Where the parts of the body are drawn for one screen and tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Geometry {
+    /// Everything between the tab bar and the status line.
+    pub body: Rect,
+    /// The left column holding files and git. Zero width when neither is shown.
+    pub left: Rect,
+    /// The agent column on the right. Zero width when hidden.
+    pub right: Rect,
+    /// The centre area, above the terminal dock.
+    pub center: Rect,
+    /// The terminal dock at the bottom of the centre column, when shown.
+    pub bottom: Option<Rect>,
+    /// The files panel, when shown.
+    pub files: Option<Rect>,
+    /// The git panel, when shown.
+    pub git: Option<Rect>,
 }
 
 impl App {
@@ -198,6 +227,10 @@ impl App {
             last_save: Instant::now(),
             last_editor: None,
             quit_armed: false,
+            hitmap: HitMap::new(),
+            drag: None,
+            press_target: None,
+            last_click: None,
         }
     }
 
@@ -226,12 +259,13 @@ impl App {
                 panes.insert(id, make_pane(&kind, &Value::Null));
             }
         }
-        // The terminal starts in the files root; its shells start on the first render.
-        let term_state = serde_json::json!({ "root": files_state.get("root").cloned() });
+        // The terminal and the git panel start in the files root; shells and git start on the
+        // first render.
+        let root_state = serde_json::json!({ "root": files_state.get("root").cloned() });
         let docks = DockPanes {
             files: new_dock(&mut ws, &mut panes, DockKind::Files, files_state),
-            git: new_dock(&mut ws, &mut panes, DockKind::Git, &Value::Null),
-            terminal: new_dock(&mut ws, &mut panes, DockKind::Terminal, &term_state),
+            git: new_dock(&mut ws, &mut panes, DockKind::Git, &root_state),
+            terminal: new_dock(&mut ws, &mut panes, DockKind::Terminal, &root_state),
             agent: new_dock(&mut ws, &mut panes, DockKind::Agent, &Value::Null),
         };
         App::assemble(ws, panes, docks, keymap, session_name.to_string())
@@ -249,6 +283,10 @@ impl App {
             terminal,
             Box::new(robotou_term::TerminalPane::new_detached()),
         );
+        // No git in tests either: the panel answers with a fixed message.
+        let git = app.docks.git;
+        app.panes
+            .insert(git, Box::new(robotou_git::GitPane::new_detached()));
         app
     }
 
@@ -297,13 +335,10 @@ impl App {
         out
     }
 
-    /// Rectangles of every visible pane for a screen of size `screen`.
-    pub fn pane_rects(&self, screen: Rect) -> Vec<(PaneId, Rect)> {
+    /// Where the parts of the body are drawn for a screen of size `screen`.
+    pub fn geometry(&self, screen: Rect) -> Geometry {
         let body = ui::regions(screen).body;
         let tab = self.ws.active_tab();
-        if self.zoomed && self.focus == Focus::Center {
-            return vec![(tab.focus, body)];
-        }
         let sizes = self.ws.docks;
         let left_w = if tab.docks.files || tab.docks.git {
             sizes.left_width
@@ -315,41 +350,108 @@ impl App {
         } else {
             0
         };
-        let columns = RLayout::horizontal([
+        let [left, middle, right] = RLayout::horizontal([
             Constraint::Length(left_w),
             Constraint::Min(0),
             Constraint::Length(right_w),
         ])
-        .split(body);
-
-        let mut out = Vec::new();
-        match (tab.docks.files, tab.docks.git) {
-            (true, true) => {
-                let parts =
-                    RLayout::vertical([Constraint::Percentage(50), Constraint::Percentage(50)])
-                        .split(columns[0]);
-                out.push((self.docks.files, parts[0]));
-                out.push((self.docks.git, parts[1]));
-            }
-            (true, false) => out.push((self.docks.files, columns[0])),
-            (false, true) => out.push((self.docks.git, columns[0])),
-            (false, false) => {}
-        }
-
+        .areas(body);
         let (center, bottom) = if tab.docks.terminal {
-            let parts =
+            let [center, bottom] =
                 RLayout::vertical([Constraint::Min(0), Constraint::Length(sizes.bottom_height)])
-                    .split(columns[1]);
-            (parts[0], Some(parts[1]))
+                    .areas(middle);
+            (center, Some(bottom))
         } else {
-            (columns[1], None)
+            (middle, None)
         };
-        out.extend(tab.layout.rects(center));
-        if let Some(rect) = bottom {
+        let (files, git) = match (tab.docks.files, tab.docks.git) {
+            (true, true) => {
+                let (files, git) = split_rect(left, SplitDir::Down, sizes.left_split);
+                (Some(files), Some(git))
+            }
+            (true, false) => (Some(left), None),
+            (false, true) => (None, Some(left)),
+            (false, false) => (None, None),
+        };
+        Geometry {
+            body,
+            left,
+            right,
+            center,
+            bottom,
+            files,
+            git,
+        }
+    }
+
+    /// Rectangles of every visible pane for a screen of size `screen`.
+    pub fn pane_rects(&self, screen: Rect) -> Vec<(PaneId, Rect)> {
+        let tab = self.ws.active_tab();
+        let geo = self.geometry(screen);
+        if self.zoomed && self.focus == Focus::Center {
+            return vec![(tab.focus, geo.body)];
+        }
+        let mut out = Vec::new();
+        if let Some(rect) = geo.files {
+            out.push((self.docks.files, rect));
+        }
+        if let Some(rect) = geo.git {
+            out.push((self.docks.git, rect));
+        }
+        out.extend(tab.layout.rects(geo.center));
+        if let Some(rect) = geo.bottom {
             out.push((self.docks.terminal, rect));
         }
         if tab.docks.agent {
-            out.push((self.docks.agent, columns[2]));
+            out.push((self.docks.agent, geo.right));
+        }
+        out
+    }
+
+    /// The dividers the user can drag on a screen of size `screen`, each with its 2-cell
+    /// boundary and the area it divides. Empty while a pane is zoomed.
+    pub fn dividers(&self, screen: Rect) -> Vec<(DividerId, Rect, Rect)> {
+        if self.zoomed && self.focus == Focus::Center {
+            return Vec::new();
+        }
+        let tab = self.ws.active_tab();
+        let geo = self.geometry(screen);
+        let body = geo.body;
+        let mut out = Vec::new();
+        if geo.left.width >= 2 && (tab.docks.files || tab.docks.git) {
+            let boundary = Rect {
+                x: geo.left.right() - 1,
+                width: 2,
+                ..body
+            };
+            out.push((DividerId::LeftWidth, boundary, body));
+        }
+        if let (Some(_), Some(git)) = (geo.files, geo.git) {
+            let boundary = Rect {
+                y: git.y.saturating_sub(1),
+                height: 2,
+                ..geo.left
+            };
+            out.push((DividerId::LeftSplit, boundary, geo.left));
+        }
+        if geo.right.width >= 2 && tab.docks.agent {
+            let boundary = Rect {
+                x: geo.right.x.saturating_sub(1),
+                width: 2,
+                ..body
+            };
+            out.push((DividerId::RightWidth, boundary, body));
+        }
+        if let Some(bottom) = geo.bottom {
+            let boundary = Rect {
+                y: bottom.y.saturating_sub(1),
+                height: 2,
+                ..geo.center
+            };
+            out.push((DividerId::BottomHeight, boundary, body));
+        }
+        for (path, dir, boundary, area) in tab.layout.dividers(geo.center) {
+            out.push((DividerId::Split { path, dir }, boundary, area));
         }
         out
     }
@@ -363,9 +465,13 @@ impl App {
     /// needs a redraw.
     pub fn tick(&mut self) -> bool {
         let mut dirty = false;
+        let mut requests = Vec::new();
         for pane in self.panes.values_mut() {
-            dirty |= pane.tick();
+            let mut ctx = Ctx::new();
+            dirty |= pane.tick_ctx(&mut ctx);
+            requests.extend(ctx.take_requests());
         }
+        self.process_requests(requests);
         if self
             .status
             .as_ref()
@@ -491,12 +597,21 @@ impl App {
         self.process_requests(ctx.take_requests());
     }
 
-    fn process_requests(&mut self, requests: Vec<Request>) {
+    pub(crate) fn process_requests(&mut self, requests: Vec<Request>) {
         for request in requests {
             match request {
                 Request::Run { command, args } => self.run_command(command.as_str(), args),
                 Request::Notify(message) => self.notify(message),
                 Request::OpenFile(path) => self.open_file(path),
+                Request::OpenScratch {
+                    title,
+                    text,
+                    language,
+                } => {
+                    let args = vec![title, language.unwrap_or_default(), text];
+                    self.show_in_editor("editor.open_scratch", args);
+                }
+                Request::Broadcast(event) => self.broadcast(&event),
             }
         }
     }
@@ -517,6 +632,13 @@ impl App {
         } else {
             self.files_root().join(path)
         };
+        let arg = path.to_string_lossy().into_owned();
+        self.show_in_editor("editor.open_path", vec![arg]);
+    }
+
+    /// Shows the code tab, focuses the editor that takes files and runs the editor command
+    /// `command` with `args` in it (`editor.open_path` or `editor.open_scratch`).
+    fn show_in_editor(&mut self, command: &str, args: Vec<String>) {
         if !self.ws.select_tab_named("code") {
             self.notify("no code tab to open the file in");
             return;
@@ -536,10 +658,20 @@ impl App {
         self.focus_pane(target);
         let mut ctx = Ctx::new();
         if let Some(pane) = self.panes.get_mut(&target) {
-            let arg = path.to_string_lossy().into_owned();
-            pane.run_command("editor.open_path", &[arg], &mut ctx);
+            pane.run_command(command, &args, &mut ctx);
         }
         self.process_requests(ctx.take_requests());
+    }
+
+    /// Delivers an event to every pane, the ones that send it included.
+    fn broadcast(&mut self, event: &PaneEvent) {
+        let mut requests = Vec::new();
+        for pane in self.panes.values_mut() {
+            let mut ctx = Ctx::new();
+            pane.handle_event(event, &mut ctx);
+            requests.extend(ctx.take_requests());
+        }
+        self.process_requests(requests);
     }
 
     /// The editor in the code tab that should receive files and commands: the one that had
@@ -624,6 +756,21 @@ impl App {
         Ok(())
     }
 
+    /// Runs a `git.*` command on the git dock, whether or not it has focus.
+    fn run_git_command(&mut self, id: &str, args: Vec<String>) -> anyhow::Result<()> {
+        let target = self.docks.git;
+        let mut ctx = Ctx::new();
+        let handled = self
+            .panes
+            .get_mut(&target)
+            .is_some_and(|pane| pane.run_command(id, &args, &mut ctx));
+        self.process_requests(ctx.take_requests());
+        if !handled {
+            bail!("unknown command: {id}");
+        }
+        Ok(())
+    }
+
     /// Opens the command line with `args` joined as its text (a leading slash is dropped).
     fn prefill_cmdline(&mut self, args: &[String]) {
         let line = args.join(" ");
@@ -694,6 +841,7 @@ impl App {
             }
             "cmdline.prefill" => self.prefill_cmdline(&args),
             id if id.starts_with("term.") => self.run_terminal_command(id, args)?,
+            id if id.starts_with("git.") => self.run_git_command(id, args)?,
             "goto.file" => self.open_goto(),
             "palette.open" => self.mode = Mode::Palette(PaletteState::default()),
             "cmdline.open" => self.mode = Mode::CmdLine(CmdLineState::default()),
@@ -744,7 +892,7 @@ impl App {
 
     /// Keeps focus valid after the active tab changed: a hidden dock loses focus and the
     /// centre focus must be a leaf of the active layout.
-    fn after_tab_change(&mut self) {
+    pub(crate) fn after_tab_change(&mut self) {
         self.zoomed = false;
         self.normalize_focus();
     }
@@ -766,13 +914,23 @@ impl App {
     /// Focuses a pane by id; a dock id focuses that dock, anything else the centre.
     pub fn focus_pane(&mut self, id: PaneId) {
         match self.docks.kind_of(id) {
-            Some(kind) => self.focus = Focus::Dock(kind),
+            Some(kind) => {
+                self.focus = Focus::Dock(kind);
+                self.refresh_git_on_focus();
+            }
             None => {
                 self.focus = Focus::Center;
                 self.ws.active_tab_mut().focus = id;
             }
         }
         self.note_editor_focus();
+    }
+
+    /// The git panel refreshes when it gets focus, so the log and changes are current.
+    fn refresh_git_on_focus(&mut self) {
+        if self.focus == Focus::Dock(DockKind::Git) {
+            let _ = self.run_git_command("git.refresh", Vec::new());
+        }
     }
 
     fn move_focus(&mut self, dir: Direction) {
@@ -861,7 +1019,7 @@ impl App {
     }
 
     /// JetBrains rule: hidden → show and focus; shown but not focused → focus; focused → hide.
-    fn toggle_dock(&mut self, kind: DockKind) {
+    pub(crate) fn toggle_dock(&mut self, kind: DockKind) {
         let visible = kind.visible(self.ws.active_tab());
         if !visible {
             kind.set_visible(self.ws.active_tab_mut(), true);
@@ -872,10 +1030,11 @@ impl App {
             kind.set_visible(self.ws.active_tab_mut(), false);
             self.focus = Focus::Center;
         }
+        self.refresh_git_on_focus();
     }
 
     fn show_keys(&mut self) {
-        let lines: Vec<String> = self
+        let mut lines: Vec<String> = self
             .keymap
             .bindings
             .iter()
@@ -893,6 +1052,11 @@ impl App {
                 format!("{:<22} {command}{when}", b.chord.to_string())
             })
             .collect();
+        lines.push(String::new());
+        lines.push(
+            "Mouse: click, wheel and drag work. Shift+drag selects text in most terminals."
+                .to_string(),
+        );
         let new = self.ws.alloc_pane_id();
         let kind = PaneKind::Placeholder("keys".into());
         self.panes.insert(
@@ -973,6 +1137,11 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("editor.redo", "Redo"),
         CommandSpec::new("editor.duplicate_line", "Duplicate line"),
         CommandSpec::new("editor.toggle_comment", "Toggle comment"),
+        CommandSpec::new("editor.find", "Find in file").slash("find"),
+        CommandSpec::new("editor.replace", "Replace in file"),
+        CommandSpec::new("editor.find_next", "Find next"),
+        CommandSpec::new("editor.find_prev", "Find previous"),
+        CommandSpec::new("editor.goto_line", "Go to line").slash("goto"),
         CommandSpec::new("files.refresh", "Refresh file tree"),
         CommandSpec::new("palette.open", "Command palette"),
         CommandSpec::new("cmdline.open", "Command line"),
@@ -981,6 +1150,9 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("session.load", "Load session").slash("load"),
         CommandSpec::new("app.quit", "Quit").slash("quit"),
         CommandSpec::new("keys.show", "Show all keys").slash("keys"),
+        CommandSpec::new("git.commit", "Git commit").slash("commit"),
+        CommandSpec::new("git.push", "Git push").slash("push"),
+        CommandSpec::new("git.refresh", "Refresh git panel"),
     ];
     for spec in specs {
         r.register(spec);

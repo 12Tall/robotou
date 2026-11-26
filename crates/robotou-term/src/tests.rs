@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use ratatui::style::Color;
 use robotou_core::{Ctx, Handled, Pane, PaneEvent, PaneKind};
@@ -434,4 +435,62 @@ fn smoke_a_real_shell_prints_into_the_screen() {
     });
     session.kill();
     assert!(found, "the shell output reached the vt100 screen");
+}
+
+fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+    MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    }
+}
+
+#[test]
+fn wheel_without_mouse_reporting_is_not_sent_to_the_shell() {
+    let mut pane = detached();
+    let mut ctx = Ctx::new();
+    pane.run_command("term.paste", &["hi".into()], &mut ctx);
+    let before = pane.pending_writes();
+    assert_eq!(
+        pane.handle_mouse(mouse(MouseEventKind::ScrollUp, 2, 3), &mut ctx),
+        Handled::Yes
+    );
+    assert_eq!(
+        pane.pending_writes(),
+        before,
+        "the wheel scrolls the view instead"
+    );
+}
+
+#[test]
+fn a_program_that_asked_for_mouse_reporting_gets_sgr_sequences() {
+    let mut pane = detached();
+    let mut ctx = Ctx::new();
+    // Turn on button reporting with SGR encoding, the way vim and htop do.
+    pane.run_command("term.paste", &["\x1b[?1002h\x1b[?1006h".into()], &mut ctx);
+    // The strip is row 0, so body row 2 is terminal row 3 here and row 3 in the program.
+    pane.handle_mouse(mouse(MouseEventKind::ScrollUp, 2, 3), &mut ctx);
+    pane.handle_mouse(
+        mouse(MouseEventKind::Down(MouseButton::Left), 4, 1),
+        &mut ctx,
+    );
+    let sent = pane.pending_writes();
+    assert!(sent.ends_with(b"\x1b[<64;3;3M\x1b[<0;5;1M"), "got {sent:?}");
+}
+
+#[test]
+fn clicking_the_strip_switches_sub_tabs() {
+    let mut pane = detached();
+    let mut ctx = Ctx::new();
+    pane.handle_event(&PaneEvent::NewSubTab, &mut ctx);
+    pane.handle_event(&PaneEvent::NewSubTab, &mut ctx);
+    assert_eq!(pane.active_index(), 1);
+    // The first label is followed by a space; clicking its last text cell selects it.
+    let first_width = pane.tab_labels()[0].0.chars().count() as u16;
+    pane.handle_mouse(
+        mouse(MouseEventKind::Down(MouseButton::Left), first_width - 1, 0),
+        &mut ctx,
+    );
+    assert_eq!(pane.active_index(), 0);
 }

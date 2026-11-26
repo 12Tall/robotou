@@ -1,0 +1,17 @@
+[package]
+name = "robotou-git"
+version.workspace = true
+edition.workspace = true
+description = "Git panel for robotou: repository reads and writes through the git CLI, log graph and changes list"
+publish = false
+
+[dependencies]
+robotou-core = { path = "../robotou-core" }
+ratatui.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+anyhow.workspace = true
+
+[dev-dependencies]
+insta.workspace = true

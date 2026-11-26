@@ -1,0 +1,12 @@
+---
+source: crates/robotou-git/src/tests.rs
+expression: "text.join(\"\\n\")"
+---
+ Log   Changes
+Staged (1)
+▾ crates/app/src
+  A lib.rs
+Changes (2)
+▾ crates/app/src
+  M main.rs
+? notes.md
