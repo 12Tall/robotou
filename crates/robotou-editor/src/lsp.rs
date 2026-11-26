@@ -139,11 +139,11 @@ impl EditorPane {
     pub(crate) fn lsp_reply(&mut self, reply: &LspReply, ctx: &mut Ctx) {
         match reply {
             LspReply::Diagnostics { path, items, .. } => {
-                for buf in self
-                    .buffers
-                    .iter_mut()
-                    .filter(|b| b.path.as_deref() == Some(path.as_path()))
-                {
+                for buf in self.buffers.iter_mut().filter(|b| {
+                    b.path
+                        .as_deref()
+                        .is_some_and(|p| robotou_core::same_file(p, path.as_path()))
+                }) {
                     buf.diagnostics = items.clone();
                 }
             }

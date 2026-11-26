@@ -213,11 +213,11 @@ impl EditorPane {
     /// Opens a file as a sub-tab, or switches to it when it is already open. The error text
     /// is ready to show to the user.
     pub fn open(&mut self, path: &Path) -> Result<(), String> {
-        if let Some(index) = self
-            .buffers
-            .iter()
-            .position(|b| b.path.as_deref() == Some(path))
-        {
+        if let Some(index) = self.buffers.iter().position(|b| {
+            b.path
+                .as_deref()
+                .is_some_and(|p| robotou_core::same_file(p, path))
+        }) {
             self.active = index;
             return Ok(());
         }
@@ -241,11 +241,11 @@ impl EditorPane {
         changed: &[usize],
         ctx: &mut Ctx,
     ) -> Result<(), String> {
-        let index = match self
-            .buffers
-            .iter()
-            .position(|b| b.path.as_deref() == Some(path))
-        {
+        let index = match self.buffers.iter().position(|b| {
+            b.path
+                .as_deref()
+                .is_some_and(|p| robotou_core::same_file(p, path))
+        }) {
             Some(index) => index,
             None => {
                 let buffer = if path.is_file() {
@@ -882,7 +882,11 @@ impl Pane for EditorPane {
     fn open_file_text(&self, path: &Path) -> Option<String> {
         self.buffers
             .iter()
-            .find(|b| b.path.as_deref() == Some(path))
+            .find(|b| {
+                b.path
+                    .as_deref()
+                    .is_some_and(|p| robotou_core::same_file(p, path))
+            })
             .map(|b| b.rope.to_string())
     }
 
@@ -923,10 +927,11 @@ impl Pane for EditorPane {
     }
 
     fn open_text_line(&self, path: &Path, line: u32) -> Option<String> {
-        let buf = self
-            .buffers
-            .iter()
-            .find(|b| b.path.as_deref() == Some(path))?;
+        let buf = self.buffers.iter().find(|b| {
+            b.path
+                .as_deref()
+                .is_some_and(|p| robotou_core::same_file(p, path))
+        })?;
         ((line as usize) < buf.line_count()).then(|| buf.line_text(line as usize))
     }
 

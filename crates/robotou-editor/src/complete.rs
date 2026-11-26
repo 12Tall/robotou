@@ -426,11 +426,11 @@ impl EditorPane {
         edits: &[TextEditC],
         ctx: &mut Ctx,
     ) {
-        let Some(buf) = self
-            .buffers
-            .iter_mut()
-            .find(|b| b.path.as_deref() == Some(path))
-        else {
+        let Some(buf) = self.buffers.iter_mut().find(|b| {
+            b.path
+                .as_deref()
+                .is_some_and(|p| robotou_core::same_file(p, path))
+        }) else {
             return;
         };
         if version < buf.lsp_version() {
@@ -450,11 +450,11 @@ impl EditorPane {
     /// pane takes its own edits. Files not open here are ignored.
     pub(crate) fn apply_files(&mut self, edits: &FileEdits) {
         for (path, list) in edits {
-            if let Some(buf) = self
-                .buffers
-                .iter_mut()
-                .find(|b| b.path.as_deref() == Some(path.as_path()))
-            {
+            if let Some(buf) = self.buffers.iter_mut().find(|b| {
+                b.path
+                    .as_deref()
+                    .is_some_and(|p| robotou_core::same_file(p, path.as_path()))
+            }) {
                 buf.apply_edits(list);
             }
         }
