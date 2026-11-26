@@ -224,6 +224,10 @@ pub trait Pane {
     fn kind(&self) -> PaneKind;
     /// Title shown in the pane header.
     fn title(&self) -> String;
+    /// Title shown in the status line, before the cursor text. Defaults to [`Pane::title`].
+    fn status_title(&self) -> String {
+        self.title()
+    }
     /// Draws the pane into `area`. `focused` selects the accent border.
     fn render(&mut self, area: Rect, buf: &mut Buffer, focused: bool);
     /// Handles a key press while focused.
@@ -286,6 +290,11 @@ pub trait Pane {
     /// Names of unsaved buffers, checked before the app quits.
     fn unsaved_files(&self) -> Vec<String> {
         Vec::new()
+    }
+    /// How many sub-tabs (open files) the pane has. The close key closes a sub-tab while there
+    /// is more than one, and the pane otherwise.
+    fn sub_tab_count(&self) -> usize {
+        0
     }
 }
 

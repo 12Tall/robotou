@@ -336,6 +336,82 @@ fn ctrl_f4_closes_center_pane() {
 }
 
 #[test]
+fn ctrl_f4_closes_an_editor_tab_while_there_are_several_then_the_pane() {
+    let a = TempFile::new("f4_tab_a.txt", "a\n");
+    let b = TempFile::new("f4_tab_b.txt", "b\n");
+    let mut app = App::new_default();
+    app.execute("pane.split_right", Vec::new()).unwrap();
+    app.execute("editor.open", vec![a.path.to_string_lossy().into_owned()])
+        .unwrap();
+    app.execute("editor.open", vec![b.path.to_string_lossy().into_owned()])
+        .unwrap();
+    let tabs = |app: &App| app.panes[&app.focused_id()].sub_tab_count();
+    assert_eq!(tabs(&app), 2);
+
+    press(&mut app, KeyCode::F(4), KeyModifiers::CONTROL);
+    assert_eq!(tabs(&app), 1, "Ctrl+F4 closes the tab in the editor");
+    assert_eq!(
+        app.ws.active_tab().layout.pane_ids().len(),
+        2,
+        "the pane stays"
+    );
+
+    press(&mut app, KeyCode::F(4), KeyModifiers::CONTROL);
+    assert_eq!(
+        app.ws.active_tab().layout.pane_ids().len(),
+        1,
+        "with one file left, Ctrl+F4 closes the pane"
+    );
+}
+
+#[test]
+fn close_file_and_next_tab_commands_reach_the_editor() {
+    let a = TempFile::new("cmd_tab_a.txt", "a\n");
+    let b = TempFile::new("cmd_tab_b.txt", "b\n");
+    let mut app = App::new_default();
+    app.execute("editor.open", vec![a.path.to_string_lossy().into_owned()])
+        .unwrap();
+    app.execute("editor.open", vec![b.path.to_string_lossy().into_owned()])
+        .unwrap();
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+    type_text(&mut app, "close-file");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    let text = screen(&mut app);
+    assert!(
+        !text.contains("cmd_tab_b.txt"),
+        "/close-file closed the tab"
+    );
+    assert!(text.contains("cmd_tab_a.txt"));
+    app.execute("editor.next_tab", Vec::new()).unwrap();
+    app.execute("editor.close_tab", Vec::new()).unwrap();
+    assert!(
+        !screen(&mut app).contains("cmd_tab_a.txt"),
+        "the last file closed too"
+    );
+}
+
+#[test]
+fn middle_click_on_a_tab_closes_it() {
+    let a = TempFile::new("mid_app_a.txt", "a\n");
+    let b = TempFile::new("mid_app_b.txt", "b\n");
+    let mut app = App::new_default();
+    app.execute("editor.open", vec![a.path.to_string_lossy().into_owned()])
+        .unwrap();
+    app.execute("editor.open", vec![b.path.to_string_lossy().into_owned()])
+        .unwrap();
+    let screen = draw(&mut app);
+    let (x, y) = find_text(&screen, "mid_app_b.txt").expect("the tab is on screen");
+    app.handle_mouse_at(
+        mouse(MouseEventKind::Down(MouseButton::Middle), x + 1, y),
+        Instant::now(),
+    );
+    let screen = draw(&mut app);
+    assert!(find_text(&screen, "mid_app_b.txt").is_none(), "b is closed");
+    assert!(find_text(&screen, "mid_app_a.txt").is_some(), "a stays");
+}
+
+#[test]
 fn closing_the_last_center_pane_is_refused() {
     let mut app = App::new_default();
     press(&mut app, KeyCode::F(4), KeyModifiers::CONTROL);
@@ -1086,10 +1162,9 @@ fn double_clicking_a_file_in_the_tree_opens_it() {
     assert_ne!(app.focused_kind(), PaneKind::Editor);
     press_at(&mut app, x + 1, y, t + Duration::from_millis(150));
     assert_eq!(app.focused_kind(), PaneKind::Editor);
-    assert_eq!(
-        app.panes[&app.focused_id()].title(),
-        "README.md",
-        "the file is open in the focused editor"
+    assert!(
+        screen(&mut app).contains("README.md ×"),
+        "the file is open as a tab in the focused editor"
     );
 }
 

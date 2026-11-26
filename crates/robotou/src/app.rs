@@ -596,10 +596,23 @@ impl App {
             .lookup(&key, Some(&context))
             .map(|b| (b.command.0.clone(), b.args.clone()));
         if let Some((id, args)) = hit {
-            self.run_command(&id, args);
+            // Ctrl+F4 closes the file tab while the editor has several; with one file it closes
+            // the pane, as it always did.
+            if id == "editor.close_tab" && self.focused_sub_tab_count() <= 1 {
+                self.run_command("pane.close", Vec::new());
+            } else {
+                self.run_command(&id, args);
+            }
             return;
         }
         self.dispatch_to_pane(key);
+    }
+
+    /// Sub-tabs (open files) of the focused pane; 0 for a pane without any.
+    fn focused_sub_tab_count(&self) -> usize {
+        self.panes
+            .get(&self.focused_id())
+            .map_or(0, |pane| pane.sub_tab_count())
     }
 
     fn focused_wants_esc(&self) -> bool {
@@ -1182,6 +1195,9 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("term.close", "Close terminal session").slash("close-tab"),
         CommandSpec::new("term.scroll_bottom", "Terminal: scroll to bottom"),
         CommandSpec::new("editor.open", "Open file").slash("open"),
+        CommandSpec::new("editor.next_tab", "Editor: next tab"),
+        CommandSpec::new("editor.prev_tab", "Editor: previous tab"),
+        CommandSpec::new("editor.close_tab", "Editor: close tab").slash("close-file"),
         CommandSpec::new("goto.file", "Go to file"),
         CommandSpec::new("editor.save", "Save file").slash("w"),
         CommandSpec::new("editor.undo", "Undo"),
