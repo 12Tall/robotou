@@ -1,5 +1,7 @@
 //! Selection and scrolling shared by the list panes (Problems and Usages).
 
+use std::path::{Path, PathBuf};
+
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::Rect;
@@ -71,4 +73,54 @@ pub fn render_rows(
         })
         .collect();
     Paragraph::new(visible).render(area, screen);
+}
+
+/// Reads the `root` the app stores in a list pane's state.
+pub fn root_from_state(state: &serde_json::Value) -> Option<PathBuf> {
+    state
+        .get("root")
+        .and_then(serde_json::Value::as_str)
+        .map(PathBuf::from)
+}
+
+/// `path` relative to `root` when it lies inside it, with `/` separators on every platform.
+/// Both paths are also compared in canonical form, so `C:\\Users\\RUNNER~1` matches its long name.
+pub fn display_path(path: &Path, root: Option<&Path>) -> String {
+    let rel = root.and_then(|root| {
+        path.strip_prefix(root)
+            .map(Path::to_path_buf)
+            .ok()
+            .or_else(|| {
+                let (p, r) = (path.canonicalize().ok()?, root.canonicalize().ok()?);
+                p.strip_prefix(&r).map(Path::to_path_buf).ok()
+            })
+    });
+    let shown = rel.as_deref().unwrap_or(path);
+    shown
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+        .replace("//", "/")
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+
+    #[test]
+    fn paths_inside_the_root_are_relative_with_forward_slashes() {
+        let root = std::env::temp_dir().join("robotou-display-path");
+        let file = root.join("src").join("main.rs");
+        assert_eq!(display_path(&file, Some(&root)), "src/main.rs");
+    }
+
+    #[test]
+    fn paths_outside_the_root_stay_whole() {
+        let root = std::env::temp_dir().join("robotou-display-path-a");
+        let other = std::env::temp_dir()
+            .join("robotou-display-path-b")
+            .join("x.rs");
+        assert!(display_path(&other, Some(&root)).ends_with("robotou-display-path-b/x.rs"));
+    }
 }
