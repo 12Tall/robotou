@@ -19,8 +19,7 @@ Roadmap item M6 ("Browser text mode") plus the browser page tabs from section 12
   follows the selected link; Shift+1–9 (`!`–`(`) and Ctrl/middle click open in a background page tab.
   Mouse click follows a link.
 - Page tabs inside the pane (strip like the editor): `t` new tab, `x` close, `[` `]` switch (and
-  Alt+←/→). History per tab: `b` / Alt+Left-in-address-bar... use `b` back, `B` forward (Backspace back
-  too). `r` reload. `y` copies the URL. `/` find in page (reuse the editor's find widget logic if easy,
+  Alt+←/→). History per tab: `b` or Backspace back, `B` forward. `r` reload. `y` copies the URL. `/` find in page (reuse the editor's find widget logic if easy,
   otherwise a simple incremental search with n / N).
 - Scrolling: arrows, j/k, PgUp/PgDn, Space / Shift+Space, Home/End, g/G, wheel.
 - Forms: text inputs, textareas (single line editing is enough), checkboxes, radio buttons, selects
