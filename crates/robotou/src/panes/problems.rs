@@ -18,6 +18,7 @@ use super::list::{render_rows, ListCursor};
 /// Diagnostics of every file, by path.
 #[derive(Default)]
 pub struct ProblemsPane {
+    root: Option<PathBuf>,
     files: BTreeMap<PathBuf, Vec<Diagnostic>>,
     cursor: ListCursor,
 }
@@ -29,9 +30,12 @@ enum Row<'a> {
 }
 
 impl ProblemsPane {
-    /// An empty list.
-    pub fn new() -> Self {
-        Self::default()
+    /// A pane that shows paths relative to the `root` in `state`.
+    pub fn from_state(state: &serde_json::Value) -> Self {
+        ProblemsPane {
+            root: super::list::root_from_state(state),
+            ..Self::default()
+        }
     }
 
     /// Every problem in file order, as `(file, diagnostic)`.
@@ -105,6 +109,10 @@ impl Pane for ProblemsPane {
         PaneKind::Problems
     }
 
+    fn save_state(&self) -> serde_json::Value {
+        serde_json::json!({ "root": self.root.as_ref().map(|r| r.to_string_lossy().into_owned()) })
+    }
+
     fn title(&self) -> String {
         let (errors, warnings) = self.counts();
         format!(
@@ -124,7 +132,7 @@ impl Pane for ProblemsPane {
             .into_iter()
             .map(|row| match row {
                 Row::File(path) => Line::styled(
-                    path.display().to_string(),
+                    super::list::display_path(path, self.root.as_deref()),
                     Style::default().add_modifier(Modifier::BOLD),
                 ),
                 Row::Problem(diag) => {

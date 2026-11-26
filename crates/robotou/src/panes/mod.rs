@@ -25,8 +25,8 @@ pub fn make_pane(kind: &PaneKind, state: &Value) -> Box<dyn robotou_core::Pane> 
         PaneKind::Git => return Box::new(GitPane::from_state(state)),
         PaneKind::Terminal => return Box::new(TerminalPane::from_state(state)),
         PaneKind::Agent => ("agent".into(), vec!["Agent: later milestone".into()]),
-        PaneKind::Problems => return Box::new(ProblemsPane::new()),
-        PaneKind::Usages => return Box::new(UsagesPane::new()),
+        PaneKind::Problems => return Box::new(ProblemsPane::from_state(state)),
+        PaneKind::Usages => return Box::new(UsagesPane::from_state(state)),
         PaneKind::Placeholder(name) if name == "keys" => ("keys".into(), saved_lines(state)),
         PaneKind::Placeholder(name) if name == "empty" => {
             ("empty".into(), vec!["Nothing here yet.".into()])

@@ -14,6 +14,7 @@ use super::list::{render_rows, ListCursor};
 /// The locations of the last find, with the text of their lines.
 #[derive(Default)]
 pub struct UsagesPane {
+    root: Option<std::path::PathBuf>,
     heading: String,
     items: Vec<(Location, String)>,
     cursor: ListCursor,
@@ -27,11 +28,23 @@ impl UsagesPane {
             ..UsagesPane::default()
         }
     }
+
+    /// An empty list that shows paths relative to the `root` in `state`.
+    pub fn from_state(state: &serde_json::Value) -> Self {
+        UsagesPane {
+            root: super::list::root_from_state(state),
+            ..UsagesPane::new()
+        }
+    }
 }
 
 impl Pane for UsagesPane {
     fn kind(&self) -> PaneKind {
         PaneKind::Usages
+    }
+
+    fn save_state(&self) -> serde_json::Value {
+        serde_json::json!({ "root": self.root.as_ref().map(|r| r.to_string_lossy().into_owned()) })
     }
 
     fn title(&self) -> String {
@@ -52,7 +65,7 @@ impl Pane for UsagesPane {
                     Span::styled(
                         format!(
                             "{}:{}:{} ",
-                            loc.path.display(),
+                            super::list::display_path(&loc.path, self.root.as_deref()),
                             loc.range.start.line + 1,
                             loc.range.start.col + 1
                         ),

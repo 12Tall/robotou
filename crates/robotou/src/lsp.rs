@@ -11,7 +11,6 @@ use robotou_core::{
     Ctx, Location, LocationKind, LspCallKind, LspPos, LspReply, PaneEvent, PaneId, PaneKind,
 };
 use robotou_lsp::ServerState;
-use serde_json::Value;
 
 use crate::app::{App, Focus};
 use crate::panes::make_pane;
@@ -289,7 +288,8 @@ impl App {
     /// Splits the focused centre pane to the right and puts a new pane of `kind` in it.
     pub(crate) fn open_center_pane(&mut self, kind: PaneKind) -> PaneId {
         let id = self.ws.alloc_pane_id();
-        self.panes.insert(id, make_pane(&kind, &Value::Null));
+        let state = serde_json::json!({ "root": self.files_root().to_string_lossy() });
+        self.panes.insert(id, make_pane(&kind, &state));
         let tab = self.ws.active_tab_mut();
         let target = tab.focus;
         if tab.layout.split(target, robotou_core::SplitDir::Right, id) {
