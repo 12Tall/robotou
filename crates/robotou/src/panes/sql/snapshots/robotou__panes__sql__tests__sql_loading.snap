@@ -1,0 +1,17 @@
+---
+source: crates/robotou/src/panes/sql/tests.rs
+expression: screen(&mut p)
+---
+SQL [READ ONLY] opening | no database
+Opening database...
+ 1 SELECT 1;
+
+
+
+
+
+
+
+
+Results | F6: focus results
+No results. /sql-tables lists tables; Ctrl+Enter runs selection or draft.

@@ -261,6 +261,18 @@ impl Keymap {
             km.push_parsed(key, cmd, Some("editor"))
                 .expect("built-in key table must parse");
         }
+        for (key, command) in [
+            ("ctrl+enter", "sql.execute"),
+            ("f6", "sql.focus"),
+            ("ctrl+f", "editor.find"),
+            ("ctrl+r", "editor.replace"),
+            ("ctrl+g", "editor.goto_line"),
+            ("f3", "editor.find_next"),
+            ("shift+f3", "editor.find_prev"),
+        ] {
+            km.push_parsed(key, command, Some("sql"))
+                .expect("SQL key table must parse");
+        }
         km
     }
 

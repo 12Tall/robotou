@@ -19,6 +19,8 @@ mod agent_tests;
 #[cfg(test)]
 mod lsp_tests;
 #[cfg(test)]
+mod sql_tests;
+#[cfg(test)]
 mod tests;
 
 use anyhow::{bail, Result};

@@ -1,0 +1,18 @@
+---
+source: crates/robotou/src/panes/sql/tests.rs
+expression: screen(&mut p)
+---
+SQL [READ ONLY] connected | no database
+1 rows shown; 0 changes; 0.0 ms
+ 1 SELECT NULL, '', '你 好 ';
+
+
+
+
+
+
+
+
+Results [focused] | F6: query | arrows: rows/columns | Enter: inspect table
+null_value              empty_text              greeting
+NULL                    ""                      "你 好 "

@@ -1,0 +1,509 @@
+//! SQL workspace: the existing editor owns the draft; the SQLite worker owns the connection.
+
+mod draw;
+#[cfg(test)]
+mod tests;
+
+use std::path::PathBuf;
+
+use anyhow::{bail, Context, Result};
+use ratatui::{
+    buffer::Buffer,
+    crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind},
+    layout::Rect,
+};
+use robotou_core::{CommandSpec, Ctx, Handled, MenuItem, Pane, PaneKind};
+use robotou_editor::EditorPane;
+use robotou_sql::{Cell, Event, OpenMode, QueryResult, Worker};
+use serde_json::{json, Value};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResultKind {
+    Query,
+    Tables,
+    Columns,
+}
+
+pub struct SqlPane {
+    editor: EditorPane,
+    path: Option<PathBuf>,
+    worker: Option<Worker>,
+    opening: bool,
+    connected: bool,
+    mode: OpenMode,
+    confirm_write: bool,
+    result: Option<QueryResult>,
+    result_kind: ResultKind,
+    results_focus: bool,
+    selected: usize,
+    top: usize,
+    left: usize,
+    message: String,
+    editor_area: Rect,
+    result_area: Rect,
+}
+
+impl SqlPane {
+    pub fn from_state(state: &Value) -> Self {
+        let path = state.get("path").and_then(Value::as_str).map(PathBuf::from);
+        Self {
+            editor: EditorPane::draft(
+                "SQL draft",
+                state.get("draft").and_then(Value::as_str).unwrap_or(""),
+            ),
+            message: if path.is_some() {
+                "Restored draft; disconnected. /sql-connect to open read-only."
+            } else {
+                "Use /sql-connect <path> or /sql-create <new-path>."
+            }
+            .into(),
+            path,
+            worker: None,
+            opening: false,
+            connected: false,
+            mode: OpenMode::ReadOnly,
+            confirm_write: false,
+            result: None,
+            result_kind: ResultKind::Query,
+            results_focus: false,
+            selected: 0,
+            top: 0,
+            left: 0,
+            editor_area: Rect::default(),
+            result_area: Rect::default(),
+        }
+    }
+
+    fn busy(&self) -> bool {
+        self.opening || self.worker.as_ref().is_some_and(Worker::is_busy)
+    }
+
+    fn connect(&mut self, path: PathBuf, mode: OpenMode, create: bool) -> Result<()> {
+        if self.busy() {
+            bail!("cancel or disconnect the active operation first");
+        }
+        let path = if path.is_absolute() {
+            path
+        } else {
+            std::env::current_dir()?.join(path)
+        };
+        let worker = if create {
+            Worker::create(path.clone())?
+        } else {
+            Worker::open(path.clone(), mode)?
+        };
+        self.worker = Some(worker);
+        self.path = Some(path);
+        self.mode = mode;
+        self.connected = false;
+        self.opening = true;
+        self.confirm_write = false;
+        self.result = None;
+        self.message = "Opening database...".into();
+        Ok(())
+    }
+
+    fn disconnect(&mut self) {
+        // Worker::drop requests cancellation and detaches: never join the UI thread.
+        self.worker = None;
+        self.connected = false;
+        self.opening = false;
+        self.mode = OpenMode::ReadOnly;
+        self.confirm_write = false;
+        self.result = None;
+        self.message = "Disconnected; draft preserved. /sql-connect to reconnect read-only.".into();
+    }
+
+    fn execute_sql(&mut self, sql: String, kind: ResultKind) -> Result<()> {
+        if self.confirm_write {
+            bail!("confirm or reject writable mode first");
+        }
+        if sql.trim().is_empty() {
+            bail!("enter a SQL statement");
+        }
+        self.worker
+            .as_mut()
+            .context("connect a database first")?
+            .execute(sql)?;
+        self.result = None;
+        self.result_kind = kind;
+        self.selected = 0;
+        self.top = 0;
+        self.left = 0;
+        self.message = "Running... Esc cancels; cancellation is not undo.".into();
+        Ok(())
+    }
+
+    fn execute_draft(&mut self) -> Result<()> {
+        let text = self.editor.selection_text().unwrap_or_else(|| self.draft());
+        self.execute_sql(text, ResultKind::Query)
+    }
+
+    fn draft(&self) -> String {
+        self.editor
+            .active_buffer()
+            .map(|b| b.rope.to_string())
+            .unwrap_or_default()
+    }
+
+    fn tables(&mut self) -> Result<()> {
+        self.execute_sql("SELECT name, type FROM sqlite_schema WHERE type IN ('table','view') AND name NOT GLOB 'sqlite_*' ORDER BY name".into(), ResultKind::Tables)
+    }
+
+    fn columns(&mut self, name: &str) -> Result<()> {
+        if name.is_empty() {
+            bail!("usage: /sql-columns <table>");
+        }
+        self.execute_sql(
+            format!(
+                "SELECT cid, name, type, \"notnull\", dflt_value, pk FROM pragma_table_info('{}')",
+                name.replace('\'', "''")
+            ),
+            ResultKind::Columns,
+        )
+    }
+
+    fn report(&mut self, result: Result<()>, ctx: &mut Ctx) {
+        if let Err(err) = result {
+            self.message = format!("Error: {err:#}");
+            ctx.notify(self.message.clone());
+        }
+    }
+
+    fn command(&mut self, id: &str, args: &[String]) -> Result<()> {
+        if !args.is_empty() && !matches!(id, "sql.connect" | "sql.create" | "sql.columns") {
+            bail!("this SQL command does not accept arguments; edit/select SQL in the draft");
+        }
+        match id {
+            "sql.connect" | "sql.create" => {
+                let path = if args.is_empty() && id == "sql.connect" {
+                    self.path.clone().context("usage: /sql-connect <path>")?
+                } else {
+                    if args.is_empty() {
+                        bail!("usage: /sql-create <new-path>");
+                    }
+                    PathBuf::from(args.join(" "))
+                };
+                self.connect(path, OpenMode::ReadOnly, id == "sql.create")
+            }
+            "sql.disconnect" => {
+                self.disconnect();
+                Ok(())
+            }
+            "sql.writable" => {
+                if self.busy() {
+                    bail!("wait for the operation to finish first");
+                }
+                if !self.connected {
+                    bail!("connect a database first");
+                }
+                self.confirm_write = true;
+                self.message = "WARNING: writable mode permits permanent database changes. Enter confirms; Esc rejects.".into();
+                Ok(())
+            }
+            "sql.readonly" => self.connect(
+                self.path.clone().context("connect a database first")?,
+                OpenMode::ReadOnly,
+                false,
+            ),
+            "sql.execute" => self.execute_draft(),
+            "sql.cancel" => {
+                if self.opening {
+                    self.disconnect();
+                } else if let Some(worker) = &self.worker {
+                    worker.cancel();
+                    self.message =
+                        "Cancellation requested (completed writes are not undone).".into();
+                }
+                Ok(())
+            }
+            "sql.tables" => self.tables(),
+            "sql.columns" => self.columns(&args.join(" ")),
+            "sql.focus" => {
+                self.results_focus = !self.results_focus;
+                Ok(())
+            }
+            _ => bail!("unknown SQL command: {id}"),
+        }
+    }
+
+    fn move_result(&mut self, step: isize) {
+        let max = self
+            .result
+            .as_ref()
+            .map_or(0, |r| r.rows.len().saturating_sub(1));
+        self.selected = self.selected.saturating_add_signed(step).min(max);
+    }
+}
+
+pub fn commands() -> Vec<CommandSpec> {
+    [
+        (
+            "sql.connect",
+            "SQL: connect existing file (read-only)",
+            "sql-connect",
+        ),
+        ("sql.create", "SQL: create new database", "sql-create"),
+        (
+            "sql.disconnect",
+            "SQL: disconnect / cancel",
+            "sql-disconnect",
+        ),
+        (
+            "sql.writable",
+            "SQL: enable writes (confirmation required)",
+            "sql-writable",
+        ),
+        ("sql.readonly", "SQL: reconnect read-only", "sql-readonly"),
+        ("sql.execute", "SQL: run selection or draft", "sql-run"),
+        ("sql.cancel", "SQL: cancel operation", "sql-cancel"),
+        ("sql.tables", "SQL: refresh tables and views", "sql-tables"),
+        ("sql.columns", "SQL: inspect table columns", "sql-columns"),
+        (
+            "sql.focus",
+            "SQL: switch query / results focus",
+            "sql-focus",
+        ),
+    ]
+    .into_iter()
+    .map(|(id, title, slash)| CommandSpec::new(id, title).slash(slash))
+    .collect()
+}
+
+impl Pane for SqlPane {
+    fn kind(&self) -> PaneKind {
+        PaneKind::Sql
+    }
+    fn title(&self) -> String {
+        "sql".into()
+    }
+    fn render(&mut self, area: Rect, buf: &mut Buffer, focused: bool) {
+        self.draw(area, buf, focused);
+    }
+    fn commands(&self) -> Vec<CommandSpec> {
+        commands()
+    }
+    fn hints(&self) -> Vec<(String, String)> {
+        [
+            ("Ctrl+Enter", "run"),
+            ("F6", "query/results"),
+            ("Esc", "cancel/menu"),
+            ("Ctrl+S", "save session"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.into(), v.into()))
+        .collect()
+    }
+    fn menu(&self) -> Vec<MenuItem> {
+        [
+            ("r", "run query", "sql.execute"),
+            ("b", "tables", "sql.tables"),
+            ("c", "connect", "sql.prompt_connect"),
+            ("d", "disconnect", "sql.disconnect"),
+        ]
+        .into_iter()
+        .map(|(key, label, command)| MenuItem {
+            key: key.into(),
+            label: label.into(),
+            command: command.into(),
+        })
+        .collect()
+    }
+    fn save_state(&self) -> Value {
+        json!({"path": self.path, "draft": self.draft()})
+    }
+    fn selection_text(&self) -> Option<String> {
+        self.editor.selection_text()
+    }
+    fn status(&self) -> Option<String> {
+        Some(self.message.clone())
+    }
+    fn wants_esc(&self) -> bool {
+        self.confirm_write || self.busy() || (!self.results_focus && self.editor.wants_esc())
+    }
+
+    fn run_command(&mut self, id: &str, args: &[String], ctx: &mut Ctx) -> bool {
+        if id == "sql.prompt_connect" {
+            ctx.run("cmdline.prefill", vec!["/sql-connect ".into()]);
+            return true;
+        }
+        if commands().iter().any(|c| c.id.as_str() == id) {
+            let result = self.command(id, args);
+            self.report(result, ctx);
+            return true;
+        }
+        if id == "editor.save" {
+            ctx.run("session.save", vec![]);
+            return true;
+        }
+        if matches!(
+            id,
+            "editor.insert_text"
+                | "editor.find"
+                | "editor.replace"
+                | "editor.goto_line"
+                | "editor.find_next"
+                | "editor.find_prev"
+                | "editor.undo"
+                | "editor.redo"
+                | "editor.duplicate_line"
+        ) {
+            if !self.confirm_write {
+                self.results_focus = false;
+                return self.editor.run_command(id, args, ctx);
+            }
+            return true;
+        }
+        false
+    }
+
+    fn handle_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
+        if self.confirm_write {
+            match key.code {
+                KeyCode::Enter => {
+                    let result = self.connect(
+                        self.path.clone().expect("confirmation has a path"),
+                        OpenMode::ReadWrite,
+                        false,
+                    );
+                    self.report(result, ctx);
+                }
+                KeyCode::Esc => {
+                    self.confirm_write = false;
+                    self.message = "Writable mode rejected.".into();
+                }
+                _ => {}
+            }
+            return Handled::Yes;
+        }
+        if key.code == KeyCode::Esc && self.busy() {
+            let result = self.command("sql.cancel", &[]);
+            self.report(result, ctx);
+            return Handled::Yes;
+        }
+        if key.code == KeyCode::Enter && key.modifiers.contains(KeyModifiers::CONTROL) {
+            let result = self.execute_draft();
+            self.report(result, ctx);
+            return Handled::Yes;
+        }
+        if key.code == KeyCode::F(6) {
+            self.results_focus = !self.results_focus;
+            return Handled::Yes;
+        }
+        if key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            ctx.run("session.save", vec![]);
+            return Handled::Yes;
+        }
+        if !self.results_focus {
+            // The generic editor uses // comments, which are not SQL comments.
+            if matches!(key.code, KeyCode::Char('/' | '_'))
+                && key.modifiers.contains(KeyModifiers::CONTROL)
+            {
+                ctx.notify("SQL comments use -- or /* ... */");
+                return Handled::Yes;
+            }
+            return self.editor.handle_key(key, ctx);
+        }
+        let page = self.result_area.height.saturating_sub(2).max(1) as isize;
+        match key.code {
+            KeyCode::Up => self.move_result(-1),
+            KeyCode::Down => self.move_result(1),
+            KeyCode::PageUp => self.move_result(-page),
+            KeyCode::PageDown => self.move_result(page),
+            KeyCode::Home => self.selected = 0,
+            KeyCode::End => self.move_result(isize::MAX),
+            KeyCode::Left => self.left = self.left.saturating_sub(1),
+            KeyCode::Right => {
+                self.left = (self.left + 1).min(
+                    self.result
+                        .as_ref()
+                        .map_or(0, |r| r.columns.len().saturating_sub(1)),
+                )
+            }
+            KeyCode::Enter if self.result_kind == ResultKind::Tables => {
+                let name = self
+                    .result
+                    .as_ref()
+                    .and_then(|r| r.rows.get(self.selected))
+                    .and_then(|r| r.first())
+                    .and_then(|c| match c {
+                        Cell::Text {
+                            text,
+                            truncated: false,
+                        } => Some(text.clone()),
+                        _ => None,
+                    });
+                if let Some(name) = name {
+                    let result = self.columns(&name);
+                    self.report(result, ctx);
+                }
+            }
+            _ => return Handled::No,
+        }
+        Handled::Yes
+    }
+
+    fn handle_mouse(&mut self, mut ev: MouseEvent, ctx: &mut Ctx) -> Handled {
+        if self.confirm_write {
+            return Handled::Yes;
+        }
+        if self.editor_area.contains((ev.column, ev.row).into()) {
+            self.results_focus = false;
+            ev.column -= self.editor_area.x;
+            ev.row -= self.editor_area.y;
+            return self.editor.handle_mouse(ev, ctx);
+        }
+        if self.result_area.contains((ev.column, ev.row).into()) {
+            self.results_focus = true;
+            match ev.kind {
+                MouseEventKind::ScrollDown => self.move_result(3),
+                MouseEventKind::ScrollUp => self.move_result(-3),
+                MouseEventKind::Down(MouseButton::Left) if ev.row >= self.result_area.y + 2 => {
+                    let row = self.top + (ev.row - self.result_area.y - 2) as usize;
+                    self.selected = row.min(
+                        self.result
+                            .as_ref()
+                            .map_or(0, |r| r.rows.len().saturating_sub(1)),
+                    );
+                }
+                _ => {}
+            }
+            return Handled::Yes;
+        }
+        Handled::No
+    }
+
+    fn tick(&mut self) -> bool {
+        let mut changed = self.editor.tick();
+        while let Some(event) = self.worker.as_mut().and_then(Worker::poll) {
+            changed = true;
+            match event {
+                Event::Opened(result) => {
+                    self.opening = false;
+                    self.connected = result.is_ok();
+                    self.message = match result {
+                        Ok(()) => {
+                            "Connected. Ctrl+Enter runs SQL; /sql-tables browses schema.".into()
+                        }
+                        Err(err) => format!("Error opening database: {err}"),
+                    };
+                }
+                Event::Finished(result) => match result {
+                    Ok(result) => {
+                        self.message = format!(
+                            "{} rows shown{}; {} changes; {:.1} ms",
+                            result.rows.len(),
+                            if result.truncated { " (TRUNCATED)" } else { "" },
+                            result.affected_rows,
+                            result.elapsed.as_secs_f64() * 1000.0
+                        );
+                        self.result = Some(result);
+                        self.results_focus = true;
+                    }
+                    Err(err) => self.message = format!("Query failed: {err}"),
+                },
+            }
+        }
+        changed
+    }
+}

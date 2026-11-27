@@ -36,6 +36,8 @@ pub enum PaneKind {
     Usages,
     /// Text-mode web browser with page tabs.
     Browser,
+    /// SQLite connection, query draft and results.
+    Sql,
     /// Stand-in pane with a label.
     Placeholder(String),
 }
@@ -52,6 +54,7 @@ impl PaneKind {
             PaneKind::Problems => "problems",
             PaneKind::Usages => "usages",
             PaneKind::Browser => "browser",
+            PaneKind::Sql => "sql",
             PaneKind::Placeholder(name) => name,
         }
     }

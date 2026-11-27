@@ -1,0 +1,182 @@
+use ratatui::{
+    buffer::Buffer,
+    layout::Rect,
+    style::{Color, Modifier, Style},
+    text::Line,
+    widgets::{Paragraph, Widget, Wrap},
+};
+use robotou_core::Pane;
+use robotou_sql::{Cell, OpenMode};
+
+use super::SqlPane;
+
+fn display_cell(cell: &Cell) -> String {
+    match cell {
+        Cell::Null => "NULL".into(),
+        Cell::Integer(n) => n.to_string(),
+        Cell::Real(n) => n.to_string(),
+        Cell::Text { text, truncated } => {
+            // Quote strings to distinguish literal "NULL", empty strings and real NULL.
+            let text: String = text
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect();
+            format!("\"{text}\"{}", if *truncated { "…" } else { "" })
+        }
+        Cell::Blob { bytes } => format!("[BLOB: {bytes} bytes]"),
+    }
+}
+
+impl SqlPane {
+    pub(super) fn draw(&mut self, area: Rect, buf: &mut Buffer, focused: bool) {
+        let mode = if self.mode == OpenMode::ReadOnly {
+            "READ ONLY"
+        } else {
+            "WRITABLE!"
+        };
+        let state = if self.opening {
+            "opening"
+        } else if self.connected {
+            "connected"
+        } else {
+            "disconnected"
+        };
+        let path = self
+            .path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "no database".into());
+        let header = Style::default().fg(if self.mode == OpenMode::ReadOnly {
+            Color::Cyan
+        } else {
+            Color::Yellow
+        });
+        Paragraph::new(format!("SQL [{mode}] {state} | {path}"))
+            .style(header)
+            .render(
+                Rect::new(area.x, area.y, area.width, area.height.min(1)),
+                buf,
+            );
+        if self.confirm_write {
+            Paragraph::new(vec![
+                Line::raw("Enable writable mode?"),
+                Line::raw("SQL may permanently change or delete data. Cancellation is not undo."),
+                Line::raw("Enter: reconnect writable    Esc: reject"),
+            ])
+            .style(Style::default().fg(Color::Yellow))
+            .wrap(Wrap { trim: false })
+            .render(
+                Rect::new(
+                    area.x,
+                    area.y.saturating_add(1),
+                    area.width,
+                    area.height.saturating_sub(1),
+                ),
+                buf,
+            );
+            self.editor_area = Rect::default();
+            self.result_area = Rect::default();
+            return;
+        }
+        Paragraph::new(self.message.as_str()).render(
+            Rect::new(
+                area.x,
+                area.y.saturating_add(1),
+                area.width,
+                area.height.saturating_sub(1).min(1),
+            ),
+            buf,
+        );
+        let content_height = area.height.saturating_sub(2);
+        let editor_height = content_height / 2;
+        self.editor_area = Rect::new(0, 2, area.width, editor_height);
+        self.result_area = Rect::new(
+            0,
+            2 + editor_height,
+            area.width,
+            content_height - editor_height,
+        );
+        self.editor.render(
+            Rect::new(area.x, area.y.saturating_add(2), area.width, editor_height),
+            buf,
+            focused && !self.results_focus,
+        );
+        let results = Rect::new(
+            area.x,
+            area.y.saturating_add(self.result_area.y),
+            self.result_area.width,
+            self.result_area.height,
+        );
+        if results.height == 0 {
+            return;
+        }
+        let label = if self.results_focus {
+            "Results [focused] | F6: query | arrows: rows/columns | Enter: inspect table"
+        } else {
+            "Results | F6: focus results"
+        };
+        Paragraph::new(label)
+            .style(Style::default().fg(Color::Cyan))
+            .render(Rect::new(results.x, results.y, results.width, 1), buf);
+        let Some(result) = &self.result else {
+            Paragraph::new(
+                "No results. /sql-tables lists tables; Ctrl+Enter runs selection or draft.",
+            )
+            .wrap(Wrap { trim: false })
+            .render(
+                Rect::new(
+                    results.x,
+                    results.y.saturating_add(1),
+                    results.width,
+                    results.height.saturating_sub(1),
+                ),
+                buf,
+            );
+            return;
+        };
+        if results.height < 2 {
+            return;
+        }
+        let visible_rows = results.height.saturating_sub(2) as usize;
+        if self.selected < self.top {
+            self.top = self.selected;
+        }
+        if visible_rows > 0 && self.selected >= self.top + visible_rows {
+            self.top = self.selected + 1 - visible_rows;
+        }
+        let width = results.width.clamp(1, 24);
+        let visible_cols = (results.width / width).max(1) as usize;
+        for (slot, column) in (self.left..result.columns.len())
+            .take(visible_cols)
+            .enumerate()
+        {
+            let x = results.x.saturating_add(slot as u16 * width);
+            let cell_width = width
+                .saturating_sub(1)
+                .max(1)
+                .min(results.right().saturating_sub(x));
+            Paragraph::new(result.columns[column].as_str())
+                .style(Style::default().add_modifier(Modifier::BOLD))
+                .render(Rect::new(x, results.y + 1, cell_width, 1), buf);
+            for (offset, row) in result
+                .rows
+                .iter()
+                .skip(self.top)
+                .take(visible_rows)
+                .enumerate()
+            {
+                let style = if focused && self.results_focus && self.top + offset == self.selected {
+                    Style::default().bg(Color::DarkGray)
+                } else {
+                    Style::default()
+                };
+                Paragraph::new(display_cell(&row[column]))
+                    .style(style)
+                    .render(
+                        Rect::new(x, results.y + 2 + offset as u16, cell_width, 1),
+                        buf,
+                    );
+            }
+        }
+    }
+}

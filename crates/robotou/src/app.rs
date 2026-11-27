@@ -304,7 +304,11 @@ impl App {
                     terminal: false,
                     agent: false,
                 };
-                let kind = PaneKind::Placeholder(tab.name.clone());
+                let kind = if tab.name == "sql" {
+                    PaneKind::Sql
+                } else {
+                    PaneKind::Placeholder(tab.name.clone())
+                };
                 panes.insert(id, make_pane(&kind, &Value::Null));
             }
         }
@@ -614,7 +618,7 @@ impl App {
         let mut ctx = Ctx::new();
         if let Some(pane) = self.panes.get_mut(&id) {
             let command = match pane.kind() {
-                PaneKind::Editor => "editor.insert_text",
+                PaneKind::Editor | PaneKind::Sql => "editor.insert_text",
                 PaneKind::Terminal => "term.paste",
                 PaneKind::Agent => "agent.paste",
                 _ => return,
@@ -847,6 +851,45 @@ impl App {
         false
     }
 
+    /// SQL commands always target a SQL pane in the SQL workspace, even from another tab.
+    fn run_sql_command(&mut self, id: &str, args: Vec<String>) -> anyhow::Result<()> {
+        if !self.ws.select_tab_named("sql") {
+            bail!("there is no SQL tab");
+        }
+        self.after_tab_change();
+        let ids = self.ws.active_tab().layout.pane_ids();
+        let pane_id = ids.iter().copied().find(|id| {
+            self.panes
+                .get(id)
+                .is_some_and(|p| p.kind() == PaneKind::Sql)
+        });
+        let pane_id = if let Some(id) = pane_id {
+            id
+        } else {
+            // Do not replace a user's editor or discard its draft when recreating the SQL pane.
+            let target = self.ws.active_tab().focus;
+            let new_id = self.ws.alloc_pane_id();
+            self.ws
+                .active_tab_mut()
+                .layout
+                .split(target, SplitDir::Right, new_id);
+            self.panes
+                .insert(new_id, make_pane(&PaneKind::Sql, &Value::Null));
+            new_id
+        };
+        self.focus_pane(pane_id);
+        let mut ctx = Ctx::new();
+        let handled = self
+            .panes
+            .get_mut(&pane_id)
+            .is_some_and(|p| p.run_command(id, &args, &mut ctx));
+        self.process_requests(ctx.take_requests());
+        if !handled {
+            bail!("unknown command: {id}");
+        }
+        Ok(())
+    }
+
     /// The browser pane of the web tab, created (and configured from `[browser]`) when the tab
     /// does not have one yet.
     pub(crate) fn browser_pane_id(&mut self) -> PaneId {
@@ -1012,6 +1055,7 @@ impl App {
             id if id.starts_with("git.") => self.run_git_command(id, args)?,
             id if id.starts_with("agent.") => self.run_agent_command(id, args)?,
             id if id.starts_with("browser.") => self.run_browser_command(id, args)?,
+            id if id.starts_with("sql.") => self.run_sql_command(id, args)?,
             "goto.file" => self.open_goto(),
             "palette.open" => self.mode = Mode::Palette(PaletteState::default()),
             "cmdline.open" => self.mode = Mode::CmdLine(CmdLineState::default()),
@@ -1373,7 +1417,7 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("lsp.format", "Format document").slash("format"),
         CommandSpec::new("lsp.code_action", "Code actions"),
     ];
-    for spec in specs {
+    for spec in specs.into_iter().chain(crate::panes::sql::commands()) {
         r.register(spec);
     }
     r

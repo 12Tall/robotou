@@ -12,7 +12,7 @@ use crate::EditorPane;
 impl EditorPane {
     /// Rows above the text that belong to the strip: one while a buffer is open.
     pub(crate) fn strip_rows(&self) -> u16 {
-        u16::from(!self.buffers.is_empty())
+        u16::from(!self.embedded && !self.buffers.is_empty())
     }
 
     /// Rows above the text: the strip, then the find, replace and go-to bars.

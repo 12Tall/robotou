@@ -63,6 +63,8 @@ fn cursor_position(buf: &Buffer) -> String {
 
 /// The editor pane: a list of open buffers, one of them active.
 pub struct EditorPane {
+    /// An embedding pane owns a single draft, so no file-tab controls are shown.
+    embedded: bool,
     buffers: Vec<Buffer>,
     active: usize,
     clipboard: Clipboard,
@@ -119,6 +121,7 @@ impl EditorPane {
     fn with_clipboard(clipboard: Clipboard) -> Self {
         let (mark_tx, mark_rx) = channel();
         EditorPane {
+            embedded: false,
             buffers: Vec::new(),
             active: 0,
             clipboard,
@@ -173,6 +176,17 @@ impl EditorPane {
         self.insert_after_active(buf);
         self.close_armed = None;
         self.read_only_warned = false;
+    }
+
+    /// A writable, pathless draft owned and persisted by an embedding pane (for example SQL).
+    /// This does not open files, start language servers or create an undo entry.
+    pub fn draft(title: &str, text: &str) -> Self {
+        let mut pane = Self::new();
+        pane.embedded = true;
+        let mut buffer = Buffer::from_text(None, text);
+        buffer.title = Some(title.to_owned());
+        pane.insert_after_active(buffer);
+        pane
     }
 
     /// True when the active buffer is read-only.
