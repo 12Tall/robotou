@@ -61,8 +61,7 @@ pub fn start(session_name: &str, fresh: bool) -> App {
 
 /// The text of `config.toml` in the config directory, or an empty text when there is none.
 fn user_config_text() -> String {
-    directories::ProjectDirs::from("", "", "robotou")
-        .map(|dirs| dirs.config_dir().join("config.toml"))
+    robotou_core::config::config_path()
         .filter(|path| path.exists())
         .and_then(|path| fs::read_to_string(path).ok())
         .unwrap_or_default()
@@ -71,8 +70,7 @@ fn user_config_text() -> String {
 /// The language-server table: the defaults with the `[lsp.*]` tables of `config.toml` in the
 /// config directory applied. A file that does not parse is ignored with a notice.
 fn user_lsp_config() -> (LspConfig, Option<String>) {
-    let path = directories::ProjectDirs::from("", "", "robotou")
-        .map(|dirs| dirs.config_dir().join("config.toml"));
+    let path = robotou_core::config::config_path();
     let Some(path) = path.filter(|p| p.exists()) else {
         return (LspConfig::defaults(), None);
     };

@@ -1,0 +1,28 @@
+---
+source: crates/robotou/src/panes/settings/tests.rs
+expression: screen(&mut p)
+---
+Settings: config.toml * unsaved | RESTART REQUIRED — active settings unchanged
+<CONFIG>/config.toml
+Operation failed — Esc: return
+
+[agent] max_tool_rounds must be a whole number from 1 to 100
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+Settings operation failed. Review the details; Esc returns to editing.

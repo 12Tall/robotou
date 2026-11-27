@@ -1,0 +1,28 @@
+---
+source: crates/robotou/src/panes/settings/tests.rs
+expression: screen(&mut p)
+---
+Settings: config.toml * unsaved | no live reload
+<CONFIG>/config.toml
+Unsaved settings draft
+
+s: validate and save
+d: discard draft changes
+Esc: cancel
+
+For workspace navigation/quit, repeat the command after resolving this prompt.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+New file: Ctrl+S validates and creates it.

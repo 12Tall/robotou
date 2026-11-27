@@ -58,7 +58,11 @@ pub fn search_url(template: &str, query: &str) -> Result<Url, String> {
     } else {
         format!("{template}{encoded}")
     };
-    Url::parse(&text).map_err(|e| format!("bad search_url: {e}"))
+    let url = Url::parse(&text).map_err(|e| format!("bad search_url: {e}"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("search_url must use http or https".into());
+    }
+    Ok(url)
 }
 
 /// The form a search box needs: the action (the template without its query) and the name of the

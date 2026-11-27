@@ -26,15 +26,15 @@ use crate::chat::{
     merged_for_request, trim_history, CardState, Chat, ChatState, Event, LogEntry, ViewItem,
     DEFAULT_MAX_TOOL_ROUNDS, SAVED_VIEW,
 };
-use crate::provider::{build, configured, presets, Provider, ProviderConfig};
+use crate::config::AgentSettings;
+use crate::provider::{build, presets, Provider, ProviderConfig};
 use crate::tools;
 use crate::types::{ChatRequest, Message, StreamEvent, DEFAULT_MAX_TOKENS};
 
 /// Builds the provider for a configured provider. The default looks keys up in the environment.
 pub type Factory = Box<dyn Fn(&ProviderConfig) -> anyhow::Result<Box<dyn Provider>>>;
 
-/// The effort levels `/effort` accepts.
-pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+pub use crate::config::{validate_effort, EFFORTS};
 
 /// Lines scrolled by one wheel notch.
 const WHEEL_LINES: usize = 3;
@@ -186,35 +186,11 @@ impl AgentPane {
     /// config file text, and sets the project root. Keys are checked again afterwards. On error
     /// nothing changes.
     pub fn configure(&mut self, config_toml: &str, root: &Path) -> Result<(), String> {
-        let providers = configured(config_toml).map_err(|e| format!("config.toml ignored: {e}"))?;
-        let table: toml::Value =
-            toml::from_str(config_toml).map_err(|e| format!("config.toml ignored: {e}"))?;
-        let agent = table.get("agent").and_then(toml::Value::as_table);
-        let text = |key: &str, default: &str| {
-            agent
-                .and_then(|a| a.get(key))
-                .and_then(toml::Value::as_str)
-                .unwrap_or(default)
-                .to_string()
-        };
-        let provider = text("provider", "claude");
-        let effort = text("effort", "medium");
-        if !providers.iter().any(|p| p.name == provider) {
-            return Err(format!("[agent] provider '{provider}' is not configured"));
-        }
-        validate_effort(&effort)?;
-        let max_tool_rounds = match agent.and_then(|a| a.get("max_tool_rounds")) {
-            None => DEFAULT_MAX_TOOL_ROUNDS,
-            Some(value) => value
-                .as_integer()
-                .filter(|n| (1..=100).contains(n))
-                .map(|n| n as u32)
-                .ok_or("[agent] max_tool_rounds must be a whole number from 1 to 100")?,
-        };
+        let (settings, providers) = AgentSettings::from_toml(config_toml)?;
         self.providers = providers;
-        self.default_provider = provider;
-        self.default_effort = Some(effort);
-        self.max_tool_rounds = max_tool_rounds;
+        self.default_provider = settings.provider;
+        self.default_effort = Some(settings.effort);
+        self.max_tool_rounds = settings.max_tool_rounds;
         self.root = root.to_path_buf();
         self.refresh_keys();
         Ok(())
@@ -1183,15 +1159,6 @@ fn default_factory() -> Factory {
 /// The project root when none is known: the working directory.
 fn default_root() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
-}
-
-/// Checks an effort level against [`EFFORTS`].
-pub fn validate_effort(level: &str) -> Result<(), String> {
-    if EFFORTS.contains(&level) {
-        Ok(())
-    } else {
-        Err(format!("effort must be one of {}", EFFORTS.join(", ")))
-    }
 }
 
 fn char_len(text: &str) -> usize {

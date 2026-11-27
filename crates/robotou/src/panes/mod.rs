@@ -4,6 +4,7 @@
 mod list;
 pub mod placeholder;
 mod problems;
+pub(crate) mod settings;
 pub(crate) mod sql;
 mod usages;
 
@@ -30,6 +31,10 @@ pub fn make_pane(kind: &PaneKind, state: &Value) -> Box<dyn robotou_core::Pane> 
         PaneKind::Agent => return Box::new(AgentPane::from_state(state)),
         PaneKind::Browser => return Box::new(BrowserPane::from_state(state)),
         PaneKind::Sql => return Box::new(sql::SqlPane::from_state(state)),
+        PaneKind::Settings => return Box::new(settings::SettingsPane::new()),
+        PaneKind::Placeholder(name) if name == "settings" => {
+            return Box::new(settings::SettingsPane::new());
+        }
         // Upgrade sessions saved before the SQL workspace existed.
         PaneKind::Placeholder(name) if name == "sql" => {
             return Box::new(sql::SqlPane::from_state(state));

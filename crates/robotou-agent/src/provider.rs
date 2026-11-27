@@ -188,6 +188,23 @@ pub fn configured(config_toml: &str) -> Result<Vec<ProviderConfig>> {
             cfg.fallbacks = fallbacks;
         }
     }
+    for cfg in &list {
+        let url = url::Url::parse(&cfg.base_url).map_err(|_| {
+            anyhow::anyhow!(
+                "[providers.{}] base_url must be an absolute HTTP(S) URL",
+                cfg.name
+            )
+        })?;
+        if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+            anyhow::bail!(
+                "[providers.{}] base_url must be an absolute HTTP(S) URL",
+                cfg.name
+            );
+        }
+        if cfg.model.trim().is_empty() {
+            anyhow::bail!("[providers.{}] model must not be empty", cfg.name);
+        }
+    }
     Ok(list)
 }
 

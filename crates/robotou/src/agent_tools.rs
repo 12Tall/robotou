@@ -563,9 +563,8 @@ fn str_arg<'a>(input: &'a Value, key: &str) -> Result<&'a str, String> {
 /// Whether the agent shows the pages it reads in a browser tab: `[agent] show_pages`, on by
 /// default.
 pub fn show_pages_from_config(config_toml: &str) -> bool {
-    toml::from_str::<toml::Value>(config_toml)
-        .ok()
-        .and_then(|table| table.get("agent")?.get("show_pages")?.as_bool())
+    robotou_agent::config::AgentSettings::from_toml(config_toml)
+        .map(|(settings, _)| settings.show_pages)
         .unwrap_or(true)
 }
 
@@ -950,6 +949,9 @@ impl App {
     /// Shows the code tab with an editor focused: the editor that had focus last, or a new split.
     /// Returns that editor.
     pub(crate) fn reveal_editor(&mut self) -> Result<PaneId, String> {
+        if !self.allow_leave_focused() {
+            return Err("resolve the unsaved settings draft before opening the editor".into());
+        }
         if !self.ws.select_tab_named("code") {
             return Err("no code tab to show the file in".to_string());
         }

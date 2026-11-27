@@ -1,8 +1,8 @@
 # Milestone 6: SQL v1 and settings v1
 
-Status: **SQL engine and workspace implemented; settings UI not implemented**. SQL has automated
-coverage and Linux real-PTY scripted smoke coverage; Windows CI is pending. Human visual terminal
-acceptance remains outstanding. M6 as a whole is not complete.
+Status: **SQL merged and CI validated; Settings implemented locally**. Both have local automated
+and Linux real-PTY scripted smoke coverage. Settings CI and human visual terminal acceptance
+remain outstanding. M6 as a whole is not fully accepted.
 
 ## Confirmed scope
 
@@ -79,7 +79,8 @@ Use temporary SQLite databases; no network or developer-specific files.
       during a long query, cancellation, session save/restore and read-only reconnect.
 - [x] A process-isolated regression rejects 2,000 and 20,000 statements without stack overflow or writes,
       then runs another query. The original 2,000-statement crash was also rechecked through the real TUI.
-- [ ] Linux and Windows CI pass for the submitted revision.
+- [x] SQL Linux and Windows CI passed for merged commit `3cde3a9`
+      ([run](https://github.com/12Tall/robotou/actions/runs/45969242185)).
 - [ ] Human visual/interactive terminal acceptance on Linux and Windows.
 
 ## Settings v1 scope
@@ -90,24 +91,43 @@ builder, themes editor and live reload are out of scope.
 
 ### Acceptance checklist
 
-- [ ] The settings tab shows the resolved configuration paths and offers editing/creation for both files.
-- [ ] Edits remain drafts until explicit save; leaving or closing a dirty settings buffer prompts the user.
-- [ ] Save validates TOML and the existing LSP, Agent/provider, browser or keymap semantics as applicable.
-- [ ] Validation failures identify the problem and leave the previous on-disk file unchanged.
-- [ ] Saving preserves unrelated configuration sections and avoids partial/truncated writes on failure.
-- [ ] External changes are detected before overwrite and require an explicit resolution.
-- [ ] Saved configuration is labelled “restart required”; active runtime values are not misrepresented.
-- [ ] Credential fields document environment-variable names only; environment secret values are never
-      displayed, copied into saved config, or written to logs by the settings UI.
-- [ ] Help includes defaults, a minimal local-provider example and the supported language-server commands.
+- [x] The settings tab shows the resolved configuration paths and offers editing/creation for both files.
+- [x] Edits remain drafts until explicit save; leaving or closing a dirty settings buffer prompts the user.
+- [x] Save validates TOML and the shared LSP, Agent/provider, browser or keymap semantics as applicable.
+- [x] Validation failures identify the problem and leave the previous on-disk file unchanged.
+- [x] Saving preserves unrelated configuration sections and avoids partial/truncated writes on failure.
+- [x] External changes are detected before overwrite and require an explicit reload/discard resolution.
+- [x] Saved configuration is labelled “restart required”; active runtime values are not misrepresented.
+- [x] Credential fields document environment-variable names only; environment secret values are never
+      fetched, copied into saved config, or written to logs by the settings UI.
+- [x] Help includes defaults, a minimal local-provider example and the supported language-server commands.
 
 ### Deterministic validation
 
-- [ ] Isolated temporary configuration directories prevent tests from touching the user's real settings.
-- [ ] Tests cover first-time creation, successful saves, invalid syntax and invalid component settings.
-- [ ] Tests cover preservation of unrelated sections, external-edit conflicts and write failures.
-- [ ] Tests cover dirty-buffer navigation and the restart-required indicator.
-- [ ] Snapshot tests cover paths, help, validation errors and saved-but-not-active state.
+- [x] Isolated temporary configuration directories prevent tests from touching the user's real settings.
+- [x] Tests cover first-time creation, successful saves, invalid syntax and invalid component settings.
+- [x] Tests cover preservation of unrelated sections, external-edit conflicts and write failures.
+- [x] Tests cover dirty-buffer navigation and the restart-required indicator.
+- [x] Snapshot tests cover paths, help, validation errors and saved-but-not-active state.
+- [x] Linux real-PTY smoke verifies dirty navigation/cancel, valid save, invalid-save preservation,
+      external-change rejection/reload, and a saved F7 keybinding becoming active only after restart.
+- [ ] Settings Linux and Windows CI pass for the submitted revision.
+
+### Settings implementation notes
+
+- `panes/settings` reuses a pathless editor draft; it stores no file contents in sessions. The overview
+  does not read files automatically. Paths are resolved by `robotou-core::config` for both startup and UI.
+- Agent/browser validators are pure and shared with runtime configuration; no provider construction,
+  environment credential lookup or network requests occur when saving settings. Invalid known-field
+  types, unsupported endpoint schemes and empty provider models are rejected.
+- Saves preserve the exact UTF-8 text, use a synced same-directory temporary file and atomic replacement,
+  and compare the opened bytes with disk before saving. A missing target uses no-clobber creation.
+  This is optimistic conflict detection, not serialization against racing non-cooperating writers.
+- Files above 1 MiB, read-only files and symlink files are not written. A reload after an external conflict
+  explicitly discards the stale draft before displaying the external version. There is no force-overwrite.
+- Keyboard/mouse navigation and editor reveals use a pane leave guard. Save/discard resolves the prompt;
+  workspace navigation/quit must then be repeated. Switching config/keymap or closing the draft proceeds
+  directly after resolution. TOML gets highlighting; generic `//` comment toggling is disabled.
 
 ## Explicitly deferred
 

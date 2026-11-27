@@ -38,6 +38,8 @@ pub enum PaneKind {
     Browser,
     /// SQLite connection, query draft and results.
     Sql,
+    /// Validated user configuration editor.
+    Settings,
     /// Stand-in pane with a label.
     Placeholder(String),
 }
@@ -55,6 +57,7 @@ impl PaneKind {
             PaneKind::Usages => "usages",
             PaneKind::Browser => "browser",
             PaneKind::Sql => "sql",
+            PaneKind::Settings => "settings",
             PaneKind::Placeholder(name) => name,
         }
     }
@@ -392,6 +395,11 @@ pub trait Pane {
     /// The text of line `line` (zero based) of an open file in this pane, if it has that file.
     fn open_text_line(&self, _path: &std::path::Path, _line: u32) -> Option<String> {
         None
+    }
+    /// Ask before navigation closes or leaves an editing workflow. False keeps focus here;
+    /// the pane may show a save/discard prompt. Existing panes allow navigation by default.
+    fn request_leave(&mut self, _ctx: &mut Ctx) -> bool {
+        true
     }
     /// Names of unsaved buffers, checked before the app quits.
     fn unsaved_files(&self) -> Vec<String> {

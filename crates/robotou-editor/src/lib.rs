@@ -185,6 +185,10 @@ impl EditorPane {
         pane.embedded = true;
         let mut buffer = Buffer::from_text(None, text);
         buffer.title = Some(title.to_owned());
+        buffer.language = Path::new(title)
+            .extension()
+            .and_then(|e| e.to_str())
+            .and_then(Language::from_extension);
         pane.insert_after_active(buffer);
         pane
     }

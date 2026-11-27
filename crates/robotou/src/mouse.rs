@@ -83,6 +83,15 @@ impl App {
         let double = self.register_click(ev.column, ev.row, now);
         self.press_target = None;
         let hit = self.hitmap.hit(ev.column, ev.row).cloned();
+        let leaving = match &hit {
+            Some(Hit::Tab(index)) => *index != self.ws.active,
+            Some(Hit::Pane(id)) => *id != self.focused_id(),
+            Some(Hit::DockToggle(_)) => true,
+            _ => false,
+        };
+        if leaving && !self.allow_leave_focused() {
+            return;
+        }
         match hit {
             Some(Hit::Tab(index)) => {
                 if self.ws.tabs.get(index).is_some_and(|tab| !tab.hidden) {
@@ -135,6 +144,9 @@ impl App {
         let Some(Hit::Pane(id)) = self.hitmap.hit(ev.column, ev.row).cloned() else {
             return;
         };
+        if id != self.focused_id() && !self.allow_leave_focused() {
+            return;
+        }
         if self
             .pane_inner(id)
             .is_some_and(|inner| contains(inner, ev.column, ev.row))

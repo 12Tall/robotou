@@ -1,0 +1,28 @@
+---
+source: crates/robotou/src/panes/settings/tests.rs
+expression: screen(&mut p)
+---
+Settings: overview | no live reload
+<CONFIG>
+Config: <CONFIG>/config.toml
+Keys: <CONFIG>/keymap.toml
+
+Settings v1 — changes apply only after restarting robotou
+
+c: open/create config.toml     k: open/create keymap.toml
+Ctrl+S: validate and save     F1: help/editor     Esc: return
+/settings-reload: reload from disk (conflicts are never force-overwritten)
+
+config.toml example (local Ollama; install the model separately):
+[agent]
+provider = "ollama"
+effort = "medium"  # low, medium, high, xhigh, max
+max_tool_rounds = 25  # 1..100
+show_pages = true
+[providers.ollama]
+model = "llama3.1"
+base_url = "http://localhost:11434/v1"
+api_key_env = ""  # variable NAME only for remote providers, never the secret
+
+Defaults: Claude provider; medium effort; 25 tool rounds; show_pages=true.
+Open a configuration file to edit. Nothing is applied live.
