@@ -29,8 +29,24 @@ fn screen(p: &mut SettingsPane) -> String {
         .collect::<Vec<_>>()
         .join("\n");
     p.dir.as_ref().map_or(text.clone(), |d| {
-        text.replace(&d.display().to_string(), "<CONFIG>")
+        normalize_config_paths(&text, &d.display().to_string())
     })
+}
+
+// Normalize only the fixture path, not backslashes in the edited TOML or help text.
+fn normalize_config_paths(text: &str, directory: &str) -> String {
+    text.replace(directory, "<CONFIG>")
+        .replace("<CONFIG>\\", "<CONFIG>/")
+}
+
+#[test]
+fn snapshot_paths_are_portable_without_rewriting_toml_backslashes() {
+    let expected =
+        "<CONFIG>\nConfig: <CONFIG>/config.toml\nKeys: <CONFIG>/keymap.toml\npattern = 'a\\b'";
+    for (directory, separator) in [("/tmp/fixture", "/"), (r"C:\Temp\fixture", "\\")] {
+        let input = format!("{directory}\nConfig: {directory}{separator}config.toml\nKeys: {directory}{separator}keymap.toml\npattern = 'a\\b'");
+        assert_eq!(normalize_config_paths(&input, directory), expected);
+    }
 }
 
 #[test]
