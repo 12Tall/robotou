@@ -2,14 +2,33 @@
 
 A terminal workspace (TUI) for coding, AI agents, SQL and office work, written in Rust.
 
-> Status: early. The workspace shell (panels, tabs, command line, editor, terminal) is milestone 1.
+> Status: early. Milestones 1–5 and the SQL slice of milestone 6 are implemented; settings UI and
+> office are still placeholders. See the [roadmap](docs/roadmap.md) for remaining work and validation.
+
+## Available now
+
+- Workspace tabs, split panes, dock panels, mouse support and saved sessions.
+- Multi-file editor with syntax highlighting, find/replace, system clipboard and LSP integration.
+- Shell terminal tabs and a Git panel with log, diffs, stage/unstage, commit and push.
+- Multi-provider AI chats, context mentions and approval-gated editing, command and network tools.
+- Text-mode browser with page tabs, history, forms and Agent web tools (no JavaScript).
+- SQLite workspace with read-only-by-default connections, SQL editing, schema browsing and capped results.
+
+See [usage and configuration](docs/usage.md) and the
+[next-stage specification](docs/milestones/m6-sql-settings.md).
 
 ## Build and run
 
 ```sh
 cargo run            # debug build
 cargo run --release  # optimized build
+cargo run -- --fresh # ignore the saved session (the same session name is still used for saving)
+cargo run -- --session work
 ```
+
+Run from your project directory. Git features require `git` on PATH; language servers must be
+installed separately. Agent network providers require their configured credentials.
+SQLite is bundled; source builds require a C toolchain as well as Rust.
 
 ## Checks (same as CI)
 

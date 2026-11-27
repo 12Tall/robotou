@@ -1,0 +1,10 @@
+[package]
+name = "robotou-sql"
+description = "SQLite execution engine for the robotou SQL workspace"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+rusqlite.workspace = true
+anyhow.workspace = true

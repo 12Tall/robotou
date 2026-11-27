@@ -1,0 +1,17 @@
+---
+source: crates/robotou/src/panes/sql/tests.rs
+expression: "screen(&mut SqlPane::from_state(&Value::Null))"
+---
+SQL [READ ONLY] disconnected | no database
+Use /sql-connect <path> or /sql-create <new-path>.
+ 1
+
+
+
+
+
+
+
+
+Results | F6: focus results
+No results. /sql-tables lists tables; Ctrl+Enter runs selection or draft.

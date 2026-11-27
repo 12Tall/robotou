@@ -1,0 +1,297 @@
+use super::*;
+use robotou_sql::Database;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+static NEXT: AtomicU64 = AtomicU64::new(0);
+struct Fixture(PathBuf);
+impl Fixture {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "robotou-sql-pane-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+    fn path(&self) -> PathBuf {
+        self.0.join("db.sqlite")
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+fn wait(p: &mut SqlPane) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while p.busy() {
+        p.tick();
+        assert!(Instant::now() < deadline, "SQL pane timed out");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+fn close(p: &mut SqlPane) {
+    if let Some(w) = p.worker.take() {
+        w.close().join().unwrap();
+    }
+}
+fn screen(p: &mut SqlPane) -> String {
+    let area = Rect::new(0, 0, 80, 20);
+    let mut buf = Buffer::empty(area);
+    p.render(area, &mut buf, true);
+    (0..area.height)
+        .map(|y| {
+            (0..area.width)
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+fn insert(p: &mut SqlPane, text: &str) {
+    p.run_command("editor.insert_text", &[text.into()], &mut Ctx::new());
+}
+
+#[test]
+fn empty_screen() {
+    insta::assert_snapshot!(screen(&mut SqlPane::from_state(&Value::Null)));
+}
+
+#[test]
+fn loading_and_error_screens() {
+    let mut p = SqlPane::from_state(&json!({"draft":"SELECT 1;"}));
+    p.opening = true;
+    p.message = "Opening database...".into();
+    insta::assert_snapshot!("sql_loading", screen(&mut p));
+    p.opening = false;
+    p.message = "Error opening database: file is not a database".into();
+    insta::assert_snapshot!("sql_error", screen(&mut p));
+}
+
+#[test]
+fn connected_and_result_screens() {
+    let mut p = SqlPane::from_state(&json!({"draft":"SELECT NULL, '', '你好';"}));
+    p.connected = true;
+    p.message = "Connected. Ctrl+Enter runs SQL; /sql-tables browses schema.".into();
+    insta::assert_snapshot!("sql_connected", screen(&mut p));
+    p.result = Some(QueryResult {
+        columns: vec!["null_value".into(), "empty_text".into(), "greeting".into()],
+        rows: vec![vec![
+            Cell::Null,
+            Cell::Text {
+                text: "".into(),
+                truncated: false,
+            },
+            Cell::Text {
+                text: "你好".into(),
+                truncated: false,
+            },
+        ]],
+        truncated: false,
+        affected_rows: 0,
+        elapsed: Duration::ZERO,
+    });
+    p.results_focus = true;
+    p.message = "1 rows shown; 0 changes; 0.0 ms".into();
+    insta::assert_snapshot!("sql_results", screen(&mut p));
+    p.confirm_write = true;
+    insta::assert_snapshot!("sql_write_confirmation", screen(&mut p));
+}
+
+#[test]
+fn creation_is_explicit_and_writes_need_confirmation() {
+    let f = Fixture::new();
+    let mut p = SqlPane::from_state(&Value::Null);
+    p.command("sql.connect", &[f.path().display().to_string()])
+        .unwrap();
+    wait(&mut p);
+    assert!(!p.connected);
+    assert!(!f.path().exists());
+    p.command("sql.create", &[f.path().display().to_string()])
+        .unwrap();
+    wait(&mut p);
+    assert!(p.connected);
+    assert_eq!(p.mode, OpenMode::ReadOnly);
+    insert(&mut p, "CREATE TABLE t(x)");
+    p.execute_draft().unwrap();
+    wait(&mut p);
+    assert!(p.message.contains("failed"));
+    p.command("sql.writable", &[]).unwrap();
+    assert_eq!(p.mode, OpenMode::ReadOnly);
+    assert!(p.confirm_write);
+    assert!(p.execute_draft().is_err());
+    p.handle_key(
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        &mut Ctx::new(),
+    );
+    assert!(!p.confirm_write);
+    assert_eq!(p.mode, OpenMode::ReadOnly);
+    p.command("sql.writable", &[]).unwrap();
+    p.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &mut Ctx::new(),
+    );
+    wait(&mut p);
+    assert_eq!(p.mode, OpenMode::ReadWrite);
+    p.execute_draft().unwrap();
+    wait(&mut p);
+    assert!(p.result.is_some());
+    close(&mut p);
+}
+
+#[test]
+fn selection_is_executed_and_schema_can_be_browsed_without_changing_draft() {
+    let f = Fixture::new();
+    Database::create(&f.path()).unwrap();
+    let mut p = SqlPane::from_state(&json!({"draft":"SELECT 1; SELECT 2;"}));
+    p.connect(f.path(), OpenMode::ReadOnly, false).unwrap();
+    wait(&mut p);
+    p.execute_draft().unwrap();
+    wait(&mut p);
+    assert!(p.message.contains("failed"));
+    for _ in 0..9 {
+        p.editor.handle_key(
+            KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT),
+            &mut Ctx::new(),
+        );
+    }
+    p.execute_draft().unwrap();
+    wait(&mut p);
+    assert_eq!(p.result.as_ref().unwrap().rows[0], vec![Cell::Integer(1)]);
+    p.tables().unwrap();
+    wait(&mut p);
+    assert_eq!(p.result.as_ref().unwrap().columns, ["name", "type"]);
+    assert_eq!(p.draft(), "SELECT 1; SELECT 2;");
+    close(&mut p);
+}
+
+#[test]
+fn session_restore_is_disconnected_readonly_and_never_runs_saved_sql() {
+    let f = Fixture::new();
+    Database::create(&f.path()).unwrap();
+    let mut original =
+        SqlPane::from_state(&json!({"path":f.path(),"draft":"CREATE TABLE surprise(x)"}));
+    original
+        .connect(f.path(), OpenMode::ReadWrite, false)
+        .unwrap();
+    wait(&mut original);
+    let saved = original.save_state();
+    assert_eq!(saved.as_object().unwrap().len(), 2);
+    close(&mut original);
+    let mut restored = SqlPane::from_state(&saved);
+    assert!(restored.worker.is_none());
+    assert_eq!(restored.mode, OpenMode::ReadOnly);
+    assert!(!restored.tick());
+    restored.command("sql.connect", &[]).unwrap();
+    wait(&mut restored);
+    restored.tables().unwrap();
+    wait(&mut restored);
+    assert!(restored.result.as_ref().unwrap().rows.is_empty());
+    assert_eq!(restored.draft(), "CREATE TABLE surprise(x)");
+    close(&mut restored);
+}
+
+#[test]
+fn results_navigation_mouse_and_small_sizes() {
+    let mut p = SqlPane::from_state(&Value::Null);
+    p.result = Some(QueryResult {
+        columns: (0..6).map(|n| format!("col{n}")).collect(),
+        rows: (0..30)
+            .map(|n| (0..6).map(|_| Cell::Integer(n)).collect())
+            .collect(),
+        truncated: false,
+        affected_rows: 0,
+        elapsed: Duration::ZERO,
+    });
+    p.results_focus = true;
+    screen(&mut p);
+    p.handle_key(
+        KeyEvent::new(KeyCode::End, KeyModifiers::NONE),
+        &mut Ctx::new(),
+    );
+    p.handle_key(
+        KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+        &mut Ctx::new(),
+    );
+    screen(&mut p);
+    assert_eq!(p.selected, 29);
+    assert_eq!(p.left, 1);
+    assert!(p.top > 0);
+    p.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 0,
+            row: p.result_area.y + 2,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut Ctx::new(),
+    );
+    assert_eq!(p.selected, 26);
+    for width in 0..5 {
+        for height in 0..5 {
+            let area = Rect::new(0, 0, width, height);
+            p.render(area, &mut Buffer::empty(area), true);
+        }
+    }
+}
+
+#[test]
+fn table_selection_inspects_columns_and_refresh_sees_schema_changes() {
+    let f = Fixture::new();
+    Database::create(&f.path()).unwrap();
+    let db = Database::open(&f.path(), OpenMode::ReadWrite).unwrap();
+    let token = || std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    db.execute("CREATE TABLE \"a'b\"(id INTEGER, name TEXT)", token())
+        .unwrap();
+    let mut p = SqlPane::from_state(&Value::Null);
+    p.connect(f.path(), OpenMode::ReadOnly, false).unwrap();
+    wait(&mut p);
+    p.tables().unwrap();
+    wait(&mut p);
+    assert_eq!(p.result.as_ref().unwrap().rows.len(), 1);
+    p.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &mut Ctx::new(),
+    );
+    wait(&mut p);
+    assert!(p.result_kind == ResultKind::Columns);
+    assert_eq!(p.result.as_ref().unwrap().rows.len(), 2);
+    assert_eq!(
+        p.result.as_ref().unwrap().rows[0][1],
+        Cell::Text {
+            text: "id".into(),
+            truncated: false
+        }
+    );
+    db.execute("CREATE TABLE second(x)", token()).unwrap();
+    p.tables().unwrap();
+    wait(&mut p);
+    assert_eq!(p.result.as_ref().unwrap().rows.len(), 2);
+    close(&mut p);
+}
+
+#[test]
+fn escape_cancels_query_then_editor_and_connection_are_reusable() {
+    let f = Fixture::new();
+    Database::create(&f.path()).unwrap();
+    let mut p = SqlPane::from_state(&Value::Null);
+    p.connect(f.path(), OpenMode::ReadOnly, false).unwrap();
+    wait(&mut p);
+    p.execute_sql("WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<1000000000) SELECT sum(x) FROM n".into(), ResultKind::Query).unwrap();
+    assert!(p.wants_esc());
+    p.handle_key(
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        &mut Ctx::new(),
+    );
+    wait(&mut p);
+    assert!(p.message.contains("failed"));
+    insert(&mut p, "SELECT 1");
+    p.execute_draft().unwrap();
+    wait(&mut p);
+    assert_eq!(p.result.as_ref().unwrap().rows[0], vec![Cell::Integer(1)]);
+    close(&mut p);
+}

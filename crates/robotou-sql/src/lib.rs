@@ -1,0 +1,13 @@
+//! Bounded SQLite execution on a dedicated worker, used by the app's SQL workspace.
+//! UI and session persistence stay in the app; this crate has no terminal dependencies.
+
+mod database;
+mod worker;
+
+pub use database::{
+    Cell, Database, OpenMode, QueryResult, MAX_CELL_BYTES, MAX_RESULT_BYTES, MAX_ROWS,
+};
+pub use worker::{Event, Worker};
+
+#[cfg(test)]
+mod tests;

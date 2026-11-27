@@ -18,6 +18,7 @@ robotou-files = { path = "../robotou-files" }
 robotou-git = { path = "../robotou-git" }
 robotou-lsp = { path = "../robotou-lsp" }
 robotou-term = { path = "../robotou-term" }
+robotou-sql = { path = "../robotou-sql" }
 ignore.workspace = true
 regex.workspace = true
 nucleo-matcher.workspace = true

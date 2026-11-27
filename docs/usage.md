@@ -1,0 +1,146 @@
+# Usage and configuration
+
+## Navigation
+
+| Action | Key / command |
+| --- | --- |
+| Context menu / command line | Esc / Esc then `/` |
+| Command palette | Ctrl+Shift+A (fallback Alt+A) |
+| Workspace tabs | Alt+PgUp / Alt+PgDn |
+| Pane sub-tabs | Alt+Left / Alt+Right |
+| Open file | `/open <path>` |
+| Find / replace | Ctrl+F / Ctrl+R |
+| Save file | Ctrl+S |
+| Toggle terminal | Alt+F12 |
+| Save session | `/save [session]` |
+| Quit | `/quit` (editor: Ctrl+Shift+Q or Alt+Q) |
+| Show bindings | `/keys` |
+
+Some terminals cannot distinguish every modified key; use the palette or slash commands when needed.
+Sessions restore workspace state, not running shell processes or network connections.
+
+## Configuration files
+
+Configuration is read at startup from the directory resolved by `directories::ProjectDirs` for
+`robotou`. Typical locations:
+
+- Linux: `$XDG_CONFIG_HOME/robotou`, or `~/.config/robotou`.
+- Windows: `%APPDATA%\robotou\config`.
+- macOS: `~/Library/Application Support/robotou`.
+
+`config.toml` holds LSP, Agent/provider and browser settings; `keymap.toml` holds key overrides.
+The settings workspace tab is currently a placeholder, not a configuration editor. Restart after
+editing configuration. Keep API keys in environment variables, not in configuration or sessions.
+
+Example `config.toml` using a local Ollama instance (install/pull the chosen model separately):
+
+```toml
+[agent]
+provider = "ollama"
+max_tool_rounds = 25
+show_pages = true
+
+[providers.ollama]
+model = "llama3.1"
+base_url = "http://localhost:11434/v1"
+
+[browser]
+search_url = "https://html.duckduckgo.com/html/?q={}"
+
+[lsp.rust]
+command = ["rust-analyzer"]
+
+[lsp.python]
+enabled = false
+```
+
+## Language servers
+
+Install the servers you need separately and make them available on PATH:
+
+| Language | Default command |
+| --- | --- |
+| Rust | `rust-analyzer` |
+| Python | `pyright-langserver --stdio` |
+| TypeScript / JavaScript | `typescript-language-server --stdio` |
+| C / C++ | `clangd` |
+| Go | `gopls` |
+| TOML | `taplo lsp stdio` |
+
+Use `[lsp.<language>] command = [...]` to override a command, or `enabled = false` to disable it.
+`/lsp` shows server status; `/lsp restart` restarts the server for the current file.
+Ctrl+Space completes, Ctrl+Q shows documentation, Ctrl+B jumps to a definition,
+Alt+F7 finds usages, Shift+F6 renames, and `/format` formats.
+Ctrl+click opens URLs, not definitions. Completion snippets currently become plain text.
+
+## Agent
+
+Preset providers are `claude`, `openai`, `ollama`, `gemini` and `openrouter`. Their usual credential
+variables are `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, none for local Ollama, `GEMINI_API_KEY` and
+`OPENROUTER_API_KEY`, respectively. Choose a model your endpoint supports with `/model <id>`.
+
+Custom OpenAI-compatible endpoint:
+
+```toml
+[providers.local]
+kind = "openai"
+base_url = "http://localhost:1234/v1"
+model = "your-installed-model"
+api_key_env = "" # no key; otherwise give the environment variable name, not its value
+```
+
+Use `/new-chat [provider]`, `/provider <name>` and `/ask <text>`.
+Mentions attach `@file path`, `@selection`, `@problems`, `@terminal` or `@page`.
+Read-only local tools run automatically; edits, shell commands and network tools require approval.
+Review the diff or exact command before approving. `/agent log` shows the current chat's tool log.
+Chats and attached context are saved in sessions; treat session files as potentially sensitive.
+
+## SQL (SQLite)
+
+The SQL workspace holds one database connection and one editable draft. Commands work from any tab
+and switch to SQL. Paths are literal file paths; no SQLite URI parameters or remote databases.
+
+| Action | Command / key |
+| --- | --- |
+| Open an existing database, read-only | `/sql-connect <path>` |
+| Reconnect the last path, read-only | `/sql-connect` |
+| Explicitly create a new file (refuses existing paths) | `/sql-create <new-path>` |
+| Disconnect / stop active work | `/sql-disconnect` |
+| Request writable mode | `/sql-writable`, then Enter to confirm or Esc to reject |
+| Reconnect read-only | `/sql-readonly` |
+| Run selected SQL, or the whole draft | Ctrl+Enter / `/sql-run` |
+| Cancel current operation | Esc / `/sql-cancel` |
+| Refresh tables and views | `/sql-tables` |
+| Inspect columns | Enter on a table result, or `/sql-columns <table>` |
+| Switch query / results focus | F6 |
+| Move through result rows / columns | arrows, PgUp/PgDn, Home/End, mouse wheel |
+| Save draft and connection path in the session | Ctrl+S / `/save` |
+
+The draft reuses editor selection, undo/redo, clipboard, find/replace and go-to-line. It is not a file;
+Ctrl+S saves the session. Use `--` or `/* ... */` for SQL comments (the generic editor's Ctrl+/ comment
+shortcut is disabled here). Only one SQL statement may execute at a time; select one statement in a
+multi-statement draft. Bound parameters are not supported yet.
+
+Results retain at most 1,000 rows and approximately 4 MiB of cell/column payload. Truncation is shown
+in the status message; strings are quoted so `NULL`, `""` and `"NULL"` remain distinct. Text payloads
+are capped at 4,096 bytes per cell and blobs show their byte count. Table columns are clipped to the
+available display width (up to 23 cells each); horizontal navigation switches visible columns, not
+characters within a value. Full-value inspection and result export are deferred.
+
+Writes require explicit confirmation and the header shows `WRITABLE!`. Cancellation is best effort,
+**not undo**: completed writes may persist. Disconnecting also rolls back any still-open transaction
+when the worker closes. Database creation already in progress is not undone by cancelling.
+
+Session restore keeps only the path and draft, not results, credentials, writable mode or live handles.
+Restored SQL panes stay disconnected until `/sql-connect`, and never replay saved SQL. Old SQL
+placeholder sessions automatically upgrade to the real pane. Drafts may contain sensitive literals;
+treat session files accordingly.
+
+## Browser
+
+`/web <query>` searches; `/open-url <url>` opens a URL. Ctrl+L focuses the address bar.
+`t` creates a page tab, `x` closes it, `[` / `]` switches tabs, `b` goes back, `B` forward,
+and `/` searches within the page. Follow numbered links with their number and Enter.
+
+The browser does not execute JavaScript. Cookies are in-memory only, and Agent web tools do not
+share browser cookies. Restored POST history entries are fetched using GET, without saved form data.

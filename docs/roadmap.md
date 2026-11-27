@@ -1,0 +1,76 @@
+# Roadmap and remaining work
+
+This is the local status index. It reflects repository implementation and milestone notes, not a
+synchronised GitHub issue list. “Implemented” does not imply production readiness or live-service
+verification. Milestone numbers below are document numbers; early specs also reference a different,
+original roadmap numbering.
+
+## Implemented baseline
+
+| Milestone | Scope | Spec |
+| --- | --- | --- |
+| M1 | Workspace shell, editor and terminal foundations | [M1](milestones/m1-workspace-shell.md) |
+| M2 | Highlighting, find/replace, Git and mouse | [M2](milestones/m2-editor-git-mouse.md) |
+| M3 | LSP-backed editing | [M3](milestones/m3-lsp.md) |
+| M4 | Multi-provider Agent and approved tools | [M4](milestones/m4-agent.md) |
+| M5 | Text browser and Agent web integration | [M5](milestones/m5-browser.md) |
+
+Later changes supersede older historical specs: the editor now has visible file tabs; Ctrl+click
+opens URLs rather than LSP definitions. LSP and Agent use worker threads, not an async-runtime migration.
+
+## Next stage: SQL v1 and settings v1
+
+See [M6: SQL v1 and settings v1](milestones/m6-sql-settings.md). Confirmed scope: local SQLite first,
+settings apply on restart, SQL and settings delivered separately. The SQLite engine and workspace
+pane are implemented with automated coverage; settings and manual/platform acceptance remain.
+
+- [x] Agree on SQL v1 scope and acceptance criteria.
+- [x] Replace the SQL placeholder with a database/query/results workflow.
+- [x] Add SQL usage documentation, engine/pane/integration tests and UI snapshots.
+- [ ] Verify SQL interactively on Linux and Windows and confirm CI for this change.
+- [ ] Replace the settings placeholder with validated configuration editing.
+- [ ] Add settings documentation and deterministic tests.
+
+## Follow-up backlog
+
+### Existing feature completeness
+
+- [ ] Read LSP completion/signature trigger characters from server capabilities.
+- [ ] Support completion snippet placeholders and navigation (currently plain-text expansion).
+- [ ] Run and document real-server LSP acceptance, including the ignored pyright integration test.
+- [ ] Verify configured Agent providers against real endpoints without committing credentials or logs.
+- [ ] Record Linux/Windows/macOS interactive smoke tests; unit tests are not a substitute for terminal UX.
+- [ ] Add a credential-store/keyring design (current credentials come from environment variables).
+
+### Deferred product areas
+
+- [ ] Office workspace: define supported document types and operations before implementation.
+- [ ] Chromium browser mode: define process lifecycle, dependencies and security boundaries.
+- [ ] Plugin system: define extension API and permissions before implementation.
+
+### Current limits to revisit only if needed
+
+These are intentional limitations, not failed M5 acceptance criteria:
+
+- Browser loads are serialised; cookies are ephemeral and separate from Agent requests.
+- Restored POST history uses GET; request bodies are not persisted.
+- Non-DuckDuckGo search extraction returns external links without snippets.
+- Git uses the CLI; a future gix backend is optional, not required for current functionality.
+
+## Documentation and validation policy
+
+Keep README, usage instructions and this index aligned with user-visible changes. Historical specs
+retain their original goals, with notes for subsequent changes. The original architecture document
+and HTML demo referenced by M1 are not included here; recover them or replace those references with
+repository-owned specifications before relying on them for further scope.
+
+For each milestone, run:
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-features
+```
+
+Record ignored tests and any unavailable real-service/platform checks explicitly. No external
+network or credentials should be required by the default test suite.
