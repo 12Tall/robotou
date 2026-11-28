@@ -14,7 +14,9 @@ use std::time::Instant;
 
 use anyhow::{anyhow, Result};
 
-use crate::db::{single_statement, Cursor, Db, Dialect, ExecResult, InterruptFn, Page, TxState};
+use crate::db::{
+    single_statement, Cursor, Db, DbError, Dialect, ExecResult, InterruptFn, Page, TxState,
+};
 use crate::schema::Schema;
 use crate::sqlsplit::{self, Kind, Stmt};
 
@@ -42,6 +44,14 @@ pub enum JobKind {
     /// Run one statement. A query (SELECT and friends) opens a cursor and answers with the
     /// first `fetch` rows; anything else is executed and answers with its effect.
     Run {
+        /// One statement.
+        sql: String,
+        /// Rows in the first page.
+        fetch: usize,
+    },
+    /// Run one query that must only read. The statement is refused unless it is a query and
+    /// the engine confirms that it does not change the database. Used for agent queries.
+    RunReadOnly {
         /// One statement.
         sql: String,
         /// Rows in the first page.
@@ -247,7 +257,10 @@ fn serve(db: &mut dyn Db, jobs: &Receiver<DbJob>, events: &Sender<DbEvent>) {
         let id = job.id;
         match job.kind {
             JobKind::Run { sql, fetch } => {
-                run_query(db, id, &sql, fetch, &mut next_handle, jobs, events)
+                run_query(db, id, (&sql, fetch, false), &mut next_handle, jobs, events)
+            }
+            JobKind::RunReadOnly { sql, fetch } => {
+                run_query(db, id, (&sql, fetch, true), &mut next_handle, jobs, events)
             }
             JobKind::Schema => send(events, id, db.schema().map(DbReply::Schema)),
             JobKind::Exec { sql } => send(events, id, exec(db, &sql)),
@@ -277,8 +290,7 @@ fn serve(db: &mut dyn Db, jobs: &Receiver<DbJob>, events: &Sender<DbEvent>) {
 fn run_query(
     db: &mut dyn Db,
     id: u64,
-    sql: &str,
-    fetch: usize,
+    (sql, fetch, read_only): (&str, usize, bool),
     next_handle: &mut u64,
     jobs: &Receiver<DbJob>,
     events: &Sender<DbEvent>,
@@ -288,11 +300,19 @@ fn run_query(
         Err(err) => return send(events, id, Err(err)),
     };
     if sqlsplit::classify(&stmt) != Kind::Read {
+        if read_only {
+            return send(events, id, Err(DbError::NotReadOnly.into()));
+        }
         return send(events, id, exec(db, &stmt.text));
     }
     let handle = QueryHandle(*next_handle);
     *next_handle += 1;
-    let mut cursor = match db.open_query(&stmt.text) {
+    let opened = if read_only {
+        db.open_read_only_query(&stmt.text)
+    } else {
+        db.open_query(&stmt.text)
+    };
+    let mut cursor = match opened {
         Ok(cursor) => cursor,
         Err(err) => return send(events, id, Err(err)),
     };

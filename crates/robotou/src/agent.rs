@@ -55,6 +55,10 @@ impl Sources for AppSources<'_> {
     fn page(&self) -> Option<PageSnapshot> {
         self.app.panes.values().find_map(|pane| pane.page())
     }
+
+    fn sql(&self) -> Option<robotou_core::SqlSnapshot> {
+        self.app.panes.values().find_map(|pane| pane.sql_snapshot())
+    }
 }
 
 fn severity_word(severity: Severity) -> &'static str {

@@ -4,7 +4,9 @@
 
 use unicode_width::UnicodeWidthStr;
 
+use super::cells::CellEdit;
 use crate::db::{ColumnMeta, Page};
+use crate::edits::{EditTarget, PendingEdits};
 use crate::value::Value;
 use crate::worker::QueryHandle;
 
@@ -54,6 +56,18 @@ pub struct Grid {
     pub left: usize,
     /// Rows that fit at the last render.
     pub view_rows: usize,
+    /// The statement that produced the grid. A save runs it again.
+    pub sql: String,
+    /// Where the rows come from, when the result is editable.
+    pub target: Option<EditTarget>,
+    /// Pending updates and deletes of loaded rows.
+    pub edits: PendingEdits,
+    /// New rows, after the loaded ones. `None` cells are blank and take the column's DEFAULT.
+    pub added: Vec<Vec<Option<Value>>>,
+    /// The cell being typed in.
+    pub cell_edit: Option<CellEdit>,
+    /// The cursor is on the header row (data views sort from there).
+    pub on_header: bool,
 }
 
 impl Grid {
@@ -71,7 +85,13 @@ impl Grid {
             col: 0,
             top: 0,
             left: 0,
-            view_rows: 1,
+            view_rows: 0,
+            sql: String::new(),
+            target: None,
+            edits: PendingEdits::default(),
+            added: Vec::new(),
+            cell_edit: None,
+            on_header: false,
         };
         grid.widths = column_widths(&grid.columns, &grid.rows);
         grid
@@ -102,9 +122,18 @@ impl Grid {
         self.rows.get(row).and_then(|r| r.get(col))
     }
 
+    /// Pending value of a loaded row, or the value of a new one; blank cells give `None`.
+    pub fn cell_value(&self, row: usize, col: usize) -> Option<Value> {
+        if row < self.rows.len() {
+            self.pending_value(row, col)
+        } else {
+            self.added.get(row - self.rows.len())?.get(col)?.clone()
+        }
+    }
+
     /// Moves the cursor by `dr` rows and `dc` columns, staying inside the loaded rows.
     pub fn step(&mut self, dr: isize, dc: isize) {
-        let last_row = self.rows.len().saturating_sub(1);
+        let last_row = self.row_count().saturating_sub(1);
         let last_col = self.columns.len().saturating_sub(1);
         self.row = offset(self.row, dr).min(last_row);
         self.col = offset(self.col, dc).min(last_col);
@@ -112,7 +141,7 @@ impl Grid {
 
     /// Moves the cursor to a cell, clamped.
     pub fn move_to(&mut self, row: usize, col: usize) {
-        self.row = row.min(self.rows.len().saturating_sub(1));
+        self.row = row.min(self.row_count().saturating_sub(1));
         self.col = col.min(self.columns.len().saturating_sub(1));
     }
 
@@ -148,11 +177,14 @@ impl Grid {
 
     /// Scrolls so that the cursor cell and the rows around it are on screen.
     pub fn follow(&mut self, width: usize) {
-        if self.row < self.top {
-            self.top = self.row;
-        }
-        if self.row >= self.top + self.view_rows.max(1) {
-            self.top = self.row + 1 - self.view_rows.max(1);
+        // Before the first draw the height is unknown (0): keep the rows where they are.
+        if self.view_rows > 0 {
+            if self.row < self.top {
+                self.top = self.row;
+            }
+            if self.row >= self.top + self.view_rows {
+                self.top = self.row + 1 - self.view_rows;
+            }
         }
         if self.col < self.left {
             self.left = self.col;
@@ -270,6 +302,12 @@ mod tests {
             top: 0,
             left: 0,
             view_rows: 5,
+            sql: String::new(),
+            target: None,
+            edits: PendingEdits::default(),
+            added: Vec::new(),
+            cell_edit: None,
+            on_header: false,
         };
         grid.follow(30);
         let spans = grid.col_spans(grid.left, 30);

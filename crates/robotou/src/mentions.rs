@@ -1,8 +1,8 @@
-//! `@` mentions in agent messages. `@file <path>`, `@selection`, `@problems`, `@terminal` and `@page`
+//! `@` mentions in agent messages. `@file <path>`, `@selection`, `@problems`, `@terminal`, `@page` and `@sql`
 //! attach text to the message: the user sees each one as a chip, and the model gets the text as an
 //! extra block. The app supplies the data through [`Sources`]; this module only finds and formats it.
 
-use robotou_core::PageSnapshot;
+use robotou_core::{PageSnapshot, SqlSnapshot};
 
 /// Largest file `@file` attaches.
 pub const MAX_FILE_BYTES: u64 = 200 * 1024;
@@ -25,6 +25,8 @@ pub trait Sources {
     fn terminal(&self) -> Option<String>;
     /// The page the web tab shows, if one is loaded.
     fn page(&self) -> Option<PageSnapshot>;
+    /// The active SQL console: its statement and the first rows of its last result.
+    fn sql(&self) -> Option<SqlSnapshot>;
 }
 
 /// Attachments of a message as `(label, text)`. The label is the chip text, for example
@@ -80,6 +82,14 @@ pub fn expand(text: &str, sources: &dyn Sources) -> Result<Attachments, String> 
                     body,
                 )
             }
+            "@sql" => {
+                let snapshot = sources.sql().ok_or_else(|| {
+                    "no SQL console to attach: connect to a database in the sql tab first"
+                        .to_string()
+                })?;
+                let label = format!("@sql {} · {} rows", snapshot.conn, snapshot.rows);
+                (label, sql_body(&snapshot))
+            }
             "@page" => {
                 let page = sources.page().ok_or_else(|| {
                     "no page to attach: open a page in the web tab first".to_string()
@@ -98,6 +108,19 @@ pub fn expand(text: &str, sources: &dyn Sources) -> Result<Attachments, String> 
         }
     }
     Ok(out)
+}
+
+/// The statement of an SQL console, then its last result as a Markdown table.
+fn sql_body(sql: &SqlSnapshot) -> String {
+    let result = if sql.markdown.is_empty() {
+        "(no result yet)".to_string()
+    } else {
+        sql.markdown.clone()
+    };
+    format!(
+        "Connection: {}\n\nStatement:\n```sql\n{}\n```\n\nLast result (first {} rows):\n{}",
+        sql.conn, sql.statement, sql.rows, result
+    )
 }
 
 /// The title and URL of a page, then its text, cut to [`MAX_PAGE_BYTES`].
@@ -155,6 +178,7 @@ mod tests {
         terminal: Option<String>,
         problems: String,
         page: Option<PageSnapshot>,
+        sql: Option<SqlSnapshot>,
     }
 
     impl Sources for Fake {
@@ -176,10 +200,14 @@ mod tests {
         fn page(&self) -> Option<PageSnapshot> {
             self.page.clone()
         }
+        fn sql(&self) -> Option<SqlSnapshot> {
+            self.sql.clone()
+        }
     }
 
     fn none() -> Fake {
         Fake {
+            sql: None,
             selection: None,
             terminal: None,
             problems: String::new(),
@@ -198,6 +226,7 @@ mod tests {
     #[test]
     fn page_mentions_attach_title_url_and_text_as_one_chip() {
         let fake = Fake {
+            sql: None,
             page: Some(page("Hello\nworld")),
             ..none()
         };
@@ -217,6 +246,7 @@ mod tests {
     fn long_pages_are_cut_to_the_limit_and_long_titles_in_the_chip() {
         let big = "é".repeat(MAX_PAGE_BYTES);
         let fake = Fake {
+            sql: None,
             page: Some(PageSnapshot {
                 title: "t".repeat(60),
                 ..page(&big)
@@ -257,6 +287,7 @@ mod tests {
             .unwrap_err()
             .contains("no terminal session"));
         let fake = Fake {
+            sql: None,
             selection: Some("a\nb".into()),
             terminal: Some("$ echo hi\nhi".into()),
             problems: String::new(),
@@ -269,6 +300,7 @@ mod tests {
             expand(
                 "@selection",
                 &Fake {
+                    sql: None,
                     selection: Some("x".into()),
                     ..none()
                 }
@@ -288,6 +320,7 @@ mod tests {
             vec![("@problems · 0 items".to_string(), "no problems".to_string())]
         );
         let fake = Fake {
+            sql: None,
             problems: "a.rs:1:1: error: x\nb.rs:2:2: warning: y".into(),
             ..none()
         };
@@ -302,6 +335,28 @@ mod tests {
         assert!(expand("just words, no @ mentions here", &none())
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn sql_mention_attaches_the_statement_and_its_rows_as_one_chip() {
+        let fake = Fake {
+            sql: Some(robotou_core::SqlSnapshot {
+                conn: "demo".to_string(),
+                statement: "SELECT id FROM users;".to_string(),
+                rows: 2,
+                markdown: "| id |\n| --- |\n| 1 |\n| 2 |".to_string(),
+            }),
+            ..none()
+        };
+        let got = expand("count @sql", &fake).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, "@sql demo · 2 rows");
+        assert!(got[0]
+            .1
+            .starts_with("Connection: demo\n\nStatement:\n```sql\nSELECT id FROM users;\n```"));
+        assert!(got[0].1.contains("| 2 |"), "{}", got[0].1);
+        let err = expand("@sql", &none()).unwrap_err();
+        assert!(err.contains("no SQL console"), "{err}");
     }
 
     #[test]

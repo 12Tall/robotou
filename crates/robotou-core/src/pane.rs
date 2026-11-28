@@ -311,6 +311,20 @@ pub struct PageSnapshot {
     pub text: String,
 }
 
+/// The SQL console of the SQL pane as the agent sees it: its statement under the cursor and the
+/// first rows of its last result as a Markdown table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SqlSnapshot {
+    /// Name of the connection the console runs on.
+    pub conn: String,
+    /// The statement under the cursor (or the whole text when the cursor is in no statement).
+    pub statement: String,
+    /// Rows in `markdown` (at most 50).
+    pub rows: usize,
+    /// The first rows of the last result as a Markdown table; empty when there is no result.
+    pub markdown: String,
+}
+
 /// A page the agent fetched, handed to the browser pane to show in a background tab.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PageLoad {
@@ -424,6 +438,10 @@ pub trait Pane {
     /// The page the active page tab shows, once it is loaded. `None` for panes that are not
     /// browsers, or while the page loads.
     fn page(&self) -> Option<PageSnapshot> {
+        None
+    }
+    /// The SQL console the agent can read (`@sql`); `None` for panes that are not SQL panes.
+    fn sql_snapshot(&self) -> Option<SqlSnapshot> {
         None
     }
     /// Shows a page the agent read in a new background tab, without switching to it. Returns

@@ -131,6 +131,7 @@ pub fn tabs(pane: &SqlPane) -> Vec<(String, &'static str)> {
             let kind = match t.body {
                 Body::Grid(_) => "grid",
                 Body::Lines(_) => "lines",
+                Body::Doc(_) => "doc",
             };
             (t.title.clone(), kind)
         })
@@ -141,7 +142,7 @@ pub fn tabs(pane: &SqlPane) -> Vec<(String, &'static str)> {
 pub fn first_grid(pane: &SqlPane) -> &super::grid::Grid {
     match &pane.consoles[pane.active].results[0].body {
         Body::Grid(grid) => grid,
-        Body::Lines(_) => panic!("expected a grid"),
+        _ => panic!("expected a grid"),
     }
 }
 
@@ -149,7 +150,7 @@ pub fn first_grid(pane: &SqlPane) -> &super::grid::Grid {
 pub fn lines_of(pane: &SqlPane, index: usize) -> Vec<(String, bool)> {
     match &pane.consoles[pane.active].results[index].body {
         Body::Lines(lines) => lines.iter().map(|l| (l.text.clone(), l.error)).collect(),
-        Body::Grid(_) => panic!("expected lines"),
+        _ => panic!("expected lines"),
     }
 }
 
@@ -322,7 +323,7 @@ fn batch_gives_one_tab_per_result_and_a_summary() {
 fn first_grid_at(pane: &SqlPane, index: usize) -> &super::grid::Grid {
     match &pane.consoles[pane.active].results[index].body {
         Body::Grid(grid) => grid,
-        Body::Lines(_) => panic!("expected a grid"),
+        _ => panic!("expected a grid"),
     }
 }
 
@@ -477,7 +478,11 @@ fn grid_moves_the_cell_cursor_and_enter_shows_the_full_value() {
     pane.connect_url(&connections::file_url(&db), Some("app"), false)
         .unwrap();
     pump(&mut pane);
-    set_text(&mut pane, "SELECT id, name, email FROM users ORDER BY id;");
+    // `id + 0` makes the result read-only: these tests are about the read-only grid.
+    set_text(
+        &mut pane,
+        "SELECT id + 0 AS id, name, email FROM users ORDER BY id;",
+    );
     run_here(&mut pane);
     press(&mut pane, key(KeyCode::F(6)));
     assert_eq!(pane.focus, Focus::Grid);
@@ -695,9 +700,9 @@ fn the_menu_keys_are_the_sql_ones() {
     let pane = SqlPane::new();
     let keys: Vec<String> = pane.menu().into_iter().map(|m| m.key).collect();
     for key in &keys {
-        assert!("bcdimruxy".contains(key.as_str()), "{key}");
+        assert!("bcdimnruxy".contains(key.as_str()), "{key}");
     }
-    assert_eq!(keys.len(), 9);
+    assert_eq!(keys.len(), 10);
 }
 
 #[test]
@@ -742,7 +747,11 @@ fn copy_cell_and_row_use_the_grid_cursor() {
     pane.connect_url(&connections::file_url(&db), Some("app"), false)
         .unwrap();
     pump(&mut pane);
-    set_text(&mut pane, "SELECT id, name, email FROM users ORDER BY id;");
+    // `id + 0` makes the result read-only: these tests are about the read-only grid.
+    set_text(
+        &mut pane,
+        "SELECT id + 0 AS id, name, email FROM users ORDER BY id;",
+    );
     run_here(&mut pane);
     press(&mut pane, key(KeyCode::F(6)));
     press(&mut pane, key(KeyCode::Down));

@@ -3,20 +3,30 @@
 //! Connections run on worker threads (see `conn`); the pane sends jobs and polls their answers
 //! from `tick`. Keys live in `keys`, mouse in `mouse`, drawing in `draw`.
 
+mod agent_sql;
+mod cells;
+mod complete;
 mod conn;
 mod console;
+mod dataview;
 mod draw;
+mod errors;
 mod grid;
 pub mod highlight;
 mod history;
 mod keys;
 mod mouse;
+mod save;
+mod structure;
 mod tree;
+mod views;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_step3;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -24,18 +34,21 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ratatui::buffer::Buffer as Screen;
 use ratatui::crossterm::event::{KeyEvent, MouseEvent};
 use ratatui::layout::Rect;
-use robotou_core::{Ctx, Handled, MenuItem, Pane, PaneEvent, PaneKind};
+use robotou_core::{Ctx, Handled, MenuItem, Pane, PaneEvent, PaneKind, SqlSnapshot};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 
 use crate::connections::{self, ConnectionsFile, DatabaseEntry, Location};
 use crate::db::{DbError, Dialect};
 use crate::demo;
+use crate::edits::editable;
 use crate::export;
 use crate::sqlsplit::{self, Kind};
 use crate::worker::{BatchSummary, DbReply, JobKind, PAGE_SIZE};
+use agent_sql::AgentQuery;
 use conn::{Conn, Pending, State};
 use console::{Body, Console, Line, Prompt, ResultTab, Work};
+use errors::error_token;
 use grid::Grid;
 use tree::Node;
 
@@ -84,6 +97,32 @@ pub enum Focus {
     Editor,
     /// The result grid of the active console.
     Grid,
+    /// The filter bar of a data view.
+    Filter,
+}
+
+/// What a clickable part of the pane does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    /// Previous page of a data view.
+    Prev,
+    /// Next page of a data view.
+    Next,
+    /// Next page size of a data view.
+    Size,
+    /// Back to the table view of a data view with a custom query.
+    Restore,
+    /// The filter bar: focus it.
+    Filter,
+    /// Sort by the grid column with this index.
+    Sort(usize),
+}
+
+/// A clickable part of the last render, in screen cells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Button {
+    pub rect: Rect,
+    pub action: Action,
 }
 
 /// A popup over the pane.
@@ -93,6 +132,14 @@ pub enum Popup {
     History { query: String, selected: usize },
     /// The full value of a cell.
     Cell { title: String, text: String },
+    /// The statements that a save will run; Enter runs them, Esc cancels.
+    Save {
+        console: u64,
+        tab: u64,
+        table: String,
+        statements: Vec<String>,
+        scroll: usize,
+    },
 }
 
 /// Export formats of the copy keys.
@@ -122,6 +169,8 @@ pub struct Regions {
     pub toolbar: Option<Rect>,
     pub editor: Rect,
     pub result_strip: Rect,
+    /// The filter bar of a data view.
+    pub filter: Option<Rect>,
     pub grid: Rect,
     pub prompt: Option<Rect>,
     pub log: Rect,
@@ -172,6 +221,16 @@ pub struct SqlPane {
     copies: Option<Arc<Mutex<Vec<String>>>>,
     /// Connections from a saved session that are added after the connections file is read.
     restore: Vec<DatabaseEntry>,
+    /// Consoles to run again after a save, in order: (console id, statement).
+    reruns: VecDeque<(u64, String)>,
+    /// `sql_query` calls of the agent in progress, by query id.
+    agent_queries: BTreeMap<u64, AgentQuery>,
+    /// Answers of finished `sql_query` calls, delivered from `tick_ctx`.
+    agent_answers: Vec<agent_sql::AgentAnswer>,
+    /// The last tree click: row index and time, for double-clicks.
+    last_click: Option<(usize, Instant)>,
+    /// Clickable parts of the last render.
+    buttons: Vec<Button>,
 }
 
 /// Statements kept in the log.
@@ -211,7 +270,6 @@ impl SqlPane {
         }
         let active = saved.active.min(consoles.len() - 1);
         SqlPane {
-            restore: saved.open,
             paths: Paths::system(),
             clock: Clock::System,
             loaded: false,
@@ -230,6 +288,12 @@ impl SqlPane {
             regions: Regions::default(),
             origin: (0, 0),
             copies: None,
+            restore: saved.open,
+            reruns: VecDeque::new(),
+            agent_queries: BTreeMap::new(),
+            agent_answers: Vec::new(),
+            last_click: None,
+            buttons: Vec::new(),
         }
     }
 
@@ -539,32 +603,52 @@ impl SqlPane {
         self.start_work(Work::Batch(text), false, ctx);
     }
 
-    /// Checks and sends a run. Writes on a read-only connection are refused here; an unbounded
-    /// write asks for `yes` first, unless `confirmed`.
+    /// Checks and sends a run of the active console.
     fn start_work(&mut self, work: Work, confirmed: bool, ctx: &mut Ctx) {
         let ai = self.active;
+        self.start_work_at(ai, work, confirmed, ctx);
+    }
+
+    /// Sets the message of console `ai`.
+    fn note_at(&mut self, ai: usize, text: impl Into<String>, error: bool) {
+        self.consoles[ai].note = Some(Line {
+            text: text.into(),
+            error,
+        });
+    }
+
+    /// Checks and sends a run of console `ai`. Writes on a read-only connection are refused here;
+    /// an unbounded write asks for `yes` first, unless `confirmed`. Nothing runs while another
+    /// console of the same connection waits for the worker.
+    fn start_work_at(&mut self, ai: usize, work: Work, confirmed: bool, ctx: &mut Ctx) {
         if self.consoles[ai].busy.is_some() {
             ctx.notify("still running; Esc interrupts");
             return;
         }
-        let other_busy = self.active_conn().is_some_and(|ci| {
-            self.conns[ci]
-                .pending
-                .values()
-                .any(|p| matches!(p, Pending::Run { .. } | Pending::Batch { .. }))
+        let name = self.consoles[ai].conn.clone();
+        let conn = self.conn_index(&name);
+        let other_busy = conn.is_some_and(|ci| {
+            self.conns[ci].pending.values().any(|p| {
+                matches!(
+                    p,
+                    Pending::Run { .. }
+                        | Pending::Batch { .. }
+                        | Pending::Save { .. }
+                        | Pending::Agent { .. }
+                )
+            })
         });
         if other_busy {
             ctx.notify("another console on this connection is still running");
             return;
         }
-        let Some(ci) = self.active_conn() else {
-            let name = self.consoles[ai].conn.clone();
+        let Some(ci) = conn else {
             let message = if name.is_empty() {
                 "no connection: /connect <url or path>, or /demo".to_string()
             } else {
                 format!("no connection named {name}")
             };
-            self.report_error(message);
+            self.note_at(ai, message, true);
             return;
         };
         let (text, batch) = match &work {
@@ -582,7 +666,7 @@ impl SqlPane {
                 None
             };
             if let Some(what) = refused {
-                self.report_error(DbError::ReadOnly(what).to_string());
+                self.note_at(ai, DbError::ReadOnly(what).to_string(), true);
                 return;
             }
         }
@@ -626,7 +710,7 @@ impl SqlPane {
             )
         };
         let Some(job) = self.send(ci, kind_pending.0, kind_pending.1) else {
-            self.report_error("the database worker stopped".into());
+            self.note_at(ai, "the database worker stopped", true);
             return;
         };
         for stmt in &stmts {
@@ -637,6 +721,7 @@ impl SqlPane {
         console.busy = Some(job);
         console.started = Some(started);
         console.note = None;
+        console.last_sql = Some(text);
     }
 
     /// Writes the history of every connection to `sql-history.json` in the data folder.
@@ -730,6 +815,7 @@ impl SqlPane {
                 self.on_event(ci, event.id, event.result);
             }
         }
+        self.pump_reruns();
         changed
     }
 
@@ -782,16 +868,28 @@ impl SqlPane {
                 console,
                 result: tab,
             } => self.on_fetch(ci, console, tab, result),
-            Pending::Close => {}
+            Pending::Close | Pending::Silent => {}
             Pending::Tx { commit } => self.on_tx(ci, commit, result),
+            Pending::Save {
+                console,
+                tab,
+                table,
+                started,
+            } => self.on_save(ci, console, tab, &table, started, result),
+            Pending::Agent { query } => self.on_agent(ci, query, result),
         }
     }
 
     /// A job the failed worker never answered: its console stops waiting.
     fn on_failed(&mut self, pending: Pending, message: &str) {
+        if let Pending::Agent { query } = pending {
+            self.finish_agent(query, Some(message.to_string()));
+            return;
+        }
         let console = match pending {
             Pending::Run { console, .. }
             | Pending::Batch { console, .. }
+            | Pending::Save { console, .. }
             | Pending::Fetch { console, .. } => console,
             _ => return,
         };
@@ -844,7 +942,13 @@ impl SqlPane {
                 let rows = page.rows.len();
                 let done = page.done;
                 let open = if done { None } else { Some(handle) };
-                let grid = Grid::new(page, open);
+                let target = self.conns[ci]
+                    .schema
+                    .as_ref()
+                    .and_then(|schema| editable(&page.columns, schema));
+                let mut grid = Grid::new(page, open);
+                grid.sql = sql.to_string();
+                grid.target = target;
                 let detail = if done {
                     format!("{rows} rows")
                 } else {
@@ -861,7 +965,7 @@ impl SqlPane {
                 let tab = ResultTab {
                     id,
                     title: "#1".into(),
-                    body: Body::Grid(grid),
+                    body: Body::Grid(Box::new(grid)),
                 };
                 self.set_tab(console, tab, true);
                 self.log_entry(sql, ms, detail, false);
@@ -883,6 +987,7 @@ impl SqlPane {
             Ok(_) => {}
             Err(message) => {
                 self.log_entry(sql, ms, format!("error: {message}"), true);
+                self.mark_error(console, &message);
                 self.lines_tab(
                     console,
                     "error",
@@ -892,6 +997,14 @@ impl SqlPane {
                     }],
                 );
             }
+        }
+    }
+
+    /// Underlines the name an error message points at in the editor of console `console`.
+    fn mark_error(&mut self, console: u64, message: &str) {
+        if let (Some(index), Some(token)) = (self.console_index(console), error_token(message)) {
+            let version = self.consoles[index].editor.version();
+            self.consoles[index].error_mark = Some((token, version));
         }
     }
 
@@ -927,13 +1040,19 @@ impl SqlPane {
         for (k, set) in summary.result_sets.into_iter().enumerate() {
             let done = set.page.done;
             let rows = set.page.rows.len();
+            let target = self.conns[ci]
+                .schema
+                .as_ref()
+                .and_then(|schema| editable(&set.page.columns, schema));
             let mut grid = Grid::new(set.page, None);
+            grid.sql = set.sql.clone();
+            grid.target = target;
             grid.truncated = !done;
             let id = self.new_id();
             tabs.push(ResultTab {
                 id,
                 title: format!("#{}", k + 1),
-                body: Body::Grid(grid),
+                body: Body::Grid(Box::new(grid)),
             });
             let detail = if done {
                 format!("{rows} rows")
@@ -949,6 +1068,7 @@ impl SqlPane {
             line(format!("time: {} ms", summary.elapsed_ms)),
         ];
         if let Some(error) = &summary.error {
+            self.mark_error(console, &error.message);
             let text = format!("error in statement {}: {}", error.index + 1, error.message);
             self.log_entry(
                 &error.sql,
@@ -1296,6 +1416,25 @@ impl SqlPane {
                 self.active_console().editor.insert_text(&text);
                 self.focus = Focus::Editor;
             }
+            "sql.data" => {
+                let table = args.join(" ");
+                if table.trim().is_empty() {
+                    ctx.notify("usage: /data <table>");
+                } else {
+                    self.open_data_for_active(table.trim(), ctx);
+                }
+            }
+            "sql.structure" => {
+                let table = args.join(" ");
+                if table.trim().is_empty() {
+                    ctx.notify("usage: /structure <table>");
+                } else {
+                    self.open_structure_for_active(table.trim(), ctx);
+                }
+            }
+            "sql.save" => self.request_save(ctx),
+            "sql.ask_agent" => self.ask_agent_for_query(ctx),
+            "sql.agent_query" => self.agent_query(args),
             _ => return false,
         }
         true
@@ -1366,6 +1505,7 @@ impl Pane for SqlPane {
             ("m", "copy result as Markdown", "sql.copy_markdown"),
             ("y", "copy result as SQL INSERTs", "sql.copy_inserts"),
             ("x", "close console", "subtab.close"),
+            ("n", "ask the agent for a query", "sql.ask_agent"),
         ]
         .into_iter()
         .map(|(key, label, command)| MenuItem {
@@ -1421,15 +1561,36 @@ impl Pane for SqlPane {
         changed || busy
     }
 
-    fn tick_ctx(&mut self, _ctx: &mut Ctx) -> bool {
-        self.tick()
+    fn tick_ctx(&mut self, ctx: &mut Ctx) -> bool {
+        let changed = self.tick();
+        let answers = self.take_agent_answers();
+        let any = !answers.is_empty();
+        for answer in answers {
+            ctx.broadcast(robotou_core::PaneEvent::AgentToolResult {
+                chat_id: answer.chat_id,
+                call_id: answer.call_id,
+                ok: answer.ok,
+                content: answer.content,
+            });
+        }
+        changed || any
     }
 
     fn wants_esc(&self) -> bool {
+        let console = &self.consoles[self.active];
         self.popup.is_some()
-            || self.focus == Focus::Grid
-            || self.consoles[self.active].prompt.is_some()
-            || self.consoles[self.active].busy.is_some()
+            || matches!(self.focus, Focus::Grid | Focus::Filter)
+            || console.prompt.is_some()
+            || console.busy.is_some()
+            || console.complete.is_some()
+            || console
+                .results
+                .get(console.active)
+                .is_some_and(|t| matches!(&t.body, Body::Grid(g) if g.cell_edit.is_some()))
+    }
+
+    fn sql_snapshot(&self) -> Option<SqlSnapshot> {
+        self.sql_console_snapshot()
     }
 
     fn status(&self) -> Option<String> {

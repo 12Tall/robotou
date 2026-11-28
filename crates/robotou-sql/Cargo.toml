@@ -17,3 +17,7 @@ ratatui.workspace = true
 unicode-width.workspace = true
 robotou-core = { path = "../robotou-core" }
 robotou-editor = { path = "../robotou-editor" }
+nucleo-matcher.workspace = true
+
+[dev-dependencies]
+insta.workspace = true

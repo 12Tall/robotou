@@ -1,0 +1,56 @@
+---
+source: crates/robotou-sql/src/pane/tests_step3.rs
+expression: "screen(&mut pane, 110, 52, true)"
+---
+▾ ● demo                      │ demo · console 1 ×  structure · issues ×
+  ▸ ⚙ commits 80              │  1
+  ▸ ⚙ issues 80               │
+  ▸ ⚙ users 40                │
++ connection                  │
+                              │
+                              │
+                              │
+                              │
+                              │
+                              │
+                              │
+                              │
+                              │
+                              │
+                              │
+                              │
+                              │
+                              │
+                              │
+                              │ structure
+                              │issues (table · 80 rows)
+                              │
+                              │Columns
+                              │  name      type     null      default  key
+                              │  id        INTEGER                     PK 1
+                              │  title     TEXT     NOT NULL
+                              │  state     TEXT               'open'
+                              │  assignee  TEXT
+                              │
+                              │Indexes
+                              │  name          columns
+                              │  issues_state  (state)
+                              │
+                              │Foreign keys
+                              │  issues(assignee) → users(name)   ON UPDATE CASCADE   ON DELETE SET NULL
+                              │
+                              │Incoming links
+                              │  none
+                              │
+                              │Checks
+                              │  CHECK (state IN ('open', 'closed'))
+                              │
+                              │CREATE statement
+                              │  CREATE TABLE issues(
+                              │      id INTEGER PRIMARY KEY,
+                              │      title TEXT NOT NULL,
+                              │      state TEXT CHECK (state IN ('open', 'closed')) DEFAULT 'open',
+                              │      assignee TEXT REFERENCES users(name) ON UPDATE CASCADE ON DELETE SET NULL
+                              │  )
+                              │
+                              │log ▸ nothing run yet

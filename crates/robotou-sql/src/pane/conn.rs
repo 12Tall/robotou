@@ -41,6 +41,17 @@ pub enum Pending {
     Close,
     /// Commit (true) or rollback (false) of the open transaction.
     Tx { commit: bool },
+    /// A save of grid edits: the batch that writes them, for `table`, shown in `tab` of `console`.
+    Save {
+        console: u64,
+        tab: u64,
+        table: String,
+        started: Instant,
+    },
+    /// An answer nobody shows (a BEGIN, the rollback after a failed save).
+    Silent,
+    /// A `sql_query` call of the agent, with its state in the pane.
+    Agent { query: u64 },
 }
 
 /// One connection.

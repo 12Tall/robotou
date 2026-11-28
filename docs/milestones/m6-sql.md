@@ -69,3 +69,47 @@ The office tab stays hidden.
    connections config, `/connect` `/demo`, session.
 3. Editable grid, data view with filter / sort / paging, structure view, autocomplete, `@sql` mention and
    the `sql_query` agent tool.
+
+## Notes
+
+Decisions and deviations taken while building steps 1–3:
+
+- **Single-cursor worker.** Each connection runs one worker thread with at most one open cursor.
+  Saves and agent queries close the connection's open cursor before they start. The agent's
+  `sql_query` refuses to run while a console query is in flight ("busy, try again") instead of
+  queueing.
+- **Demo database is saved to `connections.toml`** on first use, so `/demo` shows up in the tree
+  after a restart like any other connection.
+- **Log toggle:** Alt+L, the `sql.toggle_log` command, or a click on the log strip.
+- **Esc-menu keys.** `e` is a global key, so the agent prefill entry uses `n` ("ask the agent for a
+  query"). The structure view has no Esc-menu entry: it is opened from the ⚙ click, `s` in the tree,
+  or `/structure <table>`.
+- **Typing wins over copy in editable results.** `y` and `Y` type into a cell when the result is
+  editable; copy-cell and copy-row keep working on read-only results.
+- **Saves run in a savepoint.** A save is a `SAVEPOINT robotou_save`, the statements, then
+  `RELEASE robotou_save`, inside the connection's transaction (begun first when none is open). A
+  failing statement rolls back to the savepoint, keeps the edits in the grid, and reports the change
+  index. Known limitation: the toolbar's changed-row counter (`TxState.rows`) is not decremented by a
+  rollback to a savepoint, so after a failed save the count can be higher than the real number of
+  changes until the transaction ends.
+- **Re-runs after a save.** Consoles on the same connection that reference the saved table are queued
+  and re-run one at a time, so they show the saved values.
+- **Data views** are not restored with the session; reopen them from the tree. Paging uses a "full
+  page means there may be more" heuristic, so a table whose row count is an exact multiple of the page
+  size shows one empty page at the end.
+- **Custom SQL in a data view** disables the filter bar; `↺ table view` restores the generated query.
+- **Autocomplete** ranks with nucleo-matcher, case-insensitive. Context detection is a pure function
+  (`complete::detect`) with unit tests for the table, column, qualified and keyword contexts.
+- **Error underline** marks the name in `no such column/table/function/…: x` and `near "x": syntax
+  error` until the next edit of the console's text.
+- **`sql_query` agent tool** is `ReadOnly`; it is assumed to run without an approval prompt, like the
+  other read-only tools. Writes are refused
+  with "sql_query only runs read-only statements; ask the user to run writes". Results are capped at
+  500 rows (default 50) and the answer says how many rows were left out.
+  Two more guards: the worker runs agent statements with `RunReadOnly`, which asks SQLite
+  (`sqlite3_stmt_readonly`) to confirm the statement does not write, and pragmas are limited to
+  introspection (`table_info`, `index_list`, `foreign_key_list`, …), because pragmas such as
+  `foreign_keys` or `writable_schema` change the connection without writing to the file.
+- **Snapshots:** the editable grid with a pending change and the structure view of `issues` are text
+  snapshots; the yellow changed cells and the struck-through deletions are checked by cell-state tests,
+  since a text snapshot cannot show colours.

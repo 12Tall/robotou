@@ -38,6 +38,9 @@ pub enum DbError {
     /// A query was expected, but the statement returns no rows to page.
     #[error("this statement returns no rows to page; use execute")]
     NotAQuery,
+    /// A statement that the engine says would change the database, where only reads are allowed.
+    #[error("the statement would change the database, so it is refused")]
+    NotReadOnly,
 }
 
 /// Name, declared type and origin of one result column.
@@ -98,6 +101,10 @@ pub trait Db: Send {
     /// Opens a cursor over a query (one statement that returns rows). The connection is
     /// borrowed until the cursor is dropped.
     fn open_query<'a>(&'a mut self, sql: &str) -> Result<Box<dyn Cursor + 'a>>;
+
+    /// Like `open_query`, but the engine must also confirm that the statement does not
+    /// change the database (SQLite: `sqlite3_stmt_readonly`). Used for agent queries.
+    fn open_read_only_query<'a>(&'a mut self, sql: &str) -> Result<Box<dyn Cursor + 'a>>;
 
     /// Runs one statement that is not paged: writes, DDL, transaction control, settings.
     /// Write and DDL statements first open a transaction when none is open.
@@ -207,6 +214,26 @@ pub fn single_statement(sql: &str) -> Result<Stmt> {
     }
 }
 
+impl SqliteDb {
+    fn open_cursor<'a>(&'a mut self, sql: &str, strict: bool) -> Result<Box<dyn Cursor + 'a>> {
+        let stmt = single_statement(sql)?;
+        if sqlsplit::classify(&stmt) != Kind::Read {
+            return Err(DbError::NotAQuery.into());
+        }
+        let prepared = self.conn.prepare(&stmt.text)?;
+        if strict && !prepared.readonly() {
+            return Err(DbError::NotReadOnly.into());
+        }
+        let columns = column_metas(&prepared);
+        Ok(Box::new(SqliteCursor {
+            stmt: prepared,
+            columns,
+            peeked: None,
+            done: false,
+        }))
+    }
+}
+
 impl Db for SqliteDb {
     fn dialect(&self) -> Dialect {
         Dialect::Sqlite
@@ -217,18 +244,11 @@ impl Db for SqliteDb {
     }
 
     fn open_query<'a>(&'a mut self, sql: &str) -> Result<Box<dyn Cursor + 'a>> {
-        let stmt = single_statement(sql)?;
-        if sqlsplit::classify(&stmt) != Kind::Read {
-            return Err(DbError::NotAQuery.into());
-        }
-        let prepared = self.conn.prepare(&stmt.text)?;
-        let columns = column_metas(&prepared);
-        Ok(Box::new(SqliteCursor {
-            stmt: prepared,
-            columns,
-            peeked: None,
-            done: false,
-        }))
+        self.open_cursor(sql, false)
+    }
+
+    fn open_read_only_query<'a>(&'a mut self, sql: &str) -> Result<Box<dyn Cursor + 'a>> {
+        self.open_cursor(sql, true)
     }
 
     fn execute(&mut self, sql: &str) -> Result<ExecResult> {
@@ -548,6 +568,23 @@ mod tests {
         db.commit().unwrap();
         assert!(db.execute("INSERT INTO t VALUES (NULL)").is_err());
         assert!(!db.in_transaction());
+    }
+
+    #[test]
+    fn read_only_query_refuses_pragmas_that_write_the_database() {
+        let mut db = memory();
+        db.execute("CREATE TABLE t (x)").unwrap();
+        // `PRAGMA user_version(7)` writes the database header.
+        let err = db
+            .open_read_only_query("PRAGMA user_version(7)")
+            .err()
+            .expect("refused");
+        assert!(matches!(
+            err.downcast_ref::<DbError>(),
+            Some(DbError::NotReadOnly)
+        ));
+        assert!(db.open_read_only_query("SELECT * FROM t").is_ok());
+        assert!(db.open_read_only_query("PRAGMA table_info(t)").is_ok());
     }
 
     #[test]

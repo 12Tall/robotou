@@ -1,13 +1,14 @@
 ---
 source: crates/robotou/src/tests.rs
+assertion_line: 1508
 expression: text
 ---
 " 1 code   2 sql   3 web   4 settings                                                        files   git   term   agent  "
 "┌ 1 SQL ───────────────────────────────────────────────────────────────────────────────────────────────────────────────┐"
 "│▾ ● demo                      │ demo · console 1 ×                                                                    │"
-"│  ▸ commits 80                │▌ 1 SELECT id, name, email FROM users ORDER BY id LIMIT 5;                             │"
-"│  ▸ issues 80                 │                                                                                       │"
-"│  ▸ users 40                  │                                                                                       │"
+"│  ▸ ⚙ commits 80              │▌ 1 SELECT id, name, email FROM users ORDER BY id LIMIT 5;                             │"
+"│  ▸ ⚙ issues 80               │                                                                                       │"
+"│  ▸ ⚙ users 40                │                                                                                       │"
 "│+ connection                  │                                                                                       │"
 "│                              │                                                                                       │"
 "│                              │                                                                                       │"

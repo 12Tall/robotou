@@ -676,7 +676,7 @@ data: {\"type\":\"message_stop\"}
         );
 
         let tools = body["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 12);
+        assert_eq!(tools.len(), 13);
         for (i, t) in tools.iter().enumerate() {
             assert_eq!(t["eager_input_streaming"], true, "tool {i}");
             assert!(t.get("input_schema").is_some());
@@ -685,7 +685,7 @@ data: {\"type\":\"message_stop\"}
                 t["name"] == last_name.as_str()
             );
         }
-        assert_eq!(tools[11]["cache_control"], json!({"type": "ephemeral"}));
+        assert_eq!(tools[12]["cache_control"], json!({"type": "ephemeral"}));
 
         assert_eq!(
             body["messages"],

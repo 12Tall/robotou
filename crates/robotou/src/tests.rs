@@ -643,7 +643,7 @@ fn menu_context_keys_do_not_shadow_global_keys() {
             item.key
         );
         assert!(
-            item.key.len() == 1 && "bcdimruxy".contains(&item.key),
+            item.key.len() == 1 && "bcdimnruxy".contains(&item.key),
             "key {}",
             item.key
         );
@@ -1504,6 +1504,13 @@ fn sql_tab_with_the_demo_database_and_a_select_screen() {
     );
     press(&mut app, KeyCode::Enter, KeyModifiers::CONTROL);
     pump_sql(&mut app);
-    let text = screen_sized(&mut app, 120, 32);
+    // The schema loads on its own job, so wait for the tree as well.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut text = screen_sized(&mut app, 120, 32);
+    while text.contains("reading schema") && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+        app.tick();
+        text = screen_sized(&mut app, 120, 32);
+    }
     insta::assert_snapshot!("sql_tab_demo_select", text);
 }

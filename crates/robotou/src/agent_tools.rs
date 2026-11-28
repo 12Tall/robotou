@@ -699,6 +699,10 @@ impl App {
                 }
                 _ => (false, "missing query".to_string()),
             },
+            "sql_query" => {
+                self.start_sql_query(chat_id, call_id, &input);
+                return;
+            }
             "read_page" => match str_arg(&input, "url").map(str::trim) {
                 Ok(url) if !url.is_empty() => {
                     self.start_read(chat_id, call_id, url.to_string());
@@ -709,6 +713,47 @@ impl App {
             other => (false, format!("unknown tool: {other}")),
         };
         self.answer_agent(chat_id, call_id, answer.0, answer.1);
+    }
+
+    /// `sql_query`: the SQL pane checks that the statement only reads, runs it on the active
+    /// connection and answers later, from its `tick_ctx`. Without a SQL tab the answer is an error
+    /// now.
+    fn start_sql_query(&mut self, chat_id: u64, call_id: String, input: &Value) {
+        let sql = str_arg(input, "sql").unwrap_or("").trim().to_string();
+        if sql.is_empty() {
+            self.answer_agent(chat_id, call_id, false, "missing sql".to_string());
+            return;
+        }
+        let request = serde_json::json!({
+            "chat_id": chat_id,
+            "call_id": call_id.clone(),
+            "sql": sql,
+            "max_rows": input.get("max_rows").and_then(Value::as_u64),
+        })
+        .to_string();
+        let Some(pane_id) = self.sql_pane_id() else {
+            self.answer_agent(
+                chat_id,
+                call_id,
+                false,
+                "there is no SQL tab; the user opens a database with /connect or /demo".to_string(),
+            );
+            return;
+        };
+        let mut ctx = Ctx::new();
+        let handled = self
+            .panes
+            .get_mut(&pane_id)
+            .is_some_and(|pane| pane.run_command("sql.agent_query", &[request], &mut ctx));
+        self.process_requests(ctx.take_requests());
+        if !handled {
+            self.answer_agent(
+                chat_id,
+                call_id,
+                false,
+                "the SQL pane cannot run queries".to_string(),
+            );
+        }
     }
 
     /// `read_page`: fetches the page on a thread. The text is cut to the result limit; the page

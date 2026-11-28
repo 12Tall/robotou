@@ -5,8 +5,11 @@ use std::time::Instant;
 
 use robotou_editor::buffer::Buffer;
 
+use super::complete::Completion;
+use super::dataview::DataView;
 use super::grid::Grid;
 use super::highlight::{self, Span};
+use super::structure::DocLine;
 use crate::sqlsplit::{self, Stmt};
 
 /// What a run will send, kept while a confirmation is asked.
@@ -33,13 +36,24 @@ pub struct Line {
     pub error: bool,
 }
 
+/// A text document: the structure view of a table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Doc {
+    /// The lines.
+    pub lines: Vec<DocLine>,
+    /// First line shown.
+    pub top: usize,
+}
+
 /// What a result tab shows.
 #[derive(Debug)]
 pub enum Body {
     /// A result set.
-    Grid(Grid),
+    Grid(Box<Grid>),
     /// Messages: rows affected, errors, the batch summary.
     Lines(Vec<Line>),
+    /// A document that scrolls (structure view).
+    Doc(Doc),
 }
 
 /// One result tab of a console.
@@ -82,6 +96,17 @@ pub struct Console {
     pub note: Option<Line>,
     /// Statements of the text.
     pub analysis: Analysis,
+    /// Shown in the console strip instead of the connection name: the table of a data view.
+    pub title: Option<String>,
+    /// The statement last sent to the worker from this console.
+    pub last_sql: Option<String>,
+    /// The data view, when this console shows a table.
+    pub data: Option<DataView>,
+    /// The open completion popup.
+    pub complete: Option<Completion>,
+    /// The name an error message pointed at, and the editor version it was shown at. The
+    /// underline goes once the text changes.
+    pub error_mark: Option<(String, u64)>,
 }
 
 impl Console {
@@ -100,6 +125,11 @@ impl Console {
             prompt: None,
             note: None,
             analysis: Analysis::default(),
+            title: None,
+            last_sql: None,
+            data: None,
+            complete: None,
+            error_mark: None,
         }
     }
 
@@ -117,6 +147,13 @@ impl Console {
         &self.analysis
     }
 
+    /// The statement under the cursor, without caching (for read-only views of the console).
+    pub fn statement_text(&self) -> Option<String> {
+        let text = self.editor.rope.to_string();
+        let stmts = sqlsplit::split(&text);
+        sqlsplit::statement_at(&stmts, self.byte_offset_of_cursor()).map(|s| s.text.clone())
+    }
+
     /// The statement under the cursor, as text. `None` in blank space or comments.
     pub fn statement_at_cursor(&mut self) -> Option<String> {
         let offset = self.byte_offset_of_cursor();
@@ -132,12 +169,20 @@ impl Console {
     }
 
     /// Byte offset of the cursor in the text.
-    fn byte_offset_of_cursor(&self) -> usize {
+    pub fn byte_offset_of_cursor(&self) -> usize {
         let index = self.editor.char_index(self.editor.cursor);
         let text = self.editor.rope.to_string();
         text.char_indices()
             .nth(index)
             .map_or(text.len(), |(byte, _)| byte)
+    }
+
+    /// The document of the shown tab, mutably.
+    pub fn active_doc_mut(&mut self) -> Option<&mut Doc> {
+        match self.active_tab_mut()?.body {
+            Body::Doc(ref mut doc) => Some(doc),
+            _ => None,
+        }
     }
 
     /// The shown result tab, mutably.
@@ -154,8 +199,22 @@ impl Console {
     pub fn active_grid_mut(&mut self) -> Option<&mut Grid> {
         match self.active_tab_mut()?.body {
             Body::Grid(ref mut grid) => Some(grid),
-            Body::Lines(_) => None,
+            Body::Lines(_) | Body::Doc(_) => None,
         }
+    }
+
+    /// The last result tab that is a grid.
+    pub fn last_grid(&self) -> Option<&Grid> {
+        self.results.iter().rev().find_map(|t| match &t.body {
+            Body::Grid(grid) => Some(&**grid),
+            _ => None,
+        })
+    }
+
+    /// Replaces the whole text of the editor (the cursor goes to the start).
+    pub fn set_text(&mut self, text: &str) {
+        self.editor = Buffer::from_text(None, text);
+        self.complete = None;
     }
 
     /// Makes `index` the shown tab (clamped).
