@@ -31,13 +31,15 @@ Run from your project directory. Git features require `git` on PATH; language se
 installed separately. Agent network providers require their configured credentials.
 SQLite is bundled; source builds require a C toolchain as well as Rust.
 
-## Checks (same as CI)
+## Local checks
 
 ```sh
 cargo fmt --all --check
-cargo clippy --all-targets --all-features -- -D warnings
-cargo test
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-features
 ```
+
+CI also treats compiler warnings as errors and runs the test suite on both Linux and Windows.
 
 ## Releases
 
