@@ -86,8 +86,8 @@ impl SessionFile {
     }
 }
 
-/// `<data dir>/sessions/<name>.json`, where the data dir comes from `directories`
-/// (`ProjectDirs::from("", "", "robotou")`). Returns `None` if there is no home directory
+/// `<data dir>/sessions/<name>.json`, with the data dir from [`crate::config::data_dir`].
+/// Returns `None` if there is no home directory
 /// or the name is not a plain file name (letters, digits, `-`, `_`, `.`; no leading dot).
 pub fn session_path(name: &str) -> Option<PathBuf> {
     let valid = !name.is_empty()
@@ -98,9 +98,8 @@ pub fn session_path(name: &str) -> Option<PathBuf> {
     if !valid {
         return None;
     }
-    let dirs = directories::ProjectDirs::from("", "", "robotou")?;
     Some(
-        dirs.data_dir()
+        crate::config::data_dir()?
             .join("sessions")
             .join(format!("{name}.json")),
     )

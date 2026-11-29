@@ -3,9 +3,7 @@
 //! default because it depends on the platform's pseudo terminal; CI runs it
 //! on Linux, Windows and macOS with `cargo test -p robotou --test pty_smoke -- --ignored`.
 //!
-//! On Linux and macOS the app's config and data go to a temporary home. Windows has no
-//! environment override for those folders, so there the test uses a session name of its own and
-//! deletes that session file afterwards (the log file stays, as for any run).
+//! `ROBOTOU_HOME` points the app's config, sessions and logs at a temporary folder.
 
 use std::fs;
 use std::io::{Read, Write};
@@ -51,17 +49,7 @@ impl App {
         cmd.args(["--fresh", "--session", session]);
         cmd.cwd(project);
         cmd.env("TERM", "xterm-256color");
-        if cfg!(unix) {
-            cmd.env("HOME", home);
-            for var in [
-                "XDG_CONFIG_HOME",
-                "XDG_DATA_HOME",
-                "XDG_STATE_HOME",
-                "XDG_CACHE_HOME",
-            ] {
-                cmd.env(var, home.join(var.to_ascii_lowercase()));
-            }
-        }
+        cmd.env(robotou_core::config::HOME_ENV, home);
         let child = pair.slave.spawn_command(cmd).expect("start robotou");
         // The parent must not keep the slave open, or the reader never sees the end of output.
         drop(pair.slave);
@@ -216,13 +204,14 @@ fn open_edit_save_and_quit() {
     let screen = app.contents();
     drop(app);
 
-    // Elsewhere the session file is inside `home`, removed below.
-    if cfg!(windows) {
-        if let Some(path) = robotou_core::session::session_path(&session) {
-            let _ = fs::remove_file(path);
-        }
-    }
+    // Quitting saves the session; finding it here shows the app honoured ROBOTOU_HOME.
+    let session_file = home
+        .join("data")
+        .join("sessions")
+        .join(format!("{session}.json"));
+    let session_saved = session_file.is_file();
     let _ = fs::remove_dir_all(&project);
     let _ = fs::remove_dir_all(&home);
     assert!(succeeded, "robotou exited with an error:\n{screen}");
+    assert!(session_saved, "no session at {}", session_file.display());
 }

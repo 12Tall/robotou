@@ -720,10 +720,7 @@ pub fn search_template(config_toml: &str) -> String {
 pub fn download_dir() -> PathBuf {
     directories::UserDirs::new()
         .and_then(|dirs| dirs.download_dir().map(Path::to_path_buf))
-        .or_else(|| {
-            directories::ProjectDirs::from("", "", "robotou")
-                .map(|dirs| dirs.data_dir().join("downloads"))
-        })
+        .or_else(|| robotou_core::config::data_dir().map(|dir| dir.join("downloads")))
         .unwrap_or_else(|| std::env::temp_dir().join("robotou-downloads"))
 }
 
