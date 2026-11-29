@@ -1920,6 +1920,7 @@ dependencies = [
  "ignore",
  "insta",
  "nucleo-matcher",
+ "portable-pty",
  "ratatui",
  "regex",
  "robotou-agent",
@@ -1937,6 +1938,7 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+ "vt100",
 ]
 
 [[package]]
