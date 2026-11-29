@@ -22,8 +22,7 @@ opens URLs rather than LSP definitions. LSP and Agent use worker threads, not an
 
 See [M6: SQL v1 and settings v1](milestones/m6-sql-settings.md). Confirmed scope: local SQLite first,
 settings apply on restart, SQL and settings delivered separately. SQL is merged with Linux/Windows
-CI passing. Settings is implemented locally with automated and Linux real-PTY smoke coverage;
-Settings CI and human terminal acceptance remain.
+CI passing. Settings is merged with Linux/Windows CI passing; human terminal acceptance remains.
 
 - [x] Agree on SQL v1 scope and acceptance criteria.
 - [x] Replace the SQL placeholder with a database/query/results workflow.
@@ -31,7 +30,7 @@ Settings CI and human terminal acceptance remain.
 - [x] Verify SQL with Linux real-PTY smoke and Linux/Windows CI ([merged run](https://github.com/12Tall/robotou/actions/runs/45969242185)).
 - [x] Replace the settings placeholder with validated configuration editing.
 - [x] Add settings documentation, deterministic tests and Linux real-PTY smoke.
-- [ ] Confirm Settings Linux/Windows CI for its submitted revision.
+- [x] Confirm Settings Linux/Windows CI for its submitted revision ([PR run](https://github.com/12Tall/robotou/actions/runs/45974272219), [merged run](https://github.com/12Tall/robotou/actions/runs/46240421797)).
 - [ ] Complete human visual/interactive terminal acceptance on Linux and Windows.
 
 ## Follow-up backlog

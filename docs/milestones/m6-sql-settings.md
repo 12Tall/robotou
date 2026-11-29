@@ -1,8 +1,8 @@
 # Milestone 6: SQL v1 and settings v1
 
-Status: **SQL merged and CI validated; Settings implemented locally**. Both have local automated
-and Linux real-PTY scripted smoke coverage. Settings CI and human visual terminal acceptance
-remain outstanding. M6 as a whole is not fully accepted.
+Status: **SQL and Settings merged and CI validated**. Both have local automated and Linux
+real-PTY scripted smoke coverage. Human visual terminal acceptance remains outstanding. M6 as a
+whole is not fully accepted.
 
 ## Confirmed scope
 
@@ -111,7 +111,8 @@ builder, themes editor and live reload are out of scope.
 - [x] Snapshot tests cover paths, help, validation errors and saved-but-not-active state.
 - [x] Linux real-PTY smoke verifies dirty navigation/cancel, valid save, invalid-save preservation,
       external-change rejection/reload, and a saved F7 keybinding becoming active only after restart.
-- [ ] Settings Linux and Windows CI pass for the submitted revision.
+- [x] Settings Linux and Windows CI pass for the submitted revision ([PR run](https://github.com/12Tall/robotou/actions/runs/45974272219),
+      [merged run](https://github.com/12Tall/robotou/actions/runs/46240421797)).
 
 ### Settings implementation notes
 
