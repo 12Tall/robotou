@@ -273,6 +273,16 @@ impl Keymap {
             km.push_parsed(key, command, Some("sql"))
                 .expect("SQL key table must parse");
         }
+        for (key, command) in [
+            ("ctrl+f", "editor.find"),
+            ("ctrl+r", "editor.replace"),
+            ("ctrl+g", "editor.goto_line"),
+            ("f3", "editor.find_next"),
+            ("shift+f3", "editor.find_prev"),
+        ] {
+            km.push_parsed(key, command, Some("settings"))
+                .expect("settings key table must parse");
+        }
         km
     }
 
@@ -310,16 +320,18 @@ impl Keymap {
     /// condition. Other entries are appended, so they win over the defaults.
     pub fn merge_toml(&mut self, src: &str) -> Result<(), KeymapError> {
         let file: KeymapFile = toml::from_str(src)?;
+        let mut next = self.clone();
         for entry in file.bind {
             let chord = Chord::parse(&entry.key)?;
             let when = entry.when.as_deref().map(|w| When(w.to_string()));
             if entry.command.trim().is_empty() {
-                self.bindings
+                next.bindings
                     .retain(|b| !(b.chord == chord && b.when == when));
             } else {
-                self.push_parsed(&entry.key, &entry.command, entry.when.as_deref())?;
+                next.push_parsed(&entry.key, &entry.command, entry.when.as_deref())?;
             }
         }
+        *self = next;
         Ok(())
     }
 
@@ -356,7 +368,7 @@ impl Keymap {
 
 /// Path of the user keymap: `<config dir>/robotou/keymap.toml`.
 pub fn user_keymap_path() -> Option<PathBuf> {
-    directories::ProjectDirs::from("", "", "robotou").map(|d| d.config_dir().join("keymap.toml"))
+    crate::config::keymap_path()
 }
 
 #[cfg(test)]
@@ -366,6 +378,16 @@ mod tests {
 
     fn ev(code: KeyCode, mods: KeyModifiers) -> KeyEvent {
         KeyEvent::new(code, mods)
+    }
+
+    #[test]
+    fn invalid_override_is_atomic_even_after_a_valid_entry() {
+        let mut keymap = Keymap::defaults();
+        let before = keymap.clone();
+        let text =
+            "[[bind]]\nkey='ctrl+q'\ncommand=''\n[[bind]]\nkey='invalid-key'\ncommand='app.quit'";
+        assert!(keymap.merge_toml(text).is_err());
+        assert_eq!(keymap, before);
     }
 
     #[test]

@@ -1,0 +1,28 @@
+---
+source: crates/robotou/src/panes/settings/tests.rs
+expression: screen(&mut p)
+---
+Settings: config.toml | RESTART REQUIRED — active settings unchanged
+<CONFIG>/config.toml
+ 1 [agent]
+ 2 provider = 'ollama'
+ 3
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+Draft resolved. Repeat the navigation/close/quit command to continue.

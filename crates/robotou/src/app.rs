@@ -306,6 +306,8 @@ impl App {
                 };
                 let kind = if tab.name == "sql" {
                     PaneKind::Sql
+                } else if tab.name == "settings" {
+                    PaneKind::Settings
                 } else {
                     PaneKind::Placeholder(tab.name.clone())
                 };
@@ -618,7 +620,7 @@ impl App {
         let mut ctx = Ctx::new();
         if let Some(pane) = self.panes.get_mut(&id) {
             let command = match pane.kind() {
-                PaneKind::Editor | PaneKind::Sql => "editor.insert_text",
+                PaneKind::Editor | PaneKind::Sql | PaneKind::Settings => "editor.insert_text",
                 PaneKind::Terminal => "term.paste",
                 PaneKind::Agent => "agent.paste",
                 _ => return,
@@ -751,6 +753,9 @@ impl App {
     /// Shows the code tab, focuses the editor that takes files and runs the editor command
     /// `command` with `args` in it (`editor.open_path` or `editor.open_scratch`).
     pub(crate) fn show_in_editor(&mut self, command: &str, args: Vec<String>) {
+        if !self.allow_leave_focused() {
+            return;
+        }
         if !self.ws.select_tab_named("code") {
             self.notify("no code tab to open the file in");
             return;
@@ -849,6 +854,58 @@ impl App {
             }
         }
         false
+    }
+
+    /// A configuration draft may require save/discard before leaving it. Shared by keyboard,
+    /// command and mouse navigation so mouse clicks cannot bypass the dirty-state prompt.
+    pub(crate) fn allow_leave_focused(&mut self) -> bool {
+        let id = self.focused_id();
+        let mut ctx = Ctx::new();
+        let allowed = self
+            .panes
+            .get_mut(&id)
+            .is_none_or(|p| p.request_leave(&mut ctx));
+        self.process_requests(ctx.take_requests());
+        if !allowed {
+            self.changed = true;
+        }
+        allowed
+    }
+
+    fn run_settings_command(&mut self, id: &str, args: Vec<String>) -> anyhow::Result<()> {
+        if !self.ws.select_tab_named("settings") {
+            bail!("there is no settings tab");
+        }
+        self.after_tab_change();
+        let ids = self.ws.active_tab().layout.pane_ids();
+        let pane_id = if let Some(id) = ids.iter().copied().find(|id| {
+            self.panes
+                .get(id)
+                .is_some_and(|p| p.kind() == PaneKind::Settings)
+        }) {
+            id
+        } else {
+            let target = self.ws.active_tab().focus;
+            let id = self.ws.alloc_pane_id();
+            self.ws
+                .active_tab_mut()
+                .layout
+                .split(target, SplitDir::Right, id);
+            self.panes
+                .insert(id, make_pane(&PaneKind::Settings, &Value::Null));
+            id
+        };
+        self.focus_pane(pane_id);
+        let mut ctx = Ctx::new();
+        let handled = self
+            .panes
+            .get_mut(&pane_id)
+            .is_some_and(|p| p.run_command(id, &args, &mut ctx));
+        self.process_requests(ctx.take_requests());
+        if !handled {
+            bail!("unknown command: {id}");
+        }
+        Ok(())
     }
 
     /// SQL commands always target a SQL pane in the SQL workspace, even from another tab.
@@ -1002,6 +1059,24 @@ impl App {
 
     /// Runs the command `id` with its arguments.
     pub fn execute(&mut self, id: &str, args: Vec<String>) -> anyhow::Result<()> {
+        let in_place = id.starts_with("settings.")
+            || (id.starts_with("editor.") && id != "editor.open")
+            || matches!(
+                id,
+                "cmdline.prefill"
+                    | "cmdline.open"
+                    | "palette.open"
+                    | "menu.open"
+                    | "pane.send_esc"
+                    | "session.save"
+                    | "subtab.prev"
+                    | "subtab.next"
+                    | "subtab.new"
+                    | "subtab.close"
+            );
+        if !in_place && !self.allow_leave_focused() {
+            return Ok(());
+        }
         match id {
             "tab.next" => self.switch_tab(|ws| ws.next_tab()),
             "tab.prev" => self.switch_tab(|ws| ws.prev_tab()),
@@ -1056,6 +1131,7 @@ impl App {
             id if id.starts_with("agent.") => self.run_agent_command(id, args)?,
             id if id.starts_with("browser.") => self.run_browser_command(id, args)?,
             id if id.starts_with("sql.") => self.run_sql_command(id, args)?,
+            id if id.starts_with("settings.") => self.run_settings_command(id, args)?,
             "goto.file" => self.open_goto(),
             "palette.open" => self.mode = Mode::Palette(PaletteState::default()),
             "cmdline.open" => self.mode = Mode::CmdLine(CmdLineState::default()),
@@ -1417,7 +1493,11 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("lsp.format", "Format document").slash("format"),
         CommandSpec::new("lsp.code_action", "Code actions"),
     ];
-    for spec in specs.into_iter().chain(crate::panes::sql::commands()) {
+    for spec in specs
+        .into_iter()
+        .chain(crate::panes::sql::commands())
+        .chain(crate::panes::settings::commands())
+    {
         r.register(spec);
     }
     r

@@ -12,6 +12,7 @@ anyhow.workspace = true
 thiserror.workspace = true
 toml.workspace = true
 ureq.workspace = true
+url.workspace = true
 robotou-core = { path = "../robotou-core" }
 ratatui.workspace = true
 unicode-width.workspace = true

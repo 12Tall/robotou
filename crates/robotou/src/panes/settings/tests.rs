@@ -1,0 +1,385 @@
+use super::*;
+use ratatui::{
+    backend::TestBackend,
+    crossterm::event::{MouseButton, MouseEventKind},
+    Terminal,
+};
+use robotou_core::{Hit, PaneKind};
+use std::fs;
+use tempfile::TempDir;
+
+fn draft(p: &mut SettingsPane, text: &str) {
+    p.editor = EditorPane::draft("settings", text);
+}
+fn key(p: &mut SettingsPane, code: KeyCode) {
+    p.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &mut Ctx::new());
+}
+fn screen(p: &mut SettingsPane) -> String {
+    let area = Rect::new(0, 0, 90, 24);
+    let mut buf = Buffer::empty(area);
+    p.render(area, &mut buf, true);
+    let text = (0..area.height)
+        .map(|y| {
+            (0..area.width)
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+                .trim_end()
+                .to_owned()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    p.dir.as_ref().map_or(text.clone(), |d| {
+        normalize_config_paths(&text, &d.display().to_string())
+    })
+}
+
+// Normalize only the fixture path, not backslashes in the edited TOML or help text.
+fn normalize_config_paths(text: &str, directory: &str) -> String {
+    text.replace(directory, "<CONFIG>")
+        .replace("<CONFIG>\\", "<CONFIG>/")
+}
+
+#[test]
+fn snapshot_paths_are_portable_without_rewriting_toml_backslashes() {
+    let expected =
+        "<CONFIG>\nConfig: <CONFIG>/config.toml\nKeys: <CONFIG>/keymap.toml\npattern = 'a\\b'";
+    for (directory, separator) in [("/tmp/fixture", "/"), (r"C:\Temp\fixture", "\\")] {
+        let input = format!("{directory}\nConfig: {directory}{separator}config.toml\nKeys: {directory}{separator}keymap.toml\npattern = 'a\\b'");
+        assert_eq!(normalize_config_paths(&input, directory), expected);
+    }
+}
+
+#[test]
+fn pure_validators_reject_component_errors_and_keep_unrelated_sections() {
+    for text in [
+        "[broken",
+        "[lsp.rust]\ncommand=[]",
+        "[providers.custom]\nmodel='x'",
+        "[providers.openai]\nbase_url='not a URL'",
+        "[providers.openai]\nbase_url='file:///tmp/provider'",
+        "[providers.openai]\nmodel=' '",
+        "[agent]\nprovider='missing'",
+        "[agent]\nmax_tool_rounds=200",
+        "[agent]\nshow_pages='yes'",
+        "browser=1",
+        "[browser]\nsearch_url=12",
+        "[browser]\nsearch_url='file:///tmp/{}'",
+        "[browser]\nhome='not a URL'",
+        "[browser]\nhome='file:///tmp/page'",
+    ] {
+        assert!(FileKind::Config.validate(text).is_err(), "{text}");
+    }
+    assert!(FileKind::Config
+        .validate("# untouched\n[future]\nvalue=123\n")
+        .is_ok());
+    for text in [
+        "bind=1",
+        "[[bind]]\nkey='invalid-key'\ncommand='app.quit'",
+        "[[bind]]\nkey='ctrl+s'\ncommand=3",
+    ] {
+        assert!(FileKind::Keymap.validate(text).is_err(), "{text}");
+    }
+    FileKind::Keymap
+        .validate("[[bind]]\nkey='ctrl+s'\ncommand=''\nwhen='settings'")
+        .unwrap();
+}
+
+#[test]
+fn save_creates_only_on_request_and_preserves_exact_text() {
+    let dir = TempDir::new().unwrap();
+    let nested = dir.path().join("config");
+    let (mut document, text) = Document::load(&nested, FileKind::Config).unwrap();
+    assert!(text.is_empty());
+    assert!(!nested.exists());
+    let text = "# comment remains\n[future]\nkey = 'untouched'\n[agent]\nprovider='ollama'\n";
+    document.save(text).unwrap();
+    assert_eq!(fs::read_to_string(&document.path).unwrap(), text);
+    assert!(!document.changed(text));
+    assert!(!document.missing());
+    assert_eq!(fs::read_dir(&nested).unwrap().count(), 1);
+    let before = fs::read(&document.path).unwrap();
+    assert!(document.save("[agent]\neffort='nonsense'").is_err());
+    assert_eq!(fs::read(&document.path).unwrap(), before);
+    assert_eq!(fs::read_dir(&nested).unwrap().count(), 1);
+}
+
+#[test]
+fn external_creation_modification_and_deletion_all_conflict() {
+    let dir = TempDir::new().unwrap();
+    let (mut document, _) = Document::load(dir.path(), FileKind::Config).unwrap();
+    fs::write(&document.path, "# external").unwrap();
+    assert!(document
+        .save("# mine")
+        .unwrap_err()
+        .to_string()
+        .contains("externally"));
+    let (mut document, _) = Document::load(dir.path(), FileKind::Config).unwrap();
+    fs::write(&document.path, "# changed again").unwrap();
+    assert!(document.save("# mine").is_err());
+    assert_eq!(
+        fs::read_to_string(&document.path).unwrap(),
+        "# changed again"
+    );
+    fs::remove_file(&document.path).unwrap();
+    assert!(document.save("# mine").is_err());
+    assert!(!document.path.exists());
+}
+
+#[test]
+fn read_only_and_invalid_file_failures_do_not_destroy_previous_content() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("config.toml");
+    fs::write(&path, "# original").unwrap();
+    let (mut document, _) = Document::load(dir.path(), FileKind::Config).unwrap();
+    let original_permissions = fs::metadata(&path).unwrap().permissions();
+    let mut permissions = original_permissions.clone();
+    permissions.set_readonly(true);
+    fs::set_permissions(&path, permissions).unwrap();
+    assert!(document.save("# modified").is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "# original");
+    fs::set_permissions(&path, original_permissions).unwrap();
+    fs::write(&path, [0xff, 0xfe]).unwrap();
+    assert!(Document::load(dir.path(), FileKind::Config).is_err());
+    assert!(document.save("# mine").is_err());
+    assert_eq!(fs::read(&path).unwrap(), [0xff, 0xfe]);
+    fs::write(&path, vec![b' '; storage::MAX_CONFIG_BYTES + 1]).unwrap();
+    assert!(Document::load(dir.path(), FileKind::Config).is_err());
+}
+
+#[test]
+fn unavailable_directory_does_not_create_partial_files() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("parent");
+    let (mut document, _) = Document::load(&path, FileKind::Config).unwrap();
+    fs::write(&path, "blocking file").unwrap();
+    assert!(document.save("# value").is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "blocking file");
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinks_are_refused_and_regular_file_permissions_are_preserved() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("config.toml");
+    let target = dir.path().join("target");
+    fs::write(&target, "# target").unwrap();
+    symlink(&target, &path).unwrap();
+    assert!(Document::load(dir.path(), FileKind::Config).is_err());
+    fs::remove_file(&path).unwrap();
+    fs::write(&path, "# before").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+    let (mut document, _) = Document::load(dir.path(), FileKind::Config).unwrap();
+    document.save("# after").unwrap();
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    fs::remove_file(&path).unwrap();
+    symlink(&target, &path).unwrap();
+    assert!(document.save("# should not write").is_err());
+    assert_eq!(fs::read_to_string(target).unwrap(), "# target");
+}
+
+#[test]
+fn switching_and_closing_dirty_drafts_requires_save_discard_or_cancel() {
+    let dir = TempDir::new().unwrap();
+    let mut p = SettingsPane::with_dir(Some(dir.path().into()));
+    p.open(FileKind::Config).unwrap();
+    draft(&mut p, "[agent]\nprovider='ollama'");
+    p.request(Pending::Open(FileKind::Keymap)).unwrap();
+    assert!(p.pending.is_some());
+    key(&mut p, KeyCode::Esc);
+    assert!(p.dirty());
+    assert!(p.pending.is_none());
+    p.request(Pending::Open(FileKind::Keymap)).unwrap();
+    key(&mut p, KeyCode::Char('s'));
+    assert!(p.restart_required);
+    assert_eq!(p.document.as_ref().unwrap().kind, FileKind::Keymap);
+    assert!(fs::read_to_string(dir.path().join("config.toml"))
+        .unwrap()
+        .contains("ollama"));
+    draft(&mut p, "[[bind]]\nkey='ctrl+s'\ncommand='settings.save'");
+    p.request(Pending::Close).unwrap();
+    assert!(p.pending.is_some());
+    key(&mut p, KeyCode::Char('d'));
+    assert!(p.document.is_none());
+    assert!(!dir.path().join("keymap.toml").exists());
+    assert_eq!(p.save_state(), serde_json::Value::Null);
+}
+
+#[test]
+fn failed_save_keeps_draft_and_conflict_requires_explicit_reload() {
+    let dir = TempDir::new().unwrap();
+    let mut p = SettingsPane::with_dir(Some(dir.path().into()));
+    p.open(FileKind::Config).unwrap();
+    draft(&mut p, "# my draft");
+    fs::write(dir.path().join("config.toml"), "# external").unwrap();
+    p.run_command("settings.save", &[], &mut Ctx::new());
+    assert!(p.error.as_ref().unwrap().contains("externally"));
+    assert_eq!(p.text(), "# my draft");
+    key(&mut p, KeyCode::Esc);
+    p.request(Pending::Reload).unwrap();
+    assert!(p.pending.is_some());
+    key(&mut p, KeyCode::Char('d'));
+    assert_eq!(p.text(), "# external");
+    assert!(!p.dirty());
+    draft(&mut p, "agent = 3");
+    assert!(p.save().is_err());
+    assert!(p.dirty());
+    assert_eq!(
+        fs::read_to_string(dir.path().join("config.toml")).unwrap(),
+        "# external"
+    );
+}
+
+#[test]
+fn invalid_save_during_navigation_returns_to_the_original_draft() {
+    let dir = TempDir::new().unwrap();
+    let mut pane = SettingsPane::with_dir(Some(dir.path().into()));
+    pane.open(FileKind::Config).unwrap();
+    draft(&mut pane, "[agent]\nmax_tool_rounds=999");
+    pane.request(Pending::Open(FileKind::Keymap)).unwrap();
+    key(&mut pane, KeyCode::Char('s'));
+    assert!(pane.error.is_some());
+    assert!(pane.pending.is_none());
+    key(&mut pane, KeyCode::Esc);
+    assert!(pane.dirty());
+    assert_eq!(pane.document.as_ref().unwrap().kind, FileKind::Config);
+    assert!(pane.text().contains("999"));
+    assert!(!dir.path().join("config.toml").exists());
+}
+
+#[test]
+fn settings_screen_states() {
+    let dir = TempDir::new().unwrap();
+    let mut p = SettingsPane::with_dir(Some(dir.path().into()));
+    insta::assert_snapshot!("settings_help", screen(&mut p));
+    p.open(FileKind::Config).unwrap();
+    draft(&mut p, "[agent]\nprovider = 'ollama'\n");
+    insta::assert_snapshot!("settings_dirty", screen(&mut p));
+    p.request(Pending::Leave).unwrap();
+    insta::assert_snapshot!("settings_leave_prompt", screen(&mut p));
+    key(&mut p, KeyCode::Char('s'));
+    insta::assert_snapshot!("settings_restart_required", screen(&mut p));
+    draft(&mut p, "[agent]\nmax_tool_rounds=0");
+    p.run_command("settings.save", &[], &mut Ctx::new());
+    insta::assert_snapshot!("settings_validation_error", screen(&mut p));
+    for width in 0..4 {
+        for height in 0..4 {
+            let area = Rect::new(0, 0, width, height);
+            p.render(area, &mut Buffer::empty(area), true);
+        }
+    }
+}
+
+#[test]
+fn closing_a_settings_pane_in_a_split_requires_resolving_the_draft() {
+    let dir = TempDir::new().unwrap();
+    let mut app = crate::app::App::new_default();
+    app.execute("tab.goto", vec!["settings".into()]).unwrap();
+    let id = app.focused_id();
+    app.execute("pane.split_right", vec![]).unwrap();
+    app.focus_pane(id);
+    let mut pane = SettingsPane::with_dir(Some(dir.path().into()));
+    pane.open(FileKind::Config).unwrap();
+    draft(&mut pane, "# unsaved");
+    app.panes.insert(id, Box::new(pane));
+    app.execute("pane.close", vec![]).unwrap();
+    assert!(app.panes.contains_key(&id));
+    app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+    app.execute("pane.close", vec![]).unwrap();
+    assert!(!app.panes.contains_key(&id));
+    assert!(!dir.path().join("config.toml").exists());
+}
+
+#[test]
+fn legacy_settings_placeholder_upgrade_does_not_restore_drafts() {
+    let mut app = crate::app::App::new_default();
+    let mut saved = app.capture();
+    let pane = saved
+        .panes
+        .iter_mut()
+        .find(|p| p.kind == PaneKind::Settings)
+        .unwrap();
+    pane.kind = PaneKind::Placeholder("settings".into());
+    pane.state = serde_json::json!({"draft":"do not restore this","path":"/untrusted/settings"});
+    app.apply_session(saved);
+    let pane = app
+        .panes
+        .values()
+        .find(|p| p.kind() == PaneKind::Settings)
+        .unwrap();
+    assert_eq!(pane.save_state(), serde_json::Value::Null);
+    assert!(pane.unsaved_files().is_empty());
+}
+
+fn app_screen(app: &mut crate::app::App) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    terminal.draw(|f| crate::ui::render(f, app)).unwrap();
+    format!("{}", terminal.backend())
+}
+
+#[test]
+fn app_navigation_mouse_and_quit_cannot_bypass_the_prompt() {
+    let dir = TempDir::new().unwrap();
+    let mut app = crate::app::App::new_default();
+    app.execute("tab.goto", vec!["settings".into()]).unwrap();
+    let id = app.focused_id();
+    let mut pane = SettingsPane::with_dir(Some(dir.path().into()));
+    pane.open(FileKind::Config).unwrap();
+    app.panes.insert(id, Box::new(pane));
+    app.handle_paste("[agent]\nprovider='ollama'");
+    for command in [
+        "tab.next",
+        "app.quit",
+        "pane.close",
+        "sql.tables",
+        "editor.open",
+    ] {
+        app.execute(command, vec![]).unwrap();
+        assert_eq!(app.ws.active_tab().name, "settings");
+        assert!(!app.quit);
+        assert!(app_screen(&mut app).contains("Unsaved settings draft"));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    }
+    app.show_in_editor(
+        "editor.open_scratch",
+        vec!["preview".into(), "generated text".into()],
+    );
+    assert_eq!(app.ws.active_tab().name, "settings");
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.reveal_editor().is_err());
+    assert_eq!(app.ws.active_tab().name, "settings");
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    app_screen(&mut app);
+    let rect = app
+        .hitmap
+        .entries
+        .iter()
+        .find_map(|(rect, hit)| matches!(hit, Hit::Tab(0)).then_some(*rect))
+        .unwrap();
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: rect.x,
+        row: rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.ws.active_tab().name, "settings");
+    assert!(app_screen(&mut app).contains("Unsaved settings draft"));
+    app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+    assert!(app_screen(&mut app).contains("RESTART REQUIRED"));
+    app.execute("tab.goto", vec!["code".into()]).unwrap();
+    assert_eq!(app.ws.active_tab().name, "code");
+    assert!(app.panes.values().any(|p| p.kind() == PaneKind::Settings));
+    // Saving did not apply keymap or provider configuration to the live app.
+    assert_eq!(
+        app.capture()
+            .panes
+            .iter()
+            .find(|p| p.kind == PaneKind::Settings)
+            .unwrap()
+            .state,
+        serde_json::Value::Null
+    );
+}

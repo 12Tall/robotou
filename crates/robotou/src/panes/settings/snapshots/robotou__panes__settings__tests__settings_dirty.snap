@@ -1,0 +1,28 @@
+---
+source: crates/robotou/src/panes/settings/tests.rs
+expression: screen(&mut p)
+---
+Settings: config.toml * unsaved | no live reload
+<CONFIG>/config.toml
+ 1 [agent]
+ 2 provider = 'ollama'
+ 3
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+New file: Ctrl+S validates and creates it.

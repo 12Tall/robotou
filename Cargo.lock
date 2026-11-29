@@ -1932,6 +1932,7 @@ dependencies = [
  "robotou-sql",
  "robotou-term",
  "serde_json",
+ "tempfile",
  "toml",
  "tracing",
  "tracing-appender",
@@ -1952,6 +1953,7 @@ dependencies = [
  "toml",
  "unicode-width",
  "ureq",
+ "url",
 ]
 
 [[package]]

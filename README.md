@@ -2,8 +2,8 @@
 
 A terminal workspace (TUI) for coding, AI agents, SQL and office work, written in Rust.
 
-> Status: early. Milestones 1–5 and the SQL slice of milestone 6 are implemented; settings UI and
-> office are still placeholders. See the [roadmap](docs/roadmap.md) for remaining work and validation.
+> Status: early. Milestones 1–5, SQLite and the settings editor are implemented; office is still a
+> placeholder. See the [roadmap](docs/roadmap.md) for remaining work and validation.
 
 ## Available now
 
@@ -13,6 +13,7 @@ A terminal workspace (TUI) for coding, AI agents, SQL and office work, written i
 - Multi-provider AI chats, context mentions and approval-gated editing, command and network tools.
 - Text-mode browser with page tabs, history, forms and Agent web tools (no JavaScript).
 - SQLite workspace with read-only-by-default connections, SQL editing, schema browsing and capped results.
+- Validated configuration editor with save/discard prompts and external-change detection; restart to apply.
 
 See [usage and configuration](docs/usage.md) and the
 [next-stage specification](docs/milestones/m6-sql-settings.md).

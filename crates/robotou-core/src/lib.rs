@@ -3,6 +3,7 @@
 
 pub mod cmdline;
 pub mod command;
+pub mod config;
 pub mod hitmap;
 pub mod keymap;
 pub mod layout;

@@ -29,8 +29,41 @@ Configuration is read at startup from the directory resolved by `directories::Pr
 - macOS: `~/Library/Application Support/robotou`.
 
 `config.toml` holds LSP, Agent/provider and browser settings; `keymap.toml` holds key overrides.
-The settings workspace tab is currently a placeholder, not a configuration editor. Restart after
-editing configuration. Keep API keys in environment variables, not in configuration or sessions.
+The **settings** workspace shows the resolved paths and configuration help. Opening the workspace
+alone does not read or create the files; choose a file explicitly. Keep API keys in environment
+variables, not in configuration or sessions.
+
+| Action | Command / key |
+| --- | --- |
+| Edit/create `config.toml` | `/settings`, or `c` on the overview/help page |
+| Edit/create `keymap.toml` | `/settings-keymap`, or `k` on the overview/help page |
+| Validate and save | Ctrl+S / `/settings-save` |
+| Reload the on-disk version | `/settings-reload` |
+| Close the draft | `/settings-close` |
+| Switch between the two files | Alt+Left / Alt+Right |
+| Help / return to editor | F1 / `/settings-help` |
+| Scroll help or validation errors | PgUp / PgDn |
+
+Edits remain drafts until an explicit save. Leaving, switching files, closing or quitting with a dirty
+draft prompts for **s** (save), **d** (discard) or Esc (cancel). For workspace navigation/quit, repeat
+the original action after resolving the prompt. Validation failures retain both the draft and the
+previous file; Esc returns from the error details to editing. Find/replace, undo/redo and clipboard
+use the existing editor. TOML comments start with `#`; the generic Ctrl+/ `//` shortcut is disabled.
+
+Saving validates the same LSP, Agent/provider, browser and keymap rules used by startup. Invalid
+Agent/browser value types are now rejected rather than silently defaulted. Provider endpoints and
+browser search URLs must be HTTP(S); browser home also accepts `about:`. Comments and unrelated
+configuration sections are saved exactly as edited, without reserializing the document.
+
+External creation, modification or deletion since opening is a conflict, not permission to overwrite.
+Use reload and explicitly discard the stale draft to review the current file before reapplying edits.
+Saves use a synced temporary file in the same directory and atomic replacement (new files are created
+without overwriting an existing path). Conflict detection is optimistic: it does not serialize a
+non-cooperating external writer that races the final comparison/rename. Read-only and symlink files
+are refused; the editor accepts UTF-8 files up to 1 MiB.
+
+A successful save shows **RESTART REQUIRED**. No live component is reconfigured. Settings drafts are
+not persisted in sessions; environment secret values are never fetched by the settings editor.
 
 Example `config.toml` using a local Ollama instance (install/pull the chosen model separately):
 

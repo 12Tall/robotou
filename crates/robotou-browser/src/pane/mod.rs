@@ -56,6 +56,36 @@ impl Default for Settings {
     }
 }
 
+impl Settings {
+    /// Validate browser settings without loading a page or starting a fetch worker.
+    pub fn with_config(&self, text: &str) -> Result<Self, String> {
+        #[derive(Deserialize, Default)]
+        struct Browser {
+            search_url: Option<String>,
+            home: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct File {
+            #[serde(default)]
+            browser: Browser,
+        }
+        let file: File = toml::from_str(text).map_err(|e| format!("[browser]: {e}"))?;
+        let mut settings = self.clone();
+        if let Some(template) = file.browser.search_url {
+            search_url(&template, "x").map_err(|e| format!("[browser] {e}"))?;
+            settings.search_url = template;
+        }
+        if let Some(home) = file.browser.home {
+            let url = Url::parse(&home).map_err(|e| format!("[browser] home: {e}"))?;
+            if !matches!(url.scheme(), "http" | "https" | "about") {
+                return Err("[browser] home must use http, https or about".into());
+            }
+            settings.home = home;
+        }
+        Ok(settings)
+    }
+}
+
 /// One entry of the global history.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryItem {
@@ -166,25 +196,7 @@ impl BrowserPane {
     /// Applies `[browser]` from the text of `config.toml`. An invalid value is an error and the
     /// settings stay as they were.
     pub fn configure(&mut self, config_toml: &str) -> Result<(), String> {
-        let table: toml::Value =
-            toml::from_str(config_toml).map_err(|e| format!("config.toml ignored: {e}"))?;
-        let browser = table.get("browser").and_then(toml::Value::as_table);
-        let text = |key: &str| {
-            browser
-                .and_then(|b| b.get(key))
-                .and_then(toml::Value::as_str)
-                .map(str::to_string)
-        };
-        let mut settings = self.settings.clone();
-        if let Some(template) = text("search_url") {
-            search_url(&template, "x").map_err(|e| format!("[browser] {e}"))?;
-            settings.search_url = template;
-        }
-        if let Some(home) = text("home") {
-            Url::parse(&home).map_err(|e| format!("[browser] home: {e}"))?;
-            settings.home = home;
-        }
-        self.settings = settings;
+        self.settings = self.settings.with_config(config_toml)?;
         Ok(())
     }
 
@@ -698,16 +710,10 @@ fn restore_tab(saved: &SavedTab) -> Option<PageTab> {
 /// The search URL template of the `[browser]` section of a config text; the default when the
 /// text has none or it is invalid.
 pub fn search_template(config_toml: &str) -> String {
-    let table: toml::Value = match toml::from_str(config_toml) {
-        Ok(table) => table,
-        Err(_) => return DEFAULT_SEARCH_URL.to_string(),
-    };
-    table
-        .get("browser")
-        .and_then(|b| b.get("search_url"))
-        .and_then(toml::Value::as_str)
-        .filter(|template| search_url(template, "x").is_ok())
-        .map_or_else(|| DEFAULT_SEARCH_URL.to_string(), str::to_string)
+    Settings::default()
+        .with_config(config_toml)
+        .unwrap_or_default()
+        .search_url
 }
 
 /// The folder `s` saves into: the user's Downloads folder, else robotou's data folder.
