@@ -710,3 +710,49 @@ impl robotou_core::Pane for Recorder {
         }
     }
 }
+
+/// The hint line (the last row) as text, and the background of its first label cell.
+fn hint_line(app: &mut App) -> (String, ratatui::style::Color) {
+    let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
+    terminal.draw(|frame| ui::render(frame, app)).unwrap();
+    let buffer = terminal.backend().buffer().clone();
+    let y = buffer.area.height - 1;
+    let text = (0..buffer.area.width)
+        .map(|x| buffer[(x, y)].symbol().to_string())
+        .collect();
+    (text, buffer[(1, y)].bg)
+}
+
+#[test]
+fn the_hint_line_names_the_mode_and_shows_its_keys() {
+    use ratatui::style::Color;
+    let (mut app, _) = app_with(probe_ok());
+    let (line, bg) = hint_line(&mut app);
+    assert!(line.starts_with(" WORK  Esc menu"), "{line}");
+    assert_eq!(bg, Color::Cyan);
+
+    app.execute("remote.open", Vec::new()).unwrap();
+    let (line, bg) = hint_line(&mut app);
+    assert!(
+        line.starts_with(" PICK HOST  Enter open its project · ↑↓ choose · type filter"),
+        "{line}"
+    );
+    assert!(line.contains("Esc close"), "{line}");
+    assert_eq!(bg, Color::Yellow);
+    press(&mut app, KeyCode::Esc);
+
+    app.execute("ssh.connect", Vec::new()).unwrap();
+    assert!(hint_line(&mut app)
+        .0
+        .starts_with(" PICK HOST  Enter connect"));
+    press(&mut app, KeyCode::Esc);
+
+    app.execute("goto.file", Vec::new()).unwrap();
+    assert!(hint_line(&mut app).0.starts_with(" GO TO FILE  Enter open"));
+    press(&mut app, KeyCode::Esc);
+
+    app.execute("palette.open", Vec::new()).unwrap();
+    assert!(hint_line(&mut app).0.starts_with(" ACTIONS  Enter run"));
+    press(&mut app, KeyCode::Esc);
+    assert!(hint_line(&mut app).0.starts_with(" WORK "), "back to work");
+}
