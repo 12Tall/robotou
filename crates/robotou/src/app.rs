@@ -1114,6 +1114,7 @@ impl App {
                     | "remote.push"
                     | "remote.overwrite"
                     | "remote.revert"
+                    | "remote.diff"
                     | "ssh.connect"
                     | "ssh.disconnect"
                     | "ssh.status"
@@ -1214,6 +1215,7 @@ impl App {
             "remote.push" => self.remote_push(),
             "remote.overwrite" => self.remote_overwrite(),
             "remote.revert" => self.remote_revert(),
+            "remote.diff" => self.remote_diff(),
             "ssh.connect" => match args.first() {
                 Some(destination) => self.ssh_connect(destination),
                 None => self.open_host_picker(false),
@@ -1575,6 +1577,8 @@ fn build_registry() -> CommandRegistry {
             "Remote: take the host's file instead of this one",
         )
         .slash("remote revert"),
+        CommandSpec::new("remote.diff", "Remote: compare this file with the host's")
+            .slash("remote diff"),
         CommandSpec::new("ssh.connect", "SSH: connect to a host").slash("ssh connect"),
         CommandSpec::new("ssh.disconnect", "SSH: disconnect").slash("ssh disconnect"),
         CommandSpec::new("ssh.status", "SSH: connection status").slash("ssh status"),

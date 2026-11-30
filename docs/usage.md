@@ -132,6 +132,7 @@ accept key or agent login without a prompt. Host key checking is never turned of
 | Send files whose save did not reach the host | `/remote push` |
 | After a conflict: replace the host's file with yours | `/remote overwrite` |
 | After a conflict: take the host's file instead of yours | `/remote revert` |
+| Compare your copy with the host's file | `/remote diff` |
 | Connect only (pick a host) | `/ssh connect` |
 | Connect to a host directly | `/ssh connect <alias or user@host>` |
 | Disconnect | `/ssh disconnect` |
@@ -158,6 +159,13 @@ half written, and it keeps its permissions. The status line says `saved to the h
 - Unsent and conflicting files are counted on the status line (`1 not on host`) and kept in a
   journal next to the cache, so closing the workspace or quitting loses nothing. A kept copy is
   never fetched over; reopening the file shows your version.
+- **Offline:** when the host cannot be reached, a file you opened before opens from the cache
+  (the status line says `offline: …`), and saving keeps your text here. A file operation that
+  fails because the connection is gone makes the connection check itself; once the host is back,
+  queued saves are sent by themselves (still checked for conflicts), as they are when the
+  workspace opens. `/remote push` sends them by hand.
+- `/remote diff` shows the host's current text against yours in a read-only tab, without
+  changing either, to decide a conflict before `/remote overwrite` or `/remote revert`.
 - Not handled yet: saving through a symbolic link on the host is refused, and a replaced file
   gets your user as owner. SFTP cannot check and replace in one step, so a change on the host in
   the few milliseconds between the last check and the rename can still be overwritten.

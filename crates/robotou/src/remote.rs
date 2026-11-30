@@ -81,6 +81,9 @@ pub struct RemoteState {
     /// The open remote workspace.
     pub workspace: Option<RemoteWorkspace>,
     pending_open: Option<PendingOpen>,
+    /// The connection was found down (unreachable) since it was last up: when it is up again,
+    /// files whose save did not reach the host are sent.
+    was_down: bool,
     /// The status text drawn last, so a redraw happens only when it changes.
     shown: Option<String>,
 }
@@ -104,6 +107,7 @@ impl RemoteState {
             connection: None,
             workspace: None,
             pending_open: None,
+            was_down: false,
             shown: None,
         }
     }
@@ -414,6 +418,15 @@ impl App {
             format!("remote workspace {destination}:{root} · /remote close returns to the local project")
         };
         self.notify(problem.unwrap_or(message));
+        // Saves that did not reach the host last time go now (still checked for conflicts).
+        if self
+            .remote
+            .workspace
+            .as_ref()
+            .is_some_and(|ws| ws.copies.unsent() > 0)
+        {
+            self.remote_push();
+        }
         Ok(())
     }
 
@@ -488,6 +501,16 @@ impl App {
         }
     }
 
+    /// Something that needs the host failed as if the connection were gone: check it now, so the
+    /// status line tells the truth and the connection is retried (with backoff) when it is.
+    pub(crate) fn remote_check_connection(&mut self) {
+        if let Some(conn) = self.remote.connection.as_mut() {
+            if matches!(conn.state(), ConnectionState::Connected(_)) {
+                conn.connect();
+            }
+        }
+    }
+
     /// `/remote close`: back to the local files tree. The connection stays.
     pub(crate) fn remote_close(&mut self) {
         match self.remote.workspace.take() {
@@ -524,6 +547,22 @@ impl App {
         let mut dirty = false;
         if let Some(conn) = self.remote.connection.as_mut() {
             conn.poll();
+            match conn.state() {
+                ConnectionState::Unreachable(_) => self.remote.was_down = true,
+                ConnectionState::Connected(_) if self.remote.was_down => {
+                    self.remote.was_down = false;
+                    let unsent = self
+                        .remote
+                        .workspace
+                        .as_ref()
+                        .is_some_and(|ws| ws.copies.unsent() > 0);
+                    if unsent {
+                        self.remote_push();
+                        dirty = true;
+                    }
+                }
+                _ => {}
+            }
         }
         if self.remote.pending_open.is_some() {
             let before = self.remote.workspace.is_some();

@@ -313,6 +313,12 @@ impl robotou_remote::RemoteFiles for DirFiles {
         limit: u64,
     ) -> std::io::Result<robotou_remote::Fetched> {
         self.fetches.lock().unwrap().push(path.as_str().to_string());
+        if self.offline.load(Ordering::SeqCst) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "sftp channel closed: connection lost",
+            ));
+        }
         let data = std::fs::read(path.to_local(&self.root))?;
         assert!(data.len() as u64 <= limit);
         Ok(robotou_remote::Fetched {
@@ -329,8 +335,9 @@ impl robotou_remote::RemoteFiles for DirFiles {
     ) -> Result<robotou_remote::Version, robotou_remote::StoreError> {
         use robotou_remote::{Base, StoreError, Version};
         if self.offline.load(Ordering::SeqCst) {
-            return Err(StoreError::Failed(std::io::Error::other(
-                "host unreachable: Connection timed out",
+            return Err(StoreError::Failed(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "sftp channel closed: connection lost",
             )));
         }
         let file = path.to_local(&self.root);
@@ -384,9 +391,19 @@ fn open_host_files(
 /// An app connected to the profile `dev` with its root open as the workspace, the local
 /// project at `local`, and the cache under `cache`.
 fn remote_workspace_app(local: &std::path::Path, cache: &std::path::Path) -> App {
+    let (_, fake) = app_with(probe_ok());
+    remote_workspace_app_with(local, cache, fake)
+}
+
+/// [`remote_workspace_app`] with `ssh` run by `transport`.
+fn remote_workspace_app_with(
+    local: &std::path::Path,
+    cache: &std::path::Path,
+    transport: Arc<dyn Transport>,
+) -> App {
     let mut app = App::new_with_root(local);
-    let (fake_app, fake) = app_with(probe_ok());
-    app.remote.transport = fake;
+    let (fake_app, _) = app_with(probe_ok());
+    app.remote.transport = transport;
     app.remote.hosts = fake_app.remote.hosts.clone();
     app.remote.open_files = open_host_files;
     app.remote.cache_base = Some(cache.to_path_buf());
@@ -414,9 +431,20 @@ fn scratch(name: &str) -> PathBuf {
 
 /// The text the editor shows for `path`, once it is open.
 fn editor_text(app: &mut App, path: &std::path::Path) -> String {
-    wait_until(app, "the file never opened", |app| {
-        app.panes.values().any(|p| p.open_file_text(path).is_some())
-    });
+    let start = Instant::now();
+    while !app.panes.values().any(|p| p.open_file_text(path).is_some()) {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "the file never opened; status: {}; workspace: {:?}",
+            status_line(app),
+            app.remote
+                .workspace
+                .as_ref()
+                .map(|ws| (ws.copies.entries.clone(), ws.copies.busy()))
+        );
+        app.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
     app.panes
         .values()
         .find_map(|p| p.open_file_text(path))
@@ -588,8 +616,13 @@ fn a_failed_save_keeps_the_text_survives_closing_and_push_sends_it() {
     let local = scratch("local-h");
     let cache = scratch("cache-h");
     let mut app = remote_workspace_app(&local, &cache);
+    let copy = app.files_root().join("src").join("main.rs");
+    app.open_file(copy.clone());
+    editor_text(&mut app, &copy);
     host.offline.store(true, Ordering::SeqCst);
-    let copy = edit_and_save(&mut app, "// offline edit\n");
+    app.execute("editor.insert_text", vec!["// offline edit\n".into()])
+        .unwrap();
+    app.execute("editor.save", Vec::new()).unwrap();
     settle_files(&mut app);
     assert_eq!(
         std::fs::read_to_string(host.root.join("src/main.rs")).unwrap(),
@@ -1141,5 +1174,125 @@ fn mvp_gate_on_a_real_host() {
     assert!(
         !local_ls.contains("notes.txt"),
         "nothing local went to the host"
+    );
+}
+
+/// `ssh` that answers the probe, or fails as an unreachable host while `down` is set.
+struct SwitchSsh {
+    down: AtomicBool,
+}
+
+impl Transport for SwitchSsh {
+    fn run(
+        &self,
+        _destination: &str,
+        _remote_command: &str,
+        _timeout: Duration,
+        _cancel: &AtomicBool,
+    ) -> Result<RunOutput, SshError> {
+        if self.down.load(Ordering::SeqCst) {
+            return Err(SshError::Unreachable("Connection timed out".into()));
+        }
+        probe_ok()
+    }
+}
+
+/// The whole screen as text, one line per row.
+fn screen_text(app: &mut App) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(140, 40)).unwrap();
+    terminal.draw(|frame| ui::render(frame, app)).unwrap();
+    let buffer = terminal.backend().buffer().clone();
+    (0..buffer.area.height)
+        .map(|y| {
+            (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol().to_string())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn offline_the_cached_copy_opens_and_its_save_goes_out_when_the_host_is_back() {
+    let host = new_host("outage");
+    let local = scratch("local-o");
+    let cache = scratch("cache-o");
+    // A first visit leaves a copy of src/main.rs in the cache.
+    let mut app = remote_workspace_app(&local, &cache);
+    let copy = app.files_root().join("src").join("main.rs");
+    app.open_file(copy.clone());
+    editor_text(&mut app, &copy);
+    drop(app);
+
+    // Next start, the host is unreachable: the copy opens anyway, and says so.
+    let ssh = Arc::new(SwitchSsh {
+        down: AtomicBool::new(false),
+    });
+    let mut app = remote_workspace_app_with(&local, &cache, ssh.clone());
+    host.offline.store(true, Ordering::SeqCst);
+    ssh.down.store(true, Ordering::SeqCst);
+    app.open_file(copy.clone());
+    assert_eq!(editor_text(&mut app, &copy), "fn main() {}\n");
+    assert!(status_line(&mut app).contains("offline: src/main.rs"));
+
+    // An edit saved offline stays here, and the connection is checked: it is down.
+    app.execute("editor.insert_text", vec!["// offline\n".into()])
+        .unwrap();
+    app.execute("editor.save", Vec::new()).unwrap();
+    settle_files(&mut app);
+    assert!(matches!(
+        state_of(&app, "src/main.rs"),
+        Some(crate::remote_files::CopyState::Unsent { .. })
+    ));
+    wait_until(&mut app, "the connection was never found down", |app| {
+        matches!(
+            app.remote.connection.as_ref().map(|c| c.state()),
+            Some(ConnectionState::Unreachable(_))
+        )
+    });
+    assert_eq!(
+        std::fs::read_to_string(host.root.join("src/main.rs")).unwrap(),
+        "fn main() {}\n"
+    );
+
+    // The host comes back: the retry connects, and the queued save goes out by itself.
+    host.offline.store(false, Ordering::SeqCst);
+    ssh.down.store(false, Ordering::SeqCst);
+    wait_until(&mut app, "the queued save never reached the host", |app| {
+        state_of(app, "src/main.rs") == Some(crate::remote_files::CopyState::OnHost)
+    });
+    assert_eq!(
+        std::fs::read_to_string(host.root.join("src/main.rs")).unwrap(),
+        "// offline\nfn main() {}\n"
+    );
+}
+
+#[test]
+fn remote_diff_shows_the_hosts_text_against_yours() {
+    let host = new_host("diff");
+    let mut app = remote_workspace_app(&scratch("local-x"), &scratch("cache-x"));
+    let copy = app.files_root().join("src").join("main.rs");
+    app.open_file(copy.clone());
+    editor_text(&mut app, &copy);
+    std::fs::write(host.root.join("src/main.rs"), "fn theirs() {}\n").unwrap();
+    app.execute("editor.insert_text", vec!["// mine\n".into()])
+        .unwrap();
+    app.execute("editor.save", Vec::new()).unwrap();
+    settle_files(&mut app);
+    app.execute("remote.diff", Vec::new()).unwrap();
+    wait_until(&mut app, "the diff never opened", |app| {
+        screen_text(app).contains("host ↔ yours")
+    });
+    let screen = screen_text(&mut app);
+    assert!(screen.contains("fn theirs() {}"), "{screen}");
+    assert!(screen.contains("// mine"), "{screen}");
+    // Nothing was replaced on either side.
+    assert_eq!(
+        std::fs::read_to_string(host.root.join("src/main.rs")).unwrap(),
+        "fn theirs() {}\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&copy).unwrap(),
+        "// mine\nfn main() {}\n"
     );
 }

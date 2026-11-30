@@ -82,7 +82,29 @@ pub(crate) struct AgentWait {
     pub done: String,
 }
 
-type FetchResult = Result<Version, String>;
+/// Why a fetch failed: the message, and what kind of failure it was (a missing file is not a
+/// lost connection).
+#[derive(Debug, Clone)]
+pub(crate) struct FetchError {
+    pub message: String,
+    pub kind: std::io::ErrorKind,
+}
+
+type FetchResult = Result<Version, FetchError>;
+
+/// Whether a failure means the connection to the host is gone (rather than the host refusing).
+pub(crate) fn connection_lost(kind: std::io::ErrorKind) -> bool {
+    use std::io::ErrorKind::*;
+    matches!(
+        kind,
+        ConnectionAborted
+            | ConnectionReset
+            | ConnectionRefused
+            | NotConnected
+            | BrokenPipe
+            | TimedOut
+    )
+}
 
 /// The local copies of one remote workspace.
 pub struct Copies {
@@ -94,6 +116,8 @@ pub struct Copies {
     uploading: HashMap<PathBuf, Receiver<Result<Version, StoreError>>>,
     /// Agent calls answered when their file's upload ends.
     pub(crate) agent_waits: HashMap<PathBuf, AgentWait>,
+    /// `/remote diff`: the host's text being read, without touching the copy.
+    diffs: HashMap<PathBuf, Receiver<Result<Vec<u8>, String>>>,
     /// Copies saved again while their upload was running: uploaded once more after it.
     again: HashSet<PathBuf>,
 }
@@ -131,6 +155,7 @@ impl Copies {
                 fetching: HashMap::new(),
                 uploading: HashMap::new(),
                 agent_waits: HashMap::new(),
+                diffs: HashMap::new(),
                 again: HashSet::new(),
             },
             problem,
@@ -160,6 +185,14 @@ impl Copies {
         self.entries
             .values()
             .filter(|e| e.state != CopyState::OnHost)
+            .count()
+    }
+
+    /// How many copies have changes that did not reach the host (not counting conflicts).
+    pub fn unsent(&self) -> usize {
+        self.entries
+            .values()
+            .filter(|e| matches!(e.state, CopyState::Unsent { .. }))
             .count()
     }
 
@@ -251,10 +284,15 @@ impl App {
         std::thread::spawn(move || {
             let result = files
                 .fetch(&rel, FETCH_LIMIT)
-                .map_err(|e| format!("cannot open {}: {e}", rel.as_str()))
+                .map_err(|e| FetchError {
+                    message: format!("cannot open {}: {e}", rel.as_str()),
+                    kind: e.kind(),
+                })
                 .and_then(|fetched| {
-                    write_atomically(&local, &fetched.data)
-                        .map_err(|e| format!("cannot cache {}: {e}", local.display()))?;
+                    write_atomically(&local, &fetched.data).map_err(|e| FetchError {
+                        message: format!("cannot cache {}: {e}", local.display()),
+                        kind: e.kind(),
+                    })?;
                     Ok(fetched.version)
                 });
             let _ = tx.send(result);
@@ -392,6 +430,54 @@ impl App {
         self.start_upload(&path, rel, Base::Any);
     }
 
+    /// `/remote diff`: the host's current text against the open copy, in a read-only tab, to
+    /// decide a conflict (or see what a save would change). The copy is not touched.
+    pub(crate) fn remote_diff(&mut self) {
+        let Some((path, rel)) = self.active_remote_copy() else {
+            return;
+        };
+        let Some(ws) = self.remote.workspace.as_mut() else {
+            return;
+        };
+        let (tx, rx) = channel();
+        let files = ws.files();
+        std::thread::spawn(move || {
+            let result = match files.fetch(&rel, FETCH_LIMIT) {
+                Ok(fetched) => Ok(fetched.data),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+                Err(e) => Err(format!("cannot read {} from the host: {e}", rel.as_str())),
+            };
+            let _ = tx.send(result);
+        });
+        ws.copies.diffs.insert(path, rx);
+    }
+
+    fn diff_done(&mut self, path: &Path, result: Result<Vec<u8>, String>) {
+        let host = match result {
+            Ok(data) => String::from_utf8_lossy(&data).into_owned(),
+            Err(message) => return self.notify(message),
+        };
+        let rel = self
+            .copies()
+            .and_then(|c| c.rel(path))
+            .map(|r| r.as_str().to_string())
+            .unwrap_or_default();
+        let mine = self.current_text(path).unwrap_or_default();
+        let lines = robotou_agent::diff::preview(&host, &mine);
+        if lines.is_empty() {
+            return self.notify(format!("{rel}: the same on the host and here"));
+        }
+        let text = format!(
+            "{rel}: - on the host, + yours\n/remote overwrite keeps yours, /remote revert takes \
+             the host's\n\n{}\n",
+            lines.join("\n")
+        );
+        self.show_in_editor(
+            "editor.open_scratch",
+            vec![format!("host ↔ yours: {rel}"), "diff".into(), text],
+        );
+    }
+
     /// `/remote revert`: takes the host's file, replacing the open copy.
     pub(crate) fn remote_revert(&mut self) {
         let Some((path, rel)) = self.active_remote_copy() else {
@@ -414,8 +500,20 @@ impl App {
         };
         let fetched = finished_fetches(&mut copies.fetching);
         let uploaded = finished_uploads(&mut copies.uploading);
-        if fetched.is_empty() && uploaded.is_empty() {
+        let mut diffed = Vec::new();
+        copies.diffs.retain(|path, rx| match rx.try_recv() {
+            Ok(result) => {
+                diffed.push((path.clone(), result));
+                false
+            }
+            Err(TryRecvError::Empty) => true,
+            Err(TryRecvError::Disconnected) => false,
+        });
+        if fetched.is_empty() && uploaded.is_empty() && diffed.is_empty() {
             return false;
+        }
+        for (path, result) in diffed {
+            self.diff_done(&path, result);
         }
         for (path, purpose, result) in fetched {
             self.fetch_done(&path, purpose, result);
@@ -442,13 +540,19 @@ impl App {
                     self.record_copy(path, *version);
                     false
                 }
-                Err(_) => true,
+                Err(e) => e.kind == std::io::ErrorKind::NotFound,
             };
+            if let Err(e) = &result {
+                if connection_lost(e.kind) {
+                    self.remote_check_connection();
+                }
+            }
+            let result = result.map_err(|e| e.message);
             return self.remote_agent_after_fetch(chat_id, call_id, &tool, &input, result, missing);
         }
         let version = match result {
             Ok(version) => version,
-            Err(message) => return self.notify(message),
+            Err(e) => return self.fetch_failed(path, &purpose, e),
         };
         self.record_copy(path, version);
         let Some(rel) = self.copies().and_then(|c| c.rel(path)) else {
@@ -479,6 +583,33 @@ impl App {
             }
             Purpose::Agent { .. } => unreachable!("handled above"),
         }
+    }
+
+    /// A fetch failed. When the host cannot be reached and a copy of the file is in the cache,
+    /// the copy opens, so work goes on offline; saving keeps it here until the host is back.
+    fn fetch_failed(&mut self, path: &Path, purpose: &Purpose, e: FetchError) {
+        let lost = connection_lost(e.kind);
+        if lost {
+            self.remote_check_connection();
+        }
+        let has_copy = path.is_file()
+            && self
+                .copies()
+                .and_then(|c| c.rel(path).map(|rel| c.entries.contains_key(rel.as_str())))
+                .unwrap_or(false);
+        if *purpose == Purpose::Open && e.kind != std::io::ErrorKind::NotFound && has_copy {
+            self.show_remote_copy(path);
+            let rel = self
+                .copies()
+                .and_then(|c| c.rel(path))
+                .map(|r| r.as_str().to_string())
+                .unwrap_or_default();
+            return self.notify(format!(
+                "offline: {rel} could not be read from the host, so the copy from the last visit \
+                 is open; saving keeps it here and sends it once the host is back"
+            ));
+        }
+        self.notify(e.message);
     }
 
     /// Records that the copy at `path` is the host's file at `version`.
@@ -515,6 +646,7 @@ impl App {
         let key = rel.as_str().to_string();
         let again = copies.again.remove(path);
         let waiting = copies.agent_waits.remove(path);
+        let mut lost_connection = false;
         let base = copies.entries.get(&key).map(|e| e.base);
         let new_file = copies.entries.get(&key).is_some_and(|e| e.new_file);
         let (entry, message) = match result {
@@ -537,6 +669,22 @@ impl App {
                      /remote overwrite replaces the host's file, /remote revert takes it"
                 ),
             ),
+            Err(StoreError::Failed(err)) if connection_lost(err.kind()) => {
+                lost_connection = true;
+                (
+                    CopyEntry {
+                        base: base.unwrap_or(Version::of(&[], None)),
+                        new_file,
+                        state: CopyState::Unsent {
+                            why: err.to_string(),
+                        },
+                    },
+                    format!(
+                        "NOT saved to the host: {key}: the connection is lost ({err}). Your text \
+                         is kept here and is sent once the host is back"
+                    ),
+                )
+            }
             Err(StoreError::Failed(err)) => (
                 CopyEntry {
                     base: base.unwrap_or(Version::of(&[], None)),
@@ -566,6 +714,9 @@ impl App {
         if again && on_host {
             self.start_upload(path, rel, Base::Version(entry.base));
         }
+        if lost_connection {
+            self.remote_check_connection();
+        }
     }
 }
 
@@ -584,7 +735,10 @@ fn finished_fetches(
             done.push((
                 path.clone(),
                 purpose.clone(),
-                Err("the fetch stopped".into()),
+                Err(FetchError {
+                    message: "the fetch stopped".into(),
+                    kind: std::io::ErrorKind::Other,
+                }),
             ));
             false
         }

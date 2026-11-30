@@ -367,3 +367,34 @@ connection (the terminal already notices through its own process).
       of the project refused; the preview note before and after reading); grep output format.
 - [x] MVP gate run (above).
 
+## M7.5 — Enhanced remote development
+
+In progress. Gate: offline modifications survive client restart, conflicts are exposed instead of
+silently overwritten, remote LSP and forwards recover where supported.
+
+Carried here: detecting a dropped connection while connected, for file access and the control
+connection.
+
+- [ ] Durable offline edit queue, revision reconciliation and conflict-resolution UI.
+  - [x] (M7.2) The journal keeps saved changes the host does not have across close and restart;
+        a conflict is never overwritten.
+  - [x] Offline opening: a fetch that fails for any reason but a missing file, with a copy in
+        the cache, opens the copy with an `offline: …` notice. Fetch errors keep their kind, so
+        "the host has no such file" is no longer guessed from the error text.
+  - [x] A file operation failing because the connection is gone (connection aborted, reset,
+        refused, broken pipe, timed out) makes the connection probe again, so the status line
+        turns `unreachable` and retries with backoff. This closes "detect a dropped connection
+        while connected" for file access. Saves failing that way say the text is kept and will
+        be sent.
+  - [x] Queued saves are sent by themselves once the connection is back after being down, and
+        when a workspace opens. To avoid a loop, they go only after a real outage (the probe
+        failed at least once); a save that fails while the host answers waits for `/remote push`.
+  - [x] `/remote diff`: the host's current text against the copy, in a read-only tab; neither
+        side changes.
+  - [x] Tests: the cached copy opens offline and says so; an offline save is queued; the
+        connection is found down; when the host returns, the queued save reaches it by itself.
+        `/remote diff` shows both texts and changes neither. The fake host's offline switch now
+        fails like a lost connection.
+- [ ] Remote LSP over SSH stdio.
+- [ ] Port forwarding on loopback.
+
