@@ -59,12 +59,20 @@ pub fn start(session_name: &str, fresh: bool) -> App {
     app = app.with_lsp(LspManager::new(config, root.clone()));
     // The agent reads its providers and `[agent]` section from the same config file.
     let config_text = user_config_text();
+    let mut remote_notice = None;
+    match robotou_remote::hosts::profiles_from_toml(&config_text) {
+        Ok(hosts) => app.remote.hosts = hosts,
+        Err(err) => {
+            tracing::warn!("remote hosts ignored: {err}");
+            remote_notice = Some(format!("remote hosts ignored: {err}"));
+        }
+    }
     app.run_command("browser.configure", vec![config_text.clone()]);
     app.run_command(
         "agent.configure",
         vec![root.to_string_lossy().into_owned(), config_text],
     );
-    if let Some(message) = notice.or(lsp_notice) {
+    if let Some(message) = notice.or(lsp_notice).or(remote_notice) {
         app.notify(message);
     }
     app

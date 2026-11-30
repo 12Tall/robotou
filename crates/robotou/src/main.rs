@@ -10,6 +10,7 @@ mod modes;
 mod mouse;
 mod panes;
 mod persist;
+mod remote;
 mod run;
 mod term_setup;
 mod ui;
@@ -18,6 +19,8 @@ mod ui;
 mod agent_tests;
 #[cfg(test)]
 mod lsp_tests;
+#[cfg(test)]
+mod remote_tests;
 #[cfg(test)]
 mod sql_tests;
 #[cfg(test)]

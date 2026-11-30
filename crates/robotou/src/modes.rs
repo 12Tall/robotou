@@ -26,6 +26,44 @@ pub enum Mode {
     Palette(PaletteState),
     /// The go-to-file popup is open.
     GotoFile(GotoState),
+    /// The remote host picker is open.
+    HostPicker(HostPickerState),
+}
+
+/// One host the picker offers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostChoice {
+    /// What the picker shows.
+    pub label: String,
+    /// What is passed to `ssh`.
+    pub destination: String,
+}
+
+/// State of the host picker popup.
+#[derive(Debug, Default)]
+pub struct HostPickerState {
+    /// What has been typed to filter the hosts.
+    pub query: String,
+    /// Highlighted row among the matches.
+    pub selected: usize,
+    pub hosts: Vec<HostChoice>,
+}
+
+impl HostPickerState {
+    pub fn new(hosts: Vec<HostChoice>) -> HostPickerState {
+        HostPickerState {
+            hosts,
+            ..HostPickerState::default()
+        }
+    }
+
+    /// Indexes into `hosts` whose label contains the query, ignoring case, in order.
+    pub fn matches(&self) -> Vec<usize> {
+        let query = self.query.trim().to_lowercase();
+        (0..self.hosts.len())
+            .filter(|&i| self.hosts[i].label.to_lowercase().contains(&query))
+            .collect()
+    }
 }
 
 /// State of the go-to-file popup: the project files listed when it opened, and the filter.
@@ -452,5 +490,43 @@ impl App {
             _ => {}
         }
         self.mode = Mode::GotoFile(st);
+    }
+
+    /// Keys of the host picker: type to filter, arrows to move, Enter connects, Esc closes.
+    pub fn handle_host_picker_key(&mut self, key: KeyEvent) {
+        let mut st = match std::mem::take(&mut self.mode) {
+            Mode::HostPicker(state) => state,
+            other => {
+                self.mode = other;
+                return;
+            }
+        };
+        let count = st.matches().len();
+        match key.code {
+            KeyCode::Esc => return,
+            KeyCode::Enter => {
+                let chosen = st.matches().get(st.selected).map(|&i| st.hosts[i].clone());
+                if let Some(host) = chosen {
+                    self.ssh_connect(&host.destination);
+                }
+                return;
+            }
+            KeyCode::Up => st.selected = st.selected.saturating_sub(1),
+            KeyCode::Down => st.selected = (st.selected + 1).min(count.saturating_sub(1)),
+            KeyCode::Backspace => {
+                st.query.pop();
+                st.selected = 0;
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                st.query.clear();
+                st.selected = 0;
+            }
+            KeyCode::Char(c) if !has_ctrl_or_alt(&key) => {
+                st.query.push(c);
+                st.selected = 0;
+            }
+            _ => {}
+        }
+        self.mode = Mode::HostPicker(st);
     }
 }

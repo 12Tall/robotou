@@ -287,6 +287,13 @@ impl App {
                     self.open_file(path);
                 }
             }
+            Mode::HostPicker(state) => {
+                let matches = state.matches();
+                let row = ui::popup_row_at(area, state.selected, matches.len(), ev.column, ev.row);
+                if let Some(host) = row.map(|i| state.hosts[matches[i]].clone()) {
+                    self.ssh_connect(&host.destination);
+                }
+            }
             _ => {}
         }
     }
