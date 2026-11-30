@@ -1,0 +1,176 @@
+//! `RemoteBackend` over OpenSSH's real `sftp-server` (run over pipes) lists a tree exactly as
+//! `LocalBackend` does. Ignored by default; CI runs them in the "SSH servers" job:
+//!
+//! ```sh
+//! ROBOTOU_TEST_SFTP_SERVER=/usr/lib/openssh/sftp-server \
+//!   cargo test -p robotou-remote --test remote_backend -- --ignored
+//! ```
+
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+use robotou_core::workspace_fs::{FileSystemBackend, LocalBackend, RelPath};
+use robotou_remote::{RemoteBackend, Sftp};
+
+fn sftp_server() -> std::ffi::OsString {
+    std::env::var_os("ROBOTOU_TEST_SFTP_SERVER")
+        .expect("set ROBOTOU_TEST_SFTP_SERVER to an sftp-server binary")
+}
+
+fn remote(root: &Path) -> RemoteBackend {
+    let program = sftp_server();
+    RemoteBackend::new(root.to_str().unwrap(), move || {
+        Sftp::spawn(Command::new(&program))
+    })
+    .unwrap()
+}
+
+/// A project with nested ignore rules, a re-include, `.git`, dotfiles and a symlink.
+fn project() -> tempfile::TempDir {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = tmp.path();
+    for dir in [
+        ".git/objects",
+        ".github",
+        "src/bin",
+        "target/debug",
+        "web/dist",
+        "web/src",
+        "logs",
+    ] {
+        fs::create_dir_all(r.join(dir)).unwrap();
+    }
+    for (file, text) in [
+        (".gitignore", "target/\n*.log\n"),
+        (".git/HEAD", "ref"),
+        (".github/ci.yml", ""),
+        (".env", ""),
+        ("README.md", ""),
+        ("src/main.rs", ""),
+        ("src/bin/tool.rs", ""),
+        ("target/debug/app", ""),
+        ("web/.gitignore", "dist\n!keep.log\n"),
+        ("web/dist/app.js", ""),
+        ("web/src/index.ts", ""),
+        ("web/keep.log", ""),
+        ("web/drop.log", ""),
+        ("logs/today.log", ""),
+    ] {
+        fs::write(r.join(file), text).unwrap();
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("src", r.join("src-link")).unwrap();
+    tmp
+}
+
+fn sorted_dir(b: &dyn FileSystemBackend, dir: &str) -> Vec<(String, bool)> {
+    let dir = if dir.is_empty() {
+        RelPath::root()
+    } else {
+        RelPath::parse(dir).unwrap()
+    };
+    let mut out: Vec<(String, bool)> = b
+        .list_dir(&dir)
+        .unwrap()
+        .into_iter()
+        .map(|e| (e.name, e.is_dir))
+        .collect();
+    out.sort();
+    out
+}
+
+fn sorted_files(b: &dyn FileSystemBackend, cap: usize) -> Vec<String> {
+    let mut out: Vec<String> = b
+        .list_files(cap)
+        .unwrap()
+        .into_iter()
+        .map(|p| p.as_str().to_string())
+        .collect();
+    out.sort();
+    out
+}
+
+#[test]
+#[ignore = "needs ROBOTOU_TEST_SFTP_SERVER"]
+fn lists_directories_like_the_local_backend() {
+    let tmp = project();
+    let local = LocalBackend::new(tmp.path());
+    let remote = remote(tmp.path());
+    // A deep directory first, before its parents were listed: their rules still apply.
+    for dir in ["web/src", "", "src", "web", "logs", ".github"] {
+        assert_eq!(
+            sorted_dir(&remote, dir),
+            sorted_dir(&local, dir),
+            "listing {dir:?}"
+        );
+    }
+    let root = sorted_dir(&remote, "");
+    assert!(
+        root.contains(&("src-link".into(), false)),
+        "a symlink is not a directory"
+    );
+    assert!(!root.iter().any(|(n, _)| n == ".git" || n == "target"));
+}
+
+#[test]
+#[ignore = "needs ROBOTOU_TEST_SFTP_SERVER"]
+fn lists_files_like_the_local_backend() {
+    let tmp = project();
+    let local = LocalBackend::new(tmp.path());
+    let remote = remote(tmp.path());
+    let files = sorted_files(&remote, 20_000);
+    assert_eq!(files, sorted_files(&local, 20_000));
+    assert_eq!(
+        files,
+        [
+            ".env",
+            ".github/ci.yml",
+            ".gitignore",
+            "README.md",
+            "src/bin/tool.rs",
+            "src/main.rs",
+            "web/.gitignore",
+            "web/keep.log",
+            "web/src/index.ts"
+        ]
+    );
+    // The cap bounds the walk.
+    assert!(remote.list_files(3).unwrap().len() < files.len());
+}
+
+#[test]
+#[ignore = "needs ROBOTOU_TEST_SFTP_SERVER"]
+fn a_missing_directory_is_not_found() {
+    let tmp = project();
+    let err = remote(tmp.path())
+        .list_dir(&RelPath::parse("nope").unwrap())
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::NotFound, "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "needs ROBOTOU_TEST_SFTP_SERVER"]
+fn a_broken_session_is_replaced_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let tmp = project();
+    let program = sftp_server();
+    let opened = Arc::new(AtomicUsize::new(0));
+    let count = opened.clone();
+    // Each session's server is ended after 1 s, as a dropped connection would end it.
+    let backend = RemoteBackend::new(tmp.path().to_str().unwrap(), move || {
+        count.fetch_add(1, Ordering::SeqCst);
+        let mut cmd = Command::new("timeout");
+        cmd.arg("1").arg(&program);
+        Sftp::spawn(cmd)
+    })
+    .unwrap();
+    let first = sorted_dir(&backend, "src");
+    assert_eq!(opened.load(Ordering::SeqCst), 1);
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    assert_eq!(sorted_dir(&backend, "src"), first);
+    assert_eq!(opened.load(Ordering::SeqCst), 2, "one new session, no more");
+}

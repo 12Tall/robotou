@@ -6,6 +6,8 @@ description = "Remote workspaces for robotou over the system OpenSSH client: con
 publish = false
 
 [dependencies]
+ignore.workspace = true
+robotou-core = { path = "../robotou-core" }
 directories.workspace = true
 serde.workspace = true
 toml.workspace = true
