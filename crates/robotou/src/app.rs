@@ -1107,6 +1107,7 @@ impl App {
                     | "session.save"
                     | "remote.open"
                     | "remote.close"
+                    | "remote.terminal"
                     | "remote.push"
                     | "remote.overwrite"
                     | "remote.revert"
@@ -1206,6 +1207,7 @@ impl App {
                 None => self.open_host_picker(true),
             },
             "remote.close" => self.remote_close(),
+            "remote.terminal" => self.remote_terminal(),
             "remote.push" => self.remote_push(),
             "remote.overwrite" => self.remote_overwrite(),
             "remote.revert" => self.remote_revert(),
@@ -1553,6 +1555,11 @@ fn build_registry() -> CommandRegistry {
         )
         .slash("remote open"),
         CommandSpec::new("remote.close", "Remote: back to the local project").slash("remote close"),
+        CommandSpec::new(
+            "remote.terminal",
+            "Remote: a terminal on the host (kept in tmux)",
+        )
+        .slash("remote terminal"),
         CommandSpec::new("remote.push", "Remote: send unsent files to the host")
             .slash("remote push"),
         CommandSpec::new(

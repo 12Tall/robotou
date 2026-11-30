@@ -7,6 +7,7 @@
 
 mod keys;
 mod mouse;
+mod relaunch;
 mod session;
 mod view;
 
@@ -15,6 +16,7 @@ mod tests;
 
 use std::mem;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -195,6 +197,90 @@ impl TerminalPane {
         self.add_session(name, cwd)
     }
 
+    /// Opens a session running `program` with `args` instead of a shell, called `name`, or
+    /// switches to the session of that name when there is one. With `relaunch`, the command is
+    /// started again when its connection is lost (see [`relaunch`]); such sessions are not saved.
+    pub fn open_command(
+        &mut self,
+        name: &str,
+        program: &str,
+        args: &[String],
+        relaunch: bool,
+        first_retry: Duration,
+    ) -> Result<(), String> {
+        self.ensure_started();
+        if let Some(index) = self.sessions.iter().position(|s| s.name == name) {
+            self.active = index;
+            self.sessions[index].unread = false;
+            return Ok(());
+        }
+        let mut session = if self.detached {
+            TermSession::detached(name, &self.root, self.size)
+        } else {
+            TermSession::spawn_argv(name, &self.root, self.size, program, args)
+                .map_err(|err| format!("cannot start {program}: {err:#}"))?
+        };
+        let mut r = relaunch::Relaunch::new(program, args, first_retry);
+        r.once = !relaunch;
+        session.relaunch = Some(r);
+        self.sessions.push(session);
+        self.active = self.sessions.len() - 1;
+        Ok(())
+    }
+
+    /// Closes the session called `name`, if there is one. Unlike closing the last shell, this
+    /// starts no new one.
+    pub fn close_named(&mut self, name: &str) {
+        if let Some(index) = self.sessions.iter().position(|s| s.name == name) {
+            let mut gone = self.sessions.remove(index);
+            gone.kill();
+            if !self.sessions.is_empty() {
+                self.active = self.active.min(self.sessions.len() - 1);
+            }
+        }
+    }
+
+    /// The command line a session runs instead of a shell, for tests and diagnostics.
+    pub fn session_command(&self, name: &str) -> Option<(String, Vec<String>)> {
+        let session = self.sessions.iter().find(|s| s.name == name)?;
+        let r = session.relaunch.as_ref()?;
+        Some((r.program.clone(), r.args.clone()))
+    }
+
+    /// Starts again the sessions whose connection was lost and whose wait is over, and notes
+    /// on their screens what happened. Returns true when something changed.
+    fn relaunch_due(&mut self, now: Instant) -> bool {
+        let mut changed = false;
+        let (root, size) = (self.root.clone(), self.size);
+        for session in &mut self.sessions {
+            let Some(mut r) = session.relaunch.take() else {
+                continue;
+            };
+            if r.state == relaunch::RelaunchState::Running && session.exited() {
+                if let Some(status) = session.exit_status() {
+                    session.note(&r.ended(status.exit_code(), status.signal(), now));
+                    changed = true;
+                }
+            }
+            if r.due(now) {
+                match TermSession::spawn_argv(&session.name, &root, size, &r.program, &r.args) {
+                    Ok(mut fresh) => {
+                        r.relaunched(now);
+                        fresh.unread = session.unread;
+                        *session = fresh;
+                    }
+                    Err(err) => {
+                        r.launch_failed(now);
+                        session.note(&format!("\r\n[robotou: cannot reconnect: {err:#}]\r\n"));
+                    }
+                }
+                changed = true;
+            }
+            session.relaunch = Some(r);
+        }
+        changed
+    }
+
     /// The first `shell N` name that no session uses.
     fn fresh_name(&self) -> String {
         (1..)
@@ -301,8 +387,15 @@ impl TerminalPane {
                 if i != self.active && s.unread {
                     text.push_str(" ●");
                 }
-                if s.exited() {
-                    text.push_str(" (exited)");
+                match &s.relaunch {
+                    Some(r) => {
+                        if let Some(label) = r.label(Instant::now()) {
+                            text.push(' ');
+                            text.push_str(&label);
+                        }
+                    }
+                    None if s.exited() => text.push_str(" (exited)"),
+                    None => {}
                 }
                 text.push(' ');
                 (text, i == self.active)
@@ -537,15 +630,22 @@ impl Pane for TerminalPane {
                 .collect();
             (saved, self.pending_active)
         } else {
+            // Commands run instead of a shell (remote terminals) mean nothing without their
+            // connection, so they are not restored.
             let saved = self
                 .sessions
                 .iter()
+                .filter(|s| s.relaunch.is_none())
                 .map(|s| SavedSession {
                     name: s.name.clone(),
                     cwd: s.current_cwd().to_string_lossy().into_owned(),
                 })
                 .collect();
-            (saved, self.active)
+            let before = self.sessions[..self.active.min(self.sessions.len())]
+                .iter()
+                .filter(|s| s.relaunch.is_none())
+                .count();
+            (saved, before)
         };
         let saved = SavedState {
             root: Some(self.root.to_string_lossy().into_owned()),
@@ -556,7 +656,7 @@ impl Pane for TerminalPane {
     }
 
     fn tick(&mut self) -> bool {
-        let mut changed = false;
+        let mut changed = self.relaunch_due(Instant::now());
         for (index, session) in self.sessions.iter_mut().enumerate() {
             if session.take_dirty() {
                 changed = true;
@@ -596,6 +696,22 @@ impl Pane for TerminalPane {
                 Ok(())
             }
             "term.close" => self.close_active(),
+            // `[name, program, args…]`: a session running a command, started again after a
+            // lost connection (`term.open_relaunch`) or not (`term.open_command`).
+            "term.open_relaunch" | "term.open_command" => match args {
+                [name, program, rest @ ..] => self.open_command(
+                    name,
+                    program,
+                    rest,
+                    id == "term.open_relaunch",
+                    Duration::from_secs(1),
+                ),
+                _ => Err(format!("usage: {id} <name> <program> [args…]")),
+            },
+            "term.close_named" => {
+                self.close_named(&args.join(" "));
+                Ok(())
+            }
             "term.scroll_bottom" => {
                 if let Some(session) = self.sessions.get(self.active) {
                     session.set_scrollback(0);

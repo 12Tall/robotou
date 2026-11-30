@@ -1,0 +1,178 @@
+//! Sessions that come back after a lost connection: a remote terminal runs
+//! `ssh -tt <host> -- tmux new-session -A -s <name>`, so running the same command again reattaches
+//! to the same tmux session on the host, and whatever ran in it kept running meanwhile.
+//!
+//! A session is started again only after its process has ended, so there is never more than one
+//! process (and never a second reconnect) per session. It is started again only when the
+//! connection was lost (`ssh` exits with 255, or the process was killed); any other exit (the user
+//! typed `exit`, the tmux session was closed) ends it for good. Attempts wait 1 s, then twice as
+//! long each time up to 30 s, and the wait resets once a run lasts long enough.
+
+use std::time::{Duration, Instant};
+
+/// A run shorter than this counts as a failed attempt for the backoff.
+const STABLE: Duration = Duration::from_secs(5);
+const MAX_DELAY: Duration = Duration::from_secs(30);
+
+/// Where a relaunchable session stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RelaunchState {
+    /// Its process runs (or has just ended and is being looked at).
+    Running,
+    /// The connection was lost; the command runs again at this time.
+    Waiting(Instant),
+    /// It ended for good, with this description.
+    Ended(String),
+}
+
+/// How to start a session again.
+#[derive(Debug, Clone)]
+pub struct Relaunch {
+    pub program: String,
+    pub args: Vec<String>,
+    pub state: RelaunchState,
+    /// Short runs in a row, for the backoff.
+    failures: u32,
+    started: Instant,
+    initial: Duration,
+    /// How many times the command was started, the first time included.
+    pub launches: u32,
+    /// Never started again: its process ending ends the session (a remote shell without tmux,
+    /// which a new connection could not bring back).
+    pub once: bool,
+}
+
+impl Relaunch {
+    /// A session just started with `program` and `args`; the first retry waits `initial`.
+    pub fn new(program: &str, args: &[String], initial: Duration) -> Relaunch {
+        Relaunch {
+            program: program.to_string(),
+            args: args.to_vec(),
+            state: RelaunchState::Running,
+            failures: 0,
+            started: Instant::now(),
+            initial,
+            launches: 1,
+            once: false,
+        }
+    }
+
+    /// The process ended at `now` with `code` (or was killed when `signal` is set). Returns the
+    /// note to show on the screen.
+    pub fn ended(&mut self, code: u32, signal: Option<&str>, now: Instant) -> String {
+        let lost = signal.is_some() || code == 255;
+        if self.once && lost {
+            let how = "the connection was lost, and this shell cannot come back".to_string();
+            self.state = RelaunchState::Ended(how.clone());
+            return format!("\r\n[robotou: {how}]\r\n");
+        }
+        if !lost {
+            let how = if code == 0 {
+                "the session ended".to_string()
+            } else {
+                format!("the session ended with code {code}")
+            };
+            self.state = RelaunchState::Ended(how.clone());
+            return format!("\r\n[robotou: {how}]\r\n");
+        }
+        if now.duration_since(self.started) >= STABLE {
+            self.failures = 0;
+        }
+        self.failures += 1;
+        let delay = self.delay();
+        self.state = RelaunchState::Waiting(now + delay);
+        format!(
+            "\r\n[robotou: connection lost; reconnecting in {}s]\r\n",
+            delay.as_secs_f32().ceil() as u64
+        )
+    }
+
+    /// The wait before the next attempt.
+    fn delay(&self) -> Duration {
+        let factor = 2u32.saturating_pow(self.failures.saturating_sub(1).min(16));
+        self.initial.saturating_mul(factor).min(MAX_DELAY)
+    }
+
+    /// Whether an attempt is due at `now`.
+    pub fn due(&self, now: Instant) -> bool {
+        matches!(self.state, RelaunchState::Waiting(at) if now >= at)
+    }
+
+    /// The command was started again at `now`.
+    pub fn relaunched(&mut self, now: Instant) {
+        self.state = RelaunchState::Running;
+        self.started = now;
+        self.launches += 1;
+    }
+
+    /// The command could not be started at `now`: wait longer and try again.
+    pub fn launch_failed(&mut self, now: Instant) {
+        self.failures += 1;
+        self.state = RelaunchState::Waiting(now + self.delay());
+    }
+
+    /// The sub-tab's suffix: `(reconnecting in 3s)` or `(ended)`.
+    pub fn label(&self, now: Instant) -> Option<String> {
+        match &self.state {
+            RelaunchState::Running => None,
+            RelaunchState::Waiting(at) => Some(format!(
+                "(reconnecting in {}s)",
+                at.saturating_duration_since(now).as_secs() + 1
+            )),
+            RelaunchState::Ended(_) => Some("(ended)".into()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lost_connection_is_retried_with_a_growing_wait_and_a_real_exit_is_not() {
+        let start = Instant::now();
+        let mut r = Relaunch::new("ssh", &[], Duration::from_secs(1));
+        assert!(r.ended(255, None, start).contains("reconnecting in 1s"));
+        assert!(!r.due(start));
+        assert!(r.due(start + Duration::from_secs(1)));
+        r.relaunched(start + Duration::from_secs(1));
+        // It failed again at once: the wait doubles.
+        assert!(r
+            .ended(255, None, start + Duration::from_secs(2))
+            .contains("reconnecting in 2s"));
+        r.relaunched(start + Duration::from_secs(4));
+        // Killed (a signal) counts as lost too; after a long run the wait starts over.
+        let later = start + Duration::from_secs(60);
+        assert!(r
+            .ended(1, Some("SIGKILL"), later)
+            .contains("reconnecting in 1s"));
+        r.relaunched(later + Duration::from_secs(1));
+        assert_eq!(r.launches, 4);
+
+        // `exit` in the session ends it for good.
+        assert!(r
+            .ended(0, None, later + Duration::from_secs(2))
+            .contains("the session ended"));
+        assert!(!r.due(later + Duration::from_secs(100)));
+        assert_eq!(r.label(later), Some("(ended)".into()));
+    }
+
+    #[test]
+    fn a_run_once_session_is_never_started_again() {
+        let now = Instant::now();
+        let mut r = Relaunch::new("ssh", &[], Duration::from_secs(1));
+        r.once = true;
+        assert!(r.ended(255, None, now).contains("cannot come back"));
+        assert!(!r.due(now + Duration::from_secs(100)));
+    }
+
+    #[test]
+    fn the_wait_is_capped() {
+        let now = Instant::now();
+        let mut r = Relaunch::new("ssh", &[], Duration::from_secs(1));
+        for _ in 0..10 {
+            r.launch_failed(now);
+        }
+        assert_eq!(r.delay(), MAX_DELAY);
+    }
+}

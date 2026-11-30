@@ -115,14 +115,22 @@ impl OpenSsh {
 
     /// The arguments of one non-interactive run, program name excluded.
     pub fn args(&self, destination: &str, remote_command: &str) -> Vec<String> {
-        let mut args = self.common_args();
+        let mut args = self.common_args(false);
+        args.extend(["--".into(), destination.into(), remote_command.into()]);
+        args
+    }
+
+    /// The arguments of an interactive terminal on `destination` running `remote_command`: as
+    /// [`OpenSsh::args`], but with a terminal (`-tt`), since the command is a shell or tmux.
+    pub fn terminal_args(&self, destination: &str, remote_command: &str) -> Vec<String> {
+        let mut args = self.common_args(true);
         args.extend(["--".into(), destination.into(), remote_command.into()]);
         args
     }
 
     /// The arguments that start the SFTP subsystem on `destination` (`ssh -s <host> sftp`).
     pub fn sftp_args(&self, destination: &str) -> Vec<String> {
-        let mut args = self.common_args();
+        let mut args = self.common_args(false);
         args.extend(["-s".into(), "--".into(), destination.into(), "sftp".into()]);
         args
     }
@@ -135,9 +143,9 @@ impl OpenSsh {
         Ok(command)
     }
 
-    /// Options every run shares: non-interactive, timeouts and keep-alive, no forwarding, no
-    /// terminal.
-    fn common_args(&self) -> Vec<String> {
+    /// Options every run shares: non-interactive login, timeouts and keep-alive, no
+    /// forwarding; a terminal only with `tty`.
+    fn common_args(&self, tty: bool) -> Vec<String> {
         let o = &self.options;
         let mut args: Vec<String> = Vec::new();
         if let Some(file) = &o.config_file {
@@ -156,10 +164,11 @@ impl OpenSsh {
             ),
             "-o".into(),
             format!("ServerAliveCountMax={}", o.keepalive_count.max(1)),
-            // No agent or X11 forwarding, and no terminal: this is a command, not a login.
+            // No agent or X11 forwarding.
             "-a".into(),
             "-x".into(),
-            "-T".into(),
+            // A terminal only for interactive sessions; commands and SFTP get none.
+            if tty { "-tt" } else { "-T" }.into(),
         ]);
         args
     }
@@ -333,6 +342,15 @@ mod tests {
         assert!(sftp.join(" ").contains("BatchMode=yes"));
         assert_eq!(sftp[sftp.len() - 4..], ["-s", "--", "deb@dev", "sftp"]);
         assert!(OpenSsh::default().sftp_command("-oProxyCommand=x").is_err());
+
+        let term = OpenSsh::default().terminal_args("deb@dev", "tmux new-session -A -s r");
+        assert!(term.contains(&"-tt".to_string()) && !term.contains(&"-T".to_string()));
+        assert!(term.join(" ").contains("BatchMode=yes"));
+        assert!(term.contains(&"-a".to_string()), "no agent forwarding");
+        assert_eq!(
+            term[term.len() - 3..],
+            ["--", "deb@dev", "tmux new-session -A -s r"]
+        );
     }
 
     #[test]

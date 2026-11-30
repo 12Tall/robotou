@@ -494,3 +494,122 @@ fn clicking_the_strip_switches_sub_tabs() {
     );
     assert_eq!(pane.active_index(), 0);
 }
+
+/// Ticks `pane` until `done`, or fails after 10 s.
+#[cfg(unix)]
+fn tick_until(
+    pane: &mut TerminalPane,
+    what: &str,
+    mut done: impl FnMut(&mut TerminalPane) -> bool,
+) {
+    let start = Instant::now();
+    while !done(pane) {
+        assert!(start.elapsed() < Duration::from_secs(10), "{what}");
+        pane.tick();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(unix)]
+fn launch_count(file: &std::path::Path) -> usize {
+    std::fs::read_to_string(file)
+        .map(|t| t.lines().count())
+        .unwrap_or(0)
+}
+
+/// A command that, like `ssh` losing its connection, exits with 255 the first two times, then
+/// stays up. Each start appends a line to `count`, so the starts can be counted.
+#[cfg(unix)]
+fn flaky_command(count: &std::path::Path) -> Vec<String> {
+    let script = format!(
+        "echo start >> '{c}'; n=$(wc -l < '{c}'); echo run-$n; if [ $n -lt 3 ]; then exit 255; fi; exec sleep 30",
+        c = count.display()
+    );
+    vec!["-c".into(), script]
+}
+
+#[cfg(unix)]
+#[test]
+fn a_lost_connection_starts_the_command_again_one_at_a_time() {
+    let dir = std::env::temp_dir().join(format!("robotou-relaunch-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let count = dir.join("starts");
+    let _ = std::fs::remove_file(&count);
+    let mut pane = TerminalPane::new(dir.clone());
+    pane.open_command(
+        "dev (remote)",
+        "sh",
+        &flaky_command(&count),
+        true,
+        Duration::from_millis(50),
+    )
+    .unwrap();
+    tick_until(&mut pane, "never reached the third start", |_| {
+        launch_count(&count) >= 3
+    });
+    // The third run stays up: no more starts, and the screen is the third run's.
+    std::thread::sleep(Duration::from_millis(400));
+    pane.tick();
+    assert_eq!(
+        launch_count(&count),
+        3,
+        "one start after each loss, never two at once"
+    );
+    tick_until(&mut pane, "the third run never printed", |p| {
+        p.recent_output(5).unwrap_or_default().contains("run-3")
+    });
+    let session = &pane.sessions[pane.active];
+    assert_eq!(session.relaunch.as_ref().unwrap().launches, 3);
+    assert!(!session.exited());
+    // Not saved: it means nothing without its connection.
+    let state = pane.save_state();
+    assert!(!state.to_string().contains("dev (remote)"), "{state}");
+    // Opening it again switches to it rather than starting a second one.
+    pane.open_command(
+        "dev (remote)",
+        "sh",
+        &flaky_command(&count),
+        true,
+        Duration::from_millis(50),
+    )
+    .unwrap();
+    assert_eq!(
+        pane.session_names()
+            .iter()
+            .filter(|n| *n == "dev (remote)")
+            .count(),
+        1
+    );
+    pane.close_named("dev (remote)");
+    assert!(pane.session_names().iter().all(|n| n != "dev (remote)"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_session_that_ends_by_itself_is_not_started_again() {
+    let dir = std::env::temp_dir().join(format!("robotou-relaunch-end-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let count = dir.join("starts");
+    let _ = std::fs::remove_file(&count);
+    let mut pane = TerminalPane::new(dir.clone());
+    let script = format!("echo start >> '{}'; exit 0", count.display());
+    pane.open_command(
+        "dev (remote)",
+        "sh",
+        &["-c".into(), script],
+        true,
+        Duration::from_millis(50),
+    )
+    .unwrap();
+    tick_until(&mut pane, "never said it ended", |p| {
+        p.recent_output(5)
+            .unwrap_or_default()
+            .contains("the session ended")
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    pane.tick();
+    assert_eq!(launch_count(&count), 1);
+    assert!(pane.tab_labels()[pane.active].0.contains("(ended)"));
+    let _ = std::fs::remove_dir_all(&dir);
+}

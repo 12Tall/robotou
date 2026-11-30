@@ -89,16 +89,32 @@ pub struct TermSession {
     pub(crate) unread: bool,
     /// Bytes written to a detached session, kept for tests.
     unsent: Vec<u8>,
+    /// How the child ended, once it has been reaped.
+    status: Option<portable_pty::ExitStatus>,
+    /// Set for a session that is started again after a lost connection (a remote terminal).
+    pub relaunch: Option<crate::relaunch::Relaunch>,
 }
 
 impl TermSession {
     /// Starts `program` in a new PTY of `size`, in `cwd`.
     pub fn spawn(name: &str, cwd: &Path, size: Size, program: &str) -> Result<TermSession> {
+        TermSession::spawn_argv(name, cwd, size, program, &[])
+    }
+
+    /// Starts `program` with `args` in a new PTY of `size`, in `cwd`.
+    pub fn spawn_argv(
+        name: &str,
+        cwd: &Path,
+        size: Size,
+        program: &str,
+        args: &[String],
+    ) -> Result<TermSession> {
         let size = clamp_size(size);
         let pair = native_pty_system()
             .openpty(pty_size(size))
             .context("cannot open a pseudo terminal")?;
         let mut cmd = CommandBuilder::new(program);
+        cmd.args(args);
         if cwd.is_dir() {
             cmd.cwd(cwd);
         }
@@ -141,6 +157,8 @@ impl TermSession {
             size,
             unread: false,
             unsent: Vec::new(),
+            status: None,
+            relaunch: None,
         })
     }
 
@@ -157,6 +175,8 @@ impl TermSession {
             size,
             unread: false,
             unsent: Vec::new(),
+            status: None,
+            relaunch: None,
         }
     }
 
@@ -274,6 +294,23 @@ impl TermSession {
             .and_then(|pty| pty.child.process_id())
             .and_then(process_cwd)
             .unwrap_or_else(|| self.cwd.clone())
+    }
+
+    /// How the child ended, once its output has ended and it has been reaped; `None` while it
+    /// runs (or for a detached session).
+    pub fn exit_status(&mut self) -> Option<portable_pty::ExitStatus> {
+        if self.status.is_none() && self.exited() {
+            if let Some(pty) = &mut self.pty {
+                self.status = pty.child.try_wait().ok().flatten();
+            }
+        }
+        self.status.clone()
+    }
+
+    /// Shows `text` on the screen as if the program had printed it (a note from robotou).
+    pub fn note(&self, text: &str) {
+        lock(&self.parser).process(text.as_bytes());
+        self.dirty.store(true, Ordering::Relaxed);
     }
 
     /// Stops the child process. Calling it again does nothing harmful.
