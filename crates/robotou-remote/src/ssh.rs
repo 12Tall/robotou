@@ -1,0 +1,349 @@
+//! Running commands on a host with the system `ssh`.
+//!
+//! Every run is non-interactive (`BatchMode=yes`): a host key that is unknown or changed, or a
+//! login that needs a password, fails with a clear [`SshError`] instead of a prompt. Host key
+//! checking is never relaxed. Agent and X11 forwarding are turned off.
+
+use std::io::{self, Read};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use thiserror::Error;
+
+/// Connection settings passed to `ssh` on every run.
+#[derive(Debug, Clone)]
+pub struct SshOptions {
+    /// The `ssh` program; `ssh` on PATH by default.
+    pub program: PathBuf,
+    /// How long `ssh` may take to set up the TCP connection.
+    pub connect_timeout: Duration,
+    /// Seconds between keep-alive messages once connected.
+    pub keepalive_interval: Duration,
+    /// Unanswered keep-alives before `ssh` gives up on the connection.
+    pub keepalive_count: u32,
+}
+
+impl Default for SshOptions {
+    fn default() -> SshOptions {
+        SshOptions {
+            program: PathBuf::from("ssh"),
+            connect_timeout: Duration::from_secs(10),
+            keepalive_interval: Duration::from_secs(15),
+            keepalive_count: 3,
+        }
+    }
+}
+
+/// Why a run did not reach the remote command, or did not finish.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum SshError {
+    /// No `ssh` program could be started.
+    #[error("ssh is not installed or not on PATH")]
+    NotFound,
+    /// The destination is not a plain `ssh` destination.
+    #[error("invalid ssh destination: {0}")]
+    BadDestination(String),
+    /// The host is not in `known_hosts`. The user must verify and add its key.
+    #[error("unknown host key: {0}")]
+    HostKeyUnknown(String),
+    /// The host's key differs from the one in `known_hosts`. Never retried automatically.
+    #[error("HOST KEY CHANGED: {0}")]
+    HostKeyChanged(String),
+    /// The login needs something non-interactive mode cannot give (a password, a passphrase, or a
+    /// key the server accepts).
+    #[error("authentication needed: {0}")]
+    AuthRequired(String),
+    /// The network or name lookup failed; worth retrying later.
+    #[error("host unreachable: {0}")]
+    Unreachable(String),
+    /// The run did not finish in time and was stopped.
+    #[error("timed out")]
+    TimedOut,
+    /// The run was cancelled and stopped.
+    #[error("cancelled")]
+    Cancelled,
+    /// `ssh` failed for another reason.
+    #[error("ssh failed: {0}")]
+    Failed(String),
+}
+
+impl SshError {
+    /// Whether trying again later may succeed without the user changing anything.
+    pub fn is_transient(&self) -> bool {
+        matches!(self, SshError::Unreachable(_) | SshError::TimedOut)
+    }
+}
+
+/// The result of a remote command that ran.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunOutput {
+    /// The remote command's exit code; `None` when it was ended by a signal.
+    pub status: Option<i32>,
+    pub stdout: Vec<u8>,
+    pub stderr: String,
+}
+
+/// Runs a command line on a host. The real implementation is [`OpenSsh`]; tests use fakes.
+pub trait Transport: Send + Sync {
+    /// Runs `remote_command` (one line for the remote shell, already quoted) on `destination`.
+    /// Stops when `timeout` passes or `cancel` is set.
+    fn run(
+        &self,
+        destination: &str,
+        remote_command: &str,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<RunOutput, SshError>;
+}
+
+/// The system OpenSSH client.
+#[derive(Debug, Clone, Default)]
+pub struct OpenSsh {
+    pub options: SshOptions,
+}
+
+impl OpenSsh {
+    pub fn new(options: SshOptions) -> OpenSsh {
+        OpenSsh { options }
+    }
+
+    /// The arguments of one non-interactive run, program name excluded.
+    pub fn args(&self, destination: &str, remote_command: &str) -> Vec<String> {
+        let o = &self.options;
+        vec![
+            "-o".into(),
+            "BatchMode=yes".into(),
+            "-o".into(),
+            format!("ConnectTimeout={}", o.connect_timeout.as_secs().max(1)),
+            "-o".into(),
+            format!(
+                "ServerAliveInterval={}",
+                o.keepalive_interval.as_secs().max(1)
+            ),
+            "-o".into(),
+            format!("ServerAliveCountMax={}", o.keepalive_count.max(1)),
+            // No agent or X11 forwarding, and no terminal: this is a command, not a login.
+            "-a".into(),
+            "-x".into(),
+            "-T".into(),
+            "--".into(),
+            destination.into(),
+            remote_command.into(),
+        ]
+    }
+}
+
+/// Checks that `destination` is a host alias or `user@host`, not something `ssh` would read as an
+/// option or that carries spaces or control characters.
+pub fn check_destination(destination: &str) -> Result<(), SshError> {
+    let bad = destination.is_empty()
+        || destination.starts_with('-')
+        || destination
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control());
+    if bad {
+        return Err(SshError::BadDestination(destination.to_string()));
+    }
+    Ok(())
+}
+
+impl Transport for OpenSsh {
+    fn run(
+        &self,
+        destination: &str,
+        remote_command: &str,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<RunOutput, SshError> {
+        check_destination(destination)?;
+        let mut child = Command::new(&self.options.program)
+            .args(self.args(destination, remote_command))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|err| match err.kind() {
+                io::ErrorKind::NotFound => SshError::NotFound,
+                _ => SshError::Failed(err.to_string()),
+            })?;
+        // Both pipes are drained on their own threads so a chatty command cannot fill one and
+        // stall while we wait.
+        let stdout = drain(child.stdout.take());
+        let stderr = drain(child.stderr.take());
+        let status = wait(&mut child, timeout, cancel)?;
+        let stdout = stdout.join().unwrap_or_default();
+        let stderr = String::from_utf8_lossy(&stderr.join().unwrap_or_default()).into_owned();
+        // 255 is ssh's own failure code: the connection or login failed.
+        if status == Some(255) {
+            return Err(classify(&stderr));
+        }
+        Ok(RunOutput {
+            status,
+            stdout,
+            stderr,
+        })
+    }
+}
+
+fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> thread::JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut out = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut out);
+        }
+        out
+    })
+}
+
+/// Waits for `child`, killing it when `timeout` passes or `cancel` is set.
+fn wait(
+    child: &mut Child,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<Option<i32>, SshError> {
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status.code()),
+            Ok(None) => {}
+            Err(err) => return Err(SshError::Failed(err.to_string())),
+        }
+        let stop = if cancel.load(Ordering::SeqCst) {
+            Some(SshError::Cancelled)
+        } else if start.elapsed() >= timeout {
+            Some(SshError::TimedOut)
+        } else {
+            None
+        };
+        if let Some(err) = stop {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err);
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Sorts an `ssh` failure by its message. Unknown messages are [`SshError::Failed`].
+pub fn classify(stderr: &str) -> SshError {
+    let text = stderr.trim();
+    let line = text
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("remote host identification has changed")
+        || (lower.contains("host key for") && lower.contains("has changed"))
+    {
+        SshError::HostKeyChanged(line)
+    } else if lower.contains("host key verification failed")
+        || lower.contains("no matching host key")
+    {
+        SshError::HostKeyUnknown(line)
+    } else if lower.contains("permission denied")
+        || lower.contains("too many authentication failures")
+        || lower.contains("no supported authentication methods")
+    {
+        SshError::AuthRequired(line)
+    } else if lower.contains("could not resolve hostname")
+        || lower.contains("name or service not known")
+        || lower.contains("connection timed out")
+        || lower.contains("operation timed out")
+        || lower.contains("connection refused")
+        || lower.contains("no route to host")
+        || lower.contains("network is unreachable")
+        || lower.contains("connection reset")
+        || lower.contains("connection closed")
+        || lower.contains("broken pipe")
+    {
+        SshError::Unreachable(line)
+    } else if line.is_empty() {
+        SshError::Failed("ssh exited with status 255".into())
+    } else {
+        SshError::Failed(line)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn args_are_non_interactive_and_keep_host_key_checking() {
+        let args = OpenSsh::default().args("deb@dev", "uname -s");
+        let joined = args.join(" ");
+        assert!(joined.contains("BatchMode=yes"));
+        assert!(joined.contains("ConnectTimeout=10"));
+        assert!(joined.contains("ServerAliveInterval=15"));
+        assert!(joined.contains("ServerAliveCountMax=3"));
+        assert!(!joined
+            .to_ascii_lowercase()
+            .contains("stricthostkeychecking"));
+        assert!(args.contains(&"-a".to_string()), "no agent forwarding");
+        // The destination comes after `--`, and the command is one argument.
+        assert_eq!(args[args.len() - 3..], ["--", "deb@dev", "uname -s"]);
+    }
+
+    #[test]
+    fn destinations_that_look_like_options_are_refused() {
+        assert!(check_destination("deb@dev").is_ok());
+        assert!(check_destination("dev-box").is_ok());
+        for bad in ["", "-oProxyCommand=evil", "a b", "host\n"] {
+            assert!(check_destination(bad).is_err(), "{bad:?} was accepted");
+        }
+    }
+
+    #[test]
+    fn failures_are_sorted_by_kind() {
+        let cases = [
+            (
+                "@@@@\n@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\n@@@@\nHost key verification failed.",
+                "changed",
+            ),
+            ("No ED25519 host key is known for dev and you have requested strict checking.\r\nHost key verification failed.\r\n", "unknown"),
+            ("deb@dev: Permission denied (publickey,password).", "auth"),
+            ("ssh: Could not resolve hostname nope.invalid: Name or service not known", "unreachable"),
+            ("ssh: connect to host 10.0.0.9 port 22: Connection timed out", "unreachable"),
+            ("ssh: connect to host dev port 22: Connection refused", "unreachable"),
+            ("kex_exchange_identification: something odd", "failed"),
+            ("", "failed"),
+        ];
+        for (stderr, want) in cases {
+            let got = match classify(stderr) {
+                SshError::HostKeyChanged(_) => "changed",
+                SshError::HostKeyUnknown(_) => "unknown",
+                SshError::AuthRequired(_) => "auth",
+                SshError::Unreachable(_) => "unreachable",
+                SshError::Failed(_) => "failed",
+                other => panic!("unexpected {other:?}"),
+            };
+            assert_eq!(got, want, "for {stderr:?}");
+        }
+        assert!(SshError::Unreachable(String::new()).is_transient());
+        assert!(!SshError::HostKeyChanged(String::new()).is_transient());
+        assert!(!SshError::AuthRequired(String::new()).is_transient());
+    }
+
+    #[test]
+    fn a_missing_ssh_program_is_reported() {
+        let ssh = OpenSsh::new(SshOptions {
+            program: PathBuf::from("robotou-no-such-ssh-program"),
+            ..SshOptions::default()
+        });
+        let err = ssh
+            .run(
+                "dev",
+                "true",
+                Duration::from_secs(5),
+                &AtomicBool::new(false),
+            )
+            .unwrap_err();
+        assert_eq!(err, SshError::NotFound);
+    }
+}

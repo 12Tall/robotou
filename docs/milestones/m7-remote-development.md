@@ -68,5 +68,26 @@ In progress. The first slice is listed in ADR 0001, "Agreed scope", point 3.
         test checks that the file is byte-for-byte unchanged after such a run.
 - [ ] Migrate filesystem and process access incrementally; request routing and isolation tests.
 - [ ] Host profiles, SSH config import, authentication, ProxyJump, host identity verification.
+  - [x] New crate `robotou-remote`, which runs the system `ssh` and nothing else:
+    - every run uses `BatchMode=yes`, a connect timeout and keep-alive, with agent and X11
+      forwarding off and host key checking never relaxed;
+    - the destination must not look like an option;
+    - runs have a deadline and can be cancelled, which kills `ssh`;
+    - failures are sorted into host key unknown or changed, authentication needed, unreachable,
+      timed out, and other.
+
+    Because `ssh` does the login, ProxyJump, the SSH config, keys and the agent all apply
+    unchanged.
+  - [x] POSIX shell quoting in one module (`quote`). A test runs the quoted words back through a
+        real `sh`.
+  - [x] Capability probe under `sh -c`, so it works whatever the login shell is: OS, CPU, home,
+        shell, tmux, git and the `sftp-server` path. Its report is bracketed by markers, so a login
+        banner is ignored. On the loopback host it reported `Linux x86_64 · tmux 3.5a · git · sftp`.
+  - [ ] Host profiles and SSH config import.
 - [ ] Connection timeout, cancellation, KeepAlive, reconnect state machine, connection events.
+  - [x] `Connection`: connect (log in and probe), cancel, disconnect. Each attempt is numbered,
+        so a result from a cancelled or replaced attempt is dropped; there is one worker per
+        connection; states are Disconnected, Connecting, Connected, AuthRequired, Unreachable and
+        Failed.
+  - [ ] Reconnecting with capped backoff and jitter; per-service states.
 - [ ] Remote workspace creation, host selector, root directory selection, global connection status.

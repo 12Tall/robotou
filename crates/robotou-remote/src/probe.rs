@@ -1,0 +1,166 @@
+//! The capability probe: one short remote command, run after login, that reports what the host
+//! has. It runs under `sh -c` so it works whatever the user's login shell is (fish, csh, …), and
+//! it brackets its report with markers so text a login script prints is not mistaken for it.
+
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+
+use crate::quote::sh_quote;
+use crate::ssh::{SshError, Transport};
+
+/// What the probe found on a host.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Capabilities {
+    /// `uname -s`, e.g. `Linux`.
+    pub os: String,
+    /// `uname -m`, e.g. `x86_64`.
+    pub arch: String,
+    /// The remote `$HOME`.
+    pub home: String,
+    /// The login shell, `$SHELL`.
+    pub shell: String,
+    /// tmux's `tmux -V` text when tmux is on the non-interactive PATH.
+    pub tmux: Option<String>,
+    /// git's path when git is on the non-interactive PATH.
+    pub git: Option<String>,
+    /// The `sftp-server` binary when it is at a usual place. Servers that use `internal-sftp`
+    /// have none and may still offer SFTP.
+    pub sftp_server: Option<String>,
+}
+
+impl Capabilities {
+    /// A one-line summary for the status line, e.g. `Linux x86_64 · tmux 3.5a · git · sftp`.
+    pub fn summary(&self) -> String {
+        let mut parts = vec![format!("{} {}", self.os, self.arch)];
+        parts.push(match &self.tmux {
+            Some(version) => version.clone(),
+            None => "no tmux".into(),
+        });
+        parts.push(if self.git.is_some() { "git" } else { "no git" }.into());
+        if self.sftp_server.is_some() {
+            parts.push("sftp".into());
+        }
+        parts.join(" · ")
+    }
+}
+
+const BEGIN: &str = "robotou-probe-begin";
+const END: &str = "robotou-probe-end";
+
+/// The POSIX script the probe runs. Every value is one `key=value` line.
+fn script() -> String {
+    format!(
+        r#"echo {BEGIN}
+echo "os=$(uname -s)"
+echo "arch=$(uname -m)"
+echo "home=$HOME"
+echo "shell=$SHELL"
+if command -v tmux >/dev/null 2>&1; then echo "tmux=$(tmux -V)"; fi
+if command -v git >/dev/null 2>&1; then echo "git=$(command -v git)"; fi
+for p in /usr/lib/openssh/sftp-server /usr/libexec/openssh/sftp-server /usr/lib/ssh/sftp-server /usr/libexec/sftp-server; do
+  if [ -x "$p" ]; then echo "sftp=$p"; break; fi
+done
+echo {END}"#
+    )
+}
+
+/// The remote command line of the probe.
+pub fn command() -> String {
+    format!("sh -c {}", sh_quote(&script()))
+}
+
+/// Reads the probe's report. Lines outside the markers (a login banner, say) are ignored; a
+/// report without both markers is an error.
+pub fn parse(stdout: &str) -> Result<Capabilities, String> {
+    let begin = stdout
+        .lines()
+        .position(|l| l.trim_end() == BEGIN)
+        .ok_or("the host did not run the probe (no start marker)")?;
+    let mut caps = Capabilities::default();
+    for line in stdout.lines().skip(begin + 1) {
+        let line = line.trim_end_matches('\r');
+        if line == END {
+            if caps.os.is_empty() {
+                return Err("the probe did not report the operating system".into());
+            }
+            return Ok(caps);
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = value.to_string();
+        match key {
+            "os" => caps.os = value,
+            "arch" => caps.arch = value,
+            "home" => caps.home = value,
+            "shell" => caps.shell = value,
+            "tmux" => caps.tmux = Some(value),
+            "git" => caps.git = Some(value),
+            "sftp" => caps.sftp_server = Some(value),
+            _ => {}
+        }
+    }
+    Err("the probe's report was cut off (no end marker)".into())
+}
+
+/// Runs the probe on `destination`.
+pub fn run(
+    transport: &dyn Transport,
+    destination: &str,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<Capabilities, SshError> {
+    let out = transport.run(destination, &command(), timeout, cancel)?;
+    if out.status != Some(0) {
+        return Err(SshError::Failed(format!(
+            "the probe exited with {}: {}",
+            out.status
+                .map_or_else(|| "a signal".to_string(), |c| c.to_string()),
+            out.stderr.trim()
+        )));
+    }
+    parse(&String::from_utf8_lossy(&out.stdout)).map_err(SshError::Failed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const REPORT: &str = "Welcome to dev!\nrobotou-probe-begin\nos=Linux\narch=x86_64\nhome=/home/deb\nshell=/usr/bin/fish\ntmux=tmux 3.5a\ngit=/usr/bin/git\nsftp=/usr/lib/openssh/sftp-server\nrobotou-probe-end\n";
+
+    #[test]
+    fn parses_a_report_and_ignores_a_banner() {
+        let caps = parse(REPORT).unwrap();
+        assert_eq!(caps.os, "Linux");
+        assert_eq!(caps.shell, "/usr/bin/fish");
+        assert_eq!(caps.tmux.as_deref(), Some("tmux 3.5a"));
+        assert_eq!(caps.summary(), "Linux x86_64 · tmux 3.5a · git · sftp");
+    }
+
+    #[test]
+    fn missing_tools_are_none_and_bad_reports_are_errors() {
+        let bare = "robotou-probe-begin\r\nos=Linux\r\narch=armv7l\r\nhome=/root\r\nshell=/bin/ash\r\nrobotou-probe-end\r\n";
+        let caps = parse(bare).unwrap();
+        assert_eq!(caps.tmux, None);
+        assert_eq!(caps.summary(), "Linux armv7l · no tmux · no git");
+        assert!(parse("Welcome\n").is_err());
+        assert!(parse("robotou-probe-begin\nos=Linux\n").is_err(), "cut off");
+        assert!(
+            parse("robotou-probe-begin\nrobotou-probe-end\n").is_err(),
+            "no os"
+        );
+    }
+
+    /// The probe command, run by a local `sh` as the remote shell would, reports this machine.
+    #[cfg(unix)]
+    #[test]
+    fn the_probe_runs_under_a_posix_shell() {
+        let out = std::process::Command::new("sh")
+            .args(["-c", &command()])
+            .output()
+            .expect("run sh");
+        assert!(out.status.success());
+        let caps = parse(&String::from_utf8_lossy(&out.stdout)).unwrap();
+        assert!(!caps.os.is_empty() && !caps.arch.is_empty());
+    }
+}

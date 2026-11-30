@@ -1,0 +1,12 @@
+//! Remote workspaces over SSH (M7, ADR 0001). robotou runs the system `ssh` and never
+//! re-implements SSH, so the user's config, `known_hosts`, agent and jump hosts apply unchanged.
+//! Work that waits on the network runs on worker threads and reports through [`Connection::poll`].
+
+pub mod connection;
+pub mod probe;
+pub mod quote;
+pub mod ssh;
+
+pub use connection::{Connection, ConnectionState};
+pub use probe::Capabilities;
+pub use ssh::{OpenSsh, RunOutput, SshError, SshOptions, Transport};
