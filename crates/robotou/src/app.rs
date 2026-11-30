@@ -555,6 +555,9 @@ impl App {
             requests.extend(ctx.take_requests());
         }
         self.process_requests(requests);
+        if let Mode::GotoFile(state) = &mut self.mode {
+            dirty |= state.poll();
+        }
         dirty |= self.poll_lsp();
         dirty |= self.poll_agent_jobs();
         if self
@@ -1061,8 +1064,10 @@ impl App {
 
     /// Opens the go-to-file popup over the project files.
     fn open_goto(&mut self) {
-        let files = robotou_files::project_files(&self.files_root(), PROJECT_FILE_CAP);
-        self.mode = Mode::GotoFile(GotoState::new(files));
+        let root = self.files_root();
+        self.mode = Mode::GotoFile(GotoState::loading(move || {
+            robotou_files::project_files(&root, PROJECT_FILE_CAP)
+        }));
     }
 
     /// Runs the command `id` with its arguments.

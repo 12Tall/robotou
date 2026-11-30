@@ -88,6 +88,21 @@ impl App {
         );
     }
 
+    /// Waits until the screen no longer shows `text`; on timeout fails with the screen.
+    fn wait_gone(&self, text: &str) {
+        let start = Instant::now();
+        while start.elapsed() < TIMEOUT {
+            if !self.contents().contains(text) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        panic!(
+            "screen still showed {text:?} after {TIMEOUT:?}:\n{}",
+            self.contents()
+        );
+    }
+
     fn send(&mut self, bytes: &[u8]) {
         let mut input = self.input.lock().unwrap();
         input.write_all(bytes).expect("write to the PTY");
@@ -182,7 +197,10 @@ fn open_edit_save_and_quit() {
     // Go to file (Alt+N), pick notes.txt, and check its text is shown in the editor.
     app.wait_for("notes.txt");
     app.send(b"\x1bn");
+    app.wait_for("Go to file");
     app.send(b"notes");
+    // The file list loads in the background; Enter before it arrives would pick nothing.
+    app.wait_gone("loading");
     app.send(b"\r");
     app.wait_for("pty-smoke-marker");
 

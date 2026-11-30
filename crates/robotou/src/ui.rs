@@ -305,14 +305,12 @@ fn render_goto(frame: &mut Frame, screen: Rect, state: &GotoState) {
         .into_iter()
         .map(|i| state.files[i].to_string_lossy().into_owned())
         .collect();
-    render_popup(
-        frame,
-        screen,
-        " Go to file ",
-        &state.query,
-        &rows,
-        state.selected,
-    );
+    let title = if state.is_loading() {
+        " Go to file (loading…) "
+    } else {
+        " Go to file "
+    };
+    render_popup(frame, screen, title, &state.query, &rows, state.selected);
 }
 
 /// The box of a popup (palette, go-to-file) centred on `screen`.

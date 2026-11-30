@@ -7,11 +7,13 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use robotou_core::cmdline::parse_cmdline;
 use robotou_core::{CommandSpec, MenuItem};
 use std::path::PathBuf;
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::thread;
 
 use crate::app::App;
 
 /// Which input layer owns the keyboard.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub enum Mode {
     /// Keys go to the keymap and the focused pane.
     #[default]
@@ -27,7 +29,7 @@ pub enum Mode {
 }
 
 /// State of the go-to-file popup: the project files listed when it opened, and the filter.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub struct GotoState {
     /// What has been typed to filter the files.
     pub query: String,
@@ -35,14 +37,49 @@ pub struct GotoState {
     pub selected: usize,
     /// Project files, relative to the files root.
     pub files: Vec<PathBuf>,
+    /// The listing still on its way from a worker thread. Dropped with the popup, so a closed
+    /// popup's listing never reaches a later one.
+    pending: Option<Receiver<Vec<PathBuf>>>,
 }
 
 impl GotoState {
-    /// A popup over `files` with no filter.
-    pub fn new(files: Vec<PathBuf>) -> Self {
+    /// A popup whose files are listed by `list` on a worker thread; they appear after
+    /// [`GotoState::poll`]. Typing works while they load.
+    pub fn loading(list: impl FnOnce() -> Vec<PathBuf> + Send + 'static) -> Self {
+        let (tx, rx) = channel();
+        thread::spawn(move || {
+            // The popup may be gone by now; then nobody wants the listing.
+            let _ = tx.send(list());
+        });
         GotoState {
-            files,
+            pending: Some(rx),
             ..GotoState::default()
+        }
+    }
+
+    /// True while the file listing has not arrived.
+    pub fn is_loading(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Takes the listing if it has arrived. Returns true when the popup changed.
+    pub fn poll(&mut self) -> bool {
+        let Some(rx) = &self.pending else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(files) => {
+                self.files = files;
+                self.selected = 0;
+                self.pending = None;
+                true
+            }
+            Err(TryRecvError::Empty) => false,
+            // The worker died without an answer: show what there is rather than "loading".
+            Err(TryRecvError::Disconnected) => {
+                self.pending = None;
+                true
+            }
         }
     }
 
