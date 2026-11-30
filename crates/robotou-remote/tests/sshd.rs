@@ -380,3 +380,48 @@ fn git_on_the_host_shows_status_and_diffs_stages_and_commits() {
     assert_eq!(log[0].subject, "second: it's \"quoted\"");
     assert!(after.is_empty(), "{after:?}");
 }
+
+#[test]
+#[ignore = "needs ci/sshd/start.sh"]
+fn a_forward_reaches_a_port_on_the_host_through_loopback() {
+    use robotou_remote::forward::{Forward, ForwardRule, ForwardState};
+    use std::io::Read;
+
+    let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    // The host's own sshd, as the host sees it.
+    let rule = ForwardRule::parse(&format!("{port}:localhost:22")).unwrap();
+    let mut forward = Forward::start(ssh(), "alpha", rule).unwrap();
+    let start = Instant::now();
+    let mut banner = String::new();
+    while !banner.starts_with("SSH-2.0") {
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "nothing came through the forward: {:?}",
+            forward.state()
+        );
+        forward.poll(Instant::now());
+        if let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", port)) {
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut buf = [0u8; 64];
+            if let Ok(n) = stream.read(&mut buf) {
+                banner = String::from_utf8_lossy(&buf[..n]).into_owned();
+            }
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    // While it runs, it holds the loopback port.
+    let held = std::net::TcpListener::bind(("127.0.0.1", port)).is_err();
+    forward.stop();
+    assert!(matches!(forward.state(), ForwardState::Stopped(_)));
+    assert!(held, "the forward holds 127.0.0.1:{port}");
+    assert!(
+        std::net::TcpListener::bind(("127.0.0.1", port)).is_ok(),
+        "stopping it frees the port"
+    );
+}

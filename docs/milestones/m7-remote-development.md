@@ -422,5 +422,22 @@ connection.
         loopback host. Going to the definition of a function in a file never opened landed in that
         file, fetched, and closing the workspace stopped the server. Not covered by a test yet: the
         restart after an outage.
-- [ ] Port forwarding on loopback.
+- [x] Port forwarding on loopback (`robotou_remote::forward`).
+  - [x] Rules `8080`, `8080:3000`, `8080:db:5432` (host names checked). Each is one
+        `ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:<local>:<host>:<remote>` with the usual
+        non-interactive options; never another bind address.
+  - [x] Conflict detection: the local port is bound as a check first, and a port in use is
+        refused with that reason. A refused forward (`cannot listen`, `administratively
+        prohibited`, …) stops and says why. A lost one (exit 255 for another reason) starts again
+        with the connection backoff, one process at a time, and only if the port is still free.
+        It counts as up after staying up for a second.
+  - [x] Approved rules: `forwards = [...]` in a profile, validated (ports, no local port twice),
+        are started when its workspace opens. `/remote forward`, `/remote unforward` and
+        `/remote forwards` manage them; all stop on close, disconnect or another host. The status
+        line shows `forwards up/total`.
+  - [x] Tests: rules; loopback-only arguments; a held port refused; a fake ssh lost once comes
+        back with one restart; a refused one stops with the reason. App: commands, the taken
+        port, duplicates, profile forwards at open, stop on disconnect. Container
+        (`tests/sshd.rs`): a forward to alpha's own port 22 carries the SSH banner, holds the
+        loopback port while up, and frees it when stopped.
 

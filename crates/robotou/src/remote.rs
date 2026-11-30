@@ -81,6 +81,10 @@ pub struct RemoteState {
     /// The open remote workspace.
     pub workspace: Option<RemoteWorkspace>,
     pending_open: Option<PendingOpen>,
+    /// Port forwards of the current connection.
+    pub forwards: Vec<robotou_remote::forward::Forward>,
+    /// The `ssh` forwards run; a stand-in in tests.
+    pub forward_ssh: robotou_remote::OpenSsh,
     /// The connection was found down (unreachable) since it was last up: when it is up again,
     /// files whose save did not reach the host are sent.
     was_down: bool,
@@ -107,6 +111,8 @@ impl RemoteState {
             connection: None,
             workspace: None,
             pending_open: None,
+            forwards: Vec::new(),
+            forward_ssh: robotou_remote::OpenSsh::default(),
             was_down: false,
             shown: None,
         }
@@ -144,6 +150,14 @@ impl RemoteState {
         let mut text = format!("SSH {}: {}", conn.destination(), conn.state().label());
         if let Some(wait) = conn.retry_in(now) {
             text.push_str(&format!(" · retry in {}s", wait.as_secs() + 1));
+        }
+        if !self.forwards.is_empty() {
+            let up = self
+                .forwards
+                .iter()
+                .filter(|f| *f.state() == robotou_remote::forward::ForwardState::Up)
+                .count();
+            text.push_str(&format!(" · forwards {up}/{}", self.forwards.len()));
         }
         Some(text)
     }
@@ -354,6 +368,7 @@ impl App {
             self.remote_close();
         }
         self.remote.pending_open = None;
+        self.stop_forwards();
         let mut conn = Connection::new(destination, Arc::clone(&self.remote.transport));
         conn.connect();
         // The status line shows the connection from now on, so no separate message.
@@ -363,6 +378,7 @@ impl App {
     /// Disconnects, cancelling an attempt or retry in progress, and closes the remote workspace.
     pub(crate) fn ssh_disconnect(&mut self) {
         self.remote.pending_open = None;
+        self.stop_forwards();
         if self.remote.workspace.is_some() {
             self.remote_close();
         }
@@ -445,6 +461,17 @@ impl App {
             format!("remote workspace {destination}:{root} · /remote close returns to the local project")
         };
         self.notify(problem.unwrap_or(message));
+        // The profile's approved forwards start with its workspace.
+        let approved = self
+            .remote
+            .hosts
+            .iter()
+            .find(|h| h.id == key)
+            .map(|h| h.forwards.clone())
+            .unwrap_or_default();
+        for rule in approved {
+            self.remote_forward(&rule);
+        }
         // Saves that did not reach the host last time go now (still checked for conflicts).
         if self
             .remote
@@ -528,6 +555,75 @@ impl App {
         }
     }
 
+    /// `/remote forward <rule>`: forwards a local port (on 127.0.0.1 only) to the connected host,
+    /// e.g. `8080`, `8080:3000` or `15432:db:5432`. Refused when the port is taken here.
+    pub(crate) fn remote_forward(&mut self, spec: &str) {
+        let rule = match robotou_remote::forward::ForwardRule::parse(spec) {
+            Ok(rule) => rule,
+            Err(e) => return self.notify(e),
+        };
+        let destination = match self.remote.connection.as_ref() {
+            Some(conn) if matches!(conn.state(), ConnectionState::Connected(_)) => {
+                conn.destination().to_string()
+            }
+            _ => return self.notify("not connected to a host; /ssh connect or /remote open first"),
+        };
+        if self
+            .remote
+            .forwards
+            .iter()
+            .any(|f| f.rule.local == rule.local)
+        {
+            return self.notify(format!("port {} is already forwarded", rule.local));
+        }
+        let label = rule.label();
+        match robotou_remote::forward::Forward::start(
+            self.remote.forward_ssh.clone(),
+            &destination,
+            rule,
+        ) {
+            Ok(forward) => {
+                self.remote.forwards.push(forward);
+                self.notify(format!("forwarding {label}"));
+            }
+            Err(why) => self.notify(format!("not forwarded: {why}")),
+        }
+    }
+
+    /// `/remote unforward <local port>`.
+    pub(crate) fn remote_unforward(&mut self, port: &str) {
+        let Ok(port) = port.trim().parse::<u16>() else {
+            return self.notify("usage: /remote unforward <local port>");
+        };
+        let before = self.remote.forwards.len();
+        self.remote.forwards.retain(|f| f.rule.local != port);
+        if self.remote.forwards.len() == before {
+            self.notify(format!("port {port} is not forwarded"));
+        } else {
+            self.notify(format!("stopped forwarding port {port}"));
+        }
+    }
+
+    /// `/remote forwards`: each forward and its state.
+    pub(crate) fn remote_list_forwards(&mut self) {
+        if self.remote.forwards.is_empty() {
+            return self.notify("no port forwards; /remote forward <port> adds one");
+        }
+        let now = Instant::now();
+        let list: Vec<String> = self
+            .remote
+            .forwards
+            .iter()
+            .map(|f| format!("{} {}", f.rule.label(), f.state().label(now)))
+            .collect();
+        self.notify(list.join(" · "));
+    }
+
+    fn stop_forwards(&mut self) {
+        // Dropping a forward stops its ssh.
+        self.remote.forwards.clear();
+    }
+
     /// Something that needs the host failed as if the connection were gone: check it now, so the
     /// status line tells the truth and the connection is retried (with backoff) when it is.
     pub(crate) fn remote_check_connection(&mut self) {
@@ -544,6 +640,7 @@ impl App {
             Some(ws) => {
                 self.close_remote_terminal(ws.terminal.clone());
                 self.lsp.clear_remote();
+                self.stop_forwards();
                 for (id, pane) in ws.local_panes {
                     self.panes.insert(id, pane);
                 }
@@ -573,6 +670,10 @@ impl App {
     /// redrawn.
     pub(crate) fn poll_remote(&mut self) -> bool {
         let mut dirty = false;
+        let now = Instant::now();
+        for forward in &mut self.remote.forwards {
+            dirty |= forward.poll(now);
+        }
         if let Some(conn) = self.remote.connection.as_mut() {
             conn.poll();
             match conn.state() {
