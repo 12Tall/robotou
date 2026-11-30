@@ -83,7 +83,13 @@ In progress. The first slice is listed in ADR 0001, "Agreed scope", point 3.
   - [x] Capability probe under `sh -c`, so it works whatever the login shell is: OS, CPU, home,
         shell, tmux, git and the `sftp-server` path. Its report is bracketed by markers, so a login
         banner is ignored. On the loopback host it reported `Linux x86_64 · tmux 3.5a · git · sftp`.
-  - [ ] Host profiles and SSH config import.
+  - [x] Host profiles in `config.toml`, as `[[remote.hosts]]` with `id`, `destination`, `root` and
+        an optional `name`. They're validated (unique id, safe destination, absolute root,
+        unknown keys refused) when settings are saved, and documented in `docs/usage.md`.
+        **Deviation from the plan's §5 example:** no address, port, user or authentication keys.
+        `~/.ssh/config` owns those (ADR 0001), so robotou never keeps a second copy.
+  - [x] SSH config import: the concrete `Host` aliases from `~/.ssh/config`. Patterns are left
+        out, and `Include` and `Match` are not followed yet.
 - [ ] Connection timeout, cancellation, KeepAlive, reconnect state machine, connection events.
   - [x] `Connection`: connect (log in and probe), cancel, disconnect. Each attempt is numbered,
         so a result from a cancelled or replaced attempt is dropped; there is one worker per

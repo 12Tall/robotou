@@ -66,11 +66,16 @@ fn pure_validators_reject_component_errors_and_keep_unrelated_sections() {
         "[browser]\nsearch_url='file:///tmp/{}'",
         "[browser]\nhome='not a URL'",
         "[browser]\nhome='file:///tmp/page'",
+        "[[remote.hosts]]\nid='dev'\ndestination='dev'\nroot='relative'",
+        "[[remote.hosts]]\nid='dev'\ndestination='-oProxyCommand=x'\nroot='/srv'",
     ] {
         assert!(FileKind::Config.validate(text).is_err(), "{text}");
     }
     assert!(FileKind::Config
         .validate("# untouched\n[future]\nvalue=123\n")
+        .is_ok());
+    assert!(FileKind::Config
+        .validate("[[remote.hosts]]\nid='dev'\ndestination='deb@dev'\nroot='/home/deb/p'\n")
         .is_ok());
     for text in [
         "bind=1",

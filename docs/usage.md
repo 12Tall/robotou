@@ -91,6 +91,23 @@ command = ["rust-analyzer"]
 enabled = false
 ```
 
+## Remote hosts (in progress)
+
+Remote workspaces are being built (M7); nothing connects from the UI yet. Hosts are configured in
+`config.toml`; how to reach them (address, port, user, keys, jump hosts) stays in `~/.ssh/config`,
+which `ssh` reads itself:
+
+```toml
+[[remote.hosts]]
+id = "dev"                   # letters, digits, -, _ or .
+destination = "deb@dev"      # an SSH config alias or user@host
+root = "/home/deb/project"   # absolute path on the host
+name = "Debian dev box"      # optional
+```
+
+robotou runs the system `ssh` non-interactively: the host must already be in `known_hosts` and
+accept key or agent login without a prompt. Host key checking is never turned off.
+
 ## Language servers
 
 Install the servers you need separately and make them available on PATH:

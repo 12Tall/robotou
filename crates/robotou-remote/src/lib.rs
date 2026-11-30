@@ -3,10 +3,12 @@
 //! Work that waits on the network runs on worker threads and reports through [`Connection::poll`].
 
 pub mod connection;
+pub mod hosts;
 pub mod probe;
 pub mod quote;
 pub mod ssh;
 
 pub use connection::{Connection, ConnectionState};
+pub use hosts::HostProfile;
 pub use probe::Capabilities;
 pub use ssh::{OpenSsh, RunOutput, SshError, SshOptions, Transport};
