@@ -291,7 +291,8 @@ impl App {
                 let matches = state.matches();
                 let row = ui::popup_row_at(area, state.selected, matches.len(), ev.column, ev.row);
                 if let Some(host) = row.map(|i| state.hosts[matches[i]].clone()) {
-                    self.ssh_connect(&host.destination);
+                    let open_workspace = state.open_workspace;
+                    self.pick_host(&host, open_workspace);
                 }
             }
             _ => {}

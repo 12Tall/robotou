@@ -37,6 +37,8 @@ pub struct HostChoice {
     pub label: String,
     /// What is passed to `ssh`.
     pub destination: String,
+    /// The profile's id when the host comes from a profile.
+    pub profile: Option<String>,
 }
 
 /// State of the host picker popup.
@@ -47,6 +49,8 @@ pub struct HostPickerState {
     /// Highlighted row among the matches.
     pub selected: usize,
     pub hosts: Vec<HostChoice>,
+    /// Whether choosing a host opens it as the workspace (`/remote open`) or only connects.
+    pub open_workspace: bool,
 }
 
 impl HostPickerState {
@@ -507,7 +511,7 @@ impl App {
             KeyCode::Enter => {
                 let chosen = st.matches().get(st.selected).map(|&i| st.hosts[i].clone());
                 if let Some(host) = chosen {
-                    self.ssh_connect(&host.destination);
+                    self.pick_host(&host, st.open_workspace);
                 }
                 return;
             }

@@ -1,6 +1,8 @@
 //! The host picker, `/ssh` commands and the connection on the status line, with a fake `ssh`.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -281,4 +283,242 @@ fn switching_hosts_mid_login_shows_only_the_new_host() {
         app.remote.connection.as_ref().unwrap().destination(),
         "beta"
     );
+}
+
+/// A host's files kept in a local directory: what `RemoteBackend` gives, without SFTP.
+struct DirFiles {
+    root: PathBuf,
+    fetches: Mutex<Vec<String>>,
+}
+
+impl robotou_core::workspace_fs::FileSystemBackend for DirFiles {
+    fn list_dir(
+        &self,
+        dir: &robotou_core::workspace_fs::RelPath,
+    ) -> std::io::Result<Vec<robotou_core::workspace_fs::DirEntry>> {
+        robotou_core::workspace_fs::LocalBackend::new(&self.root).list_dir(dir)
+    }
+
+    fn list_files(&self, cap: usize) -> std::io::Result<Vec<robotou_core::workspace_fs::RelPath>> {
+        robotou_core::workspace_fs::LocalBackend::new(&self.root).list_files(cap)
+    }
+}
+
+impl robotou_remote::RemoteFiles for DirFiles {
+    fn fetch(
+        &self,
+        path: &robotou_core::workspace_fs::RelPath,
+        limit: u64,
+    ) -> std::io::Result<robotou_remote::Fetched> {
+        self.fetches.lock().unwrap().push(path.as_str().to_string());
+        let data = std::fs::read(path.to_local(&self.root))?;
+        assert!(data.len() as u64 <= limit);
+        Ok(robotou_remote::Fetched {
+            size: Some(data.len() as u64),
+            mtime: Some(7),
+            data,
+        })
+    }
+}
+
+/// The "host" every test workspace reads, set once per test binary.
+static HOST_FILES: OnceLock<Arc<DirFiles>> = OnceLock::new();
+
+fn host_files() -> Arc<DirFiles> {
+    HOST_FILES
+        .get_or_init(|| {
+            let root =
+                std::env::temp_dir().join(format!("robotou-remote-host-{}", std::process::id()));
+            std::fs::create_dir_all(root.join("src")).unwrap();
+            std::fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+            std::fs::write(root.join("README.md"), "remote readme\n").unwrap();
+            Arc::new(DirFiles {
+                root,
+                fetches: Mutex::new(Vec::new()),
+            })
+        })
+        .clone()
+}
+
+fn open_host_files(
+    _destination: &str,
+    root: &str,
+) -> Result<Arc<dyn robotou_remote::RemoteFiles>, String> {
+    assert_eq!(root, "/home/deb/p", "the profile's root is opened");
+    Ok(host_files())
+}
+
+/// An app connected to the profile `dev` with its root open as the workspace, the local
+/// project at `local`, and the cache under `cache`.
+fn remote_workspace_app(local: &std::path::Path, cache: &std::path::Path) -> App {
+    let mut app = App::new_with_root(local);
+    let (fake_app, fake) = app_with(probe_ok());
+    app.remote.transport = fake;
+    app.remote.hosts = fake_app.remote.hosts.clone();
+    app.remote.open_files = open_host_files;
+    app.remote.cache_base = Some(cache.to_path_buf());
+    app.execute("remote.open", vec!["dev".into()]).unwrap();
+    settle(&mut app);
+    assert!(app.remote.workspace.is_some(), "the workspace did not open");
+    app
+}
+
+fn wait_until(app: &mut App, what: &str, mut done: impl FnMut(&mut App) -> bool) {
+    let start = Instant::now();
+    while !done(app) {
+        assert!(start.elapsed() < Duration::from_secs(10), "{what}");
+        app.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("robotou-remote-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn remote_open_shows_the_hosts_tree_and_close_brings_back_the_local_one() {
+    let local = scratch("local-a");
+    std::fs::write(local.join("local.txt"), "").unwrap();
+    let cache = scratch("cache-a");
+    let mut app = remote_workspace_app(&local, &cache);
+    let cache_root = cache.join("dev").join("home").join("deb").join("p");
+    assert_eq!(app.files_root(), cache_root);
+    assert_eq!(app.local_root(), local, "new terminals still start locally");
+
+    // The session keeps the local tree.
+    let files_state = app
+        .capture()
+        .panes
+        .into_iter()
+        .find(|p| p.id == app.docks.files)
+        .unwrap()
+        .state;
+    assert_eq!(files_state["root"], local.to_string_lossy().as_ref());
+
+    app.execute("remote.close", Vec::new()).unwrap();
+    assert!(app.remote.workspace.is_none());
+    assert_eq!(app.files_root(), local);
+    assert!(app.remote.connection.is_some(), "the connection stays");
+}
+
+#[test]
+fn opening_a_remote_file_fetches_it_and_opens_the_copy_read_only() {
+    let local = scratch("local-b");
+    let cache = scratch("cache-b");
+    let mut app = remote_workspace_app(&local, &cache);
+    let copy = app.files_root().join("src").join("main.rs");
+    app.open_file(copy.clone());
+    wait_until(&mut app, "the file never opened", |app| {
+        app.panes
+            .values()
+            .any(|p| p.open_file_text(&copy).is_some())
+    });
+    assert_eq!(std::fs::read_to_string(&copy).unwrap(), "fn main() {}\n");
+    assert!(host_files()
+        .fetches
+        .lock()
+        .unwrap()
+        .contains(&"src/main.rs".to_string()));
+    let ws = app.remote.workspace.as_ref().unwrap();
+    assert_eq!(
+        ws.versions[&copy].mtime,
+        Some(7),
+        "the version is kept for saving"
+    );
+
+    // The copy is read-only: typing changes nothing.
+    app.execute("editor.insert_text", vec!["oops".into()])
+        .unwrap();
+    let text = app
+        .panes
+        .values()
+        .find_map(|p| p.open_file_text(&copy))
+        .unwrap();
+    assert_eq!(text, "fn main() {}\n");
+    // And a session does not reopen it as a local file.
+    let session = serde_json::to_string(&app.capture()).unwrap();
+    assert!(!session.contains("main.rs"), "{session}");
+}
+
+#[test]
+fn go_to_file_lists_the_remote_project() {
+    let local = scratch("local-c");
+    std::fs::write(local.join("only-local.txt"), "").unwrap();
+    let cache = scratch("cache-c");
+    let mut app = remote_workspace_app(&local, &cache);
+    app.execute("goto.file", Vec::new()).unwrap();
+    wait_until(
+        &mut app,
+        "the goto list never loaded",
+        |app| matches!(&app.mode, Mode::GotoFile(st) if !st.is_loading()),
+    );
+    let Mode::GotoFile(st) = &app.mode else {
+        unreachable!()
+    };
+    let files: Vec<String> = st
+        .files
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        files,
+        ["README.md", "src/main.rs"].map(|f| f.replace('/', std::path::MAIN_SEPARATOR_STR))
+    );
+}
+
+#[test]
+fn the_agent_is_refused_while_the_workspace_is_remote() {
+    let local = scratch("local-d");
+    std::fs::write(local.join("secret.txt"), "local").unwrap();
+    let cache = scratch("cache-d");
+    let mut app = remote_workspace_app(&local, &cache);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let id = app.ws.alloc_pane_id();
+    app.panes.insert(id, Box::new(Recorder(seen.clone())));
+    app.run_agent_tool(
+        1,
+        "c1".into(),
+        "read_file".into(),
+        serde_json::json!({"path": "secret.txt"}),
+    );
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    let (ok, content) = &seen[0];
+    assert!(!ok);
+    assert!(
+        content.contains("remote") && !content.contains("local\n"),
+        "{content}"
+    );
+}
+
+#[test]
+fn disconnecting_closes_the_remote_workspace() {
+    let local = scratch("local-e");
+    let cache = scratch("cache-e");
+    let mut app = remote_workspace_app(&local, &cache);
+    app.execute("ssh.disconnect", Vec::new()).unwrap();
+    assert!(app.remote.workspace.is_none());
+    assert_eq!(app.files_root(), local);
+}
+
+/// Records the agent tool answers it is sent.
+struct Recorder(Arc<Mutex<Vec<(bool, String)>>>);
+
+impl robotou_core::Pane for Recorder {
+    fn kind(&self) -> robotou_core::PaneKind {
+        robotou_core::PaneKind::Agent
+    }
+    fn title(&self) -> String {
+        "recorder".into()
+    }
+    fn render(&mut self, _: ratatui::layout::Rect, _: &mut ratatui::buffer::Buffer, _: bool) {}
+    fn handle_event(&mut self, ev: &robotou_core::PaneEvent, _: &mut robotou_core::Ctx) {
+        if let robotou_core::PaneEvent::AgentToolResult { ok, content, .. } = ev {
+            self.0.lock().unwrap().push((*ok, content.clone()));
+        }
+    }
 }

@@ -70,7 +70,19 @@ impl FilesPane {
     /// A pane showing the tree under `root`, with the root expanded and its first entry
     /// selected.
     pub fn new(root: &Path) -> Self {
-        let tree = Tree::new(root);
+        FilesPane::with_tree(root, Tree::new(root))
+    }
+
+    /// A pane whose listings come from `backend` (a remote host's, say). The rows are named by
+    /// local paths under `root`, which `backend` maps to its own files.
+    pub fn with_backend(
+        root: &Path,
+        backend: std::sync::Arc<dyn robotou_core::workspace_fs::FileSystemBackend>,
+    ) -> Self {
+        FilesPane::with_tree(root, Tree::with_backend(root, backend))
+    }
+
+    fn with_tree(root: &Path, tree: Tree) -> Self {
         FilesPane {
             selected: root.to_path_buf(),
             tree,

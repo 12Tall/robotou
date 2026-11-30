@@ -93,8 +93,8 @@ enabled = false
 
 ## Remote hosts (in progress)
 
-Remote workspaces are being built (M7). You can already connect to a host and see what it offers;
-files, terminals and tasks on it come next. Hosts are configured in
+Remote workspaces are being built (M7). You can connect to a host, browse a project on it and read
+its files; saving to the host, terminals and tasks on it come next. Hosts are configured in
 `config.toml`; how to reach them (address, port, user, keys, jump hosts) stays in `~/.ssh/config`,
 which `ssh` reads itself:
 
@@ -111,7 +111,10 @@ accept key or agent login without a prompt. Host key checking is never turned of
 
 | Action | Command |
 | --- | --- |
-| Pick a host (profiles, then `~/.ssh/config` aliases) | `/remote open` or `/ssh connect` |
+| Open a host's project as the workspace (pick a host) | `/remote open` |
+| Open a profile's root, or a host's home directory | `/remote open <profile id or alias>` |
+| Back to the local project (the connection stays) | `/remote close` |
+| Connect only (pick a host) | `/ssh connect` |
 | Connect to a host directly | `/ssh connect <alias or user@host>` |
 | Disconnect | `/ssh disconnect` |
 | Show the connection | `/ssh status` |
@@ -119,8 +122,18 @@ accept key or agent login without a prompt. Host key checking is never turned of
 While connected, the status line shows the host and what it has, e.g.
 `SSH dev: connected · Linux x86_64 · tmux 3.5a · git · sftp`. An unreachable host is retried by
 itself with a countdown (1 s doubling to 30 s); an unknown or changed host key, or a login that
-needs a password, shows `action needed` and is never retried. The workspace itself stays local
-until remote files are supported.
+needs a password, shows `action needed` and is never retried.
+
+In a remote workspace the files tree and go-to-file list the project on the host over SFTP, with
+the same rules as locally (`.gitignore` applies, `.git` is hidden), loading folders as you expand
+them. Opening a file copies it into a local cache, `<data>/remote/<profile>/<root>/…`, and opens
+the copy **read-only**: saving back to the host comes next, with a check that the file did not
+change there meanwhile. While a remote workspace is open:
+
+- sessions keep the local project, so the next start opens it as before;
+- the terminal and new panes start in the local project, and git shows the local repository;
+- the agent's tools are refused, since they work on local files;
+- `/ssh disconnect`, or connecting to another host, closes the remote workspace.
 
 ## Language servers
 

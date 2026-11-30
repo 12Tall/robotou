@@ -906,6 +906,8 @@ impl Pane for EditorPane {
         let files = self
             .buffers
             .iter()
+            // Read-only files (copies of remote files) are not reopened from a session.
+            .filter(|b| !b.read_only)
             .filter_map(|b| {
                 b.path.as_ref().map(|path| SavedFile {
                     path: path.to_string_lossy().into_owned(),
@@ -919,7 +921,7 @@ impl Pane for EditorPane {
         // The active index counts only the files that are saved; untitled buffers are skipped.
         let before = self.buffers[..self.active.min(self.buffers.len())]
             .iter()
-            .filter(|b| b.path.is_some())
+            .filter(|b| b.path.is_some() && !b.read_only)
             .count();
         let active = before.min(files.len().saturating_sub(1));
         serde_json::to_value(SavedState { files, active }).unwrap_or(Value::Null)
@@ -1014,6 +1016,18 @@ impl Pane for EditorPane {
                 if let Some(path) = args.first() {
                     if let Err(message) = self.open(Path::new(path)) {
                         ctx.notify(message);
+                    }
+                }
+            }
+            "editor.open_read_only" => {
+                if let Some(path) = args.first() {
+                    match self.open(Path::new(path)) {
+                        Ok(()) => {
+                            if let Some(buf) = self.buffers.get_mut(self.active) {
+                                buf.read_only = true;
+                            }
+                        }
+                        Err(message) => ctx.notify(message),
                     }
                 }
             }
@@ -1117,6 +1131,34 @@ mod tests {
         pane.handle_event(&PaneEvent::CloseSubTab, &mut Ctx::new());
         assert!(pane.buffers().is_empty());
         assert_eq!(pane.title(), "editor");
+    }
+
+    #[test]
+    fn open_read_only_refuses_edits_and_is_not_saved_in_the_session() {
+        let dir = tempfile_dir("read-only");
+        let file = dir.join("remote.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+        let mut pane = EditorPane::new();
+        let mut ctx = Ctx::new();
+        assert!(pane.run_command(
+            "editor.open_read_only",
+            &[file.to_string_lossy().into_owned()],
+            &mut ctx
+        ));
+        assert!(pane.buffers[pane.active].read_only);
+        pane.run_command("editor.insert_text", &["x".into()], &mut ctx);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "fn main() {}\n");
+        assert_eq!(pane.buffers[pane.active].line_text(0), "fn main() {}");
+        let saved: SavedState = serde_json::from_value(pane.save_state()).unwrap();
+        assert!(saved.files.is_empty(), "{:?}", saved.files.len());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn tempfile_dir(name: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("robotou-editor-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
     }
 
     #[test]

@@ -607,6 +607,15 @@ impl App {
         name: String,
         input: Value,
     ) {
+        if let Some(ws) = &self.remote.workspace {
+            let refusal = format!(
+                "the agent's tools work on local files, and the workspace is remote \
+                 ({}:{}); use /remote close to go back to the local project",
+                ws.destination, ws.root
+            );
+            self.answer_agent(chat_id, call_id, false, refusal);
+            return;
+        }
         let root = self.files_root();
         let answer = match name.as_str() {
             "read_file" => self.read_file_tool(&root, &input),

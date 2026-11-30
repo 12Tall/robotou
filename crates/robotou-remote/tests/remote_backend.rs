@@ -11,7 +11,7 @@ use std::path::Path;
 use std::process::Command;
 
 use robotou_core::workspace_fs::{FileSystemBackend, LocalBackend, RelPath};
-use robotou_remote::{RemoteBackend, Sftp};
+use robotou_remote::{RemoteBackend, RemoteFiles, Sftp};
 
 fn sftp_server() -> std::ffi::OsString {
     std::env::var_os("ROBOTOU_TEST_SFTP_SERVER")
@@ -173,4 +173,30 @@ fn a_broken_session_is_replaced_once() {
     std::thread::sleep(std::time::Duration::from_millis(1500));
     assert_eq!(sorted_dir(&backend, "src"), first);
     assert_eq!(opened.load(Ordering::SeqCst), 2, "one new session, no more");
+}
+
+#[test]
+#[ignore = "needs ROBOTOU_TEST_SFTP_SERVER"]
+fn fetch_reads_a_file_with_its_version_and_refuses_others() {
+    let tmp = project();
+    fs::write(tmp.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+    let remote = remote(tmp.path());
+    let got = remote
+        .fetch(&RelPath::parse("src/main.rs").unwrap(), 1024)
+        .unwrap();
+    assert_eq!(got.data, b"fn main() {}\n");
+    assert_eq!(got.size, Some(13));
+    assert!(got.mtime.is_some());
+    let err = remote
+        .fetch(&RelPath::parse("src").unwrap(), 1024)
+        .unwrap_err();
+    assert!(err.to_string().contains("not a regular file"), "{err}");
+    let err = remote
+        .fetch(&RelPath::parse("src/main.rs").unwrap(), 4)
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::FileTooLarge);
+    let err = remote
+        .fetch(&RelPath::parse("nope").unwrap(), 4)
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
 }
