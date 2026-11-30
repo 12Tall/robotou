@@ -277,6 +277,13 @@ impl GitRepo {
         Ok(())
     }
 
+    /// The current branch, or `None` when HEAD is detached or git fails.
+    pub fn branch(&self) -> Option<String> {
+        let out = self.output(&["rev-parse", "--abbrev-ref", "HEAD"]).ok()?;
+        let text = String::from_utf8_lossy(&out).trim().to_string();
+        (!text.is_empty() && text != "HEAD").then_some(text)
+    }
+
     /// Pushes the current branch with `git push`. Never prompts for credentials.
     pub fn push(&self) -> Result<()> {
         self.output(&["push"])?;

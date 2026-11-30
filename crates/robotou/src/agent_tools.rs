@@ -189,9 +189,15 @@ pub fn list_dir(dir: &Path) -> Result<String, String> {
             entries.push(name);
         }
     }
+    Ok(format_entries(entries))
+}
+
+/// A directory listing for the agent: names sorted (directories end in `/`), cut at
+/// [`LIST_ENTRIES`].
+pub fn format_entries(mut entries: Vec<String>) -> String {
     entries.sort();
     if entries.is_empty() {
-        return Ok("(empty directory)".to_string());
+        return "(empty directory)".to_string();
     }
     let more = entries.len().saturating_sub(LIST_ENTRIES);
     entries.truncate(LIST_ENTRIES);
@@ -199,7 +205,7 @@ pub fn list_dir(dir: &Path) -> Result<String, String> {
     if more > 0 {
         out.push_str(&format!("\n… {more} more entries"));
     }
-    Ok(out)
+    out
 }
 
 /// Lines of `dir` (and below) that match `pattern`, as `path:line: text`, respecting `.gitignore`.
@@ -306,9 +312,14 @@ fn severity_word(severity: Severity) -> &'static str {
 /// The git status of the project: the branch and one line per changed path.
 pub fn git_status_text(root: &Path) -> Result<String, String> {
     let repo = robotou_git::GitRepo::discover(root).ok_or("the project is not a git repository")?;
+    git_status_of(&repo)
+}
+
+/// [`git_status_text`] for a repository already found (on this machine or a remote host).
+pub fn git_status_of(repo: &robotou_git::GitRepo) -> Result<String, String> {
     let changes = repo.status().map_err(|e| format!("{e:#}"))?;
     let mut lines = Vec::new();
-    if let Some(branch) = branch_of(&repo.root) {
+    if let Some(branch) = repo.branch() {
         lines.push(format!("branch {branch}"));
     }
     for change in &changes {
@@ -328,6 +339,11 @@ pub fn git_status_text(root: &Path) -> Result<String, String> {
 /// The uncommitted diff of one file, or of every changed file.
 pub fn git_diff_text(root: &Path, path: Option<&Path>) -> Result<String, String> {
     let repo = robotou_git::GitRepo::discover(root).ok_or("the project is not a git repository")?;
+    git_diff_of(&repo, path)
+}
+
+/// [`git_diff_text`] for a repository already found (on this machine or a remote host).
+pub fn git_diff_of(repo: &robotou_git::GitRepo, path: Option<&Path>) -> Result<String, String> {
     let mut out = String::new();
     match path {
         Some(path) => {
@@ -354,18 +370,6 @@ pub fn git_diff_text(root: &Path, path: Option<&Path>) -> Result<String, String>
     } else {
         Ok(out)
     }
-}
-
-fn branch_of(root: &Path) -> Option<String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (out.status.success() && !text.is_empty()).then_some(text)
 }
 
 /// Runs `command` with the platform shell in `root`, without a terminal. Output over the timeout
@@ -524,7 +528,7 @@ pub fn parse_marked(output: &str, marker: &str) -> Option<(i32, String)> {
 }
 
 /// The lines of `text` after the first `count` from the end.
-fn last_lines(text: &str, count: usize) -> String {
+pub(crate) fn last_lines(text: &str, count: usize) -> String {
     let lines: Vec<&str> = text.lines().collect();
     let skip = lines.len().saturating_sub(count);
     lines[skip..].join("\n")
@@ -543,7 +547,7 @@ pub fn edit_snippet(text: &str, first: usize, count: usize) -> String {
 }
 
 /// `text` cut to `max` chars.
-fn cut(text: &str, max: usize) -> String {
+pub(crate) fn cut(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         text.to_string()
     } else {
@@ -553,7 +557,7 @@ fn cut(text: &str, max: usize) -> String {
 }
 
 /// A string argument of a tool call.
-fn str_arg<'a>(input: &'a Value, key: &str) -> Result<&'a str, String> {
+pub(crate) fn str_arg<'a>(input: &'a Value, key: &str) -> Result<&'a str, String> {
     input
         .get(key)
         .and_then(Value::as_str)
@@ -569,7 +573,7 @@ pub fn show_pages_from_config(config_toml: &str) -> bool {
 }
 
 /// The timeout a command gets: the call's `timeout_secs`, within the limits.
-fn command_timeout(input: &Value) -> Duration {
+pub(crate) fn command_timeout(input: &Value) -> Duration {
     let secs = input
         .get("timeout_secs")
         .and_then(Value::as_u64)
@@ -607,13 +611,10 @@ impl App {
         name: String,
         input: Value,
     ) {
-        if let Some(ws) = &self.remote.workspace {
-            let refusal = format!(
-                "the agent's tools work on local files, and the workspace is remote \
-                 ({}:{}); use /remote close to go back to the local project",
-                ws.destination, ws.root
-            );
-            self.answer_agent(chat_id, call_id, false, refusal);
+        // In a remote workspace the project's tools work on the host.
+        if self.remote.workspace.is_some()
+            && self.run_remote_agent_tool(chat_id, call_id.clone(), &name, &input)
+        {
             return;
         }
         let root = self.files_root();
@@ -755,7 +756,13 @@ impl App {
     }
 
     /// Sends the answer of a tool call to the agent pane.
-    fn answer_agent(&mut self, chat_id: u64, call_id: String, ok: bool, content: String) {
+    pub(crate) fn answer_agent(
+        &mut self,
+        chat_id: u64,
+        call_id: String,
+        ok: bool,
+        content: String,
+    ) {
         self.broadcast(&PaneEvent::AgentToolResult {
             chat_id,
             call_id,
@@ -765,7 +772,7 @@ impl App {
     }
 
     /// Runs `work` on a short-lived thread; its answer is delivered from `tick`.
-    fn spawn_job(
+    pub(crate) fn spawn_job(
         &mut self,
         chat_id: u64,
         call_id: String,
@@ -783,7 +790,7 @@ impl App {
     }
 
     /// `read_file`: the open buffer when the file is open, else the disk.
-    fn read_file_tool(&self, root: &Path, input: &Value) -> (bool, String) {
+    pub(crate) fn read_file_tool(&self, root: &Path, input: &Value) -> (bool, String) {
         let path = match str_arg(input, "path") {
             Ok(path) => path,
             Err(e) => return (false, e),
@@ -811,7 +818,7 @@ impl App {
     }
 
     /// The text of a file as the editor has it (unsaved text included), else as the disk has it.
-    fn current_text(&self, file: &Path) -> Option<String> {
+    pub(crate) fn current_text(&self, file: &Path) -> Option<String> {
         self.panes
             .values()
             .find_map(|pane| pane.open_file_text(file))
@@ -819,7 +826,7 @@ impl App {
     }
 
     /// `open_in_editor`: shows the file at the line, and gives focus back to the agent.
-    fn open_tool(&mut self, root: &Path, input: &Value) -> (bool, String) {
+    pub(crate) fn open_tool(&mut self, root: &Path, input: &Value) -> (bool, String) {
         let path = match str_arg(input, "path") {
             Ok(path) => path,
             Err(e) => return (false, e),
@@ -854,7 +861,7 @@ impl App {
     }
 
     /// `write_file`: the whole content of the file, through the editor.
-    fn write_tool(&mut self, root: &Path, input: &Value) -> (bool, String) {
+    pub(crate) fn write_tool(&mut self, root: &Path, input: &Value) -> (bool, String) {
         let (path, content) = match (str_arg(input, "path"), str_arg(input, "content")) {
             (Ok(path), Ok(content)) => (path, content),
             (Err(e), _) | (_, Err(e)) => return (false, e),
@@ -880,7 +887,7 @@ impl App {
     }
 
     /// `edit_file`: one exact replacement, through the editor. Answers with a snippet of the result.
-    fn edit_tool(&mut self, root: &Path, input: &Value) -> (bool, String) {
+    pub(crate) fn edit_tool(&mut self, root: &Path, input: &Value) -> (bool, String) {
         let (path, old_text, new_text) = match (
             str_arg(input, "path"),
             str_arg(input, "old_text"),
@@ -1081,11 +1088,17 @@ impl App {
             )],
             _ => Vec::new(),
         };
-        if lines.is_empty() {
+        let mut lines = if lines.is_empty() {
             vec!["(no change)".to_string()]
         } else {
             lines
+        };
+        if matches!(name, "write_file" | "edit_file") {
+            if let Some(note) = self.remote_preview_note(input) {
+                lines.insert(0, note);
+            }
         }
+        lines
     }
 
     /// Reads the answers of the jobs that finished, and delivers them. Called from `tick`.
