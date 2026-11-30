@@ -21,14 +21,18 @@ use crate::modes::{HostChoice, HostPickerState, Mode};
 use crate::remote_files::Copies;
 
 /// Opens the files of `root` on `destination`; replaced in tests.
-pub type OpenFiles = fn(destination: &str, root: &str) -> Result<Arc<dyn RemoteFiles>, String>;
+pub type OpenFiles = fn(
+    ssh: &robotou_remote::OpenSsh,
+    destination: &str,
+    root: &str,
+) -> Result<Arc<dyn RemoteFiles>, String>;
 
-pub(crate) fn open_over_ssh(destination: &str, root: &str) -> Result<Arc<dyn RemoteFiles>, String> {
-    let backend = robotou_remote::RemoteBackend::over_ssh(
-        robotou_remote::OpenSsh::default(),
-        destination,
-        root,
-    )?;
+pub(crate) fn open_over_ssh(
+    ssh: &robotou_remote::OpenSsh,
+    destination: &str,
+    root: &str,
+) -> Result<Arc<dyn RemoteFiles>, String> {
+    let backend = robotou_remote::RemoteBackend::over_ssh(ssh.clone(), destination, root)?;
     Ok(Arc::new(backend))
 }
 
@@ -83,8 +87,10 @@ pub struct RemoteState {
     pending_open: Option<PendingOpen>,
     /// Port forwards of the current connection.
     pub forwards: Vec<robotou_remote::forward::Forward>,
-    /// The `ssh` forwards run; a stand-in in tests.
-    pub forward_ssh: robotou_remote::OpenSsh,
+    /// The `ssh` a workspace's files, terminals, language servers and forwards run (the
+    /// connection's checks and git go through `transport`); a stand-in or a test's own config in
+    /// tests.
+    pub ssh: robotou_remote::OpenSsh,
     /// The connection was found down (unreachable) since it was last up: when it is up again,
     /// files whose save did not reach the host are sent.
     was_down: bool,
@@ -101,7 +107,7 @@ impl RemoteState {
             transport: Arc::new(robotou_remote::OpenSsh::default()),
             open_files: if cfg!(test) {
                 // A test never reaches a real host or the real data directory by accident.
-                |_, _| Err("this test did not set RemoteState::open_files".into())
+                |_, _, _| Err("this test did not set RemoteState::open_files".into())
             } else {
                 open_over_ssh
             },
@@ -112,7 +118,7 @@ impl RemoteState {
             workspace: None,
             pending_open: None,
             forwards: Vec::new(),
-            forward_ssh: robotou_remote::OpenSsh::default(),
+            ssh: robotou_remote::OpenSsh::default(),
             was_down: false,
             shown: None,
         }
@@ -242,8 +248,12 @@ fn terminal_command(
 /// Starts a workspace's language servers on the host: `ssh <host> -- cd <root> && exec
 /// "$SHELL" -lc '<server>'` (the login shell, so the user's PATH finds the server), with every
 /// message's paths mapped between the cache and the host.
-fn remote_lsp_spawner(destination: &str, root: &str, cache_root: &Path) -> robotou_lsp::Spawner {
-    let ssh = robotou_remote::OpenSsh::default();
+fn remote_lsp_spawner(
+    ssh: robotou_remote::OpenSsh,
+    destination: &str,
+    root: &str,
+    cache_root: &Path,
+) -> robotou_lsp::Spawner {
     let destination = destination.to_string();
     let root = root.to_string();
     let map = robotou_lsp::UriMap::new(cache_root, &root).map(Arc::new);
@@ -417,7 +427,7 @@ impl App {
         let cache_root = cache_dir(&base, key, root);
         std::fs::create_dir_all(&cache_root)
             .map_err(|e| format!("cannot create {}: {e}", cache_root.display()))?;
-        let files = (self.remote.open_files)(destination, root)?;
+        let files = (self.remote.open_files)(&self.remote.ssh, destination, root)?;
         let tree = robotou_files::FilesPane::with_backend(&cache_root, files.clone());
         let git_host = Arc::new(robotou_remote::git::SshGit::new(
             Arc::clone(&self.remote.transport),
@@ -442,7 +452,7 @@ impl App {
         // Language servers for the workspace's files run on the host, behind ssh.
         self.lsp.set_remote(
             cache_root.clone(),
-            remote_lsp_spawner(destination, root, &cache_root),
+            remote_lsp_spawner(self.remote.ssh.clone(), destination, root, &cache_root),
         );
         let (copies, problem) = Copies::load(&cache_root);
         let kept = copies.not_on_host();
@@ -504,7 +514,7 @@ impl App {
             Some(ConnectionState::Connected(caps)) => caps.clone(),
             _ => return Err("not connected to the host; /ssh status says why".into()),
         };
-        let (command, args) = terminal_command(ws, &caps, &robotou_remote::OpenSsh::default());
+        let (command, args) = terminal_command(ws, &caps, &self.remote.ssh);
         let name = args[0].clone();
         let mut ctx = robotou_core::Ctx::new();
         if let Some(pane) = self.panes.get_mut(&self.docks.terminal) {
@@ -577,11 +587,7 @@ impl App {
             return self.notify(format!("port {} is already forwarded", rule.local));
         }
         let label = rule.label();
-        match robotou_remote::forward::Forward::start(
-            self.remote.forward_ssh.clone(),
-            &destination,
-            rule,
-        ) {
+        match robotou_remote::forward::Forward::start(self.remote.ssh.clone(), &destination, rule) {
             Ok(forward) => {
                 self.remote.forwards.push(forward);
                 self.notify(format!("forwarding {label}"));

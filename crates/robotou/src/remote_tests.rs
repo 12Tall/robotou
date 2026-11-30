@@ -378,6 +378,7 @@ fn new_host(name: &str) -> Arc<DirFiles> {
 }
 
 fn open_host_files(
+    _ssh: &robotou_remote::OpenSsh,
     _destination: &str,
     root: &str,
 ) -> Result<Arc<dyn robotou_remote::RemoteFiles>, String> {
@@ -1202,7 +1203,12 @@ impl Transport for SwitchSsh {
 
 /// The whole screen as text, one line per row.
 fn screen_text(app: &mut App) -> String {
-    let mut terminal = Terminal::new(TestBackend::new(140, 40)).unwrap();
+    screen_text_sized(app, 140, 40)
+}
+
+/// The screen drawn at `width` × `height`.
+fn screen_text_sized(app: &mut App, width: u16, height: u16) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal.draw(|frame| ui::render(frame, app)).unwrap();
     let buffer = terminal.backend().buffer().clone();
     (0..buffer.area.height)
@@ -1381,6 +1387,307 @@ fn remote_language_server_on_a_real_host() {
     );
 }
 
+/// Ticks `app` until `done`, for up to `secs` seconds.
+#[cfg(unix)]
+fn wait_for(app: &mut App, secs: u64, what: &str, mut done: impl FnMut(&mut App) -> bool) {
+    let start = Instant::now();
+    while !done(app) {
+        assert!(
+            start.elapsed() < Duration::from_secs(secs),
+            "{what}; status: {}",
+            status_line(app)
+        );
+        app.tick();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The first bytes a TCP server on `127.0.0.1:port` sends, if it answers within 5 s.
+#[cfg(unix)]
+fn banner(port: u16) -> Option<String> {
+    use std::io::Read;
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(5)).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    let mut buf = [0u8; 64];
+    let n = stream.read(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf[..n]).into_owned())
+}
+
+/// The M7.5 gate on a real host: a remote workspace keeps working through a real outage. Every
+/// `ssh` the app runs uses a config made here (`ssh -F`) whose host alias connects through
+/// `nc`, unless a flag file exists: then the connection is refused, as on a dropped network.
+/// The outage itself is the flag plus ending the proxies of this config's `ssh` processes (and
+/// only those), so each `ssh` loses its connection as on a dropped network.
+/// Host keys are checked as usual. Checks: a profile forward reaches the host's sshd; during the
+/// outage a save is kept and queued and the forward waits; when the host is back the forward
+/// is up again, the queued save reaches the host and the language server is started again; an
+/// edit queued before quitting is sent when the app opens the workspace again; a file changed
+/// on the host is not overwritten, and `/remote diff` shows both sides.
+/// Needs `ROBOTOU_TEST_SSH_HOST=user@address` (port 22), `nc`, and rust-analyzer on the host;
+/// the project is `~/robotou-remote-test/m7-5-gate`, made and removed here.
+#[cfg(unix)]
+#[test]
+#[ignore = "needs ROBOTOU_TEST_SSH_HOST, nc, and rust-analyzer on the host"]
+fn offline_forwarding_and_language_servers_survive_an_outage_on_a_real_host() {
+    use robotou_lsp::ServerState;
+    use robotou_remote::forward::ForwardState;
+    use robotou_remote::ConnectionState;
+
+    let host = std::env::var("ROBOTOU_TEST_SSH_HOST").expect("set ROBOTOU_TEST_SSH_HOST");
+    let (user, address) = host
+        .split_once('@')
+        .expect("ROBOTOU_TEST_SSH_HOST is user@address");
+    let home = on_host(&host, "printf %s \"$HOME\"");
+    let root = format!("{home}/robotou-remote-test/m7-5-gate");
+    let lib_on_host = format!("{root}/src/lib.rs");
+    on_host(
+        &host,
+        &format!(
+            "rm -rf '{root}' && mkdir -p '{home}/robotou-remote-test' && \
+             \"$HOME/.cargo/bin/cargo\" new -q --lib --vcs none '{root}'"
+        ),
+    );
+
+    let dir = scratch("gate-ssh");
+    let down = dir.join("down");
+    let config = dir.join("ssh_config");
+    std::fs::write(
+        &config,
+        format!(
+            "Host gate-host\n  HostName {address}\n  User {user}\n  \
+             ProxyCommand sh -c 'test -e {} && exit 1; exec nc %h %p'\n",
+            down.display()
+        ),
+    )
+    .unwrap();
+    let outage = || {
+        std::fs::write(&down, "").unwrap();
+        // Cut the link under this test's ssh processes (and only theirs): their proxies end, as
+        // when the network drops, and each ssh finds out by itself.
+        let ours = std::process::Command::new("pgrep")
+            .args(["-f", &config.to_string_lossy()])
+            .output()
+            .unwrap();
+        for pid in String::from_utf8_lossy(&ours.stdout).split_whitespace() {
+            let _ = std::process::Command::new("pkill")
+                .args(["-P", pid])
+                .status();
+        }
+    };
+    let ssh = robotou_remote::OpenSsh::new(robotou_remote::SshOptions {
+        config_file: Some(config.clone()),
+        ..robotou_remote::SshOptions::default()
+    });
+    let port = free_port();
+    let cache = scratch("gate-cache");
+    let local = scratch("gate-local");
+    let new_app = || {
+        let mut app = App::new_with_root(&local);
+        app.lsp = robotou_lsp::LspManager::new(robotou_lsp::LspConfig::defaults(), local.clone());
+        app.remote.ssh = ssh.clone();
+        app.remote.transport = Arc::new(ssh.clone());
+        app.remote.open_files = crate::remote::open_over_ssh;
+        app.remote.cache_base = Some(cache.clone());
+        app.remote.hosts = robotou_remote::hosts::profiles_from_toml(&format!(
+            "[[remote.hosts]]\nid = 'gate'\ndestination = 'gate-host'\nroot = '{root}'\n\
+             forwards = ['{port}:localhost:22']\n"
+        ))
+        .unwrap();
+        app
+    };
+    let forward_up = |app: &mut App| {
+        app.remote
+            .forwards
+            .first()
+            .is_some_and(|f| *f.state() == ForwardState::Up)
+    };
+    let lsp_running = |app: &mut App, root: &std::path::Path| {
+        app.lsp
+            .status()
+            .iter()
+            .any(|s| s.root == root && s.state == ServerState::Running)
+    };
+    let unreachable = |app: &mut App| {
+        app.remote
+            .connection
+            .as_ref()
+            .is_some_and(|c| matches!(c.state(), ConnectionState::Unreachable(_)))
+    };
+    let save = |app: &mut App, text: &str| {
+        app.execute("editor.insert_text", vec![text.into()])
+            .unwrap();
+        app.execute("editor.save", Vec::new()).unwrap();
+        settle_files(app);
+    };
+
+    // a. Open: the profile's forward reaches the host's sshd, the language server runs on the
+    //    host, and a save reaches the host.
+    let mut app = new_app();
+    app.execute("remote.open", vec!["gate".into()]).unwrap();
+    wait_for(&mut app, 30, "the workspace never opened", |app| {
+        app.remote.workspace.is_some()
+    });
+    let cache_root = app.files_root();
+    let lib = cache_root.join("src").join("lib.rs");
+    app.open_file(lib.clone());
+    editor_text(&mut app, &lib);
+    wait_for(&mut app, 30, "the forward never came up", forward_up);
+    let banner_before = banner(port);
+    wait_for(&mut app, 180, "the language server never ran", |app| {
+        lsp_running(app, &cache_root)
+    });
+    save(&mut app, "// a: before\n");
+    let host_a = on_host(&host, &format!("cat '{lib_on_host}'"));
+
+    // b. Outage: the save is kept here and queued; the forward waits; the server is gone.
+    outage();
+    save(&mut app, "// b: during the outage\n");
+    wait_for(&mut app, 30, "the outage was never noticed", unreachable);
+    let state_b = app
+        .remote
+        .workspace
+        .as_ref()
+        .and_then(|ws| ws.copies.entries.get("src/lib.rs"))
+        .map(|e| e.state.clone());
+    let status_b = status_line(&mut app);
+    let host_b = on_host(&host, &format!("cat '{lib_on_host}'"));
+    let mut lsp_went_down = false;
+    wait_for(
+        &mut app,
+        30,
+        "the forward never noticed the outage",
+        |app| {
+            lsp_went_down |= !lsp_running(app, &cache_root);
+            !forward_up(app)
+        },
+    );
+    let forward_b = app.remote.forwards[0].state().clone();
+    let banner_b = banner(port);
+    for _ in 0..100 {
+        app.tick();
+        lsp_went_down |= !lsp_running(&mut app, &cache_root);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // c. The host is back: the forward comes up, the queued save is sent, the server runs again.
+    std::fs::remove_file(&down).unwrap();
+    wait_for(
+        &mut app,
+        90,
+        "the queued save never reached the host",
+        |_| on_host(&host, &format!("cat '{lib_on_host}'")).contains("// b: during the outage"),
+    );
+    wait_for(&mut app, 90, "the forward never came back", forward_up);
+    let banner_c = banner(port);
+    wait_for(
+        &mut app,
+        180,
+        "the language server never ran again",
+        |app| lsp_running(app, &cache_root),
+    );
+    settle_files(&mut app);
+    let state_c = app
+        .remote
+        .workspace
+        .as_ref()
+        .and_then(|ws| ws.copies.entries.get("src/lib.rs"))
+        .map(|e| e.state.clone());
+
+    // d. An edit saved while the host is down, then quit; started again (still down), the
+    //    workspace opens once the host is back and the edit is sent.
+    outage();
+    save(&mut app, "// d: queued before quitting\n");
+    wait_for(
+        &mut app,
+        30,
+        "the second outage was never noticed",
+        unreachable,
+    );
+    app.execute("remote.close", Vec::new()).unwrap();
+    drop(app);
+    let mut app = new_app();
+    app.execute("remote.open", vec!["gate".into()]).unwrap();
+    wait_for(
+        &mut app,
+        30,
+        "the restarted app never found the host down",
+        unreachable,
+    );
+    let host_d_before = on_host(&host, &format!("cat '{lib_on_host}'"));
+    std::fs::remove_file(&down).unwrap();
+    wait_for(
+        &mut app,
+        90,
+        "the reopened workspace never sent the queued edit",
+        |app| {
+            app.remote.workspace.is_some()
+                && on_host(&host, &format!("cat '{lib_on_host}'")).contains("// d: queued")
+        },
+    );
+    settle_files(&mut app);
+
+    // e. Changed on the host meanwhile: a save is refused, nothing is overwritten, and
+    //    /remote diff shows both sides.
+    app.open_file(lib.clone());
+    editor_text(&mut app, &lib);
+    on_host(
+        &host,
+        &format!("echo '// e: on the host' >> '{lib_on_host}'"),
+    );
+    save(&mut app, "// e: mine\n");
+    let status_e = status_line(&mut app);
+    let host_e = on_host(&host, &format!("cat '{lib_on_host}'"));
+    app.execute("remote.diff", Vec::new()).unwrap();
+    wait_for(&mut app, 30, "the diff never opened", |app| {
+        screen_text(app).contains("host ↔ yours")
+    });
+    // Tall enough for the whole diff of this small file.
+    let diff = screen_text_sized(&mut app, 140, 120);
+
+    app.execute("remote.close", Vec::new()).unwrap();
+    drop(app);
+    on_host(&host, &format!("rm -rf '{root}'"));
+
+    assert!(
+        banner_before
+            .as_deref()
+            .is_some_and(|b| b.starts_with("SSH-")),
+        "{banner_before:?}"
+    );
+    assert!(host_a.starts_with("// a: before\n"), "{host_a}");
+    assert!(
+        matches!(state_b, Some(crate::remote_files::CopyState::Unsent { .. })),
+        "{state_b:?}"
+    );
+    assert!(status_b.contains("1 not on host"), "{status_b}");
+    assert!(!host_b.contains("// b:"), "{host_b}");
+    assert!(
+        matches!(forward_b, ForwardState::Waiting(_)),
+        "{forward_b:?}"
+    );
+    assert!(
+        banner_b.is_none_or(|b| !b.starts_with("SSH-")),
+        "nothing answers while down"
+    );
+    assert!(lsp_went_down, "the server behind the lost connection ended");
+    assert!(
+        banner_c.as_deref().is_some_and(|b| b.starts_with("SSH-")),
+        "{banner_c:?}"
+    );
+    assert_eq!(state_c, Some(crate::remote_files::CopyState::OnHost));
+    assert!(!host_d_before.contains("// d:"), "{host_d_before}");
+    assert!(status_e.contains("NOT saved to the host"), "{status_e}");
+    assert!(
+        host_e.contains("// e: on the host") && !host_e.contains("// e: mine"),
+        "{host_e}"
+    );
+    assert!(
+        diff.contains("// e: on the host") && diff.contains("// e: mine"),
+        "{diff}"
+    );
+}
+
 #[test]
 fn a_language_server_jump_into_a_file_not_fetched_fetches_it_and_lands_there() {
     let host = new_host("jump");
@@ -1460,7 +1767,7 @@ fn free_port() -> u16 {
 #[test]
 fn forwards_start_list_and_stop_and_a_taken_port_is_refused() {
     let (mut app, _) = app_with(probe_ok());
-    app.remote.forward_ssh = idle_ssh("cmds");
+    app.remote.ssh = idle_ssh("cmds");
     let port = free_port();
     app.execute("remote.forward", vec![port.to_string()])
         .unwrap();
@@ -1504,7 +1811,7 @@ fn a_profiles_forwards_start_with_its_workspace_and_stop_on_disconnect() {
     let mut app = App::new_with_root(&scratch("local-f2"));
     let (fake_app, fake) = app_with(probe_ok());
     app.remote.transport = fake;
-    app.remote.forward_ssh = idle_ssh("profile");
+    app.remote.ssh = idle_ssh("profile");
     app.remote.hosts = fake_app.remote.hosts.clone();
     app.remote.hosts[0].forwards = vec![port.to_string()];
     app.remote.open_files = open_host_files;

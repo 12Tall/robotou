@@ -369,13 +369,13 @@ connection (the terminal already notices through its own process).
 
 ## M7.5 — Enhanced remote development
 
-In progress. Gate: offline modifications survive client restart, conflicts are exposed instead of
-silently overwritten, remote LSP and forwards recover where supported.
+**Gate met** (2026-12-01). Gate: offline modifications survive client restart, conflicts are
+exposed instead of silently overwritten, remote LSP and forwards recover where supported.
 
 Carried here: detecting a dropped connection while connected, for file access and the control
 connection.
 
-- [ ] Durable offline edit queue, revision reconciliation and conflict-resolution UI.
+- [x] Durable offline edit queue, revision reconciliation and conflict-resolution UI.
   - [x] (M7.2) The journal keeps saved changes the host does not have across close and restart;
         a conflict is never overwritten.
   - [x] Offline opening: a fetch that fails for any reason but a missing file, with a copy in
@@ -420,15 +420,16 @@ connection.
         position, kept out of sessions; a rename touching an unfetched file is not applied at all.
         Real host: the opt-in `remote_language_server_on_a_real_host` ran rust-analyzer on the
         loopback host. Going to the definition of a function in a file never opened landed in that
-        file, fetched, and closing the workspace stopped the server. Not covered by a test yet: the
-        restart after an outage.
+        file, fetched, and closing the workspace stopped the server. The restart after an outage
+        is covered by the gate below.
 - [x] Port forwarding on loopback (`robotou_remote::forward`).
   - [x] Rules `8080`, `8080:3000`, `8080:db:5432` (host names checked). Each is one
         `ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:<local>:<host>:<remote>` with the usual
         non-interactive options; never another bind address.
   - [x] Conflict detection: the local port is bound as a check first, and a port in use is
         refused with that reason. A refused forward (`cannot listen`, `administratively
-        prohibited`, …) stops and says why. A lost one (exit 255 for another reason) starts again
+        prohibited`, …) stops and says why. A lost one (exit 255 for another reason, or killed by
+        a signal) starts again
         with the connection backoff, one process at a time, and only if the port is still free.
         It counts as up after staying up for a second.
   - [x] Approved rules: `forwards = [...]` in a profile, validated (ports, no local port twice),
@@ -441,3 +442,25 @@ connection.
         (`tests/sshd.rs`): a forward to alpha's own port 22 carries the SSH banner, holds the
         loopback port while up, and frees it when stopped.
 
+- [x] Gate run on the real loopback host
+      (`offline_forwarding_and_language_servers_survive_an_outage_on_a_real_host`, opt-in,
+      `ROBOTOU_TEST_SSH_HOST`). The app's `ssh` options now live in one place
+      (`RemoteState::ssh`), which files, terminals, language servers and forwards share, so the
+      test can give all of them its own config (`ssh -F`). That config's host alias connects
+      through `nc` unless a flag file exists. The outage is the flag plus ending the proxies
+      under this test's `ssh` processes, so each `ssh` loses its connection as on a dropped
+      network. Host keys are checked as usual; the user's SSH setup is not touched. Passed 3 of
+      3 runs:
+  - a profile forward carries the host's SSH banner; rust-analyzer runs on the host; a save
+    reaches the host;
+  - during the outage, a save is kept and shown as `1 not on host`, the host does not have it,
+    the forward waits and nothing answers on its port, and the language server ends;
+  - when the host is back, the queued save reaches it by itself, the forward is up again and
+    carries the banner, rust-analyzer runs again, and the copy is on the host;
+  - an edit saved while the host is down, then quit: a new app started while it is still down
+    opens the workspace once the host is back and sends the edit;
+  - a file changed on the host meanwhile: the save says `NOT saved to the host`, the host's text
+    stays, and `/remote diff` shows both sides.
+  - Found by the gate: an `ssh` sent SIGTERM exits with 0 and is rightly treated as stopped, so
+    the first outage method (killing `ssh`) did not model a dropped network. Fixed in the test.
+    A forward whose `ssh` dies from a signal (code `None`) now counts as lost too.
