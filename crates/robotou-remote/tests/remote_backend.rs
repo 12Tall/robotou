@@ -9,8 +9,6 @@
 use std::fs;
 use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
 
 use robotou_core::workspace_fs::{FileSystemBackend, LocalBackend, RelPath};
 use robotou_remote::{RemoteBackend, Sftp};
@@ -155,6 +153,9 @@ fn a_missing_directory_is_not_found() {
 #[test]
 #[ignore = "needs ROBOTOU_TEST_SFTP_SERVER"]
 fn a_broken_session_is_replaced_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
     let tmp = project();
     let program = sftp_server();
     let opened = Arc::new(AtomicUsize::new(0));
