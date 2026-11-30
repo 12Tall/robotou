@@ -30,6 +30,46 @@ pub enum Mode {
     HostPicker(HostPickerState),
 }
 
+impl Mode {
+    /// The name shown at the left of the hint line, so it is always clear what keys do.
+    /// `WORK`: keys go to the focused pane (typing edits, the pane's shortcuts apply).
+    pub fn label(&self) -> &'static str {
+        match self {
+            Mode::Normal => "WORK",
+            Mode::Menu => "MENU",
+            Mode::CmdLine(_) => "COMMAND",
+            Mode::Palette(_) => "ACTIONS",
+            Mode::GotoFile(_) => "GO TO FILE",
+            Mode::HostPicker(_) => "PICK HOST",
+        }
+    }
+
+    /// The keys of this mode, for the hint line: `(key, what it does)`. `WORK`'s keys depend on
+    /// the keymap and the focused pane, so the app adds them; it has none here.
+    pub fn keys(&self) -> Vec<(&'static str, &'static str)> {
+        let list = [("↑↓", "choose"), ("type", "filter"), ("Ctrl+U", "clear")];
+        let mut keys = match self {
+            Mode::Normal => return Vec::new(),
+            Mode::Menu => return vec![("letter", "run an entry"), ("Esc", "back to work")],
+            Mode::CmdLine(_) => {
+                return vec![
+                    ("Enter", "run"),
+                    ("Tab", "complete"),
+                    ("↑↓", "history"),
+                    ("Esc", "cancel"),
+                ]
+            }
+            Mode::Palette(_) => vec![("Enter", "run")],
+            Mode::GotoFile(_) => vec![("Enter", "open")],
+            Mode::HostPicker(st) if st.open_workspace => vec![("Enter", "open its project")],
+            Mode::HostPicker(_) => vec![("Enter", "connect")],
+        };
+        keys.extend(list);
+        keys.push(("Esc", "close"));
+        keys
+    }
+}
+
 /// One host the picker offers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostChoice {

@@ -31,4 +31,4 @@ expression: screen(&mut app)
 "│                          ││                              ││› Message the agent…                  │"
 "└──────────────────────────┘└──────────────────────────────┘└──────────────────────────────────────┘"
 " code · hello.rs · Ln 2, Col 20                                                                     "
-" Esc menu · Esc / commands · Ctrl+Shift+A actions · Ctrl+S save · Ctrl+Z undo · Ctrl+D dup · Ctrl+/ "
+" WORK  Esc menu · Esc / commands · Ctrl+Shift+A actions · Ctrl+S save · Ctrl+Z undo · Ctrl+D dup · C"

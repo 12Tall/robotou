@@ -16,6 +16,19 @@
 | Quit | `/quit` (editor: Ctrl+Shift+Q or Alt+Q) |
 | Show bindings | `/keys` |
 
+The bottom line names the current mode and lists its keys:
+
+| Mode | When | Keys shown |
+| --- | --- | --- |
+| `WORK` | Keys go to the focused pane: typing edits, the pane's shortcuts apply | Esc menu, commands, actions, then the pane's own keys |
+| `MENU` | The Esc menu is open | a letter runs an entry, Esc goes back to work |
+| `COMMAND` | The `/` command line is open | Enter run, Tab complete, ↑↓ history, Esc cancel |
+| `ACTIONS` | The command palette is open | Enter run, ↑↓ choose, type to filter, Ctrl+U clear, Esc close |
+| `GO TO FILE` | The go-to-file popup is open | Enter open, and the same list keys |
+| `PICK HOST` | The host picker is open | Enter connect (or open its project, from `/remote open`), and the same list keys |
+
+`WORK` is shown in cyan; the modes that take keys away from the pane are yellow.
+
 Some terminals cannot distinguish every modified key; use the palette or slash commands when needed.
 Sessions restore workspace state, not running shell processes or network connections.
 

@@ -31,4 +31,4 @@ expression: screen(&mut app)
 "│                          ││                              ││› Message the agent…                  │"
 "└──────────────────────────┘└──────────────────────────────┘└──────────────────────────────────────┘"
 " split                                                                                              "
-"/split                                                                                              "
+" COMMAND  /split                                 Enter run · Tab complete · ↑↓ history · Esc cancel "

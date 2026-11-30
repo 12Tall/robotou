@@ -70,7 +70,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
 
     render_status(frame, r.status, app);
     match &app.mode {
-        Mode::CmdLine(state) => render_cmdline(frame, r.hint, r.status, state),
+        Mode::CmdLine(state) => render_cmdline(frame, r.hint, r.status, app, state),
         _ => render_hint(frame, r.hint, app),
     }
     match &app.mode {
@@ -228,24 +228,65 @@ fn render_status(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(Paragraph::new(text).style(style), area);
 }
 
-fn render_hint(frame: &mut Frame, area: Rect, app: &App) {
-    let chord = app
-        .keymap
-        .chord_for("palette.open")
-        .unwrap_or_else(|| "Ctrl+Shift+A".to_string());
-    let mut text = format!(" Esc menu · Esc / commands · {chord} actions");
-    if let Some(pane) = app.panes.get(&app.focused_id()) {
-        for (key, label) in pane.hints() {
-            text.push_str(&format!(" · {key} {label}"));
-        }
-    }
-    frame.render_widget(Paragraph::new(text), area);
+/// The mode's name, in a colour of its own: the main one for `WORK`, a second for the modes that
+/// take keys away from the pane.
+fn mode_label(mode: &Mode) -> Span<'static> {
+    let bg = match mode {
+        Mode::Normal => Color::Cyan,
+        _ => Color::Yellow,
+    };
+    Span::styled(
+        format!(" {} ", mode.label()),
+        Style::default()
+            .fg(Color::Black)
+            .bg(bg)
+            .add_modifier(Modifier::BOLD),
+    )
 }
 
-fn render_cmdline(frame: &mut Frame, hint: Rect, status: Rect, state: &CmdLineState) {
-    let line = format!("/{}", state.text());
-    frame.render_widget(Paragraph::new(line), hint);
-    frame.set_cursor_position((hint.x + 1 + state.cursor as u16, hint.y));
+fn render_hint(frame: &mut Frame, area: Rect, app: &App) {
+    let mut text = String::new();
+    let keys = app.mode.keys();
+    if keys.is_empty() {
+        let chord = app
+            .keymap
+            .chord_for("palette.open")
+            .unwrap_or_else(|| "Ctrl+Shift+A".to_string());
+        text.push_str(&format!(" Esc menu · Esc / commands · {chord} actions"));
+        if let Some(pane) = app.panes.get(&app.focused_id()) {
+            for (key, label) in pane.hints() {
+                text.push_str(&format!(" · {key} {label}"));
+            }
+        }
+    } else {
+        let parts: Vec<String> = keys.iter().map(|(k, l)| format!("{k} {l}")).collect();
+        text = format!(" {}", parts.join(" · "));
+    }
+    let line = Line::from(vec![mode_label(&app.mode), Span::raw(text)]);
+    frame.render_widget(Paragraph::new(line), area);
+}
+
+fn render_cmdline(frame: &mut Frame, hint: Rect, status: Rect, app: &App, state: &CmdLineState) {
+    let label = mode_label(&app.mode);
+    let offset = label.width() as u16 + 1;
+    let prompt = format!(" /{}", state.text());
+    // The keys go at the right end, dimmed, while the typed text leaves room for them.
+    let keys: Vec<String> = app
+        .mode
+        .keys()
+        .iter()
+        .map(|(k, l)| format!("{k} {l}"))
+        .collect();
+    let keys = format!("{} ", keys.join(" · "));
+    let used = label.width() + prompt.chars().count();
+    let room = (hint.width as usize).saturating_sub(used);
+    let mut spans = vec![label, Span::raw(prompt)];
+    if room >= keys.chars().count() + 2 {
+        spans.push(Span::raw(" ".repeat(room - keys.chars().count())));
+        spans.push(Span::styled(keys, Style::default().fg(Color::DarkGray)));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), hint);
+    frame.set_cursor_position((hint.x + offset + 1 + state.cursor as u16, hint.y));
 
     if !state.completions.is_empty() {
         let mut spans = Vec::new();

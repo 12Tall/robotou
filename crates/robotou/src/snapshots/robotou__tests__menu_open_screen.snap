@@ -31,4 +31,4 @@ expression: screen(&mut app)
 "│                          ││                              │ q       quit                          │"
 "└──────────────────────────┘└──────────────────────────────└───────────────────────────────────────┘"
 " code · editor                                                                                      "
-" Esc menu · Esc / commands · Ctrl+Shift+A actions · Ctrl+S save · Ctrl+Z undo · Ctrl+D dup · Ctrl+/ "
+" MENU  letter run an entry · Esc back to work                                                       "
