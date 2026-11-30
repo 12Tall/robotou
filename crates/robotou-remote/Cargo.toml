@@ -6,4 +6,7 @@ description = "Remote workspaces for robotou over the system OpenSSH client: con
 publish = false
 
 [dependencies]
+directories.workspace = true
+serde.workspace = true
+toml.workspace = true
 thiserror.workspace = true

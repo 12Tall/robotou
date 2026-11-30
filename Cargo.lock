@@ -1929,6 +1929,7 @@ dependencies = [
  "robotou-files",
  "robotou-git",
  "robotou-lsp",
+ "robotou-remote",
  "robotou-sql",
  "robotou-term",
  "serde_json",
@@ -2057,7 +2058,10 @@ dependencies = [
 name = "robotou-remote"
 version = "0.1.0"
 dependencies = [
+ "directories",
+ "serde",
  "thiserror 2.0.21",
+ "toml",
 ]
 
 [[package]]
