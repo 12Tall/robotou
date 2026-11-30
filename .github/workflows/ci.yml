@@ -73,6 +73,12 @@ jobs:
         run: cargo test -p robotou --test pty_smoke -- --ignored
       - name: Real ssh client (no host needed)
         run: cargo test -p robotou-remote --test real_ssh -- --ignored --exact unresolvable_host_is_unreachable
+      - name: Real debugger (gdb's DAP adapter)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq gdb
+          gdb --version | head -1
+          cargo test -p robotou-dap --test gdb -- --ignored
 
   sshd:
     name: SSH servers (containers)

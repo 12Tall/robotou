@@ -316,6 +316,15 @@ impl Drop for Forward {
 mod tests {
     use super::*;
 
+    /// The tests that bind ports or start processes run one at a time: a process started by one
+    /// test inherits, between fork and exec, whatever another has open at that moment (a
+    /// listening port it is about to free, a script it is still writing), which made them fail
+    /// now and then with "already in use" or "Text file busy".
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn rules_parse_and_bad_ones_are_refused() {
         assert_eq!(
@@ -359,6 +368,7 @@ mod tests {
 
     #[test]
     fn a_port_in_use_is_reported_not_taken() {
+        let _serial = serial();
         let held = TcpListener::bind((LOOPBACK, 0)).unwrap();
         let port = held.local_addr().unwrap().port();
         assert!(!local_port_free(port));
@@ -374,11 +384,9 @@ mod tests {
     /// A stand-in for `ssh` that runs `script` with `sh`, ignoring its arguments.
     #[cfg(unix)]
     fn fake_ssh(script: &str) -> OpenSsh {
-        let dir = std::env::temp_dir().join(format!(
-            "robotou-forward-{}-{}",
-            std::process::id(),
-            script.len()
-        ));
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("robotou-forward-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("ssh");
         std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
@@ -416,6 +424,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_forward_that_stays_up_is_up_and_a_lost_one_comes_back() {
+        let _serial = serial();
         let marker =
             std::env::temp_dir().join(format!("robotou-forward-runs-{}", std::process::id()));
         let _ = std::fs::remove_file(&marker);
@@ -442,6 +451,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_killed_ssh_counts_as_a_lost_connection() {
+        let _serial = serial();
         let marker =
             std::env::temp_dir().join(format!("robotou-forward-killed-{}", std::process::id()));
         let _ = std::fs::remove_file(&marker);
@@ -466,6 +476,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_refused_forward_stops_and_says_why() {
+        let _serial = serial();
         let ssh = fake_ssh(
             "echo 'bind [127.0.0.1]:8080: Address already in use' >&2; echo 'channel_setup_fwd_listener_tcpip: cannot listen to port: 8080' >&2; exit 255",
         );
