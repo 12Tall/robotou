@@ -145,7 +145,7 @@ impl OpenSsh {
 
     /// Options every run shares: non-interactive login, timeouts and keep-alive, no
     /// forwarding; a terminal only with `tty`.
-    fn common_args(&self, tty: bool) -> Vec<String> {
+    pub(crate) fn common_args(&self, tty: bool) -> Vec<String> {
         let o = &self.options;
         let mut args: Vec<String> = Vec::new();
         if let Some(file) = &o.config_file {
