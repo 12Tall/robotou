@@ -104,3 +104,15 @@ In progress. The first slice is listed in ADR 0001, "Agreed scope", point 3.
         Detecting a dropped connection while connected needs a long-lived channel, which comes
         with the terminal and SFTP sessions.
 - [ ] Remote workspace creation, host selector, root directory selection, global connection status.
+  - [x] Host picker (`/remote open`, or `/ssh connect` without a host): profiles first, then the
+        `~/.ssh/config` aliases that no profile uses. Type to filter; arrows, Enter or a click
+        connect; Esc closes. With no hosts it explains how to add one.
+  - [x] `/ssh connect <host>`, `/ssh disconnect` and `/ssh status`.
+  - [x] The connection is shown on the status line whatever has focus: its state, what the host
+        offers, and the retry countdown. It redraws only when that text changes.
+  - [x] Opt-in PTY gate test, `tests/pty_ssh.rs` (`ROBOTOU_TEST_SSH_HOST`): connect and disconnect
+        a real host through the UI. On the loopback host, 2026-11-30, the status line read
+        `SSH …: connected · Linux x86_64 · tmux 3.5a · git · sftp`, then the test disconnected and
+        quit cleanly.
+  - [ ] Remote workspace creation and root directory selection need remote files (M7.2). Until then
+        the workspace target stays local, so a saved session stays openable.

@@ -10,7 +10,7 @@ use robotou_core::hitmap::contains;
 use robotou_core::{Hit, HitMap, Pane};
 
 use crate::app::{App, DockKind};
-use crate::modes::{CmdLineState, GotoState, Mode, PaletteState, MENU_GLOBAL};
+use crate::modes::{CmdLineState, GotoState, HostPickerState, Mode, PaletteState, MENU_GLOBAL};
 
 /// The rows of the screen: tab bar, body, status line and hint line.
 pub struct Regions {
@@ -77,6 +77,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         Mode::Menu => render_menu(frame, r.body, app),
         Mode::Palette(state) => render_palette(frame, area, app, state),
         Mode::GotoFile(state) => render_goto(frame, area, state),
+        Mode::HostPicker(state) => render_host_picker(frame, area, state),
         _ => {}
     }
 }
@@ -205,9 +206,17 @@ fn render_status(frame: &mut Frame, area: Rect, app: &App) {
         text.push_str(" · ");
         text.push_str(&status);
     }
-    if let Some((message, _)) = &app.status {
+    // The connection shows whatever has focus; a transient message about it is not doubled.
+    let remote = app.remote.status(std::time::Instant::now());
+    if let Some(remote) = &remote {
         text.push_str(" · ");
-        text.push_str(message);
+        text.push_str(remote);
+    }
+    if let Some((message, _)) = &app.status {
+        if remote.as_deref() != Some(message.as_str()) {
+            text.push_str(" · ");
+            text.push_str(message);
+        }
     }
     let style = Style::default().fg(Color::Black).bg(Color::Gray);
     frame.render_widget(Paragraph::new(text).style(style), area);
@@ -311,6 +320,22 @@ fn render_goto(frame: &mut Frame, screen: Rect, state: &GotoState) {
         " Go to file "
     };
     render_popup(frame, screen, title, &state.query, &rows, state.selected);
+}
+
+fn render_host_picker(frame: &mut Frame, screen: Rect, state: &HostPickerState) {
+    let rows: Vec<String> = state
+        .matches()
+        .into_iter()
+        .map(|i| state.hosts[i].label.clone())
+        .collect();
+    render_popup(
+        frame,
+        screen,
+        " Connect to host ",
+        &state.query,
+        &rows,
+        state.selected,
+    );
 }
 
 /// The box of a popup (palette, go-to-file) centred on `screen`.

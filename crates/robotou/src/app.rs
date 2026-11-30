@@ -203,6 +203,8 @@ pub struct App {
     pub(crate) browser_config: String,
     /// Whether pages the agent reads are shown in a background browser tab (`[agent] show_pages`).
     pub(crate) show_pages: bool,
+    /// Remote host profiles and the SSH connection.
+    pub(crate) remote: crate::remote::RemoteState,
 }
 
 /// Where the parts of the body are drawn for one screen and tab.
@@ -266,6 +268,7 @@ impl App {
             agent_marker_seq: 0,
             browser_config: String::new(),
             show_pages: true,
+            remote: crate::remote::RemoteState::new(),
         }
     }
 
@@ -558,6 +561,7 @@ impl App {
         if let Mode::GotoFile(state) = &mut self.mode {
             dirty |= state.poll();
         }
+        dirty |= self.poll_remote();
         dirty |= self.poll_lsp();
         dirty |= self.poll_agent_jobs();
         if self
@@ -595,6 +599,7 @@ impl App {
             Mode::CmdLine(_) => self.handle_cmdline_key(key),
             Mode::Palette(_) => self.handle_palette_key(key),
             Mode::GotoFile(_) => self.handle_goto_key(key),
+            Mode::HostPicker(_) => self.handle_host_picker_key(key),
         }
         self.note_editor_focus();
     }
@@ -1082,6 +1087,10 @@ impl App {
                     | "menu.open"
                     | "pane.send_esc"
                     | "session.save"
+                    | "remote.open"
+                    | "ssh.connect"
+                    | "ssh.disconnect"
+                    | "ssh.status"
                     | "subtab.prev"
                     | "subtab.next"
                     | "subtab.new"
@@ -1169,6 +1178,19 @@ impl App {
                 }
                 self.save_now()?;
                 self.notify(format!("session saved: {}", self.session_name));
+            }
+            "remote.open" => self.open_host_picker(),
+            "ssh.connect" => match args.first() {
+                Some(destination) => self.ssh_connect(destination),
+                None => self.open_host_picker(),
+            },
+            "ssh.disconnect" => self.ssh_disconnect(),
+            "ssh.status" => {
+                let text = self
+                    .remote
+                    .status(Instant::now())
+                    .unwrap_or_else(|| "SSH: not connected".to_string());
+                self.notify(text);
             }
             "session.load" => {
                 let name = args.first().context("usage: /load <session>")?.clone();
@@ -1496,6 +1518,10 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("palette.open", "Command palette"),
         CommandSpec::new("cmdline.open", "Command line"),
         CommandSpec::new("menu.open", "Menu"),
+        CommandSpec::new("remote.open", "Remote: pick a host to connect to").slash("remote open"),
+        CommandSpec::new("ssh.connect", "SSH: connect to a host").slash("ssh connect"),
+        CommandSpec::new("ssh.disconnect", "SSH: disconnect").slash("ssh disconnect"),
+        CommandSpec::new("ssh.status", "SSH: connection status").slash("ssh status"),
         CommandSpec::new("session.save", "Save session").slash("save"),
         CommandSpec::new("session.load", "Load session").slash("load"),
         CommandSpec::new("app.quit", "Quit").slash("quit"),

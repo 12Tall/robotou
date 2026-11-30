@@ -93,7 +93,8 @@ enabled = false
 
 ## Remote hosts (in progress)
 
-Remote workspaces are being built (M7); nothing connects from the UI yet. Hosts are configured in
+Remote workspaces are being built (M7). You can already connect to a host and see what it offers;
+files, terminals and tasks on it come next. Hosts are configured in
 `config.toml`; how to reach them (address, port, user, keys, jump hosts) stays in `~/.ssh/config`,
 which `ssh` reads itself:
 
@@ -107,6 +108,19 @@ name = "Debian dev box"      # optional
 
 robotou runs the system `ssh` non-interactively: the host must already be in `known_hosts` and
 accept key or agent login without a prompt. Host key checking is never turned off.
+
+| Action | Command |
+| --- | --- |
+| Pick a host (profiles, then `~/.ssh/config` aliases) | `/remote open` or `/ssh connect` |
+| Connect to a host directly | `/ssh connect <alias or user@host>` |
+| Disconnect | `/ssh disconnect` |
+| Show the connection | `/ssh status` |
+
+While connected, the status line shows the host and what it has, e.g.
+`SSH dev: connected · Linux x86_64 · tmux 3.5a · git · sftp`. An unreachable host is retried by
+itself with a countdown (1 s doubling to 30 s); an unknown or changed host key, or a login that
+needs a password, shows `action needed` and is never retried. The workspace itself stays local
+until remote files are supported.
 
 ## Language servers
 
