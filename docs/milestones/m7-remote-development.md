@@ -143,3 +143,34 @@ connection states and detecting a dropped connection (M7.3, the long-lived termi
   In the app, a unit test switches from a host whose login hangs to another: the first login is
   cancelled, and its late answer never reaches the status line. `SshOptions::config_file`
   (`ssh -F`) was added so the tests use their own SSH config; the app still uses the user's.
+
+## M7.2 — Remote filesystem and editing
+
+In progress. Gate: open a real remote project without downloading the full repository, edit and
+save a file, and verify the change on the server; no data loss on failed saves. Remote files are
+edited through a local cache (ADR 0001, revision 2026-11-30).
+
+Carried from M7.1: remote workspace creation and root selection, and the files tree and
+go-to-file through a remote backend.
+
+- [ ] Structured remote directory listing, read, stat, write, create, rename and delete.
+  - [x] `robotou_remote::sftp`, an SFTP v3 client written for robotou, as ADR 0001 chose. It speaks
+        over the stdin/stdout of `ssh -s <host> sftp`, with the same non-interactive options as
+        every other run. Operations: realpath, stat, lstat, read_dir, read_file (with a size limit),
+        write_file (optionally exclusive), rename, remove, mkdir and rmdir. Rename uses OpenSSH's
+        `posix-rename` extension, which replaces the target in one step, when the server offers it.
+        A refusal keeps its status code (`is_not_found`); a broken channel or protocol error is
+        fatal to the session (`is_fatal`); a login that fails before the handshake is reported as
+        the same `SshError` as other runs. Requests are one at a time, in 32 KiB chunks; replies
+        larger than 1 MiB are refused.
+  - [x] Tests: 9 unit tests against scripted replies (framing, ids, refusals, cut-off and
+        oversized packets, attributes, listings, chunked writes); 7 against OpenSSH's real
+        `sftp-server` over pipes (`tests/sftp.rs`): text and a 1 MB binary file round-trip, the size
+        limit, symlinks listed as symlinks, replacing rename, exclusive create, directories,
+        not-found errors; and 2 over `ssh` to the containers: a file written on alpha is read back
+        and is not on beta, and SFTP to a host with the wrong key is refused.
+  - [ ] `RemoteBackend` (`FileSystemBackend` over SFTP) for the files tree and go-to-file.
+- [ ] Remote POSIX paths independent of the client OS; symlinks, permissions, encoding, large files.
+- [ ] Reuse the file explorer and editor; on-demand loading and remote search.
+- [ ] Local cache, unsaved-buffer journal and conflict-aware save.
+- [ ] Open files stay visible and edits intact during network outages.

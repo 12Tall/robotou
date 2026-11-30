@@ -61,6 +61,13 @@ ROBOTOU_TEST_SSHD_CONFIG=/tmp/robotou-sshd/ssh_config \
 ci/sshd/stop.sh
 ```
 
+The SFTP client's tests run OpenSSH's `sftp-server` directly, with no network:
+
+```sh
+ROBOTOU_TEST_SFTP_SERVER=/usr/lib/openssh/sftp-server \
+  cargo test -p robotou-remote --test sftp -- --ignored
+```
+
 ## Releases
 
 Push a tag like `v0.1.0` and GitHub Actions builds Linux, Windows and macOS binaries

@@ -6,9 +6,11 @@ pub mod connection;
 pub mod hosts;
 pub mod probe;
 pub mod quote;
+pub mod sftp;
 pub mod ssh;
 
 pub use connection::{Connection, ConnectionState};
 pub use hosts::HostProfile;
 pub use probe::Capabilities;
+pub use sftp::{Sftp, SftpClient, SftpError};
 pub use ssh::{OpenSsh, RunOutput, SshError, SshOptions, Transport};

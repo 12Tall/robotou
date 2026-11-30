@@ -115,6 +115,29 @@ impl OpenSsh {
 
     /// The arguments of one non-interactive run, program name excluded.
     pub fn args(&self, destination: &str, remote_command: &str) -> Vec<String> {
+        let mut args = self.common_args();
+        args.extend(["--".into(), destination.into(), remote_command.into()]);
+        args
+    }
+
+    /// The arguments that start the SFTP subsystem on `destination` (`ssh -s <host> sftp`).
+    pub fn sftp_args(&self, destination: &str) -> Vec<String> {
+        let mut args = self.common_args();
+        args.extend(["-s".into(), "--".into(), destination.into(), "sftp".into()]);
+        args
+    }
+
+    /// The `ssh` command that starts the SFTP subsystem on `destination`, for [`crate::Sftp::spawn`].
+    pub fn sftp_command(&self, destination: &str) -> Result<Command, SshError> {
+        check_destination(destination)?;
+        let mut command = Command::new(&self.options.program);
+        command.args(self.sftp_args(destination));
+        Ok(command)
+    }
+
+    /// Options every run shares: non-interactive, timeouts and keep-alive, no forwarding, no
+    /// terminal.
+    fn common_args(&self) -> Vec<String> {
         let o = &self.options;
         let mut args: Vec<String> = Vec::new();
         if let Some(file) = &o.config_file {
@@ -137,9 +160,6 @@ impl OpenSsh {
             "-a".into(),
             "-x".into(),
             "-T".into(),
-            "--".into(),
-            destination.into(),
-            remote_command.into(),
         ]);
         args
     }
@@ -308,6 +328,11 @@ mod tests {
         });
         let args = own.args("alpha", "true");
         assert_eq!(args[..2], ["-F", "/tmp/fixture/ssh_config"]);
+
+        let sftp = OpenSsh::default().sftp_args("deb@dev");
+        assert!(sftp.join(" ").contains("BatchMode=yes"));
+        assert_eq!(sftp[sftp.len() - 4..], ["-s", "--", "deb@dev", "sftp"]);
+        assert!(OpenSsh::default().sftp_command("-oProxyCommand=x").is_err());
     }
 
     #[test]
