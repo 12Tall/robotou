@@ -29,11 +29,22 @@ pub fn start(session_name: &str, fresh: bool) -> App {
         }
     }
 
+    // Set when the saved session must not be written over (it is a remote workspace).
+    let mut keep_saved = false;
     let mut app = if fresh {
         App::fresh(keymap, session_name)
     } else {
         match load_named_file(session_name) {
-            Ok(Some(file)) => App::from_session(file, session_name, keymap),
+            Ok(Some(file)) => match check_openable(&file, session_name) {
+                Ok(()) => App::from_session(file, session_name, keymap),
+                Err(err) => {
+                    notice = Some(format!(
+                        "{err:#}; this local workspace is not saved over it (/save <name> keeps it)"
+                    ));
+                    keep_saved = true;
+                    App::fresh(keymap, session_name)
+                }
+            },
             Ok(None) => App::fresh(keymap, session_name),
             Err(err) => {
                 tracing::warn!("saved session {session_name} not loaded: {err:#}");
@@ -42,7 +53,7 @@ pub fn start(session_name: &str, fresh: bool) -> App {
             }
         }
     };
-    app.persist = true;
+    app.persist = !keep_saved;
     let (config, lsp_notice) = user_lsp_config();
     let root = app.files_root();
     app = app.with_lsp(LspManager::new(config, root.clone()));
@@ -149,11 +160,24 @@ impl App {
     pub fn load_named(&mut self, name: &str) -> anyhow::Result<()> {
         let path = session_path(name).context("invalid session name")?;
         let file = load_session(&path).with_context(|| format!("cannot load session {name}"))?;
+        check_openable(&file, name)?;
         self.apply_session(file);
         self.session_name = name.to_string();
         self.mode = Mode::Normal;
         Ok(())
     }
+}
+
+/// Refuses sessions this build cannot open. A remote workspace is never opened as a local one:
+/// its panes would show and change local files while claiming to be on another host.
+pub fn check_openable(file: &SessionFile, name: &str) -> anyhow::Result<()> {
+    if !file.target.is_local() {
+        anyhow::bail!(
+            "session {name} is a remote workspace ({}), which this build cannot open yet",
+            file.target.label()
+        );
+    }
+    Ok(())
 }
 
 /// Rebuilds the workspace, panes and dock ids from a saved session. Dock panes are found by

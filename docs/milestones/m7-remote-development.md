@@ -42,7 +42,8 @@ Confirmed decisions so far:
 
 In progress. The first slice is listed in ADR 0001, "Agreed scope", point 3.
 
-- [ ] Workspace identity, capabilities and LocalBackend adapters without changing existing behaviour.
+- [x] Workspace identity, capabilities and LocalBackend adapters without changing existing behaviour.
+      (Capabilities arrive with the connection probe below.)
   - [x] `robotou_core::workspace_fs`: `RelPath`, a validated workspace-relative POSIX path that can't
         leave the root; `DirEntry`; the `FileSystemBackend` contract, with `list_dir` only so far;
         and `LocalBackend`, with the same gitignore-aware listing as before.
@@ -56,7 +57,15 @@ In progress. The first slice is listed in ADR 0001, "Agreed scope", point 3.
         rules and 20,000-entry cap) on a worker thread. The popup opens at once, shows "loading…"
         in its title, accepts typing meanwhile, and drops a late listing when it is closed. File
         names that are not valid UTF-8 are no longer listed, since workspace paths are text.
-  - [ ] `WorkspaceTarget` on `Workspace`, and in sessions.
+  - [x] `WorkspaceTarget` (`Local`, or `Ssh { host, root }`) on `Workspace` and in sessions.
+        Sessions without a target load as local, and a local target is not written, so session files
+        stay readable by older builds (format version unchanged).
+        **Deviation from ADR 0001:** `Local` carries no root. The files tree root stays the single
+        owner of the local root, rather than adding a second copy that could disagree.
+        Nothing opens an SSH workspace yet, so a session saved with one is refused, never shown as
+        local: at startup robotou opens an empty local workspace and leaves the session file as it
+        was; `/load` reports an error; `/save` without a new name refuses while saving is off. A PTY
+        test checks that the file is byte-for-byte unchanged after such a run.
 - [ ] Migrate filesystem and process access incrementally; request routing and isolation tests.
 - [ ] Host profiles, SSH config import, authentication, ProxyJump, host identity verification.
 - [ ] Connection timeout, cancellation, KeepAlive, reconnect state machine, connection events.

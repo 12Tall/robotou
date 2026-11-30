@@ -30,7 +30,7 @@ pub use pane::{
     Ctx, Handled, MenuItem, PageLoad, PageSnapshot, Pane, PaneEvent, PaneId, PaneKind, Request,
 };
 pub use session::{PaneRecord, SessionError, SessionFile};
-pub use workspace::{DockSizes, DockVisibility, Tab, Workspace};
+pub use workspace::{DockSizes, DockVisibility, Tab, Workspace, WorkspaceTarget};
 
 /// True when `a` and `b` name the same file: equal as written, or equal once both are
 /// canonicalised (so Windows short names such as `RUNNER~1`, `\\?\` prefixes and symlinks match).

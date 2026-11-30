@@ -240,6 +240,36 @@ fn closing_a_loading_goto_popup_lets_its_worker_finish() {
 }
 
 #[test]
+fn a_remote_session_is_refused_rather_than_opened_locally() {
+    let app = App::new_default();
+    let mut file = app.capture();
+    assert!(crate::persist::check_openable(&file, "default").is_ok());
+    file.target = robotou_core::WorkspaceTarget::Ssh {
+        host: "dev".into(),
+        root: "/srv/project".into(),
+    };
+    let err = crate::persist::check_openable(&file, "work").unwrap_err();
+    assert!(err
+        .to_string()
+        .contains("session work is a remote workspace (ssh dev:/srv/project)"));
+}
+
+#[test]
+fn save_without_a_new_name_refuses_while_saving_is_off() {
+    // Test apps do not persist, like an app started over a remote session it could not open.
+    let mut app = App::new_default();
+    assert!(!app.persist);
+    let err = app.execute("session.save", Vec::new()).unwrap_err();
+    assert!(err.to_string().contains("not saving over session default"));
+    let same = app
+        .execute("session.save", vec!["default".into()])
+        .unwrap_err();
+    assert!(same.to_string().contains("not saving over"));
+    assert!(app.execute("session.save", vec!["../bad".into()]).is_err());
+    assert!(!app.persist, "a refused or invalid name leaves saving off");
+}
+
+#[test]
 fn paste_inserts_into_the_focused_editor() {
     let mut app = App::new_default();
     app.execute("subtab.new", Vec::new()).unwrap();
