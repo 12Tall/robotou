@@ -329,6 +329,21 @@ connection (the terminal already notices through its own process).
       typed locally); the opt-in PTY test `run_builds_and_tests_on_the_host` ran
       `cargo test` on the loopback host in a fresh cargo project (`test result: ok`, exit 0,
       `cargo` found through the login shell) with nothing run in the local project.
-- [ ] Agent tools on the remote workspace.
+- [x] Agent tools on the remote workspace (`agent_remote.rs`), replacing the refusal:
+      `read_file` fetches into the cache and records the copy; `write_file` and `edit_file` write
+      the copy through the editor (marked as a remote copy) and save it with the conflict check,
+      and the agent's answer waits for the host's (`saved on the host`, or `NOT saved …` with the
+      reason). A file the host does not have is created with `Base::New`, never over one.
+      `list_dir` over SFTP; `search_text` with `git grep --untracked` (honours `.gitignore`) or
+      `grep -r`, extended regexes, one ssh run; `git_status`/`git_diff` through `SshGit`
+      (`GitRepo::branch` added); `run_command` with `ssh … cd <root> && exec "$SHELL" -lc …` and
+      the tool's timeout. `get_diagnostics` reports that remote files are not checked yet. The
+      web tools are unchanged. **Limits:** an edit's preview cannot show the host's text when
+      the agent did not read the file first (the preview says so); a timed-out command may keep
+      running on the host; the search uses ERE, not Rust regex syntax.
+      Tests: app tests with a fake host (read is the host's, not the local file; an edit of an
+      unread file is fetched, applied and saved; a change on the host blocks the agent's next
+      edit and the host keeps its text; a new file is created; listing; diagnostics; a path out
+      of the project refused; the preview note before and after reading); grep output format.
 - [ ] MVP gate run.
 

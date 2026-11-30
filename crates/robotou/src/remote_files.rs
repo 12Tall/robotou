@@ -44,6 +44,9 @@ pub enum CopyState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CopyEntry {
     pub base: Version,
+    /// Made here (by the agent) and not on the host yet: saving must not replace anything.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub new_file: bool,
     #[serde(flatten)]
     pub state: CopyState,
 }
@@ -55,11 +58,28 @@ struct JournalFile {
 }
 
 /// What a fetch is for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Purpose {
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Purpose {
     Open,
     /// Take the host's file, replacing the copy (`/remote revert`).
     Revert,
+    /// An agent tool call that needs the file first; it is run again once the copy is here (or
+    /// with `missing` set when the host has no such file).
+    Agent {
+        chat_id: u64,
+        call_id: String,
+        tool: String,
+        input: serde_json::Value,
+    },
+}
+
+/// An agent tool call waiting for its file's upload; answered with the upload's outcome.
+#[derive(Debug, Clone)]
+pub(crate) struct AgentWait {
+    pub chat_id: u64,
+    pub call_id: String,
+    /// The answer when the upload works, e.g. `edited src/main.rs …`.
+    pub done: String,
 }
 
 type FetchResult = Result<Version, String>;
@@ -72,6 +92,8 @@ pub struct Copies {
     pub entries: HashMap<String, CopyEntry>,
     fetching: HashMap<PathBuf, (Purpose, Receiver<FetchResult>)>,
     uploading: HashMap<PathBuf, Receiver<Result<Version, StoreError>>>,
+    /// Agent calls answered when their file's upload ends.
+    pub(crate) agent_waits: HashMap<PathBuf, AgentWait>,
     /// Copies saved again while their upload was running: uploaded once more after it.
     again: HashSet<PathBuf>,
 }
@@ -108,6 +130,7 @@ impl Copies {
                 entries,
                 fetching: HashMap::new(),
                 uploading: HashMap::new(),
+                agent_waits: HashMap::new(),
                 again: HashSet::new(),
             },
             problem,
@@ -138,6 +161,16 @@ impl Copies {
             .values()
             .filter(|e| e.state != CopyState::OnHost)
             .count()
+    }
+
+    /// Whether `path` is being saved to the host right now.
+    pub(crate) fn uploading_now(&self, path: &Path) -> bool {
+        self.uploading.contains_key(path)
+    }
+
+    /// Saves `path` again once its save in progress ends (it changed meanwhile).
+    pub(crate) fn again_after(&mut self, path: &Path) {
+        self.again.insert(path.to_path_buf());
     }
 
     /// Files being fetched or saved.
@@ -205,7 +238,7 @@ impl App {
         self.show_in_editor("editor.open_remote_copy", vec![arg]);
     }
 
-    fn start_fetch(&mut self, path: &Path, rel: RelPath, purpose: Purpose) {
+    pub(crate) fn start_fetch(&mut self, path: &Path, rel: RelPath, purpose: Purpose) {
         let Some(ws) = self.remote.workspace.as_mut() else {
             return;
         };
@@ -249,6 +282,7 @@ impl App {
             return;
         }
         let base = match entry.state {
+            _ if entry.new_file => Base::New,
             CopyState::Conflict { why } => {
                 self.notify(format!(
                     "{}: saved here, not on the host ({why}); /remote overwrite or /remote revert",
@@ -261,7 +295,7 @@ impl App {
         self.start_upload(path, rel, base);
     }
 
-    fn start_upload(&mut self, path: &Path, rel: RelPath, base: Base) {
+    pub(crate) fn start_upload(&mut self, path: &Path, rel: RelPath, base: Base) {
         let Some(ws) = self.remote.workspace.as_mut() else {
             return;
         };
@@ -283,14 +317,19 @@ impl App {
             self.notify("no remote workspace is open");
             return;
         };
-        let unsent: Vec<(PathBuf, RelPath, Version)> = copies
+        let unsent: Vec<(PathBuf, RelPath, Base)> = copies
             .entries
             .iter()
             .filter(|(_, e)| matches!(e.state, CopyState::Unsent { .. }))
             .filter_map(|(rel, e)| {
                 let path = copies.local(rel);
                 let rel = RelPath::parse(rel).ok()?;
-                (!copies.uploading.contains_key(&path)).then_some((path, rel, e.base))
+                let base = if e.new_file {
+                    Base::New
+                } else {
+                    Base::Version(e.base)
+                };
+                (!copies.uploading.contains_key(&path)).then_some((path, rel, base))
             })
             .collect();
         let conflicts = copies
@@ -300,7 +339,7 @@ impl App {
             .count();
         let started = unsent.len();
         for (path, rel, base) in unsent {
-            self.start_upload(&path, rel, Base::Version(base));
+            self.start_upload(&path, rel, base);
         }
         let mut message = format!("sending {started} file(s) to the host");
         if conflicts > 0 {
@@ -391,19 +430,30 @@ impl App {
     }
 
     fn fetch_done(&mut self, path: &Path, purpose: Purpose, result: FetchResult) {
+        if let Purpose::Agent {
+            chat_id,
+            call_id,
+            tool,
+            input,
+        } = purpose
+        {
+            let missing = match &result {
+                Ok(version) => {
+                    self.record_copy(path, *version);
+                    false
+                }
+                Err(_) => true,
+            };
+            return self.remote_agent_after_fetch(chat_id, call_id, &tool, &input, result, missing);
+        }
         let version = match result {
             Ok(version) => version,
             Err(message) => return self.notify(message),
         };
-        let Some(copies) = self.copies() else { return };
-        let Some(rel) = copies.rel(path) else { return };
-        copies.entries.insert(
-            rel.as_str().to_string(),
-            CopyEntry {
-                base: version,
-                state: CopyState::OnHost,
-            },
-        );
+        self.record_copy(path, version);
+        let Some(rel) = self.copies().and_then(|c| c.rel(path)) else {
+            return;
+        };
         match purpose {
             Purpose::Open => self.show_remote_copy(path),
             Purpose::Revert => {
@@ -427,7 +477,36 @@ impl App {
                 }
                 self.notify(format!("{}: took the host's file", rel.as_str()));
             }
+            Purpose::Agent { .. } => unreachable!("handled above"),
         }
+    }
+
+    /// Records that the copy at `path` is the host's file at `version`.
+    pub(crate) fn record_copy(&mut self, path: &Path, version: Version) {
+        let Some(copies) = self.copies() else { return };
+        let Some(rel) = copies.rel(path) else { return };
+        copies.entries.insert(
+            rel.as_str().to_string(),
+            CopyEntry {
+                base: version,
+                new_file: false,
+                state: CopyState::OnHost,
+            },
+        );
+    }
+
+    /// Records a copy the agent made that the host does not have yet.
+    pub(crate) fn record_new_copy(&mut self, path: &Path) {
+        let Some(copies) = self.copies() else { return };
+        let Some(rel) = copies.rel(path) else { return };
+        copies.entries.insert(
+            rel.as_str().to_string(),
+            CopyEntry {
+                base: Version::of(&[], None),
+                new_file: true,
+                state: CopyState::OnHost,
+            },
+        );
     }
 
     fn upload_done(&mut self, path: &Path, result: Result<Version, StoreError>) {
@@ -435,11 +514,14 @@ impl App {
         let Some(rel) = copies.rel(path) else { return };
         let key = rel.as_str().to_string();
         let again = copies.again.remove(path);
+        let waiting = copies.agent_waits.remove(path);
         let base = copies.entries.get(&key).map(|e| e.base);
+        let new_file = copies.entries.get(&key).is_some_and(|e| e.new_file);
         let (entry, message) = match result {
             Ok(version) => (
                 CopyEntry {
                     base: version,
+                    new_file: false,
                     state: CopyState::OnHost,
                 },
                 format!("saved to the host: {key}"),
@@ -447,6 +529,7 @@ impl App {
             Err(StoreError::Conflict(why)) => (
                 CopyEntry {
                     base: base.unwrap_or(Version::of(&[], None)),
+                    new_file,
                     state: CopyState::Conflict { why: why.clone() },
                 },
                 format!(
@@ -457,6 +540,7 @@ impl App {
             Err(StoreError::Failed(err)) => (
                 CopyEntry {
                     base: base.unwrap_or(Version::of(&[], None)),
+                    new_file,
                     state: CopyState::Unsent {
                         why: err.to_string(),
                     },
@@ -469,6 +553,15 @@ impl App {
         };
         let on_host = entry.state == CopyState::OnHost;
         copies.entries.insert(key, entry.clone());
+        if let Some(wait) = waiting {
+            // The agent hears what happened on the host, not just that the copy was written.
+            let answer = if on_host {
+                format!("{} (saved on the host)", wait.done)
+            } else {
+                message.clone()
+            };
+            self.answer_agent(wait.chat_id, wait.call_id, on_host, answer);
+        }
         self.notify(message);
         if again && on_host {
             self.start_upload(path, rel, Base::Version(entry.base));
@@ -483,12 +576,16 @@ fn finished_fetches(
     let mut done = Vec::new();
     jobs.retain(|path, (purpose, rx)| match rx.try_recv() {
         Ok(result) => {
-            done.push((path.clone(), *purpose, result));
+            done.push((path.clone(), purpose.clone(), result));
             false
         }
         Err(TryRecvError::Empty) => true,
         Err(TryRecvError::Disconnected) => {
-            done.push((path.clone(), *purpose, Err("the fetch stopped".into())));
+            done.push((
+                path.clone(),
+                purpose.clone(),
+                Err("the fetch stopped".into()),
+            ));
             false
         }
     });

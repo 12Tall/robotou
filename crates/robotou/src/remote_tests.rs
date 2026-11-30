@@ -656,29 +656,107 @@ fn go_to_file_lists_the_remote_project() {
     );
 }
 
-#[test]
-fn the_agent_is_refused_while_the_workspace_is_remote() {
-    new_host("agent");
-    let local = scratch("local-d");
-    std::fs::write(local.join("secret.txt"), "local").unwrap();
-    let cache = scratch("cache-d");
-    let mut app = remote_workspace_app(&local, &cache);
+/// Runs one agent tool call and ticks until its answer arrives.
+fn agent_call(app: &mut App, tool: &str, input: serde_json::Value) -> (bool, String) {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let id = app.ws.alloc_pane_id();
     app.panes.insert(id, Box::new(Recorder(seen.clone())));
-    app.run_agent_tool(
-        1,
-        "c1".into(),
-        "read_file".into(),
-        serde_json::json!({"path": "secret.txt"}),
+    app.run_agent_tool(1, "c1".into(), tool.into(), input);
+    wait_until(app, "the agent got no answer", |_| {
+        !seen.lock().unwrap().is_empty()
+    });
+    app.panes.remove(&id);
+    let answer = seen.lock().unwrap()[0].clone();
+    answer
+}
+
+#[test]
+fn the_agent_reads_and_edits_files_on_the_host() {
+    let host = new_host("agent");
+    let local = scratch("local-d");
+    std::fs::write(local.join("README.md"), "the local readme").unwrap();
+    let mut app = remote_workspace_app(&local, &scratch("cache-d"));
+
+    // Reading fetches the host's file, never the local project's.
+    let (ok, text) = agent_call(
+        &mut app,
+        "read_file",
+        serde_json::json!({"path": "README.md"}),
     );
-    let seen = seen.lock().unwrap();
-    assert_eq!(seen.len(), 1);
-    let (ok, content) = &seen[0];
-    assert!(!ok);
+    assert!(ok, "{text}");
     assert!(
-        content.contains("remote") && !content.contains("local\n"),
-        "{content}"
+        text.contains("remote readme") && !text.contains("local readme"),
+        "{text}"
+    );
+
+    // An edit (of a file not read yet) reaches the host; the answer waits for the host's.
+    let (ok, text) = agent_call(
+        &mut app,
+        "edit_file",
+        serde_json::json!({"path": "src/main.rs", "old_text": "fn main() {}", "new_text": "fn main() { run() }"}),
+    );
+    assert!(ok, "{text}");
+    assert!(text.contains("saved on the host"), "{text}");
+    assert_eq!(
+        std::fs::read_to_string(host.root.join("src/main.rs")).unwrap(),
+        "fn main() { run() }\n"
+    );
+
+    // A change on the host meanwhile: the agent's next edit is not saved there.
+    std::fs::write(host.root.join("src/main.rs"), "fn theirs() {}\n").unwrap();
+    let (ok, text) = agent_call(
+        &mut app,
+        "edit_file",
+        serde_json::json!({"path": "src/main.rs", "old_text": "run()", "new_text": "go()"}),
+    );
+    assert!(!ok && text.contains("NOT saved to the host"), "{text}");
+    assert_eq!(
+        std::fs::read_to_string(host.root.join("src/main.rs")).unwrap(),
+        "fn theirs() {}\n"
+    );
+
+    // A new file is created on the host, never over an existing one.
+    let (ok, text) = agent_call(
+        &mut app,
+        "write_file",
+        serde_json::json!({"path": "src/new.rs", "content": "pub fn new() {}\n"}),
+    );
+    assert!(ok, "{text}");
+    assert_eq!(
+        std::fs::read_to_string(host.root.join("src/new.rs")).unwrap(),
+        "pub fn new() {}\n"
+    );
+
+    // Listing is the host's; the local project is untouched.
+    let (ok, text) = agent_call(&mut app, "list_dir", serde_json::json!({"path": "."}));
+    assert!(
+        ok && text.contains("src/") && text.contains("README.md"),
+        "{text}"
+    );
+    assert!(!local.join("src").exists());
+    let (ok, text) = agent_call(&mut app, "get_diagnostics", serde_json::json!({}));
+    assert!(ok && text.contains("remote"), "{text}");
+    // Paths out of the project are refused as locally.
+    let (ok, text) = agent_call(&mut app, "read_file", serde_json::json!({"path": "../x"}));
+    assert!(!ok && text.contains("outside the project"), "{text}");
+}
+
+#[test]
+fn the_preview_says_when_the_hosts_text_is_not_here_yet() {
+    new_host("preview");
+    let mut app = remote_workspace_app(&scratch("local-p"), &scratch("cache-p"));
+    let input = serde_json::json!({"path": "README.md", "content": "x"});
+    let lines = app.agent_preview("write_file", &input);
+    assert!(lines[0].contains("not read from the host yet"), "{lines:?}");
+    agent_call(
+        &mut app,
+        "read_file",
+        serde_json::json!({"path": "README.md"}),
+    );
+    let lines = app.agent_preview("write_file", &input);
+    assert!(
+        !lines[0].contains("not read from the host yet"),
+        "{lines:?}"
     );
 }
 

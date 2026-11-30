@@ -107,8 +107,7 @@ enabled = false
 ## Remote hosts (in progress)
 
 Remote workspaces are being built (M7). You can connect to a host, browse a project on it, and
-edit and save its files, use a terminal on it that survives a lost connection, use git on it, and run builds and tests on it; the agent on it comes
-next. Hosts are configured in
+edit and save its files, use a terminal on it that survives a lost connection, use git on it, run builds and tests on it, and let the agent work on it. Hosts are configured in
 `config.toml`; how to reach them (address, port, user, keys, jump hosts) stays in `~/.ssh/config`,
 which `ssh` reads itself:
 
@@ -185,7 +184,15 @@ While a remote workspace is open:
   on the host in the project root under your login shell, with its PATH (`~/.cargo/bin` and the
   like). It is never run in a local shell: without a connection it is refused with the reason;
 - other terminal sessions and new panes start in the local project;
-- the agent's tools are refused, since they work on local files;
+- the agent works on the host: `read_file` copies the host's file into the cache (as opening it
+  does); `write_file` and `edit_file` write that copy and save it to the host with the same
+  conflict check as your saves, and the agent is told whether the host has it; `list_dir`,
+  `search_text` (`git grep`, or `grep`, on the host, extended regular expressions), `git_status`
+  and `git_diff` run on the host; `run_command` runs on the host in the root under your login
+  shell, without a terminal (a timeout stops the ssh session; the command may keep running on
+  the host). `get_diagnostics` has nothing yet: language servers do not check remote files. The
+  approval preview of an edit to a file the agent has not read says so, since the host's text
+  is fetched only when you approve;
 - `/ssh disconnect`, or connecting to another host, closes the remote workspace.
 
 ## Language servers
