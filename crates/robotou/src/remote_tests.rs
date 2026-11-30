@@ -639,6 +639,9 @@ fn a_failed_save_keeps_the_text_survives_closing_and_push_sends_it() {
     app.execute("remote.close", Vec::new()).unwrap();
     drop(app);
     let mut app = remote_workspace_app(&local, &cache);
+    // Opening the workspace tries to send the queued save at once; the host is still offline, so
+    // let that attempt fail before going on (a push while it runs would skip the file).
+    settle_files(&mut app);
     assert!(status_line(&mut app).contains("1 not on host"));
     let fetches = host.fetches.lock().unwrap().len();
     app.open_file(copy.clone());
