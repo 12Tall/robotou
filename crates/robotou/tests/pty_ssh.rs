@@ -400,3 +400,86 @@ fn the_git_panel_shows_the_hosts_repository() {
     assert!(shown.contains(head.trim()), "the host's log is shown");
     assert!(succeeded, "robotou exited with an error:\n{screen}");
 }
+
+/// Tasks on the host through the real UI: in a remote workspace `/run cargo test` runs on the
+/// host, in the project root, under the login shell (where `~/.cargo/bin` is on the PATH, unlike
+/// a plain `ssh host cmd`). The project is `~/robotou-remote-test/m7-4-run`, made and removed here.
+#[test]
+#[ignore = "needs ROBOTOU_TEST_SSH_HOST and a real host with tmux and cargo"]
+fn run_builds_and_tests_on_the_host() {
+    let host =
+        std::env::var("ROBOTOU_TEST_SSH_HOST").expect("set ROBOTOU_TEST_SSH_HOST to run this test");
+    let home_on_host = on_host(&host, "printf %s \"$HOME\"");
+    let root = format!("{home_on_host}/robotou-remote-test/m7-4-run");
+    let session = "robotou-m74run";
+    on_host(
+        &host,
+        &format!(
+            "tmux kill-session -t {session} 2>/dev/null; rm -rf '{root}' && \
+             mkdir -p '{home_on_host}/robotou-remote-test' && \
+             \"$HOME/.cargo/bin/cargo\" new -q --vcs none '{root}'"
+        ),
+    );
+    let project = scratch_dir("ssh-run-project");
+    let home = scratch_dir("ssh-run-home");
+    fs::write(project.join("local.txt"), "").unwrap();
+    fs::create_dir_all(home.join("config")).unwrap();
+    fs::write(
+        home.join("config").join("config.toml"),
+        format!("[[remote.hosts]]\nid = \"m74run\"\ndestination = \"{host}\"\nroot = \"{root}\"\n"),
+    )
+    .unwrap();
+    let name = format!("pty-ssh-run-{}", std::process::id());
+    let command = |app: &mut App, line: &str| {
+        app.send(b"\x1b");
+        app.send(b"/");
+        app.send(line.as_bytes());
+        app.send(b"\r");
+    };
+
+    let mut app = App::start(&project, &home, &name, true);
+    app.wait_for("local.txt");
+    command(&mut app, "remote open m74run");
+    app.wait_for("Cargo.toml");
+    command(
+        &mut app,
+        "run cargo test -q > test.log 2>&1; echo $? > test.code",
+    );
+    let start = std::time::Instant::now();
+    let code = loop {
+        let code = on_host(
+            &host,
+            &format!("cat '{root}/test.code' 2>/dev/null || true"),
+        );
+        if !code.trim().is_empty() {
+            break code;
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(180),
+            "cargo test never finished on the host:\n{}",
+            app.contents()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    };
+    let log = on_host(&host, &format!("cat '{root}/test.log'"));
+    app.send(b"\x1b[24;3~");
+    command(&mut app, "remote close");
+    app.wait_for("local.txt");
+    app.send(b"\x1bq");
+    let succeeded = app.wait_exit();
+    let screen = app.contents();
+    drop(app);
+    on_host(
+        &host,
+        &format!("tmux kill-session -t {session} 2>/dev/null; rm -rf '{root}'"),
+    );
+    let _ = fs::remove_dir_all(&project);
+    let _ = fs::remove_dir_all(&home);
+    assert_eq!(code.trim(), "0", "cargo test failed on the host:\n{log}");
+    assert!(log.contains("test result: ok"), "{log}");
+    assert!(
+        !project.join("test.log").exists(),
+        "nothing ran in the local project"
+    );
+    assert!(succeeded, "robotou exited with an error:\n{screen}");
+}

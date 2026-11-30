@@ -107,8 +107,8 @@ enabled = false
 ## Remote hosts (in progress)
 
 Remote workspaces are being built (M7). You can connect to a host, browse a project on it, and
-edit and save its files, use a terminal on it that survives a lost connection, and use git on it;
-tasks and the agent on it come next. Hosts are configured in
+edit and save its files, use a terminal on it that survives a lost connection, use git on it, and run builds and tests on it; the agent on it comes
+next. Hosts are configured in
 `config.toml`; how to reach them (address, port, user, keys, jump hosts) stays in `~/.ssh/config`,
 which `ssh` reads itself:
 
@@ -129,6 +129,7 @@ accept key or agent login without a prompt. Host key checking is never turned of
 | Open a profile's root, or a host's home directory | `/remote open <profile id or alias>` |
 | Back to the local project (the connection stays) | `/remote close` |
 | A terminal on the host, in the workspace's root | `/remote terminal` |
+| Run a build or test on the host | `/run <command>` (in a remote workspace) |
 | Send files whose save did not reach the host | `/remote push` |
 | After a conflict: replace the host's file with yours | `/remote overwrite` |
 | After a conflict: take the host's file instead of yours | `/remote revert` |
@@ -180,6 +181,9 @@ While a remote workspace is open:
   all run there (`ssh <host> -- cd <dir> && git …`, never prompting), and changed files are
   coloured in the files tree. A repository whose top level is above the workspace root works
   too. The editor's change marks in the gutter are not shown for remote files yet;
+- `/run <command>` types the command into the remote terminal (opening it when needed), so it runs
+  on the host in the project root under your login shell, with its PATH (`~/.cargo/bin` and the
+  like). It is never run in a local shell: without a connection it is refused with the reason;
 - other terminal sessions and new panes start in the local project;
 - the agent's tools are refused, since they work on local files;
 - `/ssh disconnect`, or connecting to another host, closes the remote workspace.

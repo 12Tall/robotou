@@ -834,3 +834,38 @@ fn the_git_panel_follows_the_remote_workspace_and_sessions_keep_the_local_one() 
     app.execute("remote.close", Vec::new()).unwrap();
     assert_eq!(app.panes[&git].save_state(), local_git, "and gets it back");
 }
+
+#[test]
+fn run_in_a_remote_workspace_goes_to_the_host_never_to_a_local_shell() {
+    new_host("run");
+    let mut app = remote_workspace_app(&scratch("local-run"), &scratch("cache-run"));
+    let terminal = app.docks.terminal;
+    app.execute("term.run", vec!["cargo".into(), "test".into()])
+        .unwrap();
+    assert!(
+        app.panes[&terminal]
+            .recent_output_in("dev (remote)", 1)
+            .is_some(),
+        "the remote terminal was opened for it"
+    );
+    assert_eq!(
+        app.focus,
+        crate::app::Focus::Dock(crate::app::DockKind::Terminal)
+    );
+
+    // Without a connection it is refused, and no local shell gets it either.
+    app.remote.connection.as_mut().unwrap().disconnect();
+    let err = app
+        .execute("term.run", vec!["make".into()])
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("not run on the host") && err.contains("not connected"),
+        "{err}"
+    );
+    let local: Vec<u8> = app.panes[&terminal]
+        .recent_output(50)
+        .unwrap_or_default()
+        .into_bytes();
+    assert!(!String::from_utf8_lossy(&local).contains("make"));
+}

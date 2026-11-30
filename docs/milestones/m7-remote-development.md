@@ -321,7 +321,14 @@ connection (the terminal already notices through its own process).
         the git panel and the session keeps the local one. The opt-in PTY test
         `the_git_panel_shows_the_hosts_repository` on the loopback host showed the host's commit
         `[HEAD]` and `1 changes`.
-- [ ] Tasks (build and test) on the host through the login shell.
+- [x] Tasks (build and test) on the host through the login shell. robotou has no task runner
+      besides `/run`, which types into a terminal; in a remote workspace `/run <command>` goes to
+      the remote terminal (opened when needed: tmux in the root, login shell, so the user's PATH
+      applies). It never falls back to a local shell; without a connection it is refused.
+      Tests: an app test (routed to the remote session; refused without a connection, nothing
+      typed locally); the opt-in PTY test `run_builds_and_tests_on_the_host` ran
+      `cargo test` on the loopback host in a fresh cargo project (`test result: ok`, exit 0,
+      `cargo` found through the login shell) with nothing run in the local project.
 - [ ] Agent tools on the remote workspace.
 - [ ] MVP gate run.
 

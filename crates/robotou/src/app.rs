@@ -1028,6 +1028,9 @@ impl App {
             if args.is_empty() {
                 bail!("usage: /run <command>");
             }
+            if self.remote.workspace.is_some() {
+                return self.remote_run(&args.join(" "));
+            }
             DockKind::Terminal.set_visible(self.ws.active_tab_mut(), true);
             self.focus = Focus::Dock(DockKind::Terminal);
         }

@@ -422,16 +422,20 @@ impl App {
     /// keeps running when the connection drops, and the terminal reattaches by itself once the
     /// host is back. Without tmux it is a plain login shell, which ends with the connection.
     pub(crate) fn remote_terminal(&mut self) {
+        if let Err(why) = self.open_remote_terminal() {
+            self.notify(why);
+        }
+    }
+
+    /// Opens the remote terminal, or switches to it when it is open, and shows the terminal
+    /// panel. Returns its sub-tab name, or why there is none.
+    pub(crate) fn open_remote_terminal(&mut self) -> Result<String, String> {
         let Some(ws) = self.remote.workspace.as_ref() else {
-            self.notify("open a remote workspace first: /remote open");
-            return;
+            return Err("open a remote workspace first: /remote open".into());
         };
         let caps = match self.remote.connection.as_ref().map(|c| c.state()) {
             Some(ConnectionState::Connected(caps)) => caps.clone(),
-            _ => {
-                self.notify("not connected to the host; /ssh status says why");
-                return;
-            }
+            _ => return Err("not connected to the host; /ssh status says why".into()),
         };
         let (command, args) = terminal_command(ws, &caps, &robotou_remote::OpenSsh::default());
         let name = args[0].clone();
@@ -451,6 +455,24 @@ impl App {
                 "no tmux on the host: this shell ends if the connection drops (install tmux to \
                  keep it running)",
             );
+        }
+        Ok(name)
+    }
+
+    /// `/run <command>` in a remote workspace: typed into the remote terminal (opened when
+    /// needed), so builds and tests run on the host in the project root, under the login shell.
+    /// Never falls back to a local shell.
+    pub(crate) fn remote_run(&mut self, line: &str) -> anyhow::Result<()> {
+        let name = self
+            .open_remote_terminal()
+            .map_err(|why| anyhow::anyhow!("not run on the host: {why}"))?;
+        let result = self
+            .panes
+            .get_mut(&self.docks.terminal)
+            .and_then(|pane| pane.run_in_named_session(&name, line));
+        match result {
+            Some(Ok(())) | None => Ok(()),
+            Some(Err(why)) => Err(anyhow::anyhow!("not run on the host: {why}")),
         }
     }
 
