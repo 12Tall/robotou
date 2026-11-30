@@ -39,9 +39,11 @@ CI passing. Settings is merged with Linux/Windows CI passing; human terminal acc
 
 - [ ] Read LSP completion/signature trigger characters from server capabilities.
 - [ ] Support completion snippet placeholders and navigation (currently plain-text expansion).
-- [ ] Run and document real-server LSP acceptance, including the ignored pyright integration test.
+- [x] Run and document real-server LSP acceptance: pyright diagnostics and rust-analyzer hover run in
+      CI on Linux/Windows/macOS ([merged run](https://github.com/12Tall/robotou/actions/runs/46326330491)); see README "Local checks".
 - [ ] Verify configured Agent providers against real endpoints without committing credentials or logs.
-- [ ] Record Linux/Windows/macOS interactive smoke tests; unit tests are not a substitute for terminal UX.
+- [x] Record Linux/Windows/macOS interactive smoke tests: a scripted PTY run of the real binary (open,
+      edit, save, quit) in CI ([merged run](https://github.com/12Tall/robotou/actions/runs/46326330491)). Human visual acceptance is still tracked under M6.
 - [ ] Add a credential-store/keyring design (current credentials come from environment variables).
 
 ### Deferred product areas
