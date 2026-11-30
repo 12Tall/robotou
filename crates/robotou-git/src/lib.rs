@@ -33,7 +33,7 @@ pub use changes::{Row, RowKind, Section};
 pub use graph::{layout_graph, GraphRow};
 pub use repo::{
     git_available, line_marks_for, parse_hunks, parse_log, parse_porcelain, Change, Commit,
-    GitRepo, LineMark, MarkKind,
+    GitHost, GitOutput, GitRepo, LineMark, LocalGit, MarkKind,
 };
 pub use view::relative_time;
 pub use worker::{GitJob, GitResult, GitWorker};
@@ -77,6 +77,8 @@ enum RepoState {
 pub struct GitPane {
     /// Directory the repository is found from (the files root).
     root: PathBuf,
+    /// Where git runs: this machine, or a remote host seen through a local cache.
+    host: std::sync::Arc<dyn GitHost>,
     state: RepoState,
     /// The worker thread; started on the first render.
     worker: Option<GitWorker>,
@@ -110,8 +112,15 @@ pub struct GitPane {
 impl GitPane {
     /// A panel for the repository containing `root`. Nothing runs until the first render.
     pub fn new(root: &Path) -> Self {
+        GitPane::with_host(root, std::sync::Arc::new(LocalGit))
+    }
+
+    /// A panel whose git runs on `host`, for the repository containing the local path `root`
+    /// (a remote workspace's cache root, say). Nothing runs until the first render.
+    pub fn with_host(root: &Path, host: std::sync::Arc<dyn GitHost>) -> Self {
         GitPane {
             root: root.to_path_buf(),
+            host,
             state: RepoState::Starting,
             worker: None,
             started: false,
@@ -179,7 +188,7 @@ impl GitPane {
         }
         self.started = true;
         self.state = RepoState::Starting;
-        self.worker = Some(GitWorker::spawn(self.root.clone()));
+        self.worker = Some(GitWorker::spawn_with(self.root.clone(), self.host.clone()));
         self.refresh();
     }
 

@@ -2062,6 +2062,7 @@ dependencies = [
  "directories",
  "ignore",
  "robotou-core",
+ "robotou-git",
  "serde",
  "tempfile",
  "thiserror 2.0.21",

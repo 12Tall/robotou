@@ -51,8 +51,8 @@ pub struct RemoteWorkspace {
     /// The root on the host.
     pub root: String,
     files: Arc<dyn RemoteFiles>,
-    /// The local files pane, put aside while the remote one is shown.
-    local_files: Box<dyn Pane>,
+    /// The local files and git panes, put aside while the remote ones are shown.
+    local_panes: Vec<(robotou_core::PaneId, Box<dyn Pane>)>,
     /// The local copies of the workspace's files and where each stands with the host.
     pub copies: Copies,
 }
@@ -164,12 +164,14 @@ impl RemoteState {
         (!parts.is_empty()).then(|| parts.join(" · "))
     }
 
-    /// The local files pane's saved state while a remote workspace is open, so a session keeps
-    /// the local project.
-    pub fn local_files_state(&self) -> Option<Value> {
-        self.workspace
-            .as_ref()
-            .map(|ws| ws.local_files.save_state())
+    /// The saved state of the local pane `id` (files or git) while a remote workspace shows its
+    /// own in its place, so a session keeps the local project.
+    pub fn local_state(&self, id: robotou_core::PaneId) -> Option<Value> {
+        let ws = self.workspace.as_ref()?;
+        ws.local_panes
+            .iter()
+            .find(|(pane, _)| *pane == id)
+            .map(|(_, pane)| pane.save_state())
     }
 
     fn cache_base(&self) -> Option<PathBuf> {
@@ -374,16 +376,27 @@ impl App {
         std::fs::create_dir_all(&cache_root)
             .map_err(|e| format!("cannot create {}: {e}", cache_root.display()))?;
         let files = (self.remote.open_files)(destination, root)?;
-        let pane = robotou_files::FilesPane::with_backend(&cache_root, files.clone());
+        let tree = robotou_files::FilesPane::with_backend(&cache_root, files.clone());
+        let git_host = Arc::new(robotou_remote::git::SshGit::new(
+            Arc::clone(&self.remote.transport),
+            destination,
+            &cache_root,
+            root,
+        ));
+        let git = robotou_git::GitPane::with_host(&cache_root, git_host);
         let previous = match self.remote.workspace.take() {
-            // Switching between remote workspaces keeps the local pane put aside first.
-            Some(ws) => ws.local_files,
-            None => self
-                .panes
-                .remove(&self.docks.files)
-                .ok_or("there is no files panel")?,
+            // Switching between remote workspaces keeps the local panes put aside first.
+            Some(ws) => {
+                self.close_remote_terminal(ws.terminal.clone());
+                ws.local_panes
+            }
+            None => [self.docks.files, self.docks.git]
+                .into_iter()
+                .filter_map(|id| self.panes.remove(&id).map(|pane| (id, pane)))
+                .collect(),
         };
-        self.panes.insert(self.docks.files, Box::new(pane));
+        self.panes.insert(self.docks.files, Box::new(tree));
+        self.panes.insert(self.docks.git, Box::new(git));
         let (copies, problem) = Copies::load(&cache_root);
         let kept = copies.not_on_host();
         self.remote.workspace = Some(RemoteWorkspace {
@@ -392,7 +405,7 @@ impl App {
             terminal: None,
             root: root.to_string(),
             files,
-            local_files: previous,
+            local_panes: previous,
             copies,
         });
         let message = if kept > 0 {
@@ -458,7 +471,9 @@ impl App {
         match self.remote.workspace.take() {
             Some(ws) => {
                 self.close_remote_terminal(ws.terminal.clone());
-                self.panes.insert(self.docks.files, ws.local_files);
+                for (id, pane) in ws.local_panes {
+                    self.panes.insert(id, pane);
+                }
                 let kept = ws.copies.not_on_host();
                 let mut message = format!("remote workspace {}:{} closed", ws.destination, ws.root);
                 if kept > 0 {
@@ -476,7 +491,7 @@ impl App {
     /// terminals start and what the agent works on.
     pub(crate) fn local_root(&self) -> PathBuf {
         self.remote
-            .local_files_state()
+            .local_state(self.docks.files)
             .and_then(|state| state.get("root").and_then(Value::as_str).map(PathBuf::from))
             .unwrap_or_else(|| self.files_root())
     }
@@ -557,7 +572,7 @@ mod tests {
             terminal: None,
             root: root.into(),
             files: Arc::new(NoFiles),
-            local_files: Box::new(robotou_files::FilesPane::new(&cache)),
+            local_panes: Vec::new(),
             copies: Copies::load(&cache).0,
         }
     }
