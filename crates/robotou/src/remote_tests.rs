@@ -756,3 +756,47 @@ fn the_hint_line_names_the_mode_and_shows_its_keys() {
     press(&mut app, KeyCode::Esc);
     assert!(hint_line(&mut app).0.starts_with(" WORK "), "back to work");
 }
+
+#[test]
+fn remote_terminal_opens_on_the_host_and_closes_with_the_workspace() {
+    new_host("terminal");
+    let mut app = remote_workspace_app(&scratch("local-t"), &scratch("cache-t"));
+    let terminal = app.docks.terminal;
+    app.execute("remote.terminal", Vec::new()).unwrap();
+    assert!(
+        app.panes[&terminal]
+            .recent_output_in("dev (remote)", 1)
+            .is_some(),
+        "no remote terminal session"
+    );
+    assert_eq!(
+        app.focus,
+        crate::app::Focus::Dock(crate::app::DockKind::Terminal),
+        "the terminal panel is shown"
+    );
+    // Asking again switches to it rather than opening a second one.
+    app.execute("remote.terminal", Vec::new()).unwrap();
+    app.execute("remote.close", Vec::new()).unwrap();
+    assert!(app.panes[&terminal]
+        .recent_output_in("dev (remote)", 1)
+        .is_none());
+}
+
+#[test]
+fn remote_terminal_needs_a_remote_workspace() {
+    let (mut app, _) = app_with(probe_ok());
+    app.execute("remote.terminal", Vec::new()).unwrap();
+    assert!(status_line(&mut app).contains("open a remote workspace first"));
+}
+
+#[test]
+fn with_a_full_screen_program_the_hint_line_says_esc_goes_to_it() {
+    let (mut app, _) = app_with(probe_ok());
+    app.execute("panel.toggle_terminal", Vec::new()).unwrap();
+    assert!(hint_line(&mut app).0.contains("Esc menu"));
+    // The program switches to the alternate screen, as vim, htop and tmux do.
+    app.execute("term.run", vec!["\x1b[?1049h".into()]).unwrap();
+    let (line, _) = hint_line(&mut app);
+    assert!(line.starts_with(" WORK  Esc goes to the program"), "{line}");
+    assert!(line.contains("Alt+F12 terminal panel"), "{line}");
+}

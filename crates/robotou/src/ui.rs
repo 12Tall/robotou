@@ -252,7 +252,22 @@ fn render_hint(frame: &mut Frame, area: Rect, app: &App) {
             .keymap
             .chord_for("palette.open")
             .unwrap_or_else(|| "Ctrl+Shift+A".to_string());
-        text.push_str(&format!(" Esc menu · Esc / commands · {chord} actions"));
+        let program_has_esc = app
+            .panes
+            .get(&app.focused_id())
+            .is_some_and(|p| p.wants_esc());
+        if program_has_esc {
+            // A full-screen program (vim, htop, tmux) gets Esc; robotou's shortcuts still work.
+            let leave = app
+                .keymap
+                .chord_for("panel.toggle_terminal")
+                .unwrap_or_else(|| "Alt+F12".to_string());
+            text.push_str(&format!(
+                " Esc goes to the program · {chord} actions · {leave} terminal panel"
+            ));
+        } else {
+            text.push_str(&format!(" Esc menu · Esc / commands · {chord} actions"));
+        }
         if let Some(pane) = app.panes.get(&app.focused_id()) {
             for (key, label) in pane.hints() {
                 text.push_str(&format!(" · {key} {label}"));

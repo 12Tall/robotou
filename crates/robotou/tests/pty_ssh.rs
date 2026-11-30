@@ -177,3 +177,164 @@ fn edit_and_save_a_remote_file_from_the_ui() {
     );
     assert!(succeeded, "robotou exited with an error:\n{screen}");
 }
+
+/// The local `ssh` clients of the remote terminal for `session`: the command lines that start
+/// with `ssh` and ask for a terminal. On a loopback host the tmux processes on the host side run
+/// here too; they start with `tmux` or a shell, so they are not counted.
+fn terminal_clients(session: &str) -> Vec<u32> {
+    let out = std::process::Command::new("pgrep")
+        .args(["-f", &format!("^ssh .*-tt .*{session}")])
+        .output()
+        .expect("run pgrep");
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.trim().parse().ok())
+        .collect()
+}
+
+/// The M7.3 gate through the real UI: a command started in the remote terminal keeps running
+/// while the connection is lost, and the terminal reattaches to the same tmux session by itself,
+/// without a second session, pane or client. The connection is lost by killing the local `ssh`
+/// client, as a dropped network would end it. The host root is
+/// `~/robotou-remote-test/m7-3-gate` and the tmux session `robotou-m73gate`, both made and
+/// removed here.
+#[test]
+#[ignore = "needs ROBOTOU_TEST_SSH_HOST and a real host with tmux"]
+fn a_remote_command_survives_a_lost_connection_and_the_terminal_reattaches() {
+    let host =
+        std::env::var("ROBOTOU_TEST_SSH_HOST").expect("set ROBOTOU_TEST_SSH_HOST to run this test");
+    let session = "robotou-m73gate";
+    let home_on_host = on_host(&host, "printf %s \"$HOME\"");
+    let root = format!("{home_on_host}/robotou-remote-test/m7-3-gate");
+    on_host(
+        &host,
+        &format!("tmux kill-session -t {session} 2>/dev/null; rm -rf '{root}'; mkdir -p '{root}'"),
+    );
+    let ticks = |host: &str| -> u64 {
+        on_host(host, &format!("cat '{root}/ticks' 2>/dev/null || echo 0"))
+            .trim()
+            .parse()
+            .unwrap_or(0)
+    };
+
+    let project = scratch_dir("ssh-m73-project");
+    let home = scratch_dir("ssh-m73-home");
+    fs::write(project.join("local.txt"), "").unwrap();
+    fs::create_dir_all(home.join("config")).unwrap();
+    fs::write(
+        home.join("config").join("config.toml"),
+        format!(
+            "[[remote.hosts]]\nid = \"m73gate\"\ndestination = \"{host}\"\nroot = \"{root}\"\n"
+        ),
+    )
+    .unwrap();
+    let name = format!("pty-ssh-m73-{}", std::process::id());
+    let command = |app: &mut App, line: &str| {
+        app.send(b"\x1b");
+        app.send(b"/");
+        app.send(line.as_bytes());
+        app.send(b"\r");
+    };
+
+    let mut app = App::start(&project, &home, &name, true);
+    app.wait_for("local.txt");
+    command(&mut app, "remote open m73gate");
+    app.wait_for("m7-3-gate");
+    command(&mut app, "remote terminal");
+    app.wait_for("m73gate (remote)");
+    // The shell in tmux starts in the workspace root.
+    app.wait_for("m7-3-gate$");
+    app.send(b"i=0; while :; do i=$((i+1)); echo $i > ticks; echo tick-$i; sleep 0.3; done\r");
+    app.wait_for("tick-3");
+    let clients_before = terminal_clients(session);
+
+    // Lose the connection.
+    for pid in &clients_before {
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
+            .status();
+    }
+    app.wait_for("connection lost");
+    let at_loss = ticks(&host);
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    let while_away = ticks(&host);
+
+    // The terminal reattaches by itself and shows the same loop still counting.
+    let after = ticks(&host) + 3;
+    app.wait_for(&format!("tick-{after}"));
+    let clients_after = terminal_clients(session);
+    let sessions = on_host(
+        &host,
+        &format!("tmux list-sessions -F '#S' | grep -cx {session}"),
+    );
+    let panes = on_host(&host, &format!("tmux list-panes -t {session} | wc -l"));
+    let (a, b) = (ticks(&host), {
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        ticks(&host)
+    });
+
+    // In tmux, Esc belongs to the program, and the hint line says so; Alt+F12 leaves the
+    // terminal panel. Stop the loop, go back to local; tmux keeps the session on the host.
+    app.wait_for("Esc goes to the program");
+    app.send(b"\x03");
+    app.send(b"\x1b[24;3~");
+    app.wait_gone("Esc goes to the program");
+    command(&mut app, "remote close");
+    app.wait_for("local.txt");
+    let kept = on_host(
+        &host,
+        &format!("tmux has-session -t {session} && echo kept || echo gone"),
+    );
+    app.send(b"\x1bq");
+    let succeeded = app.wait_exit();
+    let screen = app.contents();
+    drop(app);
+    let clients_at_end = terminal_clients(session);
+    on_host(
+        &host,
+        &format!("tmux kill-session -t {session} 2>/dev/null; rm -rf '{root}'"),
+    );
+    let _ = fs::remove_dir_all(&project);
+    let _ = fs::remove_dir_all(&home);
+
+    eprintln!(
+        "ticks: at loss {at_loss}, 1.5 s later {while_away}; after reattach {a} -> {b} in 1.5 s; \
+         clients {clients_before:?} -> {clients_after:?}"
+    );
+    assert_eq!(clients_before.len(), 1, "one ssh client for the terminal");
+    assert!(
+        while_away > at_loss,
+        "the command kept running while disconnected"
+    );
+    assert_eq!(
+        clients_after.len(),
+        1,
+        "one client after reattaching, not two"
+    );
+    assert_ne!(
+        clients_after, clients_before,
+        "a new client, since the old one was killed"
+    );
+    assert_eq!(
+        sessions.trim(),
+        "1",
+        "the same tmux session, not a second one"
+    );
+    assert_eq!(
+        panes.trim(),
+        "1",
+        "one pane: the command was not started twice"
+    );
+    // One loop counts about 5 in 1.5 s; two would count about 10.
+    assert!((3..=7).contains(&(b - a)), "one loop running: {a} -> {b}");
+    assert_eq!(
+        kept.trim(),
+        "kept",
+        "closing the workspace leaves tmux running on the host"
+    );
+    assert!(
+        clients_at_end.is_empty(),
+        "no ssh client left after quitting"
+    );
+    assert!(succeeded, "robotou exited with an error:\n{screen}");
+}

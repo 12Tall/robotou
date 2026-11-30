@@ -44,6 +44,10 @@ struct PendingOpen {
 /// The remote workspace that is open.
 pub struct RemoteWorkspace {
     pub destination: String,
+    /// The profile id, or the destination: names the cache and the tmux session.
+    pub key: String,
+    /// The terminal sub-tab opened by `/remote terminal`, if any.
+    pub terminal: Option<String>,
     /// The root on the host.
     pub root: String,
     files: Arc<dyn RemoteFiles>,
@@ -179,6 +183,40 @@ impl Default for RemoteState {
     fn default() -> RemoteState {
         RemoteState::new()
     }
+}
+
+/// The terminal pane command that opens `ws`'s remote terminal, and its arguments
+/// (`[sub-tab name, program, args…]`): tmux's `new-session -A` when the host has tmux, so the
+/// same command reattaches; a login shell otherwise.
+fn terminal_command(
+    ws: &RemoteWorkspace,
+    caps: &robotou_remote::Capabilities,
+    ssh: &robotou_remote::OpenSsh,
+) -> (&'static str, Vec<String>) {
+    use robotou_remote::quote::{sh_command, sh_quote};
+    let name = format!("{} (remote)", ws.key);
+    let tmux_session = format!("robotou-{}", safe_name(&ws.key));
+    let (command, remote_command) = match &caps.tmux {
+        Some(_) => (
+            "term.open_relaunch",
+            sh_command(&[
+                "tmux",
+                "new-session",
+                "-A",
+                "-s",
+                &tmux_session,
+                "-c",
+                &ws.root,
+            ]),
+        ),
+        None => (
+            "term.open_command",
+            format!("cd {} && exec \"${{SHELL:-sh}}\" -l", sh_quote(&ws.root)),
+        ),
+    };
+    let mut args = vec![name, ssh.options.program.to_string_lossy().into_owned()];
+    args.extend(ssh.terminal_args(&ws.destination, &remote_command));
+    (command, args)
 }
 
 /// A cache directory name for `key`: letters, digits, `-`, `_` and `.` kept, others `_`.
@@ -350,6 +388,8 @@ impl App {
         let kept = copies.not_on_host();
         self.remote.workspace = Some(RemoteWorkspace {
             destination: destination.to_string(),
+            key: key.to_string(),
+            terminal: None,
             root: root.to_string(),
             files,
             local_files: previous,
@@ -364,10 +404,60 @@ impl App {
         Ok(())
     }
 
+    /// `/remote terminal`: a terminal on the host in the workspace's root. With tmux there it is
+    /// the tmux session `robotou-<profile>`, made or reattached (`new-session -A`): what runs in it
+    /// keeps running when the connection drops, and the terminal reattaches by itself once the
+    /// host is back. Without tmux it is a plain login shell, which ends with the connection.
+    pub(crate) fn remote_terminal(&mut self) {
+        let Some(ws) = self.remote.workspace.as_ref() else {
+            self.notify("open a remote workspace first: /remote open");
+            return;
+        };
+        let caps = match self.remote.connection.as_ref().map(|c| c.state()) {
+            Some(ConnectionState::Connected(caps)) => caps.clone(),
+            _ => {
+                self.notify("not connected to the host; /ssh status says why");
+                return;
+            }
+        };
+        let (command, args) = terminal_command(ws, &caps, &robotou_remote::OpenSsh::default());
+        let name = args[0].clone();
+        let mut ctx = robotou_core::Ctx::new();
+        if let Some(pane) = self.panes.get_mut(&self.docks.terminal) {
+            pane.run_command(command, &args, &mut ctx);
+        }
+        self.process_requests(ctx.take_requests());
+        if let Some(ws) = self.remote.workspace.as_mut() {
+            ws.terminal = Some(name.clone());
+        }
+        if self.focus != crate::app::Focus::Dock(crate::app::DockKind::Terminal) {
+            self.toggle_dock(crate::app::DockKind::Terminal);
+        }
+        if caps.tmux.is_none() {
+            self.notify(
+                "no tmux on the host: this shell ends if the connection drops (install tmux to \
+                 keep it running)",
+            );
+        }
+    }
+
+    /// Closes the remote terminal sub-tab of `ws`, if it has one. tmux keeps the session on the
+    /// host, so `/remote terminal` reattaches to it later.
+    fn close_remote_terminal(&mut self, terminal: Option<String>) {
+        if let Some(name) = terminal {
+            let mut ctx = robotou_core::Ctx::new();
+            if let Some(pane) = self.panes.get_mut(&self.docks.terminal) {
+                pane.run_command("term.close_named", &[name], &mut ctx);
+            }
+            self.process_requests(ctx.take_requests());
+        }
+    }
+
     /// `/remote close`: back to the local files tree. The connection stays.
     pub(crate) fn remote_close(&mut self) {
         match self.remote.workspace.take() {
             Some(ws) => {
+                self.close_remote_terminal(ws.terminal.clone());
                 self.panes.insert(self.docks.files, ws.local_files);
                 let kept = ws.copies.not_on_host();
                 let mut message = format!("remote workspace {}:{} closed", ws.destination, ws.root);
@@ -424,6 +514,91 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn workspace(key: &str, root: &str) -> RemoteWorkspace {
+        struct NoFiles;
+        impl robotou_core::workspace_fs::FileSystemBackend for NoFiles {
+            fn list_dir(
+                &self,
+                _: &robotou_core::workspace_fs::RelPath,
+            ) -> std::io::Result<Vec<robotou_core::workspace_fs::DirEntry>> {
+                Ok(Vec::new())
+            }
+            fn list_files(
+                &self,
+                _: usize,
+            ) -> std::io::Result<Vec<robotou_core::workspace_fs::RelPath>> {
+                Ok(Vec::new())
+            }
+        }
+        impl RemoteFiles for NoFiles {
+            fn fetch(
+                &self,
+                _: &robotou_core::workspace_fs::RelPath,
+                _: u64,
+            ) -> std::io::Result<robotou_remote::Fetched> {
+                Err(std::io::Error::other("none"))
+            }
+            fn store(
+                &self,
+                _: &robotou_core::workspace_fs::RelPath,
+                _: &[u8],
+                _: robotou_remote::Base,
+            ) -> Result<robotou_remote::Version, robotou_remote::StoreError> {
+                Err(robotou_remote::StoreError::Failed(std::io::Error::other(
+                    "none",
+                )))
+            }
+        }
+        let cache = std::env::temp_dir().join("robotou-terminal-command-test");
+        RemoteWorkspace {
+            destination: "deb@dev".into(),
+            key: key.into(),
+            terminal: None,
+            root: root.into(),
+            files: Arc::new(NoFiles),
+            local_files: Box::new(robotou_files::FilesPane::new(&cache)),
+            copies: Copies::load(&cache).0,
+        }
+    }
+
+    #[test]
+    fn the_remote_terminal_is_a_reattachable_tmux_session_in_the_root() {
+        let ws = workspace("dev", "/home/deb/my project");
+        let caps = robotou_remote::Capabilities {
+            tmux: Some("tmux 3.5a".into()),
+            ..Default::default()
+        };
+        let (command, args) = terminal_command(&ws, &caps, &robotou_remote::OpenSsh::default());
+        assert_eq!(command, "term.open_relaunch");
+        assert_eq!(args[0], "dev (remote)");
+        assert_eq!(args[1], "ssh");
+        assert!(args.contains(&"-tt".to_string()) && args.contains(&"BatchMode=yes".to_string()));
+        assert_eq!(
+            args[args.len() - 3..],
+            [
+                "--",
+                "deb@dev",
+                "tmux new-session -A -s robotou-dev -c '/home/deb/my project'"
+            ]
+        );
+    }
+
+    #[test]
+    fn without_tmux_the_remote_terminal_is_a_login_shell_that_is_not_relaunched() {
+        let ws = workspace("deb@dev", "/srv/app");
+        let caps = robotou_remote::Capabilities::default();
+        let (command, args) = terminal_command(&ws, &caps, &robotou_remote::OpenSsh::default());
+        assert_eq!(
+            command, "term.open_command",
+            "a new shell would not be the same session"
+        );
+        assert_eq!(args[0], "deb@dev (remote)");
+        assert_eq!(
+            args.last().unwrap(),
+            "cd /srv/app && exec \"${SHELL:-sh}\" -l"
+        );
+    }
 
     #[test]
     fn cache_directories_stay_inside_the_base() {

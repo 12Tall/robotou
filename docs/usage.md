@@ -20,7 +20,7 @@ The bottom line names the current mode and lists its keys:
 
 | Mode | When | Keys shown |
 | --- | --- | --- |
-| `WORK` | Keys go to the focused pane: typing edits, the pane's shortcuts apply | Esc menu, commands, actions, then the pane's own keys |
+| `WORK` | Keys go to the focused pane: typing edits, the pane's shortcuts apply | Esc menu, commands, actions, then the pane's own keys; with a full-screen program in the terminal (vim, htop, tmux) Esc goes to it, and the line says so |
 | `MENU` | The Esc menu is open | a letter runs an entry, Esc goes back to work |
 | `COMMAND` | The `/` command line is open | Enter run, Tab complete, ↑↓ history, Esc cancel |
 | `ACTIONS` | The command palette is open | Enter run, ↑↓ choose, type to filter, Ctrl+U clear, Esc close |
@@ -107,7 +107,8 @@ enabled = false
 ## Remote hosts (in progress)
 
 Remote workspaces are being built (M7). You can connect to a host, browse a project on it, and
-edit and save its files; terminals and tasks on it come next. Hosts are configured in
+edit and save its files, and use a terminal on it that survives a lost connection; tasks, git and
+the agent on it come next. Hosts are configured in
 `config.toml`; how to reach them (address, port, user, keys, jump hosts) stays in `~/.ssh/config`,
 which `ssh` reads itself:
 
@@ -127,6 +128,7 @@ accept key or agent login without a prompt. Host key checking is never turned of
 | Open a host's project as the workspace (pick a host) | `/remote open` |
 | Open a profile's root, or a host's home directory | `/remote open <profile id or alias>` |
 | Back to the local project (the connection stays) | `/remote close` |
+| A terminal on the host, in the workspace's root | `/remote terminal` |
 | Send files whose save did not reach the host | `/remote push` |
 | After a conflict: replace the host's file with yours | `/remote overwrite` |
 | After a conflict: take the host's file instead of yours | `/remote revert` |
@@ -165,7 +167,17 @@ half written, and it keeps its permissions. The status line says `saved to the h
 While a remote workspace is open:
 
 - sessions keep the local project, so the next start opens it as before;
-- the terminal and new panes start in the local project, and git shows the local repository;
+- `/remote terminal` opens a sub-tab `<profile> (remote)` in the terminal panel. With tmux on the
+  host it is the tmux session `robotou-<profile>`: what runs in it keeps running if the connection
+  drops, the sub-tab shows `(reconnecting in Ns)` and reattaches by itself (1 s, doubling to 30 s),
+  and `/remote terminal` later, even after quitting robotou, reattaches to it. Typing `exit` in it
+  ends it for good. Without tmux it is a plain login shell, which ends with the connection.
+  `/remote close` closes the sub-tab and leaves the tmux session running on the host (end it with
+  `exit` or `tmux kill-session -t robotou-<profile>`);
+- tmux takes Esc, like any full-screen program; robotou's shortcuts still work, and the hint line
+  says so: Alt+F12 leaves the terminal panel, Ctrl+Shift+A opens the actions;
+- other terminal sessions and new panes start in the local project, and git shows the local
+  repository;
 - the agent's tools are refused, since they work on local files;
 - `/ssh disconnect`, or connecting to another host, closes the remote workspace.
 

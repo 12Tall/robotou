@@ -249,3 +249,47 @@ go-to-file through a remote backend.
         save is unsent, survives a restart through the journal, is not fetched over, and push sends
         it); an editor test for remote copies, save reports and reload.
 - [ ] Open files stay visible and edits intact during network outages.
+
+## M7.3 — Persistent terminal and weak-network recovery
+
+**Gate: met** (2026-11-30) by the opt-in PTY test
+`a_remote_command_survives_a_lost_connection_and_the_terminal_reattaches` on the loopback host
+(root `~/robotou-remote-test/m7-3-gate`, tmux session `robotou-m73gate`, both made and removed by
+the test). A counting loop started in the remote terminal kept counting while the local `ssh`
+client was killed (4 → 9 in 1.5 s). The sub-tab said `connection lost` and reattached by itself to
+the same session, still counting at one loop's rate (14 → 20 in 1.5 s). There was one `ssh`
+client before and exactly one new one after, one tmux session with one pane, and no client left
+after quitting. Closing the workspace left the tmux session on the host.
+
+- [x] Remote terminal backend on the existing PTY and renderer. `/remote terminal` runs
+      `ssh -tt <host> -- tmux new-session -A -s robotou-<profile> -c <root>` in a terminal
+      sub-tab `<profile> (remote)`. It uses the same non-interactive options as other runs,
+      with no agent forwarding. Without tmux it runs a login shell in the root that isn't
+      relaunched, with a notice.
+- [x] Stable tmux session ids (`robotou-<profile>`); create or attach in one step (`-A`), so
+      reopening the terminal, even after a restart, reattaches. Detach on `/remote close`,
+      `/ssh disconnect` or another host (tmux keeps running); terminate with `exit`.
+      **Deviation:** no session metadata is persisted; the id derives from the profile, which
+      is what makes the reattach work after a restart.
+- [x] Automatic reattachment: a relaunchable session (`robotou_term::relaunch`) runs its command
+      again only after its process has ended, so there is never a second client or reconnect.
+      It does so only when the connection was lost (`ssh` exit 255 or a signal), after 1 s
+      doubling to 30 s, with the wait reset once a run lasts 5 s. Any other exit ends it for
+      good. The sub-tab shows `(reconnecting in Ns)` or `(ended)`, and the screen gets a note.
+      Input typed while it is down is dropped (offline input suspension). Resizing goes to the
+      current client; tmux redraws on attach. Relaunchable sessions aren't saved in sessions.
+- [ ] Connection dock, network events and recovery logs; connection generations for terminals
+      (the terminal's own process is its generation for now).
+- [ ] Tests of long interruptions, VPN changes and reopening the IDE on a real network fault
+      (the gate simulates a lost connection by killing the client).
+- [x] Found in the gate run: tmux runs on the alternate screen, so Esc went to tmux and the hint
+      line's `Esc menu` was wrong. The hint line now says `Esc goes to the program · … Alt+F12
+      terminal panel` while a full-screen program has the terminal.
+- [x] Tests: `relaunch` unit tests (growing and capped wait, signal counts as lost, a real exit
+      and run-once sessions not relaunched); pane tests with real processes (a command that exits
+      255 twice is started again one at a time, three starts in total, then stays up; not saved;
+      opening it again switches to it; a session that exits 0 isn't restarted). App tests cover
+      the tmux command line (quoting of a root with a space), the shell without tmux, opening
+      and closing with the workspace, and the full-screen hint. `ssh` gets `terminal_args`
+      (`-tt`, BatchMode, no agent forwarding).
+
