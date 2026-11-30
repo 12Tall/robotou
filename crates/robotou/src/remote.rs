@@ -225,6 +225,28 @@ fn terminal_command(
     (command, args)
 }
 
+/// Starts a workspace's language servers on the host: `ssh <host> -- cd <root> && exec
+/// "$SHELL" -lc '<server>'` (the login shell, so the user's PATH finds the server), with every
+/// message's paths mapped between the cache and the host.
+fn remote_lsp_spawner(destination: &str, root: &str, cache_root: &Path) -> robotou_lsp::Spawner {
+    let ssh = robotou_remote::OpenSsh::default();
+    let destination = destination.to_string();
+    let root = root.to_string();
+    let map = robotou_lsp::UriMap::new(cache_root, &root).map(Arc::new);
+    Box::new(move |id, argv, cwd, events| {
+        use robotou_remote::quote::{sh_command, sh_quote};
+        let words: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let command = format!(
+            "cd {} && exec \"${{SHELL:-sh}}\" -lc {}",
+            sh_quote(&root),
+            sh_quote(&sh_command(&words))
+        );
+        let mut full = vec![ssh.options.program.to_string_lossy().into_owned()];
+        full.extend(ssh.args(&destination, &command));
+        robotou_lsp::Client::spawn_mapped(id, &full, cwd, events, map.clone())
+    })
+}
+
 /// A cache directory name for `key`: letters, digits, `-`, `_` and `.` kept, others `_`.
 fn safe_name(key: &str) -> String {
     let name: String = key
@@ -401,6 +423,11 @@ impl App {
         };
         self.panes.insert(self.docks.files, Box::new(tree));
         self.panes.insert(self.docks.git, Box::new(git));
+        // Language servers for the workspace's files run on the host, behind ssh.
+        self.lsp.set_remote(
+            cache_root.clone(),
+            remote_lsp_spawner(destination, root, &cache_root),
+        );
         let (copies, problem) = Copies::load(&cache_root);
         let kept = copies.not_on_host();
         self.remote.workspace = Some(RemoteWorkspace {
@@ -516,6 +543,7 @@ impl App {
         match self.remote.workspace.take() {
             Some(ws) => {
                 self.close_remote_terminal(ws.terminal.clone());
+                self.lsp.clear_remote();
                 for (id, pane) in ws.local_panes {
                     self.panes.insert(id, pane);
                 }
@@ -559,6 +587,10 @@ impl App {
                     if unsent {
                         self.remote_push();
                         dirty = true;
+                    }
+                    // Servers behind the lost connection are gone; start them again.
+                    if self.remote.workspace.is_some() {
+                        self.lsp.restart_remote();
                     }
                 }
                 _ => {}

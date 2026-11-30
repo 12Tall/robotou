@@ -169,8 +169,13 @@ half written, and it keeps its permissions. The status line says `saved to the h
 - Not handled yet: saving through a symbolic link on the host is refused, and a replaced file
   gets your user as owner. SFTP cannot check and replace in one step, so a change on the host in
   the few milliseconds between the last check and the rename can still be overwritten.
-- Copies of remote files are not reopened from a session and are not sent to local language
-  servers.
+- Copies of remote files are not reopened from a session.
+- **Language servers run on the host:** for a remote workspace robotou starts the configured
+  server (e.g. `rust-analyzer`) with `ssh <host> -- cd <root> && exec "$SHELL" -lc <server>`, so
+  it must be on your login PATH there. File paths in its messages are mapped between the cache and
+  the host, so diagnostics, hover, completion and going to a definition work; a definition in a
+  file not opened yet is fetched first. After an outage the servers are started again. A rename
+  that would change files not fetched yet is not applied (open them first).
 
 While a remote workspace is open:
 

@@ -93,6 +93,20 @@ impl App {
         if files.is_empty() {
             return;
         }
+        // Edits to remote files need their copies here; never apply only part of a rename.
+        let missing: Vec<String> = files
+            .iter()
+            .filter(|path| self.remote_copy_ready(path) == Some(false))
+            .map(|path| path.display().to_string())
+            .collect();
+        if !missing.is_empty() {
+            self.notify(format!(
+                "not applied: it changes files not fetched from the host yet ({}); open them \
+                 first and try again",
+                missing.join(", ")
+            ));
+            return;
+        }
         if let Some(target) = self.origin_editor() {
             for path in &files {
                 let open = self
@@ -243,6 +257,10 @@ impl App {
     }
 
     fn open_place(&mut self, path: &Path, pos: LspPos) {
+        // A file of a remote workspace may have to be fetched first.
+        if self.open_remote_at(path, pos.line, pos.col) {
+            return;
+        }
         let args = vec![
             path.to_string_lossy().into_owned(),
             pos.line.to_string(),

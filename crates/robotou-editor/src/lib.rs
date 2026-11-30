@@ -1185,8 +1185,8 @@ mod tests {
         ));
         assert!(pane.buffers[pane.active].remote_copy);
         assert!(
-            pane.buffers[pane.active].lsp_next().is_none(),
-            "not for local servers"
+            pane.buffers[pane.active].lsp_next().is_some(),
+            "sent to the language server (on the host)"
         );
 
         pane.run_command("editor.insert_text", &["// ".into()], &mut ctx);

@@ -61,6 +61,11 @@ struct JournalFile {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Purpose {
     Open,
+    /// Open, then put the cursor here (a language server's jump).
+    OpenAt {
+        line: u32,
+        col: u32,
+    },
     /// Take the host's file, replacing the copy (`/remote revert`).
     Revert,
     /// An agent tool call that needs the file first; it is run again once the copy is here (or
@@ -269,6 +274,54 @@ impl App {
     fn show_remote_copy(&mut self, path: &Path) {
         let arg = path.to_string_lossy().into_owned();
         self.show_in_editor("editor.open_remote_copy", vec![arg]);
+    }
+
+    fn show_remote_copy_at(&mut self, path: &Path, line: u32, col: u32) {
+        self.show_remote_copy(path);
+        let arg = path.to_string_lossy().into_owned();
+        self.show_in_editor(
+            "editor.open_at",
+            vec![arg, line.to_string(), col.to_string()],
+        );
+    }
+
+    /// For a path in the remote workspace: whether a copy is here to work on (open in the
+    /// editor, or recorded and on disk, or made here and not on the host yet). `None` for any
+    /// other path.
+    pub(crate) fn remote_copy_ready(&self, path: &Path) -> Option<bool> {
+        let ws = self.remote.workspace.as_ref()?;
+        let rel = ws.copies.rel(path)?;
+        if self
+            .panes
+            .values()
+            .any(|p| p.open_file_text(path).is_some())
+        {
+            return Some(true);
+        }
+        Some(
+            ws.copies
+                .entries
+                .get(rel.as_str())
+                .is_some_and(|e| e.new_file || path.is_file()),
+        )
+    }
+
+    /// Opens a remote file at a position (a language server's jump), fetching it first when it
+    /// is not here. Returns false for paths outside the remote workspace.
+    pub(crate) fn open_remote_at(&mut self, path: &Path, line: u32, col: u32) -> bool {
+        match self.remote_copy_ready(path) {
+            None => false,
+            Some(true) => {
+                self.show_remote_copy_at(path, line, col);
+                true
+            }
+            Some(false) => {
+                if let Some(rel) = self.copies().and_then(|c| c.rel(path)) {
+                    self.start_fetch(path, rel, Purpose::OpenAt { line, col });
+                }
+                true
+            }
+        }
     }
 
     pub(crate) fn start_fetch(&mut self, path: &Path, rel: RelPath, purpose: Purpose) {
@@ -560,6 +613,7 @@ impl App {
         };
         match purpose {
             Purpose::Open => self.show_remote_copy(path),
+            Purpose::OpenAt { line, col } => self.show_remote_copy_at(path, line, col),
             Purpose::Revert => {
                 let arg = path.to_string_lossy().into_owned();
                 let editors: Vec<_> = self

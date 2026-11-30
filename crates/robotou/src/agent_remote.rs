@@ -94,21 +94,8 @@ impl App {
 
     /// Whether the cache has a copy of `local` to work on: open in the editor, or recorded in the
     /// journal (and on disk, unless the agent made it and the host has none yet).
-    fn has_remote_copy(&self, local: &Path, rel: &RelPath) -> bool {
-        if self
-            .panes
-            .values()
-            .any(|p| p.open_file_text(local).is_some())
-        {
-            return true;
-        }
-        let Some(ws) = self.remote.workspace.as_ref() else {
-            return false;
-        };
-        ws.copies
-            .entries
-            .get(rel.as_str())
-            .is_some_and(|e| e.new_file || local.is_file())
+    fn has_remote_copy(&self, local: &Path) -> bool {
+        self.remote_copy_ready(local).unwrap_or(false)
     }
 
     /// Runs an agent tool on the remote workspace. Returns false for tools that are not about
@@ -155,7 +142,7 @@ impl App {
             self.open_file(local);
             return self.answer_agent(chat_id, call_id, true, format!("opening {path}"));
         }
-        if !self.has_remote_copy(&local, &rel) {
+        if !self.has_remote_copy(&local) {
             // Fetch first; the call runs again once the copy is here.
             let purpose = Purpose::Agent {
                 chat_id,
@@ -404,8 +391,8 @@ impl App {
     pub(crate) fn remote_preview_note(&self, input: &Value) -> Option<String> {
         self.remote.workspace.as_ref()?;
         let path = str_arg(input, "path").ok()?;
-        let (rel, local) = self.remote_target(path, true).ok()?;
-        (!self.has_remote_copy(&local, &rel)).then(|| {
+        let (_, local) = self.remote_target(path, true).ok()?;
+        (!self.has_remote_copy(&local)).then(|| {
             "(not read from the host yet: its text is fetched when you approve, and the change \
              is checked against it before it is saved there)"
                 .to_string()

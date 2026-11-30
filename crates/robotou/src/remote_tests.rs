@@ -1296,3 +1296,136 @@ fn remote_diff_shows_the_hosts_text_against_yours() {
         "// mine\nfn main() {}\n"
     );
 }
+
+/// Remote LSP on a real host (M7.5): rust-analyzer runs on the host behind ssh, and its paths
+/// are mapped to the cache. Going to a definition in a file never opened lands on that file's
+/// cached copy, fetched from the host. Needs `ROBOTOU_TEST_SSH_HOST` with rust-analyzer on the
+/// login PATH; the project is `~/robotou-remote-test/m7-5-lsp`, made and removed here.
+#[test]
+#[ignore = "needs ROBOTOU_TEST_SSH_HOST and rust-analyzer on the host"]
+fn remote_language_server_on_a_real_host() {
+    let host = std::env::var("ROBOTOU_TEST_SSH_HOST").expect("set ROBOTOU_TEST_SSH_HOST");
+    let home = on_host(&host, "printf %s \"$HOME\"");
+    let root = format!("{home}/robotou-remote-test/m7-5-lsp");
+    on_host(
+        &host,
+        &format!(
+            "rm -rf '{root}' && mkdir -p '{home}/robotou-remote-test' && \
+             \"$HOME/.cargo/bin/cargo\" new -q --lib --vcs none '{root}' && \
+             printf 'mod other;\\npub fn first() -> u32 {{\\n    other::second()\\n}}\\n' > '{root}/src/lib.rs' && \
+             printf 'pub fn second() -> u32 {{\\n    2\\n}}\\n' > '{root}/src/other.rs'"
+        ),
+    );
+    let local = scratch("lsp-local");
+    let mut app = App::new_with_root(&local);
+    app.lsp = robotou_lsp::LspManager::new(robotou_lsp::LspConfig::defaults(), local.clone());
+    app.remote.transport = Arc::new(robotou_remote::OpenSsh::default());
+    app.remote.open_files = crate::remote::open_over_ssh;
+    app.remote.cache_base = Some(scratch("lsp-cache"));
+    app.remote.hosts = robotou_remote::hosts::profiles_from_toml(&format!(
+        "[[remote.hosts]]\nid = 'lsp'\ndestination = '{host}'\nroot = '{root}'\n"
+    ))
+    .unwrap();
+    app.execute("remote.open", vec!["lsp".into()]).unwrap();
+    wait_until(&mut app, "the workspace never opened", |app| {
+        app.tick();
+        app.remote.workspace.is_some()
+    });
+    let cache_root = app.files_root();
+    let lib = cache_root.join("src").join("lib.rs");
+    let other = cache_root.join("src").join("other.rs");
+    app.open_file(lib.clone());
+    editor_text(&mut app, &lib);
+    assert!(!other.exists(), "other.rs is not fetched yet");
+
+    // Ask for the definition of `second` (line 3, column 12) until rust-analyzer has indexed.
+    let start = Instant::now();
+    let arg = lib.to_string_lossy().into_owned();
+    while !app
+        .panes
+        .values()
+        .any(|p| p.open_file_text(&other).is_some())
+    {
+        assert!(
+            start.elapsed() < Duration::from_secs(180),
+            "never went to the definition; servers: {:?}; status: {}",
+            app.lsp.status(),
+            status_line(&mut app)
+        );
+        app.show_in_editor("editor.open_at", vec![arg.clone(), "2".into(), "12".into()]);
+        app.execute("lsp.goto_definition", Vec::new()).unwrap();
+        for _ in 0..100 {
+            app.tick();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    let servers = app.lsp.status();
+    let other_text = editor_text(&mut app, &other);
+
+    app.execute("remote.close", Vec::new()).unwrap();
+    let after_close = app.lsp.status();
+    drop(app);
+    on_host(&host, &format!("rm -rf '{root}'"));
+
+    assert!(other_text.contains("pub fn second()"), "{other_text}");
+    assert!(
+        servers.iter().any(|s| s.root == cache_root),
+        "the server is the workspace's: {servers:?}"
+    );
+    assert!(
+        after_close.iter().all(|s| s.root != cache_root),
+        "closing the workspace stops it: {after_close:?}"
+    );
+}
+
+#[test]
+fn a_language_server_jump_into_a_file_not_fetched_fetches_it_and_lands_there() {
+    let host = new_host("jump");
+    let mut app = remote_workspace_app(&scratch("local-j"), &scratch("cache-j"));
+    let target = app.files_root().join("src").join("main.rs");
+    assert!(!target.exists());
+    app.jump_to(target.clone(), robotou_core::LspPos::new(0, 3));
+    assert_eq!(editor_text(&mut app, &target), "fn main() {}\n");
+    assert_eq!(host.fetches.lock().unwrap().as_slice(), ["src/main.rs"]);
+    wait_until(
+        &mut app,
+        "the cursor never moved to the definition",
+        |app| {
+            app.location_pane()
+                .and_then(|id| app.panes[&id].location())
+                .is_some_and(|(path, pos)| path == target && pos == robotou_core::LspPos::new(0, 3))
+        },
+    );
+    // Saved sessions leave it out: it is a remote copy.
+    let session = serde_json::to_string(&app.capture()).unwrap();
+    assert!(!session.contains("main.rs"), "{session}");
+}
+
+#[test]
+fn a_rename_touching_files_not_fetched_is_not_applied_at_all() {
+    new_host("rename");
+    let mut app = remote_workspace_app(&scratch("local-r"), &scratch("cache-r"));
+    let opened = app.files_root().join("README.md");
+    app.open_file(opened.clone());
+    editor_text(&mut app, &opened);
+    let not_here = app.files_root().join("src").join("main.rs");
+    let edit = |path: &std::path::Path| {
+        (
+            path.to_path_buf(),
+            vec![robotou_core::TextEditC {
+                range: robotou_core::LspRange::new(
+                    robotou_core::LspPos::new(0, 0),
+                    robotou_core::LspPos::new(0, 0),
+                ),
+                text: "renamed ".into(),
+            }],
+        )
+    };
+    app.apply_workspace_edit(vec![edit(&opened), edit(&not_here)]);
+    assert!(status_line(&mut app).contains("not applied"));
+    assert_eq!(
+        editor_text(&mut app, &opened),
+        "remote readme\n",
+        "no partial edit"
+    );
+}

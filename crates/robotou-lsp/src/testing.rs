@@ -140,6 +140,32 @@ pub fn fake_spawner(opts: FakeOpts, log: Sender<Value>, spawns: Arc<AtomicUsize>
     )
 }
 
+/// [`fake_spawner`] for a server that sees the project under other paths: its messages go
+/// through `map`, as a server on a remote host's do.
+pub fn fake_spawner_mapped(
+    opts: FakeOpts,
+    log: Sender<Value>,
+    spawns: Arc<AtomicUsize>,
+    map: Arc<crate::remote::UriMap>,
+) -> Spawner {
+    Box::new(
+        move |id: ClientId, _argv: &[String], _cwd: &Path, events: Sender<(ClientId, Incoming)>| {
+            spawns.fetch_add(1, Ordering::SeqCst);
+            let ((client_r, client_w), (server_r, server_w)) = pipe_pair();
+            let opts = opts.clone();
+            let log = log.clone();
+            thread::spawn(move || fake_server(opts, server_r, server_w, log));
+            Ok(Client::from_io_mapped(
+                id,
+                client_r,
+                client_w,
+                events,
+                Some(map.clone()),
+            ))
+        },
+    )
+}
+
 /// A manager over the fake server, with the messages the server receives and the number of
 /// servers started.
 pub struct Fake {
