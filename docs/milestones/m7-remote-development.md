@@ -295,8 +295,28 @@ after quitting. Closing the workspace left the tmux session on the host.
 
 ## M7.4 — Remote Git, tasks and AI Agent (MVP)
 
-In progress. Gate: connect → open project → edit → save → git diff → build/test → agent
-edit/test → disconnect/reconnect, all verified on the host, with local workflows still passing.
+**Gate: met** (2026-11-30), with one stated limit: the agent's *model* was not part of the run.
+No model provider is set up on the development machine (no Ollama, no API keys), so the agent's
+tool calls were made directly, as a model asks for them. Everything they do was real. Checking
+a real provider end to end is the backlog item "verify configured Agent providers".
+
+The opt-in test `remote_tests::mvp_gate_on_a_real_host` ran in the app with the real `ssh`,
+SFTP, git, tmux and cargo on the loopback host. The project was a fresh `cargo new --lib` in a
+git repository at `~/robotou-remote-test/m7-4-mvp`, made and removed by the test. In order:
+1. Connect and open the project.
+2. Edit `src/lib.rs` in the editor and save: the host's file had the edit.
+3. `git_diff` and `git_status` came from the host (`+// edited in robotou`, ` M src/lib.rs`
+   on `master`).
+4. `/run cargo test` in the remote terminal (tmux): exit 0, `test result: ok`.
+5. The agent edited `src/lib.rs`: the answer said `saved on the host`. The agent's
+   `run_command cargo test` gave exit 0 and `test result: ok`, and `search_text` found the
+   edit on the host.
+6. `/ssh disconnect` closed the workspace. `/remote open` reopened it with the agent's change,
+   and a further save reached the host.
+7. `/remote close`: editing and saving a local file worked, and nothing local went to the host.
+
+The five real-host PTY tests passed in the same run (M7.1–M7.3 gates, remote git, `/run`), and
+the workspace suite and the terminal smoke tests passed locally.
 
 Carried here: detecting a dropped connection while connected, for file access and the control
 connection (the terminal already notices through its own process).
@@ -345,5 +365,5 @@ connection (the terminal already notices through its own process).
       unread file is fetched, applied and saved; a change on the host blocks the agent's next
       edit and the host keeps its text; a new file is created; listing; diagnostics; a path out
       of the project refused; the preview note before and after reading); grep output format.
-- [ ] MVP gate run.
+- [x] MVP gate run (above).
 
