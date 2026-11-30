@@ -186,3 +186,42 @@ fn a_successful_login_that_arrives_after_disconnect_is_dropped() {
     settle(&mut conn);
     assert_eq!(hostname(&conn), "robotou-alpha");
 }
+
+#[test]
+#[ignore = "needs ci/sshd/start.sh"]
+fn sftp_over_ssh_writes_and_reads_a_file_on_the_right_host() {
+    let ssh = ssh();
+    let mut alpha = robotou_remote::Sftp::spawn(ssh.sftp_command("alpha").unwrap()).unwrap();
+    let mut beta = robotou_remote::Sftp::spawn(ssh.sftp_command("beta").unwrap()).unwrap();
+    let home = alpha.client().realpath(".").unwrap();
+    let path = format!("{home}/robotou-sftp-test.txt");
+    alpha
+        .client()
+        .write_file(&path, b"written on alpha\n", 0o644, false)
+        .unwrap();
+    assert_eq!(
+        alpha.client().read_file(&path, 1024).unwrap(),
+        b"written on alpha\n"
+    );
+    // beta is another machine: the file is not there. (Removed before asserting, so a failure
+    // leaves nothing behind.)
+    let on_beta = beta.client().stat(&path);
+    alpha.client().remove(&path).unwrap();
+    assert!(on_beta.unwrap_err().is_not_found());
+}
+
+#[test]
+#[ignore = "needs ci/sshd/start.sh"]
+fn sftp_to_a_host_with_another_hosts_key_is_refused() {
+    let command = ssh().sftp_command("alpha-claiming-beta").unwrap();
+    let Err(err) = robotou_remote::Sftp::spawn(command) else {
+        panic!("sftp started on a host with the wrong key");
+    };
+    assert!(
+        matches!(
+            err,
+            robotou_remote::SftpError::Ssh(SshError::HostKeyChanged(_))
+        ),
+        "{err:?}"
+    );
+}
