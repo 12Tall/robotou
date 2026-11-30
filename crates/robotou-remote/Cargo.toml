@@ -1,0 +1,9 @@
+[package]
+name = "robotou-remote"
+version.workspace = true
+edition.workspace = true
+description = "Remote workspaces for robotou over the system OpenSSH client: connection, capability probe and remote commands"
+publish = false
+
+[dependencies]
+thiserror.workspace = true
