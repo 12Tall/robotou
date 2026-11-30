@@ -10,6 +10,7 @@ name = "robotou"
 path = "src/main.rs"
 
 [dependencies]
+serde.workspace = true
 robotou-agent = { path = "../robotou-agent" }
 robotou-browser = { path = "../robotou-browser" }
 robotou-core = { path = "../robotou-core" }

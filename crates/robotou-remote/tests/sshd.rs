@@ -273,3 +273,42 @@ fn the_remote_backend_lists_a_project_on_the_host_over_ssh() {
     assert_eq!(names, [(".gitignore".into(), false), ("src".into(), true)]);
     assert_eq!(files, [".gitignore", "src/main.rs"]);
 }
+
+#[test]
+#[ignore = "needs ci/sshd/start.sh"]
+fn saving_over_ssh_replaces_the_file_and_refuses_a_change_on_the_host() {
+    use robotou_core::workspace_fs::RelPath;
+    use robotou_remote::{Base, RemoteFiles, StoreError};
+
+    let ssh = ssh();
+    let mut sftp = robotou_remote::Sftp::spawn(ssh.sftp_command("alpha").unwrap()).unwrap();
+    let c = sftp.client();
+    let root = format!("{}/robotou-store-test", c.realpath(".").unwrap());
+    let _ = c.mkdir(&root, 0o755);
+    let file = format!("{root}/notes.txt");
+    c.write_file(&file, b"first\n", 0o644, false).unwrap();
+
+    let backend = robotou_remote::RemoteBackend::over_ssh(ssh, "alpha", &root).unwrap();
+    let rel = RelPath::parse("notes.txt").unwrap();
+    let fetched = backend.fetch(&rel, 1024).unwrap();
+    let saved = backend.store(&rel, b"second\n", Base::Version(fetched.version));
+    let after_save = c.read_file(&file, 1024).unwrap();
+    // Someone else writes the file; a save from the old version is refused.
+    c.write_file(&file, b"theirs\n", 0o644, false).unwrap();
+    let refused = backend.store(&rel, b"mine\n", Base::Version(fetched.version));
+    let after_refusal = c.read_file(&file, 1024).unwrap();
+    let names: Vec<String> = c
+        .read_dir(&root)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+
+    c.remove(&file).unwrap();
+    c.rmdir(&root).unwrap();
+    assert!(saved.is_ok(), "{:?}", saved.err().map(|e| e.to_string()));
+    assert_eq!(after_save, b"second\n");
+    assert!(matches!(refused, Err(StoreError::Conflict(_))));
+    assert_eq!(after_refusal, b"theirs\n");
+    assert_eq!(names, ["notes.txt"], "no temporary file is left behind");
+}

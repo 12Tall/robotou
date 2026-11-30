@@ -1932,6 +1932,7 @@ dependencies = [
  "robotou-remote",
  "robotou-sql",
  "robotou-term",
+ "serde",
  "serde_json",
  "tempfile",
  "toml",

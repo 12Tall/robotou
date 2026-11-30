@@ -212,7 +212,7 @@ impl App {
     }
 
     /// The editor a jump starts from: the focused editor, else the code tab's editor.
-    fn location_pane(&self) -> Option<PaneId> {
+    pub(crate) fn location_pane(&self) -> Option<PaneId> {
         let focused = self.focused_id();
         if self
             .panes

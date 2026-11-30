@@ -24,6 +24,7 @@ const FXP_CLOSE: u8 = 4;
 const FXP_READ: u8 = 5;
 const FXP_WRITE: u8 = 6;
 const FXP_LSTAT: u8 = 7;
+const FXP_SETSTAT: u8 = 9;
 const FXP_OPENDIR: u8 = 11;
 const FXP_READDIR: u8 = 12;
 const FXP_REMOVE: u8 = 13;
@@ -545,6 +546,15 @@ impl<R: Read, W: Write> SftpClient<R, W> {
             ..Attrs::default()
         };
         self.expect_ok(FXP_MKDIR, |p| p.str(path).attrs(&attrs))
+    }
+
+    /// Sets the mode bits of `path` (e.g. `0o644`), which the server's umask does not touch.
+    pub fn set_permissions(&mut self, path: &str, permissions: u32) -> Result<(), SftpError> {
+        let attrs = Attrs {
+            permissions: Some(permissions & 0o7777),
+            ..Attrs::default()
+        };
+        self.expect_ok(FXP_SETSTAT, |p| p.str(path).attrs(&attrs))
     }
 
     /// Removes the empty directory `path`.

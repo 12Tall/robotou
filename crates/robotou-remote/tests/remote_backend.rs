@@ -11,7 +11,7 @@ use std::path::Path;
 use std::process::Command;
 
 use robotou_core::workspace_fs::{FileSystemBackend, LocalBackend, RelPath};
-use robotou_remote::{RemoteBackend, RemoteFiles, Sftp};
+use robotou_remote::{Base, RemoteBackend, RemoteFiles, Sftp, StoreError};
 
 fn sftp_server() -> std::ffi::OsString {
     std::env::var_os("ROBOTOU_TEST_SFTP_SERVER")
@@ -185,8 +185,8 @@ fn fetch_reads_a_file_with_its_version_and_refuses_others() {
         .fetch(&RelPath::parse("src/main.rs").unwrap(), 1024)
         .unwrap();
     assert_eq!(got.data, b"fn main() {}\n");
-    assert_eq!(got.size, Some(13));
-    assert!(got.mtime.is_some());
+    assert_eq!(got.version.size, 13);
+    assert!(got.version.mtime.is_some());
     let err = remote
         .fetch(&RelPath::parse("src").unwrap(), 1024)
         .unwrap_err();
@@ -199,4 +199,141 @@ fn fetch_reads_a_file_with_its_version_and_refuses_others() {
         .fetch(&RelPath::parse("nope").unwrap(), 4)
         .unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+}
+
+fn rel(path: &str) -> RelPath {
+    RelPath::parse(path).unwrap()
+}
+
+/// Files in `dir` whose names look like a save's temporary copy.
+fn leftovers(dir: &Path) -> Vec<String> {
+    fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains(".robotou-") && n.ends_with(".tmp"))
+        .collect()
+}
+
+#[test]
+#[ignore = "needs ROBOTOU_TEST_SFTP_SERVER"]
+fn store_replaces_the_file_it_was_fetched_from_and_keeps_its_mode() {
+    let tmp = project();
+    let file = tmp.path().join("src/main.rs");
+    fs::write(&file, "old\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o750)).unwrap();
+    }
+    let remote = remote(tmp.path());
+    let fetched = remote.fetch(&rel("src/main.rs"), 1024).unwrap();
+    let saved = remote
+        .store(
+            &rel("src/main.rs"),
+            b"new\n",
+            Base::Version(fetched.version),
+        )
+        .unwrap();
+    assert_eq!(fs::read(&file).unwrap(), b"new\n");
+    assert_eq!(saved.size, 4);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o750
+        );
+    }
+    // The new version is the base of the next save.
+    remote
+        .store(&rel("src/main.rs"), b"newer\n", Base::Version(saved))
+        .unwrap();
+    assert_eq!(fs::read(&file).unwrap(), b"newer\n");
+    assert!(leftovers(&tmp.path().join("src")).is_empty());
+}
+
+#[test]
+#[ignore = "needs ROBOTOU_TEST_SFTP_SERVER"]
+fn store_refuses_when_the_host_changed_and_leaves_it_alone() {
+    let tmp = project();
+    let file = tmp.path().join("README.md");
+    fs::write(&file, "one\n").unwrap();
+    let remote = remote(tmp.path());
+    let fetched = remote.fetch(&rel("README.md"), 1024).unwrap();
+
+    // Same size, written within the same second: only the contents tell.
+    fs::write(&file, "two\n").unwrap();
+    let err = remote
+        .store(&rel("README.md"), b"mine\n", Base::Version(fetched.version))
+        .unwrap_err();
+    assert!(matches!(err, StoreError::Conflict(_)), "{err}");
+    assert_eq!(
+        fs::read(&file).unwrap(),
+        b"two\n",
+        "the host's change is kept"
+    );
+
+    // Deleted on the host.
+    fs::remove_file(&file).unwrap();
+    let err = remote
+        .store(&rel("README.md"), b"mine\n", Base::Version(fetched.version))
+        .unwrap_err();
+    assert!(
+        matches!(err, StoreError::Conflict(ref why) if why.contains("deleted")),
+        "{err}"
+    );
+    assert!(!file.exists());
+
+    // A save that already reached the host (its answer lost) succeeds when tried again.
+    fs::write(&file, "mine\n").unwrap();
+    remote
+        .store(&rel("README.md"), b"mine\n", Base::Version(fetched.version))
+        .unwrap();
+    fs::remove_file(&file).unwrap();
+
+    // Overwriting on purpose works.
+    remote
+        .store(&rel("README.md"), b"mine\n", Base::Any)
+        .unwrap();
+    assert_eq!(fs::read(&file).unwrap(), b"mine\n");
+    assert!(leftovers(tmp.path()).is_empty());
+}
+
+#[test]
+#[ignore = "needs ROBOTOU_TEST_SFTP_SERVER"]
+fn store_creates_a_new_file_but_never_over_an_existing_one() {
+    let tmp = project();
+    let remote = remote(tmp.path());
+    remote
+        .store(&rel("src/new.rs"), b"fresh\n", Base::New)
+        .unwrap();
+    assert_eq!(fs::read(tmp.path().join("src/new.rs")).unwrap(), b"fresh\n");
+    let err = remote
+        .store(&rel("src/new.rs"), b"again\n", Base::New)
+        .unwrap_err();
+    assert!(matches!(err, StoreError::Conflict(_)), "{err}");
+    assert_eq!(fs::read(tmp.path().join("src/new.rs")).unwrap(), b"fresh\n");
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "needs ROBOTOU_TEST_SFTP_SERVER"]
+fn store_refuses_a_symlink_and_a_missing_directory() {
+    let tmp = project();
+    fs::write(tmp.path().join("target.txt"), "t\n").unwrap();
+    std::os::unix::fs::symlink("target.txt", tmp.path().join("link.txt")).unwrap();
+    let remote = remote(tmp.path());
+    let err = remote.store(&rel("link.txt"), b"x", Base::Any).unwrap_err();
+    assert!(
+        matches!(err, StoreError::Failed(ref e) if e.to_string().contains("symbolic link")),
+        "{err}"
+    );
+    assert_eq!(fs::read(tmp.path().join("target.txt")).unwrap(), b"t\n");
+    assert!(tmp.path().join("link.txt").is_symlink());
+
+    let err = remote
+        .store(&rel("no/such/dir.txt"), b"x", Base::New)
+        .unwrap_err();
+    assert!(matches!(err, StoreError::Failed(_)), "{err}");
 }

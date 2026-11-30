@@ -11,6 +11,7 @@ mod mouse;
 mod panes;
 mod persist;
 mod remote;
+mod remote_files;
 mod run;
 mod term_setup;
 mod ui;

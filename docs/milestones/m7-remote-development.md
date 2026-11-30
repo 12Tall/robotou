@@ -146,7 +146,17 @@ connection states and detecting a dropped connection (M7.3, the long-lived termi
 
 ## M7.2 — Remote filesystem and editing
 
-In progress. Gate: open a real remote project without downloading the full repository, edit and
+**Gate: met** (2026-11-30) by the opt-in PTY test `edit_and_save_a_remote_file_from_the_ui` on the
+loopback host (root `~/robotou-remote-test/m7-2-gate`, made and removed by the test). It opened
+the project as a remote workspace without downloading it and opened a file from go-to-file over
+SFTP. It edited and saved, and the host had the new text. A change made on the host stopped the
+next save, and the host's text was kept. `/remote revert` took the host's text. A save into a
+directory made read-only failed, the host's file stayed unchanged and the text was kept
+(`1 not on host`). `/remote push` then sent it once the directory was writable.
+
+Outstanding, carried to later milestones: remote content search; keeping edits during outages is
+covered by the local copy and journal, but reconnecting the file session after a long outage is
+retried only on the next request (M7.3 brings the long-lived connection). Gate: open a real remote project without downloading the full repository, edit and
 save a file, and verify the change on the server; no data loss on failed saves. Remote files are
 edited through a local cache (ADR 0001, revision 2026-11-30).
 
@@ -190,7 +200,7 @@ go-to-file through a remote backend.
         `/ssh disconnect`, or connecting to another host, closes the workspace.
   - [x] Opening a file fetches it on a worker into `<data>/remote/<profile>/<root>/…` (written
         next to its name, then renamed into place; 16 MiB limit) and opens the copy
-        **read-only** (`editor.open_read_only`); its size and mtime are kept for the save check.
+        **read-only** (`editor.open_read_only`), until saving arrived (below, PR #26: now editable).
         Read-only buffers are left out of sessions and, as before, are not sent to language
         servers. The status line counts files being opened.
   - [x] While a remote workspace is open, the session saves the local files tree (so the next
@@ -207,5 +217,35 @@ go-to-file through a remote backend.
         unchanged, and closed back to the local project.
 - [ ] Remote POSIX paths independent of the client OS; symlinks, permissions, encoding, large files.
 - [ ] Remote search (go-to-file lists files; content search comes later).
-- [ ] Local cache, unsaved-buffer journal and conflict-aware save.
+- [x] Local cache, unsaved-buffer journal and conflict-aware save.
+  - [x] `RemoteFiles::store(path, data, base)`: `base` is the version the copy was fetched from
+        (size, mtime and an FNV-1a hash of the contents), `New` or `Any`. The host's file is
+        checked against it (same size and time are not enough: the contents are compared too),
+        the data is written to a temporary file in the same directory with the original's mode,
+        checked once more, and renamed over the file with `posix-rename`. A server without
+        `posix-rename` is refused rather than risk losing the file. Symlinks and non-regular files
+        are refused. A retry that finds its own text already there succeeds, so a save whose answer
+        was lost is not a conflict. On any failure the temporary file is removed and the host's
+        file is as it was.
+  - [x] In the app: remote copies open editable (`editor.open_remote_copy`: not reopened from
+        sessions, not sent to local language servers). The editor reports saves
+        (`Request::FileSaved`), and the app uploads on a worker, a second save during an upload
+        following it. Each copy is on host, unsent or in conflict, kept in a journal next to the
+        cache (`<root>.robotou-journal.json`, written atomically) so it survives closing and
+        quitting; a kept copy is never fetched over, nor is a copy open in the editor.
+        `/remote push`, `/remote overwrite` and `/remote revert` (`editor.reload_path`, refused
+        with unsaved changes) resolve them.
+  - [x] Status line: remote file states come first (`1 not on host · saving 1…`), then the
+        message, then the connection. The real-host gate run showed the old order cut
+        `saved to the host` off on a 100-column terminal.
+  - Known limits, documented in usage: the check-then-rename race (milliseconds, no
+    compare-and-swap in SFTP v3); a replaced file gets the saving user as owner; hard links to it
+    are broken; saving through symlinks is refused.
+  - [x] Tests: 4 `store` tests against the real `sftp-server` (replace and keep mode; conflict by
+        contents in the same second, by deletion, `Any`, idempotent retry; new files; symlink and
+        missing directory refused, no temporary files left); 1 over ssh to the alpha container;
+        4 app tests with a fake host (save reaches the host, second save, no re-fetch of an open
+        copy; conflict keeps both, saving again does not overwrite, revert; overwrite; a failed
+        save is unsent, survives a restart through the journal, is not fetched over, and push sends
+        it); an editor test for remote copies, save reports and reload.
 - [ ] Open files stay visible and edits intact during network outages.

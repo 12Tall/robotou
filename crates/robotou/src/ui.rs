@@ -206,17 +206,23 @@ fn render_status(frame: &mut Frame, area: Rect, app: &App) {
         text.push_str(" · ");
         text.push_str(&status);
     }
-    // The connection shows whatever has focus; a transient message about it is not doubled.
-    let remote = app.remote.status(std::time::Instant::now());
-    if let Some(remote) = &remote {
+    // Remote files not on the host come first, then a transient message, then the connection,
+    // which shows whatever has focus and is long: otherwise a narrow terminal would cut off
+    // "saved to the host" and the like. A message that only repeats the connection is not doubled.
+    if let Some(files) = app.remote.files_status() {
         text.push_str(" · ");
-        text.push_str(remote);
+        text.push_str(&files);
     }
+    let remote = app.remote.status(std::time::Instant::now());
     if let Some((message, _)) = &app.status {
         if remote.as_deref() != Some(message.as_str()) {
             text.push_str(" · ");
             text.push_str(message);
         }
+    }
+    if let Some(remote) = &remote {
+        text.push_str(" · ");
+        text.push_str(remote);
     }
     let style = Style::default().fg(Color::Black).bg(Color::Gray);
     frame.render_widget(Paragraph::new(text).style(style), area);

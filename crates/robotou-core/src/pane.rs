@@ -149,6 +149,8 @@ pub enum Request {
     Notify(String),
     /// Open a file in the editor.
     OpenFile(PathBuf),
+    /// The editor wrote this file to disk at the user's request.
+    FileSaved(PathBuf),
     /// Open a read-only text buffer in the editor, e.g. a diff.
     OpenScratch {
         /// Title shown in the sub-tab, e.g. `diff: src/main.rs`.
@@ -212,6 +214,11 @@ impl Ctx {
     /// Requests that a file is opened.
     pub fn open_file(&mut self, path: impl Into<PathBuf>) {
         self.requests.push(Request::OpenFile(path.into()));
+    }
+
+    /// Reports that the file at `path` was saved.
+    pub fn file_saved(&mut self, path: impl Into<PathBuf>) {
+        self.requests.push(Request::FileSaved(path.into()));
     }
 
     /// Requests that a read-only scratch buffer is opened in the editor.

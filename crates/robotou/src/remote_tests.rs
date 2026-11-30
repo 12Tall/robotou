@@ -2,7 +2,6 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -285,10 +284,13 @@ fn switching_hosts_mid_login_shows_only_the_new_host() {
     );
 }
 
-/// A host's files kept in a local directory: what `RemoteBackend` gives, without SFTP.
+/// A host's files kept in a local directory: what `RemoteBackend` gives, without SFTP. Every
+/// file's time is 7, so only size and contents tell versions apart.
 struct DirFiles {
     root: PathBuf,
     fetches: Mutex<Vec<String>>,
+    /// While set, saving fails as if the host were unreachable.
+    offline: AtomicBool,
 }
 
 impl robotou_core::workspace_fs::FileSystemBackend for DirFiles {
@@ -314,30 +316,58 @@ impl robotou_remote::RemoteFiles for DirFiles {
         let data = std::fs::read(path.to_local(&self.root))?;
         assert!(data.len() as u64 <= limit);
         Ok(robotou_remote::Fetched {
-            size: Some(data.len() as u64),
-            mtime: Some(7),
+            version: robotou_remote::Version::of(&data, Some(7)),
             data,
         })
     }
+
+    fn store(
+        &self,
+        path: &robotou_core::workspace_fs::RelPath,
+        data: &[u8],
+        base: robotou_remote::Base,
+    ) -> Result<robotou_remote::Version, robotou_remote::StoreError> {
+        use robotou_remote::{Base, StoreError, Version};
+        if self.offline.load(Ordering::SeqCst) {
+            return Err(StoreError::Failed(std::io::Error::other(
+                "host unreachable: Connection timed out",
+            )));
+        }
+        let file = path.to_local(&self.root);
+        let current = std::fs::read(&file).ok();
+        let fine = match (base, &current) {
+            (Base::Any, _) | (Base::New, None) => true,
+            (Base::Version(v), Some(now)) => Version::of(now, Some(7)) == v,
+            _ => false,
+        };
+        if !fine && current.as_deref() != Some(data) {
+            return Err(StoreError::Conflict(
+                "it changed on the host since it was opened".into(),
+            ));
+        }
+        std::fs::write(&file, data).map_err(StoreError::Failed)?;
+        Ok(Version::of(data, Some(7)))
+    }
 }
 
-/// The "host" every test workspace reads, set once per test binary.
-static HOST_FILES: OnceLock<Arc<DirFiles>> = OnceLock::new();
+std::thread_local! {
+    /// The host the next workspace opened on this thread reads.
+    static HOST: std::cell::RefCell<Option<Arc<DirFiles>>> = const { std::cell::RefCell::new(None) };
+}
 
-fn host_files() -> Arc<DirFiles> {
-    HOST_FILES
-        .get_or_init(|| {
-            let root =
-                std::env::temp_dir().join(format!("robotou-remote-host-{}", std::process::id()));
-            std::fs::create_dir_all(root.join("src")).unwrap();
-            std::fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
-            std::fs::write(root.join("README.md"), "remote readme\n").unwrap();
-            Arc::new(DirFiles {
-                root,
-                fetches: Mutex::new(Vec::new()),
-            })
-        })
-        .clone()
+/// A fresh host with `src/main.rs` and `README.md`, used by this thread's next workspace.
+fn new_host(name: &str) -> Arc<DirFiles> {
+    let root = scratch(&format!("host-{name}"));
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(root.join("README.md"), "remote readme\n").unwrap();
+    let host = Arc::new(DirFiles {
+        root,
+        fetches: Mutex::new(Vec::new()),
+        offline: AtomicBool::new(false),
+    });
+    HOST.with(|h| *h.borrow_mut() = Some(host.clone()));
+    host
 }
 
 fn open_host_files(
@@ -345,7 +375,10 @@ fn open_host_files(
     root: &str,
 ) -> Result<Arc<dyn robotou_remote::RemoteFiles>, String> {
     assert_eq!(root, "/home/deb/p", "the profile's root is opened");
-    Ok(host_files())
+    let host = HOST
+        .with(|h| h.borrow().clone())
+        .expect("call new_host first");
+    Ok(host)
 }
 
 /// An app connected to the profile `dev` with its root open as the workspace, the local
@@ -379,8 +412,46 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
+/// The text the editor shows for `path`, once it is open.
+fn editor_text(app: &mut App, path: &std::path::Path) -> String {
+    wait_until(app, "the file never opened", |app| {
+        app.panes.values().any(|p| p.open_file_text(path).is_some())
+    });
+    app.panes
+        .values()
+        .find_map(|p| p.open_file_text(path))
+        .unwrap()
+}
+
+/// Opens `src/main.rs` of the workspace, types `text` at its start and saves.
+fn edit_and_save(app: &mut App, text: &str) -> PathBuf {
+    let copy = app.files_root().join("src").join("main.rs");
+    app.open_file(copy.clone());
+    editor_text(app, &copy);
+    app.execute("editor.insert_text", vec![text.into()])
+        .unwrap();
+    app.execute("editor.save", Vec::new()).unwrap();
+    copy
+}
+
+/// Ticks until no file is being fetched or saved.
+fn settle_files(app: &mut App) {
+    wait_until(app, "files kept being fetched or saved", |app| {
+        app.remote
+            .workspace
+            .as_ref()
+            .is_none_or(|ws| ws.copies.busy() == (0, 0))
+    });
+}
+
+fn state_of(app: &App, rel: &str) -> Option<crate::remote_files::CopyState> {
+    let ws = app.remote.workspace.as_ref()?;
+    ws.copies.entries.get(rel).map(|e| e.state.clone())
+}
+
 #[test]
 fn remote_open_shows_the_hosts_tree_and_close_brings_back_the_local_one() {
+    new_host("tree");
     let local = scratch("local-a");
     std::fs::write(local.join("local.txt"), "").unwrap();
     let cache = scratch("cache-a");
@@ -406,46 +477,161 @@ fn remote_open_shows_the_hosts_tree_and_close_brings_back_the_local_one() {
 }
 
 #[test]
-fn opening_a_remote_file_fetches_it_and_opens_the_copy_read_only() {
-    let local = scratch("local-b");
-    let cache = scratch("cache-b");
-    let mut app = remote_workspace_app(&local, &cache);
-    let copy = app.files_root().join("src").join("main.rs");
-    app.open_file(copy.clone());
-    wait_until(&mut app, "the file never opened", |app| {
-        app.panes
-            .values()
-            .any(|p| p.open_file_text(&copy).is_some())
-    });
-    assert_eq!(std::fs::read_to_string(&copy).unwrap(), "fn main() {}\n");
-    assert!(host_files()
-        .fetches
-        .lock()
-        .unwrap()
-        .contains(&"src/main.rs".to_string()));
-    let ws = app.remote.workspace.as_ref().unwrap();
+fn saving_a_remote_file_writes_it_on_the_host() {
+    let host = new_host("save");
+    let mut app = remote_workspace_app(&scratch("local-b"), &scratch("cache-b"));
+    let copy = edit_and_save(&mut app, "// edited\n");
+    settle_files(&mut app);
     assert_eq!(
-        ws.versions[&copy].mtime,
-        Some(7),
-        "the version is kept for saving"
+        std::fs::read_to_string(host.root.join("src/main.rs")).unwrap(),
+        "// edited\nfn main() {}\n"
     );
+    assert_eq!(
+        state_of(&app, "src/main.rs"),
+        Some(crate::remote_files::CopyState::OnHost)
+    );
+    assert!(status_line(&mut app).contains("saved to the host: src/main.rs"));
+    assert_eq!(host.fetches.lock().unwrap().len(), 1);
 
-    // The copy is read-only: typing changes nothing.
-    app.execute("editor.insert_text", vec!["oops".into()])
+    // A second save is checked against the version the first one wrote, so it goes through.
+    app.execute("editor.insert_text", vec!["// again\n".into()])
         .unwrap();
-    let text = app
-        .panes
-        .values()
-        .find_map(|p| p.open_file_text(&copy))
-        .unwrap();
-    assert_eq!(text, "fn main() {}\n");
-    // And a session does not reopen it as a local file.
+    app.execute("editor.save", Vec::new()).unwrap();
+    settle_files(&mut app);
+    assert!(std::fs::read_to_string(host.root.join("src/main.rs"))
+        .unwrap()
+        .starts_with("// edited\n// again\n"));
+    // Opening it again switches to the open copy rather than fetching over it.
+    app.open_file(copy);
+    assert_eq!(host.fetches.lock().unwrap().len(), 1);
+    // A session does not reopen the copy as a local file.
     let session = serde_json::to_string(&app.capture()).unwrap();
     assert!(!session.contains("main.rs"), "{session}");
 }
 
 #[test]
+fn a_change_on_the_host_is_a_conflict_and_nothing_is_overwritten() {
+    let host = new_host("conflict");
+    let mut app = remote_workspace_app(&scratch("local-f"), &scratch("cache-f"));
+    let copy = app.files_root().join("src").join("main.rs");
+    app.open_file(copy.clone());
+    editor_text(&mut app, &copy);
+    std::fs::write(host.root.join("src/main.rs"), "fn theirs() {}\n").unwrap();
+    app.execute("editor.insert_text", vec!["// mine\n".into()])
+        .unwrap();
+    app.execute("editor.save", Vec::new()).unwrap();
+    settle_files(&mut app);
+
+    assert_eq!(
+        std::fs::read_to_string(host.root.join("src/main.rs")).unwrap(),
+        "fn theirs() {}\n",
+        "the host's change is kept"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&copy).unwrap(),
+        "// mine\nfn main() {}\n",
+        "and so is mine"
+    );
+    assert!(matches!(
+        state_of(&app, "src/main.rs"),
+        Some(crate::remote_files::CopyState::Conflict { .. })
+    ));
+    let line = status_line(&mut app);
+    assert!(
+        line.contains("NOT saved to the host") || line.contains("1 not on host"),
+        "{line}"
+    );
+
+    // Saving again does not try to overwrite; revert takes the host's file.
+    app.execute("editor.save", Vec::new()).unwrap();
+    settle_files(&mut app);
+    assert_eq!(
+        std::fs::read_to_string(host.root.join("src/main.rs")).unwrap(),
+        "fn theirs() {}\n"
+    );
+    app.execute("remote.revert", Vec::new()).unwrap();
+    settle_files(&mut app);
+    assert_eq!(editor_text(&mut app, &copy), "fn theirs() {}\n");
+    assert_eq!(
+        state_of(&app, "src/main.rs"),
+        Some(crate::remote_files::CopyState::OnHost)
+    );
+}
+
+#[test]
+fn overwrite_replaces_the_hosts_file_after_a_conflict() {
+    let host = new_host("overwrite");
+    let mut app = remote_workspace_app(&scratch("local-g"), &scratch("cache-g"));
+    let copy = app.files_root().join("src").join("main.rs");
+    app.open_file(copy.clone());
+    editor_text(&mut app, &copy);
+    std::fs::write(host.root.join("src/main.rs"), "fn theirs() {}\n").unwrap();
+    app.execute("editor.insert_text", vec!["// mine\n".into()])
+        .unwrap();
+    app.execute("editor.save", Vec::new()).unwrap();
+    settle_files(&mut app);
+    app.execute("remote.overwrite", Vec::new()).unwrap();
+    settle_files(&mut app);
+    assert_eq!(
+        std::fs::read_to_string(host.root.join("src/main.rs")).unwrap(),
+        "// mine\nfn main() {}\n"
+    );
+    assert_eq!(
+        state_of(&app, "src/main.rs"),
+        Some(crate::remote_files::CopyState::OnHost)
+    );
+}
+
+#[test]
+fn a_failed_save_keeps_the_text_survives_closing_and_push_sends_it() {
+    let host = new_host("offline");
+    let local = scratch("local-h");
+    let cache = scratch("cache-h");
+    let mut app = remote_workspace_app(&local, &cache);
+    host.offline.store(true, Ordering::SeqCst);
+    let copy = edit_and_save(&mut app, "// offline edit\n");
+    settle_files(&mut app);
+    assert_eq!(
+        std::fs::read_to_string(host.root.join("src/main.rs")).unwrap(),
+        "fn main() {}\n"
+    );
+    assert!(matches!(
+        state_of(&app, "src/main.rs"),
+        Some(crate::remote_files::CopyState::Unsent { .. })
+    ));
+    assert!(status_line(&mut app).contains("1 not on host"));
+
+    // Quit and start again (a new app on the same cache): the journal remembers the copy is
+    // unsent, and opening it keeps the copy instead of fetching over it.
+    app.execute("remote.close", Vec::new()).unwrap();
+    drop(app);
+    let mut app = remote_workspace_app(&local, &cache);
+    assert!(status_line(&mut app).contains("1 not on host"));
+    let fetches = host.fetches.lock().unwrap().len();
+    app.open_file(copy.clone());
+    assert!(editor_text(&mut app, &copy).starts_with("// offline edit\n"));
+    assert_eq!(
+        host.fetches.lock().unwrap().len(),
+        fetches,
+        "not fetched over"
+    );
+
+    host.offline.store(false, Ordering::SeqCst);
+    app.execute("remote.push", Vec::new()).unwrap();
+    settle_files(&mut app);
+    assert_eq!(
+        std::fs::read_to_string(host.root.join("src/main.rs")).unwrap(),
+        "// offline edit\nfn main() {}\n"
+    );
+    assert_eq!(
+        state_of(&app, "src/main.rs"),
+        Some(crate::remote_files::CopyState::OnHost)
+    );
+}
+
+#[test]
 fn go_to_file_lists_the_remote_project() {
+    new_host("goto");
     let local = scratch("local-c");
     std::fs::write(local.join("only-local.txt"), "").unwrap();
     let cache = scratch("cache-c");
@@ -472,6 +658,7 @@ fn go_to_file_lists_the_remote_project() {
 
 #[test]
 fn the_agent_is_refused_while_the_workspace_is_remote() {
+    new_host("agent");
     let local = scratch("local-d");
     std::fs::write(local.join("secret.txt"), "local").unwrap();
     let cache = scratch("cache-d");
@@ -497,6 +684,7 @@ fn the_agent_is_refused_while_the_workspace_is_remote() {
 
 #[test]
 fn disconnecting_closes_the_remote_workspace() {
+    new_host("disconnect");
     let local = scratch("local-e");
     let cache = scratch("cache-e");
     let mut app = remote_workspace_app(&local, &cache);
