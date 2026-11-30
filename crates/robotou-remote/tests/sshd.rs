@@ -312,3 +312,71 @@ fn saving_over_ssh_replaces_the_file_and_refuses_a_change_on_the_host() {
     assert_eq!(after_refusal, b"theirs\n");
     assert_eq!(names, ["notes.txt"], "no temporary file is left behind");
 }
+
+#[test]
+#[ignore = "needs ci/sshd/start.sh"]
+fn git_on_the_host_shows_status_and_diffs_stages_and_commits() {
+    use robotou_git::GitRepo;
+
+    let ssh = Arc::new(ssh());
+    let run = |command: &str| {
+        let out = ssh
+            .run(
+                "alpha",
+                command,
+                Duration::from_secs(30),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        assert_eq!(out.status, Some(0), "{command}: {}", out.stderr);
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let home = run("printf %s \"$HOME\"");
+    let root = format!("{home}/robotou-git-test");
+    run(&format!(
+        "rm -rf {root} && mkdir -p {root} && cd {root} && git init -q && \
+         git config user.name Robotou && git config user.email robotou@test.invalid && \
+         printf 'one\\n' > tracked.txt && git add tracked.txt && git commit -q -m first && \
+         printf 'two\\n' >> tracked.txt && printf 'new\\n' > 'new file.txt'"
+    ));
+
+    // The local stand-in for the root: the cache root of a remote workspace.
+    let local = std::env::temp_dir().join(format!("robotou-git-cache-{}", std::process::id()));
+    std::fs::create_dir_all(&local).unwrap();
+    let host = Arc::new(robotou_remote::git::SshGit::new(
+        ssh.clone(),
+        "alpha",
+        &local,
+        &root,
+    ));
+    let repo = GitRepo::discover_with(&local, host).expect("a repository on the host");
+    assert_eq!(repo.root, local);
+
+    let mut changes: Vec<String> = repo
+        .status()
+        .unwrap()
+        .into_iter()
+        .map(|c| c.path.to_string_lossy().into_owned())
+        .collect();
+    changes.sort();
+    let diff = repo.diff_file(&local.join("tracked.txt"), false).unwrap();
+    let untracked = repo.diff_file(&local.join("new file.txt"), false).unwrap();
+    repo.stage(&[local.join("tracked.txt"), local.join("new file.txt")])
+        .unwrap();
+    repo.commit("second: it's \"quoted\"").unwrap();
+    let log = repo.log(10).unwrap();
+    let after = repo.status().unwrap();
+    let marks_before = log.len();
+    run(&format!("rm -rf {root}"));
+    let _ = std::fs::remove_dir_all(&local);
+
+    assert_eq!(changes, ["new file.txt", "tracked.txt"]);
+    assert!(diff.contains("+two"), "{diff}");
+    assert!(
+        untracked.contains("+new"),
+        "an untracked file shows as new: {untracked}"
+    );
+    assert_eq!(marks_before, 2);
+    assert_eq!(log[0].subject, "second: it's \"quoted\"");
+    assert!(after.is_empty(), "{after:?}");
+}

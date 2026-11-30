@@ -6,7 +6,9 @@ use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::thread;
 
-use crate::repo::{git_available, Change, Commit, GitRepo, LineMark};
+use std::sync::Arc;
+
+use crate::repo::{Change, Commit, GitHost, GitRepo, LineMark, LocalGit};
 
 /// Commits loaded by a refresh.
 pub const LOG_LIMIT: usize = 500;
@@ -97,9 +99,14 @@ pub struct GitWorker {
 impl GitWorker {
     /// Starts a thread that discovers the repository containing `start` and serves jobs.
     pub fn spawn(start: PathBuf) -> GitWorker {
+        GitWorker::spawn_with(start, Arc::new(LocalGit))
+    }
+
+    /// [`GitWorker::spawn`] with git running on `host`.
+    pub fn spawn_with(start: PathBuf, host: Arc<dyn GitHost>) -> GitWorker {
         let (jobs, job_rx) = channel();
         let (result_tx, results) = channel();
-        thread::spawn(move || serve(&start, &job_rx, &result_tx));
+        thread::spawn(move || serve(&start, host, &job_rx, &result_tx));
         GitWorker { jobs, results }
     }
 
@@ -118,14 +125,19 @@ impl GitWorker {
     }
 }
 
-fn serve(start: &std::path::Path, jobs: &Receiver<GitJob>, results: &Sender<GitResult>) {
-    let repo = match GitRepo::discover(start) {
+fn serve(
+    start: &std::path::Path,
+    host: Arc<dyn GitHost>,
+    jobs: &Receiver<GitJob>,
+    results: &Sender<GitResult>,
+) {
+    let repo = match GitRepo::discover_with(start, host.clone()) {
         Some(repo) => {
             let _ = results.send(GitResult::Repo(Ok(repo.root.clone())));
             Some(repo)
         }
         None => {
-            let reason = if git_available() {
+            let reason = if host.available() {
                 "not a git repository"
             } else {
                 "git is not installed"

@@ -3,7 +3,8 @@
 //! touches the screen; the worker thread calls these methods and sends the results back.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 
@@ -57,31 +58,104 @@ pub struct LineMark {
     pub kind: MarkKind,
 }
 
-/// A repository whose root directory is known.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GitRepo {
-    /// Top-level directory of the working tree.
-    pub root: PathBuf,
+/// What a git run gave back.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GitOutput {
+    /// The exit code; `None` when git was ended by a signal.
+    pub code: Option<i32>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
 }
 
-impl GitRepo {
-    /// The repository that contains `path` (a file or a directory), or `None` when there is no
-    /// repository or no `git` program.
-    pub fn discover(path: &Path) -> Option<GitRepo> {
-        let dir = if path.is_dir() { path } else { path.parent()? };
-        let out = base_command(dir)
-            .args(["rev-parse", "--show-toplevel"])
-            .stderr(Stdio::null())
-            .output()
-            .ok()?;
-        if !out.status.success() {
+/// Where git runs: this machine ([`LocalGit`]), or a remote host whose working tree is seen here
+/// through a local cache. Directories are always given, and returned, as local paths.
+pub trait GitHost: Send + Sync {
+    /// Runs `git args` in `dir`, never prompting, without a pager or optional locks.
+    fn run(&self, dir: &Path, args: &[&str]) -> std::io::Result<GitOutput>;
+
+    /// The top-level directory of the working tree containing `dir`, if there is one.
+    fn toplevel(&self, dir: &Path) -> Option<PathBuf> {
+        let out = self.run(dir, &["rev-parse", "--show-toplevel"]).ok()?;
+        if out.code != Some(0) {
             return None;
         }
         let text = String::from_utf8_lossy(&out.stdout);
         let text = text.trim_end_matches(['\r', '\n']);
-        (!text.is_empty()).then(|| GitRepo {
-            root: PathBuf::from(text),
+        (!text.is_empty()).then(|| PathBuf::from(text))
+    }
+
+    /// The empty file for `git diff --no-index`.
+    fn null_device(&self) -> &'static str;
+
+    /// Whether a `git` program can be run at all.
+    fn available(&self) -> bool;
+}
+
+/// Git on this machine.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LocalGit;
+
+impl GitHost for LocalGit {
+    fn run(&self, dir: &Path, args: &[&str]) -> std::io::Result<GitOutput> {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .stdin(Stdio::null())
+            .output()?;
+        Ok(GitOutput {
+            code: out.status.code(),
+            stdout: out.stdout,
+            stderr: out.stderr,
         })
+    }
+
+    fn null_device(&self) -> &'static str {
+        if cfg!(windows) {
+            "NUL"
+        } else {
+            "/dev/null"
+        }
+    }
+
+    fn available(&self) -> bool {
+        git_available()
+    }
+}
+
+/// A repository whose root directory is known.
+#[derive(Clone)]
+pub struct GitRepo {
+    /// Top-level directory of the working tree.
+    pub root: PathBuf,
+    host: Arc<dyn GitHost>,
+}
+
+impl std::fmt::Debug for GitRepo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GitRepo").field("root", &self.root).finish()
+    }
+}
+
+impl PartialEq for GitRepo {
+    fn eq(&self, other: &GitRepo) -> bool {
+        self.root == other.root
+    }
+}
+
+impl GitRepo {
+    /// The repository that contains `path` (a file or a directory) on this machine, or `None`
+    /// when there is no repository or no `git` program.
+    pub fn discover(path: &Path) -> Option<GitRepo> {
+        GitRepo::discover_with(path, Arc::new(LocalGit))
+    }
+
+    /// The repository that contains the local path `path` as `host` sees it.
+    pub fn discover_with(path: &Path, host: Arc<dyn GitHost>) -> Option<GitRepo> {
+        let dir = if path.is_dir() { path } else { path.parent()? };
+        let root = host.toplevel(dir)?;
+        Some(GitRepo { root, host })
     }
 
     /// The newest `limit` commits of HEAD, newest first. An empty list for a repository with no
@@ -115,7 +189,7 @@ impl GitRepo {
         }
         args.extend(["--", rel.as_str()]);
         let text = String::from_utf8_lossy(&self.output(&args)?).into_owned();
-        if !text.is_empty() || staged || !self.root.join(&rel).is_file() {
+        if !text.is_empty() || staged {
             return Ok(text);
         }
         if self
@@ -124,7 +198,9 @@ impl GitRepo {
         {
             return Ok(text);
         }
-        let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+        // Untracked: shown as a new file. A path that is gone (deleted, or never there) has no
+        // diff, so a failure here is an empty diff rather than an error.
+        let null = self.host.null_device();
         let out = self.output_with(
             &[
                 "diff",
@@ -136,8 +212,10 @@ impl GitRepo {
                 rel.as_str(),
             ],
             &[0, 1],
-        )?;
-        Ok(String::from_utf8_lossy(&out).into_owned())
+        );
+        Ok(out
+            .map(|out| String::from_utf8_lossy(&out).into_owned())
+            .unwrap_or(text))
     }
 
     /// Message, stat and patch of one commit.
@@ -236,37 +314,23 @@ impl GitRepo {
     /// Runs `git args` and returns stdout when the exit code is one of `ok_codes`. Otherwise the
     /// error carries git's own message.
     fn output_with(&self, args: &[&str], ok_codes: &[i32]) -> Result<Vec<u8>> {
+        // The flags every call uses: no quoting of paths, no pager.
+        let mut all = vec!["-c", "core.quotepath=off", "--no-pager"];
+        all.extend_from_slice(args);
         let out = self
-            .command()
-            .args(args)
-            .output()
+            .host
+            .run(&self.root, &all)
             .with_context(|| format!("cannot run git {}", args.first().unwrap_or(&"")))?;
-        let code = out.status.code().unwrap_or(-1);
+        let code = out.code.unwrap_or(-1);
         if ok_codes.contains(&code) {
             return Ok(out.stdout);
         }
         bail!("{}", failure_text(args, &out))
     }
-
-    fn command(&self) -> Command {
-        let mut cmd = base_command(&self.root);
-        cmd.stdin(Stdio::null());
-        cmd
-    }
-}
-
-/// A `git` command with the flags every call uses: no quoting of paths, no pager, no prompts.
-fn base_command(dir: &Path) -> Command {
-    let mut cmd = Command::new("git");
-    cmd.current_dir(dir)
-        .args(["-c", "core.quotepath=off", "--no-pager"])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_OPTIONAL_LOCKS", "0");
-    cmd
 }
 
 /// The message for a failed git call: stderr, else stdout, else a generic text.
-fn failure_text(args: &[&str], out: &Output) -> String {
+fn failure_text(args: &[&str], out: &GitOutput) -> String {
     let stderr = String::from_utf8_lossy(&out.stderr);
     let stdout = String::from_utf8_lossy(&out.stdout);
     let detail = [stderr.trim(), stdout.trim()]

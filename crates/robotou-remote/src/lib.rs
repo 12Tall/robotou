@@ -4,6 +4,7 @@
 
 pub mod backend;
 pub mod connection;
+pub mod git;
 pub mod hosts;
 pub mod probe;
 pub mod quote;

@@ -338,3 +338,65 @@ fn a_remote_command_survives_a_lost_connection_and_the_terminal_reattaches() {
     );
     assert!(succeeded, "robotou exited with an error:\n{screen}");
 }
+
+/// Remote git through the real UI: the git panel of a remote workspace shows the repository on
+/// the host (its log and changes), and a changed file is marked in the files tree. The host
+/// root is `~/robotou-remote-test/m7-4-git`, made and removed here.
+#[test]
+#[ignore = "needs ROBOTOU_TEST_SSH_HOST and a real host with git"]
+fn the_git_panel_shows_the_hosts_repository() {
+    let host =
+        std::env::var("ROBOTOU_TEST_SSH_HOST").expect("set ROBOTOU_TEST_SSH_HOST to run this test");
+    let home_on_host = on_host(&host, "printf %s \"$HOME\"");
+    let root = format!("{home_on_host}/robotou-remote-test/m7-4-git");
+    on_host(
+        &host,
+        &format!(
+            "rm -rf '{root}' && mkdir -p '{root}' && cd '{root}' && git init -q && \
+             git -c user.name=t -c user.email=t@t.invalid commit -q --allow-empty -m 'host-commit-c41' && \
+             printf 'x\\n' > host-change.txt"
+        ),
+    );
+    let project = scratch_dir("ssh-git-project");
+    let home = scratch_dir("ssh-git-home");
+    fs::write(project.join("local.txt"), "").unwrap();
+    fs::create_dir_all(home.join("config")).unwrap();
+    fs::write(
+        home.join("config").join("config.toml"),
+        format!(
+            "[[remote.hosts]]\nid = \"gitgate\"\ndestination = \"{host}\"\nroot = \"{root}\"\n"
+        ),
+    )
+    .unwrap();
+    let session = format!("pty-ssh-git-{}", std::process::id());
+    let command = |app: &mut App, line: &str| {
+        app.send(b"\x1b");
+        app.send(b"/");
+        app.send(line.as_bytes());
+        app.send(b"\r");
+    };
+
+    let mut app = App::start(&project, &home, &session, true);
+    app.wait_for("local.txt");
+    command(&mut app, "remote open gitgate");
+    app.wait_for("host-change.txt");
+    let head = on_host(
+        &host,
+        &format!("cd '{root}' && git rev-parse --short=7 HEAD"),
+    );
+    command(&mut app, "git");
+    app.wait_for(&format!("{} [HEAD]", head.trim()));
+    app.wait_for("1 changes");
+    let shown = app.contents();
+    command(&mut app, "remote close");
+    app.wait_for("local.txt");
+    app.send(b"\x1bq");
+    let succeeded = app.wait_exit();
+    let screen = app.contents();
+    drop(app);
+    on_host(&host, &format!("rm -rf '{root}'"));
+    let _ = fs::remove_dir_all(&project);
+    let _ = fs::remove_dir_all(&home);
+    assert!(shown.contains(head.trim()), "the host's log is shown");
+    assert!(succeeded, "robotou exited with an error:\n{screen}");
+}

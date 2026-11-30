@@ -107,8 +107,8 @@ enabled = false
 ## Remote hosts (in progress)
 
 Remote workspaces are being built (M7). You can connect to a host, browse a project on it, and
-edit and save its files, and use a terminal on it that survives a lost connection; tasks, git and
-the agent on it come next. Hosts are configured in
+edit and save its files, use a terminal on it that survives a lost connection, and use git on it;
+tasks and the agent on it come next. Hosts are configured in
 `config.toml`; how to reach them (address, port, user, keys, jump hosts) stays in `~/.ssh/config`,
 which `ssh` reads itself:
 
@@ -176,8 +176,11 @@ While a remote workspace is open:
   `exit` or `tmux kill-session -t robotou-<profile>`);
 - tmux takes Esc, like any full-screen program; robotou's shortcuts still work, and the hint line
   says so: Alt+F12 leaves the terminal panel, Ctrl+Shift+A opens the actions;
-- other terminal sessions and new panes start in the local project, and git shows the local
-  repository;
+- the git panel shows the repository on the host: log, changes, diffs, staging, commit and push
+  all run there (`ssh <host> -- cd <dir> && git …`, never prompting), and changed files are
+  coloured in the files tree. A repository whose top level is above the workspace root works
+  too. The editor's change marks in the gutter are not shown for remote files yet;
+- other terminal sessions and new panes start in the local project;
 - the agent's tools are refused, since they work on local files;
 - `/ssh disconnect`, or connecting to another host, closes the remote workspace.
 

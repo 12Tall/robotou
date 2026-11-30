@@ -293,3 +293,35 @@ after quitting. Closing the workspace left the tmux session on the host.
       and closing with the workspace, and the full-screen hint. `ssh` gets `terminal_args`
       (`-tt`, BatchMode, no agent forwarding).
 
+## M7.4 — Remote Git, tasks and AI Agent (MVP)
+
+In progress. Gate: connect → open project → edit → save → git diff → build/test → agent
+edit/test → disconnect/reconnect, all verified on the host, with local workflows still passing.
+
+Carried here: detecting a dropped connection while connected, for file access and the control
+connection (the terminal already notices through its own process).
+
+- [ ] Remote Git through the existing git panel.
+  - [x] `robotou_git::GitHost`: where git runs. `LocalGit` behaves as before, and `GitRepo`,
+        the worker and `GitPane::with_host` take a host. Untracked files are diffed against the
+        host's null device, with no local file check, so it works when the file only exists on
+        the host.
+  - [x] `robotou_remote::git::SshGit`: one `ssh <host> -- cd <dir> && env GIT_TERMINAL_PROMPT=0
+        GIT_OPTIONAL_LOCKS=0 git …` per run, arguments quoted, 120 s limit. Paths map between the
+        cache root and the host root, and a repository top level above the root maps to the
+        matching directory above the cache root. So git's paths name the files the tree shows,
+        which gives status colours, opening a changed file (fetched as usual) and diffs.
+  - [x] A remote workspace swaps in a remote git panel next to the remote files tree;
+        `/remote close` gives back the local one, and sessions save the local panes.
+  - [ ] Gutter change marks for remote copies (the editor finds the repository from the file's
+        local path, which the cache isn't).
+  - [x] Tests: path mapping and quoting (a commit message with quotes and `;`); the top level
+        mapped back; git on the alpha container (status of a tracked change and an untracked file
+        with a space, diffs of both, stage, commit with quotes, log); the app swaps and restores
+        the git panel and the session keeps the local one. The opt-in PTY test
+        `the_git_panel_shows_the_hosts_repository` on the loopback host showed the host's commit
+        `[HEAD]` and `1 changes`.
+- [ ] Tasks (build and test) on the host through the login shell.
+- [ ] Agent tools on the remote workspace.
+- [ ] MVP gate run.
+

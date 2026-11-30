@@ -800,3 +800,37 @@ fn with_a_full_screen_program_the_hint_line_says_esc_goes_to_it() {
     assert!(line.starts_with(" WORK  Esc goes to the program"), "{line}");
     assert!(line.contains("Alt+F12 terminal panel"), "{line}");
 }
+
+#[test]
+fn the_git_panel_follows_the_remote_workspace_and_sessions_keep_the_local_one() {
+    new_host("git");
+    let local = scratch("local-git");
+    let mut app = App::new_with_root(&local);
+    let git = app.docks.git;
+    let local_git = app.panes[&git].save_state();
+    let (fake_app, fake) = app_with(probe_ok());
+    app.remote.transport = fake;
+    app.remote.hosts = fake_app.remote.hosts.clone();
+    app.remote.open_files = open_host_files;
+    app.remote.cache_base = Some(scratch("cache-git"));
+    app.execute("remote.open", vec!["dev".into()]).unwrap();
+    settle(&mut app);
+
+    let cache_root = app.files_root();
+    assert_eq!(
+        app.panes[&git].save_state()["root"],
+        cache_root.to_string_lossy().as_ref(),
+        "the git panel looks at the remote workspace"
+    );
+    let saved = app
+        .capture()
+        .panes
+        .into_iter()
+        .find(|p| p.id == git)
+        .unwrap()
+        .state;
+    assert_eq!(saved, local_git, "the session keeps the local git panel");
+
+    app.execute("remote.close", Vec::new()).unwrap();
+    assert_eq!(app.panes[&git].save_state(), local_git, "and gets it back");
+}
