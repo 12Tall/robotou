@@ -288,7 +288,7 @@ impl App {
     /// Splits the focused centre pane to the right and puts a new pane of `kind` in it.
     pub(crate) fn open_center_pane(&mut self, kind: PaneKind) -> PaneId {
         let id = self.ws.alloc_pane_id();
-        let state = serde_json::json!({ "root": self.files_root().to_string_lossy() });
+        let state = serde_json::json!({ "root": self.local_root().to_string_lossy() });
         self.panes.insert(id, make_pane(&kind, &state));
         let tab = self.ws.active_tab_mut();
         let target = tab.focus;

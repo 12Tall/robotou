@@ -762,6 +762,9 @@ impl App {
         } else {
             self.files_root().join(path)
         };
+        if self.fetch_remote_file(&path) {
+            return;
+        }
         let arg = path.to_string_lossy().into_owned();
         self.show_in_editor("editor.open_path", vec![arg]);
     }
@@ -1069,6 +1072,20 @@ impl App {
 
     /// Opens the go-to-file popup over the project files.
     fn open_goto(&mut self) {
+        if let Some(ws) = &self.remote.workspace {
+            let files = ws.files();
+            self.mode = Mode::GotoFile(GotoState::loading(move || {
+                let mut paths: Vec<PathBuf> = files
+                    .list_files(PROJECT_FILE_CAP)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|rel| rel.to_local(std::path::Path::new("")))
+                    .collect();
+                paths.sort();
+                paths
+            }));
+            return;
+        }
         let root = self.files_root();
         self.mode = Mode::GotoFile(GotoState::loading(move || {
             robotou_files::project_files(&root, PROJECT_FILE_CAP)
@@ -1088,6 +1105,7 @@ impl App {
                     | "pane.send_esc"
                     | "session.save"
                     | "remote.open"
+                    | "remote.close"
                     | "ssh.connect"
                     | "ssh.disconnect"
                     | "ssh.status"
@@ -1179,10 +1197,14 @@ impl App {
                 self.save_now()?;
                 self.notify(format!("session saved: {}", self.session_name));
             }
-            "remote.open" => self.open_host_picker(),
+            "remote.open" => match args.first() {
+                Some(target) => self.remote_open(target),
+                None => self.open_host_picker(true),
+            },
+            "remote.close" => self.remote_close(),
             "ssh.connect" => match args.first() {
                 Some(destination) => self.ssh_connect(destination),
-                None => self.open_host_picker(),
+                None => self.open_host_picker(false),
             },
             "ssh.disconnect" => self.ssh_disconnect(),
             "ssh.status" => {
@@ -1518,7 +1540,12 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("palette.open", "Command palette"),
         CommandSpec::new("cmdline.open", "Command line"),
         CommandSpec::new("menu.open", "Menu"),
-        CommandSpec::new("remote.open", "Remote: pick a host to connect to").slash("remote open"),
+        CommandSpec::new(
+            "remote.open",
+            "Remote: open a host's project as the workspace",
+        )
+        .slash("remote open"),
+        CommandSpec::new("remote.close", "Remote: back to the local project").slash("remote close"),
         CommandSpec::new("ssh.connect", "SSH: connect to a host").slash("ssh connect"),
         CommandSpec::new("ssh.disconnect", "SSH: disconnect").slash("ssh disconnect"),
         CommandSpec::new("ssh.status", "SSH: connection status").slash("ssh status"),

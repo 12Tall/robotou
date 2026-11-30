@@ -142,7 +142,11 @@ impl App {
             .map(|(id, pane)| PaneRecord {
                 id: *id,
                 kind: pane.kind(),
-                state: pane.save_state(),
+                // While a remote workspace is shown, the session keeps the local files tree.
+                state: match self.remote.local_files_state() {
+                    Some(local) if *id == self.docks.files => local,
+                    _ => pane.save_state(),
+                },
             })
             .collect();
         records.sort_by_key(|r| r.id);

@@ -33,6 +33,21 @@ type Client = crate::sftp::SftpClient<
 /// directory has none.
 type Rules = HashMap<String, Option<Arc<Gitignore>>>;
 
+/// A remote file as fetched: its contents and the version of it that was read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fetched {
+    pub data: Vec<u8>,
+    /// Size and modification time when it was read, to tell later whether it changed.
+    pub size: Option<u64>,
+    pub mtime: Option<u32>,
+}
+
+/// The files of a remote workspace: listings, plus fetching a file to edit a local copy.
+pub trait RemoteFiles: FileSystemBackend {
+    /// The contents of the regular file `path`; an error past `limit` bytes.
+    fn fetch(&self, path: &RelPath, limit: u64) -> io::Result<Fetched>;
+}
+
 /// The file listing of one root directory on a remote host.
 pub struct RemoteBackend {
     root: String,
@@ -200,6 +215,28 @@ impl FileSystemBackend for RemoteBackend {
     }
 }
 
+impl RemoteFiles for RemoteBackend {
+    fn fetch(&self, path: &RelPath, limit: u64) -> io::Result<Fetched> {
+        let remote = self.remote_path(path.as_str());
+        self.with_session(|client| {
+            let attrs = client.stat(&remote)?;
+            if !attrs.is_file() {
+                return Err(SftpError::Status {
+                    code: status::FAILURE,
+                    message: format!("not a regular file: {}", path.as_str()),
+                });
+            }
+            let data = client.read_file(&remote, limit)?;
+            Ok(Fetched {
+                size: Some(data.len() as u64),
+                mtime: attrs.mtime,
+                data,
+            })
+        })
+        .map_err(to_io)
+    }
+}
+
 fn join(dir: &str, name: &str) -> String {
     if dir.is_empty() {
         name.to_string()
@@ -247,6 +284,7 @@ fn to_io(err: SftpError) -> io::Error {
             io::ErrorKind::PermissionDenied
         }
         SftpError::Ssh(_) | SftpError::Io(_) => io::ErrorKind::ConnectionAborted,
+        SftpError::TooLarge(_) => io::ErrorKind::FileTooLarge,
         _ => io::ErrorKind::Other,
     };
     io::Error::new(kind, err.to_string())

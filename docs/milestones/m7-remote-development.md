@@ -182,8 +182,30 @@ go-to-file through a remote backend.
         checks that a missing directory is NotFound, and that a server that dies is replaced by
         exactly one new session. In `tests/sshd.rs`, a project made on alpha is listed over
         `ssh`.
-  - [ ] The files tree and go-to-file on a remote workspace (open a profile's root).
-- [ ] Remote POSIX paths independent of the client OS; symlinks, permissions, encoding, large files.
 - [ ] Reuse the file explorer and editor; on-demand loading and remote search.
+  - [x] Remote workspace in the app. `/remote open [profile or alias]` connects and, once the probe
+        succeeds, shows the profile's root (an alias's home directory) in the files tree and
+        go-to-file through `RemoteBackend`, folders loading as they are expanded. `/remote close`
+        restores the local tree, which was put aside, not rebuilt; the connection stays.
+        `/ssh disconnect`, or connecting to another host, closes the workspace.
+  - [x] Opening a file fetches it on a worker into `<data>/remote/<profile>/<root>/…` (written
+        next to its name, then renamed into place; 16 MiB limit) and opens the copy
+        **read-only** (`editor.open_read_only`); its size and mtime are kept for the save check.
+        Read-only buffers are left out of sessions and, as before, are not sent to language
+        servers. The status line counts files being opened.
+  - [x] While a remote workspace is open, the session saves the local files tree (so the next
+        start opens the local project); the terminal and new panes start in the local root;
+        agent tools are refused with a reason. **Deviation from the stated plan:** the terminal
+        and git panel aren't switched off. They already work on the local project, not the cache,
+        so they show local state; remote versions come in M7.3/M7.4.
+  - [x] Tests: 6 app tests with an in-memory fake host (tree and close, fetch and read-only
+        open, go-to-file, agent refusal, disconnect, cache paths that can't leave the base). In
+        test builds the remote defaults refuse to open hosts and cache under the temp directory.
+        The opt-in PTY test `open_a_remote_workspace_and_a_file_from_the_ui` on the loopback host
+        (2026-11-30, root `~/robotou-remote-test/m7-2-open`) opened the workspace, showed its tree,
+        opened a file from go-to-file over SFTP as `[RO]`, refused typing, left the host's file
+        unchanged, and closed back to the local project.
+- [ ] Remote POSIX paths independent of the client OS; symlinks, permissions, encoding, large files.
+- [ ] Remote search (go-to-file lists files; content search comes later).
 - [ ] Local cache, unsaved-buffer journal and conflict-aware save.
 - [ ] Open files stay visible and edits intact during network outages.
