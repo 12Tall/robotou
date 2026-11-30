@@ -117,6 +117,7 @@ id = "dev"                   # letters, digits, -, _ or .
 destination = "deb@dev"      # an SSH config alias or user@host
 root = "/home/deb/project"   # absolute path on the host
 name = "Debian dev box"      # optional
+forwards = ["8080"]          # optional: ports forwarded while it is open
 ```
 
 robotou runs the system `ssh` non-interactively: the host must already be in `known_hosts` and
@@ -133,6 +134,8 @@ accept key or agent login without a prompt. Host key checking is never turned of
 | After a conflict: replace the host's file with yours | `/remote overwrite` |
 | After a conflict: take the host's file instead of yours | `/remote revert` |
 | Compare your copy with the host's file | `/remote diff` |
+| Forward a local port to the host | `/remote forward 8080`, `8080:3000` or `15432:db:5432` |
+| Stop forwarding / list forwards | `/remote unforward <port>` / `/remote forwards` |
 | Connect only (pick a host) | `/ssh connect` |
 | Connect to a host directly | `/ssh connect <alias or user@host>` |
 | Disconnect | `/ssh disconnect` |
@@ -176,6 +179,14 @@ half written, and it keeps its permissions. The status line says `saved to the h
   the host, so diagnostics, hover, completion and going to a definition work; a definition in a
   file not opened yet is fetched first. After an outage the servers are started again. A rename
   that would change files not fetched yet is not applied (open them first).
+
+**Port forwards** listen on `127.0.0.1` only, never on the network: `/remote forward 8080` makes
+`http://127.0.0.1:8080` reach port 8080 on the host (`8080:3000` reaches its port 3000,
+`15432:db:5432` reaches `db:5432` as the host sees it). A port another program already uses is
+refused, not taken. A forward whose connection is lost comes back by itself (1 s, doubling to
+30 s); one the host refuses stops and says why. A profile's `forwards` are started when its
+workspace opens; all forwards stop on `/remote close`, `/ssh disconnect` or another host. The
+status line shows `forwards up/total`.
 
 While a remote workspace is open:
 

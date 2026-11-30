@@ -1115,6 +1115,9 @@ impl App {
                     | "remote.overwrite"
                     | "remote.revert"
                     | "remote.diff"
+                    | "remote.forward"
+                    | "remote.unforward"
+                    | "remote.forwards"
                     | "ssh.connect"
                     | "ssh.disconnect"
                     | "ssh.status"
@@ -1216,6 +1219,14 @@ impl App {
             "remote.overwrite" => self.remote_overwrite(),
             "remote.revert" => self.remote_revert(),
             "remote.diff" => self.remote_diff(),
+            "remote.forward" => match args.first() {
+                Some(spec) => self.remote_forward(spec),
+                None => self.notify(
+                    "usage: /remote forward <port>, <local>:<remote> or <local>:<host>:<remote>",
+                ),
+            },
+            "remote.unforward" => self.remote_unforward(&args.join(" ")),
+            "remote.forwards" => self.remote_list_forwards(),
             "ssh.connect" => match args.first() {
                 Some(destination) => self.ssh_connect(destination),
                 None => self.open_host_picker(false),
@@ -1579,6 +1590,11 @@ fn build_registry() -> CommandRegistry {
         .slash("remote revert"),
         CommandSpec::new("remote.diff", "Remote: compare this file with the host's")
             .slash("remote diff"),
+        CommandSpec::new("remote.forward", "Remote: forward a local port to the host")
+            .slash("remote forward"),
+        CommandSpec::new("remote.unforward", "Remote: stop forwarding a port")
+            .slash("remote unforward"),
+        CommandSpec::new("remote.forwards", "Remote: list port forwards").slash("remote forwards"),
         CommandSpec::new("ssh.connect", "SSH: connect to a host").slash("ssh connect"),
         CommandSpec::new("ssh.disconnect", "SSH: disconnect").slash("ssh disconnect"),
         CommandSpec::new("ssh.status", "SSH: connection status").slash("ssh status"),

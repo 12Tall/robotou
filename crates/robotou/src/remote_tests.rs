@@ -1429,3 +1429,90 @@ fn a_rename_touching_files_not_fetched_is_not_applied_at_all() {
         "no partial edit"
     );
 }
+
+/// A stand-in `ssh` for forwards: it stays up and does nothing.
+#[cfg(unix)]
+fn idle_ssh(name: &str) -> robotou_remote::OpenSsh {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch(&format!("fake-ssh-{name}"));
+    let path = dir.join("ssh");
+    std::fs::write(&path, "#!/bin/sh\nexec sleep 30\n").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    robotou_remote::OpenSsh::new(robotou_remote::SshOptions {
+        program: path,
+        ..robotou_remote::SshOptions::default()
+    })
+}
+
+#[cfg(unix)]
+fn free_port() -> u16 {
+    std::net::TcpListener::bind(("127.0.0.1", 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+#[cfg(unix)]
+#[test]
+fn forwards_start_list_and_stop_and_a_taken_port_is_refused() {
+    let (mut app, _) = app_with(probe_ok());
+    app.remote.forward_ssh = idle_ssh("cmds");
+    let port = free_port();
+    app.execute("remote.forward", vec![port.to_string()])
+        .unwrap();
+    assert!(
+        status_line(&mut app).contains("not connected"),
+        "needs a connection first"
+    );
+
+    app.execute("ssh.connect", vec!["deb@dev".into()]).unwrap();
+    settle(&mut app);
+    app.execute("remote.forward", vec![port.to_string()])
+        .unwrap();
+    assert_eq!(app.remote.forwards.len(), 1);
+    wait_until(&mut app, "the forward never came up", |app| {
+        status_line(app).contains("forwards 1/1")
+    });
+    app.execute("remote.forward", vec![format!("{port}:3000")])
+        .unwrap();
+    assert!(status_line(&mut app).contains("already forwarded"));
+
+    // A port another program holds is reported, not taken.
+    let held = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let taken = held.local_addr().unwrap().port();
+    app.execute("remote.forward", vec![taken.to_string()])
+        .unwrap();
+    assert!(status_line(&mut app).contains("already in use"));
+    assert_eq!(app.remote.forwards.len(), 1);
+
+    app.execute("remote.forwards", Vec::new()).unwrap();
+    assert!(status_line(&mut app).contains(&format!("127.0.0.1:{port} → localhost:{port} up")));
+    app.execute("remote.unforward", vec![port.to_string()])
+        .unwrap();
+    assert!(app.remote.forwards.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_profiles_forwards_start_with_its_workspace_and_stop_on_disconnect() {
+    new_host("forwards");
+    let port = free_port();
+    let mut app = App::new_with_root(&scratch("local-f2"));
+    let (fake_app, fake) = app_with(probe_ok());
+    app.remote.transport = fake;
+    app.remote.forward_ssh = idle_ssh("profile");
+    app.remote.hosts = fake_app.remote.hosts.clone();
+    app.remote.hosts[0].forwards = vec![port.to_string()];
+    app.remote.open_files = open_host_files;
+    app.remote.cache_base = Some(scratch("cache-f2"));
+    app.execute("remote.open", vec!["dev".into()]).unwrap();
+    settle(&mut app);
+    assert_eq!(app.remote.forwards.len(), 1, "the approved forward started");
+    assert_eq!(app.remote.forwards[0].rule.local, port);
+    app.execute("ssh.disconnect", Vec::new()).unwrap();
+    assert!(
+        app.remote.forwards.is_empty(),
+        "disconnecting stops forwards"
+    );
+}

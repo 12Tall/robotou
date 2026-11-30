@@ -10,6 +10,7 @@
 //! destination = "deb@dev"      # an SSH config alias or user@host
 //! root = "/home/deb/project"   # absolute path on the host
 //! name = "Debian dev box"      # optional label
+//! forwards = ["8080", "15432:db:5432"]   # optional: ports forwarded while it is open
 //! ```
 
 use std::collections::HashSet;
@@ -32,6 +33,10 @@ pub struct HostProfile {
     /// A label for menus; the id when absent.
     #[serde(default)]
     pub name: Option<String>,
+    /// Port forwards started when the profile's workspace opens (approved by being written here):
+    /// `8080`, `8080:3000` or `8080:db:5432`. Always on the loopback address.
+    #[serde(default)]
+    pub forwards: Vec<String>,
 }
 
 impl HostProfile {
@@ -82,6 +87,17 @@ pub fn profiles_from_toml(text: &str) -> Result<Vec<HostProfile>, String> {
                 "remote host {}: root must be an absolute path on the host, like /home/me/project",
                 host.id
             ));
+        }
+        let mut ports = HashSet::new();
+        for forward in &host.forwards {
+            let rule = crate::forward::ForwardRule::parse(forward)
+                .map_err(|e| format!("remote host {}: forwards: {e}", host.id))?;
+            if !ports.insert(rule.local) {
+                return Err(format!(
+                    "remote host {}: forwards: local port {} is used twice",
+                    host.id, rule.local
+                ));
+            }
         }
     }
     Ok(hosts)
@@ -180,6 +196,14 @@ root = "/srv/app"
                 "absolute",
             ),
             (host("id='a'\ndestination='dev'"), "root"),
+            (
+                host("id='a'\ndestination='dev'\nroot='/x'\nforwards=['80800']"),
+                "forwards",
+            ),
+            (
+                host("id='a'\ndestination='dev'\nroot='/x'\nforwards=['8080', '8080:3000']"),
+                "twice",
+            ),
             (
                 host("id='a'\ndestination='dev'\nroot='/x'\nport=22"),
                 "port",

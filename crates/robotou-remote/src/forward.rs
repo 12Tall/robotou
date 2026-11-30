@@ -243,14 +243,11 @@ impl Forward {
                 }
             }
         }
-        if let ForwardState::Waiting(at) = self.state {
-            if now >= at {
-                if self.respawn().is_err() {
-                    self.failures += 1;
-                    let delay = self.backoff.delay(self.failures, 0.5);
-                    self.state = ForwardState::Waiting(now + delay);
-                }
-            }
+        let due = matches!(self.state, ForwardState::Waiting(at) if now >= at);
+        if due && self.respawn().is_err() {
+            self.failures += 1;
+            let delay = self.backoff.delay(self.failures, 0.5);
+            self.state = ForwardState::Waiting(now + delay);
         }
         self.state != before
     }
@@ -314,7 +311,6 @@ impl Drop for Forward {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ssh::SshOptions;
 
     #[test]
     fn rules_parse_and_bad_ones_are_refused() {
@@ -384,9 +380,9 @@ mod tests {
         std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        OpenSsh::new(SshOptions {
+        OpenSsh::new(crate::ssh::SshOptions {
             program: path,
-            ..SshOptions::default()
+            ..crate::ssh::SshOptions::default()
         })
     }
 
