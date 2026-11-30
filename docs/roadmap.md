@@ -33,6 +33,13 @@ CI passing. Settings is merged with Linux/Windows CI passing; human terminal acc
 - [x] Confirm Settings Linux/Windows CI for its submitted revision ([PR run](https://github.com/12Tall/robotou/actions/runs/45974272219), [merged run](https://github.com/12Tall/robotou/actions/runs/46240421797)).
 - [ ] Complete human visual/interactive terminal acceptance on Linux and Windows.
 
+## Next stage: M7 Remote Development
+
+See [M7: Remote Development](milestones/m7-remote-development.md), the
+[master plan](milestones/m7-remote-development-plan.md) and
+[ADR 0001](architecture/adr-0001-remote-transport.md). M7 goes ahead of the open backlog items below.
+Phase 0 (audit, baseline, architecture decision) is done; M7.1 (workspace foundation and SSH) is next.
+
 ## Follow-up backlog
 
 ### Existing feature completeness

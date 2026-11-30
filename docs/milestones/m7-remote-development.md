@@ -1,0 +1,43 @@
+# Milestone 7: Remote Development
+
+Status: **Phase 0 done; M7.1 not started.** Nothing is implemented yet. The master specification is
+[m7-remote-development-plan.md](m7-remote-development-plan.md); the architecture decision is
+[ADR 0001](../architecture/adr-0001-remote-transport.md) (accepted 2026-11-30).
+
+Confirmed decisions so far:
+
+- M7 is added beside the existing roadmap and goes ahead of its open items.
+- Start with Phase 0 and M7.1 only; the optional Robotou Server (M7.6) is not started.
+- Acceptance gates, not dates, are the release criteria; the MVP is frozen at M7.4.
+- Real-host gates use a loopback host, only in runs the user approves: the development machine itself,
+  reached over SSH through its VPN address. Gates therefore always use a separate remote
+  root, `~/robotou-remote-test`, never the local checkout. Automated and CI integration tests,
+  wrong-host/isolation gates and network fault simulation use a disposable sshd container.
+- tmux 3.5a is installed on the host (checked 2026-11-30).
+
+## Phase 0 — Repository audit and architecture decision
+
+- [x] Read README, Cargo manifests, usage, roadmap and relevant source.
+- [x] Identify filesystem, process, PTY, LSP, Git and Agent call sites; inspect workspace identity,
+      pane events and session serialization (findings in ADR 0001, "Context").
+- [x] Baseline on `main` `80c1fc4`, Linux x86_64, rustc 1.100.0: fmt and clippy pass;
+      `cargo test --workspace --all-features` 706 passed, 0 failed, 3 ignored (opt-in acceptance).
+      No pre-existing failures.
+- [x] Evaluate SSH/SFTP options and verify SSH config, host key and authentication behaviour on the
+      real host. Options are compared in ADR 0001. With system OpenSSH 10.0p2 on 2026-11-30:
+      - an unknown host key stopped `BatchMode` login;
+      - after the ED25519 key was trusted, a key missing from `authorized_keys` was refused with a
+        clear error;
+      - once the key was added, key login and SFTP worked.
+      Host capabilities: Linux x86_64, LMDE 7, bash, git 2.47.3, sftp-server present; **tmux
+      missing**; Rust tools in `~/.cargo/bin` but not on the non-interactive PATH.
+      **Caveat:** the host is the development machine itself (same hostname and machine-id), reached
+      through its VPN address, so local and "remote" files are the same.
+- [x] Write the ADR and migration plan: ADR 0001, accepted by the user on 2026-11-30.
+
+**Gate: met.** The baseline is recorded, and the interfaces and first vertical slice are agreed
+(ADR 0001).
+
+## M7.1 — Workspace foundation and SSH
+
+Not started. The first slice is listed in ADR 0001, "Agreed scope", point 3.
