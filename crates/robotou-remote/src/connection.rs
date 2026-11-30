@@ -1,13 +1,14 @@
 //! One logical connection to a host: connect (log in and probe), cancel, disconnect, and the
 //! state that results. Each attempt runs on its own worker thread and is numbered; a result from
 //! an attempt that was cancelled or replaced is dropped, so a late answer never changes a newer
-//! state. Reconnecting with backoff builds on this (M7.1).
+//! state. A host that is unreachable is tried again after a capped, jittered backoff; a host key
+//! or login problem is never retried, since it needs the user.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::probe::{self, Capabilities};
 use crate::ssh::{check_destination, SshError, Transport};
@@ -49,6 +50,51 @@ pub const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(30);
 
 type Outcome = (u64, Result<Capabilities, SshError>);
 
+/// Delays between attempts at an unreachable host: `initial`, then multiplied by `factor` up to
+/// `max`, each varied by ±`jitter` so that many clients do not retry in step.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Backoff {
+    pub initial: Duration,
+    pub max: Duration,
+    pub factor: f64,
+    /// Fraction of the delay to vary by, 0.0..=1.0.
+    pub jitter: f64,
+}
+
+impl Default for Backoff {
+    fn default() -> Backoff {
+        Backoff {
+            initial: Duration::from_secs(1),
+            max: Duration::from_secs(30),
+            factor: 2.0,
+            jitter: 0.2,
+        }
+    }
+}
+
+impl Backoff {
+    /// The delay before retry number `failures` (1 for the first retry). `noise` in 0.0..1.0
+    /// picks the point within the jitter range.
+    pub fn delay(&self, failures: u32, noise: f64) -> Duration {
+        let exponent = failures.saturating_sub(1).min(32) as i32;
+        let base = (self.initial.as_secs_f64() * self.factor.max(1.0).powi(exponent))
+            .min(self.max.as_secs_f64());
+        let jitter = self.jitter.clamp(0.0, 1.0);
+        let scale = 1.0 - jitter + 2.0 * jitter * noise.clamp(0.0, 1.0);
+        Duration::from_secs_f64((base * scale).min(self.max.as_secs_f64()))
+    }
+}
+
+/// A small xorshift generator: jitter needs spread, not cryptographic randomness.
+fn next_noise(state: &mut u64) -> f64 {
+    let mut x = *state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    (x >> 11) as f64 / (1u64 << 53) as f64
+}
+
 /// A connection to one `ssh` destination.
 pub struct Connection {
     destination: String,
@@ -60,6 +106,14 @@ pub struct Connection {
     cancel: Option<Arc<AtomicBool>>,
     results_tx: Sender<Outcome>,
     results: Receiver<Outcome>,
+    backoff: Backoff,
+    /// Whether an unreachable host is tried again by itself.
+    auto_reconnect: bool,
+    /// Unreachable attempts since the last success.
+    failures: u32,
+    /// When the next automatic attempt is due.
+    retry_at: Option<Instant>,
+    noise: u64,
 }
 
 impl Connection {
@@ -74,7 +128,31 @@ impl Connection {
             cancel: None,
             results_tx,
             results,
+            backoff: Backoff::default(),
+            auto_reconnect: true,
+            failures: 0,
+            retry_at: None,
+            noise: seed(),
         }
+    }
+
+    /// The same connection with other retry delays.
+    pub fn with_backoff(mut self, backoff: Backoff) -> Connection {
+        self.backoff = backoff;
+        self
+    }
+
+    /// Turns trying again by itself on or off. Off also drops a pending retry.
+    pub fn set_auto_reconnect(&mut self, on: bool) {
+        self.auto_reconnect = on;
+        if !on {
+            self.retry_at = None;
+        }
+    }
+
+    /// How long until the next automatic attempt, measured from `now`; `None` when none is due.
+    pub fn retry_in(&self, now: Instant) -> Option<Duration> {
+        self.retry_at.map(|at| at.saturating_duration_since(now))
     }
 
     /// The destination this connection logs in to.
@@ -87,12 +165,13 @@ impl Connection {
         &self.state
     }
 
-    /// Starts logging in and probing. Does nothing while an attempt is running; any earlier
-    /// result is replaced.
+    /// Starts logging in and probing now. Does nothing while an attempt is running; any earlier
+    /// result, and a pending retry, is replaced.
     pub fn connect(&mut self) {
         if self.state == ConnectionState::Connecting {
             return;
         }
+        self.retry_at = None;
         if let Err(err) = check_destination(&self.destination) {
             self.state = ConnectionState::Failed(err);
             return;
@@ -111,17 +190,25 @@ impl Connection {
         });
     }
 
-    /// Stops any attempt and forgets the connection. A result still on its way is dropped.
+    /// Stops any attempt and any pending retry. A result still on its way is dropped.
     pub fn disconnect(&mut self) {
         if let Some(cancel) = self.cancel.take() {
             cancel.store(true, Ordering::SeqCst);
         }
         self.attempt += 1;
+        self.retry_at = None;
+        self.failures = 0;
         self.state = ConnectionState::Disconnected;
     }
 
-    /// Applies results that have arrived. Returns true when the state changed.
+    /// Applies results that have arrived, and starts a retry that is due. Returns true when the
+    /// state changed.
     pub fn poll(&mut self) -> bool {
+        self.poll_at(Instant::now())
+    }
+
+    /// [`Connection::poll`] with the current time given, so tests need not wait.
+    pub fn poll_at(&mut self, now: Instant) -> bool {
         let mut changed = false;
         while let Ok((attempt, result)) = self.results.try_recv() {
             if attempt != self.attempt {
@@ -138,10 +225,33 @@ impl Connection {
                 Err(err) if err.is_transient() => ConnectionState::Unreachable(err),
                 Err(err) => ConnectionState::Failed(err),
             };
+            match &self.state {
+                ConnectionState::Connected(_) => self.failures = 0,
+                ConnectionState::Unreachable(_) if self.auto_reconnect => {
+                    self.failures += 1;
+                    let delay = self
+                        .backoff
+                        .delay(self.failures, next_noise(&mut self.noise));
+                    self.retry_at = Some(now + delay);
+                }
+                _ => {}
+            }
+            changed = true;
+        }
+        if self.retry_at.is_some_and(|at| now >= at) {
+            self.retry_at = None;
+            self.connect();
             changed = true;
         }
         changed
     }
+}
+
+/// A seed for the jitter that differs between connections and runs (never zero, which xorshift
+/// would keep forever).
+fn seed() -> u64 {
+    use std::hash::BuildHasher;
+    std::collections::hash_map::RandomState::new().hash_one(0u8) | 1
 }
 
 impl Drop for Connection {
@@ -315,5 +425,115 @@ mod tests {
         conn.connect();
         settle(&mut conn);
         assert!(matches!(conn.state(), ConnectionState::Connected(_)));
+    }
+
+    #[test]
+    fn backoff_doubles_up_to_the_cap_within_the_jitter() {
+        let exact = Backoff {
+            jitter: 0.0,
+            ..Backoff::default()
+        };
+        let secs: Vec<u64> = (1..=7).map(|n| exact.delay(n, 0.5).as_secs()).collect();
+        assert_eq!(secs, [1, 2, 4, 8, 16, 30, 30]);
+        let jittered = Backoff::default();
+        for n in 1..=8 {
+            let base = exact.delay(n, 0.5).as_secs_f64();
+            let low = jittered.delay(n, 0.0).as_secs_f64();
+            let high = jittered.delay(n, 1.0).as_secs_f64();
+            assert!((low - base * 0.8).abs() < 1e-9, "retry {n}");
+            assert!(
+                high <= 30.0 && high >= base.min(30.0) - 1e-9,
+                "retry {n}: {high}"
+            );
+        }
+        let mut state = seed();
+        for _ in 0..1000 {
+            let x = next_noise(&mut state);
+            assert!((0.0..1.0).contains(&x));
+        }
+    }
+
+    fn unreachable() -> Result<RunOutput, SshError> {
+        Err(SshError::Unreachable("Connection timed out".into()))
+    }
+
+    #[test]
+    fn an_unreachable_host_is_tried_again_after_the_backoff() {
+        let fake = Fake::new(vec![
+            unreachable(),
+            unreachable(),
+            ok(REPORT),
+            unreachable(),
+        ]);
+        let mut conn = Connection::new("dev", fake.clone()).with_backoff(Backoff {
+            jitter: 0.0,
+            ..Backoff::default()
+        });
+        conn.connect();
+        settle(&mut conn);
+        assert!(matches!(conn.state(), ConnectionState::Unreachable(_)));
+        let now = Instant::now();
+        let first = conn.retry_in(now).expect("a retry is due");
+        assert!(first <= Duration::from_secs(1));
+        // Not yet due: nothing happens.
+        assert!(!conn.poll_at(now));
+        assert_eq!(fake.runs.lock().unwrap().len(), 1);
+
+        // Due: a new attempt runs, fails again, and waits twice as long.
+        conn.poll_at(now + Duration::from_secs(60));
+        assert_eq!(conn.state(), &ConnectionState::Connecting);
+        settle(&mut conn);
+        let second = conn.retry_in(Instant::now()).unwrap();
+        assert!(second > Duration::from_millis(1500) && second <= Duration::from_secs(2));
+
+        // The third attempt succeeds and clears the count: the next failure waits 1 s again.
+        conn.poll_at(Instant::now() + Duration::from_secs(60));
+        settle(&mut conn);
+        assert!(matches!(conn.state(), ConnectionState::Connected(_)));
+        assert_eq!(conn.retry_in(Instant::now()), None);
+        conn.state = ConnectionState::Disconnected;
+        conn.connect();
+        settle(&mut conn);
+        assert!(conn.retry_in(Instant::now()).unwrap() <= Duration::from_secs(1));
+        assert_eq!(fake.runs.lock().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn host_key_and_login_problems_are_never_retried() {
+        for answer in [
+            Err(SshError::HostKeyChanged("changed".into())),
+            Err(SshError::HostKeyUnknown("unknown".into())),
+            Err(SshError::AuthRequired("denied".into())),
+            Err(SshError::NotFound),
+        ] {
+            let fake = Fake::new(vec![answer]);
+            let mut conn = Connection::new("dev", fake.clone());
+            conn.connect();
+            settle(&mut conn);
+            assert_eq!(conn.retry_in(Instant::now()), None, "{:?}", conn.state());
+            conn.poll_at(Instant::now() + Duration::from_secs(3600));
+            assert_eq!(fake.runs.lock().unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn disconnect_or_turning_retries_off_drops_a_pending_retry() {
+        let fake = Fake::new(vec![unreachable(), unreachable()]);
+        let mut conn = Connection::new("dev", fake.clone());
+        conn.connect();
+        settle(&mut conn);
+        assert!(conn.retry_in(Instant::now()).is_some());
+        conn.disconnect();
+        assert_eq!(conn.retry_in(Instant::now()), None);
+        conn.poll_at(Instant::now() + Duration::from_secs(3600));
+        assert_eq!(conn.state(), &ConnectionState::Disconnected);
+
+        conn.connect();
+        settle(&mut conn);
+        conn.set_auto_reconnect(false);
+        assert_eq!(conn.retry_in(Instant::now()), None);
+        conn.poll_at(Instant::now() + Duration::from_secs(3600));
+        assert_eq!(fake.runs.lock().unwrap().len(), 2);
+        assert!(matches!(conn.state(), ConnectionState::Unreachable(_)));
     }
 }
