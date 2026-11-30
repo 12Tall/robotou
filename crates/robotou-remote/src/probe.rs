@@ -11,6 +11,8 @@ use crate::ssh::{SshError, Transport};
 /// What the probe found on a host.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Capabilities {
+    /// The host's own name, `uname -n`, so a test can tell which machine answered.
+    pub hostname: String,
     /// `uname -s`, e.g. `Linux`.
     pub os: String,
     /// `uname -m`, e.g. `x86_64`.
@@ -51,6 +53,7 @@ const END: &str = "robotou-probe-end";
 fn script() -> String {
     format!(
         r#"echo {BEGIN}
+echo "hostname=$(uname -n)"
 echo "os=$(uname -s)"
 echo "arch=$(uname -m)"
 echo "home=$HOME"
@@ -90,6 +93,7 @@ pub fn parse(stdout: &str) -> Result<Capabilities, String> {
         };
         let value = value.to_string();
         match key {
+            "hostname" => caps.hostname = value,
             "os" => caps.os = value,
             "arch" => caps.arch = value,
             "home" => caps.home = value,
@@ -126,12 +130,13 @@ pub fn run(
 mod tests {
     use super::*;
 
-    const REPORT: &str = "Welcome to dev!\nrobotou-probe-begin\nos=Linux\narch=x86_64\nhome=/home/deb\nshell=/usr/bin/fish\ntmux=tmux 3.5a\ngit=/usr/bin/git\nsftp=/usr/lib/openssh/sftp-server\nrobotou-probe-end\n";
+    const REPORT: &str = "Welcome to dev!\nrobotou-probe-begin\nhostname=dev\nos=Linux\narch=x86_64\nhome=/home/deb\nshell=/usr/bin/fish\ntmux=tmux 3.5a\ngit=/usr/bin/git\nsftp=/usr/lib/openssh/sftp-server\nrobotou-probe-end\n";
 
     #[test]
     fn parses_a_report_and_ignores_a_banner() {
         let caps = parse(REPORT).unwrap();
         assert_eq!(caps.os, "Linux");
+        assert_eq!(caps.hostname, "dev");
         assert_eq!(caps.shell, "/usr/bin/fish");
         assert_eq!(caps.tmux.as_deref(), Some("tmux 3.5a"));
         assert_eq!(caps.summary(), "Linux x86_64 · tmux 3.5a · git · sftp");

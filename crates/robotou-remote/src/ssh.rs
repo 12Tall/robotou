@@ -24,6 +24,8 @@ pub struct SshOptions {
     pub keepalive_interval: Duration,
     /// Unanswered keep-alives before `ssh` gives up on the connection.
     pub keepalive_count: u32,
+    /// An SSH config file to use instead of `~/.ssh/config` (`ssh -F`); tests use their own.
+    pub config_file: Option<PathBuf>,
 }
 
 impl Default for SshOptions {
@@ -33,6 +35,7 @@ impl Default for SshOptions {
             connect_timeout: Duration::from_secs(10),
             keepalive_interval: Duration::from_secs(15),
             keepalive_count: 3,
+            config_file: None,
         }
     }
 }
@@ -113,7 +116,12 @@ impl OpenSsh {
     /// The arguments of one non-interactive run, program name excluded.
     pub fn args(&self, destination: &str, remote_command: &str) -> Vec<String> {
         let o = &self.options;
-        vec![
+        let mut args: Vec<String> = Vec::new();
+        if let Some(file) = &o.config_file {
+            args.push("-F".into());
+            args.push(file.to_string_lossy().into_owned());
+        }
+        args.extend([
             "-o".into(),
             "BatchMode=yes".into(),
             "-o".into(),
@@ -132,7 +140,8 @@ impl OpenSsh {
             "--".into(),
             destination.into(),
             remote_command.into(),
-        ]
+        ]);
+        args
     }
 }
 
@@ -288,6 +297,17 @@ mod tests {
         assert!(args.contains(&"-a".to_string()), "no agent forwarding");
         // The destination comes after `--`, and the command is one argument.
         assert_eq!(args[args.len() - 3..], ["--", "deb@dev", "uname -s"]);
+        assert!(
+            !args.contains(&"-F".to_string()),
+            "the user's own config by default"
+        );
+
+        let own = OpenSsh::new(SshOptions {
+            config_file: Some(PathBuf::from("/tmp/fixture/ssh_config")),
+            ..SshOptions::default()
+        });
+        let args = own.args("alpha", "true");
+        assert_eq!(args[..2], ["-F", "/tmp/fixture/ssh_config"]);
     }
 
     #[test]

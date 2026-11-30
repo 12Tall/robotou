@@ -73,3 +73,30 @@ jobs:
         run: cargo test -p robotou --test pty_smoke -- --ignored
       - name: Real ssh client (no host needed)
         run: cargo test -p robotou-remote --test real_ssh -- --ignored --exact unresolvable_host_is_unreachable
+
+  sshd:
+    name: SSH servers (containers)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the tests
+        run: cargo test -p robotou-remote --test sshd --no-run
+      - name: Start two throwaway SSH servers
+        run: |
+          mkdir -p "$RUNNER_TEMP/sshd"
+          ci/sshd/start.sh "$RUNNER_TEMP/sshd"
+      - name: Wrong-host, refusal and stale-result tests
+        run: cargo test -p robotou-remote --test sshd -- --ignored
+        env:
+          ROBOTOU_TEST_SSHD_CONFIG: ${{ runner.temp }}/sshd/ssh_config
+      - name: Server logs
+        if: failure()
+        run: |
+          docker logs robotou-sshd-alpha || true
+          docker logs robotou-sshd-beta || true
+      - name: Stop the servers
+        if: always()
+        run: ci/sshd/stop.sh
