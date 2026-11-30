@@ -83,13 +83,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build the tests
-        run: cargo test -p robotou-remote --test sshd --test sftp --no-run
-      - name: SFTP client against a local sftp-server
+        run: cargo test -p robotou-remote --test sshd --test sftp --test remote_backend --no-run
+      - name: SFTP client and remote backend against a local sftp-server
         run: |
           if [ ! -x /usr/lib/openssh/sftp-server ]; then
             sudo apt-get update && sudo apt-get install -y openssh-sftp-server
           fi
           cargo test -p robotou-remote --test sftp -- --ignored
+          cargo test -p robotou-remote --test remote_backend -- --ignored
         env:
           ROBOTOU_TEST_SFTP_SERVER: /usr/lib/openssh/sftp-server
       - name: Start two throwaway SSH servers

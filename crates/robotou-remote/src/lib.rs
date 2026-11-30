@@ -2,6 +2,7 @@
 //! re-implements SSH, so the user's config, `known_hosts`, agent and jump hosts apply unchanged.
 //! Work that waits on the network runs on worker threads and reports through [`Connection::poll`].
 
+pub mod backend;
 pub mod connection;
 pub mod hosts;
 pub mod probe;
@@ -9,6 +10,7 @@ pub mod quote;
 pub mod sftp;
 pub mod ssh;
 
+pub use backend::RemoteBackend;
 pub use connection::{Connection, ConnectionState};
 pub use hosts::HostProfile;
 pub use probe::Capabilities;

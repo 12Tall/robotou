@@ -169,7 +169,20 @@ go-to-file through a remote backend.
         limit, symlinks listed as symlinks, replacing rename, exclusive create, directories,
         not-found errors; and 2 over `ssh` to the containers: a file written on alpha is read back
         and is not on beta, and SFTP to a host with the wrong key is refused.
-  - [ ] `RemoteBackend` (`FileSystemBackend` over SFTP) for the files tree and go-to-file.
+  - [x] `RemoteBackend`, the `FileSystemBackend` for a root on a host, over one kept SFTP session
+        (`RemoteBackend::over_ssh`). It lists like `LocalBackend`: `.git` hidden, dotfiles shown,
+        root and nested `.gitignore` files applied (a deeper `!pattern` re-includes), symlinks not
+        followed, and the same visit cap for `list_files`. A broken session is replaced and the
+        request tried once more; a session that fails to open is reported, not retried.
+        **Deviation from the local walk:** git's global excludes and `.git/info/exclude` are not
+        read, and a parent's `.gitignore` is re-read only when that directory is listed.
+  - [x] Tests: `tests/remote_backend.rs` lists one tree (nested rules, a re-include, `.git`,
+        dotfiles, a symlink) through the real `sftp-server` and through `LocalBackend`, and checks
+        that both give the same directories and files, a deep directory first included. It also
+        checks that a missing directory is NotFound, and that a server that dies is replaced by
+        exactly one new session. In `tests/sshd.rs`, a project made on alpha is listed over
+        `ssh`.
+  - [ ] The files tree and go-to-file on a remote workspace (open a profile's root).
 - [ ] Remote POSIX paths independent of the client OS; symlinks, permissions, encoding, large files.
 - [ ] Reuse the file explorer and editor; on-demand loading and remote search.
 - [ ] Local cache, unsaved-buffer journal and conflict-aware save.

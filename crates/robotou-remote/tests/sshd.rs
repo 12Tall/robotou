@@ -225,3 +225,51 @@ fn sftp_to_a_host_with_another_hosts_key_is_refused() {
         "{err:?}"
     );
 }
+
+#[test]
+#[ignore = "needs ci/sshd/start.sh"]
+fn the_remote_backend_lists_a_project_on_the_host_over_ssh() {
+    use robotou_core::workspace_fs::{FileSystemBackend, RelPath};
+
+    let ssh = ssh();
+    let mut sftp = robotou_remote::Sftp::spawn(ssh.sftp_command("alpha").unwrap()).unwrap();
+    let c = sftp.client();
+    let root = format!("{}/robotou-backend-test", c.realpath(".").unwrap());
+    let _ = c.mkdir(&root, 0o755);
+    let _ = c.mkdir(&format!("{root}/src"), 0o755);
+    let _ = c.mkdir(&format!("{root}/target"), 0o755);
+    for (file, text) in [
+        (".gitignore", "target/\n"),
+        ("src/main.rs", "fn main() {}\n"),
+        ("target/app", ""),
+    ] {
+        c.write_file(&format!("{root}/{file}"), text.as_bytes(), 0o644, false)
+            .unwrap();
+    }
+
+    let backend = robotou_remote::RemoteBackend::over_ssh(ssh, "alpha", &root).unwrap();
+    let mut names: Vec<(String, bool)> = backend
+        .list_dir(&RelPath::root())
+        .unwrap()
+        .into_iter()
+        .map(|e| (e.name, e.is_dir))
+        .collect();
+    names.sort();
+    let mut files: Vec<String> = backend
+        .list_files(1000)
+        .unwrap()
+        .into_iter()
+        .map(|p| p.as_str().to_string())
+        .collect();
+    files.sort();
+
+    for file in [".gitignore", "src/main.rs", "target/app"] {
+        c.remove(&format!("{root}/{file}")).unwrap();
+    }
+    for dir in ["src", "target", ""] {
+        c.rmdir(format!("{root}/{dir}").trim_end_matches('/'))
+            .unwrap();
+    }
+    assert_eq!(names, [(".gitignore".into(), false), ("src".into(), true)]);
+    assert_eq!(files, [".gitignore", "src/main.rs"]);
+}
