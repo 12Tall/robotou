@@ -95,5 +95,12 @@ In progress. The first slice is listed in ADR 0001, "Agreed scope", point 3.
         so a result from a cancelled or replaced attempt is dropped; there is one worker per
         connection; states are Disconnected, Connecting, Connected, AuthRequired, Unreachable and
         Failed.
-  - [ ] Reconnecting with capped backoff and jitter; per-service states.
+  - [x] Reconnecting: an unreachable or timed-out host is tried again after a delay that doubles
+        from 1 s to a 30 s cap, with ±20% jitter, and resets after a success. Host key, login and
+        other failures are never retried. A disconnect, or turning auto-reconnect off, drops a
+        pending retry, and there is still only one attempt at a time. The retry time is checked in
+        `poll` (no sleeping threads), and `retry_in` gives the UI its countdown.
+  - [ ] Per-service states (terminal, tasks, files) arrive with those services (M7.2–M7.4).
+        Detecting a dropped connection while connected needs a long-lived channel, which comes
+        with the terminal and SFTP sessions.
 - [ ] Remote workspace creation, host selector, root directory selection, global connection status.
