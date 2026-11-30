@@ -41,6 +41,15 @@ cargo test --workspace --all-features
 
 CI also treats compiler warnings as errors and runs the test suite on both Linux and Windows.
 
+Acceptance tests are ignored by default. CI runs them on Linux, Windows and macOS; locally they
+need `rust-analyzer` (`rustup component add rust-analyzer`) and `pyright-langserver`
+(`npm install --global pyright`) on PATH:
+
+```sh
+cargo test -p robotou-lsp --test real_servers -- --ignored
+cargo test -p robotou --test pty_smoke -- --ignored
+```
+
 ## Releases
 
 Push a tag like `v0.1.0` and GitHub Actions builds Linux, Windows and macOS binaries

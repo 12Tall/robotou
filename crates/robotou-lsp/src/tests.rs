@@ -157,6 +157,32 @@ fn lazy_start_and_document_sent_after_initialize() {
 }
 
 #[test]
+fn settings_change_is_announced_after_initialized_and_before_documents() {
+    let (mut h, root) = harness("settings-announce", FakeOpts::default());
+    h.manager
+        .sync(open(&root.join("src").join("main.rs"), 1, ""));
+    wait_running(&mut h.manager);
+    let mut order = Vec::new();
+    while order.last().map(String::as_str) != Some("textDocument/didOpen") {
+        let message = expect_log(&h.log, |m| m.get("method").is_some());
+        let method = message["method"].as_str().unwrap().to_string();
+        if method == "workspace/didChangeConfiguration" {
+            assert_eq!(message["params"], json!({ "settings": null }));
+        }
+        order.push(method);
+    }
+    assert_eq!(
+        order,
+        [
+            "initialize",
+            "initialized",
+            "workspace/didChangeConfiguration",
+            "textDocument/didOpen"
+        ]
+    );
+}
+
+#[test]
 fn incremental_changes_use_protocol_offsets() {
     for (encoding, start, end) in [(None, 3, 4), (Some("utf-8"), 5, 6)] {
         let opts = FakeOpts {
@@ -664,40 +690,4 @@ fn shutdown_stops_everything() {
     wait_running(&mut h.manager);
     h.manager.shutdown_all();
     assert!(h.manager.status().is_empty());
-}
-
-/// The language-server test against pyright. Needs `pyright-langserver` on PATH and takes a few
-/// seconds. Run with `cargo test -p robotou-lsp -- --ignored`.
-#[test]
-#[ignore = "needs pyright-langserver on PATH"]
-fn pyright_reports_a_type_error() {
-    let dir = std::env::temp_dir().join(format!("robotou-lsp-pyright-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    let file = dir.join("x.py");
-    fs::write(&file, "x: int = \"a\"\n").unwrap();
-    let mut manager = LspManager::new(LspConfig::defaults(), dir.clone());
-    manager.sync(DocSync::Open {
-        path: file.clone(),
-        version: 1,
-        text: "x: int = \"a\"\n".into(),
-        language: "python".into(),
-    });
-    let start = Instant::now();
-    let mut seen = Vec::new();
-    let mut found = false;
-    while start.elapsed() < Duration::from_secs(20) {
-        seen.extend(manager.poll());
-        found = seen.iter().any(|reply| matches!(
-            reply,
-            LspReply::Diagnostics { items, .. } if items.iter().any(|d| d.severity == robotou_core::Severity::Error)
-        ));
-        if found {
-            break;
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
-    eprintln!("pyright replies: {seen:?}");
-    manager.shutdown_all();
-    assert!(found, "no error diagnostic within 20 s; replies: {seen:?}");
 }

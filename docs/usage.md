@@ -28,6 +28,10 @@ Configuration is read at startup from the directory resolved by `directories::Pr
 - Windows: `%APPDATA%\robotou\config`.
 - macOS: `~/Library/Application Support/robotou`.
 
+Set `ROBOTOU_HOME` to a folder to keep everything elsewhere: configuration in `$ROBOTOU_HOME/config`,
+and sessions, logs and other data in `$ROBOTOU_HOME/data`. The tests use this to stay out of your
+real folders.
+
 `config.toml` holds LSP, Agent/provider and browser settings; `keymap.toml` holds key overrides.
 The **settings** workspace shows the resolved paths and configuration help. Opening the workspace
 alone does not read or create the files; choose a file explicitly. Keep API keys in environment

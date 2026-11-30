@@ -457,6 +457,13 @@ impl LspManager {
         let queued = std::mem::take(&mut server.queued);
         if let Some(client) = server.client.as_ref() {
             client.notify("initialized", json!({}));
+            // Some servers load their settings only on this notification: pyright, given the
+            // workspaceFolders capability, analyses nothing until it arrives. `null` tells them to
+            // pull settings through `workspace/configuration`, which gets defaults.
+            client.notify(
+                "workspace/didChangeConfiguration",
+                json!({ "settings": null }),
+            );
         }
         let mut paths: Vec<PathBuf> = self
             .docs
