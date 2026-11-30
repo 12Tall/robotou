@@ -23,7 +23,7 @@ use crate::remote_files::Copies;
 /// Opens the files of `root` on `destination`; replaced in tests.
 pub type OpenFiles = fn(destination: &str, root: &str) -> Result<Arc<dyn RemoteFiles>, String>;
 
-fn open_over_ssh(destination: &str, root: &str) -> Result<Arc<dyn RemoteFiles>, String> {
+pub(crate) fn open_over_ssh(destination: &str, root: &str) -> Result<Arc<dyn RemoteFiles>, String> {
     let backend = robotou_remote::RemoteBackend::over_ssh(
         robotou_remote::OpenSsh::default(),
         destination,

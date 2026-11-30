@@ -947,3 +947,199 @@ fn run_in_a_remote_workspace_goes_to_the_host_never_to_a_local_shell() {
         .into_bytes();
     assert!(!String::from_utf8_lossy(&local).contains("make"));
 }
+
+/// Runs `command` on `host` with the system `ssh` and returns its output.
+fn on_host(host: &str, command: &str) -> String {
+    let out = std::process::Command::new("ssh")
+        .args(["-o", "BatchMode=yes", "-T", "--", host, command])
+        .output()
+        .expect("run ssh");
+    assert!(
+        out.status.success(),
+        "{command}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// Polls `file` on `host` until it has text, for up to 3 minutes.
+fn wait_for_host_file(host: &str, file: &str, app: &mut App) -> String {
+    let start = Instant::now();
+    loop {
+        let text = on_host(host, &format!("cat '{file}' 2>/dev/null || true"));
+        if !text.trim().is_empty() {
+            return text;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(180),
+            "{file} never appeared"
+        );
+        app.tick();
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+/// The M7.4 (MVP) gate, in the app with everything real but the agent's model: the real `ssh`,
+/// SFTP, git, tmux and cargo on the host named by `ROBOTOU_TEST_SSH_HOST`. The agent's tool
+/// calls are made directly, as a model would ask for them; no model provider is involved.
+/// Connect → open the project → edit → save → git diff → build/test → agent edit/test →
+/// disconnect/reconnect → back to local, where editing and saving still work.
+/// The host project is `~/robotou-remote-test/m7-4-mvp`, made and removed here.
+#[test]
+#[ignore = "needs ROBOTOU_TEST_SSH_HOST and a real host with git, tmux and cargo"]
+fn mvp_gate_on_a_real_host() {
+    let host = std::env::var("ROBOTOU_TEST_SSH_HOST").expect("set ROBOTOU_TEST_SSH_HOST");
+    let home = on_host(&host, "printf %s \"$HOME\"");
+    let root = format!("{home}/robotou-remote-test/m7-4-mvp");
+    let session = "robotou-mvp";
+    on_host(
+        &host,
+        &format!(
+            "tmux kill-session -t {session} 2>/dev/null; rm -rf '{root}' && \
+             mkdir -p '{home}/robotou-remote-test' && \
+             \"$HOME/.cargo/bin/cargo\" new -q --lib '{root}' && cd '{root}' && git add -A && \
+             git -c user.name=robotou -c user.email=robotou@test.invalid commit -q -m init"
+        ),
+    );
+    let lib_on_host = format!("{root}/src/lib.rs");
+
+    let local = scratch("mvp-local");
+    std::fs::write(local.join("notes.txt"), "local notes\n").unwrap();
+    let mut app = App::new_with_root(&local);
+    app.remote.transport = Arc::new(robotou_remote::OpenSsh::default());
+    app.remote.open_files = crate::remote::open_over_ssh;
+    app.remote.cache_base = Some(scratch("mvp-cache"));
+    app.remote.hosts = robotou_remote::hosts::profiles_from_toml(&format!(
+        "[[remote.hosts]]\nid = 'mvp'\ndestination = '{host}'\nroot = '{root}'\n"
+    ))
+    .unwrap();
+    let terminal = app.docks.terminal;
+    app.panes.insert(
+        terminal,
+        Box::new(robotou_term::TerminalPane::new(local.clone())),
+    );
+
+    // Connect and open the project.
+    app.execute("remote.open", vec!["mvp".into()]).unwrap();
+    wait_until(&mut app, "the workspace never opened", |app| {
+        app.tick();
+        app.remote.workspace.is_some()
+    });
+
+    // Edit and save: the host has it.
+    let lib = app.files_root().join("src").join("lib.rs");
+    app.open_file(lib.clone());
+    editor_text(&mut app, &lib);
+    app.execute("editor.insert_text", vec!["// edited in robotou\n".into()])
+        .unwrap();
+    app.execute("editor.save", Vec::new()).unwrap();
+    settle_files(&mut app);
+    let after_save = on_host(&host, &format!("cat '{lib_on_host}'"));
+
+    // Git diff on the host.
+    let (diff_ok, diff) = agent_call(&mut app, "git_diff", serde_json::json!({}));
+    let (_, status) = agent_call(&mut app, "git_status", serde_json::json!({}));
+
+    // Build and test on the host, in the remote terminal.
+    app.execute("remote.terminal", Vec::new()).unwrap();
+    wait_until(
+        &mut app,
+        "the remote terminal never showed its prompt",
+        |app| {
+            app.panes[&terminal]
+                .recent_output_in("mvp (remote)", 30)
+                .is_some_and(|t| t.contains("m7-4-mvp"))
+        },
+    );
+    app.execute(
+        "term.run",
+        vec!["cargo test -q > run.log 2>&1; echo $? > run.code".into()],
+    )
+    .unwrap();
+    let run_code = wait_for_host_file(&host, &format!("{root}/run.code"), &mut app);
+    let run_log = on_host(&host, &format!("cat '{root}/run.log'"));
+
+    // The agent edits and tests on the host.
+    let (edit_ok, edit) = agent_call(
+        &mut app,
+        "edit_file",
+        serde_json::json!({"path": "src/lib.rs", "old_text": "left + right", "new_text": "left.wrapping_add(right)"}),
+    );
+    let (test_ok, agent_test) = agent_call(
+        &mut app,
+        "run_command",
+        serde_json::json!({"command": "cargo test -q 2>&1", "timeout_secs": 170}),
+    );
+    let (_, found) = agent_call(
+        &mut app,
+        "search_text",
+        serde_json::json!({"pattern": "wrapping_add"}),
+    );
+
+    // Disconnect and reconnect; the project opens again and saving still works.
+    app.execute("ssh.disconnect", Vec::new()).unwrap();
+    let closed = app.remote.workspace.is_none();
+    app.execute("remote.open", vec!["mvp".into()]).unwrap();
+    wait_until(&mut app, "the workspace never reopened", |app| {
+        app.tick();
+        app.remote.workspace.is_some()
+    });
+    app.open_file(lib.clone());
+    let reopened = editor_text(&mut app, &lib);
+    app.execute("editor.insert_text", vec!["// after reconnecting\n".into()])
+        .unwrap();
+    app.execute("editor.save", Vec::new()).unwrap();
+    settle_files(&mut app);
+    let after_reconnect = on_host(&host, &format!("cat '{lib_on_host}'"));
+
+    // Back to local: editing and saving a local file works as before.
+    app.execute("remote.close", Vec::new()).unwrap();
+    let notes = local.join("notes.txt");
+    app.open_file(notes.clone());
+    editor_text(&mut app, &notes);
+    app.execute("editor.insert_text", vec!["edited ".into()])
+        .unwrap();
+    app.execute("editor.save", Vec::new()).unwrap();
+    let local_after = std::fs::read_to_string(&notes).unwrap();
+    let local_ls = on_host(&host, &format!("ls '{root}'"));
+
+    drop(app);
+    on_host(
+        &host,
+        &format!("tmux kill-session -t {session} 2>/dev/null; rm -rf '{root}'"),
+    );
+    eprintln!("git status on the host:\n{status}\nagent test:\n{agent_test}\nsearch: {found}");
+
+    assert!(
+        after_save.starts_with("// edited in robotou\n"),
+        "{after_save}"
+    );
+    assert!(diff_ok && diff.contains("+// edited in robotou"), "{diff}");
+    assert!(
+        status.contains(" M src/lib.rs") || status.contains("M  src/lib.rs"),
+        "{status}"
+    );
+    assert_eq!(run_code.trim(), "0", "cargo test on the host:\n{run_log}");
+    assert!(run_log.contains("test result: ok"), "{run_log}");
+    assert!(edit_ok && edit.contains("saved on the host"), "{edit}");
+    assert!(
+        test_ok && agent_test.starts_with("exit code 0"),
+        "{agent_test}"
+    );
+    assert!(agent_test.contains("test result: ok"), "{agent_test}");
+    assert!(found.contains("src/lib.rs:"), "{found}");
+    assert!(closed, "disconnecting closed the workspace");
+    assert!(reopened.contains("left.wrapping_add(right)"), "{reopened}");
+    // The file stayed open in the editor, so the cursor is where it was: only the contents count.
+    assert!(
+        after_reconnect.contains("// after reconnecting\n")
+            && after_reconnect.contains("// edited in robotou\n")
+            && after_reconnect.contains("left.wrapping_add(right)"),
+        "{after_reconnect}"
+    );
+    assert_eq!(local_after, "edited local notes\n");
+    assert!(
+        !local_ls.contains("notes.txt"),
+        "nothing local went to the host"
+    );
+}

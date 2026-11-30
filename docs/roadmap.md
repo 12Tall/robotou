@@ -38,9 +38,10 @@ CI passing. Settings is merged with Linux/Windows CI passing; human terminal acc
 See [M7: Remote Development](milestones/m7-remote-development.md), the
 [master plan](milestones/m7-remote-development-plan.md) and
 [ADR 0001](architecture/adr-0001-remote-transport.md). M7 goes ahead of the open backlog items below.
-Phase 0, M7.1 (workspace foundation and SSH), M7.2 (remote files and editing through a local
-cache) and M7.3 (a remote terminal in tmux that survives lost connections) are done; M7.4
-(remote git, tasks and agent: the MVP) is next.
+Phase 0 and M7.1–M7.4 are done: the MVP. Over SSH you can open a project on a host, edit and
+save its files (conflict-checked), use git, build and test, use a terminal that survives lost
+connections, and let the agent work there. M7.5 (offline sync, remote LSP, port forwarding) is
+next.
 
 ## Follow-up backlog
 
