@@ -1,6 +1,6 @@
 //! The host picker, `/ssh` commands and the connection on the status line, with a fake `ssh`.
 
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -192,4 +192,93 @@ fn ssh_status_reports_the_connection() {
     let (mut app, _) = app_with(probe_ok());
     app.execute("ssh.status", Vec::new()).unwrap();
     assert!(status_line(&mut app).contains("SSH: not connected"));
+}
+
+/// `slow` answers only once released and records whether it was told to stop; other hosts answer
+/// at once. Every answer names the host that gave it.
+struct TwoHosts {
+    slow: &'static str,
+    release: Mutex<bool>,
+    released: std::sync::Condvar,
+    slow_cancelled: AtomicBool,
+    slow_done: AtomicBool,
+}
+
+impl Transport for TwoHosts {
+    fn run(
+        &self,
+        destination: &str,
+        _remote_command: &str,
+        _timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<RunOutput, SshError> {
+        if destination == self.slow {
+            let mut go = self.release.lock().unwrap();
+            while !*go {
+                go = self.released.wait(go).unwrap();
+            }
+            self.slow_cancelled
+                .store(cancel.load(Ordering::SeqCst), Ordering::SeqCst);
+        }
+        let report = REPORT.replace(
+            "robotou-probe-begin\n",
+            &format!("robotou-probe-begin\nhostname={destination}\n"),
+        );
+        if destination == self.slow {
+            self.slow_done.store(true, Ordering::SeqCst);
+        }
+        Ok(RunOutput {
+            status: Some(0),
+            stdout: report.into_bytes(),
+            stderr: String::new(),
+        })
+    }
+}
+
+#[test]
+fn switching_hosts_mid_login_shows_only_the_new_host() {
+    let mut app = App::new_default();
+    let fake = Arc::new(TwoHosts {
+        slow: "alpha",
+        release: Mutex::new(false),
+        released: std::sync::Condvar::new(),
+        slow_cancelled: AtomicBool::new(false),
+        slow_done: AtomicBool::new(false),
+    });
+    app.remote.transport = fake.clone();
+    app.execute("ssh.connect", vec!["alpha".into()]).unwrap();
+    app.tick();
+    assert!(status_line(&mut app).contains("SSH alpha: connecting"));
+
+    app.execute("ssh.connect", vec!["beta".into()]).unwrap();
+    settle(&mut app);
+    let Some(ConnectionState::Connected(caps)) = app.remote.connection.as_ref().map(|c| c.state())
+    else {
+        panic!("beta did not connect");
+    };
+    assert_eq!(caps.hostname, "beta");
+
+    // alpha's login finishes late; it was told to stop, and its answer changes nothing.
+    *fake.release.lock().unwrap() = true;
+    fake.released.notify_all();
+    let start = Instant::now();
+    while !fake.slow_done.load(Ordering::SeqCst) {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        fake.slow_cancelled.load(Ordering::SeqCst),
+        "alpha was not cancelled"
+    );
+    for _ in 0..5 {
+        app.tick();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let line = status_line(&mut app);
+    assert!(line.contains("SSH beta: connected"), "{line}");
+    assert!(!line.contains("alpha"), "{line}");
+    assert_eq!(
+        app.remote.connection.as_ref().unwrap().destination(),
+        "beta"
+    );
 }

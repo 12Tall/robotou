@@ -38,7 +38,8 @@ CI passing. Settings is merged with Linux/Windows CI passing; human terminal acc
 See [M7: Remote Development](milestones/m7-remote-development.md), the
 [master plan](milestones/m7-remote-development-plan.md) and
 [ADR 0001](architecture/adr-0001-remote-transport.md). M7 goes ahead of the open backlog items below.
-Phase 0 (audit, baseline, architecture decision) is done; M7.1 (workspace foundation and SSH) is next.
+Phase 0 (audit, baseline, architecture decision) and M7.1 (workspace foundation and SSH) are done;
+M7.2 (remote files and editing, through a local cache) is next.
 
 ## Follow-up backlog
 

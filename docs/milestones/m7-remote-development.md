@@ -40,7 +40,18 @@ Confirmed decisions so far:
 
 ## M7.1 — Workspace foundation and SSH
 
-In progress. The first slice is listed in ADR 0001, "Agreed scope", point 3.
+**Gate: met** (2026-11-30). The first slice is listed in ADR 0001, "Agreed scope", point 3.
+
+- Local development passes regression tests: `cargo test --workspace`, 749 passed, 0 failed, plus
+  the LSP and PTY acceptance tests on Linux, Windows and macOS.
+- A real SSH host can authenticate and disconnect: the opt-in `tests/pty_ssh.rs` on the loopback
+  host (below).
+- Wrong-host and stale-event tests pass: `tests/sshd.rs`, 6 of 6, against the sshd containers in
+  CI run 46354223314 (PR #22).
+
+Carried over, each into the milestone that brings what it needs: remote workspace creation and
+root selection, and routing the files tree through a remote backend (M7.2, remote files); per-service
+connection states and detecting a dropped connection (M7.3, the long-lived terminal channel).
 
 - [x] Workspace identity, capabilities and LocalBackend adapters without changing existing behaviour.
       (Capabilities arrive with the connection probe below.)
@@ -116,3 +127,19 @@ In progress. The first slice is listed in ADR 0001, "Agreed scope", point 3.
         quit cleanly.
   - [ ] Remote workspace creation and root directory selection need remote files (M7.2). Until then
         the workspace target stays local, so a saved session stays openable.
+- [x] Wrong-host and stale-event tests against real SSH servers: `ci/sshd/` starts two throwaway
+      sshd containers, `alpha` and `beta`, and CI's "SSH servers" job runs `tests/sshd.rs` against
+      them. The script makes every key itself and writes each server's public host key straight
+      into the test `known_hosts`, so nothing is trusted on first use and `StrictHostKeyChecking`
+      stays `yes`. The tests check that:
+  - each host answers as itself, with both connecting at once; the probe now reports the host
+    name (`uname -n`) so a test can tell which machine answered;
+  - alpha's address with beta's expected key is refused as a changed host key, and isn't retried;
+  - an unknown host key and a wrong user are refused, and aren't retried;
+  - a closed port is unreachable and is retried; a disconnect drops the retry;
+  - a real successful login whose answer arrives after a disconnect is dropped (the transport
+    ignores the cancel flag, so the stale answer really arrives), and the next attempt applies.
+
+  In the app, a unit test switches from a host whose login hangs to another: the first login is
+  cancelled, and its late answer never reaches the status line. `SshOptions::config_file`
+  (`ssh -F`) was added so the tests use their own SSH config; the app still uses the user's.

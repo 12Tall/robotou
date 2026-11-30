@@ -1,0 +1,188 @@
+//! Tests against two throwaway SSH servers started by `ci/sshd/start.sh`, which writes an SSH
+//! config for them. They are ignored by default and run in CI's "SSH servers" job:
+//!
+//! ```sh
+//! ci/sshd/start.sh "$DIR"
+//! ROBOTOU_TEST_SSHD_CONFIG="$DIR/ssh_config" cargo test -p robotou-remote --test sshd -- --ignored
+//! ```
+//!
+//! Without `ROBOTOU_TEST_SSHD_CONFIG` they fail rather than pass without running.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use robotou_remote::{
+    Connection, ConnectionState, OpenSsh, RunOutput, SshError, SshOptions, Transport,
+};
+
+fn ssh() -> OpenSsh {
+    let config = std::env::var_os("ROBOTOU_TEST_SSHD_CONFIG")
+        .expect("set ROBOTOU_TEST_SSHD_CONFIG to the ssh_config ci/sshd/start.sh wrote");
+    OpenSsh::new(SshOptions {
+        config_file: Some(PathBuf::from(config)),
+        ..SshOptions::default()
+    })
+}
+
+fn settle(conn: &mut Connection) {
+    let start = Instant::now();
+    while conn.state() == &ConnectionState::Connecting {
+        assert!(start.elapsed() < Duration::from_secs(60), "no result");
+        conn.poll();
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn connect(destination: &str) -> Connection {
+    let mut conn = Connection::new(destination, Arc::new(ssh()));
+    conn.connect();
+    settle(&mut conn);
+    conn
+}
+
+fn hostname(conn: &Connection) -> &str {
+    match conn.state() {
+        ConnectionState::Connected(caps) => &caps.hostname,
+        other => panic!("{}: {other:?}", conn.destination()),
+    }
+}
+
+#[test]
+#[ignore = "needs ci/sshd/start.sh"]
+fn each_host_answers_as_itself() {
+    // Both at once, so neither connection can borrow the other's result.
+    let mut alpha = Connection::new("alpha", Arc::new(ssh()));
+    let mut beta = Connection::new("beta", Arc::new(ssh()));
+    alpha.connect();
+    beta.connect();
+    settle(&mut alpha);
+    settle(&mut beta);
+    assert_eq!(hostname(&alpha), "robotou-alpha");
+    assert_eq!(hostname(&beta), "robotou-beta");
+    let ConnectionState::Connected(caps) = alpha.state() else {
+        unreachable!()
+    };
+    assert_eq!(caps.home, "/home/robotou");
+    assert!(caps.tmux.is_some() && caps.git.is_some(), "{caps:?}");
+}
+
+#[test]
+#[ignore = "needs ci/sshd/start.sh"]
+fn a_host_with_another_hosts_key_is_refused_and_not_retried() {
+    let conn = connect("alpha-claiming-beta");
+    assert!(
+        matches!(
+            conn.state(),
+            ConnectionState::AuthRequired(SshError::HostKeyChanged(_))
+        ),
+        "{:?}",
+        conn.state()
+    );
+    assert_eq!(conn.retry_in(Instant::now()), None);
+}
+
+#[test]
+#[ignore = "needs ci/sshd/start.sh"]
+fn an_unknown_host_key_is_refused() {
+    let conn = connect("alpha-unknown");
+    assert!(
+        matches!(
+            conn.state(),
+            ConnectionState::AuthRequired(SshError::HostKeyUnknown(_))
+        ),
+        "{:?}",
+        conn.state()
+    );
+    assert_eq!(conn.retry_in(Instant::now()), None);
+}
+
+#[test]
+#[ignore = "needs ci/sshd/start.sh"]
+fn a_wrong_user_needs_authentication() {
+    let conn = connect("alpha-wrong-user");
+    assert!(
+        matches!(
+            conn.state(),
+            ConnectionState::AuthRequired(SshError::AuthRequired(_))
+        ),
+        "{:?}",
+        conn.state()
+    );
+    assert_eq!(conn.retry_in(Instant::now()), None);
+}
+
+#[test]
+#[ignore = "needs ci/sshd/start.sh"]
+fn a_closed_port_is_unreachable_and_retried() {
+    let mut conn = connect("closed-port");
+    assert!(
+        matches!(conn.state(), ConnectionState::Unreachable(_)),
+        "{:?}",
+        conn.state()
+    );
+    assert!(conn.retry_in(Instant::now()).is_some());
+    conn.disconnect();
+    assert_eq!(conn.retry_in(Instant::now()), None);
+}
+
+/// The real `ssh`, except that it never sees the cancel flag, so a login that was given up on
+/// still finishes and its answer still arrives: a stale result.
+struct Uncancellable {
+    ssh: OpenSsh,
+    finished: AtomicUsize,
+}
+
+impl Transport for Uncancellable {
+    fn run(
+        &self,
+        destination: &str,
+        remote_command: &str,
+        timeout: Duration,
+        _cancel: &AtomicBool,
+    ) -> Result<RunOutput, SshError> {
+        let out = self.ssh.run(
+            destination,
+            remote_command,
+            timeout,
+            &AtomicBool::new(false),
+        );
+        self.finished.fetch_add(1, Ordering::SeqCst);
+        out
+    }
+}
+
+fn wait_finished(transport: &Uncancellable, count: usize) {
+    let start = Instant::now();
+    while transport.finished.load(Ordering::SeqCst) < count {
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "ssh never finished"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+#[ignore = "needs ci/sshd/start.sh"]
+fn a_successful_login_that_arrives_after_disconnect_is_dropped() {
+    let transport = Arc::new(Uncancellable {
+        ssh: ssh(),
+        finished: AtomicUsize::new(0),
+    });
+    let mut conn = Connection::new("alpha", transport.clone());
+    conn.connect();
+    conn.disconnect();
+    // The login succeeds on the server, and its answer reaches the connection...
+    wait_finished(&transport, 1);
+    // ...which ignores it, since it belongs to an attempt that was given up on.
+    assert!(!conn.poll());
+    assert_eq!(conn.state(), &ConnectionState::Disconnected);
+
+    // A new attempt is applied as usual.
+    conn.connect();
+    settle(&mut conn);
+    assert_eq!(hostname(&conn), "robotou-alpha");
+}
