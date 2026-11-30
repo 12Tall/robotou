@@ -399,6 +399,10 @@ mod tests {
             let _ = self.gate.lock().unwrap().recv();
             self.inner.list_dir(dir)
         }
+
+        fn list_files(&self, cap: usize) -> io::Result<Vec<RelPath>> {
+            self.inner.list_files(cap)
+        }
     }
 
     #[test]

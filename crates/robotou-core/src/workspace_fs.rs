@@ -138,6 +138,12 @@ pub trait FileSystemBackend: Send + Sync {
     /// The entries directly inside `dir`, in no particular order. `.git` and entries the
     /// workspace's ignore rules exclude are left out.
     fn list_dir(&self, dir: &RelPath) -> io::Result<Vec<DirEntry>>;
+
+    /// Every regular file under the root, in no particular order, with the same rules as
+    /// [`FileSystemBackend::list_dir`]. Stops after `cap` entries (files and directories) have
+    /// been visited, so a huge tree costs a bounded amount. Names that are not valid UTF-8 are
+    /// left out.
+    fn list_files(&self, cap: usize) -> io::Result<Vec<RelPath>>;
 }
 
 /// The backend for a root on this machine. Listings apply `.gitignore` rules, even outside a
@@ -185,6 +191,26 @@ impl FileSystemBackend for LocalBackend {
                 name: entry.file_name().to_string_lossy().into_owned(),
                 is_dir: entry.file_type().is_some_and(|t| t.is_dir()),
             })
+            .collect())
+    }
+
+    fn list_files(&self, cap: usize) -> io::Result<Vec<RelPath>> {
+        if !std::fs::metadata(&self.root)?.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                format!("not a directory: {}", self.root.display()),
+            ));
+        }
+        let walker = WalkBuilder::new(&self.root)
+            .hidden(false)
+            .require_git(false)
+            .filter_entry(|entry| entry.depth() == 0 || entry.file_name() != OsStr::new(".git"))
+            .build();
+        Ok(walker
+            .filter_map(Result::ok)
+            .take(cap)
+            .filter(|entry| entry.depth() > 0 && entry.file_type().is_some_and(|t| t.is_file()))
+            .filter_map(|entry| RelPath::from_local(&self.root, entry.path()).ok())
             .collect())
     }
 }
@@ -266,6 +292,24 @@ mod tests {
             .is_err());
         assert!(backend
             .list_dir(&RelPath::parse("README.md").unwrap())
+            .is_err());
+
+        std::fs::write(dir.join("src").join("main.rs"), "").unwrap();
+        std::fs::write(dir.join("target").join("out.bin"), "").unwrap();
+        let mut files: Vec<String> = backend
+            .list_files(20_000)
+            .unwrap()
+            .iter()
+            .map(|f| f.as_str().to_string())
+            .collect();
+        files.sort();
+        assert_eq!(files, [".gitignore", "README.md", "src/main.rs"]);
+        assert!(
+            backend.list_files(1).unwrap().is_empty(),
+            "the root alone uses the cap"
+        );
+        assert!(LocalBackend::new(&dir.join("missing"))
+            .list_files(10)
             .is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }

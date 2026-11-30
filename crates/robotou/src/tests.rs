@@ -88,6 +88,19 @@ fn type_text(app: &mut App, text: &str) {
     }
 }
 
+/// Ticks the app until the go-to-file popup has its file list.
+fn wait_for_goto_files(app: &mut App) {
+    let start = Instant::now();
+    while matches!(&app.mode, Mode::GotoFile(state) if state.is_loading()) {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "file list did not arrive"
+        );
+        app.tick();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 /// Renders the app into a 100x30 test buffer and returns its text.
 fn screen(app: &mut App) -> String {
     let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("test backend");
@@ -168,6 +181,7 @@ fn goto_file_filters_and_opens_the_match() {
     let fixture = Fixture::new();
     let mut app = App::new_with_root(&fixture.root());
     app.execute("goto.file", Vec::new()).unwrap();
+    wait_for_goto_files(&mut app);
     assert!(matches!(app.mode, Mode::GotoFile(_)));
     type_text(&mut app, "main");
     press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
@@ -181,11 +195,48 @@ fn goto_file_popup_renders_matches() {
     let fixture = Fixture::new();
     let mut app = App::new_with_root(&fixture.root());
     app.execute("goto.file", Vec::new()).unwrap();
+    wait_for_goto_files(&mut app);
     type_text(&mut app, "read");
     let text = screen(&mut app);
     assert!(text.contains("Go to file"));
     assert!(text.contains("README.md"));
     assert!(!text.contains("target"), "ignored paths are not listed");
+}
+
+#[test]
+fn goto_file_opens_at_once_and_fills_in_the_list() {
+    let fixture = Fixture::new();
+    let mut app = App::new_with_root(&fixture.root());
+    app.execute("goto.file", Vec::new()).unwrap();
+    // The popup is up before the listing; typing works meanwhile and filters what arrives.
+    assert!(matches!(app.mode, Mode::GotoFile(_)));
+    type_text(&mut app, "read");
+    wait_for_goto_files(&mut app);
+    let text = screen(&mut app);
+    assert!(text.contains("Go to file"));
+    assert!(!text.contains("loading"));
+    assert!(text.contains("README.md"));
+    if let Mode::GotoFile(state) = &app.mode {
+        assert_eq!(state.query, "read");
+    }
+}
+
+#[test]
+fn closing_a_loading_goto_popup_lets_its_worker_finish() {
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let (finished, done) = std::sync::mpsc::channel::<()>();
+    let mut state = crate::modes::GotoState::loading(move || {
+        let _ = wait.recv();
+        let _ = finished.send(());
+        vec![std::path::PathBuf::from("late.rs")]
+    });
+    assert!(state.is_loading());
+    assert!(!state.poll(), "nothing has arrived yet");
+    // Closing the popup drops the receiver; the worker's late answer goes nowhere.
+    drop(state);
+    release.send(()).unwrap();
+    done.recv_timeout(Duration::from_secs(10))
+        .expect("the worker ran to the end");
 }
 
 #[test]

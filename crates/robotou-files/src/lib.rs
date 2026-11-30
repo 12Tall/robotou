@@ -7,13 +7,13 @@ pub mod tree;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use ignore::WalkBuilder;
 use ratatui::buffer::Buffer as Screen;
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
+use robotou_core::workspace_fs::{FileSystemBackend, LocalBackend};
 use robotou_core::{CommandId, Ctx, Handled, MenuItem, Pane, PaneEvent, PaneKind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -49,22 +49,15 @@ pub struct FilesPane {
 }
 
 /// Lists the files under `root`, relative to it and sorted, for the go-to-file popup. Stops
-/// after `cap` entries have been visited, and skips `.git` and git-ignored paths.
+/// after `cap` entries have been visited, and skips `.git` and git-ignored paths. This walks the
+/// disk, so the app calls it off the UI thread.
 pub fn project_files(root: &Path, cap: usize) -> Vec<PathBuf> {
-    let walker = WalkBuilder::new(root)
-        .hidden(false)
-        .require_git(false)
-        .filter_entry(|entry| entry.depth() == 0 || entry.file_name() != ".git")
-        .build();
-    let mut files = Vec::new();
-    for entry in walker.filter_map(Result::ok).take(cap) {
-        if entry.depth() == 0 || !entry.file_type().is_some_and(|t| t.is_file()) {
-            continue;
-        }
-        if let Ok(rel) = entry.path().strip_prefix(root) {
-            files.push(rel.to_path_buf());
-        }
-    }
+    let mut files: Vec<PathBuf> = LocalBackend::new(root)
+        .list_files(cap)
+        .unwrap_or_default()
+        .iter()
+        .map(|rel| rel.to_local(Path::new("")))
+        .collect();
     files.sort();
     files
 }

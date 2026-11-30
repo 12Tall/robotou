@@ -66,8 +66,13 @@ Add to `robotou-core`, with no dependency on remote code:
   stored on `Workspace` and in sessions (older sessions load as `Local` at the current directory, so
   the format stays compatible).
 - A narrow `FileSystemBackend`-style contract (list, stat, read, write, rename, remove) with a
-  `LocalBackend` that wraps today's code, introduced feature by feature; editor and files tree move
-  their I/O behind it **and** off the UI thread before any remote backend is used.
+  `LocalBackend` that wraps today's code, introduced feature by feature. The files tree and
+  go-to-file listings move behind it **and** off the UI thread before any remote backend is used.
+- **The editor keeps local paths and synchronous file I/O** (revised 2026-11-30, see below).
+  Remote files are edited through a local cache: the remote layer fetches a file into the cache before
+  it is opened, and uploads saved cache files in the background after checking that the remote copy
+  has not changed since it was fetched (plan §4.5, M7.2). Navigation, agent writes and editing work
+  unchanged, and editing keeps working while the connection is down.
 - A new `robotou-remote` crate (depends on `robotou-core` only) owns host profiles, the `ssh`
   process wrapper, the connection state machine with generations, capability probes and the SFTP client.
 
@@ -98,5 +103,15 @@ Agreed by the user on 2026-11-30:
 1. Option A, including the in-house SFTP client and no async runtime.
 2. `WorkspaceTarget` on `Workspace`, plus the backend contract, in `robotou-core`.
 3. The first M7.1 vertical slice: *host profile → connect/probe (BatchMode) → status bar shows
-   connection and capabilities → disconnect*, with LocalBackend migration of the editor and files tree
-   (off the UI thread) as its prerequisite.
+   connection and capabilities → disconnect*, with LocalBackend migration of the files tree and
+   go-to-file (off the UI thread) as its prerequisite.
+
+### Revision 2026-11-30: editor I/O stays local
+
+Point 3 first also moved editor open/save behind the backend and off the UI thread. The caller audit
+showed why that was a poor fit:
+- the app uses a file right after asking the editor to open it (focus, LSP jumps);
+- the agent's write tool expects a synchronous result;
+- the editor opens absolute paths outside the workspace root, which `RelPath` cannot express.
+
+The user agreed to the local-cache design above instead.

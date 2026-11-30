@@ -50,8 +50,12 @@ In progress. The first slice is listed in ADR 0001, "Agreed scope", point 3.
         results on the pane's tick. Expanding, refreshing and restoring a session behave as before,
         and rendering is unchanged (no snapshot changed). A test with a gated backend shows the
         caller is never blocked.
-  - [ ] Editor open, stat and save through the backend, off the UI thread.
-  - [ ] Go-to-file (`project_files`) still walks the whole project on the UI thread.
+  - [x] ~~Editor open, stat and save through the backend~~: dropped by agreement. The editor keeps
+        local paths, and remote files go through a local cache (ADR 0001, revision 2026-11-30; M7.2).
+  - [x] Go-to-file lists files through the backend (`FileSystemBackend::list_files`, same walk
+        rules and 20,000-entry cap) on a worker thread. The popup opens at once, shows "loading…"
+        in its title, accepts typing meanwhile, and drops a late listing when it is closed. File
+        names that are not valid UTF-8 are no longer listed, since workspace paths are text.
   - [ ] `WorkspaceTarget` on `Workspace`, and in sessions.
 - [ ] Migrate filesystem and process access incrementally; request routing and isolation tests.
 - [ ] Host profiles, SSH config import, authentication, ProxyJump, host identity verification.
