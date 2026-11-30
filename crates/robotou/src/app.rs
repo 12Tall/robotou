@@ -1152,6 +1152,19 @@ impl App {
             "session.save" => {
                 if let Some(name) = args.first() {
                     robotou_core::session::session_path(name).context("invalid session name")?;
+                }
+                if !self.persist {
+                    // Saving is off, e.g. the saved session is a remote workspace this build
+                    // cannot open: only an explicit new name turns it on.
+                    match args.first() {
+                        Some(name) if *name != self.session_name => self.persist = true,
+                        _ => bail!(
+                            "not saving over session {}: use /save <new name>",
+                            self.session_name
+                        ),
+                    }
+                }
+                if let Some(name) = args.first() {
                     self.session_name = name.clone();
                 }
                 self.save_now()?;

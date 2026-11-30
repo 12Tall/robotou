@@ -36,7 +36,8 @@ struct App {
 }
 
 impl App {
-    fn start(project: &Path, home: &Path, session: &str) -> App {
+    /// Starts robotou in `project` with its data under `home`. `fresh` ignores the saved session.
+    fn start(project: &Path, home: &Path, session: &str, fresh: bool) -> App {
         let pair = native_pty_system()
             .openpty(PtySize {
                 rows: ROWS,
@@ -46,7 +47,10 @@ impl App {
             })
             .expect("open a pseudo terminal");
         let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_robotou"));
-        cmd.args(["--fresh", "--session", session]);
+        cmd.args(["--session", session]);
+        if fresh {
+            cmd.arg("--fresh");
+        }
         cmd.cwd(project);
         cmd.env("TERM", "xterm-256color");
         cmd.env(robotou_core::config::HOME_ENV, home);
@@ -193,7 +197,7 @@ fn open_edit_save_and_quit() {
     fs::write(&file, "pty-smoke-marker\n").unwrap();
     let session = format!("pty-smoke-{}", std::process::id());
 
-    let mut app = App::start(&project, &home, &session);
+    let mut app = App::start(&project, &home, &session, true);
     // Go to file (Alt+N), pick notes.txt, and check its text is shown in the editor.
     app.wait_for("notes.txt");
     app.send(b"\x1bn");
@@ -232,4 +236,42 @@ fn open_edit_save_and_quit() {
     let _ = fs::remove_dir_all(&home);
     assert!(succeeded, "robotou exited with an error:\n{screen}");
     assert!(session_saved, "no session at {}", session_file.display());
+}
+
+#[test]
+#[ignore = "starts the binary in a pseudo terminal; run explicitly"]
+fn a_remote_session_is_refused_and_left_as_it_was() {
+    let project = scratch_dir("remote-project");
+    let home = scratch_dir("remote-home");
+    fs::write(project.join("local.txt"), "").unwrap();
+    let session = format!("pty-remote-{}", std::process::id());
+    let session_file = home
+        .join("data")
+        .join("sessions")
+        .join(format!("{session}.json"));
+
+    // A real session file, then marked as a remote workspace.
+    let mut app = App::start(&project, &home, &session, true);
+    app.wait_for("local.txt");
+    app.send(b"\x1bq");
+    assert!(app.wait_exit(), "first run failed:\n{}", app.contents());
+    drop(app);
+    let mut json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&session_file).unwrap()).unwrap();
+    json["target"] = serde_json::json!({ "kind": "ssh", "host": "dev", "root": "/srv/project" });
+    let remote = serde_json::to_string_pretty(&json).unwrap();
+    fs::write(&session_file, &remote).unwrap();
+
+    // Loading it must not show it as a local workspace, and quitting must not save over it.
+    let mut app = App::start(&project, &home, &session, false);
+    app.wait_for("remote workspace");
+    app.send(b"\x1bq");
+    let succeeded = app.wait_exit();
+    let screen = app.contents();
+    drop(app);
+    let after = fs::read_to_string(&session_file).unwrap();
+    let _ = fs::remove_dir_all(&project);
+    let _ = fs::remove_dir_all(&home);
+    assert!(succeeded, "robotou exited with an error:\n{screen}");
+    assert_eq!(after, remote, "the remote session was written over");
 }

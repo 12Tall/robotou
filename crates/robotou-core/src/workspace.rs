@@ -85,7 +85,40 @@ impl Default for DockSizes {
     }
 }
 
-/// The whole workspace: tabs, the active tab index, dock sizes and the pane id counter.
+/// Where a workspace's files and commands live. See ADR 0001.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WorkspaceTarget {
+    /// This machine. The root is the files tree's root, as it has always been.
+    #[default]
+    Local,
+    /// A host reached with the system `ssh`. Nothing can open one yet (M7.1 builds the
+    /// connection); a session saved with this target is never shown as a local workspace.
+    Ssh {
+        /// The `ssh` destination: a host alias from the SSH config, or `user@host`.
+        host: String,
+        /// The project root on that host, an absolute POSIX path.
+        root: String,
+    },
+}
+
+impl WorkspaceTarget {
+    /// Whether this is the local machine.
+    pub fn is_local(&self) -> bool {
+        matches!(self, WorkspaceTarget::Local)
+    }
+
+    /// A short label for messages, e.g. `local` or `ssh deb@dev:/home/deb/project`.
+    pub fn label(&self) -> String {
+        match self {
+            WorkspaceTarget::Local => "local".to_string(),
+            WorkspaceTarget::Ssh { host, root } => format!("ssh {host}:{root}"),
+        }
+    }
+}
+
+/// The whole workspace: where it lives, tabs, the active tab index, dock sizes and the pane id
+/// counter.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Workspace {
     /// All tabs, hidden ones included.
@@ -96,6 +129,9 @@ pub struct Workspace {
     pub docks: DockSizes,
     /// Next value handed out by [`Workspace::alloc_pane_id`].
     pub next_pane: u64,
+    /// Where the workspace's files and commands live.
+    #[serde(default)]
+    pub target: WorkspaceTarget,
 }
 
 impl Workspace {
@@ -116,6 +152,7 @@ impl Workspace {
             active: 0,
             docks: DockSizes::default(),
             next_pane: max + 1,
+            target: WorkspaceTarget::Local,
         }
     }
 
@@ -127,6 +164,7 @@ impl Workspace {
             active: 0,
             docks: DockSizes::default(),
             next_pane: 1,
+            target: WorkspaceTarget::Local,
         };
         for name in ["code", "sql", "web", "settings", "office"] {
             let pane = ws.alloc_pane_id();

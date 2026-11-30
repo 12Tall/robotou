@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::pane::{PaneId, PaneKind};
-use crate::workspace::{DockSizes, Tab, Workspace};
+use crate::workspace::{DockSizes, Tab, Workspace, WorkspaceTarget};
 
 /// Current session file format version.
 pub const SESSION_VERSION: u32 = 1;
@@ -53,6 +53,10 @@ pub struct SessionFile {
     pub next_pane: u64,
     /// Every pane, including docked ones.
     pub panes: Vec<PaneRecord>,
+    /// Where the workspace lives. Absent in sessions from before remote workspaces, which are
+    /// local; left out when local, so those files read the same in older builds.
+    #[serde(default, skip_serializing_if = "WorkspaceTarget::is_local")]
+    pub target: WorkspaceTarget,
 }
 
 impl SessionFile {
@@ -65,6 +69,7 @@ impl SessionFile {
             docks: ws.docks,
             next_pane: ws.next_pane,
             panes,
+            target: ws.target.clone(),
         }
     }
 
@@ -74,6 +79,7 @@ impl SessionFile {
     pub fn into_parts(self) -> (Workspace, Vec<PaneRecord>) {
         let mut ws = Workspace::new(self.tabs);
         ws.docks = self.docks;
+        ws.target = self.target;
         ws.active = self.active.min(ws.tabs.len() - 1);
         if ws.tabs[ws.active].hidden {
             if let Some(first) = ws.visible_indices().first() {
@@ -163,6 +169,37 @@ mod tests {
         let back: SessionFile = serde_json::from_str(&json).unwrap();
         assert_eq!(back, file);
         assert_eq!(back.version, SESSION_VERSION);
+    }
+
+    #[test]
+    fn target_is_local_when_absent_and_left_out_when_local() {
+        let file = sample();
+        let mut json = serde_json::to_value(&file).unwrap();
+        assert!(
+            json.get("target").is_none(),
+            "a local session is written as before remote workspaces"
+        );
+        json.as_object_mut().unwrap().remove("target");
+        let back: SessionFile = serde_json::from_value(json).unwrap();
+        assert_eq!(back.target, WorkspaceTarget::Local);
+    }
+
+    #[test]
+    fn ssh_target_round_trips_into_the_workspace() {
+        let mut file = sample();
+        file.target = WorkspaceTarget::Ssh {
+            host: "deb@dev".into(),
+            root: "/home/deb/project".into(),
+        };
+        let json = serde_json::to_value(&file).unwrap();
+        assert_eq!(
+            json["target"],
+            serde_json::json!({ "kind": "ssh", "host": "deb@dev", "root": "/home/deb/project" })
+        );
+        let back: SessionFile = serde_json::from_value(json).unwrap();
+        let (ws, _) = back.into_parts();
+        assert_eq!(ws.target.label(), "ssh deb@dev:/home/deb/project");
+        assert!(!ws.target.is_local());
     }
 
     #[test]
