@@ -40,7 +40,18 @@ Confirmed decisions so far:
 
 ## M7.1 — Workspace foundation and SSH
 
-In progress. The first slice is listed in ADR 0001, "Agreed scope", point 3.
+**Gate: met** (2026-11-30). The first slice is listed in ADR 0001, "Agreed scope", point 3.
+
+- Local development passes regression tests: `cargo test --workspace`, 749 passed, 0 failed, plus
+  the LSP and PTY acceptance tests on Linux, Windows and macOS.
+- A real SSH host can authenticate and disconnect: the opt-in `tests/pty_ssh.rs` on the loopback
+  host (below).
+- Wrong-host and stale-event tests pass: `tests/sshd.rs`, 6 of 6, against the sshd containers in
+  CI run 46354223314 (PR #22).
+
+Carried over, each into the milestone that brings what it needs: remote workspace creation and
+root selection, and routing the files tree through a remote backend (M7.2, remote files); per-service
+connection states and detecting a dropped connection (M7.3, the long-lived terminal channel).
 
 - [x] Workspace identity, capabilities and LocalBackend adapters without changing existing behaviour.
       (Capabilities arrive with the connection probe below.)
