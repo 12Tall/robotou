@@ -127,6 +127,9 @@ pub struct Buffer {
     pub title: Option<String>,
     /// A read-only buffer (a diff): edits are refused and it cannot be saved.
     pub read_only: bool,
+    /// A local copy of a remote host's file: it is not reopened from a session, since the copy
+    /// means nothing without its host, and not sent to local language servers.
+    pub remote_copy: bool,
     /// Identifies the current text. Every edit gives a new value, and undo or redo gives back the
     /// value of the state it restores, so equal values always mean equal text.
     version: u64,
@@ -198,6 +201,7 @@ impl Buffer {
             path,
             title: None,
             read_only: false,
+            remote_copy: false,
             rope: Rope::from_str(text),
             cursor: (0, 0),
             anchor: None,
@@ -286,7 +290,7 @@ impl Buffer {
     /// The first call gives the full text as the opening; later calls give the edits made since
     /// the previous call. Untitled and read-only buffers have nothing to say.
     pub fn lsp_next(&mut self) -> Option<LspNext> {
-        if self.path.is_none() || self.read_only {
+        if self.path.is_none() || self.read_only || self.remote_copy {
             return None;
         }
         if !self.lsp.opened {

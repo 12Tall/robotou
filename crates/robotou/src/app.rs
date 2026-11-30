@@ -710,6 +710,7 @@ impl App {
                 Request::Run { command, args } => self.run_command(command.as_str(), args),
                 Request::Notify(message) => self.notify(message),
                 Request::OpenFile(path) => self.open_file(path),
+                Request::FileSaved(path) => self.remote_file_saved(&path),
                 Request::OpenScratch {
                     title,
                     text,
@@ -1106,6 +1107,9 @@ impl App {
                     | "session.save"
                     | "remote.open"
                     | "remote.close"
+                    | "remote.push"
+                    | "remote.overwrite"
+                    | "remote.revert"
                     | "ssh.connect"
                     | "ssh.disconnect"
                     | "ssh.status"
@@ -1202,6 +1206,9 @@ impl App {
                 None => self.open_host_picker(true),
             },
             "remote.close" => self.remote_close(),
+            "remote.push" => self.remote_push(),
+            "remote.overwrite" => self.remote_overwrite(),
+            "remote.revert" => self.remote_revert(),
             "ssh.connect" => match args.first() {
                 Some(destination) => self.ssh_connect(destination),
                 None => self.open_host_picker(false),
@@ -1546,6 +1553,18 @@ fn build_registry() -> CommandRegistry {
         )
         .slash("remote open"),
         CommandSpec::new("remote.close", "Remote: back to the local project").slash("remote close"),
+        CommandSpec::new("remote.push", "Remote: send unsent files to the host")
+            .slash("remote push"),
+        CommandSpec::new(
+            "remote.overwrite",
+            "Remote: replace the host's file with this one",
+        )
+        .slash("remote overwrite"),
+        CommandSpec::new(
+            "remote.revert",
+            "Remote: take the host's file instead of this one",
+        )
+        .slash("remote revert"),
         CommandSpec::new("ssh.connect", "SSH: connect to a host").slash("ssh connect"),
         CommandSpec::new("ssh.disconnect", "SSH: disconnect").slash("ssh disconnect"),
         CommandSpec::new("ssh.status", "SSH: connection status").slash("ssh status"),

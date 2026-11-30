@@ -2,29 +2,23 @@
 //! connection on the status line, and the remote workspace.
 //!
 //! A remote workspace (`/remote open`) shows a root on the host in the files tree and go-to-file,
-//! listed over SFTP as folders are expanded. Opening a file fetches it into a local cache
-//! (`<data>/remote/<host>/<root>/…`) and opens that copy read-only: saving back to the host comes
-//! with conflict checks in a later step, and until then nothing may look saved that is not. The
-//! session keeps the local project: the local files tree is put aside and restored by
-//! `/remote close`, and it is what a session saves. The agent is refused while a remote workspace
-//! is open, since its tools work on local files.
+//! listed over SFTP as folders are expanded. Files are edited as local copies in a cache
+//! (`<data>/remote/<host>/<root>/…`) and saved back with a conflict check: see
+//! [`crate::remote_files`]. The session keeps the local project: the local files tree is put
+//! aside and restored by `/remote close`, and it is what a session saves. The agent is refused
+//! while a remote workspace is open, since its tools work on local files.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::Instant;
 
-use robotou_core::workspace_fs::RelPath;
 use robotou_core::Pane;
 use robotou_remote::{Connection, ConnectionState, HostProfile, RemoteFiles, Transport};
 use serde_json::Value;
 
 use crate::app::App;
 use crate::modes::{HostChoice, HostPickerState, Mode};
-
-/// The largest remote file opened.
-pub const FETCH_LIMIT: u64 = 16 * 1024 * 1024;
+use crate::remote_files::Copies;
 
 /// Opens the files of `root` on `destination`; replaced in tests.
 pub type OpenFiles = fn(destination: &str, root: &str) -> Result<Arc<dyn RemoteFiles>, String>;
@@ -52,15 +46,11 @@ pub struct RemoteWorkspace {
     pub destination: String,
     /// The root on the host.
     pub root: String,
-    /// The local directory that mirrors `root`; the files tree is named by paths under it.
-    pub cache_root: PathBuf,
     files: Arc<dyn RemoteFiles>,
     /// The local files pane, put aside while the remote one is shown.
     local_files: Box<dyn Pane>,
-    /// Fetches in progress, by cache path.
-    fetching: HashMap<PathBuf, Receiver<Result<Version, String>>>,
-    /// The remote version of each fetched file, for the conflict check when saving.
-    pub versions: HashMap<PathBuf, Version>,
+    /// The local copies of the workspace's files and where each stands with the host.
+    pub copies: Copies,
 }
 
 impl RemoteWorkspace {
@@ -68,13 +58,6 @@ impl RemoteWorkspace {
     pub fn files(&self) -> Arc<dyn RemoteFiles> {
         Arc::clone(&self.files)
     }
-}
-
-/// Which version of a remote file a cached copy is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Version {
-    pub size: Option<u64>,
-    pub mtime: Option<u32>,
 }
 
 /// Remote-host state the app keeps.
@@ -154,12 +137,27 @@ impl RemoteState {
         if let Some(wait) = conn.retry_in(now) {
             text.push_str(&format!(" · retry in {}s", wait.as_secs() + 1));
         }
-        if let Some(ws) = &self.workspace {
-            if !ws.fetching.is_empty() {
-                text.push_str(&format!(" · opening {} file(s)…", ws.fetching.len()));
-            }
-        }
         Some(text)
+    }
+
+    /// The status-line text for the remote workspace's files, e.g. `1 not on host · saving 1
+    /// file…`, or `None` when there is nothing to say. Short, and drawn first, so a narrow terminal
+    /// never hides that a file is not on the host.
+    pub fn files_status(&self) -> Option<String> {
+        let ws = self.workspace.as_ref()?;
+        let (fetching, uploading) = ws.copies.busy();
+        let mut parts = Vec::new();
+        let kept = ws.copies.not_on_host();
+        if kept > 0 {
+            parts.push(format!("{kept} not on host"));
+        }
+        if uploading > 0 {
+            parts.push(format!("saving {uploading}…"));
+        }
+        if fetching > 0 {
+            parts.push(format!("opening {fetching}…"));
+        }
+        (!parts.is_empty()).then(|| parts.join(" · "))
     }
 
     /// The local files pane's saved state while a remote workspace is open, so a session keeps
@@ -348,19 +346,21 @@ impl App {
                 .ok_or("there is no files panel")?,
         };
         self.panes.insert(self.docks.files, Box::new(pane));
+        let (copies, problem) = Copies::load(&cache_root);
+        let kept = copies.not_on_host();
         self.remote.workspace = Some(RemoteWorkspace {
             destination: destination.to_string(),
             root: root.to_string(),
-            cache_root,
             files,
             local_files: previous,
-            fetching: HashMap::new(),
-            versions: HashMap::new(),
+            copies,
         });
-        self.notify(format!(
-            "remote workspace {destination}:{root} · files open read-only until saving to the host \
-             arrives · /remote close returns to the local project"
-        ));
+        let message = if kept > 0 {
+            format!("remote workspace {destination}:{root} · {kept} not on host: /remote push")
+        } else {
+            format!("remote workspace {destination}:{root} · /remote close returns to the local project")
+        };
+        self.notify(problem.unwrap_or(message));
         Ok(())
     }
 
@@ -369,10 +369,14 @@ impl App {
         match self.remote.workspace.take() {
             Some(ws) => {
                 self.panes.insert(self.docks.files, ws.local_files);
-                self.notify(format!(
-                    "remote workspace {}:{} closed",
-                    ws.destination, ws.root
-                ));
+                let kept = ws.copies.not_on_host();
+                let mut message = format!("remote workspace {}:{} closed", ws.destination, ws.root);
+                if kept > 0 {
+                    message.push_str(&format!(
+                        "; {kept} file(s) not on the host are kept for when it opens again"
+                    ));
+                }
+                self.notify(message);
             }
             None => self.notify("no remote workspace is open"),
         }
@@ -387,46 +391,6 @@ impl App {
             .unwrap_or_else(|| self.files_root())
     }
 
-    /// Starts fetching `path` when it is a cached copy of a remote file, and returns true; the
-    /// file opens once it has arrived. Returns false for local files.
-    pub(crate) fn fetch_remote_file(&mut self, path: &Path) -> bool {
-        let Some(ws) = self.remote.workspace.as_mut() else {
-            return false;
-        };
-        if !path.starts_with(&ws.cache_root) {
-            return false;
-        }
-        let rel = match RelPath::from_local(&ws.cache_root, path) {
-            Ok(rel) => rel,
-            Err(err) => {
-                self.notify(format!("cannot open {}: {err}", path.display()));
-                return true;
-            }
-        };
-        if ws.fetching.contains_key(path) {
-            return true;
-        }
-        let (tx, rx) = channel();
-        let files = Arc::clone(&ws.files);
-        let local = path.to_path_buf();
-        std::thread::spawn(move || {
-            let result = files
-                .fetch(&rel, FETCH_LIMIT)
-                .map_err(|e| format!("cannot open {}: {e}", rel.as_str()))
-                .and_then(|fetched| {
-                    write_copy(&local, &fetched.data)
-                        .map_err(|e| format!("cannot cache {}: {e}", local.display()))?;
-                    Ok(Version {
-                        size: fetched.size,
-                        mtime: fetched.mtime,
-                    })
-                });
-            let _ = tx.send(result);
-        });
-        ws.fetching.insert(path.to_path_buf(), rx);
-        true
-    }
-
     /// Applies connection results and finished fetches, and reports whether the screen must be
     /// redrawn.
     pub(crate) fn poll_remote(&mut self) -> bool {
@@ -439,60 +403,22 @@ impl App {
             self.open_pending_workspace();
             dirty |= before != self.remote.workspace.is_some();
         }
-        for (path, result) in self.finished_fetches() {
-            dirty = true;
-            match result {
-                Ok(version) => {
-                    if let Some(ws) = self.remote.workspace.as_mut() {
-                        ws.versions.insert(path.clone(), version);
-                    }
-                    let arg = path.to_string_lossy().into_owned();
-                    self.show_in_editor("editor.open_read_only", vec![arg]);
-                }
-                Err(message) => self.notify(message),
-            }
-        }
-        let text = self.remote.status(Instant::now());
+        dirty |= self.poll_remote_files();
+        let text = [
+            self.remote.files_status(),
+            self.remote.status(Instant::now()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ");
+        let text = (!text.is_empty()).then_some(text);
         if text != self.remote.shown {
             self.remote.shown = text;
             dirty = true;
         }
         dirty
     }
-
-    fn finished_fetches(&mut self) -> Vec<(PathBuf, Result<Version, String>)> {
-        let Some(ws) = self.remote.workspace.as_mut() else {
-            return Vec::new();
-        };
-        let mut done = Vec::new();
-        ws.fetching.retain(|path, rx| match rx.try_recv() {
-            Ok(result) => {
-                done.push((path.clone(), result));
-                false
-            }
-            Err(TryRecvError::Empty) => true,
-            Err(TryRecvError::Disconnected) => {
-                done.push((path.clone(), Err("the fetch stopped".into())));
-                false
-            }
-        });
-        done
-    }
-}
-
-/// Writes a fetched copy next to its final name, then renames it into place, so a reader never
-/// sees half a file.
-fn write_copy(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let temp = path.with_file_name(format!(".{name}.robotou-fetch"));
-    std::fs::write(&temp, data)?;
-    std::fs::rename(&temp, path)
 }
 
 #[cfg(test)]

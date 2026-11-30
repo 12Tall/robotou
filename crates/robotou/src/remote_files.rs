@@ -1,0 +1,530 @@
+//! Files of a remote workspace (M7.2): fetching a file into the local cache to edit it, saving it
+//! back to the host after checking that the host's file did not change meanwhile, and the journal
+//! of changes not yet on the host.
+//!
+//! Saving in the editor writes the local copy first, so the text is safe on this machine whatever
+//! happens next; then the copy is uploaded on a worker. When the upload cannot be done (the host is
+//! unreachable, say) the copy is marked *unsent*; when the host's file changed since it was
+//! fetched it is marked *in conflict* and the host's file is left alone. Both are kept in a journal
+//! next to the cache, so they survive closing the workspace or quitting, and a kept copy is never
+//! replaced by a fetch. `/remote push` retries unsent copies, `/remote overwrite` replaces the
+//! host's file with the open copy, and `/remote revert` takes the host's file instead.
+//!
+//! SFTP has no compare-and-swap: between the last check and the rename a change on the host can
+//! still be overwritten. The window is a few milliseconds and is documented.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::sync::Arc;
+
+use robotou_core::workspace_fs::RelPath;
+use robotou_core::PaneKind;
+use robotou_remote::{Base, RemoteFiles, StoreError, Version};
+use serde::{Deserialize, Serialize};
+
+use crate::app::App;
+
+/// The largest remote file opened.
+pub const FETCH_LIMIT: u64 = 16 * 1024 * 1024;
+
+/// Where a local copy stands with the host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum CopyState {
+    /// The copy is the host's file.
+    OnHost,
+    /// The copy has changes the host does not have yet, and uploading them failed.
+    Unsent { why: String },
+    /// The host's file changed since the copy was fetched; neither was replaced.
+    Conflict { why: String },
+}
+
+/// One local copy: the host version it was made from, and where it stands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CopyEntry {
+    pub base: Version,
+    #[serde(flatten)]
+    pub state: CopyState,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct JournalFile {
+    version: u32,
+    files: HashMap<String, CopyEntry>,
+}
+
+/// What a fetch is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    Open,
+    /// Take the host's file, replacing the copy (`/remote revert`).
+    Revert,
+}
+
+type FetchResult = Result<Version, String>;
+
+/// The local copies of one remote workspace.
+pub struct Copies {
+    cache_root: PathBuf,
+    journal: PathBuf,
+    /// By workspace-relative path, so the journal does not depend on where the cache is.
+    pub entries: HashMap<String, CopyEntry>,
+    fetching: HashMap<PathBuf, (Purpose, Receiver<FetchResult>)>,
+    uploading: HashMap<PathBuf, Receiver<Result<Version, StoreError>>>,
+    /// Copies saved again while their upload was running: uploaded once more after it.
+    again: HashSet<PathBuf>,
+}
+
+impl Copies {
+    /// The copies under `cache_root`, with the journal read back. A journal that cannot be read
+    /// is reported, and kept aside rather than overwritten.
+    pub fn load(cache_root: &Path) -> (Copies, Option<String>) {
+        let name = cache_root
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let journal = cache_root.with_file_name(format!("{name}.robotou-journal.json"));
+        let mut problem = None;
+        let entries = match std::fs::read_to_string(&journal) {
+            Ok(text) => match serde_json::from_str::<JournalFile>(&text) {
+                Ok(file) => file.files,
+                Err(err) => {
+                    let aside = journal.with_extension("json.unreadable");
+                    let _ = std::fs::rename(&journal, &aside);
+                    problem = Some(format!(
+                        "the remote journal was unreadable ({err}); kept as {}",
+                        aside.display()
+                    ));
+                    HashMap::new()
+                }
+            },
+            Err(_) => HashMap::new(),
+        };
+        (
+            Copies {
+                cache_root: cache_root.to_path_buf(),
+                journal,
+                entries,
+                fetching: HashMap::new(),
+                uploading: HashMap::new(),
+                again: HashSet::new(),
+            },
+            problem,
+        )
+    }
+
+    fn save(&self) -> Result<(), String> {
+        let file = JournalFile {
+            version: 1,
+            files: self.entries.clone(),
+        };
+        let text = serde_json::to_string_pretty(&file).map_err(|e| e.to_string())?;
+        write_atomically(&self.journal, text.as_bytes())
+            .map_err(|e| format!("cannot write {}: {e}", self.journal.display()))
+    }
+
+    /// The workspace path of the cache path `path`, when it is one.
+    pub fn rel(&self, path: &Path) -> Option<RelPath> {
+        if !path.starts_with(&self.cache_root) {
+            return None;
+        }
+        RelPath::from_local(&self.cache_root, path).ok()
+    }
+
+    /// How many copies the host does not have: unsent or in conflict.
+    pub fn not_on_host(&self) -> usize {
+        self.entries
+            .values()
+            .filter(|e| e.state != CopyState::OnHost)
+            .count()
+    }
+
+    /// Files being fetched or saved.
+    pub fn busy(&self) -> (usize, usize) {
+        (self.fetching.len(), self.uploading.len())
+    }
+
+    /// The cache path of the workspace path `rel`.
+    fn local(&self, rel: &str) -> PathBuf {
+        RelPath::parse(rel)
+            .map(|r| r.to_local(&self.cache_root))
+            .unwrap_or_else(|_| self.cache_root.join(rel))
+    }
+}
+
+impl App {
+    fn copies(&mut self) -> Option<&mut Copies> {
+        self.remote.workspace.as_mut().map(|ws| &mut ws.copies)
+    }
+
+    /// Opens a cached copy of a remote file, fetching it first unless a copy with changes the
+    /// host does not have is kept, or it is already open. Returns false for files that are not
+    /// in the remote workspace.
+    pub(crate) fn fetch_remote_file(&mut self, path: &Path) -> bool {
+        let Some(copies) = self.copies() else {
+            return false;
+        };
+        let Some(rel) = copies.rel(path) else {
+            return false;
+        };
+        let kept = copies
+            .entries
+            .get(rel.as_str())
+            .filter(|e| e.state != CopyState::OnHost && path.is_file())
+            .cloned();
+        let open = self
+            .panes
+            .values()
+            .any(|p| p.open_file_text(path).is_some());
+        if let Some(entry) = kept {
+            self.show_remote_copy(path);
+            self.notify(match entry.state {
+                CopyState::Conflict { why } => format!(
+                    "{}: not on the host ({why}); /remote overwrite or /remote revert",
+                    rel.as_str()
+                ),
+                _ => format!(
+                    "{}: your changes are not on the host yet; /remote push sends them",
+                    rel.as_str()
+                ),
+            });
+            return true;
+        }
+        if open {
+            // Fetching again would change the version a save is checked against.
+            self.show_remote_copy(path);
+            return true;
+        }
+        self.start_fetch(path, rel, Purpose::Open);
+        true
+    }
+
+    fn show_remote_copy(&mut self, path: &Path) {
+        let arg = path.to_string_lossy().into_owned();
+        self.show_in_editor("editor.open_remote_copy", vec![arg]);
+    }
+
+    fn start_fetch(&mut self, path: &Path, rel: RelPath, purpose: Purpose) {
+        let Some(ws) = self.remote.workspace.as_mut() else {
+            return;
+        };
+        if ws.copies.fetching.contains_key(path) {
+            return;
+        }
+        let (tx, rx) = channel();
+        let files = ws.files();
+        let local = path.to_path_buf();
+        std::thread::spawn(move || {
+            let result = files
+                .fetch(&rel, FETCH_LIMIT)
+                .map_err(|e| format!("cannot open {}: {e}", rel.as_str()))
+                .and_then(|fetched| {
+                    write_atomically(&local, &fetched.data)
+                        .map_err(|e| format!("cannot cache {}: {e}", local.display()))?;
+                    Ok(fetched.version)
+                });
+            let _ = tx.send(result);
+        });
+        ws.copies.fetching.insert(path.to_path_buf(), (purpose, rx));
+    }
+
+    /// The editor saved `path`: when it is a remote copy, send it to the host.
+    pub(crate) fn remote_file_saved(&mut self, path: &Path) {
+        let Some(copies) = self.copies() else {
+            return;
+        };
+        let Some(rel) = copies.rel(path) else {
+            return;
+        };
+        let Some(entry) = copies.entries.get(rel.as_str()).cloned() else {
+            self.notify(format!(
+                "{}: saved here only; it was not opened from the host",
+                rel.as_str()
+            ));
+            return;
+        };
+        if copies.uploading.contains_key(path) {
+            copies.again.insert(path.to_path_buf());
+            return;
+        }
+        let base = match entry.state {
+            CopyState::Conflict { why } => {
+                self.notify(format!(
+                    "{}: saved here, not on the host ({why}); /remote overwrite or /remote revert",
+                    rel.as_str()
+                ));
+                return;
+            }
+            _ => Base::Version(entry.base),
+        };
+        self.start_upload(path, rel, base);
+    }
+
+    fn start_upload(&mut self, path: &Path, rel: RelPath, base: Base) {
+        let Some(ws) = self.remote.workspace.as_mut() else {
+            return;
+        };
+        let (tx, rx) = channel();
+        let files: Arc<dyn RemoteFiles> = ws.files();
+        let local = path.to_path_buf();
+        std::thread::spawn(move || {
+            let result = std::fs::read(&local)
+                .map_err(StoreError::Failed)
+                .and_then(|data| files.store(&rel, &data, base));
+            let _ = tx.send(result);
+        });
+        ws.copies.uploading.insert(path.to_path_buf(), rx);
+    }
+
+    /// `/remote push`: tries again to send every unsent copy.
+    pub(crate) fn remote_push(&mut self) {
+        let Some(copies) = self.copies() else {
+            self.notify("no remote workspace is open");
+            return;
+        };
+        let unsent: Vec<(PathBuf, RelPath, Version)> = copies
+            .entries
+            .iter()
+            .filter(|(_, e)| matches!(e.state, CopyState::Unsent { .. }))
+            .filter_map(|(rel, e)| {
+                let path = copies.local(rel);
+                let rel = RelPath::parse(rel).ok()?;
+                (!copies.uploading.contains_key(&path)).then_some((path, rel, e.base))
+            })
+            .collect();
+        let conflicts = copies
+            .entries
+            .values()
+            .filter(|e| matches!(e.state, CopyState::Conflict { .. }))
+            .count();
+        let started = unsent.len();
+        for (path, rel, base) in unsent {
+            self.start_upload(&path, rel, Base::Version(base));
+        }
+        let mut message = format!("sending {started} file(s) to the host");
+        if conflicts > 0 {
+            message.push_str(&format!(
+                "; {conflicts} in conflict need /remote overwrite or /remote revert"
+            ));
+        }
+        self.notify(message);
+    }
+
+    /// The remote copy in the editor that has (or last had) focus, with its workspace path.
+    fn active_remote_copy(&mut self) -> Option<(PathBuf, RelPath)> {
+        let path = self
+            .location_pane()
+            .and_then(|id| self.panes.get(&id))
+            .and_then(|pane| pane.location())
+            .map(|(path, _)| path);
+        let Some(path) = path else {
+            self.notify("open a file of the remote workspace first");
+            return None;
+        };
+        match self.copies().and_then(|c| c.rel(&path)) {
+            Some(rel) => Some((path, rel)),
+            None => {
+                self.notify(format!("{} is not a remote file", path.display()));
+                None
+            }
+        }
+    }
+
+    /// Whether the editor holds unsaved text for `path`.
+    fn has_unsaved_text(&self, path: &Path) -> bool {
+        let on_disk = std::fs::read_to_string(path).ok();
+        self.panes
+            .values()
+            .filter_map(|p| p.open_file_text(path))
+            .any(|text| Some(&text) != on_disk.as_ref())
+    }
+
+    /// `/remote overwrite`: replaces the host's file with the open copy, whatever it is now.
+    pub(crate) fn remote_overwrite(&mut self) {
+        let Some((path, rel)) = self.active_remote_copy() else {
+            return;
+        };
+        if self.has_unsaved_text(&path) {
+            self.notify(format!("{}: save it first", rel.as_str()));
+            return;
+        }
+        self.notify(format!("{}: replacing the host's file", rel.as_str()));
+        self.start_upload(&path, rel, Base::Any);
+    }
+
+    /// `/remote revert`: takes the host's file, replacing the open copy.
+    pub(crate) fn remote_revert(&mut self) {
+        let Some((path, rel)) = self.active_remote_copy() else {
+            return;
+        };
+        if self.has_unsaved_text(&path) {
+            self.notify(format!(
+                "{}: has unsaved changes; save or undo them first",
+                rel.as_str()
+            ));
+            return;
+        }
+        self.start_fetch(&path, rel, Purpose::Revert);
+    }
+
+    /// Applies finished fetches and uploads; true when something changed.
+    pub(crate) fn poll_remote_files(&mut self) -> bool {
+        let Some(copies) = self.copies() else {
+            return false;
+        };
+        let fetched = finished_fetches(&mut copies.fetching);
+        let uploaded = finished_uploads(&mut copies.uploading);
+        if fetched.is_empty() && uploaded.is_empty() {
+            return false;
+        }
+        for (path, purpose, result) in fetched {
+            self.fetch_done(&path, purpose, result);
+        }
+        for (path, result) in uploaded {
+            self.upload_done(&path, result);
+        }
+        if let Some(Err(err)) = self.copies().map(|c| c.save()) {
+            self.notify(err);
+        }
+        true
+    }
+
+    fn fetch_done(&mut self, path: &Path, purpose: Purpose, result: FetchResult) {
+        let version = match result {
+            Ok(version) => version,
+            Err(message) => return self.notify(message),
+        };
+        let Some(copies) = self.copies() else { return };
+        let Some(rel) = copies.rel(path) else { return };
+        copies.entries.insert(
+            rel.as_str().to_string(),
+            CopyEntry {
+                base: version,
+                state: CopyState::OnHost,
+            },
+        );
+        match purpose {
+            Purpose::Open => self.show_remote_copy(path),
+            Purpose::Revert => {
+                let arg = path.to_string_lossy().into_owned();
+                let editors: Vec<_> = self
+                    .panes
+                    .iter()
+                    .filter(|(_, p)| p.kind() == PaneKind::Editor)
+                    .map(|(id, _)| *id)
+                    .collect();
+                for id in editors {
+                    let mut ctx = robotou_core::Ctx::new();
+                    if let Some(pane) = self.panes.get_mut(&id) {
+                        pane.run_command(
+                            "editor.reload_path",
+                            std::slice::from_ref(&arg),
+                            &mut ctx,
+                        );
+                    }
+                    self.process_requests(ctx.take_requests());
+                }
+                self.notify(format!("{}: took the host's file", rel.as_str()));
+            }
+        }
+    }
+
+    fn upload_done(&mut self, path: &Path, result: Result<Version, StoreError>) {
+        let Some(copies) = self.copies() else { return };
+        let Some(rel) = copies.rel(path) else { return };
+        let key = rel.as_str().to_string();
+        let again = copies.again.remove(path);
+        let base = copies.entries.get(&key).map(|e| e.base);
+        let (entry, message) = match result {
+            Ok(version) => (
+                CopyEntry {
+                    base: version,
+                    state: CopyState::OnHost,
+                },
+                format!("saved to the host: {key}"),
+            ),
+            Err(StoreError::Conflict(why)) => (
+                CopyEntry {
+                    base: base.unwrap_or(Version::of(&[], None)),
+                    state: CopyState::Conflict { why: why.clone() },
+                },
+                format!(
+                    "NOT saved to the host: {key}: {why}. Your text is kept here; \
+                     /remote overwrite replaces the host's file, /remote revert takes it"
+                ),
+            ),
+            Err(StoreError::Failed(err)) => (
+                CopyEntry {
+                    base: base.unwrap_or(Version::of(&[], None)),
+                    state: CopyState::Unsent {
+                        why: err.to_string(),
+                    },
+                },
+                format!(
+                    "NOT saved to the host: {key}: {err}. Your text is kept here; \
+                     /remote push tries again"
+                ),
+            ),
+        };
+        let on_host = entry.state == CopyState::OnHost;
+        copies.entries.insert(key, entry.clone());
+        self.notify(message);
+        if again && on_host {
+            self.start_upload(path, rel, Base::Version(entry.base));
+        }
+    }
+}
+
+/// The fetches that finished, taken out of `jobs`; a worker that vanished counts as failed.
+fn finished_fetches(
+    jobs: &mut HashMap<PathBuf, (Purpose, Receiver<FetchResult>)>,
+) -> Vec<(PathBuf, Purpose, FetchResult)> {
+    let mut done = Vec::new();
+    jobs.retain(|path, (purpose, rx)| match rx.try_recv() {
+        Ok(result) => {
+            done.push((path.clone(), *purpose, result));
+            false
+        }
+        Err(TryRecvError::Empty) => true,
+        Err(TryRecvError::Disconnected) => {
+            done.push((path.clone(), *purpose, Err("the fetch stopped".into())));
+            false
+        }
+    });
+    done
+}
+
+/// The uploads that finished, taken out of `jobs`; a worker that vanished counts as failed.
+fn finished_uploads(
+    jobs: &mut HashMap<PathBuf, Receiver<Result<Version, StoreError>>>,
+) -> Vec<(PathBuf, Result<Version, StoreError>)> {
+    let mut done = Vec::new();
+    jobs.retain(|path, rx| match rx.try_recv() {
+        Ok(result) => {
+            done.push((path.clone(), result));
+            false
+        }
+        Err(TryRecvError::Empty) => true,
+        Err(TryRecvError::Disconnected) => {
+            let stopped = std::io::Error::other("the upload stopped");
+            done.push((path.clone(), Err(StoreError::Failed(stopped))));
+            false
+        }
+    });
+    done
+}
+
+/// Writes next to `path`, then renames into place, so a reader never sees half a file.
+pub(crate) fn write_atomically(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let temp = path.with_file_name(format!(".{name}.robotou-write"));
+    std::fs::write(&temp, data)?;
+    std::fs::rename(&temp, path)
+}

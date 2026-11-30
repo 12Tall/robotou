@@ -93,8 +93,8 @@ enabled = false
 
 ## Remote hosts (in progress)
 
-Remote workspaces are being built (M7). You can connect to a host, browse a project on it and read
-its files; saving to the host, terminals and tasks on it come next. Hosts are configured in
+Remote workspaces are being built (M7). You can connect to a host, browse a project on it, and
+edit and save its files; terminals and tasks on it come next. Hosts are configured in
 `config.toml`; how to reach them (address, port, user, keys, jump hosts) stays in `~/.ssh/config`,
 which `ssh` reads itself:
 
@@ -114,6 +114,9 @@ accept key or agent login without a prompt. Host key checking is never turned of
 | Open a host's project as the workspace (pick a host) | `/remote open` |
 | Open a profile's root, or a host's home directory | `/remote open <profile id or alias>` |
 | Back to the local project (the connection stays) | `/remote close` |
+| Send files whose save did not reach the host | `/remote push` |
+| After a conflict: replace the host's file with yours | `/remote overwrite` |
+| After a conflict: take the host's file instead of yours | `/remote revert` |
 | Connect only (pick a host) | `/ssh connect` |
 | Connect to a host directly | `/ssh connect <alias or user@host>` |
 | Disconnect | `/ssh disconnect` |
@@ -126,9 +129,27 @@ needs a password, shows `action needed` and is never retried.
 
 In a remote workspace the files tree and go-to-file list the project on the host over SFTP, with
 the same rules as locally (`.gitignore` applies, `.git` is hidden), loading folders as you expand
-them. Opening a file copies it into a local cache, `<data>/remote/<profile>/<root>/…`, and opens
-the copy **read-only**: saving back to the host comes next, with a check that the file did not
-change there meanwhile. While a remote workspace is open:
+them. Opening a file copies it into a local cache, `<data>/remote/<profile>/<root>/…`, and the
+editor works on that copy. Saving writes the copy, then sends it to the host: the new text goes to a
+temporary file next to the original, which is then renamed over it, so the host's file is never
+half written, and it keeps its permissions. The status line says `saved to the host: <file>`.
+
+- If the host's file **changed since you opened it** (its size, time or contents differ), nothing
+  is overwritten: you get `NOT saved to the host … changed on the host`, and both versions are
+  kept. `/remote overwrite` replaces the host's file with yours; `/remote revert` takes the
+  host's file into the editor (refused while you have unsaved changes).
+- If the save **cannot be done** (the host is unreachable, the folder is read-only, …) your text
+  stays in the local copy, marked unsent; `/remote push` sends it when it can.
+- Unsent and conflicting files are counted on the status line (`1 not on host`) and kept in a
+  journal next to the cache, so closing the workspace or quitting loses nothing. A kept copy is
+  never fetched over; reopening the file shows your version.
+- Not handled yet: saving through a symbolic link on the host is refused, and a replaced file
+  gets your user as owner. SFTP cannot check and replace in one step, so a change on the host in
+  the few milliseconds between the last check and the rename can still be overwritten.
+- Copies of remote files are not reopened from a session and are not sent to local language
+  servers.
+
+While a remote workspace is open:
 
 - sessions keep the local project, so the next start opens it as before;
 - the terminal and new panes start in the local project, and git shows the local repository;

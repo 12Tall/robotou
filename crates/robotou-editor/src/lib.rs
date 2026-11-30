@@ -251,6 +251,35 @@ impl EditorPane {
         Ok(())
     }
 
+    /// Reads the open file `path` from disk again, replacing its text, keeping the cursor where it
+    /// can be. Refused while it has unsaved changes; a file that is not open is left alone.
+    fn reload(&mut self, path: &Path) -> Result<(), String> {
+        let Some(index) = self.buffers.iter().position(|b| {
+            b.path
+                .as_deref()
+                .is_some_and(|p| robotou_core::same_file(p, path))
+        }) else {
+            return Ok(());
+        };
+        if self.buffers[index].dirty() {
+            return Err(format!(
+                "{} has unsaved changes; not reloaded",
+                path.display()
+            ));
+        }
+        let mut fresh =
+            Buffer::open(path).map_err(|err| format!("cannot reload {}: {err}", path.display()))?;
+        let old = &self.buffers[index];
+        fresh.remote_copy = old.remote_copy;
+        fresh.read_only = old.read_only;
+        let last = fresh.line_count().saturating_sub(1);
+        fresh.cursor = (old.cursor.0.min(last), 0);
+        fresh.scroll = (old.scroll.0.min(last), 0);
+        self.buffers[index] = fresh;
+        self.request_marks(path);
+        Ok(())
+    }
+
     /// Replaces the text of the file at `path` with `text` for an agent change: the buffer is opened
     /// (or created when the file does not exist yet), only the changed part is replaced, as one undo
     /// step, the file is saved and `changed` lines are flashed.
@@ -392,6 +421,7 @@ impl EditorPane {
                     if buf.lsp_opened() {
                         ctx.lsp_sync(DocSync::Save { path: path.clone() });
                     }
+                    ctx.file_saved(path.clone());
                     self.request_marks(&path);
                 }
                 Err(err) => ctx.notify(format!("save failed: {err}")),
@@ -906,8 +936,8 @@ impl Pane for EditorPane {
         let files = self
             .buffers
             .iter()
-            // Read-only files (copies of remote files) are not reopened from a session.
-            .filter(|b| !b.read_only)
+            // Copies of remote files are not reopened from a session.
+            .filter(|b| !b.read_only && !b.remote_copy)
             .filter_map(|b| {
                 b.path.as_ref().map(|path| SavedFile {
                     path: path.to_string_lossy().into_owned(),
@@ -921,7 +951,7 @@ impl Pane for EditorPane {
         // The active index counts only the files that are saved; untitled buffers are skipped.
         let before = self.buffers[..self.active.min(self.buffers.len())]
             .iter()
-            .filter(|b| b.path.is_some() && !b.read_only)
+            .filter(|b| b.path.is_some() && !b.read_only && !b.remote_copy)
             .count();
         let active = before.min(files.len().saturating_sub(1));
         serde_json::to_value(SavedState { files, active }).unwrap_or(Value::Null)
@@ -1019,15 +1049,22 @@ impl Pane for EditorPane {
                     }
                 }
             }
-            "editor.open_read_only" => {
+            "editor.open_remote_copy" => {
                 if let Some(path) = args.first() {
                     match self.open(Path::new(path)) {
                         Ok(()) => {
                             if let Some(buf) = self.buffers.get_mut(self.active) {
-                                buf.read_only = true;
+                                buf.remote_copy = true;
                             }
                         }
                         Err(message) => ctx.notify(message),
+                    }
+                }
+            }
+            "editor.reload_path" => {
+                if let Some(path) = args.first() {
+                    if let Err(message) = self.reload(Path::new(path)) {
+                        ctx.notify(message);
                     }
                 }
             }
@@ -1134,23 +1171,50 @@ mod tests {
     }
 
     #[test]
-    fn open_read_only_refuses_edits_and_is_not_saved_in_the_session() {
-        let dir = tempfile_dir("read-only");
+    fn a_remote_copy_is_editable_reports_saves_and_is_left_out_of_sessions() {
+        let dir = tempfile_dir("remote-copy");
         let file = dir.join("remote.rs");
         std::fs::write(&file, "fn main() {}\n").unwrap();
+        let path = file.to_string_lossy().into_owned();
         let mut pane = EditorPane::new();
         let mut ctx = Ctx::new();
         assert!(pane.run_command(
-            "editor.open_read_only",
-            &[file.to_string_lossy().into_owned()],
+            "editor.open_remote_copy",
+            std::slice::from_ref(&path),
             &mut ctx
         ));
-        assert!(pane.buffers[pane.active].read_only);
-        pane.run_command("editor.insert_text", &["x".into()], &mut ctx);
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "fn main() {}\n");
-        assert_eq!(pane.buffers[pane.active].line_text(0), "fn main() {}");
+        assert!(pane.buffers[pane.active].remote_copy);
+        assert!(
+            pane.buffers[pane.active].lsp_next().is_none(),
+            "not for local servers"
+        );
+
+        pane.run_command("editor.insert_text", &["// ".into()], &mut ctx);
+        let mut ctx = Ctx::new();
+        pane.run_command("editor.save", &[], &mut ctx);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "// fn main() {}\n");
+        assert!(
+            ctx.take_requests()
+                .contains(&robotou_core::Request::FileSaved(file.clone())),
+            "the save is reported"
+        );
         let saved: SavedState = serde_json::from_value(pane.save_state()).unwrap();
         assert!(saved.files.is_empty(), "{:?}", saved.files.len());
+
+        // Reloading takes the file's text from disk; unsaved changes are never thrown away.
+        std::fs::write(&file, "fn host() {}\n").unwrap();
+        let mut ctx = Ctx::new();
+        pane.run_command("editor.reload_path", std::slice::from_ref(&path), &mut ctx);
+        assert_eq!(pane.buffers[pane.active].line_text(0), "fn host() {}");
+        assert!(pane.buffers[pane.active].remote_copy);
+        pane.run_command("editor.insert_text", &["x".into()], &mut ctx);
+        let mut ctx = Ctx::new();
+        pane.run_command("editor.reload_path", &[path], &mut ctx);
+        assert_eq!(pane.buffers[pane.active].line_text(0), "xfn host() {}");
+        assert!(ctx
+            .take_requests()
+            .iter()
+            .any(|r| matches!(r, robotou_core::Request::Notify(m) if m.contains("unsaved"))));
         let _ = std::fs::remove_dir_all(dir);
     }
 

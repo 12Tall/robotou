@@ -10,7 +10,7 @@ pub mod quote;
 pub mod sftp;
 pub mod ssh;
 
-pub use backend::{Fetched, RemoteBackend, RemoteFiles};
+pub use backend::{Base, Fetched, RemoteBackend, RemoteFiles, StoreError, Version};
 pub use connection::{Connection, ConnectionState};
 pub use hosts::HostProfile;
 pub use probe::Capabilities;

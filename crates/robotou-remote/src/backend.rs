@@ -33,19 +33,83 @@ type Client = crate::sftp::SftpClient<
 /// directory has none.
 type Rules = HashMap<String, Option<Arc<Gitignore>>>;
 
+/// Which version of a remote file a local copy was made from: enough to tell, before saving
+/// over it, whether the host's file changed since.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Version {
+    pub size: u64,
+    /// Seconds since the epoch, as SFTP v3 reports it; `None` when the server sends none.
+    pub mtime: Option<u32>,
+    /// FNV-1a of the contents, which catches a change within the same second and size.
+    pub hash: u64,
+}
+
+impl Version {
+    /// The version of `data` with modification time `mtime`.
+    pub fn of(data: &[u8], mtime: Option<u32>) -> Version {
+        Version {
+            size: data.len() as u64,
+            mtime,
+            hash: fnv1a(data),
+        }
+    }
+}
+
+fn fnv1a(data: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in data {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
 /// A remote file as fetched: its contents and the version of it that was read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fetched {
     pub data: Vec<u8>,
-    /// Size and modification time when it was read, to tell later whether it changed.
-    pub size: Option<u64>,
-    pub mtime: Option<u32>,
+    pub version: Version,
 }
 
-/// The files of a remote workspace: listings, plus fetching a file to edit a local copy.
+/// What a save expects to replace on the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Base {
+    /// The file must not exist yet.
+    New,
+    /// The file must still be this version.
+    Version(Version),
+    /// Whatever is there is replaced (the user chose to overwrite it).
+    Any,
+}
+
+/// Why a save did not replace the host's file. In every case the host's file is as it was.
+#[derive(Debug)]
+pub enum StoreError {
+    /// The host's file is not the version the copy was made from.
+    Conflict(String),
+    /// The save could not be done (the connection, permissions, a symlink, …).
+    Failed(io::Error),
+}
+
+impl std::fmt::Display for StoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StoreError::Conflict(why) => write!(f, "{why}"),
+            StoreError::Failed(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+/// The files of a remote workspace: listings, plus fetching a file to edit a local copy and
+/// saving it back.
 pub trait RemoteFiles: FileSystemBackend {
     /// The contents of the regular file `path`; an error past `limit` bytes.
     fn fetch(&self, path: &RelPath, limit: u64) -> io::Result<Fetched>;
+
+    /// Replaces `path` on the host with `data`, if the host's file is still `base`. The data is
+    /// written to a temporary file in the same directory, which is then renamed over the file in
+    /// one step, so the host's file is never left half written. Returns the new version.
+    fn store(&self, path: &RelPath, data: &[u8], base: Base) -> Result<Version, StoreError>;
 }
 
 /// The file listing of one root directory on a remote host.
@@ -228,13 +292,150 @@ impl RemoteFiles for RemoteBackend {
             }
             let data = client.read_file(&remote, limit)?;
             Ok(Fetched {
-                size: Some(data.len() as u64),
-                mtime: attrs.mtime,
+                version: Version::of(&data, attrs.mtime),
                 data,
             })
         })
         .map_err(to_io)
     }
+
+    fn store(&self, path: &RelPath, data: &[u8], base: Base) -> Result<Version, StoreError> {
+        let remote = self.remote_path(path.as_str());
+        let outcome = self
+            .with_session(|client| store_with(client, &remote, data, base))
+            .map_err(|e| StoreError::Failed(to_io(e)))?;
+        outcome.map_err(StoreError::Conflict)
+    }
+}
+
+/// [`RemoteFiles::store`] on one session: `Ok(Err(why))` is a conflict.
+fn store_with(
+    client: &mut Client,
+    remote: &str,
+    data: &[u8],
+    base: Base,
+) -> Result<Result<Version, String>, SftpError> {
+    if !client.rename_replaces() {
+        return Err(SftpError::Status {
+            code: status::OP_UNSUPPORTED,
+            message: "the server cannot replace a file in one step (no posix-rename), so \
+                      saving is refused rather than risk losing the file"
+                .into(),
+        });
+    }
+    let current = match client.lstat(remote) {
+        Ok(attrs) => Some(attrs),
+        Err(err) if err.is_not_found() => None,
+        Err(err) => return Err(err),
+    };
+    if let Some(attrs) = &current {
+        if attrs.is_symlink() {
+            return Err(failure(
+                "it is a symbolic link on the host; saving through links is not supported yet",
+            ));
+        }
+        if !attrs.is_file() {
+            return Err(failure("it is not a regular file on the host"));
+        }
+    }
+    if let Some(why) = conflict(client, remote, current.as_ref(), base)? {
+        // A save whose answer was lost (the connection dropped just after it) finds its own text
+        // there when tried again: that is not a conflict.
+        if !already_there(client, remote, current.as_ref(), data)? {
+            return Ok(Err(why));
+        }
+    }
+    let mode = current
+        .as_ref()
+        .and_then(|a| a.permissions)
+        .map_or(0o644, |p| p & 0o7777);
+    let temp = temp_name(remote);
+    let written = client
+        .write_file(&temp, data, mode, true)
+        .and_then(|()| client.set_permissions(&temp, mode));
+    if let Err(err) = written {
+        let _ = client.remove(&temp);
+        return Err(err);
+    }
+    // Look once more right before replacing, to keep the window for a change small.
+    let again = match client.lstat(remote) {
+        Ok(attrs) => Some(attrs),
+        Err(err) if err.is_not_found() => None,
+        Err(err) => {
+            let _ = client.remove(&temp);
+            return Err(err);
+        }
+    };
+    let moved = |a: &Option<crate::sftp::Attrs>| a.as_ref().map(|a| (a.size, a.mtime));
+    if moved(&again) != moved(&current) {
+        let _ = client.remove(&temp);
+        return Ok(Err("it changed on the host while saving".into()));
+    }
+    if let Err(err) = client.rename(&temp, remote) {
+        let _ = client.remove(&temp);
+        return Err(err);
+    }
+    let mtime = client.stat(remote).ok().and_then(|a| a.mtime);
+    Ok(Ok(Version::of(data, mtime)))
+}
+
+/// Why the host's file is not `base`, or `None` when it is.
+fn conflict(
+    client: &mut Client,
+    remote: &str,
+    current: Option<&crate::sftp::Attrs>,
+    base: Base,
+) -> Result<Option<String>, SftpError> {
+    let expected = match (base, current) {
+        (Base::Any, _) | (Base::New, None) => return Ok(None),
+        (Base::New, Some(_)) => return Ok(Some("a file of that name was made on the host".into())),
+        (Base::Version(_), None) => return Ok(Some("it was deleted on the host".into())),
+        (Base::Version(v), Some(_)) => v,
+    };
+    let attrs = current.expect("matched Some above");
+    if attrs.size != Some(expected.size)
+        || (expected.mtime.is_some() && attrs.mtime != expected.mtime)
+    {
+        return Ok(Some("it changed on the host since it was opened".into()));
+    }
+    // Same size and time: compare the contents too, since a change within the same second keeps
+    // the time.
+    let now = client.read_file(remote, expected.size)?;
+    if fnv1a(&now) != expected.hash {
+        return Ok(Some("it changed on the host since it was opened".into()));
+    }
+    Ok(None)
+}
+
+/// Whether the host's file already holds exactly `data`.
+fn already_there(
+    client: &mut Client,
+    remote: &str,
+    current: Option<&crate::sftp::Attrs>,
+    data: &[u8],
+) -> Result<bool, SftpError> {
+    match current {
+        Some(attrs) if attrs.size == Some(data.len() as u64) => {
+            Ok(client.read_file(remote, data.len() as u64)? == data)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn failure(message: &str) -> SftpError {
+    SftpError::Status {
+        code: status::FAILURE,
+        message: message.into(),
+    }
+}
+
+/// A name for the temporary copy next to `remote`, unique to this process and save.
+fn temp_name(remote: &str) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let (dir, name) = remote.rsplit_once('/').unwrap_or(("", remote));
+    format!("{dir}/.{name}.robotou-{}-{n}.tmp", std::process::id())
 }
 
 fn join(dir: &str, name: &str) -> String {
