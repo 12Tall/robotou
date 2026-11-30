@@ -332,6 +332,14 @@ impl App {
     pub fn new_with_root(root: &std::path::Path) -> App {
         let state = serde_json::json!({ "root": root.to_string_lossy() });
         let mut app = App::fresh_with(Keymap::defaults(), "default", &state);
+        // Tests read the tree right away, and some delete the fixture next: wait for its
+        // listings, which arrive from a worker thread.
+        let mut files_pane = robotou_files::FilesPane::from_state(&state);
+        assert!(
+            files_pane.wait_idle(std::time::Duration::from_secs(10)),
+            "the files tree did not load"
+        );
+        app.panes.insert(app.docks.files, Box::new(files_pane));
         // No shells in tests: the terminal records and echoes what it is sent.
         let terminal = app.docks.terminal;
         app.panes.insert(

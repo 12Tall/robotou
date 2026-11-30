@@ -1,6 +1,6 @@
 # Milestone 7: Remote Development
 
-Status: **Phase 0 done; M7.1 not started.** Nothing is implemented yet. The master specification is
+Status: **Phase 0 done; M7.1 in progress.** No remote access is implemented yet. The master specification is
 [m7-remote-development-plan.md](m7-remote-development-plan.md); the architecture decision is
 [ADR 0001](../architecture/adr-0001-remote-transport.md) (accepted 2026-11-30).
 
@@ -40,4 +40,20 @@ Confirmed decisions so far:
 
 ## M7.1 — Workspace foundation and SSH
 
-Not started. The first slice is listed in ADR 0001, "Agreed scope", point 3.
+In progress. The first slice is listed in ADR 0001, "Agreed scope", point 3.
+
+- [ ] Workspace identity, capabilities and LocalBackend adapters without changing existing behaviour.
+  - [x] `robotou_core::workspace_fs`: `RelPath`, a validated workspace-relative POSIX path that can't
+        leave the root; `DirEntry`; the `FileSystemBackend` contract, with `list_dir` only so far;
+        and `LocalBackend`, with the same gitignore-aware listing as before.
+  - [x] The files tree reads directories through the backend on a worker thread and applies the
+        results on the pane's tick. Expanding, refreshing and restoring a session behave as before,
+        and rendering is unchanged (no snapshot changed). A test with a gated backend shows the
+        caller is never blocked.
+  - [ ] Editor open, stat and save through the backend, off the UI thread.
+  - [ ] Go-to-file (`project_files`) still walks the whole project on the UI thread.
+  - [ ] `WorkspaceTarget` on `Workspace`, and in sessions.
+- [ ] Migrate filesystem and process access incrementally; request routing and isolation tests.
+- [ ] Host profiles, SSH config import, authentication, ProxyJump, host identity verification.
+- [ ] Connection timeout, cancellation, KeepAlive, reconnect state machine, connection events.
+- [ ] Remote workspace creation, host selector, root directory selection, global connection status.

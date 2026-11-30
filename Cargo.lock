@@ -1981,6 +1981,7 @@ name = "robotou-core"
 version = "0.1.0"
 dependencies = [
  "directories",
+ "ignore",
  "nucleo-matcher",
  "ratatui",
  "serde",

@@ -1,5 +1,6 @@
 //! Core of robotou: the pane API, the layout tree, workspace tabs, commands, keymap,
-//! command-line parsing and the session model. This crate does no terminal I/O.
+//! command-line parsing, the session model and the workspace file backend contract. This crate
+//! does no terminal I/O.
 
 pub mod cmdline;
 pub mod command;
@@ -14,6 +15,7 @@ pub mod session;
 pub mod tabstrip;
 pub mod theme;
 pub mod workspace;
+pub mod workspace_fs;
 
 pub use command::{CommandId, CommandRegistry, CommandSpec};
 pub use hitmap::{DividerId, Hit, HitMap};

@@ -44,6 +44,8 @@ pub struct FilesPane {
     git_status: HashMap<PathBuf, char>,
     /// Every directory above a changed file, tinted as containing changes.
     git_dirty_dirs: HashSet<PathBuf>,
+    /// A saved selection to restore once its row has been read.
+    restore_selection: Option<PathBuf>,
 }
 
 /// Lists the files under `root`, relative to it and sorted, for the go-to-file popup. Stops
@@ -83,6 +85,7 @@ impl FilesPane {
             page_height: 1,
             git_status: HashMap::new(),
             git_dirty_dirs: HashSet::new(),
+            restore_selection: None,
         }
     }
 
@@ -131,10 +134,7 @@ impl FilesPane {
             pane.tree.set_expanded(&root.join(rel), true);
         }
         if !saved.selected.is_empty() {
-            let path = root.join(&saved.selected);
-            if pane.tree.rows().iter().any(|r| r.path == path) {
-                pane.selected = path;
-            }
+            pane.restore_selection = Some(root.join(&saved.selected));
         }
         pane
     }
@@ -144,13 +144,47 @@ impl FilesPane {
         self.tree.root_path()
     }
 
-    /// Re-reads the directories that were read, keeping what is expanded.
+    /// Re-reads the directories that were read, keeping what is expanded. The listings arrive
+    /// on later ticks; a selected entry that is gone then falls back to the root.
     pub fn refresh(&mut self) {
         self.tree.refresh();
-        let rows = self.tree.rows();
-        if !rows.iter().any(|r| r.path == self.selected) {
-            self.selected = self.root().to_path_buf();
+    }
+
+    /// Applies listings until nothing is loading or `timeout` passes; returns whether the tree
+    /// settled. For callers that need the tree complete, such as tests; the UI polls on its tick.
+    pub fn wait_idle(&mut self, timeout: std::time::Duration) -> bool {
+        let start = std::time::Instant::now();
+        loop {
+            let changed = self.poll_tree();
+            if !changed && !self.tree.is_loading() {
+                return true;
+            }
+            if start.elapsed() >= timeout {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
+    }
+
+    /// Applies directory listings that have arrived. Returns true when the tree changed.
+    fn poll_tree(&mut self) -> bool {
+        if !self.tree.poll() {
+            return false;
+        }
+        let rows = self.tree.rows();
+        if let Some(path) = &self.restore_selection {
+            if rows.iter().any(|r| &r.path == path) {
+                self.selected = path.clone();
+                self.restore_selection = None;
+            }
+        }
+        if !self.tree.is_loading() {
+            self.restore_selection = None;
+            if !rows.iter().any(|r| r.path == self.selected) {
+                self.selected = self.root().to_path_buf();
+            }
+        }
+        true
     }
 
     fn index_in(&self, rows: &[Row]) -> usize {
@@ -265,6 +299,10 @@ impl FilesPane {
 }
 
 impl Pane for FilesPane {
+    fn tick(&mut self) -> bool {
+        self.poll_tree()
+    }
+
     fn kind(&self) -> PaneKind {
         PaneKind::Files
     }
@@ -413,9 +451,24 @@ mod tests {
         }
     }
 
+    /// Waits until the directory listings asked for so far have been applied.
+    fn settle(pane: &mut FilesPane) {
+        assert!(
+            pane.wait_idle(std::time::Duration::from_secs(10)),
+            "listings did not arrive"
+        );
+    }
+
+    /// A pane whose initial listings have arrived.
+    fn ready(mut pane: FilesPane) -> FilesPane {
+        settle(&mut pane);
+        pane
+    }
+
     fn press(pane: &mut FilesPane, code: KeyCode) -> Vec<Request> {
         let mut ctx = Ctx::new();
         pane.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &mut ctx);
+        settle(pane);
         ctx.take_requests()
     }
 
@@ -442,6 +495,7 @@ mod tests {
             mouse(MouseEventKind::Down(MouseButton::Left), row),
             &mut ctx,
         );
+        settle(pane);
         ctx.take_requests()
     }
 
@@ -457,7 +511,7 @@ mod tests {
     #[test]
     fn click_selects_then_a_second_click_toggles_a_folder() {
         let project = Project::new("click-dir");
-        let mut pane = FilesPane::new(&project.0);
+        let mut pane = ready(FilesPane::new(&project.0));
         pane.render(
             Rect::new(0, 0, 30, 10),
             &mut Screen::empty(Rect::new(0, 0, 30, 10)),
@@ -480,7 +534,7 @@ mod tests {
     #[test]
     fn double_click_on_a_file_opens_it() {
         let project = Project::new("click-file");
-        let mut pane = FilesPane::new(&project.0);
+        let mut pane = ready(FilesPane::new(&project.0));
         pane.render(
             Rect::new(0, 0, 30, 10),
             &mut Screen::empty(Rect::new(0, 0, 30, 10)),
@@ -503,7 +557,7 @@ mod tests {
     #[test]
     fn wheel_scrolls_the_view_and_keeps_the_selection_visible() {
         let project = Project::new("wheel");
-        let mut pane = FilesPane::new(&project.0);
+        let mut pane = ready(FilesPane::new(&project.0));
         // Expand src and deep so there are more rows than the view shows.
         press(&mut pane, KeyCode::Down);
         press(&mut pane, KeyCode::Enter);
@@ -529,7 +583,7 @@ mod tests {
     #[test]
     fn enter_on_file_asks_to_open_it() {
         let project = Project::new("open");
-        let mut pane = FilesPane::new(&project.0);
+        let mut pane = ready(FilesPane::new(&project.0));
         press(&mut pane, KeyCode::Down);
         assert_eq!(selected_name(&pane), "src");
         press(&mut pane, KeyCode::Enter);
@@ -549,7 +603,7 @@ mod tests {
     #[test]
     fn right_expands_then_enters_and_left_goes_to_parent() {
         let project = Project::new("nav");
-        let mut pane = FilesPane::new(&project.0);
+        let mut pane = ready(FilesPane::new(&project.0));
         press(&mut pane, KeyCode::Down);
         press(&mut pane, KeyCode::Right);
         assert!(pane.tree.rows().iter().any(|r| r.name == "deep"));
@@ -580,7 +634,7 @@ mod tests {
     fn tree_hides_gitignored_entries_and_dotgit() {
         let project = Project::new("ignore");
         std::fs::create_dir(project.0.join(".git")).unwrap();
-        let pane = FilesPane::new(&project.0);
+        let pane = ready(FilesPane::new(&project.0));
         let names: Vec<String> = pane.tree.rows().into_iter().map(|r| r.name).collect();
         assert!(!names.contains(&"target".to_string()));
         assert!(!names.contains(&".git".to_string()));
@@ -604,24 +658,25 @@ mod tests {
     #[test]
     fn refresh_key_and_command_pick_up_new_files() {
         let project = Project::new("refresh");
-        let mut pane = FilesPane::new(&project.0);
+        let mut pane = ready(FilesPane::new(&project.0));
         std::fs::write(project.0.join("NEW.txt"), "").unwrap();
         press(&mut pane, KeyCode::Char('r'));
         assert!(pane.tree.rows().iter().any(|r| r.name == "NEW.txt"));
         std::fs::write(project.0.join("LATER.txt"), "").unwrap();
         assert!(pane.run_command("files.refresh", &[], &mut Ctx::new()));
+        settle(&mut pane);
         assert!(pane.tree.rows().iter().any(|r| r.name == "LATER.txt"));
     }
 
     #[test]
     fn state_round_trip_keeps_root_expansion_and_selection() {
         let project = Project::new("state");
-        let mut pane = FilesPane::new(&project.0);
+        let mut pane = ready(FilesPane::new(&project.0));
         press(&mut pane, KeyCode::Down);
         press(&mut pane, KeyCode::Right);
         press(&mut pane, KeyCode::Down);
         let state = pane.save_state();
-        let back = FilesPane::from_state(&state);
+        let back = ready(FilesPane::from_state(&state));
         assert_eq!(back.root(), project.0.as_path());
         assert_eq!(back.selected, project.0.join("src").join("deep"));
         assert!(back.tree.rows().iter().any(|r| r.name == "main.rs"));
@@ -630,7 +685,7 @@ mod tests {
     #[test]
     fn git_status_colours_files_and_tints_their_folders() {
         let project = Project::new("colours");
-        let mut pane = FilesPane::new(&project.0);
+        let mut pane = ready(FilesPane::new(&project.0));
         press(&mut pane, KeyCode::Down);
         press(&mut pane, KeyCode::Enter);
         let main = project.0.join("src").join("main.rs");
