@@ -91,6 +91,18 @@ impl Client {
         cwd: &Path,
         events: Sender<(ClientId, Incoming)>,
     ) -> io::Result<Client> {
+        Client::spawn_mapped(id, argv, cwd, events, None)
+    }
+
+    /// [`Client::spawn`] for a server that sees the project under other paths (on a remote host,
+    /// behind `ssh`): every message is rewritten by `map` on its way out and back.
+    pub fn spawn_mapped(
+        id: ClientId,
+        argv: &[String],
+        cwd: &Path,
+        events: Sender<(ClientId, Incoming)>,
+        map: Option<std::sync::Arc<crate::remote::UriMap>>,
+    ) -> io::Result<Client> {
         let mut child = spawn_process(argv, cwd)?;
         let program = argv[0].clone();
         let stdin = child
@@ -104,8 +116,13 @@ impl Client {
         if let Some(stderr) = child.stderr.take() {
             thread::spawn(move || forward_stderr(&program, stderr));
         }
-        let mut client =
-            Client::from_io(id, Box::new(stdout), Box::new(StdinWriter(stdin)), events);
+        let mut client = Client::from_io_mapped(
+            id,
+            Box::new(stdout),
+            Box::new(StdinWriter(stdin)),
+            events,
+            map,
+        );
         client.child = Some(child);
         Ok(client)
     }
@@ -118,10 +135,22 @@ impl Client {
         writer: Box<dyn Write + Send>,
         events: Sender<(ClientId, Incoming)>,
     ) -> Client {
+        Client::from_io_mapped(id, reader, writer, events, None)
+    }
+
+    /// [`Client::from_io`] with messages rewritten by `map` (see [`Client::spawn_mapped`]).
+    pub fn from_io_mapped(
+        id: ClientId,
+        reader: Box<dyn Read + Send>,
+        writer: Box<dyn Write + Send>,
+        events: Sender<(ClientId, Incoming)>,
+        map: Option<std::sync::Arc<crate::remote::UriMap>>,
+    ) -> Client {
         let (outgoing, outgoing_rx) = channel::<Value>();
-        thread::spawn(move || write_loop(outgoing_rx, writer));
+        let out_map = map.clone();
+        thread::spawn(move || write_loop(outgoing_rx, writer, out_map));
         let replies = outgoing.clone();
-        thread::spawn(move || read_loop(id, reader, &replies, &events));
+        thread::spawn(move || read_loop(id, reader, &replies, &events, map));
         Client {
             id,
             outgoing: Some(outgoing),
@@ -243,8 +272,16 @@ impl Write for StdinWriter {
     }
 }
 
-fn write_loop(messages: Receiver<Value>, mut writer: Box<dyn Write + Send>) {
+fn write_loop(
+    messages: Receiver<Value>,
+    mut writer: Box<dyn Write + Send>,
+    map: Option<std::sync::Arc<crate::remote::UriMap>>,
+) {
     for message in messages {
+        let message = match &map {
+            Some(map) => map.to_remote(message),
+            None => message,
+        };
         if framing::write_message(&mut writer, &message).is_err() {
             break;
         }
@@ -265,11 +302,16 @@ fn read_loop(
     reader: Box<dyn Read + Send>,
     replies: &Sender<Value>,
     events: &Sender<(ClientId, Incoming)>,
+    map: Option<std::sync::Arc<crate::remote::UriMap>>,
 ) {
     let mut reader = BufReader::new(reader);
     let reason = loop {
         match framing::read_message(&mut reader) {
             Ok(Some(message)) => {
+                let message = match &map {
+                    Some(map) => map.to_local(message),
+                    None => message,
+                };
                 if !dispatch(id, message, replies, events) {
                     return;
                 }

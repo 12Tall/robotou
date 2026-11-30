@@ -90,8 +90,11 @@ pub struct LspManager {
     servers: HashMap<Key, Server>,
     client_keys: HashMap<ClientId, Key>,
     docs: HashMap<PathBuf, Doc>,
-    /// Languages whose server could not be started this session; reported once.
-    unavailable: HashSet<String>,
+    /// Servers (language and root) that could not be started this session; reported once.
+    unavailable: HashSet<Key>,
+    /// The root of a remote workspace's cache and how its servers start (on the host): files
+    /// under it belong to that root and its servers.
+    remote: Option<(PathBuf, Spawner)>,
     out: Vec<LspReply>,
 }
 
@@ -115,6 +118,7 @@ impl LspManager {
             client_keys: HashMap::new(),
             docs: HashMap::new(),
             unavailable: HashSet::new(),
+            remote: None,
             out: Vec::new(),
         }
     }
@@ -123,10 +127,7 @@ impl LspManager {
     pub fn key_for_path(&self, path: &Path) -> Option<(String, PathBuf)> {
         let path = self.absolute(path);
         let language = language_for_path(&path)?;
-        Some((
-            language.to_string(),
-            find_root(&path, language, &self.workspace),
-        ))
+        Some((language.to_string(), self.root_of(&path, language)))
     }
 
     /// Applies a document change from the editor, and forwards it to the server if it is ready.
@@ -200,8 +201,64 @@ impl LspManager {
                 client.stop(STOP_GRACE);
             }
         }
-        self.unavailable.remove(language);
+        self.unavailable.remove(&key);
         self.start(&key);
+    }
+
+    /// Files under `cache_root` are a remote workspace's: they form one project with that root,
+    /// and its servers start with `spawner` (on the host). Replaces an earlier remote workspace.
+    pub fn set_remote(&mut self, cache_root: PathBuf, spawner: Spawner) {
+        self.clear_remote();
+        self.remote = Some((cache_root, spawner));
+    }
+
+    /// Stops the remote workspace's servers and forgets its documents.
+    pub fn clear_remote(&mut self) {
+        let Some((root, _)) = self.remote.take() else {
+            return;
+        };
+        let keys: Vec<Key> = self
+            .servers
+            .keys()
+            .filter(|key| key.1 == root)
+            .cloned()
+            .collect();
+        for key in keys {
+            if let Some(server) = self.servers.remove(&key) {
+                self.client_keys.retain(|_, known| *known != key);
+                if let Some(client) = server.client {
+                    client.stop(STOP_GRACE);
+                }
+            }
+            self.unavailable.remove(&key);
+        }
+        self.docs.retain(|path, _| !path.starts_with(&root));
+    }
+
+    /// Starts the remote workspace's servers again (after the connection came back), sending
+    /// their open documents anew.
+    pub fn restart_remote(&mut self) {
+        let Some(root) = self.remote.as_ref().map(|(root, _)| root.clone()) else {
+            return;
+        };
+        let languages: Vec<String> = self
+            .servers
+            .keys()
+            .filter(|key| key.1 == root)
+            .map(|key| key.0.clone())
+            .collect();
+        for language in languages {
+            self.restart(&language, &root);
+        }
+    }
+
+    /// The project root of `path`: the remote workspace's root for its files, else found from
+    /// the root markers.
+    fn root_of(&self, path: &Path, language: &str) -> PathBuf {
+        match &self.remote {
+            Some((root, _)) if path.starts_with(root) => root.clone(),
+            _ => find_root(path, language, &self.workspace),
+        }
     }
 
     /// Shuts every server down: `shutdown` and `exit`, then kill after [`STOP_GRACE`].
@@ -228,7 +285,7 @@ impl LspManager {
             return;
         };
         let language_id = language_id_for_path(&path).unwrap_or(language);
-        let root = find_root(&path, language, &self.workspace);
+        let root = self.root_of(&path, language);
         let key = (language.to_string(), root);
         let reopened = self.docs.insert(
             path.clone(),
@@ -332,7 +389,7 @@ impl LspManager {
     /// be spawned (then a status reply says why, once per language).
     fn start(&mut self, key: &Key) -> bool {
         let language = key.0.clone();
-        if self.unavailable.contains(&language) {
+        if self.unavailable.contains(key) {
             return false;
         }
         let argv = match self.config.server(&language) {
@@ -341,7 +398,11 @@ impl LspManager {
         };
         let id = self.next_client;
         self.next_client += 1;
-        match (self.spawner)(id, &argv, &key.1, self.events_tx.clone()) {
+        let spawner = match &mut self.remote {
+            Some((root, spawner)) if *root == key.1 => spawner,
+            _ => &mut self.spawner,
+        };
+        match spawner(id, &argv, &key.1, self.events_tx.clone()) {
             Ok(mut client) => {
                 let state = if client
                     .request(
@@ -371,7 +432,7 @@ impl LspManager {
                 true
             }
             Err(err) => {
-                self.unavailable.insert(language);
+                self.unavailable.insert(key.clone());
                 let name = argv[0].clone();
                 let message = if err.kind() == io::ErrorKind::NotFound {
                     format!("{name} not found")

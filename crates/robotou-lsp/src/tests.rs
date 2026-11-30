@@ -691,3 +691,71 @@ fn shutdown_stops_everything() {
     h.manager.shutdown_all();
     assert!(h.manager.status().is_empty());
 }
+
+#[cfg(unix)]
+#[test]
+fn a_remote_workspace_gets_its_own_server_seeing_host_paths() {
+    use crate::testing::fake_spawner_mapped;
+    use crate::UriMap;
+
+    let opts = FakeOpts {
+        diagnostic: Some((0, 0, 0, 2)),
+        ..FakeOpts::default()
+    };
+    let (mut h, local_root) = harness("remote-local", opts.clone());
+    // The cache of a remote workspace: no Cargo.toml in it, since files are fetched on demand.
+    let cache = std::env::temp_dir().join(format!("robotou-lsp-remote-{}", std::process::id()));
+    fs::create_dir_all(cache.join("src")).unwrap();
+    let (remote_log_tx, remote_log) = channel();
+    let remote_spawns = Arc::new(AtomicUsize::new(0));
+    let map = Arc::new(UriMap::new(&cache, "/srv/project").unwrap());
+    h.manager.set_remote(
+        cache.clone(),
+        fake_spawner_mapped(opts, remote_log_tx, remote_spawns.clone(), map),
+    );
+
+    let file = cache.join("src").join("lib.rs");
+    assert_eq!(
+        h.manager.key_for_path(&file),
+        Some(("rust".into(), cache.clone())),
+        "the cache root is the project root"
+    );
+    h.manager.sync(open(&file, 1, "fn f() {}\n"));
+    let init = expect_log(&remote_log, method_is("initialize"));
+    assert_eq!(init["params"]["rootUri"], "file:///srv/project");
+    wait_running(&mut h.manager);
+    let opened = expect_log(&remote_log, method_is("textDocument/didOpen"));
+    assert_eq!(
+        opened["params"]["textDocument"]["uri"], "file:///srv/project/src/lib.rs",
+        "the server on the host sees the host's path"
+    );
+    let replies = collect(&mut h.manager, |all| {
+        all.iter()
+            .any(|r| matches!(r, LspReply::Diagnostics { .. }))
+    });
+    let path = replies.iter().find_map(|r| match r {
+        LspReply::Diagnostics { path, .. } => Some(path.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        path,
+        Some(file.clone()),
+        "and its answers name the cached copy"
+    );
+    assert_eq!(remote_spawns.load(Ordering::SeqCst), 1);
+    assert_eq!(h.spawns.load(Ordering::SeqCst), 0, "no local server for it");
+
+    // A local file still goes to a local server.
+    h.manager.sync(open(
+        &local_root.join("src").join("main.rs"),
+        1,
+        "fn main() {}\n",
+    ));
+    expect_log(&h.log, method_is("initialize"));
+    assert_eq!(h.spawns.load(Ordering::SeqCst), 1);
+
+    // Closing the remote workspace stops its server and forgets its files.
+    h.manager.clear_remote();
+    assert!(h.manager.status().iter().all(|status| status.root != cache));
+    let _ = fs::remove_dir_all(&cache);
+}

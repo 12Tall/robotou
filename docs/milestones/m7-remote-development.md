@@ -395,6 +395,32 @@ connection.
         connection is found down; when the host returns, the queued save reaches it by itself.
         `/remote diff` shows both texts and changes neither. The fake host's offline switch now
         fails like a lost connection.
-- [ ] Remote LSP over SSH stdio.
+- [x] Remote LSP over SSH stdio.
+  - [x] `robotou_lsp::UriMap` rewrites every `file:` URI and plain root path in a message,
+        object keys included (a `WorkspaceEdit` is keyed by URI). Cache paths become host paths
+        going out, and host paths become cache paths coming back. A sibling whose name only
+        starts the same is left alone. `Client::spawn_mapped` / `from_io_mapped` apply it in the
+        write and read loops.
+  - [x] `LspManager::set_remote(cache_root, spawner)`: files under the cache root form one project
+        with that root (the cache has no root markers, since files come on demand), and their
+        servers start through the remote spawner. `clear_remote` stops them and forgets their
+        documents; `restart_remote` starts them again. A failed start is remembered per server
+        (language and root) instead of per language, so a missing server on the host does not
+        block the local one.
+  - [x] App: opening a workspace sets the remote spawner (`ssh <host> -- cd <root> && exec
+        "$SHELL" -lc '<server>'`, non-interactive options, no terminal); closing clears it. After
+        an outage (the connection was down and is back) the remote servers are restarted. Remote
+        copies are now synced to language servers. A jump (definition, references) into a file
+        not fetched yet fetches it, then opens it at the position (`Purpose::OpenAt`). A
+        workspace edit touching files not fetched is refused as a whole.
+  - [x] Tests: the URI map both ways, with spaces, keys, siblings and prose. Manager: the remote
+        file gets its own server, which sees host paths in `initialize` and `didOpen`, and its
+        diagnostics name the cached copy; a local file still gets a local server; `clear_remote`
+        stops the remote one. App: a jump into an unfetched file fetches it and lands at the
+        position, kept out of sessions; a rename touching an unfetched file is not applied at all.
+        Real host: the opt-in `remote_language_server_on_a_real_host` ran rust-analyzer on the
+        loopback host. Going to the definition of a function in a file never opened landed in that
+        file, fetched, and closing the workspace stopped the server. Not covered by a test yet: the
+        restart after an outage.
 - [ ] Port forwarding on loopback.
 

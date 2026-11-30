@@ -10,6 +10,7 @@ pub mod config;
 pub mod convert;
 pub mod framing;
 pub mod manager;
+pub mod remote;
 pub mod translate;
 
 #[cfg(any(test, feature = "testing"))]
@@ -25,3 +26,4 @@ pub use config::{
 };
 pub use convert::Encoding;
 pub use manager::{LspManager, ServerState, ServerStatus, Spawner, STOP_GRACE};
+pub use remote::UriMap;
