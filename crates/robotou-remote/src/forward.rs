@@ -272,7 +272,11 @@ impl Forward {
             || lower.contains("administratively prohibited")
             || lower.contains("permission denied")
             || lower.contains("host key");
-        if refused || code != Some(255) {
+        // 255 is ssh's own failure (a dropped link among them). No code means a signal killed
+        // it, which robotou never does while the forward should run (`stop` ends it first), so a
+        // new connection is tried as well.
+        let lost = matches!(code, None | Some(255));
+        if refused || !lost {
             let last = stderr
                 .lines()
                 .rev()
@@ -431,6 +435,30 @@ mod tests {
         });
         let runs = std::fs::read_to_string(&marker).unwrap().lines().count();
         assert_eq!(runs, 2, "one restart after the loss, never two at once");
+        forward.stop();
+        let _ = std::fs::remove_file(&marker);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_killed_ssh_counts_as_a_lost_connection() {
+        let marker =
+            std::env::temp_dir().join(format!("robotou-forward-killed-{}", std::process::id()));
+        let _ = std::fs::remove_file(&marker);
+        let ssh = fake_ssh(&format!(
+            "echo run >> '{m}'; if [ $(wc -l < '{m}') -lt 2 ]; then kill -9 $$; fi; exec sleep 30",
+            m = marker.display()
+        ));
+        let rule = ForwardRule::parse(&free_port().to_string()).unwrap();
+        let fast = Backoff {
+            initial: Duration::from_millis(50),
+            ..Backoff::default()
+        };
+        let mut forward = Forward::start(ssh, "dev", rule).unwrap().with_backoff(fast);
+        poll_until(&mut forward, "never came back up", |s| {
+            *s == ForwardState::Up
+        });
+        assert_eq!(std::fs::read_to_string(&marker).unwrap().lines().count(), 2);
         forward.stop();
         let _ = std::fs::remove_file(&marker);
     }

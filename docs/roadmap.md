@@ -40,8 +40,10 @@ See [M7: Remote Development](milestones/m7-remote-development.md), the
 [ADR 0001](architecture/adr-0001-remote-transport.md). M7 goes ahead of the open backlog items below.
 Phase 0 and M7.1–M7.4 are done: the MVP. Over SSH you can open a project on a host, edit and
 save its files (conflict-checked), use git, build and test, use a terminal that survives lost
-connections, and let the agent work there. M7.5 (offline sync, remote LSP, port forwarding) is
-next.
+connections, and let the agent work there. M7.5 is done too: offline edits survive restarts and
+are sent when the host is back, language servers run on the host, and port forwards come back
+after an outage. M7.6 (an optional robotou server on the host) and M7.7 (debugger, hardening and
+release QA) are next.
 
 ## Follow-up backlog
 
