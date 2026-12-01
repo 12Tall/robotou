@@ -884,6 +884,10 @@ impl Pane for AgentPane {
         PaneKind::Agent
     }
 
+    fn bar_input(&self) -> Option<(&'static str, &'static str)> {
+        Some(("ask", "agent.ask"))
+    }
+
     fn title(&self) -> String {
         "agent".into()
     }

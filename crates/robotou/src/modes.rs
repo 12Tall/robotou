@@ -208,6 +208,10 @@ pub struct CmdLineState {
     pub history_pos: Option<usize>,
     /// Text typed before browsing the history, restored on Down past the newest entry.
     pub draft: Vec<char>,
+    /// Plain text for the focused pane instead of a command: its prompt and the command that
+    /// gets the text ([`robotou_core::Pane::bar_input`]). Backspace at the start enters it, `/`
+    /// at the start leaves it.
+    pub plain: Option<(&'static str, &'static str)>,
 }
 
 impl CmdLineState {
@@ -219,6 +223,37 @@ impl CmdLineState {
     fn set_text(&mut self, text: &str) {
         self.text = text.chars().collect();
         self.cursor = self.text.len();
+    }
+
+    /// A history entry: plain text carries [`PLAIN`] before it.
+    fn entry(&self) -> String {
+        match self.plain {
+            Some(_) => format!("{PLAIN}{}", self.text()),
+            None => self.text(),
+        }
+    }
+}
+
+/// Marks a history entry that was plain text for a pane, not a command.
+const PLAIN: char = '\u{1f}';
+
+impl CmdLineState {
+    /// Puts history entry `entry` in the line, in plain mode (for `input`) when it was plain.
+    fn recall(&mut self, entry: &str, input: Option<(&'static str, &'static str)>) {
+        match entry.strip_prefix(PLAIN) {
+            Some(text) if input.is_some() => {
+                self.plain = input;
+                self.set_text(text);
+            }
+            Some(text) => {
+                self.plain = None;
+                self.set_text(text);
+            }
+            None => {
+                self.plain = None;
+                self.set_text(entry);
+            }
+        }
     }
 }
 
@@ -317,6 +352,35 @@ impl App {
     }
 
     /// Completes a command name from the registered slash names.
+    /// What the focused pane does with plain text typed in the command bar.
+    fn bar_input(&self) -> Option<(&'static str, &'static str)> {
+        self.panes
+            .get(&self.focused_id())
+            .and_then(|p| p.bar_input())
+    }
+
+    /// Enter on plain text: kept in the tab's history, then given to the pane's command.
+    fn run_plain(&mut self, entry: &str, command: &str, text: String) {
+        self.mode = Mode::Normal;
+        if text.trim().is_empty() {
+            return;
+        }
+        self.remember(entry);
+        self.run_command(command, vec![text]);
+    }
+
+    /// Adds a line to the active tab's history, unless it repeats the last one.
+    fn remember(&mut self, line: &str) {
+        let tab = self.ws.active_tab().name.clone();
+        let history = self.histories.entry(tab).or_default();
+        if history.last().map(String::as_str) != Some(line) {
+            history.push(line.to_string());
+            if history.len() > HISTORY_MAX {
+                history.remove(0);
+            }
+        }
+    }
+
     /// The lines typed in the command line of the active tab, oldest first.
     pub fn history(&self) -> Vec<String> {
         self.histories
@@ -382,10 +446,17 @@ impl App {
                 st.cursor += 1;
             }
             KeyCode::Enter => {
-                let line = st.text();
-                self.run_cmdline(&line);
+                match st.plain {
+                    Some((_, command)) => self.run_plain(&st.entry(), command, st.text()),
+                    None => self.run_cmdline(&st.text()),
+                }
                 return;
             }
+            // Backspace at the start drops the `/`: plain text for the pane, if it takes it.
+            KeyCode::Backspace if st.cursor == 0 && st.plain.is_none() => {
+                st.plain = self.bar_input();
+            }
+            KeyCode::Char('/') if st.cursor == 0 && st.plain.is_some() => st.plain = None,
             KeyCode::Tab => {
                 keep_completions = true;
                 if st.completions.is_empty() {
@@ -417,7 +488,7 @@ impl App {
                         Some(p) => p.saturating_sub(1),
                     };
                     st.history_pos = Some(pos);
-                    st.set_text(&history[pos]);
+                    st.recall(&history[pos], self.bar_input());
                 }
             }
             KeyCode::Down => {
@@ -425,7 +496,7 @@ impl App {
                 if let Some(p) = st.history_pos {
                     if p + 1 < history.len() {
                         st.history_pos = Some(p + 1);
-                        st.set_text(&history[p + 1]);
+                        st.recall(&history[p + 1], self.bar_input());
                     } else {
                         st.history_pos = None;
                         st.text = st.draft.clone();
@@ -472,14 +543,7 @@ impl App {
         if line.trim().is_empty() {
             return;
         }
-        let tab = self.ws.active_tab().name.clone();
-        let history = self.histories.entry(tab).or_default();
-        if history.last().map(String::as_str) != Some(line) {
-            history.push(line.to_string());
-            if history.len() > HISTORY_MAX {
-                history.remove(0);
-            }
-        }
+        self.remember(line);
         let Some((name, mut args)) = parse_cmdline(line) else {
             return;
         };

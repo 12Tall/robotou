@@ -142,7 +142,8 @@ pub struct SqlPane {
     copies: Option<Vec<String>>,
     /// Run all: the statements still to run, the number of the running one (from 1) and how
     /// many there were. One at a time; the first error or a cancel drops the rest.
-    batch: VecDeque<(String, usize)>,
+    /// With each statement, where it starts in the draft (`None`: not from the draft).
+    batch: VecDeque<(String, Option<usize>)>,
     batch_number: usize,
     batch_total: usize,
     /// Where statements the user runs are kept (`None` keeps none: tests, no data folder).
@@ -1064,15 +1065,30 @@ impl SqlPane {
     /// Runs every statement of the selection, or of the draft, one after another.
     fn run_all(&mut self) -> Result<()> {
         let (text, base) = self.selection().unwrap_or_else(|| (self.draft(), 0));
-        let statements: VecDeque<(String, usize)> = split::split(&text)
+        let statements = split::split(&text)
             .into_iter()
-            .map(|s| (s.text, base + s.range.start))
+            .map(|s| (s.text, Some(base + s.range.start)))
             .collect();
+        self.run_statements(statements)
+    }
+
+    /// `sql.run_text`: SQL typed in the command bar, run statement by statement like run all;
+    /// the draft is left alone.
+    fn run_text(&mut self, text: &str) -> Result<()> {
+        let statements = split::split(text)
+            .into_iter()
+            .map(|s| (s.text, None))
+            .collect();
+        self.run_statements(statements)
+    }
+
+    /// Runs `statements` one after another on the worker, stopping at the first error.
+    fn run_statements(&mut self, statements: VecDeque<(String, Option<usize>)>) -> Result<()> {
         let Some((first, from)) = statements.front().cloned() else {
             bail!("enter a SQL statement");
         };
         self.execute_sql(first, ResultKind::Query)?;
-        self.sent_from = Some(from);
+        self.sent_from = from;
         self.batch_total = statements.len();
         self.batch_number = 1;
         self.batch = statements;
@@ -1914,6 +1930,9 @@ impl Pane for SqlPane {
         })
         .collect()
     }
+    fn bar_input(&self) -> Option<(&'static str, &'static str)> {
+        Some(("sql", "sql.run_text"))
+    }
     fn unsaved_files(&self) -> Vec<String> {
         let mut unsaved = Vec::new();
         if let Some(edits) = self.edits.as_ref().filter(|e| !e.is_empty()) {
@@ -1963,6 +1982,11 @@ impl Pane for SqlPane {
     }
 
     fn run_command(&mut self, id: &str, args: &[String], ctx: &mut Ctx) -> bool {
+        if id == "sql.run_text" {
+            let result = self.run_text(args.first().map_or("", String::as_str));
+            self.report(result, ctx);
+            return true;
+        }
         if id == "sql.agent_query" {
             self.agent_query(args.first().map_or("", String::as_str), ctx);
             return true;
@@ -2515,7 +2539,7 @@ impl SqlPane {
             Ok(()) => {
                 self.remember(&next);
                 self.sent(log::Source::User, &next);
-                self.sent_from = Some(from);
+                self.sent_from = from;
                 self.result_kind = ResultKind::Query;
                 self.batch_number += 1;
                 self.batch_message();

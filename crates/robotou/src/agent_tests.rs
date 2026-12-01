@@ -778,3 +778,25 @@ fn esc_menu_i_on_the_web_tab_prefills_at_page_in_the_agent_input() {
     let shown = screen(&mut app);
     assert!(shown.contains("@page "), "{shown}");
 }
+
+#[test]
+fn plain_text_in_the_command_bar_is_sent_to_the_agent() {
+    let fake = Fake::new();
+    fake.push(Reply::text(&["noted"]));
+    let fixture = Fixture::new();
+    let mut app = agent_app(&fixture, &fake);
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+    // Backspace at the start drops the slash: the agent's prompt.
+    press(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
+    type_text(&mut app, "look at this");
+    press(&mut app, KeyCode::Enter, KeyModifiers::ALT);
+    type_text(&mut app, "and this");
+    assert!(screen(&mut app).contains("ask› look at this"));
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    wait_idle(&mut app);
+    assert_eq!(
+        fake.requests()[0].messages[0].blocks,
+        vec![Block::Text("look at this\nand this".into())]
+    );
+}

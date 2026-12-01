@@ -22,7 +22,7 @@ The bottom line names the current mode and lists its keys:
 | --- | --- | --- |
 | `WORK` | Keys go to the focused pane: typing edits, the pane's shortcuts apply | Esc menu, commands, actions, then the pane's own keys; with a full-screen program in the terminal (vim, htop, tmux) Esc goes to it, and the line says so |
 | `MENU` | The Esc menu is open | a letter runs an entry, Esc goes back to work |
-| `COMMAND` | The `/` command line is open | Enter run, Alt+Enter new line, Tab complete, ↑↓ lines then history, Esc cancel |
+| `COMMAND` | The `/` command line is open | Enter run, Alt+Enter new line, Tab complete, ↑↓ lines then history, Backspace at the start: plain text for the SQL pane or agent, Esc cancel |
 | `ACTIONS` | The command palette is open | Enter run, ↑↓ choose, type to filter, Ctrl+U clear, Esc close |
 | `GO TO FILE` | The go-to-file popup is open | Enter open, and the same list keys |
 | `PICK HOST` | The host picker is open | Enter connect (or open its project, from `/remote open`), and the same list keys |
@@ -40,6 +40,12 @@ The command line follows the active tab. Tab completion and the palette (Alt+A) 
 commands of the tab's panes first (in the sql tab, the `/sql-…` commands), then the others. Each
 tab keeps its own history of the lines typed there (100 lines, for the session), so ↑ in the sql
 tab brings back what you ran there, not what you typed in the code tab.
+
+Some panes take plain text from the command line. With the SQL pane or the agent focused,
+Backspace at the start of the line removes the `/`: the prompt becomes `sql›` or `ask›`, and Enter
+runs the text as SQL statements on the active database (one after another, the draft left alone)
+or sends it to the agent as a prompt. `/` at the start goes back to commands. Plain lines are kept
+in the tab's history and come back as plain text.
 
 Some terminals cannot distinguish every modified key; use the palette or slash commands when needed.
 Sessions restore workspace state, not running shell processes or network connections.
