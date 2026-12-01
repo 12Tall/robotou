@@ -759,3 +759,36 @@ fn a_remote_workspace_gets_its_own_server_seeing_host_paths() {
     assert!(h.manager.status().iter().all(|status| status.root != cache));
     let _ = fs::remove_dir_all(&cache);
 }
+
+#[test]
+fn trigger_characters_are_read_and_long_ones_dropped() {
+    let result = serde_json::json!({"capabilities": {
+        "completionProvider": {"triggerCharacters": [".", "::", "'"]},
+        "signatureHelpProvider": {"triggerCharacters": ["("], "retriggerCharacters": [","]}
+    }});
+    assert_eq!(
+        crate::translate::triggers(&result),
+        (vec!['.', '\''], vec!['('], vec![','])
+    );
+    assert_eq!(
+        crate::translate::triggers(&serde_json::json!({"capabilities": {}})),
+        (vec![], vec![], vec![])
+    );
+}
+
+#[test]
+fn a_started_server_tells_its_trigger_characters() {
+    let (mut h, root) = harness("triggers", FakeOpts::default());
+    h.manager
+        .sync(open(&root.join("src").join("main.rs"), 1, "fn main() {}\n"));
+    let replies = wait_running(&mut h.manager);
+    assert!(
+        replies.contains(&LspReply::Triggers {
+            language: "rust".into(),
+            completion: vec!['.', '$'],
+            signature: vec!['(', '<'],
+            signature_retrigger: vec![','],
+        }),
+        "{replies:?}"
+    );
+}

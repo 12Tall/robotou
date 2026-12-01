@@ -176,6 +176,21 @@ impl EditorPane {
             } => self.lsp_format(path, *version, edits, ctx),
             LspReply::WorkspaceEdit { edits } => self.apply_files(edits),
             LspReply::CodeActions { items } => self.lsp_actions(items, ctx),
+            LspReply::Triggers {
+                language,
+                completion,
+                signature,
+                signature_retrigger,
+            } => {
+                self.triggers.insert(
+                    language.clone(),
+                    crate::complete::Triggers {
+                        completion: completion.clone(),
+                        signature: signature.clone(),
+                        signature_retrigger: signature_retrigger.clone(),
+                    },
+                );
+            }
             _ => {}
         }
     }

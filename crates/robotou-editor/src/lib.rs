@@ -90,6 +90,8 @@ pub struct EditorPane {
     git_marks: HashMap<PathBuf, Vec<LineMark>>,
     /// Breakpoints and the paused line of the debug session, from the app.
     debug_marks: Arc<robotou_core::DebugMarks>,
+    /// Trigger characters per language, as each language's server declared them.
+    triggers: HashMap<String, complete::Triggers>,
     mark_tx: Sender<(PathBuf, Vec<LineMark>)>,
     mark_rx: Receiver<(PathBuf, Vec<LineMark>)>,
     /// The one-time "read-only" notice was shown for the scratch buffer in view.
@@ -138,6 +140,7 @@ impl EditorPane {
             page_height: 1,
             git_marks: HashMap::new(),
             debug_marks: Arc::default(),
+            triggers: HashMap::new(),
             mark_tx,
             mark_rx,
             read_only_warned: false,

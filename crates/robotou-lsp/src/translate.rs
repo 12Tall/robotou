@@ -98,6 +98,33 @@ pub fn initialize_params(root: &Path) -> Value {
     })
 }
 
+/// The one-character trigger characters a server lists under `capabilities.<provider>.<field>`.
+fn trigger_chars(result: &Value, provider: &str, field: &str) -> Vec<char> {
+    result["capabilities"][provider][field]
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .filter_map(Value::as_str)
+                .filter_map(|s| {
+                    let mut chars = s.chars();
+                    let c = chars.next()?;
+                    chars.next().is_none().then_some(c)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The trigger characters an `initialize` result declares: completion, parameter help, and
+/// parameter help again while it is shown.
+pub fn triggers(result: &Value) -> (Vec<char>, Vec<char>, Vec<char>) {
+    (
+        trigger_chars(result, "completionProvider", "triggerCharacters"),
+        trigger_chars(result, "signatureHelpProvider", "triggerCharacters"),
+        trigger_chars(result, "signatureHelpProvider", "retriggerCharacters"),
+    )
+}
+
 /// The encoding and the sync mode a server answered with in its `initialize` result.
 /// Returns `(encoding, incremental)`. Without a `positionEncoding` the encoding is UTF-16.
 pub fn negotiated(result: &Value) -> (Encoding, bool) {

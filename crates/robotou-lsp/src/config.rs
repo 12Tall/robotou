@@ -116,21 +116,7 @@ impl LspConfig {
     }
 }
 
-/// The language of a file, from its extension. `None` for files no server is set up for.
-pub fn language_for_path(path: &Path) -> Option<&'static str> {
-    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    Some(match ext.as_str() {
-        "rs" => "rust",
-        "py" => "python",
-        "ts" | "tsx" => "typescript",
-        "js" | "jsx" => "javascript",
-        "c" | "h" => "c",
-        "cpp" | "hpp" | "cc" => "cpp",
-        "go" => "go",
-        "toml" => "toml",
-        _ => return None,
-    })
-}
+pub use robotou_core::lsp::language_for_path;
 
 /// The `languageId` sent in `textDocument/didOpen` for a file (`typescriptreact` for `.tsx`, ...).
 pub fn language_id_for_path(path: &Path) -> Option<&'static str> {

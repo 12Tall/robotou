@@ -65,6 +65,7 @@ impl App {
                     self.deliver(id, &PaneEvent::Lsp(Arc::new(reply)));
                 }
             }
+            LspReply::Triggers { .. } => self.broadcast(&PaneEvent::Lsp(Arc::new(reply))),
             LspReply::WorkspaceEdit { edits } => self.apply_workspace_edit(edits),
             LspReply::Locations { kind, items, .. } => self.on_locations(kind, items),
             LspReply::Status { message } | LspReply::Error { message } => self.notify(message),

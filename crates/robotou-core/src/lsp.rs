@@ -2,9 +2,27 @@
 //! dependency on `lsp-types`. Every position is a line plus a column counted in Rust `char`s;
 //! the conversion to and from the protocol's UTF-16 or UTF-8 offsets happens in `robotou-lsp`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+
+/// The language of a file, from its extension, as language servers are configured (`rust`,
+/// `python`, …). `None` for files no server is set up for. The editor uses it too, to know
+/// which server's trigger characters apply to a file.
+pub fn language_for_path(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "rs" => "rust",
+        "py" => "python",
+        "ts" | "tsx" => "typescript",
+        "js" | "jsx" => "javascript",
+        "c" | "h" => "c",
+        "cpp" | "hpp" | "cc" => "cpp",
+        "go" => "go",
+        "toml" => "toml",
+        _ => return None,
+    })
+}
 
 /// A position in a document: zero-based line and zero-based char column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -319,6 +337,18 @@ pub enum LspReply {
     CodeActions {
         /// The actions, in server order.
         items: Vec<CodeActionC>,
+    },
+    /// The characters a language's server asked to be triggered by, sent once it has started.
+    /// Each is one character (longer ones from a server are dropped).
+    Triggers {
+        /// The language, as [`language_for_path`] names it.
+        language: String,
+        /// Typing one of these asks for completions.
+        completion: Vec<char>,
+        /// Typing one of these asks for parameter help.
+        signature: Vec<char>,
+        /// Typing one of these asks again while parameter help is shown.
+        signature_retrigger: Vec<char>,
     },
     /// A short status for the status line, e.g. `rust-analyzer not found`.
     Status {
