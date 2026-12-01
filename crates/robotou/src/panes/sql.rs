@@ -16,6 +16,7 @@ use ratatui::{
 use robotou_core::{CommandSpec, Ctx, Handled, MenuItem, Pane, PaneEvent, PaneKind, SqlSnapshot};
 use robotou_editor::EditorPane;
 use robotou_sql::export::{self, Format};
+use robotou_sql::history::{self, History};
 use robotou_sql::{split, Cell, Event, OpenMode, QueryResult, Worker};
 use serde_json::{json, Value};
 
@@ -39,6 +40,8 @@ enum ResultKind {
     Query,
     Tables,
     Columns,
+    /// `/sql-history`: Enter puts the statement into the draft.
+    History,
 }
 
 pub struct SqlPane {
@@ -67,6 +70,10 @@ pub struct SqlPane {
     batch: VecDeque<String>,
     batch_number: usize,
     batch_total: usize,
+    /// Where statements the user runs are kept (`None` keeps none: tests, no data folder).
+    history_file: Option<PathBuf>,
+    /// The full statements of a shown `/sql-history`, by row.
+    history_rows: Vec<String>,
 }
 
 impl SqlPane {
@@ -102,7 +109,101 @@ impl SqlPane {
             batch: VecDeque::new(),
             batch_number: 0,
             batch_total: 0,
+            history_file: if cfg!(test) {
+                None
+            } else {
+                robotou_core::config::data_dir().map(|d| d.join(history::FILE_NAME))
+            },
+            history_rows: Vec::new(),
         }
+    }
+
+    /// Keeps a statement the user sent in the open database's history. Failing to write the
+    /// history file never stops the query.
+    fn remember(&self, sql: &str) {
+        let (Some(file), Some(database)) = (&self.history_file, &self.path) else {
+            return;
+        };
+        let saved = History::load(file).and_then(|mut history| {
+            history.record(database, sql);
+            history.save(file)
+        });
+        if let Err(err) = saved {
+            tracing::warn!("SQL history {} not updated: {err}", file.display());
+        }
+    }
+
+    /// `/sql-history [filter]`: this database's statements, newest first, as the result.
+    fn show_history(&mut self, filter: &str) -> Result<()> {
+        if self.busy() || self.confirm_write {
+            bail!("wait for the operation to finish first");
+        }
+        let database = self
+            .path
+            .as_ref()
+            .context("connect a database first; history is kept per database")?;
+        let file = self
+            .history_file
+            .as_ref()
+            .context("no data folder to keep history in")?;
+        let statements = History::load(file)
+            .with_context(|| format!("cannot read SQL history {}", file.display()))?
+            .matches(database, filter);
+        let rows = statements
+            .iter()
+            .enumerate()
+            .map(|(i, sql)| {
+                let flat = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+                vec![
+                    Cell::Integer(i as i64 + 1),
+                    Cell::Text {
+                        text: flat,
+                        truncated: false,
+                    },
+                ]
+            })
+            .collect();
+        self.message = if statements.is_empty() {
+            "No statements in this database's history match.".into()
+        } else {
+            format!(
+                "{} statements, newest first. Enter puts one into the draft.",
+                statements.len()
+            )
+        };
+        self.history_rows = statements;
+        self.result = Some(QueryResult {
+            columns: vec!["#".into(), "statement".into()],
+            rows,
+            truncated: false,
+            affected_rows: 0,
+            elapsed: std::time::Duration::ZERO,
+        });
+        self.result_kind = ResultKind::History;
+        self.results_focus = true;
+        self.selected = 0;
+        self.top = 0;
+        self.left = 0;
+        Ok(())
+    }
+
+    /// Adds history row `row` at the end of the draft, on its own line, with the cursor after
+    /// it so Ctrl+Enter runs it.
+    fn insert_from_history(&mut self, row: usize, ctx: &mut Ctx) {
+        let Some(sql) = self.history_rows.get(row).cloned() else {
+            return;
+        };
+        self.editor
+            .handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::CONTROL), ctx);
+        let draft = self.draft();
+        let text = if draft.is_empty() || draft.ends_with('\n') {
+            sql
+        } else {
+            format!("\n{sql}")
+        };
+        self.editor.run_command("editor.insert_text", &[text], ctx);
+        self.results_focus = false;
+        self.message = "Statement added to the draft; Ctrl+Enter runs it.".into();
     }
 
     /// The selection, else the statement under the cursor (or the nearest one before it).
@@ -338,7 +439,10 @@ impl SqlPane {
         self.worker
             .as_mut()
             .context("connect a database first")?
-            .execute(sql)?;
+            .execute(sql.clone())?;
+        if kind == ResultKind::Query {
+            self.remember(&sql);
+        }
         self.result = None;
         self.result_kind = kind;
         self.selected = 0;
@@ -388,7 +492,12 @@ impl SqlPane {
         if !args.is_empty()
             && !matches!(
                 id,
-                "sql.connect" | "sql.create" | "sql.columns" | "sql.copy" | "sql.export"
+                "sql.connect"
+                    | "sql.create"
+                    | "sql.columns"
+                    | "sql.copy"
+                    | "sql.export"
+                    | "sql.history"
             )
         {
             bail!("this SQL command does not accept arguments; edit/select SQL in the draft");
@@ -441,6 +550,7 @@ impl SqlPane {
             "sql.tables" => self.tables(),
             "sql.columns" => self.columns(&args.join(" ")),
             "sql.copy" => self.copy(args),
+            "sql.history" => self.show_history(&args.join(" ")),
             "sql.export" => self.export_file(args),
             "sql.focus" => {
                 self.results_focus = !self.results_focus;
@@ -502,6 +612,11 @@ pub fn commands() -> Vec<CommandSpec> {
             "sql-export",
         ),
         (
+            "sql.history",
+            "SQL: statements run on this database",
+            "sql-history",
+        ),
+        (
             "sql.focus",
             "SQL: switch query / results focus",
             "sql-focus",
@@ -546,6 +661,7 @@ impl Pane for SqlPane {
             ("d", "disconnect", "sql.disconnect"),
             ("y", "copy result", "sql.prompt_copy"),
             ("x", "export result", "sql.prompt_export"),
+            ("i", "history", "sql.history"),
         ]
         .into_iter()
         .map(|(key, label, command)| MenuItem {
@@ -679,6 +795,9 @@ impl Pane for SqlPane {
                         .as_ref()
                         .map_or(0, |r| r.columns.len().saturating_sub(1)),
                 )
+            }
+            KeyCode::Enter if self.result_kind == ResultKind::History => {
+                self.insert_from_history(self.selected, ctx);
             }
             KeyCode::Enter if self.result_kind == ResultKind::Tables => {
                 let name = self
@@ -835,10 +954,11 @@ impl SqlPane {
         let started = self
             .worker
             .as_mut()
-            .map(|worker| worker.execute(next))
+            .map(|worker| worker.execute(next.clone()))
             .unwrap_or_else(|| Err(anyhow::anyhow!("no database is open")));
         match started {
             Ok(()) => {
+                self.remember(&next);
                 self.result_kind = ResultKind::Query;
                 self.batch_number += 1;
                 self.batch_message();

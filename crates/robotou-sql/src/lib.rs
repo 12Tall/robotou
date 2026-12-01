@@ -3,6 +3,7 @@
 
 mod database;
 pub mod export;
+pub mod history;
 pub mod split;
 mod worker;
 
