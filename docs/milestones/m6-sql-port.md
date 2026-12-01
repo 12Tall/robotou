@@ -55,7 +55,7 @@ Steps for a feature:
 | Autocomplete (tables, columns, aliases, keywords) | `pane/complete.rs` | Complete module, worker (schema), editor popup | **Ported** (see below) |
 | SQL syntax highlighting in the draft | `pane/highlight.rs` | Editor's highlighter (tree-sitter has no SQL grammar here) | **Ported** (see below) |
 | Error underline at the failing name | `pane/errors.rs` | Worker (offset), errors module, editor diagnostics | **Ported** (see below) |
-| Schema tree with connections | `pane/tree.rs`, `connections.rs` | Pane | Not yet; main has `/sql-tables` |
+| Schema tree with connections | `pane/tree.rs`, `connections.rs` | Pane | Several connections **ported** (see below); the tree not yet |
 | Saved connections (`connections.toml`) and a demo database | `connections.rs`, `demo.rs` | Pane, config | Not yet |
 | `Db` trait for other engines (PostgreSQL, …) | `db.rs` | Database | Not planned; main is SQLite only by design |
 
@@ -219,4 +219,16 @@ Steps for a feature:
   the selection, or each statement of run all) and sets an error diagnostic on the draft
   (`EditorPane::set_diagnostics`), so the editor underlines it and shows the message under the
   cursor. Statements not from the draft (data view pages, `/sql-tables`) mark nothing.
+
+### Ported: several connections
+
+- The pane's per-database state is a `Conn` (path, worker, mode, opening/connected, transaction,
+  schema) in `conns`, with `active` the one the draft, results, data view, history, agent and
+  commands use, as the single connection was before. #8 had a console per connection; main keeps
+  one draft and one result and switches them between databases (`/sql-use`).
+- Only the active connection runs statements: switching is refused while one runs, so the others
+  only report opening and their schema (polled every tick). Their transactions stay open.
+- `/sql-connect <path>` adds a connection (or switches to the one with that path, or reopens the
+  active one as before); `/sql-disconnect` removes the active one unless it is the last. Sessions
+  save `connections` and `active` (and `path`, as before).
 
