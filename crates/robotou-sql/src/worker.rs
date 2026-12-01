@@ -29,6 +29,8 @@ pub struct Worker {
     events: Receiver<Event>,
     active: Option<Arc<AtomicBool>>,
     ready: bool,
+    /// Whether a transaction is open, set by the worker thread before each answer.
+    in_transaction: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -45,6 +47,8 @@ impl Worker {
     fn start(path: PathBuf, mode: OpenMode, create: bool) -> Result<Self> {
         let (requests, incoming) = mpsc::sync_channel::<Query>(1);
         let (outgoing, events) = mpsc::channel();
+        let in_transaction = Arc::new(AtomicBool::new(false));
+        let transaction = in_transaction.clone();
         let thread = std::thread::Builder::new()
             .name("robotou-sql".into())
             .spawn(move || {
@@ -69,6 +73,9 @@ impl Worker {
                         None => db.execute(&query.sql, query.cancelled),
                     }
                     .map_err(|e| format!("{e:#}"));
+                    // Stored before the answer is sent, so whoever receives it reads the state
+                    // after this statement.
+                    transaction.store(db.in_transaction(), Ordering::Release);
                     if outgoing.send(Event::Finished(result)).is_err() {
                         break;
                     }
@@ -79,6 +86,7 @@ impl Worker {
             events,
             active: None,
             ready: false,
+            in_transaction,
             thread: Some(thread),
         })
     }
@@ -115,6 +123,12 @@ impl Worker {
         }
     }
 
+    /// Whether a transaction was open after the last statement that finished (as of the last
+    /// [`Event::Finished`] polled). Dropping the worker rolls an open one back.
+    pub fn in_transaction(&self) -> bool {
+        self.in_transaction.load(Ordering::Acquire)
+    }
+
     pub fn is_busy(&self) -> bool {
         self.active.is_some()
     }
@@ -137,7 +151,9 @@ impl Worker {
             }
             Err(TryRecvError::Empty) => None,
             Err(TryRecvError::Disconnected) => {
+                // The connection is gone, and any transaction with it.
                 self.ready = false;
+                self.in_transaction.store(false, Ordering::Release);
                 self.active
                     .take()
                     .map(|_| Event::Finished(Err("SQL worker disconnected".into())))

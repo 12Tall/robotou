@@ -200,6 +200,13 @@ impl Database {
         Ok(())
     }
 
+    /// True while a transaction is open: one the user began (`BEGIN`, `SAVEPOINT`) and has
+    /// not committed or rolled back. SQLite ends it by itself on some errors, an interrupt
+    /// among them, so ask after every statement.
+    pub fn in_transaction(&self) -> bool {
+        !self.connection.is_autocommit()
+    }
+
     /// Runs exactly one statement. The token must be fresh for each request.
     /// SQLite's parser rejects trailing statements before stepping the first statement.
     /// Cancellation is best effort, not an undo operation: completed writes can persist.

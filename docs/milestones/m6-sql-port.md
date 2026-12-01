@@ -50,8 +50,8 @@ Steps for a feature:
 | SQL log strip (every statement run, with time and rows) | `pane/views.rs`, `pane/draw.rs` | Pane | **Ported** (see below) |
 | Structure view (columns, indexes, foreign keys, checks, CREATE) | `schema.rs`, `pane/structure.rs` | Database (schema), pane | **Ported** (see below) |
 | Data view: filter bar, sort by header, paging | `pane/dataview.rs`, worker paging | Worker (paging), pane | **Ported** (see below) |
-| Editable grid with save preview (UPDATE/DELETE/INSERT in a savepoint) | `edits.rs`, `pane/grid.rs`, `pane/save.rs` | Database (edits, savepoint), worker, pane | Not yet; needs writable mode and transactions |
-| Explicit transactions with a commit/rollback toolbar | `db.rs`, worker | Worker, pane | Not yet |
+| Editable grid with save preview (UPDATE/DELETE/INSERT in a savepoint) | `edits.rs`, `pane/grid.rs`, `pane/save.rs` | Database (edits, savepoint), worker, pane | Not yet; transactions are ported |
+| Explicit transactions with a commit/rollback toolbar | `db.rs`, worker | Worker, pane | **Ported** (see below) |
 | Autocomplete (tables, columns, aliases, keywords) | `pane/complete.rs` | Pane (schema cache) | Not yet |
 | SQL syntax highlighting in the draft | `pane/highlight.rs` | Editor's highlighter (tree-sitter has no SQL grammar here) | Not yet |
 | Error underline at the failing name | `pane/errors.rs` | Pane | Not yet |
@@ -142,3 +142,19 @@ Steps for a feature:
   `/sql-sort`; `v` on a table row, `n`/`p`, `s`, `f`, and a click on a header. The generated
   SELECT is not put in the draft (it is in the log). Fixed page size of 200 (#8 cycled
   50/200/1000).
+
+### Ported: explicit transactions
+
+- `Database::in_transaction` is `!is_autocommit()`, asked after every statement: the worker stores
+  it in an atomic before sending `Event::Finished`, and `Worker::in_transaction` reads it, so the
+  event type did not change. This also catches `BEGIN` / `COMMIT` / `SAVEPOINT` typed in the draft
+  and SQLite's own rollback of an interrupted statement.
+- `/sql-begin` (writable mode only), `/sql-commit` (Esc `o`), `/sql-rollback` (Esc `n`); their
+  results do not replace the shown one, and they are logged but not kept in history. The pane
+  counts the rows changed while one is open (#8 also counted statements) and shows them in the
+  header instead of #8's toolbar. #8's Ctrl+Alt+Enter is not bound.
+- Unlike #8, auto-commit stays on: nothing opens a transaction by itself, and run all does not
+  wrap one. Disconnect, reconnect and `/sql-writable` are refused while one is open; quitting asks
+  once more through `Pane::unsaved_files`. Closing the SQL pane itself does not ask yet: the
+  connection closes and SQLite rolls the transaction back. #8's prompt to type "yes" before an `UPDATE` / `DELETE`
+  without `WHERE` is not ported (it needs #8's `is_unbounded_write`).

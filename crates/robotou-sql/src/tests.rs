@@ -595,3 +595,92 @@ fn structure_lists_columns_keys_links_triggers_checks_and_create() {
     // Read-only: it runs where the agent's queries run.
     assert!(read_only(&db, &query("pet's"), 1000).is_ok());
 }
+
+#[test]
+fn transactions_are_seen_after_each_statement() {
+    let f = Fixture::new();
+    f.create();
+    let db = f.db(OpenMode::ReadWrite);
+    run(&db, "CREATE TABLE t(x INTEGER)").unwrap();
+    assert!(!db.in_transaction());
+
+    run(&db, "BEGIN").unwrap();
+    assert!(db.in_transaction());
+    assert_eq!(
+        run(&db, "INSERT INTO t VALUES (1), (2)")
+            .unwrap()
+            .affected_rows,
+        2
+    );
+    run(&db, "ROLLBACK").unwrap();
+    assert!(!db.in_transaction());
+    assert!(run(&db, "SELECT x FROM t").unwrap().rows.is_empty());
+
+    run(&db, "SAVEPOINT s").unwrap();
+    assert!(
+        db.in_transaction(),
+        "an outer savepoint opens a transaction"
+    );
+    run(&db, "INSERT INTO t VALUES (5)").unwrap();
+    run(&db, "RELEASE s").unwrap();
+    assert!(!db.in_transaction());
+    assert_eq!(run(&db, "SELECT x FROM t").unwrap().rows.len(), 1);
+
+    // A failing statement leaves the transaction open; an interrupted one ends it.
+    run(&db, "BEGIN").unwrap();
+    run(&db, "INSERT INTO t VALUES (6)").unwrap();
+    assert!(run(&db, "INSERT INTO missing VALUES (1)").is_err());
+    assert!(db.in_transaction());
+    let interrupted = db.execute(
+        "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<100000000) \
+         INSERT INTO t SELECT x FROM n",
+        {
+            let token = Arc::new(AtomicBool::new(false));
+            let flag = token.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                flag.store(true, Ordering::Relaxed);
+            });
+            token
+        },
+    );
+    assert!(interrupted.is_err());
+    assert!(
+        !db.in_transaction(),
+        "SQLite rolls back an interrupted transaction"
+    );
+    assert_eq!(run(&db, "SELECT x FROM t").unwrap().rows.len(), 1);
+}
+
+#[test]
+fn the_worker_reports_the_transaction_and_closing_rolls_it_back() {
+    let f = Fixture::new();
+    f.create();
+    run(&f.db(OpenMode::ReadWrite), "CREATE TABLE t(x INTEGER)").unwrap();
+    let mut worker = Worker::open(f.path(), OpenMode::ReadWrite).unwrap();
+    assert!(matches!(event(&mut worker), Event::Opened(Ok(()))));
+    assert!(!worker.in_transaction());
+    for (sql, open) in [
+        ("BEGIN", true),
+        ("INSERT INTO t VALUES (1)", true),
+        ("COMMIT", false),
+        ("BEGIN", true),
+        ("INSERT INTO t VALUES (2)", true),
+    ] {
+        worker.execute(sql.into()).unwrap();
+        assert!(
+            matches!(event(&mut worker), Event::Finished(Ok(_))),
+            "{sql}"
+        );
+        assert_eq!(worker.in_transaction(), open, "after {sql}");
+    }
+    worker.close().join().unwrap();
+    let rows = run(&f.db(OpenMode::ReadOnly), "SELECT x FROM t")
+        .unwrap()
+        .rows;
+    assert_eq!(
+        rows,
+        vec![vec![Cell::Integer(1)]],
+        "the open transaction was rolled back"
+    );
+}
