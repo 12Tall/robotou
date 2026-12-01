@@ -317,20 +317,45 @@ impl App {
     }
 
     /// Completes a command name from the registered slash names.
+    /// The lines typed in the command line of the active tab, oldest first.
+    pub fn history(&self) -> Vec<String> {
+        self.histories
+            .get(&self.ws.active_tab().name)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// The ids of the commands of the panes in the active tab, which completion and the
+    /// palette offer before the others.
+    fn tab_commands(&self) -> std::collections::HashSet<String> {
+        self.ws
+            .active_tab()
+            .layout
+            .pane_ids()
+            .into_iter()
+            .filter_map(|id| self.panes.get(&id))
+            .flat_map(|pane| pane.commands())
+            .map(|spec| spec.id.0)
+            .collect()
+    }
+
+    /// Slash names that start with what is typed: the active tab's first, each group sorted.
     fn completion_candidates(&self, text: &str) -> Vec<String> {
         let prefix = text.trim_start_matches('/');
         if prefix.contains(char::is_whitespace) {
             return Vec::new();
         }
-        let mut names: Vec<String> = self
+        let tab = self.tab_commands();
+        let mut names: Vec<(bool, String)> = self
             .registry
             .list()
             .iter()
-            .filter_map(|spec| spec.slash.clone())
-            .filter(|name| name.starts_with(prefix))
+            .filter_map(|spec| Some((!tab.contains(&spec.id.0), spec.slash.clone()?)))
+            .filter(|(_, name)| name.starts_with(prefix))
             .collect();
         names.sort();
-        names
+        names.dedup_by(|a, b| a.1 == b.1);
+        names.into_iter().map(|(_, name)| name).collect()
     }
 
     /// Keys in the command line: editing, Tab completion, history and Enter to run.
@@ -382,23 +407,25 @@ impl App {
                 st.cursor = crate::cmdbar::vertical(&st.text, st.cursor, false).expect("checked");
             }
             KeyCode::Up => {
-                if !self.history.is_empty() {
+                let history = self.history();
+                if !history.is_empty() {
                     let pos = match st.history_pos {
                         None => {
                             st.draft = st.text.clone();
-                            self.history.len() - 1
+                            history.len() - 1
                         }
                         Some(p) => p.saturating_sub(1),
                     };
                     st.history_pos = Some(pos);
-                    st.set_text(&self.history[pos]);
+                    st.set_text(&history[pos]);
                 }
             }
             KeyCode::Down => {
+                let history = self.history();
                 if let Some(p) = st.history_pos {
-                    if p + 1 < self.history.len() {
+                    if p + 1 < history.len() {
                         st.history_pos = Some(p + 1);
-                        st.set_text(&self.history[p + 1]);
+                        st.set_text(&history[p + 1]);
                     } else {
                         st.history_pos = None;
                         st.text = st.draft.clone();
@@ -445,10 +472,12 @@ impl App {
         if line.trim().is_empty() {
             return;
         }
-        if self.history.last().map(String::as_str) != Some(line) {
-            self.history.push(line.to_string());
-            if self.history.len() > HISTORY_MAX {
-                self.history.remove(0);
+        let tab = self.ws.active_tab().name.clone();
+        let history = self.histories.entry(tab).or_default();
+        if history.last().map(String::as_str) != Some(line) {
+            history.push(line.to_string());
+            if history.len() > HISTORY_MAX {
+                history.remove(0);
             }
         }
         let Some((name, mut args)) = parse_cmdline(line) else {
@@ -483,8 +512,18 @@ impl App {
     }
 
     /// The palette list for a query: fuzzy matches, best first.
+    /// Commands matching `query`, best first; the active tab's before the others, each group
+    /// in match order.
     pub fn palette_items(&self, query: &str) -> Vec<CommandSpec> {
-        self.registry.fuzzy(query).into_iter().cloned().collect()
+        let tab = self.tab_commands();
+        let (mut ours, others): (Vec<CommandSpec>, Vec<CommandSpec>) = self
+            .registry
+            .fuzzy(query)
+            .into_iter()
+            .cloned()
+            .partition(|spec| tab.contains(&spec.id.0));
+        ours.extend(others);
+        ours
     }
 
     /// Keys in the palette: type to filter, Up/Down to select, Enter to run, Esc to close.
