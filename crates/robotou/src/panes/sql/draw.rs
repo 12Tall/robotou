@@ -51,7 +51,15 @@ impl SqlPane {
         } else {
             Color::Yellow
         });
-        Paragraph::new(format!("SQL [{mode}] {state} | {path}"))
+        let transaction = if self.tx_open {
+            format!(
+                " | ● TRANSACTION, {} (Esc o commit, n roll back)",
+                super::changes(self.tx_changes)
+            )
+        } else {
+            String::new()
+        };
+        Paragraph::new(format!("SQL [{mode}] {state}{transaction} | {path}"))
             .style(header)
             .render(
                 Rect::new(area.x, area.y, area.width, area.height.min(1)),

@@ -88,6 +88,30 @@ pub struct SqlPane {
     log_open: bool,
     /// The data view: kept while other results show, so `/sql-filter` and paging resume it.
     data: Option<DataView>,
+    /// A transaction is open on the connection (as of the last statement), and the rows its
+    /// statements changed so far.
+    tx_open: bool,
+    tx_changes: u64,
+    /// `/sql-begin`, `/sql-commit` or `/sql-rollback` is on the worker: its result does not
+    /// replace the shown one.
+    tx_command: Option<TxCommand>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TxCommand {
+    Begin,
+    Commit,
+    Rollback,
+}
+
+impl TxCommand {
+    fn sql(self) -> &'static str {
+        match self {
+            Self::Begin => "BEGIN",
+            Self::Commit => "COMMIT",
+            Self::Rollback => "ROLLBACK",
+        }
+    }
 }
 
 impl SqlPane {
@@ -133,7 +157,65 @@ impl SqlPane {
             log: VecDeque::new(),
             log_open: false,
             data: None,
+            tx_open: false,
+            tx_changes: 0,
+            tx_command: None,
         }
+    }
+
+    /// `/sql-begin`, `/sql-commit`, `/sql-rollback`. Logged, not kept in history, and the
+    /// shown result stays.
+    fn transaction(&mut self, command: TxCommand) -> Result<()> {
+        if self.busy() || self.confirm_write {
+            bail!("wait for the operation to finish first");
+        }
+        if !self.connected {
+            bail!("connect a database first");
+        }
+        match command {
+            TxCommand::Begin if self.tx_open => bail!("a transaction is already open"),
+            TxCommand::Begin if self.mode == OpenMode::ReadOnly => {
+                bail!("the database is read-only; /sql-writable allows writes")
+            }
+            TxCommand::Commit | TxCommand::Rollback if !self.tx_open => {
+                bail!("no transaction is open")
+            }
+            _ => {}
+        }
+        let sql = command.sql();
+        self.worker
+            .as_mut()
+            .context("connect a database first")?
+            .execute(sql.into())?;
+        self.sent(log::Source::User, sql);
+        self.tx_command = Some(command);
+        self.message = format!("{sql}...");
+        Ok(())
+    }
+
+    /// Refuses to drop the connection while a transaction is open: that would roll it back.
+    fn check_no_transaction(&self) -> Result<()> {
+        if self.tx_open {
+            bail!(
+                "a transaction is open ({}); /sql-commit or /sql-rollback first",
+                changes(self.tx_changes)
+            );
+        }
+        Ok(())
+    }
+
+    /// Notes whether a transaction is open after a statement, counting the rows it changed.
+    fn track_transaction(&mut self, result: &std::result::Result<QueryResult, String>) {
+        let open = self.worker.as_ref().is_some_and(Worker::in_transaction);
+        if !open || !self.tx_open {
+            self.tx_changes = 0;
+        }
+        if open {
+            if let Ok(result) = result {
+                self.tx_changes += result.affected_rows;
+            }
+        }
+        self.tx_open = open;
     }
 
     /// `/sql-data <table>`: the table's first page.
@@ -486,6 +568,7 @@ impl SqlPane {
         if self.busy() {
             bail!("cancel or disconnect the active operation first");
         }
+        self.check_no_transaction()?;
         let path = if path.is_absolute() {
             path
         } else {
@@ -510,8 +593,12 @@ impl SqlPane {
     }
 
     fn disconnect(&mut self) {
-        // Worker::drop requests cancellation and detaches: never join the UI thread.
+        // Worker::drop requests cancellation and detaches: never join the UI thread. An open
+        // transaction is rolled back with the connection; callers check first.
         self.worker = None;
+        self.tx_open = false;
+        self.tx_changes = 0;
+        self.tx_command = None;
         self.end_batch();
         self.running = None;
         self.connected = false;
@@ -637,9 +724,15 @@ impl SqlPane {
                 self.connect(path, OpenMode::ReadOnly, id == "sql.create")
             }
             "sql.disconnect" => {
+                if !self.opening {
+                    self.check_no_transaction()?;
+                }
                 self.disconnect();
                 Ok(())
             }
+            "sql.begin" => self.transaction(TxCommand::Begin),
+            "sql.commit" => self.transaction(TxCommand::Commit),
+            "sql.rollback" => self.transaction(TxCommand::Rollback),
             "sql.writable" => {
                 if self.busy() {
                     bail!("wait for the operation to finish first");
@@ -647,6 +740,7 @@ impl SqlPane {
                 if !self.connected {
                     bail!("connect a database first");
                 }
+                self.check_no_transaction()?;
                 self.confirm_write = true;
                 self.message = "WARNING: writable mode permits permanent database changes. Enter confirms; Esc rejects.".into();
                 Ok(())
@@ -735,6 +829,21 @@ pub fn commands() -> Vec<CommandSpec> {
             "sql-run-all",
         ),
         ("sql.cancel", "SQL: cancel operation", "sql-cancel"),
+        (
+            "sql.begin",
+            "SQL: begin a transaction (writes wait for commit)",
+            "sql-begin",
+        ),
+        (
+            "sql.commit",
+            "SQL: commit the open transaction",
+            "sql-commit",
+        ),
+        (
+            "sql.rollback",
+            "SQL: roll back the open transaction",
+            "sql-rollback",
+        ),
         ("sql.tables", "SQL: refresh tables and views", "sql-tables"),
         ("sql.columns", "SQL: inspect table columns", "sql-columns"),
         (
@@ -821,6 +930,8 @@ impl Pane for SqlPane {
             ("x", "export result", "sql.prompt_export"),
             ("i", "history", "sql.history"),
             ("m", "log", "sql.log"),
+            ("o", "commit transaction", "sql.commit"),
+            ("n", "roll back transaction", "sql.rollback"),
         ]
         .into_iter()
         .map(|(key, label, command)| MenuItem {
@@ -829,6 +940,17 @@ impl Pane for SqlPane {
             command: command.into(),
         })
         .collect()
+    }
+    fn unsaved_files(&self) -> Vec<String> {
+        if self.tx_open {
+            vec![format!(
+                "SQL transaction on {} ({}, not committed)",
+                self.database_name(),
+                changes(self.tx_changes)
+            )]
+        } else {
+            Vec::new()
+        }
     }
     fn save_state(&self) -> Value {
         json!({"path": self.path, "draft": self.draft()})
@@ -1094,8 +1216,27 @@ impl Pane for SqlPane {
                         Err(err) => format!("Error opening database: {err}"),
                     };
                 }
+                Event::Finished(result) if self.tx_command.is_some() => {
+                    self.log_finished(&result);
+                    let ended = self.tx_changes;
+                    self.track_transaction(&result);
+                    let command = self.tx_command.take().expect("checked");
+                    self.message = match (command, result) {
+                        (TxCommand::Begin, Ok(_)) => {
+                            "Transaction begun: changes wait for /sql-commit (Esc o) or /sql-rollback (Esc n).".into()
+                        }
+                        (TxCommand::Commit, Ok(_)) => {
+                            format!("Committed ({}).", changes(ended))
+                        }
+                        (TxCommand::Rollback, Ok(_)) => {
+                            format!("Rolled back ({} undone).", changes(ended))
+                        }
+                        (command, Err(err)) => format!("{} failed: {err}", command.sql()),
+                    };
+                }
                 Event::Finished(result) if self.agent.is_some() => {
                     self.log_finished(&result);
+                    self.track_transaction(&result);
                     let call = self.agent.take().expect("checked");
                     let (ok, content) = match result {
                         Ok(result) => (
@@ -1113,7 +1254,9 @@ impl Pane for SqlPane {
                 }
                 Event::Finished(result) => {
                     self.log_finished(&result);
-                    self.finished(result);
+                    let was_open = self.tx_open;
+                    self.track_transaction(&result);
+                    self.finished(result, was_open);
                 }
             }
         }
@@ -1133,7 +1276,8 @@ impl SqlPane {
     }
 
     /// The user's statement finished: show it, then run the next statement of a run all.
-    fn finished(&mut self, result: std::result::Result<QueryResult, String>) {
+    /// `was_open`: a transaction was open before the statement.
+    fn finished(&mut self, result: std::result::Result<QueryResult, String>, was_open: bool) {
         let (number, total) = (self.batch_number, self.batch_total);
         let step = if total > 1 {
             format!("Statement {number} of {total}: ")
@@ -1185,7 +1329,14 @@ impl SqlPane {
             }
             Err(err) => {
                 self.message = format!("{step}Query failed: {err}");
-                if number > 1 {
+                if was_open && !self.tx_open {
+                    self.message
+                        .push_str("; SQLite rolled back the open transaction");
+                } else if number > 1 && self.tx_open {
+                    self.message.push_str(
+                        "; the statements before it ran in the open transaction: /sql-rollback undoes them",
+                    );
+                } else if number > 1 {
                     self.message
                         .push_str("; the statements before it ran and are not undone");
                 }
@@ -1216,6 +1367,11 @@ impl SqlPane {
             }
         }
     }
+}
+
+/// "1 row changed", "3 rows changed".
+fn changes(rows: u64) -> String {
+    format!("{rows} row{} changed", if rows == 1 { "" } else { "s" })
 }
 
 /// Answers a `sql_query` call: the agent pane takes the result from the broadcast.

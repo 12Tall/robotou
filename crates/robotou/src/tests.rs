@@ -723,7 +723,7 @@ fn menu_context_keys_do_not_shadow_global_keys() {
             item.key
         );
         assert!(
-            item.key.len() == 1 && "bcdimruxy".contains(&item.key),
+            item.key.len() == 1 && "bcdimnoruxy".contains(&item.key),
             "key {}",
             item.key
         );

@@ -756,3 +756,132 @@ fn data_view_pages_filters_and_sorts_read_only() {
     assert!(fresh.command("sql.filter", &["x".into()]).is_err());
     assert!(fresh.command("sql.data", &[]).is_err());
 }
+
+#[test]
+fn transactions_are_shown_counted_committed_and_rolled_back() {
+    let f = Fixture::new();
+    Database::create(&f.path()).unwrap();
+    let mut p = SqlPane::from_state(&Value::Null);
+    p.connect(f.path(), OpenMode::ReadOnly, false).unwrap();
+    wait(&mut p);
+    let err = p.command("sql.begin", &[]).unwrap_err().to_string();
+    assert!(err.contains("read-only"), "{err}");
+    assert!(p.command("sql.commit", &[]).is_err(), "nothing to commit");
+    p.connect(f.path(), OpenMode::ReadWrite, false).unwrap();
+    wait(&mut p);
+    p.execute_sql("CREATE TABLE t(x)".into(), ResultKind::Query)
+        .unwrap();
+    wait(&mut p);
+    assert!(!p.tx_open);
+
+    p.command("sql.begin", &[]).unwrap();
+    wait(&mut p);
+    assert!(p.tx_open, "{}", p.message);
+    assert!(p.command("sql.begin", &[]).is_err(), "already open");
+    p.execute_sql("INSERT INTO t VALUES (1), (2)".into(), ResultKind::Query)
+        .unwrap();
+    wait(&mut p);
+    p.execute_sql("UPDATE t SET x = x + 1".into(), ResultKind::Query)
+        .unwrap();
+    wait(&mut p);
+    assert_eq!(p.tx_changes, 4);
+    assert!(screen(&mut p).contains("● TRANSACTION, 4 rows changed"));
+    assert_eq!(p.unsaved_files().len(), 1, "quitting asks first");
+    // Nothing drops the connection while it is open.
+    for (id, args) in [
+        ("sql.disconnect", vec![]),
+        ("sql.readonly", vec![]),
+        ("sql.writable", vec![]),
+        ("sql.connect", vec![f.path().display().to_string()]),
+    ] {
+        let err = p.command(id, &args).unwrap_err().to_string();
+        assert!(err.contains("/sql-commit or /sql-rollback"), "{id}: {err}");
+    }
+    assert!(p.connected && p.tx_open);
+
+    let shown = p.result.as_ref().unwrap().affected_rows;
+    p.command("sql.rollback", &[]).unwrap();
+    wait(&mut p);
+    assert!(!p.tx_open);
+    assert_eq!(p.message, "Rolled back (4 rows changed undone).");
+    assert_eq!(
+        p.result.as_ref().unwrap().affected_rows,
+        shown,
+        "the result stays"
+    );
+    assert!(p.unsaved_files().is_empty());
+
+    // A statement typed in the draft opens one too; commit keeps the rows.
+    p.execute_sql("BEGIN".into(), ResultKind::Query).unwrap();
+    wait(&mut p);
+    assert!(p.tx_open);
+    p.execute_sql("INSERT INTO t VALUES (7)".into(), ResultKind::Query)
+        .unwrap();
+    wait(&mut p);
+    p.run_command("sql.commit", &[], &mut Ctx::new());
+    wait(&mut p);
+    assert_eq!(p.message, "Committed (1 row changed).");
+    assert!(!p.tx_open);
+    assert!(p.log.iter().any(|e| format!("{e:?}").contains("COMMIT")));
+    p.execute_sql("SELECT group_concat(x) FROM t".into(), ResultKind::Query)
+        .unwrap();
+    wait(&mut p);
+    assert_eq!(
+        p.result.as_ref().unwrap().rows[0],
+        vec![Cell::Text {
+            text: "7".into(),
+            truncated: false
+        }]
+    );
+    p.command("sql.disconnect", &[]).unwrap();
+}
+
+#[test]
+fn a_failed_run_all_in_a_transaction_can_be_rolled_back() {
+    let f = Fixture::new();
+    Database::create(&f.path()).unwrap();
+    let mut p = SqlPane::from_state(&json!({"draft":
+        "INSERT INTO t VALUES (1); SELECT nope; INSERT INTO t VALUES (2);"}));
+    p.connect(f.path(), OpenMode::ReadWrite, false).unwrap();
+    wait(&mut p);
+    p.execute_sql("CREATE TABLE t(x)".into(), ResultKind::Query)
+        .unwrap();
+    wait(&mut p);
+    p.command("sql.begin", &[]).unwrap();
+    wait(&mut p);
+    p.command("sql.run_all", &[]).unwrap();
+    wait(&mut p);
+    assert!(
+        p.message.ends_with("/sql-rollback undoes them"),
+        "{}",
+        p.message
+    );
+    p.command("sql.rollback", &[]).unwrap();
+    wait(&mut p);
+    p.execute_sql("SELECT count(*) FROM t".into(), ResultKind::Query)
+        .unwrap();
+    wait(&mut p);
+    assert_eq!(p.result.as_ref().unwrap().rows[0], vec![Cell::Integer(0)]);
+
+    // Cancelling a statement in a transaction: SQLite rolls the transaction back.
+    p.command("sql.begin", &[]).unwrap();
+    wait(&mut p);
+    p.execute_sql(
+        "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<1000000000) \
+         INSERT INTO t SELECT x FROM n"
+            .into(),
+        ResultKind::Query,
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(30));
+    p.command("sql.cancel", &[]).unwrap();
+    wait(&mut p);
+    assert!(!p.tx_open);
+    assert!(
+        p.message
+            .ends_with("SQLite rolled back the open transaction"),
+        "{}",
+        p.message
+    );
+    close(&mut p);
+}

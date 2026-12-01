@@ -323,6 +323,8 @@ and switch to SQL. Paths are literal file paths; no SQLite URI parameters or rem
 | Run the selection, or the statement under the cursor | Ctrl+Enter / `/sql-run`, or Esc then `r` |
 | Run every statement (of the selection, or the draft) in turn | Ctrl+Shift+Enter / `/sql-run-all`, or Esc then `u` |
 | Cancel current operation | Esc / `/sql-cancel` |
+| Begin a transaction (writable mode) | `/sql-begin` (or `BEGIN` in the draft) |
+| Commit / roll back the open transaction | `/sql-commit` or Esc then `o` / `/sql-rollback` or Esc then `n` |
 | Refresh tables and views | `/sql-tables` |
 | Statements run on this database, newest first; Enter adds one to the draft | `/sql-history [words]`, or Esc then `i` |
 | Show or hide the log of statements run this session | Alt+L / `/sql-log`, or Esc then `m` |
@@ -346,8 +348,8 @@ Statements end at `;` (not inside strings, quoted names, comments, or a trigger'
 Ctrl+Enter runs the statement the cursor is in; on a blank line or comment it runs the nearest
 statement before the cursor (the first, above it). A selection runs exactly as selected, and must
 be one statement. Run all sends the statements one at a time and shows the last result. It stops at
-the first error or at Esc; statements that already ran are not undone, since there is no wrapping
-transaction. Ctrl+Shift+Enter needs a terminal that reports Shift with Enter; otherwise use
+the first error or at Esc; statements that already ran are not undone unless you began a
+transaction first (`/sql-begin`), when `/sql-rollback` undoes them. Ctrl+Shift+Enter needs a terminal that reports Shift with Enter; otherwise use
 `/sql-run-all`.
 
 Results retain at most 1,000 rows and approximately 4 MiB of cell/column payload. Truncation is shown
@@ -367,8 +369,18 @@ the draft works without a system clipboard (over SSH, for example); use `/sql-ex
 elsewhere. `/sql-export` never overwrites an existing file.
 
 Writes require explicit confirmation and the header shows `WRITABLE!`. Cancellation is best effort,
-**not undo**: completed writes may persist. Disconnecting also rolls back any still-open transaction
-when the worker closes. Database creation already in progress is not undone by cancelling.
+**not undo**: completed writes may persist. Database creation already in progress is not undone by
+cancelling.
+
+Statements commit as they run unless a transaction is open. `/sql-begin` (or `BEGIN` / `SAVEPOINT`
+typed in the draft) opens one; the header then shows `● TRANSACTION, N rows changed` until
+`/sql-commit` or `/sql-rollback` (or `COMMIT` / `ROLLBACK` in the draft) ends it. The count is the
+rows your statements inserted, updated or deleted since it began; schema changes count none. While it
+is open, disconnecting, reconnecting and `/sql-writable` are refused (dropping the connection would
+roll it back), and quitting asks once more. A failed statement leaves it open; cancelling a statement
+inside it makes SQLite roll the whole transaction back, and the status line says so. The data view and
+the agent's `sql_query` use the same connection, so they see the uncommitted rows. A transaction keeps
+the file locked against other writers until it ends.
 
 The agent can read the open database with its `sql_query` tool, without asking: one statement that
 SQLite confirms cannot write (SELECT, WITH, VALUES, EXPLAIN) or an introspection pragma
