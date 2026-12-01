@@ -5,6 +5,7 @@
 pub mod chat;
 pub mod claude;
 pub mod config;
+pub mod credential;
 pub mod diff;
 pub mod markdown;
 pub mod openai;

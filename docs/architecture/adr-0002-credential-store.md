@@ -1,6 +1,7 @@
 # ADR 0002: Where robotou gets credentials from
 
-- **Status:** Proposed 2026-12-01 (design only; nothing implemented yet).
+- **Status:** Accepted 2026-12-01. Steps 1–3 of the plan are implemented (`robotou-agent`'s
+  `credential` module); step 4, the optional OS keyring, is not.
 - **Date:** 2026-12-01
 - **Backlog item:** "Add a credential-store/keyring design" in the [roadmap](../roadmap.md).
 
@@ -60,7 +61,12 @@ Credential sources per provider, tried in this order; the first that gives a key
      such as "not unlocked". A helper that prints a secret to stderr would be exposed there, so
      the doc says not to.
    - The key is cached in memory for the life of the process; it is never written anywhere. On
-     an authentication error (401/403) the command runs again, once.
+     an authentication error (401/403) the command runs again, once, and the request is retried
+     with the new key.
+   - Implemented: providers are built on the UI thread for every request, so the command never
+     runs there; a provider only carries it (`Auth::Command` for Claude, `key_command` for the
+     OpenAI-compatible ones) and runs it on the request's worker thread when the key is
+     needed.
 3. **`api_key_keyring`**, later and optional: a service name read from the OS keyring through
    the `keyring` crate, behind a cargo feature (`keyring`) that release builds for macOS and
    Windows turn on. `/agent key set <provider>` would read the key with masked input and store
@@ -80,9 +86,8 @@ does.
   plaintext in shell profiles.
 - The `no key` message names every source tried, for example `no key: set ANTHROPIC_API_KEY or
   configure api_key_command`.
-- A slow or interactive helper (one that asks for a master password on a terminal) would block
-  for up to the timeout, so the first build runs off the UI thread, as provider requests already
-  do, and the error says the helper must not prompt.
+- A slow or interactive helper (one that asks for a master password on a terminal) blocks the
+  request for up to the timeout, not the UI, and the error says the helper must not prompt.
 - Settings validation checks `api_key_command` like other fields: a non-empty list of strings.
 
 ## Implementation plan

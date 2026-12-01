@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 
+use crate::credential::{KeyCommand, Secret};
 use crate::provider::{
     cancelled_turn, http_agent, post_with_retry, Provider, ProviderConfig, ProviderError,
     RetryPolicy,
@@ -26,9 +27,11 @@ pub const FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
 #[derive(Clone, PartialEq, Eq)]
 pub enum Auth {
     /// `x-api-key` header.
-    ApiKey(String),
+    ApiKey(Secret),
     /// `Authorization: Bearer` header plus the OAuth beta.
-    Bearer(String),
+    Bearer(Secret),
+    /// An `x-api-key` from the provider's `api_key_command`, run when a request needs it.
+    Command(KeyCommand),
 }
 
 impl fmt::Debug for Auth {
@@ -36,6 +39,7 @@ impl fmt::Debug for Auth {
         match self {
             Auth::ApiKey(_) => f.write_str("ApiKey(<redacted>)"),
             Auth::Bearer(_) => f.write_str("Bearer(<redacted>)"),
+            Auth::Command(c) => write!(f, "Command({:?})", c.argv),
         }
     }
 }
@@ -61,15 +65,17 @@ impl ClaudeProvider {
     pub fn from_lookup(cfg: &ProviderConfig, env: impl Fn(&str) -> Option<String>) -> Result<Self> {
         let get = |k: &str| env(k).filter(|v| !v.trim().is_empty());
         let auth = if let Some(k) = get("ANTHROPIC_API_KEY") {
-            Auth::ApiKey(k)
+            Auth::ApiKey(k.into())
         } else if let Some(t) = get("ANTHROPIC_AUTH_TOKEN") {
-            Auth::Bearer(t)
+            Auth::Bearer(t.into())
         } else if let Some(k) = cfg.api_key_env.as_deref().and_then(get) {
-            Auth::ApiKey(k)
+            Auth::ApiKey(k.into())
+        } else if let Some(command) = crate::provider::key_command(cfg) {
+            Auth::Command(command)
         } else {
             return Err(ProviderError::MissingKey {
                 provider: cfg.name.clone(),
-                vars: "ANTHROPIC_API_KEY (or ANTHROPIC_AUTH_TOKEN)".to_string(),
+                vars: "ANTHROPIC_API_KEY (or ANTHROPIC_AUTH_TOKEN, or api_key_command)".to_string(),
             }
             .into());
         };
@@ -89,17 +95,31 @@ impl ClaudeProvider {
     }
 
     /// Request headers, in a fixed order. Betas are combined in one `anthropic-beta` header.
+    /// With [`Auth::Command`] the key header is left out: it is only known at request time.
     pub fn headers(&self) -> Vec<(String, String)> {
+        self.headers_with(None)
+    }
+
+    /// The headers, with `command_key` as the key of an [`Auth::Command`].
+    fn headers_with(&self, command_key: Option<&Secret>) -> Vec<(String, String)> {
         let mut h = vec![
             ("content-type".to_string(), "application/json".to_string()),
             ("anthropic-version".to_string(), API_VERSION.to_string()),
         ];
         let mut betas = Vec::new();
         match &self.auth {
-            Auth::ApiKey(k) => h.push(("x-api-key".to_string(), k.clone())),
+            Auth::ApiKey(k) => h.push(("x-api-key".to_string(), k.expose().to_string())),
             Auth::Bearer(t) => {
-                h.push(("authorization".to_string(), format!("Bearer {t}")));
+                h.push((
+                    "authorization".to_string(),
+                    format!("Bearer {}", t.expose()),
+                ));
                 betas.push(OAUTH_BETA);
+            }
+            Auth::Command(_) => {
+                if let Some(k) = command_key {
+                    h.push(("x-api-key".to_string(), k.expose().to_string()));
+                }
             }
         }
         if self.fallbacks {
@@ -218,16 +238,22 @@ impl Provider for ClaudeProvider {
         sink: &mut dyn FnMut(StreamEvent),
     ) -> Result<Turn> {
         let body = serde_json::to_string(&self.request_body(req))?;
-        let Some(resp) = post_with_retry(
-            &self.http,
-            &self.url(),
-            &self.headers(),
-            &body,
-            &self.retry,
-            cancel,
-            sink,
-        )?
-        else {
+        let command = match &self.auth {
+            Auth::Command(command) => Some(command),
+            _ => None,
+        };
+        let resp = crate::credential::with_command_key(command, |key| {
+            post_with_retry(
+                &self.http,
+                &self.url(),
+                &self.headers_with(key),
+                &body,
+                &self.retry,
+                cancel,
+                sink,
+            )
+        })?;
+        let Some(resp) = resp else {
             return Ok(cancelled_turn(String::new()));
         };
         let reader = std::io::BufReader::new(resp.into_body().into_reader());
@@ -799,7 +825,8 @@ data: {\"type\":\"message_stop\"}
         let err = ClaudeProvider::from_lookup(&cfg(), |_| None).err().unwrap();
         assert_eq!(
             err.to_string(),
-            "set ANTHROPIC_API_KEY (or ANTHROPIC_AUTH_TOKEN) to use the claude provider"
+            "set ANTHROPIC_API_KEY (or ANTHROPIC_AUTH_TOKEN, or api_key_command) to use the claude \
+             provider"
         );
     }
 

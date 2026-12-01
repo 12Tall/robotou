@@ -59,7 +59,7 @@ are listed in the M7 tracking document. M7 is complete apart from the deferred M
 - [x] Record Linux/Windows/macOS interactive smoke tests: a scripted PTY run of the real binary (open,
       edit, save, quit) in CI ([merged run](https://github.com/12Tall/robotou/actions/runs/46326330491)). Human visual acceptance is still tracked under M6.
 - [x] Add a credential-store/keyring design: [ADR 0002](architecture/adr-0002-credential-store.md)
-      (proposed: `api_key_command` helpers first, an optional OS keyring later).
+      `api_key_command` is implemented; the optional OS keyring is not.
 
 ### Deferred product areas
 

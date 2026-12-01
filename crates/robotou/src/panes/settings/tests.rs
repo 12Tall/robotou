@@ -58,6 +58,8 @@ fn pure_validators_reject_component_errors_and_keep_unrelated_sections() {
         "[providers.openai]\nbase_url='not a URL'",
         "[providers.openai]\nbase_url='file:///tmp/provider'",
         "[providers.openai]\nmodel=' '",
+        "[providers.openai]\napi_key_command=['pass', ' ']",
+        "[providers.openai]\napi_key_command='pass show openai'",
         "[agent]\nprovider='missing'",
         "[agent]\nmax_tool_rounds=200",
         "[agent]\nshow_pages='yes'",
@@ -71,6 +73,9 @@ fn pure_validators_reject_component_errors_and_keep_unrelated_sections() {
     ] {
         assert!(FileKind::Config.validate(text).is_err(), "{text}");
     }
+    assert!(FileKind::Config
+        .validate("[providers.openai]\napi_key_command=['pass', 'show', 'openai']\n")
+        .is_ok());
     assert!(FileKind::Config
         .validate("# untouched\n[future]\nvalue=123\n")
         .is_ok());
