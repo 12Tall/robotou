@@ -541,4 +541,47 @@ Plan:
       with exit code 0 and "sum is 5"; no gdb left on the host.
 - [ ] Mosh: assess as an optional terminal transport (findings only).
 - [ ] Containers, WSL and other architectures: assess (findings only).
-- [ ] Hardening: performance, security, cross-platform and long-running regression checks.
+- [x] Hardening: performance, security, cross-platform and long-running regression checks.
+  - Security review:
+    - No `StrictHostKeyChecking` override anywhere but the CI containers' own `yes`. Every
+      `ssh` argument list (commands, SFTP, terminals, forwards, LSP, debugger) goes through
+      `common_args`: `BatchMode=yes`, `-a` (no agent forwarding), `-x`, keep-alives. Forwards
+      bind `127.0.0.1` only. Destinations are checked before use (no leading `-`, spaces or
+      control characters).
+    - Remote shell commands quote every path and argument with `sh_quote`/`sh_command`, which
+      are tested against a real `sh`. DAP reverse requests (`runInTerminal`) are refused.
+    - Saves on the host go through a temporary file created exclusively (a file someone made
+      first is not reused) with the original's permissions from the start, then a rename.
+    - Credentials: the agent's key comes from the environment only and its `Debug` is
+      redacted (tested); no log line carries keys, headers or command arguments.
+    - **Found and fixed:** the remote cache (copies of the hosts' files, secrets included)
+      was created with the umask, `0775` on the test machine. `<data>/remote` is now made
+      `0700`, and tightened if it already exists (Unix; the Windows per-user data directory
+      is private already).
+  - Long-running (opt-in `a_long_running_remote_workspace_does_not_leak_on_a_real_host`):
+    150 cycles of save → real outage (`FlakyLink`, now shared with the M7.5 gate) → save while
+    down → host back, in 366 s on the loopback host. Every queued save reached the host and the
+    forward carried the SSH banner after every outage. From cycle 1 to 150: file descriptors
+    8 → 8, threads 6 → 6, `ssh` processes 2 → 2, memory 24.5 → 25.2 MB (the edited file and its
+    undo history grew by 300 lines).
+  - Performance (opt-in `remote_performance_on_a_real_host` and
+    `local_editor_performance_on_a_large_file`, limits generous on purpose), loopback host,
+    debug build (release in brackets):
+
+    | Operation | Time |
+    | --- | --- |
+    | Connect and open the workspace | 145 ms (166 ms) |
+    | List a 2001-file project (go to file) | 161 ms (164 ms) |
+    | Open a 5 MB file | 116 ms (50 ms) |
+    | Save it (conflict check, temp file, rename) | 112 ms (83 ms) |
+    | A key and a full redraw in it | 6.1 ms (0.6 ms) |
+    | Open a 100 000-line local file | 98 ms (12 ms) |
+    | A key and a full redraw in it | 6.8 ms (0.45 ms) |
+
+    A distant host adds its round trips; latency could not be simulated without shaping the
+    network, which the plan rules out.
+  - Cross-platform: CI runs every test on Linux and Windows and the acceptance tests (real
+    language servers, terminal smoke, real `ssh`) on Linux, Windows and macOS, plus gdb on
+    Linux. Known limitation: remote development over a real SSH connection has been verified
+    from a Linux client only (containers and the loopback host); Windows and macOS clients are
+    covered by the fake-host tests and the real `ssh` client check, not by a real host.
