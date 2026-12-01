@@ -22,12 +22,19 @@ The bottom line names the current mode and lists its keys:
 | --- | --- | --- |
 | `WORK` | Keys go to the focused pane: typing edits, the pane's shortcuts apply | Esc menu, commands, actions, then the pane's own keys; with a full-screen program in the terminal (vim, htop, tmux) Esc goes to it, and the line says so |
 | `MENU` | The Esc menu is open | a letter runs an entry, Esc goes back to work |
-| `COMMAND` | The `/` command line is open | Enter run, Tab complete, ↑↓ history, Esc cancel |
+| `COMMAND` | The `/` command line is open | Enter run, Alt+Enter new line, Tab complete, ↑↓ lines then history, Esc cancel |
 | `ACTIONS` | The command palette is open | Enter run, ↑↓ choose, type to filter, Ctrl+U clear, Esc close |
 | `GO TO FILE` | The go-to-file popup is open | Enter open, and the same list keys |
 | `PICK HOST` | The host picker is open | Enter connect (or open its project, from `/remote open`), and the same list keys |
 
 `WORK` is shown in cyan; the modes that take keys away from the pane are yellow.
+
+The command line can hold several lines: Alt+Enter (or Shift+Enter, where the terminal reports
+it) starts a new one, and a paste keeps its line breaks. It grows upward over the bottom of the
+panes as its text wraps or gains lines, up to a third of the screen. ↑/↓ move between its lines
+and, from the first or last line, through the history; Home/End go to the start or end of the
+line, Ctrl+Home/Ctrl+End of the whole text. A message too long for the status line, or of several
+lines, shows in full just above it for as long as it lasts.
 
 Some terminals cannot distinguish every modified key; use the palette or slash commands when needed.
 Sessions restore workspace state, not running shell processes or network connections.

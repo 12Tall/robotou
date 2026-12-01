@@ -4,6 +4,7 @@ mod agent;
 mod agent_remote;
 mod agent_tools;
 mod app;
+mod cmdbar;
 mod debug;
 mod logging;
 mod lsp;

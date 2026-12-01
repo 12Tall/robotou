@@ -1418,3 +1418,105 @@ fn ctrl_click_and_ctrl_enter_on_a_url_in_the_editor_open_it_in_the_browser() {
             .is_some_and(|pane| pane.sub_tab_count() == 3)
     });
 }
+
+/// The rows of the screen as text.
+fn screen_rows(app: &mut App) -> (Vec<String>, (u16, u16)) {
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("test backend");
+    terminal.draw(|frame| ui::render(frame, app)).expect("draw");
+    let backend = terminal.backend();
+    let cursor = backend.cursor_position();
+    let buffer = backend.buffer();
+    let rows = (0..30)
+        .map(|y| {
+            (0..100)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        })
+        .collect();
+    (rows, (cursor.x, cursor.y))
+}
+
+#[test]
+fn the_command_bar_takes_several_lines_and_grows_upward() {
+    let mut app = App::new_default();
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+    type_text(&mut app, "sql-filter name = 'a'");
+    press(&mut app, KeyCode::Enter, KeyModifiers::ALT);
+    type_text(&mut app, "OR name = 'b'");
+    press(&mut app, KeyCode::Enter, KeyModifiers::SHIFT);
+    type_text(&mut app, "OR x");
+    let Mode::CmdLine(state) = &app.mode else {
+        panic!("still typing")
+    };
+    assert_eq!(state.text(), "sql-filter name = 'a'\nOR name = 'b'\nOR x");
+    let (rows, cursor) = screen_rows(&mut app);
+    assert!(
+        rows[27].ends_with("/sql-filter name = 'a'"),
+        "{:?}",
+        &rows[26..]
+    );
+    assert_eq!(rows[28].trim(), "OR name = 'b'");
+    assert!(rows[29].trim_start().starts_with("OR x"), "{}", rows[29]);
+    assert_eq!(cursor.1, 29);
+
+    // Up moves within the lines, then browses the history from the first.
+    press(&mut app, KeyCode::Up, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Home, KeyModifiers::NONE);
+    let Mode::CmdLine(state) = &app.mode else {
+        panic!()
+    };
+    assert_eq!(state.cursor, 22, "start of the second line");
+    let (_, cursor) = screen_rows(&mut app);
+    assert_eq!(cursor.1, 28);
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+
+    // A long line wraps; the bar never takes more than a third of the screen.
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+    type_text(&mut app, &"word ".repeat(400));
+    let (rows, cursor) = screen_rows(&mut app);
+    assert_eq!(cursor.1, 29);
+    assert!(rows[20].contains("word"), "{}", rows[20]);
+    assert!(
+        !rows[19].contains("word word"),
+        "ten rows at most: {}",
+        rows[19]
+    );
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+
+    // A pasted text keeps its lines; the history keeps the whole entry.
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+    app.handle_paste("nosuch one\r\ntwo");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(app.history.last().unwrap(), "nosuch one\ntwo");
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+    press(&mut app, KeyCode::Up, KeyModifiers::NONE);
+    let Mode::CmdLine(state) = &app.mode else {
+        panic!()
+    };
+    assert_eq!(state.text(), "nosuch one\ntwo");
+}
+
+#[test]
+fn a_message_too_long_for_the_status_line_shows_in_full_above_it() {
+    let mut app = App::new_default();
+    app.notify("first line of the answer\nsecond line\nthird");
+    let (rows, _) = screen_rows(&mut app);
+    assert_eq!(rows[25].trim(), "first line of the answer");
+    assert_eq!(rows[26].trim(), "second line");
+    assert_eq!(rows[27].trim(), "third");
+    assert!(
+        rows[28].contains("first line of the answer ⏎ second line"),
+        "{}",
+        rows[28]
+    );
+    // A short message stays on the status line alone.
+    app.notify("saved");
+    let (rows, _) = screen_rows(&mut app);
+    assert!(!rows[27].contains("saved") && rows[28].contains("saved"));
+}
