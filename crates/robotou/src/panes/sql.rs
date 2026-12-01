@@ -18,6 +18,7 @@ use ratatui::{
 use robotou_core::{CommandSpec, Ctx, Handled, MenuItem, Pane, PaneEvent, PaneKind, SqlSnapshot};
 use robotou_editor::EditorPane;
 use robotou_sql::dataview::{DataView, PAGE_SIZE};
+use robotou_sql::edits::{self, Edits};
 use robotou_sql::export::{self, Format};
 use robotou_sql::history::{self, History};
 use robotou_sql::{split, Cell, Event, OpenMode, QueryResult, Worker};
@@ -49,6 +50,29 @@ enum ResultKind {
     Structure(String),
     /// A page of the data view (`data`).
     Data,
+    /// How the rows of this view's table are found again, asked before its first page.
+    DataKey(DataView),
+}
+
+/// A cell of the data view being edited in place.
+struct CellEdit {
+    key: Vec<String>,
+    column: String,
+    original: Cell,
+    /// The text editing started from, and the text now.
+    start: String,
+    text: String,
+}
+
+/// `/sql-save` running: the statements still to send, each with whether it must change
+/// exactly one row; the number of the one on the worker (0 is the savepoint); the first
+/// failure, after which only the rollback to the savepoint is left.
+struct Save {
+    queue: VecDeque<(String, bool)>,
+    step: usize,
+    check: bool,
+    changes: usize,
+    failed: Option<String>,
 }
 
 pub struct SqlPane {
@@ -95,6 +119,16 @@ pub struct SqlPane {
     /// `/sql-begin`, `/sql-commit` or `/sql-rollback` is on the worker: its result does not
     /// replace the shown one.
     tx_command: Option<TxCommand>,
+    /// The data view's unsaved edits, once its table's key is known; else why it cannot be
+    /// edited.
+    edits: Option<Edits>,
+    not_editable: Option<String>,
+    cell_edit: Option<CellEdit>,
+    /// `/sql-save` showing the statements it would run, waiting for Enter.
+    confirm_save: Option<Vec<String>>,
+    save: Option<Save>,
+    /// Said before the data view's next status line ("Saved 3 changes"), once.
+    data_note: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -160,6 +194,12 @@ impl SqlPane {
             tx_open: false,
             tx_changes: 0,
             tx_command: None,
+            edits: None,
+            not_editable: None,
+            cell_edit: None,
+            confirm_save: None,
+            save: None,
+            data_note: None,
         }
     }
 
@@ -218,12 +258,323 @@ impl SqlPane {
         self.tx_open = open;
     }
 
-    /// `/sql-data <table>`: the table's first page.
+    /// `/sql-data <table>`: asks how the table's rows are found again (for editing), then
+    /// shows its first page.
     fn open_data(&mut self, table: &str) -> Result<()> {
         if table.is_empty() {
             bail!("usage: /sql-data <table>");
         }
-        self.load_page(DataView::new(table), true)
+        if self.confirm_write {
+            bail!("confirm or reject writable mode first");
+        }
+        self.check_no_edits()?;
+        let sql = edits::key_query(table);
+        self.worker
+            .as_mut()
+            .context("connect a database first")?
+            .execute_read_only(sql.clone(), robotou_sql::MAX_ROWS)?;
+        self.sent(log::Source::Schema, &sql);
+        self.result = None;
+        self.result_kind = ResultKind::DataKey(DataView::new(table));
+        self.message = "Loading... Esc cancels.".into();
+        Ok(())
+    }
+
+    /// The table's key arrived: keep it for editing (or why it cannot be edited), then load
+    /// the first page.
+    fn key_loaded(&mut self, mut view: DataView, result: std::result::Result<QueryResult, String>) {
+        // The query itself failed (or was cancelled): stop here.
+        let result = match result {
+            Ok(result) => result,
+            Err(err) => {
+                self.message = format!("Query failed: {err}");
+                return;
+            }
+        };
+        match edits::key_from(&result) {
+            Ok(key) => {
+                if let edits::Key::Rowid(name) = &key {
+                    view.rowid = Some(name.clone());
+                }
+                self.edits = Some(Edits::new(&view.table, key));
+                self.not_editable = None;
+            }
+            Err(err) => {
+                self.edits = None;
+                self.not_editable = Some(format!("{err:#}"));
+            }
+        }
+        if let Err(err) = self.load_page(view, true) {
+            self.message = format!("Error: {err:#}");
+        }
+    }
+
+    /// Refuses what would drop the data view's unsaved edits.
+    fn check_no_edits(&self) -> Result<()> {
+        match &self.edits {
+            Some(edits) if !edits.is_empty() => bail!(
+                "{} unsaved edits to {}; /sql-save or /sql-discard first",
+                edits.count(),
+                edits.table
+            ),
+            _ => Ok(()),
+        }
+    }
+
+    /// The selected row's key and the column being edited (the first one shown), or why the
+    /// cell cannot be edited now.
+    fn edit_target(&self) -> Result<(Vec<String>, String, Cell)> {
+        if self.result_kind != ResultKind::Data {
+            bail!("edit a table in the data view: v on a /sql-tables row, or /sql-data <table>");
+        }
+        if let Some(why) = &self.not_editable {
+            bail!("this table cannot be edited: {why}");
+        }
+        if self.busy() {
+            bail!("wait for the operation to finish first");
+        }
+        if self.mode == OpenMode::ReadOnly {
+            bail!("editing needs writable mode: /sql-writable");
+        }
+        let edits = self.edits.as_ref().context("open the table again")?;
+        let result = self.result.as_ref().context("no rows")?;
+        let row = result
+            .rows
+            .get(self.selected)
+            .context("no row is selected")?;
+        let key = edits.row_key(&result.columns, row)?;
+        let column = result.columns.get(self.left).context("no column")?.clone();
+        Ok((key, column, row[self.left].clone()))
+    }
+
+    /// Enter on a cell of the data view: edit it in place, starting from its pending value.
+    fn start_cell_edit(&mut self) -> Result<()> {
+        let (key, column, original) = self.edit_target()?;
+        let edits = self.edits.as_ref().expect("edit_target checked");
+        if edits.is_deleted(&key) {
+            bail!("the row is marked deleted; Delete unmarks it");
+        }
+        let start = match edits.pending(&key, &column) {
+            Some(edits::Value::Text(text)) => text.clone(),
+            Some(edits::Value::Null) => String::new(),
+            None => edits::edit_text(&original).context(
+                "the result holds only part of this cell (long text or a blob); change it with UPDATE in the draft",
+            )?,
+        };
+        self.cell_edit = Some(CellEdit {
+            key,
+            column,
+            original,
+            text: start.clone(),
+            start,
+        });
+        self.message = "Editing: Enter keeps the value, Esc drops it; /sql-null sets NULL.".into();
+        Ok(())
+    }
+
+    /// Keeps the edited value as a pending change (the text as typed; unchanged text is none).
+    fn finish_cell_edit(&mut self) {
+        let Some(edit) = self.cell_edit.take() else {
+            return;
+        };
+        if edit.text != edit.start {
+            if let Some(edits) = self.edits.as_mut() {
+                edits.set(
+                    edit.key,
+                    &edit.column,
+                    edits::Value::Text(edit.text),
+                    &edit.original,
+                );
+            }
+        }
+        self.data_message();
+    }
+
+    /// `/sql-null`: the selected cell's pending value becomes NULL.
+    fn set_null(&mut self) -> Result<()> {
+        let (key, column, original) = self.edit_target()?;
+        let edits = self.edits.as_mut().expect("edit_target checked");
+        edits.set(key, &column, edits::Value::Null, &original);
+        self.data_message();
+        Ok(())
+    }
+
+    /// Delete on a row: marks it to be deleted on save, or not any more.
+    fn toggle_delete(&mut self) -> Result<()> {
+        let (key, _, _) = self.edit_target()?;
+        self.edits
+            .as_mut()
+            .expect("edit_target checked")
+            .toggle_delete(key);
+        self.data_message();
+        Ok(())
+    }
+
+    /// `/sql-save`: shows the statements; Enter runs them.
+    fn preview_save(&mut self) -> Result<()> {
+        let edits = self
+            .edits
+            .as_ref()
+            .filter(|e| !e.is_empty())
+            .context("no unsaved edits")?;
+        if self.busy() || self.confirm_write {
+            bail!("wait for the operation to finish first");
+        }
+        if self.mode == OpenMode::ReadOnly {
+            bail!("saving needs writable mode: /sql-writable");
+        }
+        self.confirm_save = Some(edits.statements());
+        Ok(())
+    }
+
+    /// Runs the previewed statements in a savepoint: the first failure, or a statement that
+    /// does not change exactly one row, rolls them all back.
+    fn start_save(&mut self) -> Result<()> {
+        let statements = self.confirm_save.take().context("nothing to save")?;
+        let changes = statements.len();
+        let mut queue: VecDeque<(String, bool)> =
+            statements.into_iter().map(|sql| (sql, true)).collect();
+        queue.push_front((format!("SAVEPOINT {}", edits::SAVEPOINT), false));
+        queue.push_back((format!("RELEASE {}", edits::SAVEPOINT), false));
+        self.save = Some(Save {
+            queue,
+            step: 0,
+            check: false,
+            changes,
+            failed: None,
+        });
+        self.save_next();
+        Ok(())
+    }
+
+    /// Sends the save's next statement, or ends the save when none is left.
+    fn save_next(&mut self) {
+        let Some(save) = self.save.as_mut() else {
+            return;
+        };
+        let Some((sql, check)) = save.queue.pop_front() else {
+            self.save_ended();
+            return;
+        };
+        let started = self
+            .worker
+            .as_mut()
+            .map(|worker| worker.execute(sql.clone()))
+            .unwrap_or_else(|| Err(anyhow::anyhow!("no database is open")));
+        match started {
+            Ok(()) => {
+                save.check = check;
+                self.message = format!("Saving: {} of {}... Esc cancels.", save.step, save.changes);
+                self.sent(log::Source::Edit, &sql);
+            }
+            Err(err) => {
+                save.failed.get_or_insert_with(|| format!("{err:#}"));
+                save.queue.clear();
+                self.save_ended();
+            }
+        }
+    }
+
+    /// A statement of the save finished.
+    fn save_finished(&mut self, result: std::result::Result<QueryResult, String>) {
+        let Some(save) = self.save.as_mut() else {
+            return;
+        };
+        let error = match result {
+            Err(err) => Some(err),
+            Ok(r) if save.check && r.affected_rows != 1 => Some(format!(
+                "it changed {} rows, not 1: the row is not as it was loaded",
+                r.affected_rows
+            )),
+            Ok(_) => None,
+        };
+        match (error, &save.failed) {
+            (Some(err), None) => {
+                save.failed = Some(if save.step == 0 {
+                    format!("the save could not start: {err}")
+                } else if save.step > save.changes {
+                    // RELEASE: a deferred constraint, say, failed at commit.
+                    format!("ending the save failed: {err}")
+                } else {
+                    format!("change {} of {} failed: {err}", save.step, save.changes)
+                });
+                save.queue.clear();
+                if save.step > 0 {
+                    save.queue
+                        .push_back((format!("ROLLBACK TO {}", edits::SAVEPOINT), false));
+                    save.queue
+                        .push_back((format!("RELEASE {}", edits::SAVEPOINT), false));
+                }
+            }
+            (Some(err), Some(failed)) => {
+                save.failed = Some(format!("{failed} (and undoing it failed: {err})"));
+            }
+            (None, _) => {}
+        }
+        save.step += 1;
+        self.save_next();
+    }
+
+    fn save_ended(&mut self) {
+        let Some(save) = self.save.take() else {
+            return;
+        };
+        if let Some(failed) = save.failed {
+            self.message = format!("Nothing saved: {failed}. The edits are kept.");
+            return;
+        }
+        if let Some(edits) = self.edits.as_mut() {
+            *edits = Edits::new(&edits.table.clone(), edits.key.clone());
+        }
+        let saved = format!(
+            "Saved {} change{}{}",
+            save.changes,
+            if save.changes == 1 { "" } else { "s" },
+            if self.tx_open {
+                " in the open transaction; /sql-commit writes them"
+            } else {
+                ""
+            }
+        );
+        if let Some(view) = self.data.clone() {
+            if let Err(err) = self.load_page(view, false) {
+                self.message = format!("{saved}; reloading failed: {err:#}");
+                return;
+            }
+        }
+        self.message = format!("{saved}. Reloading...");
+        self.data_note = Some(saved);
+    }
+
+    /// The data view's status line: where it is, its keys, and unsaved edits.
+    fn data_message(&mut self) {
+        let Some(view) = &self.data else {
+            return;
+        };
+        let rows = self.result.as_ref().map_or(0, |r| r.rows.len());
+        let mut message = self
+            .data_note
+            .take()
+            .map(|note| format!("{note}. "))
+            .unwrap_or_default();
+        message.push_str(&format!(
+            "{} · n/p: page · s: sort by first column · f: filter",
+            view.describe(rows)
+        ));
+        match (&self.edits, &self.not_editable) {
+            (Some(edits), _) if self.mode == OpenMode::ReadWrite => {
+                message.push_str(" · Enter: edit first column · Del: delete row");
+                if !edits.is_empty() {
+                    message.push_str(&format!(
+                        " · {} unsaved: /sql-save (Esc p) or /sql-discard",
+                        edits.count()
+                    ));
+                }
+            }
+            (_, Some(why)) => message.push_str(&format!(" · not editable: {why}")),
+            _ => {}
+        }
+        self.message = message;
     }
 
     /// Runs `view`'s page read-only, so a filter cannot write even in writable mode. `fresh`
@@ -232,6 +583,7 @@ impl SqlPane {
         if self.confirm_write {
             bail!("confirm or reject writable mode first");
         }
+        self.cell_edit = None;
         let sql = view.query();
         self.worker
             .as_mut()
@@ -561,7 +913,10 @@ impl SqlPane {
     }
 
     fn busy(&self) -> bool {
-        self.opening || !self.batch.is_empty() || self.worker.as_ref().is_some_and(Worker::is_busy)
+        self.opening
+            || !self.batch.is_empty()
+            || self.save.is_some()
+            || self.worker.as_ref().is_some_and(Worker::is_busy)
     }
 
     fn connect(&mut self, path: PathBuf, mode: OpenMode, create: bool) -> Result<()> {
@@ -569,11 +924,18 @@ impl SqlPane {
             bail!("cancel or disconnect the active operation first");
         }
         self.check_no_transaction()?;
+        self.check_no_edits()?;
         let path = if path.is_absolute() {
             path
         } else {
             std::env::current_dir()?.join(path)
         };
+        if self.path.as_ref() != Some(&path) {
+            self.data = None;
+            self.edits = None;
+            self.not_editable = None;
+        }
+        self.cell_edit = None;
         let worker = if create {
             Worker::create(path.clone())?
         } else {
@@ -599,6 +961,9 @@ impl SqlPane {
         self.tx_open = false;
         self.tx_changes = 0;
         self.tx_command = None;
+        self.cell_edit = None;
+        self.confirm_save = None;
+        self.save = None;
         self.end_batch();
         self.running = None;
         self.connected = false;
@@ -726,8 +1091,24 @@ impl SqlPane {
             "sql.disconnect" => {
                 if !self.opening {
                     self.check_no_transaction()?;
+                    self.check_no_edits()?;
                 }
                 self.disconnect();
+                Ok(())
+            }
+            "sql.null" => self.set_null(),
+            "sql.save" => self.preview_save(),
+            "sql.discard" => {
+                let edits = self
+                    .edits
+                    .as_mut()
+                    .filter(|e| !e.is_empty())
+                    .context("no unsaved edits")?;
+                let count = edits.count();
+                *edits = Edits::new(&edits.table.clone(), edits.key.clone());
+                self.cell_edit = None;
+                self.data_message();
+                self.message = format!("Discarded {count} unsaved edits. {}", self.message);
                 Ok(())
             }
             "sql.begin" => self.transaction(TxCommand::Begin),
@@ -851,7 +1232,26 @@ pub fn commands() -> Vec<CommandSpec> {
             "SQL: table structure (columns, keys, indexes, CREATE)",
             "sql-structure",
         ),
-        ("sql.data", "SQL: browse a table page by page", "sql-data"),
+        (
+            "sql.data",
+            "SQL: browse and edit a table page by page",
+            "sql-data",
+        ),
+        (
+            "sql.null",
+            "SQL: set the data view's selected cell to NULL",
+            "sql-null",
+        ),
+        (
+            "sql.save",
+            "SQL: save the data view's edits (shows the statements first)",
+            "sql-save",
+        ),
+        (
+            "sql.discard",
+            "SQL: discard the data view's unsaved edits",
+            "sql-discard",
+        ),
         (
             "sql.filter",
             "SQL: filter the data view (WHERE expression; empty clears)",
@@ -940,6 +1340,7 @@ impl Pane for SqlPane {
             ("m", "log", "sql.log"),
             ("o", "commit transaction", "sql.commit"),
             ("n", "roll back transaction", "sql.rollback"),
+            ("p", "save edits", "sql.save"),
         ]
         .into_iter()
         .map(|(key, label, command)| MenuItem {
@@ -950,15 +1351,22 @@ impl Pane for SqlPane {
         .collect()
     }
     fn unsaved_files(&self) -> Vec<String> {
+        let mut unsaved = Vec::new();
+        if let Some(edits) = self.edits.as_ref().filter(|e| !e.is_empty()) {
+            unsaved.push(format!(
+                "{} unsaved SQL edits to {}",
+                edits.count(),
+                edits.table
+            ));
+        }
         if self.tx_open {
-            vec![format!(
+            unsaved.push(format!(
                 "SQL transaction on {} ({}, not committed)",
                 self.database_name(),
                 changes(self.tx_changes)
-            )]
-        } else {
-            Vec::new()
+            ));
         }
+        unsaved
     }
     fn save_state(&self) -> Value {
         json!({"path": self.path, "draft": self.draft()})
@@ -970,7 +1378,11 @@ impl Pane for SqlPane {
         Some(self.message.clone())
     }
     fn wants_esc(&self) -> bool {
-        self.confirm_write || self.busy() || (!self.results_focus && self.editor.wants_esc())
+        self.confirm_write
+            || self.confirm_save.is_some()
+            || self.cell_edit.is_some()
+            || self.busy()
+            || (!self.results_focus && self.editor.wants_esc())
     }
 
     fn run_command(&mut self, id: &str, args: &[String], ctx: &mut Ctx) -> bool {
@@ -1032,6 +1444,40 @@ impl Pane for SqlPane {
                 KeyCode::Esc => {
                     self.confirm_write = false;
                     self.message = "Writable mode rejected.".into();
+                }
+                _ => {}
+            }
+            return Handled::Yes;
+        }
+        if self.confirm_save.is_some() {
+            match key.code {
+                KeyCode::Enter => {
+                    let result = self.start_save();
+                    self.report(result, ctx);
+                }
+                KeyCode::Esc => {
+                    self.confirm_save = None;
+                    self.data_message();
+                }
+                _ => {}
+            }
+            return Handled::Yes;
+        }
+        if let Some(edit) = self.cell_edit.as_mut() {
+            match key.code {
+                KeyCode::Enter => self.finish_cell_edit(),
+                KeyCode::Esc => {
+                    self.cell_edit = None;
+                    self.data_message();
+                }
+                KeyCode::Backspace => {
+                    edit.text.pop();
+                }
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    edit.text.clear();
+                }
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    edit.text.push(c);
                 }
                 _ => {}
             }
@@ -1115,6 +1561,14 @@ impl Pane for SqlPane {
                     self.report(result, ctx);
                 }
             }
+            KeyCode::Enter | KeyCode::F(2) if self.result_kind == ResultKind::Data => {
+                let result = self.start_cell_edit();
+                self.report(result, ctx);
+            }
+            KeyCode::Delete if self.result_kind == ResultKind::Data => {
+                let result = self.toggle_delete();
+                self.report(result, ctx);
+            }
             KeyCode::Char('f') if self.result_kind == ResultKind::Data => {
                 let filter = self.data.as_ref().map_or("", |v| v.filter.as_str());
                 ctx.run("cmdline.prefill", vec![format!("/sql-filter {filter}")]);
@@ -1144,7 +1598,7 @@ impl Pane for SqlPane {
     }
 
     fn handle_mouse(&mut self, mut ev: MouseEvent, ctx: &mut Ctx) -> Handled {
-        if self.confirm_write {
+        if self.confirm_write || self.confirm_save.is_some() || self.cell_edit.is_some() {
             return Handled::Yes;
         }
         if self.editor_area.contains((ev.column, ev.row).into()) {
@@ -1223,6 +1677,17 @@ impl Pane for SqlPane {
                         }
                         Err(err) => format!("Error opening database: {err}"),
                     };
+                    // Reconnected to the same database (writable, say): show the table again.
+                    if let Some(view) = self.data.clone().filter(|_| self.connected) {
+                        if let Err(err) = self.load_page(view, false) {
+                            self.message = format!("Error: {err:#}");
+                        }
+                    }
+                }
+                Event::Finished(result) if self.save.is_some() => {
+                    self.log_finished(&result);
+                    self.track_transaction(&result);
+                    self.save_finished(result);
                 }
                 Event::Finished(result) if self.tx_command.is_some() => {
                     self.log_finished(&result);
@@ -1286,6 +1751,11 @@ impl SqlPane {
     /// The user's statement finished: show it, then run the next statement of a run all.
     /// `was_open`: a transaction was open before the statement.
     fn finished(&mut self, result: std::result::Result<QueryResult, String>, was_open: bool) {
+        if let ResultKind::DataKey(view) = &self.result_kind {
+            let view = view.clone();
+            self.key_loaded(view, result);
+            return;
+        }
         let (number, total) = (self.batch_number, self.batch_total);
         let step = if total > 1 {
             format!("Statement {number} of {total}: ")
@@ -1304,13 +1774,15 @@ impl SqlPane {
                     let keep = view.page_fetched(result.rows.len());
                     result.rows.truncate(keep);
                     result.truncated = false;
-                    self.message = format!(
-                        "{} · n/p: page · s: sort by first column · f: filter",
-                        view.describe(keep)
-                    );
                 }
                 self.result = Some(result);
                 self.results_focus = true;
+                self.selected = self.selected.min(
+                    self.result
+                        .as_ref()
+                        .map_or(0, |r| r.rows.len().saturating_sub(1)),
+                );
+                self.data_message();
             }
             Ok(result) if matches!(self.result_kind, ResultKind::Structure(_)) => {
                 self.message =

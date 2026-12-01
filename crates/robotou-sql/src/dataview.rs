@@ -18,6 +18,9 @@ pub struct DataView {
     pub offset: usize,
     /// The last page fetched had a row after it.
     pub more: bool,
+    /// The name the table's implicit rowid is selected under, first, when the rowid is how
+    /// edited rows are found again ([`crate::edits::Key::Rowid`]).
+    pub rowid: Option<String>,
 }
 
 /// `name` as an SQL identifier.
@@ -34,12 +37,18 @@ impl DataView {
             sort: None,
             offset: 0,
             more: false,
+            rowid: None,
         }
     }
 
     /// The SELECT for the current page, with one extra row to tell whether more follow.
     pub fn query(&self) -> String {
-        let mut sql = format!("SELECT * FROM {}", quote_ident(&self.table));
+        let rowid = self
+            .rowid
+            .as_deref()
+            .map(|name| format!("{}, ", quote_ident(name)))
+            .unwrap_or_default();
+        let mut sql = format!("SELECT {rowid}* FROM {}", quote_ident(&self.table));
         let filter = self.filter.trim();
         if !filter.is_empty() {
             // Parenthesised and on its own line, so a trailing `-- comment` cannot swallow
@@ -149,6 +158,9 @@ mod tests {
         );
         view.cycle_sort("title");
         assert_eq!(view.sort, Some(("title".into(), false)));
+        view.rowid = Some("_rowid_".into());
+        assert!(view.query().starts_with("SELECT \"_rowid_\", * FROM"));
+        view.rowid = None;
         view.cycle_sort("title");
         assert_eq!(view.sort, None);
         view.cycle_sort("a");

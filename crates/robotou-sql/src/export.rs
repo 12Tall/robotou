@@ -248,8 +248,25 @@ fn json(result: &QueryResult) -> String {
 }
 
 /// `name` as an SQL identifier.
-fn quote_ident(name: &str) -> String {
+pub(crate) fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// `cell` as an SQL literal that gives the same value back, or `None` when the result does not
+/// hold the value exactly (cut text, blobs).
+pub(crate) fn literal(cell: &Cell) -> Option<String> {
+    Some(match cell {
+        Cell::Null => "NULL".into(),
+        Cell::Integer(n) => n.to_string(),
+        Cell::Real(n) if n.is_nan() => "NULL".into(),
+        Cell::Real(n) if n.is_infinite() => if *n > 0.0 { "9e999" } else { "-9e999" }.into(),
+        Cell::Real(n) => real(*n),
+        Cell::Text {
+            text,
+            truncated: false,
+        } => format!("'{}'", text.replace('\'', "''")),
+        Cell::Text { .. } | Cell::Blob { .. } => return None,
+    })
 }
 
 /// Exact cells only (checked by [`export`]).
@@ -259,17 +276,7 @@ fn inserts(result: &QueryResult, table: &str) -> String {
     for row in &result.rows {
         let values: Vec<String> = row
             .iter()
-            .map(|cell| match cell {
-                Cell::Null => "NULL".into(),
-                Cell::Integer(n) => n.to_string(),
-                Cell::Real(n) if n.is_nan() => "NULL".into(),
-                Cell::Real(n) if n.is_infinite() => {
-                    if *n > 0.0 { "9e999" } else { "-9e999" }.into()
-                }
-                Cell::Real(n) => real(*n),
-                Cell::Text { text, .. } => format!("'{}'", text.replace('\'', "''")),
-                Cell::Blob { .. } => unreachable!("export refuses blobs in INSERTs"),
-            })
+            .map(|cell| literal(cell).expect("export refuses inexact cells in INSERTs"))
             .collect();
         let _ = writeln!(
             out,

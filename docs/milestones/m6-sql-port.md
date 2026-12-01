@@ -50,7 +50,7 @@ Steps for a feature:
 | SQL log strip (every statement run, with time and rows) | `pane/views.rs`, `pane/draw.rs` | Pane | **Ported** (see below) |
 | Structure view (columns, indexes, foreign keys, checks, CREATE) | `schema.rs`, `pane/structure.rs` | Database (schema), pane | **Ported** (see below) |
 | Data view: filter bar, sort by header, paging | `pane/dataview.rs`, worker paging | Worker (paging), pane | **Ported** (see below) |
-| Editable grid with save preview (UPDATE/DELETE/INSERT in a savepoint) | `edits.rs`, `pane/grid.rs`, `pane/save.rs` | Database (edits, savepoint), worker, pane | Not yet; transactions are ported |
+| Editable grid with save preview (UPDATE/DELETE/INSERT in a savepoint) | `edits.rs`, `pane/grid.rs`, `pane/save.rs` | Edits module, pane (data view) | **Ported** for UPDATE and DELETE in the data view (see below); adding rows not yet |
 | Explicit transactions with a commit/rollback toolbar | `db.rs`, worker | Worker, pane | **Ported** (see below) |
 | Autocomplete (tables, columns, aliases, keywords) | `pane/complete.rs` | Pane (schema cache) | Not yet |
 | SQL syntax highlighting in the draft | `pane/highlight.rs` | Editor's highlighter (tree-sitter has no SQL grammar here) | Not yet |
@@ -158,3 +158,26 @@ Steps for a feature:
   once more through `Pane::unsaved_files`. Closing the SQL pane itself does not ask yet: the
   connection closes and SQLite rolls the transaction back. #8's prompt to type "yes" before an `UPDATE` / `DELETE`
   without `WHERE` is not ported (it needs #8's `is_unbounded_write`).
+
+### Ported: editable grid (data view)
+
+- `robotou_sql::edits`: `key_query(table)` is one read-only query over `pragma_table_list` and
+  `pragma_table_info` (table or view, WITHOUT ROWID, primary key columns), and `key_from` turns it
+  into `Key::Columns` or `Key::Rowid(name)`, picking `rowid` / `_rowid_` / `oid`, whichever no
+  column hides. #8 read column origins from the statement (`sqlite3_column_table_name`), which
+  needs rusqlite's `column_metadata` feature; main edits only the data view, whose table is known,
+  so a free-form query result is never editable.
+- `DataView::rowid` puts the rowid first in the SELECT for tables without a primary key.
+- `Edits` keys rows by their key values as SQL literals (`export::literal`, shared with INSERT
+  export), so a key that is cut text or a blob refuses the row. Values are `Null` or `Text`
+  (column affinity converts, as #8's typed `Value`s did not need). `statements()` gives UPDATEs,
+  then DELETEs.
+- Pane: an in-place editor on the first visible column (Enter / F2), Delete marks a row,
+  `/sql-null`, `/sql-save` (Esc `p`) with a preview, `/sql-discard`. The save sends
+  `SAVEPOINT robotou_save`, the statements and `RELEASE` one at a time; an error, or an UPDATE /
+  DELETE that does not change exactly one row (#8 did not check), sends `ROLLBACK TO` and
+  `RELEASE` and keeps the edits. A failed `RELEASE` (a deferred foreign key) is rolled back too.
+  Unlike #8 no transaction is begun around the save; it joins one the user began.
+- Not ported: adding rows (#8's `+`), typing to start editing, editing any cell under a column
+  cursor (main's data view has no cell cursor; the first visible column is the edited one, as
+  for `s`), re-running other consoles after a save (main has one result).
