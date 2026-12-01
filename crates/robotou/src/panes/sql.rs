@@ -95,8 +95,10 @@ struct Conn {
     /// statements changed so far.
     tx_open: bool,
     tx_changes: u64,
-    /// Its tables and columns, from the worker's [`Event::Schema`].
+    /// Its tables and columns, from the worker's [`Event::Schema`], and whether that came since
+    /// it opened (it follows the opening).
     schema: Schema,
+    schema_read: bool,
     /// From its saved entry in `connections.toml`, if it has one: name, colour, and whether
     /// writable mode is refused.
     label: Option<String>,
@@ -1260,6 +1262,7 @@ impl SqlPane {
             Worker::open(path.clone(), mode)?
         };
         self.conns[self.active].worker = Some(worker);
+        self.conns[self.active].schema_read = false;
         self.end_batch();
         self.running = None;
         self.conns[self.active].path = Some(path);
@@ -2310,8 +2313,12 @@ impl Pane for SqlPane {
                         conn.opening = false;
                         conn.connected = result.is_ok();
                     }
-                    Event::Schema(Ok(result)) => conn.schema = Schema::from_result(&result),
-                    Event::Schema(Err(_)) | Event::Finished(_) => {}
+                    Event::Schema(Ok(result)) => {
+                        conn.schema = Schema::from_result(&result);
+                        conn.schema_read = true;
+                    }
+                    Event::Schema(Err(_)) => conn.schema_read = true,
+                    Event::Finished(_) => {}
                 }
             }
         }
@@ -2351,8 +2358,10 @@ impl Pane for SqlPane {
                     let schema = Schema::from_result(&result);
                     *self.schema.borrow_mut() = schema.clone();
                     self.conns[self.active].schema = schema;
+                    self.conns[self.active].schema_read = true;
                 }
                 Event::Schema(Err(err)) => {
+                    self.conns[self.active].schema_read = true;
                     tracing::warn!("SQL schema for autocomplete not read: {err}");
                 }
                 Event::Finished(result) if self.tx_command.is_some() => {

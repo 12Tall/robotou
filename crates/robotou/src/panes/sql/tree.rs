@@ -104,7 +104,14 @@ impl Tree {
             } else if !conn.connected {
                 out.push(Node::Note(ci, "closed: Enter opens it"));
             } else if conn.schema.tables.is_empty() {
-                out.push(Node::Note(ci, "no tables"));
+                out.push(Node::Note(
+                    ci,
+                    if conn.schema_read {
+                        "no tables"
+                    } else {
+                        "reading schema…"
+                    },
+                ));
             }
             for (ti, table) in conn.schema.tables.iter().enumerate() {
                 if !conn.connected {

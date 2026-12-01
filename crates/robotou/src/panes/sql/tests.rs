@@ -24,9 +24,10 @@ impl Drop for Fixture {
         std::fs::remove_dir_all(&self.0).unwrap();
     }
 }
+/// Until nothing runs and every open database has its schema (which follows the opening).
 fn wait(p: &mut SqlPane) {
     let deadline = Instant::now() + Duration::from_secs(5);
-    while p.busy() {
+    while p.busy() || p.conns.iter().any(|c| c.connected && !c.schema_read) {
         p.tick();
         assert!(Instant::now() < deadline, "SQL pane timed out");
         std::thread::sleep(Duration::from_millis(2));
@@ -1630,4 +1631,14 @@ fn the_demo_database_is_made_once_and_opened() {
         .collect();
     assert_eq!(tables, ["commits", "issues", "users"]);
     close(&mut p);
+}
+
+#[test]
+fn the_tree_says_when_the_schema_is_still_being_read() {
+    let mut p = SqlPane::from_state(&json!({"connections": ["/x/a.db"]}));
+    p.conns[0].connected = true;
+    p.tree.set_conn(&p.conns[0], true);
+    assert_eq!(tree_rows(&mut p)[..2], ["▾ ● a.db", "    reading schema…"]);
+    p.conns[0].schema_read = true;
+    assert_eq!(tree_rows(&mut p)[1], "    no tables");
 }
