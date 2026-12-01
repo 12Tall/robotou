@@ -196,7 +196,7 @@ pub fn goto_matches(files: &[PathBuf], query: &str) -> Vec<usize> {
 /// Text and cursor of the command line, plus completion and history browsing state.
 #[derive(Debug, Clone, Default)]
 pub struct CmdLineState {
-    /// Text after the leading slash, one entry per character.
+    /// Text after the leading slash, one entry per character. It may hold newlines.
     pub text: Vec<char>,
     /// Cursor as a character index into `text`.
     pub cursor: usize,
@@ -347,6 +347,15 @@ impl App {
         let mut keep_completions = false;
         match key.code {
             KeyCode::Esc => return,
+            // Alt+Enter (and Shift+Enter, where the terminal tells it apart) starts a new line.
+            KeyCode::Enter
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT) =>
+            {
+                st.text.insert(st.cursor, '\n');
+                st.cursor += 1;
+            }
             KeyCode::Enter => {
                 let line = st.text();
                 self.run_cmdline(&line);
@@ -363,6 +372,14 @@ impl App {
                 if let Some(name) = st.completions.get(st.completion_idx).cloned() {
                     st.set_text(&name);
                 }
+            }
+            // Within several lines, Up and Down move between them; from the first or last
+            // line they browse the history.
+            KeyCode::Up if crate::cmdbar::vertical(&st.text, st.cursor, true).is_some() => {
+                st.cursor = crate::cmdbar::vertical(&st.text, st.cursor, true).expect("checked");
+            }
+            KeyCode::Down if crate::cmdbar::vertical(&st.text, st.cursor, false).is_some() => {
+                st.cursor = crate::cmdbar::vertical(&st.text, st.cursor, false).expect("checked");
             }
             KeyCode::Up => {
                 if !self.history.is_empty() {
@@ -391,8 +408,10 @@ impl App {
             }
             KeyCode::Left => st.cursor = st.cursor.saturating_sub(1),
             KeyCode::Right => st.cursor = (st.cursor + 1).min(len),
-            KeyCode::Home => st.cursor = 0,
-            KeyCode::End => st.cursor = len,
+            KeyCode::Home if ctrl => st.cursor = 0,
+            KeyCode::End if ctrl => st.cursor = len,
+            KeyCode::Home => st.cursor = crate::cmdbar::line_bounds(&st.text, st.cursor).0,
+            KeyCode::End => st.cursor = crate::cmdbar::line_bounds(&st.text, st.cursor).1,
             KeyCode::Backspace => {
                 if st.cursor > 0 {
                     st.cursor -= 1;

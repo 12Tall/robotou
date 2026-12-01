@@ -68,10 +68,15 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     }
     app.hitmap = hits;
 
-    render_status(frame, r.status, app);
+    let cut = render_status(frame, r.status, app);
     match &app.mode {
-        Mode::CmdLine(state) => render_cmdline(frame, r.hint, r.status, app, state),
-        _ => render_hint(frame, r.hint, app),
+        Mode::CmdLine(state) => render_cmdline(frame, r.hint, app, state),
+        _ => {
+            render_hint(frame, r.hint, app);
+            if cut {
+                render_message(frame, r.status, app);
+            }
+        }
     }
     match &app.mode {
         Mode::Menu => render_menu(frame, r.body, app),
@@ -193,7 +198,8 @@ fn render_tab_bar(frame: &mut Frame, area: Rect, app: &App) -> Vec<(Rect, Hit)> 
     hits
 }
 
-fn render_status(frame: &mut Frame, area: Rect, app: &App) {
+/// Draws the status line. Returns whether it cut the transient message short.
+fn render_status(frame: &mut Frame, area: Rect, app: &App) -> bool {
     let tab = &app.ws.active_tab().name;
     let title = app
         .panes
@@ -217,15 +223,21 @@ fn render_status(frame: &mut Frame, area: Rect, app: &App) {
     if let Some((message, _)) = &app.status {
         if remote.as_deref() != Some(message.as_str()) {
             text.push_str(" · ");
-            text.push_str(message);
+            // One line here; a longer message shows in full above (render_message).
+            text.push_str(&message.replace('\n', " ⏎ "));
         }
     }
     if let Some(remote) = &remote {
         text.push_str(" · ");
         text.push_str(remote);
     }
+    let cut = app.status.as_ref().is_some_and(|(message, _)| {
+        message.contains('\n')
+            || unicode_width::UnicodeWidthStr::width(text.as_str()) > area.width as usize
+    });
     let style = Style::default().fg(Color::Black).bg(Color::Gray);
     frame.render_widget(Paragraph::new(text).style(style), area);
+    cut
 }
 
 /// The mode's name, in a colour of its own: the main one for `WORK`, a second for the modes that
@@ -281,11 +293,25 @@ fn render_hint(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(Paragraph::new(line), area);
 }
 
-fn render_cmdline(frame: &mut Frame, hint: Rect, status: Rect, app: &App, state: &CmdLineState) {
+/// The command bar: as many rows as its text takes (wrapped, and at its newlines), up to a third
+/// of the screen, growing upward over the bottom of the panes; Tab's candidates above it.
+fn render_cmdline(frame: &mut Frame, hint: Rect, app: &App, state: &CmdLineState) {
     let label = mode_label(&app.mode);
-    let offset = label.width() as u16 + 1;
-    let prompt = format!(" /{}", state.text());
-    // The keys go at the right end, dimmed, while the typed text leaves room for them.
+    // The label and ` /` before the first row; the rows after it line up under the text.
+    let indent = label.width() + 2;
+    let columns = (hint.width as usize).saturating_sub(indent).max(1);
+    let rows = crate::cmdbar::rows(&state.text, columns);
+    let (row, column) = crate::cmdbar::cursor(&state.text, &rows, state.cursor);
+    let most = (frame.area().height as usize / 3).max(1);
+    let height = rows.len().min(most);
+    let top = row.saturating_sub(height - 1).min(rows.len() - height);
+    let area = Rect {
+        x: hint.x,
+        y: hint.bottom().saturating_sub(height as u16),
+        width: hint.width,
+        height: height as u16,
+    };
+    // The keys go at the right end of the last row, dimmed, when the text leaves room for them.
     let keys: Vec<String> = app
         .mode
         .keys()
@@ -293,17 +319,34 @@ fn render_cmdline(frame: &mut Frame, hint: Rect, status: Rect, app: &App, state:
         .map(|(k, l)| format!("{k} {l}"))
         .collect();
     let keys = format!("{} ", keys.join(" · "));
-    let used = label.width() + prompt.chars().count();
-    let room = (hint.width as usize).saturating_sub(used);
-    let mut spans = vec![label, Span::raw(prompt)];
-    if room >= keys.chars().count() + 2 {
-        spans.push(Span::raw(" ".repeat(room - keys.chars().count())));
-        spans.push(Span::styled(keys, Style::default().fg(Color::DarkGray)));
+    let mut lines = Vec::new();
+    for (i, range) in rows.iter().enumerate().skip(top).take(height) {
+        let text: String = state.text[range.clone()].iter().collect();
+        let mut spans = if i == 0 {
+            vec![label.clone(), Span::raw(" /")]
+        } else {
+            vec![Span::raw(" ".repeat(indent))]
+        };
+        let used = indent + unicode_width::UnicodeWidthStr::width(text.as_str());
+        spans.push(Span::raw(text));
+        let room = (hint.width as usize).saturating_sub(used);
+        if i == top + height - 1 && room >= keys.chars().count() + 2 {
+            spans.push(Span::raw(" ".repeat(room - keys.chars().count())));
+            spans.push(Span::styled(
+                keys.clone(),
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+        lines.push(Line::from(spans));
     }
-    frame.render_widget(Paragraph::new(Line::from(spans)), hint);
-    frame.set_cursor_position((hint.x + offset + 1 + state.cursor as u16, hint.y));
+    frame.render_widget(Clear, area);
+    frame.render_widget(Paragraph::new(lines), area);
+    frame.set_cursor_position((
+        hint.x + (indent + column) as u16,
+        area.y + (row - top) as u16,
+    ));
 
-    if !state.completions.is_empty() {
+    if !state.completions.is_empty() && area.y > 0 {
         let mut spans = Vec::new();
         for (i, name) in state.completions.iter().enumerate() {
             let style = if i == state.completion_idx {
@@ -314,10 +357,44 @@ fn render_cmdline(frame: &mut Frame, hint: Rect, status: Rect, app: &App, state:
             spans.push(Span::styled(format!(" {name} "), style));
             spans.push(Span::raw(" "));
         }
-        frame.render_widget(Clear, status);
+        let above = Rect {
+            y: area.y - 1,
+            height: 1,
+            ..area
+        };
+        frame.render_widget(Clear, above);
         let style = Style::default().fg(Color::White).bg(Color::DarkGray);
-        frame.render_widget(Paragraph::new(Line::from(spans)).style(style), status);
+        frame.render_widget(Paragraph::new(Line::from(spans)).style(style), above);
     }
+}
+
+/// A message the status line cut short (too long, or of several lines) in full above it, up to
+/// a third of the screen, while it lasts.
+fn render_message(frame: &mut Frame, status: Rect, app: &App) {
+    let Some((message, _)) = &app.status else {
+        return;
+    };
+    let text: Vec<char> = message.chars().collect();
+    let columns = (status.width as usize).saturating_sub(2).max(1);
+    let rows = crate::cmdbar::rows(&text, columns);
+    if status.y == 0 {
+        return;
+    }
+    let most = (frame.area().height as usize / 3).max(1);
+    let height = rows.len().min(most).min(status.y as usize);
+    let area = Rect {
+        y: status.y - height as u16,
+        height: height as u16,
+        ..status
+    };
+    let lines: Vec<Line> = rows
+        .iter()
+        .take(height)
+        .map(|r| Line::raw(format!(" {}", text[r.clone()].iter().collect::<String>())))
+        .collect();
+    frame.render_widget(Clear, area);
+    let style = Style::default().fg(Color::Black).bg(Color::Gray);
+    frame.render_widget(Paragraph::new(lines).style(style), area);
 }
 
 fn render_menu(frame: &mut Frame, body: Rect, app: &App) {

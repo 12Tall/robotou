@@ -633,6 +633,16 @@ impl App {
     /// Pasted text goes to the focused editor as one insert, or to the focused terminal.
     pub fn handle_paste(&mut self, text: &str) {
         self.changed = true;
+        if let Mode::CmdLine(state) = &mut self.mode {
+            // Into the command bar at the cursor, lines and all.
+            let text = text.replace("\r\n", "\n").replace('\r', "\n");
+            for c in text.chars() {
+                state.text.insert(state.cursor, c);
+                state.cursor += 1;
+            }
+            state.completions.clear();
+            return;
+        }
         if !matches!(self.mode, Mode::Normal) {
             return;
         }
