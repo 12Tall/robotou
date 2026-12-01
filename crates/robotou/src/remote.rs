@@ -305,6 +305,24 @@ fn safe_name(key: &str) -> String {
 
 /// The local directory that mirrors `root` (an absolute POSIX path) for `key`. Components that
 /// could leave the directory (`..`, empty) are dropped.
+/// Makes `dir` (the remote cache) and leaves it readable by this user only: it holds copies of
+/// the hosts' files, secrets included, and the umask may well let the group or others in
+/// (`0775` here). A directory already there is tightened too. Everything below is then out of
+/// other users' reach, whatever its own mode. On Windows the per-user data directory is
+/// private already.
+fn private_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(dir)?.permissions().mode();
+        if mode & 0o077 != 0 {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    Ok(())
+}
+
 fn cache_dir(base: &Path, key: &str, root: &str) -> PathBuf {
     let mut dir = base.join(safe_name(key));
     let parts: Vec<&str> = root
@@ -437,6 +455,7 @@ impl App {
             .remote
             .cache_base()
             .ok_or("no data directory for the remote cache")?;
+        private_dir(&base).map_err(|e| format!("cannot create {}: {e}", base.display()))?;
         let cache_root = cache_dir(&base, key, root);
         std::fs::create_dir_all(&cache_root)
             .map_err(|e| format!("cannot create {}: {e}", cache_root.display()))?;
@@ -827,6 +846,21 @@ mod tests {
             args.last().unwrap(),
             "cd /srv/app && exec \"${SHELL:-sh}\" -l"
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn the_cache_is_private_to_the_user_even_when_it_was_not() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("robotou-private-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        private_dir(&dir).unwrap();
+        let mode = |d: &Path| std::fs::metadata(d).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dir), 0o700);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+        private_dir(&dir).unwrap();
+        assert_eq!(mode(&dir), 0o700, "an existing open one is tightened");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -1414,6 +1414,71 @@ fn banner(port: u16) -> Option<String> {
     Some(String::from_utf8_lossy(&buf[..n]).into_owned())
 }
 
+/// A test's own way to `ROBOTOU_TEST_SSH_HOST` (`user@address`, port 22) that can be cut like a
+/// dropped network: every `ssh` run with [`FlakyLink::ssh`] uses a config made here (`ssh -F`)
+/// whose host alias `gate-host` connects through `nc`, unless a flag file exists. Host keys are
+/// checked as usual; the user's SSH setup is not touched.
+#[cfg(unix)]
+struct FlakyLink {
+    config: PathBuf,
+    down: PathBuf,
+    ssh: robotou_remote::OpenSsh,
+}
+
+#[cfg(unix)]
+impl FlakyLink {
+    fn new(name: &str, host: &str) -> FlakyLink {
+        let (user, address) = host
+            .split_once('@')
+            .expect("ROBOTOU_TEST_SSH_HOST is user@address");
+        let dir = scratch(&format!("{name}-ssh"));
+        let down = dir.join("down");
+        let config = dir.join("ssh_config");
+        std::fs::write(
+            &config,
+            format!(
+                "Host gate-host\n  HostName {address}\n  User {user}\n  \
+                 ProxyCommand sh -c 'test -e {} && exit 1; exec nc %h %p'\n",
+                down.display()
+            ),
+        )
+        .unwrap();
+        let ssh = robotou_remote::OpenSsh::new(robotou_remote::SshOptions {
+            config_file: Some(config.clone()),
+            ..robotou_remote::SshOptions::default()
+        });
+        FlakyLink { config, down, ssh }
+    }
+
+    /// The pids of the `ssh` processes started with this link's config.
+    fn ssh_pids(&self) -> Vec<String> {
+        let ours = std::process::Command::new("pgrep")
+            .args(["-f", &self.config.to_string_lossy()])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&ours.stdout)
+            .split_whitespace()
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Down: new connections are refused, and the proxies under this link's `ssh` processes
+    /// (and only theirs) end, so each `ssh` loses its connection as on a dropped network.
+    fn cut(&self) {
+        std::fs::write(&self.down, "").unwrap();
+        for pid in self.ssh_pids() {
+            let _ = std::process::Command::new("pkill")
+                .args(["-P", &pid])
+                .status();
+        }
+    }
+
+    /// Up again.
+    fn mend(&self) {
+        let _ = std::fs::remove_file(&self.down);
+    }
+}
+
 /// The M7.5 gate on a real host: a remote workspace keeps working through a real outage. Every
 /// `ssh` the app runs uses a config made here (`ssh -F`) whose host alias connects through
 /// `nc`, unless a flag file exists: then the connection is refused, as on a dropped network.
@@ -1435,9 +1500,6 @@ fn offline_forwarding_and_language_servers_survive_an_outage_on_a_real_host() {
     use robotou_remote::ConnectionState;
 
     let host = std::env::var("ROBOTOU_TEST_SSH_HOST").expect("set ROBOTOU_TEST_SSH_HOST");
-    let (user, address) = host
-        .split_once('@')
-        .expect("ROBOTOU_TEST_SSH_HOST is user@address");
     let home = on_host(&host, "printf %s \"$HOME\"");
     let root = format!("{home}/robotou-remote-test/m7-5-gate");
     let lib_on_host = format!("{root}/src/lib.rs");
@@ -1449,36 +1511,9 @@ fn offline_forwarding_and_language_servers_survive_an_outage_on_a_real_host() {
         ),
     );
 
-    let dir = scratch("gate-ssh");
-    let down = dir.join("down");
-    let config = dir.join("ssh_config");
-    std::fs::write(
-        &config,
-        format!(
-            "Host gate-host\n  HostName {address}\n  User {user}\n  \
-             ProxyCommand sh -c 'test -e {} && exit 1; exec nc %h %p'\n",
-            down.display()
-        ),
-    )
-    .unwrap();
-    let outage = || {
-        std::fs::write(&down, "").unwrap();
-        // Cut the link under this test's ssh processes (and only theirs): their proxies end, as
-        // when the network drops, and each ssh finds out by itself.
-        let ours = std::process::Command::new("pgrep")
-            .args(["-f", &config.to_string_lossy()])
-            .output()
-            .unwrap();
-        for pid in String::from_utf8_lossy(&ours.stdout).split_whitespace() {
-            let _ = std::process::Command::new("pkill")
-                .args(["-P", pid])
-                .status();
-        }
-    };
-    let ssh = robotou_remote::OpenSsh::new(robotou_remote::SshOptions {
-        config_file: Some(config.clone()),
-        ..robotou_remote::SshOptions::default()
-    });
+    let link = FlakyLink::new("gate", &host);
+    let outage = || link.cut();
+    let ssh = link.ssh.clone();
     let port = free_port();
     let cache = scratch("gate-cache");
     let local = scratch("gate-local");
@@ -1571,7 +1606,7 @@ fn offline_forwarding_and_language_servers_survive_an_outage_on_a_real_host() {
     }
 
     // c. The host is back: the forward comes up, the queued save is sent, the server runs again.
-    std::fs::remove_file(&down).unwrap();
+    link.mend();
     wait_for(
         &mut app,
         90,
@@ -1615,7 +1650,7 @@ fn offline_forwarding_and_language_servers_survive_an_outage_on_a_real_host() {
         unreachable,
     );
     let host_d_before = on_host(&host, &format!("cat '{lib_on_host}'"));
-    std::fs::remove_file(&down).unwrap();
+    link.mend();
     wait_for(
         &mut app,
         90,
@@ -2038,4 +2073,282 @@ fn remote_debugging_on_a_real_host() {
     );
     assert!(output.iter().any(|l| l.contains("sum is 5")), "{output:?}");
     assert!(left.trim().is_empty(), "gdb left on the host: {left}");
+}
+
+/// Open file descriptors, threads and resident memory (KiB) of this process.
+#[cfg(target_os = "linux")]
+fn process_use() -> (usize, usize, usize) {
+    let fds = std::fs::read_dir("/proc/self/fd").unwrap().count();
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let field = |name: &str| {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix(name))
+            .and_then(|v| v.split_whitespace().next())
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    };
+    (fds, field("Threads:"), field("VmRSS:"))
+}
+
+/// Long-running check (M7.7) on a real host: a remote workspace with a forward goes through many
+/// save → outage → save while down → host back cycles. Each queued save must reach the host and
+/// the forward come back every time; afterwards the process's file descriptors, threads and
+/// `ssh` processes must be where they were after the first cycle (no leak per reconnect, upload
+/// or forward restart), and memory must not keep growing. `ROBOTOU_SOAK_CYCLES` sets the number
+/// of cycles (20 by default). The project is `~/robotou-remote-test/m7-7-soak`.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs ROBOTOU_TEST_SSH_HOST and nc; takes minutes"]
+fn a_long_running_remote_workspace_does_not_leak_on_a_real_host() {
+    use robotou_remote::forward::ForwardState;
+    use robotou_remote::ConnectionState;
+
+    let cycles: usize = std::env::var("ROBOTOU_SOAK_CYCLES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(20);
+    let host = std::env::var("ROBOTOU_TEST_SSH_HOST").expect("set ROBOTOU_TEST_SSH_HOST");
+    let home = on_host(&host, "printf %s \"$HOME\"");
+    let root = format!("{home}/robotou-remote-test/m7-7-soak");
+    let notes_on_host = format!("{root}/notes.txt");
+    on_host(
+        &host,
+        &format!("rm -rf '{root}' && mkdir -p '{root}' && echo start > '{notes_on_host}'"),
+    );
+    let link = FlakyLink::new("soak", &host);
+    let port = free_port();
+    let local = scratch("soak-local");
+    let mut app = App::new_with_root(&local);
+    app.remote.ssh = link.ssh.clone();
+    app.remote.transport = Arc::new(link.ssh.clone());
+    app.remote.open_files = crate::remote::open_over_ssh;
+    app.remote.cache_base = Some(scratch("soak-cache"));
+    app.remote.hosts = robotou_remote::hosts::profiles_from_toml(&format!(
+        "[[remote.hosts]]\nid = 'soak'\ndestination = 'gate-host'\nroot = '{root}'\n\
+         forwards = ['{port}:localhost:22']\n"
+    ))
+    .unwrap();
+    let forward_up = |app: &mut App| {
+        app.remote
+            .forwards
+            .first()
+            .is_some_and(|f| *f.state() == ForwardState::Up)
+    };
+    let unreachable = |app: &mut App| {
+        app.remote
+            .connection
+            .as_ref()
+            .is_some_and(|c| matches!(c.state(), ConnectionState::Unreachable(_)))
+    };
+    let save = |app: &mut App, text: &str| {
+        app.execute("editor.insert_text", vec![text.into()])
+            .unwrap();
+        app.execute("editor.save", Vec::new()).unwrap();
+        settle_files(app);
+    };
+    let on_host_has = |text: &str| on_host(&host, &format!("cat '{notes_on_host}'")).contains(text);
+
+    app.execute("remote.open", vec!["soak".into()]).unwrap();
+    wait_for(&mut app, 30, "the workspace never opened", |app| {
+        app.remote.workspace.is_some()
+    });
+    let notes = app.files_root().join("notes.txt");
+    app.open_file(notes.clone());
+    editor_text(&mut app, &notes);
+    wait_for(&mut app, 30, "the forward never came up", forward_up);
+
+    let started = Instant::now();
+    let mut baseline = None;
+    let mut ssh_baseline = 0;
+    for cycle in 1..=cycles {
+        save(&mut app, &format!("up {cycle}\n"));
+        wait_for(&mut app, 30, "a save never reached the host", |_| {
+            on_host_has(&format!("up {cycle}"))
+        });
+        link.cut();
+        save(&mut app, &format!("down {cycle}\n"));
+        wait_for(&mut app, 30, "the outage was never noticed", unreachable);
+        link.mend();
+        wait_for(
+            &mut app,
+            90,
+            "the queued save never reached the host",
+            |_| on_host_has(&format!("down {cycle}")),
+        );
+        wait_for(&mut app, 90, "the forward never came back", forward_up);
+        assert!(
+            banner(port).is_some_and(|b| b.starts_with("SSH-")),
+            "cycle {cycle}: the forward does not carry the banner"
+        );
+        if cycle == 1 {
+            // Let threads of the first round end, then take the baseline.
+            std::thread::sleep(Duration::from_secs(2));
+            app.tick();
+            baseline = Some(process_use());
+            ssh_baseline = link.ssh_pids().len();
+        }
+    }
+    let elapsed = started.elapsed();
+    // Threads of the last round may still be ending: give them a moment.
+    let (fds0, threads0, rss0) = baseline.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let (fds, threads, rss) = loop {
+        app.tick();
+        let now = process_use();
+        if (now.0 <= fds0 + 2 && now.1 <= threads0 + 2) || Instant::now() > deadline {
+            break now;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    let ssh_now = link.ssh_pids().len();
+    eprintln!(
+        "soak: {cycles} cycles in {:.0?}; fds {fds0} -> {fds}, threads {threads0} -> {threads}, \
+         rss {rss0} KiB -> {rss} KiB, ssh processes {ssh_baseline} -> {ssh_now}",
+        elapsed
+    );
+
+    app.execute("remote.close", Vec::new()).unwrap();
+    drop(app);
+    on_host(&host, &format!("rm -rf '{root}'"));
+
+    assert!(fds <= fds0 + 2, "file descriptors grew: {fds0} -> {fds}");
+    assert!(
+        threads <= threads0 + 2,
+        "threads grew: {threads0} -> {threads}"
+    );
+    assert!(
+        ssh_now <= ssh_baseline,
+        "ssh processes grew: {ssh_baseline} -> {ssh_now}"
+    );
+    // Memory: allocators keep some, but it must not grow with the cycles.
+    assert!(
+        rss < rss0 + 64 * 1024,
+        "memory grew: {rss0} KiB -> {rss} KiB"
+    );
+}
+
+/// Performance check (M7.7) on a real host, with generous limits: they catch something gone
+/// badly wrong (a quadratic listing, a fetch per keystroke), not small changes. The timings are
+/// printed for the record. On a loopback host they are robotou's own cost; a distant host adds
+/// its round trips. The project is `~/robotou-remote-test/m7-7-perf`: 2000 small files in 20
+/// directories and one 5 MB file.
+#[test]
+#[ignore = "needs ROBOTOU_TEST_SSH_HOST"]
+fn remote_performance_on_a_real_host() {
+    let host = std::env::var("ROBOTOU_TEST_SSH_HOST").expect("set ROBOTOU_TEST_SSH_HOST");
+    let home = on_host(&host, "printf %s \"$HOME\"");
+    let root = format!("{home}/robotou-remote-test/m7-7-perf");
+    on_host(
+        &host,
+        &format!(
+            "rm -rf '{root}' && mkdir -p '{root}' && cd '{root}' && \
+             for d in $(seq 1 20); do mkdir d$d; for f in $(seq 1 100); do \
+             echo \"file $f\" > d$d/f$f.txt; done; done && \
+             head -c 5000000 /dev/zero | tr '\\0' 'x' | fold -w 99 > big.txt"
+        ),
+    );
+    let mut app = App::new_with_root(&scratch("perf-local"));
+    app.remote.transport = Arc::new(robotou_remote::OpenSsh::default());
+    app.remote.open_files = crate::remote::open_over_ssh;
+    app.remote.cache_base = Some(scratch("perf-cache"));
+    app.remote.hosts = robotou_remote::hosts::profiles_from_toml(&format!(
+        "[[remote.hosts]]\nid = 'perf'\ndestination = '{host}'\nroot = '{root}'\n"
+    ))
+    .unwrap();
+    let timed = |app: &mut App, what: &str, limit: u64, done: &dyn Fn(&mut App) -> bool| {
+        let start = Instant::now();
+        while !done(app) {
+            assert!(
+                start.elapsed() < Duration::from_secs(limit),
+                "{what} took over {limit}s"
+            );
+            app.tick();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        start.elapsed()
+    };
+
+    app.execute("remote.open", vec!["perf".into()]).unwrap();
+    let open = timed(&mut app, "opening the workspace", 15, &|app| {
+        app.remote.workspace.is_some()
+    });
+    app.execute("goto.file", Vec::new()).unwrap();
+    let listing = timed(
+        &mut app,
+        "listing 2000 files",
+        15,
+        &|app| matches!(&app.mode, Mode::GotoFile(st) if !st.is_loading()),
+    );
+    let Mode::GotoFile(st) = &app.mode else {
+        unreachable!()
+    };
+    let listed = st.files.len();
+    app.mode = Mode::Normal;
+
+    let big = app.files_root().join("big.txt");
+    app.open_file(big.clone());
+    let fetch = timed(&mut app, "opening the 5 MB file", 20, &|app| {
+        app.panes.values().any(|p| p.open_file_text(&big).is_some())
+    });
+    app.execute("editor.insert_text", vec!["edited\n".into()])
+        .unwrap();
+    let start = Instant::now();
+    app.execute("editor.save", Vec::new()).unwrap();
+    settle_files(&mut app);
+    let save = start.elapsed();
+    let saved = on_host(&host, &format!("head -c 7 '{root}/big.txt'"));
+
+    // Typing in the big file: the time to draw a whole screen after each key.
+    let start = Instant::now();
+    for _ in 0..50 {
+        app.execute("editor.insert_text", vec!["y".into()]).unwrap();
+        let _ = screen_text_sized(&mut app, 160, 48);
+    }
+    let per_key = start.elapsed() / 50;
+
+    app.execute("remote.close", Vec::new()).unwrap();
+    drop(app);
+    on_host(&host, &format!("rm -rf '{root}'"));
+    eprintln!(
+        "perf: open {open:.2?}; list {listed} files {listing:.2?}; open 5 MB {fetch:.2?}; \
+         save 5 MB {save:.2?}; key + full redraw in 5 MB file {per_key:.2?}"
+    );
+    assert_eq!(listed, 2001);
+    assert_eq!(saved, "edited\n");
+    assert!(save < Duration::from_secs(20), "saving took {save:?}");
+    assert!(
+        per_key < Duration::from_millis(100),
+        "a key took {per_key:?}"
+    );
+}
+
+/// The local editor on a 100 000-line file: opening, and a key with a whole redraw.
+#[test]
+#[ignore = "timing; run on purpose"]
+fn local_editor_performance_on_a_large_file() {
+    let dir = scratch("perf-editor");
+    let path = dir.join("big.rs");
+    let text: String = (0..100_000)
+        .map(|n| format!("fn f{n}(x: u32) -> u32 {{ x + {n} }} // line {n}\n"))
+        .collect();
+    std::fs::write(&path, text).unwrap();
+    let mut app = App::new_with_root(&dir);
+    let start = Instant::now();
+    app.open_file(path.clone());
+    editor_text(&mut app, &path);
+    let open = start.elapsed();
+    app.open_place(&path, robotou_core::LspPos::new(50_000, 0));
+    let start = Instant::now();
+    for _ in 0..100 {
+        app.execute("editor.insert_text", vec!["y".into()]).unwrap();
+        let _ = screen_text_sized(&mut app, 160, 48);
+    }
+    let per_key = start.elapsed() / 100;
+    eprintln!("perf: open 100k lines {open:.2?}; key + full redraw {per_key:.2?}");
+    assert!(open < Duration::from_secs(5), "opening took {open:?}");
+    assert!(
+        per_key < Duration::from_millis(100),
+        "a key took {per_key:?}"
+    );
 }
