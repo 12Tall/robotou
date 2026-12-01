@@ -1203,3 +1203,75 @@ fn the_draft_is_highlighted_as_sql() {
     assert_eq!(Some(style_of("'x'")), theme("string"));
     assert_eq!(Some(style_of("-- c")), theme("comment"));
 }
+
+/// The draft's diagnostics as `(line, start col, end col, message)`.
+fn marks(p: &SqlPane) -> Vec<(u32, u32, u32, String)> {
+    p.editor
+        .active_buffer()
+        .unwrap()
+        .diagnostics
+        .iter()
+        .map(|d| {
+            (
+                d.range.start.line,
+                d.range.start.col,
+                d.range.end.col,
+                d.message.clone(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_failing_statement_is_underlined_where_sqlite_found_the_error() {
+    let f = Fixture::new();
+    let _db = people(&f);
+    let draft = "SELECT 1;\n-- é\nSELECT nope FROM people;\nSELECT * FROM gone;";
+    let mut p = SqlPane::from_state(&json!({ "draft": draft }));
+    p.connect(f.path(), OpenMode::ReadOnly, false).unwrap();
+    wait(&mut p);
+
+    // Ctrl+Enter on the third line: SQLite's place, as a line and column of the draft.
+    p.editor
+        .run_command("editor.goto_line", &["3".into()], &mut Ctx::new());
+    key(&mut p, KeyCode::Enter, KeyModifiers::CONTROL);
+    wait(&mut p);
+    assert_eq!(marks(&p), [(2, 7, 11, "no such column: nope".to_string())]);
+    assert!(
+        p.message.ends_with("Query failed: no such column: nope"),
+        "{}",
+        p.message
+    );
+
+    // Run all stops at the same statement; the next run clears the mark first.
+    p.command("sql.run_all", &[]).unwrap();
+    wait(&mut p);
+    assert_eq!(marks(&p).len(), 1);
+    assert_eq!(marks(&p)[0].0, 2);
+
+    // Editing the draft removes it.
+    p.results_focus = false;
+    key(&mut p, KeyCode::Char(' '), KeyModifiers::NONE);
+    p.tick();
+    assert!(marks(&p).is_empty());
+
+    // No place from SQLite: the name in the message, found in the statement.
+    p.editor = draft_editor(draft, &p.schema);
+    p.editor
+        .run_command("editor.goto_line", &["4".into()], &mut Ctx::new());
+    p.execute_draft().unwrap();
+    wait(&mut p);
+    assert_eq!(marks(&p), [(3, 14, 18, "no such table: gone".to_string())]);
+
+    // A success clears it; an error outside the draft (a data view page) marks nothing.
+    p.execute_sql("SELECT 2".into(), ResultKind::Query).unwrap();
+    wait(&mut p);
+    assert!(marks(&p).is_empty());
+    p.command("sql.data", &["people".into()]).unwrap();
+    wait(&mut p);
+    p.command("sql.filter", &["nope = 1".into()]).unwrap();
+    wait(&mut p);
+    assert!(p.message.contains("no such column: nope"), "{}", p.message);
+    assert!(marks(&p).is_empty());
+    close(&mut p);
+}

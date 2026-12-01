@@ -203,6 +203,14 @@ impl EditorPane {
         self.read_only_warned = false;
     }
 
+    /// Replaces the diagnostics of the active buffer: a draft's own, since no language server
+    /// reports on it. They are underlined, and the one under the cursor shows in the status line.
+    pub fn set_diagnostics(&mut self, diagnostics: Vec<robotou_core::Diagnostic>) {
+        if let Some(buf) = self.buffers.get_mut(self.active) {
+            buf.diagnostics = diagnostics;
+        }
+    }
+
     /// Highlights the active buffer as `language` (a draft has no file name to judge by).
     pub fn set_language(&mut self, language: Language) {
         if let Some(buf) = self.buffers.get_mut(self.active) {

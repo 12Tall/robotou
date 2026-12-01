@@ -101,7 +101,7 @@ pub struct SqlPane {
     copies: Option<Vec<String>>,
     /// Run all: the statements still to run, the number of the running one (from 1) and how
     /// many there were. One at a time; the first error or a cancel drops the rest.
-    batch: VecDeque<String>,
+    batch: VecDeque<(String, usize)>,
     batch_number: usize,
     batch_total: usize,
     /// Where statements the user runs are kept (`None` keeps none: tests, no data folder).
@@ -110,6 +110,11 @@ pub struct SqlPane {
     history_rows: Vec<String>,
     /// The statement on the worker: for whom, its text, when it was sent. Logged when it ends.
     running: Option<(log::Source, String, Instant)>,
+    /// Where the user's running statement starts in the draft (bytes), when it came from it:
+    /// an error in it is underlined there.
+    sent_from: Option<usize>,
+    /// The draft's version when an error was underlined: editing it removes the underline.
+    error_version: Option<u64>,
     /// This session's statements, oldest first; `log_open` shows the last [`log::LOG_LINES`].
     log: VecDeque<log::Entry>,
     log_open: bool,
@@ -196,6 +201,8 @@ impl SqlPane {
             },
             history_rows: Vec::new(),
             running: None,
+            sent_from: None,
+            error_version: None,
             log: VecDeque::new(),
             log_open: false,
             data: None,
@@ -739,9 +746,18 @@ impl SqlPane {
         self.message = "Statement added to the draft; Ctrl+Enter runs it.".into();
     }
 
-    /// The selection, else the statement under the cursor (or the nearest one before it).
-    fn statement_to_run(&self) -> Result<String> {
-        if let Some(selection) = self.editor.selection_text() {
+    /// The selection and where it starts in the draft (bytes), if there is one.
+    fn selection(&self) -> Option<(String, usize)> {
+        let text = self.editor.selection_text()?;
+        let buffer = self.editor.active_buffer()?;
+        let (start, _) = buffer.selection()?;
+        Some((text, buffer.rope.char_to_byte(buffer.char_index(start))))
+    }
+
+    /// The selection, else the statement under the cursor (or the nearest one before it), and
+    /// where it starts in the draft.
+    fn statement_to_run(&self) -> Result<(String, usize)> {
+        if let Some(selection) = self.selection() {
             return Ok(selection);
         }
         let buffer = self
@@ -755,19 +771,22 @@ impl SqlPane {
         );
         let statements = split::split(&buffer.rope.to_string());
         split::statement_at(&statements, offset)
-            .map(|s| s.text.clone())
+            .map(|s| (s.text.clone(), s.range.start))
             .context("enter a SQL statement")
     }
 
     /// Runs every statement of the selection, or of the draft, one after another.
     fn run_all(&mut self) -> Result<()> {
-        let text = self.editor.selection_text().unwrap_or_else(|| self.draft());
-        let statements: VecDeque<String> =
-            split::split(&text).into_iter().map(|s| s.text).collect();
-        let Some(first) = statements.front().cloned() else {
+        let (text, base) = self.selection().unwrap_or_else(|| (self.draft(), 0));
+        let statements: VecDeque<(String, usize)> = split::split(&text)
+            .into_iter()
+            .map(|s| (s.text, base + s.range.start))
+            .collect();
+        let Some((first, from)) = statements.front().cloned() else {
             bail!("enter a SQL statement");
         };
         self.execute_sql(first, ResultKind::Query)?;
+        self.sent_from = Some(from);
         self.batch_total = statements.len();
         self.batch_number = 1;
         self.batch = statements;
@@ -999,6 +1018,8 @@ impl SqlPane {
         } else {
             worker.execute(sql.clone())?;
         }
+        self.sent_from = None;
+        self.clear_error_mark();
         if kind == ResultKind::Query {
             self.remember(&sql);
             self.sent(log::Source::User, &sql);
@@ -1015,8 +1036,10 @@ impl SqlPane {
     }
 
     fn execute_draft(&mut self) -> Result<()> {
-        let text = self.statement_to_run()?;
-        self.execute_sql(text, ResultKind::Query)
+        let (text, from) = self.statement_to_run()?;
+        self.execute_sql(text, ResultKind::Query)?;
+        self.sent_from = Some(from);
+        Ok(())
     }
 
     fn draft(&self) -> String {
@@ -1682,6 +1705,14 @@ impl Pane for SqlPane {
 
     fn tick_ctx(&mut self, ctx: &mut Ctx) -> bool {
         let mut changed = self.editor.tick();
+        let edited = self
+            .editor
+            .active_buffer()
+            .is_some_and(|b| Some(b.version()) != self.error_version);
+        if self.error_version.is_some() && edited {
+            self.clear_error_mark();
+            changed = true;
+        }
         while let Some(event) = self.worker.as_mut().and_then(Worker::poll) {
             changed = true;
             match event {
@@ -1774,6 +1805,8 @@ impl SqlPane {
     /// The user's statement finished: show it, then run the next statement of a run all.
     /// `was_open`: a transaction was open before the statement.
     fn finished(&mut self, result: std::result::Result<QueryResult, String>, was_open: bool) {
+        // Set only for a statement of the draft; never left over for the next result.
+        let from = self.sent_from.take();
         if let ResultKind::DataKey(view) = &self.result_kind {
             let view = view.clone();
             self.key_loaded(view, result);
@@ -1831,6 +1864,7 @@ impl SqlPane {
                 self.left = 0;
             }
             Err(err) => {
+                self.mark_error(from, &err);
                 self.message = format!("{step}Query failed: {err}");
                 if was_open && !self.tx_open {
                     self.message
@@ -1847,7 +1881,7 @@ impl SqlPane {
                 return;
             }
         }
-        let Some(next) = self.batch.pop_front() else {
+        let Some((next, from)) = self.batch.pop_front() else {
             self.end_batch();
             return;
         };
@@ -1860,6 +1894,7 @@ impl SqlPane {
             Ok(()) => {
                 self.remember(&next);
                 self.sent(log::Source::User, &next);
+                self.sent_from = Some(from);
                 self.result_kind = ResultKind::Query;
                 self.batch_number += 1;
                 self.batch_message();
@@ -1884,6 +1919,47 @@ fn draft_editor(text: &str, schema: &Rc<RefCell<Schema>>) -> EditorPane {
             .collect()
     }));
     editor
+}
+
+impl SqlPane {
+    /// Underlines where the user's failed statement went wrong in the draft, when that can be
+    /// told: SQLite's place, else the name the message gives.
+    fn mark_error(&mut self, from: Option<usize>, message: &str) {
+        let Some(from) = from else {
+            return;
+        };
+        let offset = self.worker.as_ref().and_then(Worker::error_offset);
+        let draft = self.draft();
+        let Some(statement) = draft.get(from..) else {
+            return;
+        };
+        let Some(place) = robotou_sql::errors::place(statement, message, offset) else {
+            return;
+        };
+        let Some(buffer) = self.editor.active_buffer() else {
+            return;
+        };
+        let pos = |byte: usize| {
+            let char = buffer.rope.byte_to_char((from + byte).min(draft.len()));
+            let line = buffer.rope.char_to_line(char);
+            robotou_core::LspPos::new(line as u32, (char - buffer.rope.line_to_char(line)) as u32)
+        };
+        let diagnostic = robotou_core::Diagnostic {
+            range: robotou_core::LspRange::new(pos(place.start), pos(place.end)),
+            severity: robotou_core::Severity::Error,
+            message: message.to_string(),
+            source: Some("sqlite".into()),
+            code: None,
+        };
+        self.error_version = Some(buffer.version());
+        self.editor.set_diagnostics(vec![diagnostic]);
+    }
+
+    fn clear_error_mark(&mut self) {
+        if self.error_version.take().is_some() {
+            self.editor.set_diagnostics(Vec::new());
+        }
+    }
 }
 
 /// A candidate of [`complete::complete`] for the editor's popup. The editor sets the range.
