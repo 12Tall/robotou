@@ -48,7 +48,7 @@ Steps for a feature:
 | Statement splitter; run the statement under the cursor / run all | `sqlsplit.rs`, `pane/console.rs` | Database (splitter), pane | **Ported** (see below) |
 | Query history per connection, searchable | `pane/history.rs` | Pane, data dir | **Ported** (see below) |
 | SQL log strip (every statement run, with time and rows) | `pane/views.rs`, `pane/draw.rs` | Pane | **Ported** (see below) |
-| Structure view (columns, indexes, foreign keys, checks, CREATE) | `schema.rs`, `pane/structure.rs` | Database (schema), pane | Not yet; main has `/sql-columns` |
+| Structure view (columns, indexes, foreign keys, checks, CREATE) | `schema.rs`, `pane/structure.rs` | Database (schema), pane | **Ported** (see below) |
 | Data view: filter bar, sort by header, paging | `pane/dataview.rs`, worker paging | Worker (paging), pane | Not yet |
 | Editable grid with save preview (UPDATE/DELETE/INSERT in a savepoint) | `edits.rs`, `pane/grid.rs`, `pane/save.rs` | Database (edits, savepoint), worker, pane | Not yet; needs writable mode and transactions |
 | Explicit transactions with a commit/rollback toolbar | `db.rs`, worker | Worker, pane | Not yet |
@@ -117,3 +117,17 @@ Steps for a feature:
 - Drawn as one line at the bottom of the pane, or the last 12 (at most a third of the pane) with
   Alt+L, `/sql-log` or Esc `m`. Statements of features ported later (grid saves, data view
   filters) are logged by sending them through the same path.
+
+### Ported: structure view
+
+- `robotou_sql::structure::query(table)` is one read-only `SELECT` over `pragma_table_xinfo`,
+  `pragma_index_list` / `pragma_index_info`, `pragma_foreign_key_list` and `sqlite_schema`, giving
+  `section | name | definition` rows. It runs on the worker like any statement, so no new worker
+  request kind was needed; `structure::finish` adds the CHECK clauses (`split::check_clauses`,
+  #8's helper) and splits the CREATE statement into lines.
+- Unlike #8: no row count (a full table scan), triggers are listed, index origin (primary key,
+  unique constraint, partial) is shown, and it is a result grid rather than a text document.
+  #8's `Schema` structs are not ported; the schema tree and autocomplete will need a cached
+  schema, which can be built from the same pragmas when they are ported.
+- `/sql-structure <table>`; Enter on a `/sql-tables` row now opens the structure (was
+  `/sql-columns`, which stays); Enter on a `references` / `referenced by` row follows the link.

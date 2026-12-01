@@ -513,3 +513,85 @@ fn exports_count_inexact_cells_and_inserts_refuse_them() {
     assert_eq!(Format::parse("sql"), Some(Format::Inserts));
     assert_eq!(Format::parse("xml"), None);
 }
+
+#[test]
+fn structure_lists_columns_keys_links_triggers_checks_and_create() {
+    use structure::{finish, query};
+    let fixture = Fixture::new();
+    fixture.create();
+    let db = fixture.db(OpenMode::ReadWrite);
+    for sql in [
+        "CREATE TABLE owners(id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE)",
+        "CREATE TABLE \"pet's\"(\n  owner INT REFERENCES owners ON DELETE CASCADE,\n  name TEXT DEFAULT 'rex' CHECK (length(name) > 0),\n  age INT,\n  next INT GENERATED ALWAYS AS (age + 1),\n  PRIMARY KEY (owner, name),\n  CHECK (age >= 0)\n)",
+        "CREATE INDEX pets_age ON \"pet's\"(age, lower(name))",
+        "CREATE TABLE visits(owner INT, pet TEXT, FOREIGN KEY (owner, pet) REFERENCES \"pet's\"(owner, name))",
+        "CREATE TRIGGER pets_t AFTER INSERT ON \"pet's\" BEGIN SELECT 1; END",
+        "CREATE VIEW v AS SELECT name FROM \"pet's\"",
+    ] {
+        run(&db, sql).unwrap();
+    }
+    let rows = |table: &str| -> Vec<String> {
+        let result = finish(table, run(&db, &query(table)).unwrap()).unwrap();
+        assert_eq!(result.columns, ["section", "name", "definition"]);
+        result
+            .rows
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|c| match c {
+                        Cell::Text { text, .. } => text.clone(),
+                        other => format!("{other:?}"),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            })
+            .collect()
+    };
+    assert_eq!(
+        rows("pet's"),
+        [
+            "column | owner | INT PRIMARY KEY (1)",
+            "column | name | TEXT DEFAULT 'rex' PRIMARY KEY (2)",
+            "column | age | INT",
+            "column | next | INT GENERATED",
+            "index | pets_age | (age, (expression))",
+            "index | sqlite_autoindex_pet's_1 | UNIQUE (owner, name) primary key",
+            "references | owners | (owner) -> (primary key) ON UPDATE NO ACTION ON DELETE CASCADE",
+            "referenced by | visits | (owner, pet) -> (owner, name) ON UPDATE NO ACTION ON DELETE NO ACTION",
+            "trigger | pets_t | CREATE TRIGGER pets_t AFTER INSERT ON \"pet's\" BEGIN SELECT 1; END",
+            "check | pet's | CHECK (length(name) > 0)",
+            "check | pet's | CHECK (age >= 0)",
+            "create | pet's | CREATE TABLE \"pet's\"(",
+            "create | pet's |   owner INT REFERENCES owners ON DELETE CASCADE,",
+            "create | pet's |   name TEXT DEFAULT 'rex' CHECK (length(name) > 0),",
+            "create | pet's |   age INT,",
+            "create | pet's |   next INT GENERATED ALWAYS AS (age + 1),",
+            "create | pet's |   PRIMARY KEY (owner, name),",
+            "create | pet's |   CHECK (age >= 0)",
+            "create | pet's | )",
+        ]
+    );
+    let owners = rows("OWNERS");
+    assert!(
+        owners.contains(&"column | id | INTEGER PRIMARY KEY".to_string()),
+        "{owners:?}"
+    );
+    assert!(owners.contains(
+        &"index | sqlite_autoindex_owners_1 | UNIQUE (email) unique constraint".to_string()
+    ));
+    assert!(owners.contains(
+        &"referenced by | pet's | (owner) -> (primary key) ON UPDATE NO ACTION ON DELETE CASCADE"
+            .to_string()
+    ));
+    assert_eq!(
+        rows("v"),
+        [
+            "column | name | TEXT",
+            "create | v | CREATE VIEW v AS SELECT name FROM \"pet's\""
+        ]
+    );
+    let missing = finish("nope", run(&db, &query("nope")).unwrap()).unwrap_err();
+    assert_eq!(missing.to_string(), "no table or view named nope");
+    // Read-only: it runs where the agent's queries run.
+    assert!(read_only(&db, &query("pet's"), 1000).is_ok());
+}
