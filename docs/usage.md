@@ -361,6 +361,11 @@ The draft reuses editor selection, undo/redo, clipboard, find/replace and go-to-
 Ctrl+S saves the session. Use `--` or `/* ... */` for SQL comments (the generic editor's Ctrl+/ comment
 shortcut is disabled here). Bound parameters are not supported yet.
 
+When a statement from the draft fails, the place SQLite names is underlined in red (the name in
+`no such table: t` when SQLite gives no place), and the error shows in the status line while the
+cursor is on it; F2 jumps to it. Editing the draft or running again removes it. Errors show
+SQLite's own message (`no such column: nope`).
+
 Statements end at `;` (not inside strings, quoted names, comments, or a trigger's `BEGIN … END`).
 Ctrl+Enter runs the statement the cursor is in; on a blank line or comment it runs the nearest
 statement before the cursor (the first, above it). A selection runs exactly as selected, and must

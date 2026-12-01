@@ -873,3 +873,38 @@ fn the_worker_reads_the_schema_after_opening_and_after_schema_changes() {
     assert!(matches!(events(&mut worker, true)[0], Event::Schema(Ok(_))));
     worker.close().join().unwrap();
 }
+
+#[test]
+fn the_worker_says_where_sqlite_found_an_error() {
+    let f = Fixture::new();
+    f.create();
+    let mut worker = Worker::open(f.path(), OpenMode::ReadWrite).unwrap();
+    assert!(matches!(event(&mut worker), Event::Opened(Ok(()))));
+    for (sql, offset, message) in [
+        (
+            "SELECT nope FROM sqlite_schema",
+            Some(7),
+            "no such column: nope",
+        ),
+        // SQLite names no place for a missing table; errors::place finds the name.
+        ("SELECT 1 FROM missing", None, "no such table: missing"),
+        ("SELECT 1 FRM x", Some(13), "near \"x\": syntax error"),
+        ("SELECT 1", None, ""),
+    ] {
+        worker.execute(sql.into()).unwrap();
+        let Event::Finished(result) = event(&mut worker) else {
+            panic!("{sql}");
+        };
+        assert_eq!(worker.error_offset(), offset, "{sql}");
+        if let Err(err) = result {
+            assert_eq!(err, message, "SQLite's own message");
+        }
+    }
+    // A failure while running has no place.
+    worker
+        .execute("SELECT abs(-9223372036854775808)".into())
+        .unwrap();
+    assert!(matches!(event(&mut worker), Event::Finished(Err(_))));
+    assert_eq!(worker.error_offset(), None);
+    worker.close().join().unwrap();
+}

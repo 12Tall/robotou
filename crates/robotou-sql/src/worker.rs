@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     mpsc::{self, Receiver, SyncSender, TryRecvError},
     Arc,
 };
@@ -28,6 +28,21 @@ struct Query {
     refresh_schema: bool,
 }
 
+const NO_OFFSET: usize = usize::MAX;
+
+/// An error as the caller sees it, and where in the statement SQLite found it. SQLite's own
+/// message is kept: rusqlite's text adds the whole statement (`… in <sql> at offset N`) or the
+/// result code (`…: Error code 1: SQL logic error`).
+fn describe(error: &anyhow::Error) -> (String, Option<usize>) {
+    match error.downcast_ref::<rusqlite::Error>() {
+        Some(rusqlite::Error::SqlInputError { msg, offset, .. }) => {
+            (msg.clone(), usize::try_from(*offset).ok())
+        }
+        Some(rusqlite::Error::SqliteFailure(_, Some(msg))) => (msg.clone(), None),
+        _ => (format!("{error:#}"), None),
+    }
+}
+
 /// The schema, read on `db` with the request's cancellation token.
 fn read_schema(db: &Database, cancelled: Arc<AtomicBool>) -> Event {
     Event::Schema(
@@ -45,6 +60,9 @@ pub struct Worker {
     ready: bool,
     /// Whether a transaction is open, set by the worker thread before each answer.
     in_transaction: Arc<AtomicBool>,
+    /// Byte offset in the statement where SQLite found the last failing statement's error
+    /// ([`NO_OFFSET`] for none), set before each answer.
+    error_offset: Arc<AtomicUsize>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -63,6 +81,8 @@ impl Worker {
         let (outgoing, events) = mpsc::channel();
         let in_transaction = Arc::new(AtomicBool::new(false));
         let transaction = in_transaction.clone();
+        let error_offset = Arc::new(AtomicUsize::new(NO_OFFSET));
+        let offset = error_offset.clone();
         let thread = std::thread::Builder::new()
             .name("robotou-sql".into())
             .spawn(move || {
@@ -92,7 +112,14 @@ impl Worker {
                         }
                         None => db.execute(&query.sql, query.cancelled.clone()),
                     }
-                    .map_err(|e| format!("{e:#}"));
+                    .map_err(|e| {
+                        let (message, at) = describe(&e);
+                        offset.store(at.unwrap_or(NO_OFFSET), Ordering::Release);
+                        message
+                    });
+                    if result.is_ok() {
+                        offset.store(NO_OFFSET, Ordering::Release);
+                    }
                     if query.refresh_schema
                         && result.is_ok()
                         && outgoing.send(read_schema(&db, query.cancelled)).is_err()
@@ -113,6 +140,7 @@ impl Worker {
             active: None,
             ready: false,
             in_transaction,
+            error_offset,
             thread: Some(thread),
         })
     }
@@ -168,6 +196,13 @@ impl Worker {
     /// [`Event::Finished`] polled). Dropping the worker rolls an open one back.
     pub fn in_transaction(&self) -> bool {
         self.in_transaction.load(Ordering::Acquire)
+    }
+
+    /// Where SQLite found the error of the last statement that finished (as of the last
+    /// [`Event::Finished`] polled): a byte offset into that statement's text. `None` when it
+    /// succeeded or SQLite named no place (a constraint failing while it ran, say).
+    pub fn error_offset(&self) -> Option<usize> {
+        Some(self.error_offset.load(Ordering::Acquire)).filter(|&at| at != NO_OFFSET)
     }
 
     pub fn is_busy(&self) -> bool {

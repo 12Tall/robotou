@@ -5,6 +5,7 @@ pub mod complete;
 mod database;
 pub mod dataview;
 pub mod edits;
+pub mod errors;
 pub mod export;
 pub mod history;
 pub mod split;

@@ -54,7 +54,7 @@ Steps for a feature:
 | Explicit transactions with a commit/rollback toolbar | `db.rs`, worker | Worker, pane | **Ported** (see below) |
 | Autocomplete (tables, columns, aliases, keywords) | `pane/complete.rs` | Complete module, worker (schema), editor popup | **Ported** (see below) |
 | SQL syntax highlighting in the draft | `pane/highlight.rs` | Editor's highlighter (tree-sitter has no SQL grammar here) | **Ported** (see below) |
-| Error underline at the failing name | `pane/errors.rs` | Pane | Not yet |
+| Error underline at the failing name | `pane/errors.rs` | Worker (offset), errors module, editor diagnostics | **Ported** (see below) |
 | Schema tree with connections | `pane/tree.rs`, `connections.rs` | Pane | Not yet; main has `/sql-tables` |
 | Saved connections (`connections.toml`) and a demo database | `connections.rs`, `demo.rs` | Pane, config | Not yet |
 | `Db` trait for other engines (PostgreSQL, …) | `db.rs` | Database | Not planned; main is SQLite only by design |
@@ -206,4 +206,17 @@ Steps for a feature:
   numbers, and an operator run stops where a comment starts.
 - `EditorPane::set_language` sets the draft's language (it has no file name).
 - #8's mark of the statement under the cursor in the gutter is not ported.
+
+### Ported: error underline
+
+- The worker takes SQLite's error offset (`sqlite3_error_offset`, rusqlite's `SqlInputError`
+  with the bundled library) and keeps it like the transaction state (`Worker::error_offset`). Its
+  error text is now SQLite's message alone, without rusqlite's copy of the statement or result code.
+- `robotou_sql::errors::place` gives the range to mark: the token at SQLite's offset, else (#8's
+  only way) the name in `no such table: t` and the like, found as a whole word outside strings
+  and comments. SQLite gives no offset for a missing table, for one.
+- The pane notes where each statement it runs starts in the draft (the statement at the cursor,
+  the selection, or each statement of run all) and sets an error diagnostic on the draft
+  (`EditorPane::set_diagnostics`), so the editor underlines it and shows the message under the
+  cursor. Statements not from the draft (data view pages, `/sql-tables`) mark nothing.
 
