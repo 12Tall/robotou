@@ -254,3 +254,60 @@ fn a_typed_filter_keeps_its_quotes() {
     drop(app);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn plain_text_in_the_command_bar_runs_as_sql_and_comes_back_from_the_history() {
+    let dir = std::env::temp_dir().join(format!("robotou-sql-bar-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("bar.db");
+    robotou_sql::Database::create(&path).unwrap();
+    let mut app = App::new_default();
+    app.execute("sql.connect", vec![path.to_string_lossy().into_owned()])
+        .unwrap();
+    tick_until(&mut app, "never connected", |app| {
+        sql_status(app).starts_with("Connected")
+    });
+    let draft = |app: &App| {
+        app.panes
+            .values()
+            .find(|p| p.kind() == PaneKind::Sql)
+            .unwrap()
+            .save_state()["draft"]
+            .clone()
+    };
+    let before = draft(&app);
+    let open = |app: &mut App| {
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+    };
+    open(&mut app);
+    app.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+    let Mode::CmdLine(state) = &app.mode else {
+        panic!("command line open")
+    };
+    assert_eq!(state.plain.map(|p| p.0), Some("sql"));
+    app.handle_paste("SELECT 6 * 7 AS answer;\nSELECT 'two'");
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    tick_until(&mut app, "statements did not run", |app| {
+        sql_status(app).starts_with("Statement 2 of 2: 1 rows shown")
+    });
+    assert_eq!(draft(&app), before, "the draft is left alone");
+
+    // `/` at the start goes back to commands; Up brings the SQL back in plain mode.
+    open(&mut app);
+    app.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+    let Mode::CmdLine(state) = &app.mode else {
+        panic!()
+    };
+    assert!(state.plain.is_none() && state.text().is_empty());
+    app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+    let Mode::CmdLine(state) = &app.mode else {
+        panic!()
+    };
+    assert_eq!(state.plain.map(|p| p.0), Some("sql"));
+    assert_eq!(state.text(), "SELECT 6 * 7 AS answer;\nSELECT 'two'");
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}

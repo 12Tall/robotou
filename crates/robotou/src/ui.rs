@@ -297,8 +297,13 @@ fn render_hint(frame: &mut Frame, area: Rect, app: &App) {
 /// of the screen, growing upward over the bottom of the panes; Tab's candidates above it.
 fn render_cmdline(frame: &mut Frame, hint: Rect, app: &App, state: &CmdLineState) {
     let label = mode_label(&app.mode);
-    // The label and ` /` before the first row; the rows after it line up under the text.
-    let indent = label.width() + 2;
+    // The label and ` /` (or the pane's prompt, for plain text) before the first row; the rows
+    // after it line up under the text.
+    let prompt = match state.plain {
+        Some((name, _)) => format!(" {name}› "),
+        None => " /".to_string(),
+    };
+    let indent = label.width() + unicode_width::UnicodeWidthStr::width(prompt.as_str());
     let columns = (hint.width as usize).saturating_sub(indent).max(1);
     let rows = crate::cmdbar::rows(&state.text, columns);
     let (row, column) = crate::cmdbar::cursor(&state.text, &rows, state.cursor);
@@ -323,7 +328,7 @@ fn render_cmdline(frame: &mut Frame, hint: Rect, app: &App, state: &CmdLineState
     for (i, range) in rows.iter().enumerate().skip(top).take(height) {
         let text: String = state.text[range.clone()].iter().collect();
         let mut spans = if i == 0 {
-            vec![label.clone(), Span::raw(" /")]
+            vec![label.clone(), Span::raw(prompt.clone())]
         } else {
             vec![Span::raw(" ".repeat(indent))]
         };

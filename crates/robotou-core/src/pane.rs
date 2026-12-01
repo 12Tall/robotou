@@ -447,6 +447,12 @@ pub trait Pane {
     fn recent_output(&self, _lines: usize) -> Option<String> {
         None
     }
+    /// Plain text typed in the command bar (without a leading `/`) goes to this pane when it
+    /// takes it: the prompt the bar shows (`sql`) and the command that gets the text as its one
+    /// argument.
+    fn bar_input(&self) -> Option<(&'static str, &'static str)> {
+        None
+    }
     /// The text of an open file of this editor pane, unsaved text included. `None` when the file
     /// is not open here or the pane is not an editor.
     fn open_file_text(&self, _path: &std::path::Path) -> Option<String> {
