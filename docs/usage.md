@@ -325,6 +325,7 @@ and switch to SQL. Paths are literal file paths; no SQLite URI parameters or rem
 | Cancel current operation | Esc / `/sql-cancel` |
 | Refresh tables and views | `/sql-tables` |
 | Statements run on this database, newest first; Enter adds one to the draft | `/sql-history [words]`, or Esc then `i` |
+| Show or hide the log of statements run this session | Alt+L / `/sql-log`, or Esc then `m` |
 | Inspect columns | Enter on a table result, or `/sql-columns <table>` |
 | Switch query / results focus | F6 |
 | Move through result rows / columns | arrows, PgUp/PgDn, Home/End, mouse wheel |
@@ -377,6 +378,12 @@ recently. Statements over 16 KiB are not kept. The pane's own queries (`/sql-tab
 agent's are not kept. `/sql-history users select` lists only statements containing every word.
 Like drafts, history can hold sensitive literals; on Unix the file is readable only by you. Delete
 it to clear the history. A damaged file is reported and left as it is, never overwritten.
+
+The log strip at the bottom of the SQL pane shows the last statement sent to the database; Alt+L
+opens the last 12. It lists everything run this session, with who asked for it: `you`, `schema`
+(`/sql-tables`, `/sql-columns`) or `agent` (its `sql_query`), the UTC time it finished (`09:41:07Z`),
+how long it took, and the rows, changes or error (in red). Rows ending in `+` were cut off. The log
+keeps 1,000 entries in memory and is not saved.
 
 More SQL features (structure view, data view, editable grid, autocomplete, …) are
 being ported from an earlier implementation; see

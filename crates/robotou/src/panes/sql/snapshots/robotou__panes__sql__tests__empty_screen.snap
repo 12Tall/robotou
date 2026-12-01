@@ -12,6 +12,13 @@ Use /sql-connect <path> or /sql-create <new-path>.
 
 
 
-
 Results | F6: focus results
-No results. /sql-tables lists tables; Ctrl+Enter runs selection or draft.
+No results. /sql-tables lists tables; Ctrl+Enter runs the statement at the
+cursor.
+
+
+
+
+
+
+log ▸ nothing run yet (Alt+L opens)

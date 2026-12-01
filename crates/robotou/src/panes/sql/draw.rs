@@ -87,7 +87,21 @@ impl SqlPane {
             ),
             buf,
         );
-        let content_height = area.height.saturating_sub(2);
+        // The log strip: the last entry, or the last few when open. Never more than a third.
+        let log_height = if area.height < 8 {
+            0
+        } else if self.log_open {
+            (super::log::LOG_LINES.min(self.log.len().max(1)) as u16).min(area.height / 3)
+        } else {
+            1
+        };
+        if log_height > 0 {
+            self.draw_log(
+                Rect::new(area.x, area.bottom() - log_height, area.width, log_height),
+                buf,
+            );
+        }
+        let content_height = area.height.saturating_sub(2 + log_height);
         let editor_height = content_height / 2;
         self.editor_area = Rect::new(0, 2, area.width, editor_height);
         self.result_area = Rect::new(
@@ -120,7 +134,7 @@ impl SqlPane {
             .render(Rect::new(results.x, results.y, results.width, 1), buf);
         let Some(result) = &self.result else {
             Paragraph::new(
-                "No results. /sql-tables lists tables; Ctrl+Enter runs selection or draft.",
+                "No results. /sql-tables lists tables; Ctrl+Enter runs the statement at the cursor.",
             )
             .wrap(Wrap { trim: false })
             .render(
@@ -177,6 +191,38 @@ impl SqlPane {
                         buf,
                     );
             }
+        }
+    }
+}
+
+impl SqlPane {
+    fn draw_log(&self, area: Rect, buf: &mut Buffer) {
+        let style = |error: bool| {
+            if error {
+                Style::default().fg(Color::Red)
+            } else {
+                Style::default().fg(Color::DarkGray)
+            }
+        };
+        if !self.log_open {
+            let (text, error) = match self.log.back() {
+                Some(entry) => (format!("log ▸ {}", entry.line()), entry.error),
+                None => ("log ▸ nothing run yet (Alt+L opens)".into(), false),
+            };
+            Paragraph::new(text).style(style(error)).render(area, buf);
+            return;
+        }
+        let shown = usize::from(area.height);
+        let start = self.log.len().saturating_sub(shown);
+        if self.log.is_empty() {
+            Paragraph::new("log ▾ nothing run yet (Alt+L closes)")
+                .style(style(false))
+                .render(area, buf);
+        }
+        for (i, entry) in self.log.iter().skip(start).enumerate() {
+            Paragraph::new(entry.line())
+                .style(style(entry.error))
+                .render(Rect::new(area.x, area.y + i as u16, area.width, 1), buf);
         }
     }
 }

@@ -1,11 +1,13 @@
 //! SQL workspace: the existing editor owns the draft; the SQLite worker owns the connection.
 
 mod draw;
+mod log;
 #[cfg(test)]
 mod tests;
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
 use ratatui::{
@@ -74,6 +76,11 @@ pub struct SqlPane {
     history_file: Option<PathBuf>,
     /// The full statements of a shown `/sql-history`, by row.
     history_rows: Vec<String>,
+    /// The statement on the worker: for whom, its text, when it was sent. Logged when it ends.
+    running: Option<(log::Source, String, Instant)>,
+    /// This session's statements, oldest first; `log_open` shows the last [`log::LOG_LINES`].
+    log: VecDeque<log::Entry>,
+    log_open: bool,
 }
 
 impl SqlPane {
@@ -115,7 +122,15 @@ impl SqlPane {
                 robotou_core::config::data_dir().map(|d| d.join(history::FILE_NAME))
             },
             history_rows: Vec::new(),
+            running: None,
+            log: VecDeque::new(),
+            log_open: false,
         }
+    }
+
+    /// Notes the statement just sent to the worker, for the log.
+    fn sent(&mut self, source: log::Source, sql: &str) {
+        self.running = Some((source, sql.to_string(), Instant::now()));
     }
 
     /// Keeps a statement the user sent in the open database's history. Failing to write the
@@ -364,9 +379,10 @@ impl SqlPane {
         let started = self
             .worker
             .as_mut()
-            .map(|worker| worker.execute_read_only(sql, max_rows));
+            .map(|worker| worker.execute_read_only(sql.clone(), max_rows));
         match started {
             Some(Ok(())) => {
+                self.sent(log::Source::Agent, &sql);
                 self.agent = Some(AgentCall {
                     chat_id,
                     call_id,
@@ -407,6 +423,7 @@ impl SqlPane {
         };
         self.worker = Some(worker);
         self.end_batch();
+        self.running = None;
         self.path = Some(path);
         self.mode = mode;
         self.connected = false;
@@ -421,6 +438,7 @@ impl SqlPane {
         // Worker::drop requests cancellation and detaches: never join the UI thread.
         self.worker = None;
         self.end_batch();
+        self.running = None;
         self.connected = false;
         self.opening = false;
         self.mode = OpenMode::ReadOnly;
@@ -442,6 +460,9 @@ impl SqlPane {
             .execute(sql.clone())?;
         if kind == ResultKind::Query {
             self.remember(&sql);
+            self.sent(log::Source::User, &sql);
+        } else {
+            self.sent(log::Source::Schema, &sql);
         }
         self.result = None;
         self.result_kind = kind;
@@ -552,6 +573,10 @@ impl SqlPane {
             "sql.copy" => self.copy(args),
             "sql.history" => self.show_history(&args.join(" ")),
             "sql.export" => self.export_file(args),
+            "sql.log" => {
+                self.log_open = !self.log_open;
+                Ok(())
+            }
             "sql.focus" => {
                 self.results_focus = !self.results_focus;
                 Ok(())
@@ -617,6 +642,11 @@ pub fn commands() -> Vec<CommandSpec> {
             "sql-history",
         ),
         (
+            "sql.log",
+            "SQL: show or hide the log of statements run",
+            "sql-log",
+        ),
+        (
             "sql.focus",
             "SQL: switch query / results focus",
             "sql-focus",
@@ -644,6 +674,7 @@ impl Pane for SqlPane {
         [
             ("Ctrl+Enter", "run"),
             ("Ctrl+Shift+Enter", "run all"),
+            ("Alt+L", "log"),
             ("F6", "query/results"),
             ("Esc", "cancel/menu"),
             ("Ctrl+S", "save session"),
@@ -662,6 +693,7 @@ impl Pane for SqlPane {
             ("y", "copy result", "sql.prompt_copy"),
             ("x", "export result", "sql.prompt_export"),
             ("i", "history", "sql.history"),
+            ("m", "log", "sql.log"),
         ]
         .into_iter()
         .map(|(key, label, command)| MenuItem {
@@ -760,6 +792,10 @@ impl Pane for SqlPane {
                 self.execute_draft()
             };
             self.report(result, ctx);
+            return Handled::Yes;
+        }
+        if key.code == KeyCode::Char('l') && key.modifiers == KeyModifiers::ALT {
+            self.log_open = !self.log_open;
             return Handled::Yes;
         }
         if key.code == KeyCode::F(6) {
@@ -891,6 +927,7 @@ impl Pane for SqlPane {
                     };
                 }
                 Event::Finished(result) if self.agent.is_some() => {
+                    self.log_finished(&result);
                     let call = self.agent.take().expect("checked");
                     let (ok, content) = match result {
                         Ok(result) => (
@@ -906,7 +943,10 @@ impl Pane for SqlPane {
                     self.message = "Answered the agent's query.".into();
                     answer(ctx, call.chat_id, call.call_id, ok, content);
                 }
-                Event::Finished(result) => self.finished(result),
+                Event::Finished(result) => {
+                    self.log_finished(&result);
+                    self.finished(result);
+                }
             }
         }
         changed
@@ -914,6 +954,16 @@ impl Pane for SqlPane {
 }
 
 impl SqlPane {
+    /// Logs the statement that was running.
+    fn log_finished(&mut self, result: &std::result::Result<QueryResult, String>) {
+        if let Some((source, sql, at)) = self.running.take() {
+            log::push(
+                &mut self.log,
+                log::Entry::new(source, &sql, at.elapsed(), result),
+            );
+        }
+    }
+
     /// The user's statement finished: show it, then run the next statement of a run all.
     fn finished(&mut self, result: std::result::Result<QueryResult, String>) {
         let (number, total) = (self.batch_number, self.batch_total);
@@ -959,6 +1009,7 @@ impl SqlPane {
         match started {
             Ok(()) => {
                 self.remember(&next);
+                self.sent(log::Source::User, &next);
                 self.result_kind = ResultKind::Query;
                 self.batch_number += 1;
                 self.batch_message();
