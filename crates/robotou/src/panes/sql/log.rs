@@ -23,6 +23,8 @@ pub enum Source {
     View,
     /// The agent's `sql_query`.
     Agent,
+    /// Saving the data view's edits (`/sql-save`).
+    Edit,
 }
 
 impl Source {
@@ -32,6 +34,7 @@ impl Source {
             Self::Schema => "schema",
             Self::View => "view",
             Self::Agent => "agent",
+            Self::Edit => "edit",
         }
     }
 }

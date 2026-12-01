@@ -86,6 +86,34 @@ impl SqlPane {
             self.result_area = Rect::default();
             return;
         }
+        if let Some(statements) = &self.confirm_save {
+            let mut lines = vec![Line::raw(format!(
+                "Save {} change{}? They run in a savepoint; the first failure undoes them all.",
+                statements.len(),
+                if statements.len() == 1 { "" } else { "s" }
+            ))];
+            lines.push(Line::raw("Enter: save    Esc: back to the grid"));
+            lines.extend(
+                statements
+                    .iter()
+                    .map(|sql| Line::styled(sql.clone(), Style::default().fg(Color::Gray))),
+            );
+            Paragraph::new(lines)
+                .style(Style::default().fg(Color::Yellow))
+                .wrap(Wrap { trim: false })
+                .render(
+                    Rect::new(
+                        area.x,
+                        area.y.saturating_add(1),
+                        area.width,
+                        area.height.saturating_sub(1),
+                    ),
+                    buf,
+                );
+            self.editor_area = Rect::default();
+            self.result_area = Rect::default();
+            return;
+        }
         Paragraph::new(self.message.as_str()).render(
             Rect::new(
                 area.x,
@@ -168,6 +196,18 @@ impl SqlPane {
         }
         let width = results.width.clamp(1, 24);
         let visible_cols = (results.width / width).max(1) as usize;
+        // Keys of the visible rows, when the data view's table can be edited.
+        let edits = self
+            .edits
+            .as_ref()
+            .filter(|_| self.result_kind == super::ResultKind::Data);
+        let keys: Vec<Option<Vec<String>>> = result
+            .rows
+            .iter()
+            .skip(self.top)
+            .take(visible_rows)
+            .map(|row| edits.and_then(|e| e.row_key(&result.columns, row).ok()))
+            .collect();
         for (slot, column) in (self.left..result.columns.len())
             .take(visible_cols)
             .enumerate()
@@ -195,17 +235,46 @@ impl SqlPane {
                 .take(visible_rows)
                 .enumerate()
             {
-                let style = if focused && self.results_focus && self.top + offset == self.selected {
+                let selected = self.top + offset == self.selected;
+                let mut style = if focused && self.results_focus && selected {
                     Style::default().bg(Color::DarkGray)
                 } else {
                     Style::default()
                 };
-                Paragraph::new(display_cell(&row[column]))
-                    .style(style)
-                    .render(
-                        Rect::new(x, results.y + 2 + offset as u16, cell_width, 1),
-                        buf,
-                    );
+                let key = keys[offset].as_deref();
+                let mut text = display_cell(&row[column]);
+                if let (Some(edits), Some(key)) = (edits, key) {
+                    if edits.is_deleted(key) {
+                        style = style.fg(Color::Red).add_modifier(Modifier::CROSSED_OUT);
+                    } else if let Some(value) = edits.pending(key, &result.columns[column]) {
+                        style = style.fg(Color::Yellow);
+                        text = match value {
+                            robotou_sql::edits::Value::Null => "NULL".into(),
+                            robotou_sql::edits::Value::Text(t) => display_cell(&Cell::Text {
+                                text: t.clone(),
+                                truncated: false,
+                            }),
+                        };
+                    }
+                }
+                if let Some(edit) = self
+                    .cell_edit
+                    .as_ref()
+                    .filter(|e| selected && column == self.left && Some(e.key.as_slice()) == key)
+                {
+                    style = Style::default().fg(Color::Black).bg(Color::Yellow);
+                    // The end of the text, so the cursor stays in view.
+                    let chars: Vec<char> = format!("{}▏", edit.text)
+                        .chars()
+                        .map(|c| if c.is_control() { ' ' } else { c })
+                        .collect();
+                    let room = usize::from(cell_width);
+                    text = chars[chars.len().saturating_sub(room)..].iter().collect();
+                }
+                Paragraph::new(text).style(style).render(
+                    Rect::new(x, results.y + 2 + offset as u16, cell_width, 1),
+                    buf,
+                );
             }
         }
     }

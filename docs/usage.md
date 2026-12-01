@@ -332,6 +332,9 @@ and switch to SQL. Paths are literal file paths; no SQLite URI parameters or rem
 | Inspect columns only (`pragma table_info`) | `/sql-columns <table>` |
 | Browse a table page by page | `v` on a `/sql-tables` row, or `/sql-data <table>` |
 | Data view: next / previous page | `n` / `p` (results focused) |
+| Data view: edit the first column's cell of the selected row (writable mode) | Enter or F2, type, Enter keeps / Esc drops; `/sql-null` sets NULL |
+| Data view: mark the selected row deleted (again: unmark) | Delete |
+| Data view: save the edits (shows the statements first) / drop them | `/sql-save` or Esc then `p`, Enter / `/sql-discard` |
 | Data view: filter (a WHERE expression; empty clears) | `f`, or `/sql-filter <expression>` |
 | Data view: sort (ascending, descending, off) | `s` (first visible column), a click on a header, or `/sql-sort [column [asc\|desc]]` |
 | Switch query / results focus | F6 |
@@ -411,7 +414,27 @@ so `rows 1–200+` means there is more. Filters and sorts start again at the fir
 column's header shows ▲ or ▼. The filter is your own SQL, used as `WHERE (<filter>)`; the page
 runs read-only even in writable mode, and as one statement only, so a filter cannot change the
 database. The data view leaves your draft alone and stays available after other queries: `/sql-filter`,
-`/sql-sort` and paging go back to it. Its pages show in the log as `view`.
+`/sql-sort` and paging go back to it. Its pages show in the log as `view`. A table without a
+primary key shows its `rowid` first (as `_rowid_` or `oid` if a column is named `rowid`), since
+that is how an edited row is found again.
+
+In writable mode a table's cells can be edited in the data view. Enter edits the selected row's
+cell in the first column shown (←/→ choose it): type, Backspace, Ctrl+U clears, Enter keeps the
+value and Esc drops it. Text is stored as typed and the column's type converts it as an INSERT
+would (`42` into an INTEGER column is the number 42); `/sql-null` sets NULL. Delete marks the
+whole row to be deleted. Changed cells show in yellow and deleted rows struck through, also after
+paging, filtering or sorting. Views, and cells the result holds only in part (text over 4,096
+bytes, blobs), cannot be edited; use UPDATE in the draft. A row needs its whole primary key (or
+rowid) to be edited.
+
+`/sql-save` (Esc `p`) lists the UPDATE and DELETE statements; Enter runs them inside
+`SAVEPOINT robotou_save` … `RELEASE robotou_save`. Each must change exactly one row: if one fails,
+or changes no row because someone else changed or deleted it since the page loaded, everything is
+rolled back to the savepoint, nothing is saved, and the edits stay in the grid. Saved, the page
+reloads. In an open transaction (`/sql-begin`) the save becomes part of it and waits for
+`/sql-commit`. Unsaved edits block opening another table, disconnecting and reconnecting, and
+quitting asks once more; `/sql-discard` drops them. Save statements show in the log as `edit`.
+New rows are not added from the grid yet: use INSERT in the draft.
 
 The log strip at the bottom of the SQL pane shows the last statement sent to the database; Alt+L
 opens the last 12. It lists everything run this session, with who asked for it: `you`, `schema`
