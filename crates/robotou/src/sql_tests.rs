@@ -71,3 +71,126 @@ fn recreating_sql_adds_a_pane_instead_of_destroying_an_editor() {
     assert_eq!(app.panes[&old].kind(), PaneKind::Editor);
     assert_eq!(app.panes[&app.focused_id()].kind(), PaneKind::Sql);
 }
+
+/// Records the agent answers broadcast to it.
+struct Recorder(std::sync::Arc<std::sync::Mutex<Vec<(bool, String)>>>);
+
+impl robotou_core::Pane for Recorder {
+    fn kind(&self) -> PaneKind {
+        PaneKind::Agent
+    }
+    fn title(&self) -> String {
+        "recorder".into()
+    }
+    fn render(&mut self, _: ratatui::layout::Rect, _: &mut ratatui::buffer::Buffer, _: bool) {}
+    fn handle_event(&mut self, ev: &robotou_core::PaneEvent, _: &mut robotou_core::Ctx) {
+        if let robotou_core::PaneEvent::AgentToolResult { ok, content, .. } = ev {
+            self.0.lock().unwrap().push((*ok, content.clone()));
+        }
+    }
+}
+
+fn tick_until(app: &mut App, what: &str, mut done: impl FnMut(&mut App) -> bool) {
+    let start = std::time::Instant::now();
+    while !done(app) {
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(10),
+            "{what}"
+        );
+        app.tick();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+fn sql_status(app: &App) -> String {
+    app.panes
+        .values()
+        .find(|p| p.kind() == PaneKind::Sql)
+        .and_then(|p| p.status())
+        .unwrap_or_default()
+}
+
+/// Runs `sql_query` as the agent would and waits for the answer.
+fn sql_query(app: &mut App, input: serde_json::Value) -> (bool, String) {
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let id = app.ws.alloc_pane_id();
+    app.panes.insert(id, Box::new(Recorder(seen.clone())));
+    app.run_agent_tool(1, "c1".into(), "sql_query".into(), input);
+    tick_until(app, "the agent got no answer", |_| {
+        !seen.lock().unwrap().is_empty()
+    });
+    app.panes.remove(&id);
+    let answer = seen.lock().unwrap()[0].clone();
+    answer
+}
+
+#[test]
+fn the_agent_queries_the_open_database_read_only_and_mentions_it() {
+    let dir = std::env::temp_dir().join(format!("robotou-sql-agent-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("shop.db");
+    robotou_sql::Database::create(&path).unwrap();
+    let db = robotou_sql::Database::open(&path, robotou_sql::OpenMode::ReadWrite).unwrap();
+    let go = |sql: &str| {
+        db.execute(
+            sql,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .unwrap();
+    };
+    go("CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT)");
+    go("INSERT INTO items(name) VALUES ('pen'), ('ink'), ('paper')");
+    drop(db);
+
+    let mut app = App::new_default();
+    let (ok, text) = sql_query(&mut app, json!({"sql": "SELECT 1"}));
+    assert!(!ok && text.contains("no database is open"), "{text}");
+
+    app.execute("sql.connect", vec![path.to_string_lossy().into_owned()])
+        .unwrap();
+    tick_until(&mut app, "never connected", |app| {
+        sql_status(app).starts_with("Connected")
+    });
+    let (ok, text) = sql_query(
+        &mut app,
+        json!({"sql": "SELECT id, name FROM items ORDER BY id", "max_rows": 2}),
+    );
+    assert!(ok, "{text}");
+    assert!(
+        text.starts_with("Database: shop.db\n\n| id | name |"),
+        "{text}"
+    );
+    assert!(
+        text.contains("| 2 | ink |") && !text.contains("paper"),
+        "{text}"
+    );
+    assert!(text.contains("2 rows shown; the result has more"), "{text}");
+
+    let (ok, text) = sql_query(&mut app, json!({"sql": "DELETE FROM items"}));
+    assert!(!ok);
+    assert_eq!(text, robotou_sql::REFUSED_WRITE);
+    let (ok, text) = sql_query(&mut app, json!({"sql": "PRAGMA table_info(items)"}));
+    assert!(ok && text.contains("| name |"), "{text}");
+
+    // `@sql` attaches the draft and the user's last result (the agent's did not replace it).
+    app.handle_paste("SELECT name FROM items WHERE id = 3");
+    app.execute("sql.execute", vec![]).unwrap();
+    tick_until(&mut app, "the user's query never finished", |app| {
+        sql_status(app).contains("rows shown")
+    });
+    let snapshot = app
+        .panes
+        .values()
+        .find_map(|p| p.sql_snapshot())
+        .expect("a snapshot");
+    assert_eq!(snapshot.database, "shop.db");
+    assert_eq!(snapshot.statement, "SELECT name FROM items WHERE id = 3");
+    assert_eq!(snapshot.rows, 1);
+    assert!(
+        snapshot.markdown.contains("| paper |"),
+        "{}",
+        snapshot.markdown
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

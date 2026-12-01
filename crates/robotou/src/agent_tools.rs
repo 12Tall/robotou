@@ -708,6 +708,10 @@ impl App {
                 }
                 _ => (false, "missing query".to_string()),
             },
+            "sql_query" => {
+                self.start_sql_query(chat_id, call_id, &input);
+                return;
+            }
             "read_page" => match str_arg(&input, "url").map(str::trim) {
                 Ok(url) if !url.is_empty() => {
                     self.start_read(chat_id, call_id, url.to_string());
@@ -718,6 +722,43 @@ impl App {
             other => (false, format!("unknown tool: {other}")),
         };
         self.answer_agent(chat_id, call_id, answer.0, answer.1);
+    }
+
+    /// `sql_query`: the SQL pane runs the statement read-only on its worker and answers when the
+    /// rows are in (from its tick). Without a SQL pane the answer is an error now.
+    fn start_sql_query(&mut self, chat_id: u64, call_id: String, input: &Value) {
+        let sql = str_arg(input, "sql").unwrap_or("").trim().to_string();
+        if sql.is_empty() {
+            self.answer_agent(chat_id, call_id, false, "missing sql".to_string());
+            return;
+        }
+        let request = serde_json::json!({
+            "chat_id": chat_id,
+            "call_id": call_id,
+            "sql": sql,
+            "max_rows": input.get("max_rows").and_then(Value::as_u64),
+        })
+        .to_string();
+        let pane = self
+            .panes
+            .iter()
+            .find(|(_, pane)| pane.kind() == robotou_core::PaneKind::Sql)
+            .map(|(id, _)| *id);
+        let mut ctx = Ctx::new();
+        let handled = pane.is_some_and(|id| {
+            self.panes
+                .get_mut(&id)
+                .is_some_and(|pane| pane.run_command("sql.agent_query", &[request], &mut ctx))
+        });
+        self.process_requests(ctx.take_requests());
+        if !handled {
+            self.answer_agent(
+                chat_id,
+                call_id,
+                false,
+                "there is no SQL tab; the user opens a database with /sql-connect <path>".into(),
+            );
+        }
     }
 
     /// `read_page`: fetches the page on a thread. The text is cut to the result limit; the page

@@ -1,0 +1,73 @@
+# Porting SQL features from draft PR #8
+
+Draft PR #8 ("Milestone 6: SQL tab") is a second, larger SQL implementation, written before the
+one on `main` (#9) and conflicting with it in 9 files. The decision (2026-12-01) was to keep
+`main`'s design and port #8's features into it one at a time, each with tests, rather than merge
+or replace.
+
+## Where #8's code is
+
+#8's last commit is tagged **`archive/pr8-sql`** (`97885ab`). The tag stays even if the PR is
+closed or its branch deleted.
+
+```sh
+git fetch origin tag archive/pr8-sql
+git show archive/pr8-sql:docs/milestones/m6-sql.md              # #8's own spec and notes
+git show archive/pr8-sql:crates/robotou-sql/src/sqlsplit.rs     # one file
+git diff main archive/pr8-sql -- crates/robotou-sql             # everything, against main
+```
+
+## How a feature plugs into main's design
+
+`main` keeps the SQL work in layers. A ported feature goes into the same layers:
+
+| Layer | File(s) on main | Holds |
+| --- | --- | --- |
+| Database | `crates/robotou-sql/src/database.rs` | What SQLite does: open, run, limits, guards. No UI. Tests on temp files (`crates/robotou-sql/src/tests.rs`). |
+| Export | `crates/robotou-sql/src/export.rs` | Results as text: Markdown now; CSV / JSON / INSERT go here. |
+| Worker | `crates/robotou-sql/src/worker.rs` | Everything slow, off the UI thread: one request at a time (`Query`), answered as an `Event`. A new kind of work is a new field or variant there and a `Worker` method. |
+| Pane | `crates/robotou/src/panes/sql.rs`, `sql/draw.rs` | The draft editor, results, commands (`commands()`, `/sql-…`), keys, drawing, session state (`save_state` / `from_state`). Tests in `sql/tests.rs`. |
+| Agent | `crates/robotou-agent/src/tools.rs`, `crates/robotou/src/agent_tools.rs`, `crates/robotou/src/mentions.rs` | Tools the model can call and `@` mentions. The SQL pane answers tools through `PaneEvent::AgentToolResult`. App tests in `crates/robotou/src/sql_tests.rs`. |
+
+Steps for a feature:
+
+1. Read its code in #8 (paths in the table below) and #8's notes in its `m6-sql.md`.
+2. Add the capability to the lowest layer that can hold it, with tests there.
+3. Expose it through the worker if it can take time; never run SQL on the UI thread.
+4. Wire the pane (command, key, drawing) or the agent, with tests.
+5. Keep `main`'s rules: read-only by default, writes only after the explicit writable-mode
+   confirmation, one statement per run, the row and byte caps, no `ATTACH`.
+6. Update this table and `docs/usage.md`.
+
+## Features of #8 and their status
+
+| Feature | In #8 | Fits on main | Status |
+| --- | --- | --- | --- |
+| Agent `sql_query` (read-only) and `@sql` | `pane/agent_sql.rs`, `robotou/src/agent_tools.rs`, `mentions.rs` | Database (`execute_read_only`), worker, pane, agent | **Ported** (see below) |
+| Copy/export results: CSV, JSON, Markdown, SQL INSERTs | `export.rs` | Export, pane menu | Markdown only (for the agent) |
+| Statement splitter; run the statement under the cursor / run all | `sqlsplit.rs`, `pane/console.rs` | Database (splitter), pane | Not yet |
+| Query history per connection, searchable | `pane/history.rs` | Pane, data dir | Not yet |
+| SQL log strip (every statement run, with time and rows) | `pane/views.rs`, `pane/draw.rs` | Pane | Not yet |
+| Structure view (columns, indexes, foreign keys, checks, CREATE) | `schema.rs`, `pane/structure.rs` | Database (schema), pane | Not yet; main has `/sql-columns` |
+| Data view: filter bar, sort by header, paging | `pane/dataview.rs`, worker paging | Worker (paging), pane | Not yet |
+| Editable grid with save preview (UPDATE/DELETE/INSERT in a savepoint) | `edits.rs`, `pane/grid.rs`, `pane/save.rs` | Database (edits, savepoint), worker, pane | Not yet; needs writable mode and transactions |
+| Explicit transactions with a commit/rollback toolbar | `db.rs`, worker | Worker, pane | Not yet |
+| Autocomplete (tables, columns, aliases, keywords) | `pane/complete.rs` | Pane (schema cache) | Not yet |
+| SQL syntax highlighting in the draft | `pane/highlight.rs` | Editor's highlighter (tree-sitter has no SQL grammar here) | Not yet |
+| Error underline at the failing name | `pane/errors.rs` | Pane | Not yet |
+| Schema tree with connections | `pane/tree.rs`, `connections.rs` | Pane | Not yet; main has `/sql-tables` |
+| Saved connections (`connections.toml`) and a demo database | `connections.rs`, `demo.rs` | Pane, config | Not yet |
+| `Db` trait for other engines (PostgreSQL, …) | `db.rs` | Database | Not planned; main is SQLite only by design |
+
+### Ported: `sql_query` and `@sql`
+
+- `Database::execute_read_only` runs one statement only if SQLite calls it read-only
+  (`sqlite3_stmt_readonly`), it is not transaction control (`BEGIN`, `COMMIT`, `SAVEPOINT`, …,
+  which SQLite calls read-only but which would leave the user's connection in a transaction), and
+  a `PRAGMA` is an introspection one (from #8's list). This holds on a writable connection too.
+- The SQL pane runs it on its worker without touching the user's draft or results, and answers
+  "busy" while the user's query runs (one query at a time, as #8 did) or "no database is open".
+- Results go to the agent as a Markdown table (`export::markdown`), 50 rows by default and 500 at
+  most, saying how many were left out.
+- `@sql` attaches the database name, the draft (or its selection) and the first 50 rows of the
+  user's last result.

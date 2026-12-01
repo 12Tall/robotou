@@ -310,3 +310,92 @@ fn busy_error_is_bounded_and_connection_remains_usable() {
     run(&a, "ROLLBACK").unwrap();
     run(&b, "INSERT INTO t VALUES (1)").unwrap();
 }
+
+fn read_only(db: &Database, sql: &str, rows: usize) -> anyhow::Result<QueryResult> {
+    db.execute_read_only(sql, rows, Arc::new(AtomicBool::new(false)))
+}
+
+#[test]
+fn read_only_execution_refuses_anything_that_could_change_the_database() {
+    let fixture = Fixture::new();
+    fixture.create();
+    // Even on a writable connection.
+    let db = fixture.db(OpenMode::ReadWrite);
+    run(&db, "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT)").unwrap();
+    run(&db, "INSERT INTO t(name) VALUES ('a'), ('b|c'), (NULL)").unwrap();
+    for sql in [
+        "INSERT INTO t(name) VALUES ('x')",
+        "UPDATE t SET name = 'x'",
+        "DELETE FROM t",
+        "DROP TABLE t",
+        "CREATE TABLE u(x)",
+        "PRAGMA foreign_keys = ON",
+        "PRAGMA writable_schema",
+        "BEGIN",
+        "-- comment first\n  /* and another */ begin immediate",
+        "COMMIT",
+        "SAVEPOINT s",
+    ] {
+        let err = read_only(&db, sql, 50).unwrap_err().to_string();
+        assert_eq!(err, REFUSED_WRITE, "{sql}");
+    }
+    // The connection's authorizer refuses this one even earlier.
+    assert!(read_only(&db, "/* x */ PRAGMA query_only = 0", 50).is_err());
+    assert_eq!(
+        run(&db, "SELECT count(*) FROM t").unwrap().rows[0][0],
+        Cell::Integer(3)
+    );
+    // Reads, including introspection pragmas, run; rows are capped.
+    let result = read_only(&db, "SELECT id, name FROM t ORDER BY id", 2).unwrap();
+    assert_eq!(result.rows.len(), 2);
+    assert!(result.truncated);
+    assert!(read_only(&db, "PRAGMA table_info(t)", 50).is_ok());
+    assert!(read_only(&db, "pragma main.index_list('t')", 50).is_ok());
+    assert!(read_only(&db, "WITH x AS (SELECT 1) SELECT * FROM x", 50).is_ok());
+    // One statement only, as for the user.
+    assert!(read_only(&db, "SELECT 1; SELECT 2", 50).is_err());
+}
+
+#[test]
+fn a_result_becomes_a_markdown_table() {
+    let fixture = Fixture::new();
+    fixture.create();
+    let db = fixture.db(OpenMode::ReadWrite);
+    run(&db, "CREATE TABLE t(id INTEGER, name TEXT, data BLOB)").unwrap();
+    run(
+        &db,
+        "INSERT INTO t VALUES (1, 'a|b', x'0102'), (2, NULL, NULL), (3, 'two\nlines', NULL)",
+    )
+    .unwrap();
+    let result = run(&db, "SELECT * FROM t ORDER BY id").unwrap();
+    assert_eq!(
+        export::markdown(&result, 2),
+        "| id | name | data |\n| --- | --- | --- |\n| 1 | a\\|b | <blob 2 bytes> |\n\
+         | 2 | NULL | NULL |\n\n2 rows shown; 1 more not shown\n"
+    );
+    assert!(export::markdown(&result, 10).ends_with("| 3 | two lines | NULL |\n\n3 rows\n"));
+    let changed = run(&db, "UPDATE t SET id = id + 1").unwrap();
+    assert_eq!(export::markdown(&changed, 10), "3 rows changed");
+}
+
+#[test]
+fn the_worker_runs_read_only_requests() {
+    let fixture = Fixture::new();
+    fixture.create();
+    let mut worker = Worker::open(fixture.path(), OpenMode::ReadWrite).unwrap();
+    assert!(matches!(event(&mut worker), Event::Opened(Ok(()))));
+    worker
+        .execute_read_only("CREATE TABLE t(x)".into(), 10)
+        .unwrap();
+    match event(&mut worker) {
+        Event::Finished(Err(err)) => assert_eq!(err, REFUSED_WRITE),
+        other => panic!("{other:?}"),
+    }
+    worker
+        .execute_read_only("SELECT 1 AS one".into(), 10)
+        .unwrap();
+    match event(&mut worker) {
+        Event::Finished(Ok(result)) => assert_eq!(result.columns, ["one"]),
+        other => panic!("{other:?}"),
+    }
+}

@@ -2,7 +2,7 @@
 //! that run on the dock whether or not it has focus.
 
 use anyhow::bail;
-use robotou_core::{Ctx, LspPos, PageSnapshot, PaneEvent, Severity};
+use robotou_core::{Ctx, LspPos, PageSnapshot, PaneEvent, Severity, SqlSnapshot};
 
 use crate::app::{App, DockKind, Focus};
 use crate::mentions::{self, Sources};
@@ -54,6 +54,10 @@ impl Sources for AppSources<'_> {
 
     fn page(&self) -> Option<PageSnapshot> {
         self.app.panes.values().find_map(|pane| pane.page())
+    }
+
+    fn sql(&self) -> Option<SqlSnapshot> {
+        self.app.panes.values().find_map(|pane| pane.sql_snapshot())
     }
 }
 

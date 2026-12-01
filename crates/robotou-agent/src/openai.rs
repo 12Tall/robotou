@@ -481,7 +481,7 @@ data: [DONE]
         assert!(body.get("reasoning_effort").is_none());
 
         let tools = body["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 12);
+        assert_eq!(tools.len(), 13);
         assert_eq!(tools[0]["type"], "function");
         assert_eq!(tools[0]["function"]["name"], "read_file");
         assert!(tools[0]["function"]["parameters"].is_object());

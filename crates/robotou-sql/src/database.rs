@@ -18,6 +18,70 @@ pub const MAX_ROWS: usize = 1_000;
 pub const MAX_CELL_BYTES: usize = 4_096;
 pub const MAX_RESULT_BYTES: usize = 4 * 1024 * 1024;
 
+/// The answer to a statement [`Database::execute_read_only`] refuses.
+pub const REFUSED_WRITE: &str =
+    "sql_query only runs read-only statements; ask the user to run writes";
+
+/// Pragmas a read-only caller (the agent) may run: introspection only. Other pragmas can change
+/// the connection (`foreign_keys`, `writable_schema`, …) without writing to the file, so SQLite
+/// still calls them read-only. (Ported from draft PR #8, `archive/pr8-sql`.)
+const INTROSPECTION_PRAGMAS: &[&str] = &[
+    "table_info",
+    "table_xinfo",
+    "table_list",
+    "index_list",
+    "index_info",
+    "index_xinfo",
+    "foreign_key_list",
+    "database_list",
+    "collation_list",
+    "function_list",
+    "compile_options",
+];
+
+/// `sql` without the whitespace and comments (`-- …` and `/* … */`) it starts with.
+fn skip_leading_comments(mut sql: &str) -> &str {
+    loop {
+        sql = sql.trim_start();
+        if let Some(rest) = sql.strip_prefix("--") {
+            sql = rest.split_once('\n').map_or("", |(_, after)| after);
+        } else if let Some(rest) = sql.strip_prefix("/*") {
+            sql = rest.split_once("*/").map_or("", |(_, after)| after);
+        } else {
+            return sql;
+        }
+    }
+}
+
+/// True unless `sql` changes the connection without writing, which SQLite still calls
+/// read-only: transaction control (`BEGIN`, `COMMIT`, `SAVEPOINT`, …), which would leave the
+/// user's connection in a transaction, and a `PRAGMA` outside [`INTROSPECTION_PRAGMAS`].
+fn introspection_only(sql: &str) -> bool {
+    let rest = skip_leading_comments(sql);
+    let first: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphabetic())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if matches!(
+        first.as_str(),
+        "begin" | "commit" | "end" | "rollback" | "savepoint" | "release"
+    ) {
+        return false;
+    }
+    if first != "pragma" {
+        return true;
+    }
+    let name: String = rest[6..]
+        .trim_start()
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.')
+        .collect();
+    // `main.table_info` names a schema first.
+    let name = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    INTROSPECTION_PRAGMAS.contains(&name.as_str())
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum OpenMode {
     #[default]
@@ -140,18 +204,47 @@ impl Database {
     /// SQLite's parser rejects trailing statements before stepping the first statement.
     /// Cancellation is best effort, not an undo operation: completed writes can persist.
     pub fn execute(&self, sql: &str, cancelled: Arc<AtomicBool>) -> Result<QueryResult> {
+        self.run(sql, cancelled, MAX_ROWS, false)
+    }
+
+    /// Runs one statement only if it cannot change anything: SQLite must call it read-only
+    /// (`sqlite3_stmt_readonly`) and a `PRAGMA` must be an introspection one. Keeps at most
+    /// `max_rows` rows (and [`MAX_ROWS`] at most). For callers that must never write, such as the
+    /// agent, whatever mode the connection is in.
+    pub fn execute_read_only(
+        &self,
+        sql: &str,
+        max_rows: usize,
+        cancelled: Arc<AtomicBool>,
+    ) -> Result<QueryResult> {
+        self.run(sql, cancelled, max_rows.clamp(1, MAX_ROWS), true)
+    }
+
+    fn run(
+        &self,
+        sql: &str,
+        cancelled: Arc<AtomicBool>,
+        limit: usize,
+        read_only: bool,
+    ) -> Result<QueryResult> {
         if cancelled.load(Ordering::Relaxed) {
             bail!("query cancelled");
         }
         let token = cancelled.clone();
         self.connection
             .progress_handler(1_000, Some(move || token.load(Ordering::Relaxed)))?;
-        let result = self.execute_inner(sql, &cancelled);
+        let result = self.execute_inner(sql, &cancelled, limit, read_only);
         self.connection.progress_handler(0, None::<fn() -> bool>)?;
         result
     }
 
-    fn execute_inner(&self, sql: &str, cancelled: &AtomicBool) -> Result<QueryResult> {
+    fn execute_inner(
+        &self,
+        sql: &str,
+        cancelled: &AtomicBool,
+        limit: usize,
+        read_only: bool,
+    ) -> Result<QueryResult> {
         let start = Instant::now();
         if sql.contains('\0') {
             bail!("SQL contains a NUL byte");
@@ -168,6 +261,9 @@ impl Database {
             bail!("query parameters are not supported yet");
         }
         let readonly = statement.readonly();
+        if read_only && (!readonly || !introspection_only(sql)) {
+            bail!(REFUSED_WRITE);
+        }
         let columns: Vec<String> = statement
             .column_names()
             .into_iter()
@@ -183,7 +279,7 @@ impl Database {
             if cancelled.load(Ordering::Relaxed) {
                 bail!("query cancelled");
             }
-            if rows.len() >= MAX_ROWS || truncated {
+            if rows.len() >= limit || truncated {
                 truncated = true;
                 if readonly {
                     break;
