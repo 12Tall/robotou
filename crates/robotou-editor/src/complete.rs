@@ -81,53 +81,6 @@ impl Default for Triggers {
     }
 }
 
-/// Text to insert with snippet syntax removed: `$0` and `$1` go, `${1:name}` leaves `name`.
-pub fn strip_snippet(text: &str) -> String {
-    if !text.contains('$') {
-        return text.to_string();
-    }
-    let chars: Vec<char> = text.chars().collect();
-    let mut out = String::new();
-    let mut i = 0;
-    while i < chars.len() {
-        match chars[i] {
-            '\\' if chars
-                .get(i + 1)
-                .is_some_and(|c| matches!(c, '$' | '}' | '\\')) =>
-            {
-                out.push(chars[i + 1]);
-                i += 2;
-            }
-            '$' if chars.get(i + 1) == Some(&'{') => {
-                match chars[i + 2..].iter().position(|c| *c == '}') {
-                    Some(close) => {
-                        let inner: String = chars[i + 2..i + 2 + close].iter().collect();
-                        if let Some((_, placeholder)) = inner.split_once(':') {
-                            out.push_str(placeholder);
-                        }
-                        i += close + 3;
-                    }
-                    None => {
-                        out.extend(&chars[i..]);
-                        break;
-                    }
-                }
-            }
-            '$' => {
-                i += 1;
-                while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
-                    i += 1;
-                }
-            }
-            c => {
-                out.push(c);
-                i += 1;
-            }
-        }
-    }
-    out
-}
-
 /// The range of an accepted completion: the server's range, with its end moved to the cursor
 /// when the user typed more on that line since the request.
 fn accept_range(range: LspRange, cursor: LspPos) -> LspRange {
@@ -647,15 +600,23 @@ impl EditorPane {
             return;
         };
         let cursor = lsp_of(buf.cursor);
+        // Only a snippet is parsed: plain text (a `$var` included) goes in as sent.
+        let snippet = item
+            .snippet
+            .then(|| crate::snippet::parse(&item.insert.text));
+        let text = match &snippet {
+            Some(snippet) => snippet.text.clone(),
+            None => item.insert.text.clone(),
+        };
         let mut edits = vec![TextEditC {
             range: accept_range(item.insert.range, cursor),
-            text: strip_snippet(&item.insert.text),
+            text,
         }];
-        edits.extend(item.extra_edits.iter().map(|edit| TextEditC {
-            range: edit.range,
-            text: strip_snippet(&edit.text),
-        }));
+        edits.extend(item.extra_edits.iter().cloned());
         buf.apply_edits(&edits);
+        if let Some(snippet) = snippet {
+            self.start_snippet(&snippet);
+        }
     }
 
     fn actions_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
@@ -811,6 +772,7 @@ mod tests {
                 text: label.into(),
             },
             extra_edits: Vec::new(),
+            snippet: false,
         }
     }
 
@@ -833,15 +795,6 @@ mod tests {
         assert_eq!(found.first(), Some(&0), "print ranks first");
         assert!(!found.contains(&2), "append does not match pr");
         assert!(rank(&items, "zz").is_empty());
-    }
-
-    #[test]
-    fn snippet_syntax_is_stripped() {
-        assert_eq!(strip_snippet("print($0)"), "print()");
-        assert_eq!(strip_snippet("f(${1:arg}, $2)"), "f(arg, )");
-        assert_eq!(strip_snippet("a\\$b"), "a$b");
-        assert_eq!(strip_snippet("plain"), "plain");
-        assert_eq!(strip_snippet("${broken"), "${broken");
     }
 
     #[test]
@@ -977,7 +930,111 @@ mod tests {
                 text: "make_value".into(),
             },
             extra_edits: Vec::new(),
+            snippet: false,
         }
+    }
+
+    /// A pane on `ma` with the completion list open on `item`.
+    fn list_with(name: &str, item: CompletionItem) -> EditorPane {
+        let path = scratch(name, "ma\n");
+        let mut pane = pane_with(&path);
+        pane.tick_ctx(&mut Ctx::new());
+        press(&mut pane, KeyCode::End, KeyModifiers::NONE);
+        let reply = PaneEvent::Lsp(std::sync::Arc::new(LspReply::Completion {
+            path,
+            version: 0,
+            items: vec![item],
+        }));
+        pane.handle_event(&reply, &mut Ctx::new());
+        assert!(pane.wants_esc(), "the list is open");
+        pane
+    }
+
+    fn snippet_item(text: &str) -> CompletionItem {
+        CompletionItem {
+            snippet: true,
+            insert: TextEditC {
+                range: LspRange::new(LspPos::new(0, 0), LspPos::new(0, 2)),
+                text: text.into(),
+            },
+            ..make_value()
+        }
+    }
+
+    fn line_and_selection(pane: &EditorPane) -> (String, Option<String>) {
+        let buf = pane.active_buffer().unwrap();
+        (buf.line_text(0), buf.selected_text())
+    }
+
+    #[test]
+    fn a_snippet_fills_in_field_by_field_with_tab() {
+        let mut pane = list_with(
+            "snip.rs",
+            snippet_item("make_pair(${1:left}, ${2:right})$0"),
+        );
+        press(&mut pane, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            line_and_selection(&pane),
+            ("make_pair(left, right)".into(), Some("left".into()))
+        );
+        press(&mut pane, KeyCode::Char('a'), KeyModifiers::NONE);
+        press(&mut pane, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(
+            line_and_selection(&pane),
+            ("make_pair(a, right)".into(), Some("right".into())),
+            "the next field moved with the edit"
+        );
+        // Shift+Tab goes back, Tab forward again.
+        press(&mut pane, KeyCode::BackTab, KeyModifiers::SHIFT);
+        assert_eq!(line_and_selection(&pane).1, Some("a".into()));
+        press(&mut pane, KeyCode::Tab, KeyModifiers::NONE);
+        for c in "bb".chars() {
+            press(&mut pane, KeyCode::Char(c), KeyModifiers::NONE);
+        }
+        // The last Tab goes to `$0` and ends the snippet; Tab is then Tab again.
+        press(&mut pane, KeyCode::Tab, KeyModifiers::NONE);
+        let buf = pane.active_buffer().unwrap();
+        assert_eq!(buf.line_text(0), "make_pair(a, bb)");
+        assert_eq!(buf.cursor, (0, 16));
+        press(&mut pane, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(
+            pane.active_buffer().unwrap().line_text(0),
+            "make_pair(a, bb)    "
+        );
+    }
+
+    #[test]
+    fn leaving_the_field_or_esc_ends_the_snippet() {
+        let mut pane = list_with("leave.rs", snippet_item("f(${1:x}, ${2:y})"));
+        press(&mut pane, KeyCode::Enter, KeyModifiers::NONE);
+        press(&mut pane, KeyCode::Home, KeyModifiers::NONE);
+        press(&mut pane, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(
+            pane.active_buffer().unwrap().line_text(0),
+            "    f(x, y)",
+            "Tab indents once the cursor left the field"
+        );
+
+        let mut pane = list_with("esc.rs", snippet_item("f(${1:x}, ${2:y})"));
+        press(&mut pane, KeyCode::Enter, KeyModifiers::NONE);
+        press(&mut pane, KeyCode::Esc, KeyModifiers::NONE);
+        assert_eq!(line_and_selection(&pane), ("f(x, y)".into(), None));
+        press(&mut pane, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(pane.active_buffer().unwrap().line_text(0), "f(x    , y)");
+    }
+
+    #[test]
+    fn plain_text_with_dollars_goes_in_as_sent() {
+        let item = CompletionItem {
+            insert: TextEditC {
+                range: LspRange::new(LspPos::new(0, 0), LspPos::new(0, 2)),
+                text: "$HOME ${x}".into(),
+            },
+            ..make_value()
+        };
+        let mut pane = list_with("plain.rs", item);
+        press(&mut pane, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(line_and_selection(&pane), ("$HOME ${x}".into(), None));
     }
 
     #[test]

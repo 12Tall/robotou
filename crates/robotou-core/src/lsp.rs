@@ -229,8 +229,12 @@ pub struct CompletionItem {
     pub detail: String,
     /// What to insert and where.
     pub insert: TextEditC,
-    /// Further edits applied with the insertion (e.g. an import), in the same undo step.
+    /// Further edits applied with the insertion (e.g. an import), in the same undo step. Plain
+    /// text, never snippets.
     pub extra_edits: Vec<TextEditC>,
+    /// `insert.text` is in the snippet syntax (`${1:name}`, `$0`, …), not plain text.
+    #[serde(default)]
+    pub snippet: bool,
 }
 
 /// One parameter of a signature.

@@ -236,7 +236,10 @@ Use `[lsp.<language>] command = [...]` to override a command, or `enabled = fals
 `/lsp` shows server status; `/lsp restart` restarts the server for the current file.
 Ctrl+Space completes, Ctrl+Q shows documentation, Ctrl+B jumps to a definition,
 Alt+F7 finds usages, Shift+F6 renames, and `/format` formats.
-Ctrl+click opens URLs, not definitions. Completion snippets currently become plain text.
+Ctrl+click opens URLs, not definitions. A completion that is a snippet (for example
+`answer(${1:x})`) inserts its text with the first field selected: type over it, Tab goes to the
+next field and Shift+Tab back, and the last Tab (or Esc, or moving out of the field) ends it.
+Completion and parameter help pop up on the characters each server declares (`.`, `(`, …).
 
 ## Debugging
 

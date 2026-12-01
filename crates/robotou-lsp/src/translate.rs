@@ -56,7 +56,7 @@ pub fn initialize_params(root: &Path) -> Value {
                     "dynamicRegistration": false,
                     "contextSupport": true,
                     "completionItem": {
-                        "snippetSupport": false,
+                        "snippetSupport": true,
                         "documentationFormat": ["markdown", "plaintext"],
                         "deprecatedSupport": true,
                         "insertReplaceSupport": true,
@@ -543,6 +543,7 @@ fn completion_item(
         detail: item.detail.clone().unwrap_or_default(),
         insert,
         extra_edits,
+        snippet: item.insert_text_format == Some(lsp_types::InsertTextFormat::SNIPPET),
     }
 }
 
