@@ -29,37 +29,58 @@ fn display_cell(cell: &Cell) -> String {
 
 impl SqlPane {
     pub(super) fn draw(&mut self, area: Rect, buf: &mut Buffer, focused: bool) {
-        let mode = if self.mode == OpenMode::ReadOnly {
+        let mode = if self.conns[self.active].mode == OpenMode::ReadOnly {
             "READ ONLY"
         } else {
             "WRITABLE!"
         };
-        let state = if self.opening {
+        let state = if self.conns[self.active].opening {
             "opening"
-        } else if self.connected {
+        } else if self.conns[self.active].connected {
             "connected"
         } else {
             "disconnected"
         };
-        let path = self
+        let path = self.conns[self.active]
             .path
             .as_ref()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "no database".into());
-        let header = Style::default().fg(if self.mode == OpenMode::ReadOnly {
+        let header = Style::default().fg(if self.conns[self.active].mode == OpenMode::ReadOnly {
             Color::Cyan
         } else {
             Color::Yellow
         });
-        let transaction = if self.tx_open {
+        let transaction = if self.conns[self.active].tx_open {
             format!(
                 " | ● TRANSACTION, {} (Esc o commit, n roll back)",
-                super::changes(self.tx_changes)
+                super::changes(self.conns[self.active].tx_changes)
             )
         } else {
             String::new()
         };
-        Paragraph::new(format!("SQL [{mode}] {state}{transaction} | {path}"))
+        // With several databases: which one this is, and how many others hold a transaction.
+        let which = if self.conns.len() > 1 {
+            let others = self
+                .conns
+                .iter()
+                .enumerate()
+                .filter(|(i, c)| *i != self.active && c.tx_open)
+                .count();
+            format!(
+                " {}/{}{}",
+                self.active + 1,
+                self.conns.len(),
+                if others > 0 {
+                    format!(" (+{others} open transaction)")
+                } else {
+                    String::new()
+                }
+            )
+        } else {
+            String::new()
+        };
+        Paragraph::new(format!("SQL{which} [{mode}] {state}{transaction} | {path}"))
             .style(header)
             .render(
                 Rect::new(area.x, area.y, area.width, area.height.min(1)),

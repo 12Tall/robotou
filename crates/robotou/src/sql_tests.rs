@@ -54,7 +54,16 @@ fn old_sql_placeholders_upgrade_without_touching_disk() {
         .unwrap();
     assert!(sql.status().unwrap().contains("disconnected"));
     assert_eq!(sql.save_state()["draft"], "DROP TABLE important;");
-    assert_eq!(sql.save_state().as_object().unwrap().len(), 2);
+    // Only paths and the draft: never results, modes or live handles.
+    let mut keys: Vec<_> = sql
+        .save_state()
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    keys.sort();
+    assert_eq!(keys, ["active", "connections", "draft", "path"]);
 }
 
 #[test]

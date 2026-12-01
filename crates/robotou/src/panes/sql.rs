@@ -78,13 +78,41 @@ struct Save {
     failed: Option<String>,
 }
 
-pub struct SqlPane {
-    editor: EditorPane,
+/// One database of the pane: its file, its worker (the open connection) and what is known of
+/// it. The pane runs statements on the active one; the others stay open as they are, with any
+/// transaction they hold.
+#[derive(Default)]
+struct Conn {
     path: Option<PathBuf>,
     worker: Option<Worker>,
     opening: bool,
     connected: bool,
     mode: OpenMode,
+    /// A transaction is open on the connection (as of the last statement), and the rows its
+    /// statements changed so far.
+    tx_open: bool,
+    tx_changes: u64,
+    /// Its tables and columns, from the worker's [`Event::Schema`].
+    schema: Schema,
+}
+
+impl Conn {
+    /// The file name, for the header, the tree and `/sql-use`.
+    fn name(&self) -> String {
+        self.path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "no database".into())
+    }
+}
+
+pub struct SqlPane {
+    editor: EditorPane,
+    /// The databases, in the order they were opened; never empty. `active` is the one the
+    /// draft, the results and the commands work on.
+    conns: Vec<Conn>,
+    active: usize,
     confirm_write: bool,
     result: Option<QueryResult>,
     result_kind: ResultKind,
@@ -120,10 +148,6 @@ pub struct SqlPane {
     log_open: bool,
     /// The data view: kept while other results show, so `/sql-filter` and paging resume it.
     data: Option<DataView>,
-    /// A transaction is open on the connection (as of the last statement), and the rows its
-    /// statements changed so far.
-    tx_open: bool,
-    tx_changes: u64,
     /// `/sql-begin`, `/sql-commit` or `/sql-rollback` is on the worker: its result does not
     /// replace the shown one.
     tx_command: Option<TxCommand>,
@@ -137,8 +161,8 @@ pub struct SqlPane {
     save: Option<Save>,
     /// Said before the data view's next status line ("Saved 3 changes"), once.
     data_note: Option<String>,
-    /// Tables and columns for autocomplete, shared with the draft's completer; the worker
-    /// reads them after opening and after schema changes ([`Event::Schema`]).
+    /// The active connection's tables and columns, shared with the draft's completer (a copy
+    /// of its [`Conn::schema`]).
     schema: Rc<RefCell<Schema>>,
 }
 
@@ -161,7 +185,35 @@ impl TxCommand {
 
 impl SqlPane {
     pub fn from_state(state: &Value) -> Self {
-        let path = state.get("path").and_then(Value::as_str).map(PathBuf::from);
+        // `connections` lists every database; older sessions saved one `path`.
+        let mut paths: Vec<PathBuf> = state
+            .get("connections")
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .filter_map(Value::as_str)
+                    .map(PathBuf::from)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if paths.is_empty() {
+            paths.extend(state.get("path").and_then(Value::as_str).map(PathBuf::from));
+        }
+        let restored = !paths.is_empty();
+        let mut conns: Vec<Conn> = paths
+            .into_iter()
+            .map(|path| Conn {
+                path: Some(path),
+                ..Conn::default()
+            })
+            .collect();
+        if conns.is_empty() {
+            conns.push(Conn::default());
+        }
+        let active = state
+            .get("active")
+            .and_then(Value::as_u64)
+            .map_or(0, |i| (i as usize).min(conns.len() - 1));
         let schema = Rc::new(RefCell::new(Schema::default()));
         let editor = draft_editor(
             state.get("draft").and_then(Value::as_str).unwrap_or(""),
@@ -169,17 +221,14 @@ impl SqlPane {
         );
         Self {
             editor,
-            message: if path.is_some() {
+            message: if restored {
                 "Restored draft; disconnected. /sql-connect to open read-only."
             } else {
                 "Use /sql-connect <path> or /sql-create <new-path>."
             }
             .into(),
-            path,
-            worker: None,
-            opening: false,
-            connected: false,
-            mode: OpenMode::ReadOnly,
+            conns,
+            active,
             confirm_write: false,
             result: None,
             result_kind: ResultKind::Query,
@@ -206,8 +255,6 @@ impl SqlPane {
             log: VecDeque::new(),
             log_open: false,
             data: None,
-            tx_open: false,
-            tx_changes: 0,
             tx_command: None,
             edits: None,
             not_editable: None,
@@ -225,21 +272,24 @@ impl SqlPane {
         if self.busy() || self.confirm_write {
             bail!("wait for the operation to finish first");
         }
-        if !self.connected {
+        if !self.conns[self.active].connected {
             bail!("connect a database first");
         }
         match command {
-            TxCommand::Begin if self.tx_open => bail!("a transaction is already open"),
-            TxCommand::Begin if self.mode == OpenMode::ReadOnly => {
+            TxCommand::Begin if self.conns[self.active].tx_open => {
+                bail!("a transaction is already open")
+            }
+            TxCommand::Begin if self.conns[self.active].mode == OpenMode::ReadOnly => {
                 bail!("the database is read-only; /sql-writable allows writes")
             }
-            TxCommand::Commit | TxCommand::Rollback if !self.tx_open => {
+            TxCommand::Commit | TxCommand::Rollback if !self.conns[self.active].tx_open => {
                 bail!("no transaction is open")
             }
             _ => {}
         }
         let sql = command.sql();
-        self.worker
+        self.conns[self.active]
+            .worker
             .as_mut()
             .context("connect a database first")?
             .execute(sql.into())?;
@@ -251,10 +301,10 @@ impl SqlPane {
 
     /// Refuses to drop the connection while a transaction is open: that would roll it back.
     fn check_no_transaction(&self) -> Result<()> {
-        if self.tx_open {
+        if self.conns[self.active].tx_open {
             bail!(
                 "a transaction is open ({}); /sql-commit or /sql-rollback first",
-                changes(self.tx_changes)
+                changes(self.conns[self.active].tx_changes)
             );
         }
         Ok(())
@@ -262,16 +312,19 @@ impl SqlPane {
 
     /// Notes whether a transaction is open after a statement, counting the rows it changed.
     fn track_transaction(&mut self, result: &std::result::Result<QueryResult, String>) {
-        let open = self.worker.as_ref().is_some_and(Worker::in_transaction);
-        if !open || !self.tx_open {
-            self.tx_changes = 0;
+        let open = self.conns[self.active]
+            .worker
+            .as_ref()
+            .is_some_and(Worker::in_transaction);
+        if !open || !self.conns[self.active].tx_open {
+            self.conns[self.active].tx_changes = 0;
         }
         if open {
             if let Ok(result) = result {
-                self.tx_changes += result.affected_rows;
+                self.conns[self.active].tx_changes += result.affected_rows;
             }
         }
-        self.tx_open = open;
+        self.conns[self.active].tx_open = open;
     }
 
     /// `/sql-data <table>`: asks how the table's rows are found again (for editing), then
@@ -285,7 +338,8 @@ impl SqlPane {
         }
         self.check_no_edits()?;
         let sql = edits::key_query(table);
-        self.worker
+        self.conns[self.active]
+            .worker
             .as_mut()
             .context("connect a database first")?
             .execute_read_only(sql.clone(), robotou_sql::MAX_ROWS)?;
@@ -349,7 +403,7 @@ impl SqlPane {
         if self.busy() {
             bail!("wait for the operation to finish first");
         }
-        if self.mode == OpenMode::ReadOnly {
+        if self.conns[self.active].mode == OpenMode::ReadOnly {
             bail!("editing needs writable mode: /sql-writable");
         }
         let edits = self.edits.as_ref().context("open the table again")?;
@@ -436,7 +490,7 @@ impl SqlPane {
         if self.busy() || self.confirm_write {
             bail!("wait for the operation to finish first");
         }
-        if self.mode == OpenMode::ReadOnly {
+        if self.conns[self.active].mode == OpenMode::ReadOnly {
             bail!("saving needs writable mode: /sql-writable");
         }
         self.confirm_save = Some(edits.statements());
@@ -472,7 +526,7 @@ impl SqlPane {
             self.save_ended();
             return;
         };
-        let started = self
+        let started = self.conns[self.active]
             .worker
             .as_mut()
             .map(|worker| worker.execute(sql.clone()))
@@ -546,7 +600,7 @@ impl SqlPane {
             "Saved {} change{}{}",
             save.changes,
             if save.changes == 1 { "" } else { "s" },
-            if self.tx_open {
+            if self.conns[self.active].tx_open {
                 " in the open transaction; /sql-commit writes them"
             } else {
                 ""
@@ -578,7 +632,7 @@ impl SqlPane {
             view.describe(rows)
         ));
         match (&self.edits, &self.not_editable) {
-            (Some(edits), _) if self.mode == OpenMode::ReadWrite => {
+            (Some(edits), _) if self.conns[self.active].mode == OpenMode::ReadWrite => {
                 message.push_str(" · Enter: edit first column · Del: delete row");
                 if !edits.is_empty() {
                     message.push_str(&format!(
@@ -601,7 +655,8 @@ impl SqlPane {
         }
         self.cell_edit = None;
         let sql = view.query();
-        self.worker
+        self.conns[self.active]
+            .worker
             .as_mut()
             .context("connect a database first")?
             .execute_read_only(sql.clone(), PAGE_SIZE + 1)?;
@@ -661,7 +716,8 @@ impl SqlPane {
     /// Keeps a statement the user sent in the open database's history. Failing to write the
     /// history file never stops the query.
     fn remember(&self, sql: &str) {
-        let (Some(file), Some(database)) = (&self.history_file, &self.path) else {
+        let (Some(file), Some(database)) = (&self.history_file, &self.conns[self.active].path)
+        else {
             return;
         };
         let saved = History::load(file).and_then(|mut history| {
@@ -678,7 +734,7 @@ impl SqlPane {
         if self.busy() || self.confirm_write {
             bail!("wait for the operation to finish first");
         }
-        let database = self
+        let database = self.conns[self.active]
             .path
             .as_ref()
             .context("connect a database first; history is kept per database")?;
@@ -902,7 +958,7 @@ impl SqlPane {
             .as_u64()
             .map_or(AGENT_ROWS, |n| (n as usize).clamp(1, AGENT_MAX_ROWS));
         let sql = request["sql"].as_str().unwrap_or_default().to_string();
-        let refusal = if !self.connected {
+        let refusal = if !self.conns[self.active].connected {
             Some("no database is open in the sql tab; the user opens one with /sql-connect <path>")
         } else if self.busy() || self.confirm_write {
             Some("the sql tab is busy with the user's query; try again when it finishes")
@@ -913,7 +969,7 @@ impl SqlPane {
             answer(ctx, chat_id, call_id, false, why.to_string());
             return;
         }
-        let started = self
+        let started = self.conns[self.active]
             .worker
             .as_mut()
             .map(|worker| worker.execute_read_only(sql.clone(), max_rows));
@@ -933,7 +989,8 @@ impl SqlPane {
     }
 
     fn database_name(&self) -> String {
-        self.path
+        self.conns[self.active]
+            .path
             .as_ref()
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().into_owned())
@@ -941,10 +998,13 @@ impl SqlPane {
     }
 
     fn busy(&self) -> bool {
-        self.opening
+        self.conns[self.active].opening
             || !self.batch.is_empty()
             || self.save.is_some()
-            || self.worker.as_ref().is_some_and(Worker::is_busy)
+            || self.conns[self.active]
+                .worker
+                .as_ref()
+                .is_some_and(Worker::is_busy)
     }
 
     fn connect(&mut self, path: PathBuf, mode: OpenMode, create: bool) -> Result<()> {
@@ -958,7 +1018,7 @@ impl SqlPane {
         } else {
             std::env::current_dir()?.join(path)
         };
-        if self.path.as_ref() != Some(&path) {
+        if self.conns[self.active].path.as_ref() != Some(&path) {
             self.data = None;
             self.edits = None;
             self.not_editable = None;
@@ -971,25 +1031,166 @@ impl SqlPane {
         } else {
             Worker::open(path.clone(), mode)?
         };
-        self.worker = Some(worker);
+        self.conns[self.active].worker = Some(worker);
         self.end_batch();
         self.running = None;
-        self.path = Some(path);
-        self.mode = mode;
-        self.connected = false;
-        self.opening = true;
+        self.conns[self.active].path = Some(path);
+        self.conns[self.active].mode = mode;
+        self.conns[self.active].connected = false;
+        self.conns[self.active].opening = true;
         self.confirm_write = false;
         self.result = None;
         self.message = "Opening database...".into();
         Ok(())
     }
 
+    /// `/sql-connect <path>`, `/sql-create <path>`: the database gets its own connection, read
+    /// only. One already in the list is switched to (and reopened when it is closed); the active
+    /// one is reopened (dropping writable mode); a new one is added beside the others, which
+    /// stay open.
+    fn open_database(&mut self, path: PathBuf, create: bool) -> Result<()> {
+        let path = if path.is_absolute() {
+            path
+        } else {
+            std::env::current_dir()?.join(path)
+        };
+        let known = self
+            .conns
+            .iter()
+            .position(|c| c.path.as_ref() == Some(&path));
+        match known {
+            Some(i) if !create => {
+                if i != self.active {
+                    self.switch(i)?;
+                    if self.conns[i].worker.is_some() {
+                        return Ok(());
+                    }
+                }
+            }
+            _ if self.conns[self.active].path.is_some() => {
+                // A new database beside the others.
+                self.check_can_switch()?;
+                self.conns.push(Conn::default());
+                self.switch(self.conns.len() - 1)?;
+            }
+            _ => {}
+        }
+        self.connect(path, OpenMode::ReadOnly, create)
+    }
+
+    /// Refuses to leave the active connection while it is in use or has unsaved edits.
+    fn check_can_switch(&self) -> Result<()> {
+        if self.busy() || self.confirm_write || self.confirm_save.is_some() {
+            bail!("wait for the operation to finish first");
+        }
+        self.check_no_edits()
+    }
+
+    /// Makes connection `i` the active one. Its transaction, if any, stays as it is; the
+    /// results and the data view, which belong to the one left, are cleared.
+    fn switch(&mut self, i: usize) -> Result<()> {
+        if i == self.active {
+            return Ok(());
+        }
+        self.check_can_switch()?;
+        self.active = i;
+        self.data = None;
+        self.edits = None;
+        self.not_editable = None;
+        self.cell_edit = None;
+        self.result = None;
+        self.result_kind = ResultKind::Query;
+        self.clear_error_mark();
+        *self.schema.borrow_mut() = self.conns[i].schema.clone();
+        let conn = &self.conns[i];
+        self.message = format!(
+            "Now on {} ({} of {}){}.",
+            conn.name(),
+            i + 1,
+            self.conns.len(),
+            if conn.worker.is_none() {
+                "; closed: /sql-connect opens it"
+            } else if conn.tx_open {
+                "; a transaction is open"
+            } else {
+                ""
+            }
+        );
+        Ok(())
+    }
+
+    /// `/sql-use [number|name]`: switches connection (opening it when it is closed); without
+    /// an argument, lists them.
+    fn use_command(&mut self, which: &str) -> Result<()> {
+        if which.is_empty() {
+            let list: Vec<String> = self
+                .conns
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    format!(
+                        "{}{} {}{}",
+                        if i == self.active { "▸" } else { "" },
+                        i + 1,
+                        c.name(),
+                        if c.tx_open { " ●" } else { "" }
+                    )
+                })
+                .collect();
+            self.message = format!("Connections: {}. /sql-use <number|name>", list.join(", "));
+            return Ok(());
+        }
+        let i = which
+            .parse::<usize>()
+            .ok()
+            .and_then(|n| n.checked_sub(1))
+            .filter(|&i| i < self.conns.len())
+            .or_else(|| {
+                self.conns.iter().position(|c| {
+                    c.name().eq_ignore_ascii_case(which)
+                        || c.path.as_deref() == Some(std::path::Path::new(which))
+                })
+            })
+            .with_context(|| format!("no connection {which}; /sql-use lists them"))?;
+        self.switch(i)?;
+        match self.conns[i].path.clone() {
+            Some(path) if self.conns[i].worker.is_none() => {
+                self.connect(path, OpenMode::ReadOnly, false)
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn disconnect(&mut self) {
+        if self.conns.len() > 1 {
+            // Another connection takes over; this one goes from the list.
+            let closed = self.conns.remove(self.active);
+            let name = closed.name();
+            drop(closed);
+            self.end_batch();
+            self.running = None;
+            self.tx_command = None;
+            self.confirm_write = false;
+            self.save = None;
+            self.confirm_save = None;
+            self.active = self.active.min(self.conns.len() - 1);
+            let next = self.active;
+            self.data = None;
+            self.edits = None;
+            self.not_editable = None;
+            self.cell_edit = None;
+            self.result = None;
+            self.result_kind = ResultKind::Query;
+            self.clear_error_mark();
+            *self.schema.borrow_mut() = self.conns[next].schema.clone();
+            self.message = format!("Closed {name}; now on {}.", self.conns[next].name());
+            return;
+        }
         // Worker::drop requests cancellation and detaches: never join the UI thread. An open
         // transaction is rolled back with the connection; callers check first.
-        self.worker = None;
-        self.tx_open = false;
-        self.tx_changes = 0;
+        self.conns[self.active].worker = None;
+        self.conns[self.active].tx_open = false;
+        self.conns[self.active].tx_changes = 0;
         self.tx_command = None;
         self.cell_edit = None;
         self.confirm_save = None;
@@ -997,9 +1198,9 @@ impl SqlPane {
         *self.schema.borrow_mut() = Schema::default();
         self.end_batch();
         self.running = None;
-        self.connected = false;
-        self.opening = false;
-        self.mode = OpenMode::ReadOnly;
+        self.conns[self.active].connected = false;
+        self.conns[self.active].opening = false;
+        self.conns[self.active].mode = OpenMode::ReadOnly;
         self.confirm_write = false;
         self.result = None;
         self.message = "Disconnected; draft preserved. /sql-connect to reconnect read-only.".into();
@@ -1012,7 +1213,10 @@ impl SqlPane {
         if sql.trim().is_empty() {
             bail!("enter a SQL statement");
         }
-        let worker = self.worker.as_mut().context("connect a database first")?;
+        let worker = self.conns[self.active]
+            .worker
+            .as_mut()
+            .context("connect a database first")?;
         if kind == ResultKind::Tables {
             worker.execute_and_read_schema(sql.clone())?;
         } else {
@@ -1103,6 +1307,7 @@ impl SqlPane {
                 id,
                 "sql.connect"
                     | "sql.create"
+                    | "sql.use"
                     | "sql.columns"
                     | "sql.copy"
                     | "sql.export"
@@ -1118,17 +1323,25 @@ impl SqlPane {
         match id {
             "sql.connect" | "sql.create" => {
                 let path = if args.is_empty() && id == "sql.connect" {
-                    self.path.clone().context("usage: /sql-connect <path>")?
+                    self.conns[self.active]
+                        .path
+                        .clone()
+                        .context("usage: /sql-connect <path>")?
                 } else {
                     if args.is_empty() {
                         bail!("usage: /sql-create <new-path>");
                     }
                     PathBuf::from(args.join(" "))
                 };
-                self.connect(path, OpenMode::ReadOnly, id == "sql.create")
+                if args.is_empty() {
+                    self.connect(path, OpenMode::ReadOnly, false)
+                } else {
+                    self.open_database(path, id == "sql.create")
+                }
             }
+            "sql.use" => self.use_command(&args.join(" ")),
             "sql.disconnect" => {
-                if !self.opening {
+                if !self.conns[self.active].opening {
                     self.check_no_transaction()?;
                     self.check_no_edits()?;
                 }
@@ -1157,7 +1370,7 @@ impl SqlPane {
                 if self.busy() {
                     bail!("wait for the operation to finish first");
                 }
-                if !self.connected {
+                if !self.conns[self.active].connected {
                     bail!("connect a database first");
                 }
                 self.check_no_transaction()?;
@@ -1166,16 +1379,19 @@ impl SqlPane {
                 Ok(())
             }
             "sql.readonly" => self.connect(
-                self.path.clone().context("connect a database first")?,
+                self.conns[self.active]
+                    .path
+                    .clone()
+                    .context("connect a database first")?,
                 OpenMode::ReadOnly,
                 false,
             ),
             "sql.execute" => self.execute_draft(),
             "sql.run_all" => self.run_all(),
             "sql.cancel" => {
-                if self.opening {
+                if self.conns[self.active].opening {
                     self.disconnect();
-                } else if let Some(worker) = &self.worker {
+                } else if let Some(worker) = &self.conns[self.active].worker {
                     self.batch.clear();
                     worker.cancel();
                     self.message =
@@ -1229,8 +1445,13 @@ pub fn commands() -> Vec<CommandSpec> {
         ("sql.create", "SQL: create new database", "sql-create"),
         (
             "sql.disconnect",
-            "SQL: disconnect / cancel",
+            "SQL: close the active database / cancel",
             "sql-disconnect",
+        ),
+        (
+            "sql.use",
+            "SQL: switch database (number or name; none lists them)",
+            "sql-use",
         ),
         (
             "sql.writable",
@@ -1398,17 +1619,29 @@ impl Pane for SqlPane {
                 edits.table
             ));
         }
-        if self.tx_open {
+        for conn in self.conns.iter().filter(|c| c.tx_open) {
             unsaved.push(format!(
                 "SQL transaction on {} ({}, not committed)",
-                self.database_name(),
-                changes(self.tx_changes)
+                conn.name(),
+                changes(conn.tx_changes)
             ));
         }
         unsaved
     }
     fn save_state(&self) -> Value {
-        json!({"path": self.path, "draft": self.draft()})
+        let connections: Vec<&PathBuf> =
+            self.conns.iter().filter_map(|c| c.path.as_ref()).collect();
+        // Its place among the ones saved (those with a path).
+        let active = self.conns[..self.active]
+            .iter()
+            .filter(|c| c.path.is_some())
+            .count();
+        json!({
+            "connections": connections,
+            "active": active,
+            "path": self.conns[self.active].path,
+            "draft": self.draft(),
+        })
     }
     fn selection_text(&self) -> Option<String> {
         self.editor.selection_text()
@@ -1475,7 +1708,10 @@ impl Pane for SqlPane {
             match key.code {
                 KeyCode::Enter => {
                     let result = self.connect(
-                        self.path.clone().expect("confirmation has a path"),
+                        self.conns[self.active]
+                            .path
+                            .clone()
+                            .expect("confirmation has a path"),
                         OpenMode::ReadWrite,
                         false,
                     );
@@ -1681,7 +1917,7 @@ impl Pane for SqlPane {
     }
 
     fn sql_snapshot(&self) -> Option<SqlSnapshot> {
-        if !self.connected {
+        if !self.conns[self.active].connected {
             return None;
         }
         let (rows, markdown) = match &self.result {
@@ -1713,12 +1949,31 @@ impl Pane for SqlPane {
             self.clear_error_mark();
             changed = true;
         }
-        while let Some(event) = self.worker.as_mut().and_then(Worker::poll) {
+        // The other connections only open and read their schema: nothing runs on them.
+        for i in (0..self.conns.len()).filter(|&i| i != self.active) {
+            let conn = &mut self.conns[i];
+            while let Some(event) = conn.worker.as_mut().and_then(Worker::poll) {
+                changed = true;
+                match event {
+                    Event::Opened(result) => {
+                        conn.opening = false;
+                        conn.connected = result.is_ok();
+                    }
+                    Event::Schema(Ok(result)) => conn.schema = Schema::from_result(&result),
+                    Event::Schema(Err(_)) | Event::Finished(_) => {}
+                }
+            }
+        }
+        while let Some(event) = self.conns[self.active]
+            .worker
+            .as_mut()
+            .and_then(Worker::poll)
+        {
             changed = true;
             match event {
                 Event::Opened(result) => {
-                    self.opening = false;
-                    self.connected = result.is_ok();
+                    self.conns[self.active].opening = false;
+                    self.conns[self.active].connected = result.is_ok();
                     self.message = match result {
                         Ok(()) => {
                             "Connected. Ctrl+Enter runs SQL; /sql-tables browses schema.".into()
@@ -1726,7 +1981,11 @@ impl Pane for SqlPane {
                         Err(err) => format!("Error opening database: {err}"),
                     };
                     // Reconnected to the same database (writable, say): show the table again.
-                    if let Some(view) = self.data.clone().filter(|_| self.connected) {
+                    if let Some(view) = self
+                        .data
+                        .clone()
+                        .filter(|_| self.conns[self.active].connected)
+                    {
                         if let Err(err) = self.load_page(view, false) {
                             self.message = format!("Error: {err:#}");
                         }
@@ -1738,14 +1997,16 @@ impl Pane for SqlPane {
                     self.save_finished(result);
                 }
                 Event::Schema(Ok(result)) => {
-                    *self.schema.borrow_mut() = Schema::from_result(&result);
+                    let schema = Schema::from_result(&result);
+                    *self.schema.borrow_mut() = schema.clone();
+                    self.conns[self.active].schema = schema;
                 }
                 Event::Schema(Err(err)) => {
                     tracing::warn!("SQL schema for autocomplete not read: {err}");
                 }
                 Event::Finished(result) if self.tx_command.is_some() => {
                     self.log_finished(&result);
-                    let ended = self.tx_changes;
+                    let ended = self.conns[self.active].tx_changes;
                     self.track_transaction(&result);
                     let command = self.tx_command.take().expect("checked");
                     self.message = match (command, result) {
@@ -1781,7 +2042,7 @@ impl Pane for SqlPane {
                 }
                 Event::Finished(result) => {
                     self.log_finished(&result);
-                    let was_open = self.tx_open;
+                    let was_open = self.conns[self.active].tx_open;
                     self.track_transaction(&result);
                     self.finished(result, was_open);
                 }
@@ -1866,10 +2127,10 @@ impl SqlPane {
             Err(err) => {
                 self.mark_error(from, &err);
                 self.message = format!("{step}Query failed: {err}");
-                if was_open && !self.tx_open {
+                if was_open && !self.conns[self.active].tx_open {
                     self.message
                         .push_str("; SQLite rolled back the open transaction");
-                } else if number > 1 && self.tx_open {
+                } else if number > 1 && self.conns[self.active].tx_open {
                     self.message.push_str(
                         "; the statements before it ran in the open transaction: /sql-rollback undoes them",
                     );
@@ -1885,7 +2146,7 @@ impl SqlPane {
             self.end_batch();
             return;
         };
-        let started = self
+        let started = self.conns[self.active]
             .worker
             .as_mut()
             .map(|worker| worker.execute(next.clone()))
@@ -1928,7 +2189,10 @@ impl SqlPane {
         let Some(from) = from else {
             return;
         };
-        let offset = self.worker.as_ref().and_then(Worker::error_offset);
+        let offset = self.conns[self.active]
+            .worker
+            .as_ref()
+            .and_then(Worker::error_offset);
         let draft = self.draft();
         let Some(statement) = draft.get(from..) else {
             return;

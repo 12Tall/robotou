@@ -317,7 +317,8 @@ and switch to SQL. Paths are literal file paths; no SQLite URI parameters or rem
 | Open an existing database, read-only | `/sql-connect <path>` |
 | Reconnect the last path, read-only | `/sql-connect` |
 | Explicitly create a new file (refuses existing paths) | `/sql-create <new-path>` |
-| Disconnect / stop active work | `/sql-disconnect` |
+| Close the active database / stop active work | `/sql-disconnect` |
+| Switch database, or list them | `/sql-use <number\|name>`, `/sql-use` |
 | Request writable mode | `/sql-writable`, then Enter to confirm or Esc to reject |
 | Reconnect read-only | `/sql-readonly` |
 | Run the selection, or the statement under the cursor | Ctrl+Enter / `/sql-run`, or Esc then `r` |
@@ -356,6 +357,16 @@ read. The tables come from the open database, read after connecting, after a CRE
 ROLLBACK you run, and on `/sql-tables` (for changes made elsewhere); that read is not in the log.
 It keeps the first 1,000 columns (by table name), so in a larger schema later tables complete
 without their columns.
+
+Several databases can be open at once. `/sql-connect <path>` (and `/sql-create`) opens another one
+beside those already open and makes it the active one; a path already in the list is switched to.
+The draft, the results, the data view and every command work on the active database; the header
+says which (`SQL 2/3`) and how many of the others hold an open transaction. The others stay open as
+they are, transactions included, so `/sql-use` back finds them unchanged; switching clears the
+results and is refused while a statement runs or the data view has unsaved edits. `/sql-disconnect`
+closes the active one and moves to another (the last one keeps its path, so `/sql-connect` reopens
+it). The agent's `sql_query` and `@sql` use the active database. Sessions keep the list, reopened
+closed.
 
 The draft reuses editor selection, undo/redo, clipboard, find/replace and go-to-line. It is not a file;
 Ctrl+S saves the session. Use `--` or `/* ... */` for SQL comments (the generic editor's Ctrl+/ comment

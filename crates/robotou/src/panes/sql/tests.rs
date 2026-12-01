@@ -33,7 +33,7 @@ fn wait(p: &mut SqlPane) {
     }
 }
 fn close(p: &mut SqlPane) {
-    if let Some(w) = p.worker.take() {
+    if let Some(w) = p.conns[p.active].worker.take() {
         w.close().join().unwrap();
     }
 }
@@ -64,10 +64,10 @@ fn empty_screen() {
 #[test]
 fn loading_and_error_screens() {
     let mut p = SqlPane::from_state(&json!({"draft":"SELECT 1;"}));
-    p.opening = true;
+    p.conns[p.active].opening = true;
     p.message = "Opening database...".into();
     insta::assert_snapshot!("sql_loading", screen(&mut p));
-    p.opening = false;
+    p.conns[p.active].opening = false;
     p.message = "Error opening database: file is not a database".into();
     insta::assert_snapshot!("sql_error", screen(&mut p));
 }
@@ -75,7 +75,7 @@ fn loading_and_error_screens() {
 #[test]
 fn connected_and_result_screens() {
     let mut p = SqlPane::from_state(&json!({"draft":"SELECT NULL, '', '你好';"}));
-    p.connected = true;
+    p.conns[p.active].connected = true;
     p.message = "Connected. Ctrl+Enter runs SQL; /sql-tables browses schema.".into();
     insta::assert_snapshot!("sql_connected", screen(&mut p));
     p.result = Some(QueryResult {
@@ -109,19 +109,19 @@ fn creation_is_explicit_and_writes_need_confirmation() {
     p.command("sql.connect", &[f.path().display().to_string()])
         .unwrap();
     wait(&mut p);
-    assert!(!p.connected);
+    assert!(!p.conns[p.active].connected);
     assert!(!f.path().exists());
     p.command("sql.create", &[f.path().display().to_string()])
         .unwrap();
     wait(&mut p);
-    assert!(p.connected);
-    assert_eq!(p.mode, OpenMode::ReadOnly);
+    assert!(p.conns[p.active].connected);
+    assert_eq!(p.conns[p.active].mode, OpenMode::ReadOnly);
     insert(&mut p, "CREATE TABLE t(x)");
     p.execute_draft().unwrap();
     wait(&mut p);
     assert!(p.message.contains("failed"));
     p.command("sql.writable", &[]).unwrap();
-    assert_eq!(p.mode, OpenMode::ReadOnly);
+    assert_eq!(p.conns[p.active].mode, OpenMode::ReadOnly);
     assert!(p.confirm_write);
     assert!(p.execute_draft().is_err());
     p.handle_key(
@@ -129,14 +129,14 @@ fn creation_is_explicit_and_writes_need_confirmation() {
         &mut Ctx::new(),
     );
     assert!(!p.confirm_write);
-    assert_eq!(p.mode, OpenMode::ReadOnly);
+    assert_eq!(p.conns[p.active].mode, OpenMode::ReadOnly);
     p.command("sql.writable", &[]).unwrap();
     p.handle_key(
         KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
         &mut Ctx::new(),
     );
     wait(&mut p);
-    assert_eq!(p.mode, OpenMode::ReadWrite);
+    assert_eq!(p.conns[p.active].mode, OpenMode::ReadWrite);
     p.execute_draft().unwrap();
     wait(&mut p);
     assert!(p.result.is_some());
@@ -187,11 +187,12 @@ fn session_restore_is_disconnected_readonly_and_never_runs_saved_sql() {
         .unwrap();
     wait(&mut original);
     let saved = original.save_state();
-    assert_eq!(saved.as_object().unwrap().len(), 2);
+    assert_eq!(saved["connections"], json!([f.path()]));
+    assert_eq!(saved["active"], 0);
     close(&mut original);
     let mut restored = SqlPane::from_state(&saved);
-    assert!(restored.worker.is_none());
-    assert_eq!(restored.mode, OpenMode::ReadOnly);
+    assert!(restored.conns[restored.active].worker.is_none());
+    assert_eq!(restored.conns[restored.active].mode, OpenMode::ReadOnly);
     assert!(!restored.tick());
     restored.command("sql.connect", &[]).unwrap();
     wait(&mut restored);
@@ -530,10 +531,10 @@ fn history_keeps_what_the_user_ran_and_puts_it_back_into_the_draft() {
     // Kept per database, across panes.
     let mut other = SqlPane::from_state(&Value::Null);
     other.history_file = p.history_file.clone();
-    other.path = Some(f.0.join("other.sqlite"));
+    other.conns[other.active].path = Some(f.0.join("other.sqlite"));
     other.command("sql.history", &[]).unwrap();
     assert!(other.history_rows.is_empty());
-    other.path = Some(f.path());
+    other.conns[other.active].path = Some(f.path());
     other.command("sql.history", &[]).unwrap();
     assert_eq!(other.history_rows.len(), 2);
 
@@ -774,11 +775,11 @@ fn transactions_are_shown_counted_committed_and_rolled_back() {
     p.execute_sql("CREATE TABLE t(x)".into(), ResultKind::Query)
         .unwrap();
     wait(&mut p);
-    assert!(!p.tx_open);
+    assert!(!p.conns[p.active].tx_open);
 
     p.command("sql.begin", &[]).unwrap();
     wait(&mut p);
-    assert!(p.tx_open, "{}", p.message);
+    assert!(p.conns[p.active].tx_open, "{}", p.message);
     assert!(p.command("sql.begin", &[]).is_err(), "already open");
     p.execute_sql("INSERT INTO t VALUES (1), (2)".into(), ResultKind::Query)
         .unwrap();
@@ -786,7 +787,7 @@ fn transactions_are_shown_counted_committed_and_rolled_back() {
     p.execute_sql("UPDATE t SET x = x + 1".into(), ResultKind::Query)
         .unwrap();
     wait(&mut p);
-    assert_eq!(p.tx_changes, 4);
+    assert_eq!(p.conns[p.active].tx_changes, 4);
     assert!(screen(&mut p).contains("● TRANSACTION, 4 rows changed"));
     assert_eq!(p.unsaved_files().len(), 1, "quitting asks first");
     // Nothing drops the connection while it is open.
@@ -799,12 +800,12 @@ fn transactions_are_shown_counted_committed_and_rolled_back() {
         let err = p.command(id, &args).unwrap_err().to_string();
         assert!(err.contains("/sql-commit or /sql-rollback"), "{id}: {err}");
     }
-    assert!(p.connected && p.tx_open);
+    assert!(p.conns[p.active].connected && p.conns[p.active].tx_open);
 
     let shown = p.result.as_ref().unwrap().affected_rows;
     p.command("sql.rollback", &[]).unwrap();
     wait(&mut p);
-    assert!(!p.tx_open);
+    assert!(!p.conns[p.active].tx_open);
     assert_eq!(p.message, "Rolled back (4 rows changed undone).");
     assert_eq!(
         p.result.as_ref().unwrap().affected_rows,
@@ -816,14 +817,14 @@ fn transactions_are_shown_counted_committed_and_rolled_back() {
     // A statement typed in the draft opens one too; commit keeps the rows.
     p.execute_sql("BEGIN".into(), ResultKind::Query).unwrap();
     wait(&mut p);
-    assert!(p.tx_open);
+    assert!(p.conns[p.active].tx_open);
     p.execute_sql("INSERT INTO t VALUES (7)".into(), ResultKind::Query)
         .unwrap();
     wait(&mut p);
     p.run_command("sql.commit", &[], &mut Ctx::new());
     wait(&mut p);
     assert_eq!(p.message, "Committed (1 row changed).");
-    assert!(!p.tx_open);
+    assert!(!p.conns[p.active].tx_open);
     assert!(p.log.iter().any(|e| format!("{e:?}").contains("COMMIT")));
     p.execute_sql("SELECT group_concat(x) FROM t".into(), ResultKind::Query)
         .unwrap();
@@ -878,7 +879,7 @@ fn a_failed_run_all_in_a_transaction_can_be_rolled_back() {
     std::thread::sleep(Duration::from_millis(30));
     p.command("sql.cancel", &[]).unwrap();
     wait(&mut p);
-    assert!(!p.tx_open);
+    assert!(!p.conns[p.active].tx_open);
     assert!(
         p.message
             .ends_with("SQLite rolled back the open transaction"),
@@ -1012,7 +1013,7 @@ fn data_view_cells_are_edited_rows_deleted_and_saved_in_a_savepoint() {
         ]
     );
     assert!(p.edits.as_ref().unwrap().is_empty());
-    assert!(!p.tx_open);
+    assert!(!p.conns[p.active].tx_open);
     assert_eq!(p.result.as_ref().unwrap().rows.len(), 2, "reloaded");
     let logged: Vec<_> = p
         .log
@@ -1055,7 +1056,7 @@ fn a_failing_or_stale_change_rolls_the_whole_save_back() {
     );
     assert_eq!(rows(&db)[0][2], Cell::Integer(30), "change 1 was undone");
     assert_eq!(p.edits.as_ref().unwrap().count(), 2, "the edits are kept");
-    assert!(!p.tx_open);
+    assert!(!p.conns[p.active].tx_open);
 
     // Rename ann instead; meanwhile another connection deletes her row.
     p.command("sql.discard", &[]).unwrap();
@@ -1111,7 +1112,7 @@ fn views_are_shown_but_not_edited_and_saves_join_an_open_transaction() {
         "{}",
         p.message
     );
-    assert!(p.tx_open);
+    assert!(p.conns[p.active].tx_open);
     p.command("sql.rollback", &[]).unwrap();
     wait(&mut p);
     assert_eq!(rows(&db).len(), 3, "rolled back with the transaction");
@@ -1149,7 +1150,7 @@ fn a_deferred_constraint_failing_at_release_undoes_the_save() {
         "{}",
         p.message
     );
-    assert!(!p.tx_open);
+    assert!(!p.conns[p.active].tx_open);
     assert_eq!(rows(&db).len(), 3);
     close(&mut p);
 }
@@ -1274,4 +1275,87 @@ fn a_failing_statement_is_underlined_where_sqlite_found_the_error() {
     assert!(p.message.contains("no such column: nope"), "{}", p.message);
     assert!(marks(&p).is_empty());
     close(&mut p);
+}
+
+#[test]
+fn several_databases_stay_open_and_the_active_one_takes_the_statements() {
+    let f = Fixture::new();
+    let _db = people(&f);
+    let second = f.0.join("second.sqlite");
+    Database::create(&second).unwrap();
+    let mut p = SqlPane::from_state(&Value::Null);
+    p.command("sql.connect", &[f.path().display().to_string()])
+        .unwrap();
+    wait(&mut p);
+    p.connect(f.path(), OpenMode::ReadWrite, false).unwrap();
+    wait(&mut p);
+    p.command("sql.begin", &[]).unwrap();
+    wait(&mut p);
+    p.execute_sql("DELETE FROM people WHERE id = 1".into(), ResultKind::Query)
+        .unwrap();
+    wait(&mut p);
+
+    // A second database opens beside the first, whose transaction stays open.
+    p.command("sql.connect", &[second.display().to_string()])
+        .unwrap();
+    wait(&mut p);
+    assert_eq!((p.conns.len(), p.active), (2, 1));
+    assert!(p.conns[0].tx_open && p.conns[0].worker.is_some());
+    assert_eq!(p.conns[1].mode, OpenMode::ReadOnly);
+    assert!(screen(&mut p).contains("SQL 2/2 (+1 open transaction) [READ ONLY]"));
+    assert!(
+        p.schema.borrow().tables.is_empty(),
+        "the second one's (empty) schema"
+    );
+    p.execute_sql(
+        "SELECT count(*) FROM sqlite_schema".into(),
+        ResultKind::Query,
+    )
+    .unwrap();
+    wait(&mut p);
+    assert_eq!(p.result.as_ref().unwrap().rows[0], vec![Cell::Integer(0)]);
+    assert_eq!(
+        p.unsaved_files(),
+        ["SQL transaction on db.sqlite (1 row changed, not committed)"]
+    );
+
+    // Back to the first by name: its schema, its open transaction.
+    p.command("sql.use", &["db.sqlite".into()]).unwrap();
+    assert_eq!(p.active, 0);
+    assert!(p.schema.borrow().tables.iter().any(|t| t.name == "people"));
+    p.execute_sql("SELECT count(*) FROM people".into(), ResultKind::Query)
+        .unwrap();
+    wait(&mut p);
+    assert_eq!(p.result.as_ref().unwrap().rows[0], vec![Cell::Integer(2)]);
+    // Connecting an open one switches to it; the list says where each is.
+    p.command("sql.connect", &[second.display().to_string()])
+        .unwrap();
+    assert_eq!(p.active, 1);
+    p.command("sql.use", &[]).unwrap();
+    assert_eq!(
+        p.message,
+        "Connections: 1 db.sqlite ●, ▸2 second.sqlite. /sql-use <number|name>"
+    );
+    assert!(p.command("sql.use", &["9".into()]).is_err());
+
+    // The session keeps both, and the active one.
+    let saved = p.save_state();
+    assert_eq!(saved["connections"], json!([f.path(), second]));
+    let restored = SqlPane::from_state(&saved);
+    assert_eq!((restored.conns.len(), restored.active), (2, 1));
+    assert!(restored.conns.iter().all(|c| c.worker.is_none()));
+
+    // Closing the active one moves to the other; the last one keeps its path to reopen.
+    p.command("sql.disconnect", &[]).unwrap();
+    assert_eq!((p.conns.len(), p.active), (1, 0));
+    assert!(p
+        .message
+        .starts_with("Closed second.sqlite; now on db.sqlite"));
+    let err = p.command("sql.disconnect", &[]).unwrap_err().to_string();
+    assert!(err.contains("transaction is open"), "{err}");
+    p.command("sql.rollback", &[]).unwrap();
+    wait(&mut p);
+    p.command("sql.disconnect", &[]).unwrap();
+    assert_eq!(p.conns.len(), 1);
+    assert_eq!(p.conns[0].path.as_deref(), Some(f.path().as_path()));
 }
