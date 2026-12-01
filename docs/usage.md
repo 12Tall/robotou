@@ -527,9 +527,8 @@ opens the last 12. It lists everything run this session, with who asked for it: 
 how long it took, and the rows, changes or error (in red). Rows ending in `+` were cut off. The log
 keeps 1,000 entries in memory and is not saved.
 
-More SQL features (editable grid, autocomplete, …) are
-being ported from an earlier implementation; see
-[the porting guide](milestones/m6-sql-port.md) for what exists and how to add one.
+Everything from the earlier SQL implementation has been ported; see
+[the porting guide](milestones/m6-sql-port.md) for how the pieces fit.
 
 Session restore keeps only the path and draft, not results, credentials, writable mode or live handles.
 Restored SQL panes stay disconnected until `/sql-connect`, and never replay saved SQL. Old SQL
