@@ -5,8 +5,10 @@ mod log;
 #[cfg(test)]
 mod tests;
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
@@ -17,6 +19,7 @@ use ratatui::{
 };
 use robotou_core::{CommandSpec, Ctx, Handled, MenuItem, Pane, PaneEvent, PaneKind, SqlSnapshot};
 use robotou_editor::EditorPane;
+use robotou_sql::complete::{self, Schema};
 use robotou_sql::dataview::{DataView, PAGE_SIZE};
 use robotou_sql::edits::{self, Edits};
 use robotou_sql::export::{self, Format};
@@ -129,6 +132,9 @@ pub struct SqlPane {
     save: Option<Save>,
     /// Said before the data view's next status line ("Saved 3 changes"), once.
     data_note: Option<String>,
+    /// Tables and columns for autocomplete, shared with the draft's completer; the worker
+    /// reads them after opening and after schema changes ([`Event::Schema`]).
+    schema: Rc<RefCell<Schema>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -151,11 +157,13 @@ impl TxCommand {
 impl SqlPane {
     pub fn from_state(state: &Value) -> Self {
         let path = state.get("path").and_then(Value::as_str).map(PathBuf::from);
+        let schema = Rc::new(RefCell::new(Schema::default()));
+        let editor = draft_editor(
+            state.get("draft").and_then(Value::as_str).unwrap_or(""),
+            &schema,
+        );
         Self {
-            editor: EditorPane::draft(
-                "SQL draft",
-                state.get("draft").and_then(Value::as_str).unwrap_or(""),
-            ),
+            editor,
             message: if path.is_some() {
                 "Restored draft; disconnected. /sql-connect to open read-only."
             } else {
@@ -200,6 +208,7 @@ impl SqlPane {
             confirm_save: None,
             save: None,
             data_note: None,
+            schema,
         }
     }
 
@@ -935,6 +944,8 @@ impl SqlPane {
             self.edits = None;
             self.not_editable = None;
         }
+        // The new connection reads the schema when it opens.
+        *self.schema.borrow_mut() = Schema::default();
         self.cell_edit = None;
         let worker = if create {
             Worker::create(path.clone())?
@@ -964,6 +975,7 @@ impl SqlPane {
         self.cell_edit = None;
         self.confirm_save = None;
         self.save = None;
+        *self.schema.borrow_mut() = Schema::default();
         self.end_batch();
         self.running = None;
         self.connected = false;
@@ -981,10 +993,12 @@ impl SqlPane {
         if sql.trim().is_empty() {
             bail!("enter a SQL statement");
         }
-        self.worker
-            .as_mut()
-            .context("connect a database first")?
-            .execute(sql.clone())?;
+        let worker = self.worker.as_mut().context("connect a database first")?;
+        if kind == ResultKind::Tables {
+            worker.execute_and_read_schema(sql.clone())?;
+        } else {
+            worker.execute(sql.clone())?;
+        }
         if kind == ResultKind::Query {
             self.remember(&sql);
             self.sent(log::Source::User, &sql);
@@ -1012,6 +1026,8 @@ impl SqlPane {
             .unwrap_or_default()
     }
 
+    /// `/sql-tables`, which also reads the schema for autocomplete again (another connection
+    /// may have changed it).
     fn tables(&mut self) -> Result<()> {
         self.execute_sql("SELECT name, type FROM sqlite_schema WHERE type IN ('table','view') AND name NOT GLOB 'sqlite_*' ORDER BY name".into(), ResultKind::Tables)
     }
@@ -1412,6 +1428,7 @@ impl Pane for SqlPane {
         if matches!(
             id,
             "editor.insert_text"
+                | "editor.complete"
                 | "editor.find"
                 | "editor.replace"
                 | "editor.goto_line"
@@ -1689,6 +1706,12 @@ impl Pane for SqlPane {
                     self.track_transaction(&result);
                     self.save_finished(result);
                 }
+                Event::Schema(Ok(result)) => {
+                    *self.schema.borrow_mut() = Schema::from_result(&result);
+                }
+                Event::Schema(Err(err)) => {
+                    tracing::warn!("SQL schema for autocomplete not read: {err}");
+                }
                 Event::Finished(result) if self.tx_command.is_some() => {
                     self.log_finished(&result);
                     let ended = self.tx_changes;
@@ -1846,6 +1869,35 @@ impl SqlPane {
                 self.end_batch();
             }
         }
+    }
+}
+
+/// The draft editor, completing from `schema`.
+fn draft_editor(text: &str, schema: &Rc<RefCell<Schema>>) -> EditorPane {
+    let mut editor = EditorPane::draft("SQL draft", text);
+    let schema = schema.clone();
+    editor.set_completer(Box::new(move |sql, offset| {
+        complete::complete(&schema.borrow(), sql, offset)
+            .into_iter()
+            .map(completion_item)
+            .collect()
+    }));
+    editor
+}
+
+/// A candidate of [`complete::complete`] for the editor's popup. The editor sets the range.
+fn completion_item(item: complete::Item) -> robotou_core::CompletionItem {
+    let start = robotou_core::LspPos::new(0, 0);
+    robotou_core::CompletionItem {
+        label: item.label,
+        kind: item.kind.into(),
+        detail: item.detail,
+        insert: robotou_core::TextEditC {
+            range: robotou_core::LspRange::new(start, start),
+            text: item.insert,
+        },
+        extra_edits: Vec::new(),
+        snippet: false,
     }
 }
 

@@ -1153,3 +1153,32 @@ fn a_deferred_constraint_failing_at_release_undoes_the_save() {
     assert_eq!(rows(&db).len(), 3);
     close(&mut p);
 }
+
+#[test]
+fn the_draft_completes_tables_columns_and_new_tables() {
+    let f = Fixture::new();
+    let _db = people(&f);
+    let mut p = SqlPane::from_state(&Value::Null);
+    p.connect(f.path(), OpenMode::ReadWrite, false).unwrap();
+    wait(&mut p);
+    assert!(p.schema.borrow().tables.iter().any(|t| t.name == "people"));
+
+    // Typing a word asks; Tab accepts the best match.
+    type_text(&mut p, "SELECT * FROM peo");
+    key(&mut p, KeyCode::Tab, KeyModifiers::NONE);
+    type_text(&mut p, " p WHERE p.na");
+    key(&mut p, KeyCode::Tab, KeyModifiers::NONE);
+    assert_eq!(p.draft(), "SELECT * FROM people p WHERE p.name");
+
+    // A table created from the draft is offered after it runs; Ctrl+Space asks.
+    p.editor = EditorPane::draft("SQL draft", "CREATE TABLE \"order lines\"(qty INTEGER)");
+    p.execute_draft().unwrap();
+    wait(&mut p);
+    p.editor = draft_editor("", &p.schema);
+    p.results_focus = false;
+    type_text(&mut p, "INSERT INTO ord");
+    p.run_command("editor.complete", &[], &mut Ctx::new());
+    key(&mut p, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(p.draft(), "INSERT INTO \"order lines\"");
+    close(&mut p);
+}

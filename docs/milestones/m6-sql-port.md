@@ -52,7 +52,7 @@ Steps for a feature:
 | Data view: filter bar, sort by header, paging | `pane/dataview.rs`, worker paging | Worker (paging), pane | **Ported** (see below) |
 | Editable grid with save preview (UPDATE/DELETE/INSERT in a savepoint) | `edits.rs`, `pane/grid.rs`, `pane/save.rs` | Edits module, pane (data view) | **Ported** for UPDATE and DELETE in the data view (see below); adding rows not yet |
 | Explicit transactions with a commit/rollback toolbar | `db.rs`, worker | Worker, pane | **Ported** (see below) |
-| Autocomplete (tables, columns, aliases, keywords) | `pane/complete.rs` | Pane (schema cache) | Not yet |
+| Autocomplete (tables, columns, aliases, keywords) | `pane/complete.rs` | Complete module, worker (schema), editor popup | **Ported** (see below) |
 | SQL syntax highlighting in the draft | `pane/highlight.rs` | Editor's highlighter (tree-sitter has no SQL grammar here) | Not yet |
 | Error underline at the failing name | `pane/errors.rs` | Pane | Not yet |
 | Schema tree with connections | `pane/tree.rs`, `connections.rs` | Pane | Not yet; main has `/sql-tables` |
@@ -181,3 +181,19 @@ Steps for a feature:
 - Not ported: adding rows (#8's `+`), typing to start editing, editing any cell under a column
   cursor (main's data view has no cell cursor; the first visible column is the edited one, as
   for `s`), re-running other consoles after a save (main has one result).
+
+### Ported: autocomplete
+
+- `robotou_sql::complete`: #8's context detection (`detect`), tokenizer, `table_refs` (aliases;
+  also UPDATE and INTO here) and candidates, over a `Schema` read by one read-only query
+  (`SCHEMA_QUERY`: `sqlite_schema` joined with `pragma_table_info`). The statement at the cursor
+  comes from `split` (#8 split on `;`); an unfinished one runs on to the next statement. Names that
+  need it are inserted quoted. #8's own ranking and popup are not ported: the editor's are used.
+- The worker reads the schema itself after opening and after a statement that `changes_schema`
+  (CREATE, ALTER, DROP, ROLLBACK), and sends `Event::Schema` before the statement's `Finished`, so
+  it never makes the pane busy (a pane-sent query refused the user's and the agent's queries right
+  after connecting). `Worker::execute_and_read_schema` is used by `/sql-tables`. These reads are
+  not in the SQL log.
+- `EditorPane::set_completer`: a draft (a buffer without a file) gets its candidates from a
+  closure instead of a language server, through the same popup, triggers and accept.
+

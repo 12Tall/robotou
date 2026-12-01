@@ -343,6 +343,16 @@ and switch to SQL. Paths are literal file paths; no SQLite URI parameters or rem
 | Write the result to a new file | `/sql-export <csv\|json\|md\|sql> <new-path>`, or Esc then `x` |
 | Save draft and connection path in the session | Ctrl+S / `/save` |
 
+The draft completes as you type: after FROM, JOIN, UPDATE or INTO the tables and views, after
+SELECT, WHERE, SET, ON, … the columns of the statement's tables (then keywords and functions), after
+`alias.` or `table.` that table's columns, and keywords and functions elsewhere. The popup opens on
+the second letter of a word and after `.`; Ctrl+Space opens it anywhere. Tab or Enter inserts the
+selected name (quoted when it needs quotes), Esc closes it. Only the statement the cursor is in is
+read. The tables come from the open database, read after connecting, after a CREATE, ALTER, DROP or
+ROLLBACK you run, and on `/sql-tables` (for changes made elsewhere); that read is not in the log.
+It keeps the first 1,000 columns (by table name), so in a larger schema later tables complete
+without their columns.
+
 The draft reuses editor selection, undo/redo, clipboard, find/replace and go-to-line. It is not a file;
 Ctrl+S saves the session. Use `--` or `/* ... */` for SQL comments (the generic editor's Ctrl+/ comment
 shortcut is disabled here). Bound parameters are not supported yet.
