@@ -17,6 +17,20 @@ pub fn parse_cmdline(line: &str) -> Option<(String, Vec<String>)> {
     Some((name, iter.collect()))
 }
 
+/// The text after the command name, trimmed, exactly as typed: the argument of a raw command
+/// ([`crate::CommandSpec::raw`]).
+///
+/// ```
+/// let rest = robotou_core::cmdline::rest_of_line("/sql-filter name = 'it''s'  ");
+/// assert_eq!(rest, "name = 'it''s'");
+/// ```
+pub fn rest_of_line(line: &str) -> &str {
+    let line = line.trim();
+    let line = line.strip_prefix('/').unwrap_or(line);
+    line.split_once(char::is_whitespace)
+        .map_or("", |(_, rest)| rest.trim())
+}
+
 fn split_words(text: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut current = String::new();
@@ -67,6 +81,17 @@ mod tests {
         let (name, args) = parse_cmdline("run   cargo  test ").unwrap();
         assert_eq!(name, "run");
         assert_eq!(args, vec!["cargo", "test"]);
+    }
+
+    #[test]
+    fn the_rest_of_the_line_is_kept_as_typed() {
+        assert_eq!(rest_of_line("/sql-filter"), "");
+        assert_eq!(rest_of_line("  sql-filter   "), "");
+        assert_eq!(
+            rest_of_line("/sql-filter  a = 'x  y' AND \"b\" > 1 "),
+            "a = 'x  y' AND \"b\" > 1"
+        );
+        assert_eq!(rest_of_line("/f\tx"), "x");
     }
 
     #[test]

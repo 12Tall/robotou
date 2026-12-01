@@ -411,7 +411,8 @@ very long CREATE statement ends in `…` and CHECKs after the cut are not listed
 
 The data view shows 200 rows at a time and fetches one more to know whether another page follows,
 so `rows 1–200+` means there is more. Filters and sorts start again at the first page; the sorted
-column's header shows ▲ or ▼. The filter is your own SQL, used as `WHERE (<filter>)`; the page
+column's header shows ▲ or ▼. The filter is your own SQL, used as `WHERE (<filter>)`, and
+`/sql-filter` takes the rest of the line exactly as typed, quotes included (`/sql-filter name = 'bob'`); the page
 runs read-only even in writable mode, and as one statement only, so a filter cannot change the
 database. The data view leaves your draft alone and stays available after other queries: `/sql-filter`,
 `/sql-sort` and paging go back to it. Its pages show in the log as `view`. A table without a

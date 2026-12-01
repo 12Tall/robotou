@@ -194,3 +194,54 @@ fn the_agent_queries_the_open_database_read_only_and_mentions_it() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_typed_filter_keeps_its_quotes() {
+    let dir = std::env::temp_dir().join(format!("robotou-sql-filter-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("names.db");
+    robotou_sql::Database::create(&path).unwrap();
+    let db = robotou_sql::Database::open(&path, robotou_sql::OpenMode::ReadWrite).unwrap();
+    for sql in [
+        "CREATE TABLE people(name TEXT)",
+        "INSERT INTO people VALUES ('bob'), ('o''hara'), ('a  b')",
+    ] {
+        db.execute(
+            sql,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .unwrap();
+    }
+    drop(db);
+    let mut app = App::new_default();
+    app.execute("sql.connect", vec![path.to_string_lossy().into_owned()])
+        .unwrap();
+    tick_until(&mut app, "never connected", |app| {
+        sql_status(app).starts_with("Connected")
+    });
+    app.run_cmdline("/sql-data people");
+    tick_until(&mut app, "no data view", |app| {
+        sql_status(app).starts_with("people: rows 1–3")
+    });
+    for (line, shown) in [
+        ("/sql-filter name = 'bob'", "people: rows 1–1"),
+        (
+            "/sql-filter name = 'o''hara' OR name = \"name\"",
+            "people: rows 1–3",
+        ),
+        (
+            "/sql-filter  name = 'a  b' ",
+            "people: rows 1–1 · filter: name = 'a b'",
+        ),
+    ] {
+        app.run_cmdline(line);
+        tick_until(&mut app, line, |app| sql_status(app).starts_with(shown));
+    }
+    app.run_cmdline("/sql-filter");
+    tick_until(&mut app, "filter not cleared", |app| {
+        sql_status(app).starts_with("people: rows 1–3 ·")
+    });
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
