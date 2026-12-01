@@ -239,7 +239,9 @@ impl App {
                 args.to_vec()
             };
         let root = self.local_root();
-        let program = root.join(&words[0]);
+        // `/` as typed becomes the platform's separator, so the path is spelled like the
+        // editor's (the adapter and the gutter compare paths as text).
+        let program = root.join(words[0].replace('/', std::path::MAIN_SEPARATOR_STR));
         if !program.is_file() {
             return self.notify(format!(
                 "no program at {}; build it first (e.g. cargo build)",
