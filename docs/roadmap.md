@@ -42,8 +42,9 @@ Phase 0 and M7.1–M7.4 are done: the MVP. Over SSH you can open a project on a 
 save its files (conflict-checked), use git, build and test, use a terminal that survives lost
 connections, and let the agent work there. M7.5 is done too: offline edits survive restarts and
 are sent when the host is back, language servers run on the host, and port forwards come back
-after an outage. M7.6 (an optional robotou server on the host) and M7.7 (debugger, hardening and
-release QA) are next.
+after an outage. M7.6 (an optional robotou server on the host) is deferred. M7.7 is done: debugging with gdb
+locally and on hosts, a security review, long-running and performance checks; known limitations
+are listed in the M7 tracking document. M7 is complete apart from the deferred M7.6.
 
 ## Follow-up backlog
 
