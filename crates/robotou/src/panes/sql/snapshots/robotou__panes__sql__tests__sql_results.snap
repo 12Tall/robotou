@@ -4,7 +4,7 @@ expression: screen(&mut p)
 ---
 SQL [READ ONLY] connected | no database
 1 rows shown; 0 changes; 0.0 ms
-+ open a database    │ 1 SELECT NULL, '', '你 好 ';
++ new connection     │ 1 SELECT NULL, '', '你 好 ';
                      │
                      │
                      │

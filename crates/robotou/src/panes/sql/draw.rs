@@ -107,6 +107,21 @@ impl SqlPane {
             self.result_area = Rect::default();
             return;
         }
+        if let Some(form) = &self.wizard {
+            form.draw(
+                Rect::new(
+                    area.x,
+                    area.y.saturating_add(1),
+                    area.width,
+                    area.height.saturating_sub(1),
+                ),
+                buf,
+            );
+            self.editor_area = Rect::default();
+            self.result_area = Rect::default();
+            self.tree.area = Rect::default();
+            return;
+        }
         if let Some(statements) = &self.confirm_save {
             let mut lines = vec![Line::raw(format!(
                 "Save {} change{}? They run in a savepoint; the first failure undoes them all.",
