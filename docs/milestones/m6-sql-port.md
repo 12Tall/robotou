@@ -47,7 +47,7 @@ Steps for a feature:
 | Copy/export results: CSV, JSON, Markdown, SQL INSERTs | `export.rs` | Export, pane menu | **Ported** (see below) |
 | Statement splitter; run the statement under the cursor / run all | `sqlsplit.rs`, `pane/console.rs` | Database (splitter), pane | **Ported** (see below) |
 | Query history per connection, searchable | `pane/history.rs` | Pane, data dir | **Ported** (see below) |
-| SQL log strip (every statement run, with time and rows) | `pane/views.rs`, `pane/draw.rs` | Pane | Not yet |
+| SQL log strip (every statement run, with time and rows) | `pane/views.rs`, `pane/draw.rs` | Pane | **Ported** (see below) |
 | Structure view (columns, indexes, foreign keys, checks, CREATE) | `schema.rs`, `pane/structure.rs` | Database (schema), pane | Not yet; main has `/sql-columns` |
 | Data view: filter bar, sort by header, paging | `pane/dataview.rs`, worker paging | Worker (paging), pane | Not yet |
 | Editable grid with save preview (UPDATE/DELETE/INSERT in a savepoint) | `edits.rs`, `pane/grid.rs`, `pane/save.rs` | Database (edits, savepoint), worker, pane | Not yet; needs writable mode and transactions |
@@ -107,3 +107,13 @@ Steps for a feature:
 - The pane records what the user sends (Ctrl+Enter and each statement of run all), not its own
   schema queries or the agent's. `/sql-history [words]` (Esc `i`) shows the list in the results
   grid instead of #8's popup; Enter adds the statement to the end of the draft.
+
+### Ported: SQL log strip
+
+- `panes/sql/log.rs`: an entry per statement the pane sends to the worker, made when its
+  `Event::Finished` arrives (the pane notes what it sent in `running`). It says who asked
+  (`you`, `schema`, `agent`; #8 had no agent column), UTC time of day (no time crate in the
+  workspace), duration, and rows / changes / error. 1,000 entries, memory only.
+- Drawn as one line at the bottom of the pane, or the last 12 (at most a third of the pane) with
+  Alt+L, `/sql-log` or Esc `m`. Statements of features ported later (grid saves, data view
+  filters) are logged by sending them through the same path.

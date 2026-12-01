@@ -554,3 +554,56 @@ fn history_keeps_what_the_user_ran_and_puts_it_back_into_the_draft() {
         .contains("cannot read SQL history"));
     close(&mut p);
 }
+
+#[test]
+fn the_log_records_every_statement_with_who_ran_it() {
+    let f = Fixture::new();
+    Database::create(&f.path()).unwrap();
+    let mut p = SqlPane::from_state(&json!({"draft":"SELECT 1;\nSELECT nope;"}));
+    p.connect(f.path(), OpenMode::ReadOnly, false).unwrap();
+    wait(&mut p);
+    p.command("sql.run_all", &[]).unwrap();
+    wait(&mut p);
+    p.tables().unwrap();
+    wait(&mut p);
+    let mut ctx = Ctx::new();
+    p.agent_query(r#"{"chat_id":1,"call_id":"c","sql":"SELECT 42"}"#, &mut ctx);
+    wait(&mut p);
+    let seen: Vec<(log::Source, bool)> = p.log.iter().map(|e| (e.source, e.error)).collect();
+    assert_eq!(
+        seen,
+        [
+            (log::Source::User, false),
+            (log::Source::User, true),
+            (log::Source::Schema, false),
+            (log::Source::Agent, false),
+        ]
+    );
+    assert_eq!(p.log[0].detail, "1 rows");
+    assert!(p.log[1].detail.starts_with("error: no such column: nope"));
+    assert_eq!(p.log[2].detail, "0 rows");
+    assert_eq!(p.log[1].sql, "SELECT nope;");
+    close(&mut p);
+
+    // The strip shows the last entry; Alt+L shows the last few.
+    let mut p = SqlPane::from_state(&Value::Null);
+    for (i, (detail, error)) in [("1 rows", false), ("error: no such table: t", true)]
+        .into_iter()
+        .enumerate()
+    {
+        p.log.push_back(log::Entry {
+            time: format!("09:41:0{i}Z"),
+            ms: 3,
+            source: log::Source::User,
+            detail: detail.into(),
+            sql: format!("SELECT {i} FROM t"),
+            error,
+        });
+    }
+    assert!(screen(&mut p)
+        .ends_with("log ▸ 09:41:01Z      3 ms  you     error: no such table: t SELECT 1 FROM t"));
+    key(&mut p, KeyCode::Char('l'), KeyModifiers::ALT);
+    insta::assert_snapshot!("sql_log_open", screen(&mut p));
+    p.command("sql.log", &[]).unwrap();
+    assert!(!p.log_open);
+}

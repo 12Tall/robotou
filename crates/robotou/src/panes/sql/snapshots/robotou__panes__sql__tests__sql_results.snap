@@ -12,7 +12,13 @@ SQL [READ ONLY] connected | no database
 
 
 
-
 Results [focused] | F6: query | arrows: rows/columns | Enter: inspect table
 null_value              empty_text              greeting
 NULL                    ""                      "你 好 "
+
+
+
+
+
+
+log ▸ nothing run yet (Alt+L opens)
