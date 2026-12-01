@@ -2,10 +2,12 @@
 //! UI and session persistence stay in the app; this crate has no terminal dependencies.
 
 mod database;
+pub mod export;
 mod worker;
 
 pub use database::{
     Cell, Database, OpenMode, QueryResult, MAX_CELL_BYTES, MAX_RESULT_BYTES, MAX_ROWS,
+    REFUSED_WRITE,
 };
 pub use worker::{Event, Worker};
 

@@ -12,10 +12,23 @@ use ratatui::{
     crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind},
     layout::Rect,
 };
-use robotou_core::{CommandSpec, Ctx, Handled, MenuItem, Pane, PaneKind};
+use robotou_core::{CommandSpec, Ctx, Handled, MenuItem, Pane, PaneEvent, PaneKind, SqlSnapshot};
 use robotou_editor::EditorPane;
 use robotou_sql::{Cell, Event, OpenMode, QueryResult, Worker};
 use serde_json::{json, Value};
+
+/// Rows `sql_query` returns when the call does not say, and at most.
+const AGENT_ROWS: usize = 50;
+const AGENT_MAX_ROWS: usize = 500;
+/// Rows of the last result `@sql` attaches.
+const SNAPSHOT_ROWS: usize = 50;
+
+/// A `sql_query` call of the agent, answered when its result comes back.
+struct AgentCall {
+    chat_id: u64,
+    call_id: String,
+    max_rows: usize,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ResultKind {
@@ -41,6 +54,8 @@ pub struct SqlPane {
     message: String,
     editor_area: Rect,
     result_area: Rect,
+    /// The agent's query running on the worker, if the running query is the agent's.
+    agent: Option<AgentCall>,
 }
 
 impl SqlPane {
@@ -71,7 +86,56 @@ impl SqlPane {
             left: 0,
             editor_area: Rect::default(),
             result_area: Rect::default(),
+            agent: None,
         }
+    }
+
+    /// `sql_query` from the agent (`request` is JSON: `chat_id`, `call_id`, `sql`, `max_rows`):
+    /// runs the statement read-only on the worker. The user's draft and results are left alone.
+    /// Answered at once when nothing can run.
+    fn agent_query(&mut self, request: &str, ctx: &mut Ctx) {
+        let request: Value = serde_json::from_str(request).unwrap_or(Value::Null);
+        let chat_id = request["chat_id"].as_u64().unwrap_or(0);
+        let call_id = request["call_id"].as_str().unwrap_or_default().to_string();
+        let max_rows = request["max_rows"]
+            .as_u64()
+            .map_or(AGENT_ROWS, |n| (n as usize).clamp(1, AGENT_MAX_ROWS));
+        let sql = request["sql"].as_str().unwrap_or_default().to_string();
+        let refusal = if !self.connected {
+            Some("no database is open in the sql tab; the user opens one with /sql-connect <path>")
+        } else if self.busy() || self.confirm_write {
+            Some("the sql tab is busy with the user's query; try again when it finishes")
+        } else {
+            None
+        };
+        if let Some(why) = refusal {
+            answer(ctx, chat_id, call_id, false, why.to_string());
+            return;
+        }
+        let started = self
+            .worker
+            .as_mut()
+            .map(|worker| worker.execute_read_only(sql, max_rows));
+        match started {
+            Some(Ok(())) => {
+                self.agent = Some(AgentCall {
+                    chat_id,
+                    call_id,
+                    max_rows,
+                });
+                self.message = "Running the agent's read-only query...".into();
+            }
+            Some(Err(err)) => answer(ctx, chat_id, call_id, false, format!("{err:#}")),
+            None => answer(ctx, chat_id, call_id, false, "no database is open".into()),
+        }
+    }
+
+    fn database_name(&self) -> String {
+        self.path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
     }
 
     fn busy(&self) -> bool {
@@ -323,6 +387,10 @@ impl Pane for SqlPane {
     }
 
     fn run_command(&mut self, id: &str, args: &[String], ctx: &mut Ctx) -> bool {
+        if id == "sql.agent_query" {
+            self.agent_query(args.first().map_or("", String::as_str), ctx);
+            return true;
+        }
         if id == "sql.prompt_connect" {
             ctx.run("cmdline.prefill", vec!["/sql-connect ".into()]);
             return true;
@@ -473,7 +541,30 @@ impl Pane for SqlPane {
         Handled::No
     }
 
+    fn sql_snapshot(&self) -> Option<SqlSnapshot> {
+        if !self.connected {
+            return None;
+        }
+        let (rows, markdown) = match &self.result {
+            Some(result) => (
+                result.rows.len().min(SNAPSHOT_ROWS),
+                robotou_sql::export::markdown(result, SNAPSHOT_ROWS),
+            ),
+            None => (0, String::new()),
+        };
+        Some(SqlSnapshot {
+            database: self.database_name(),
+            statement: self.editor.selection_text().unwrap_or_else(|| self.draft()),
+            rows,
+            markdown,
+        })
+    }
+
     fn tick(&mut self) -> bool {
+        self.tick_ctx(&mut Ctx::new())
+    }
+
+    fn tick_ctx(&mut self, ctx: &mut Ctx) -> bool {
         let mut changed = self.editor.tick();
         while let Some(event) = self.worker.as_mut().and_then(Worker::poll) {
             changed = true;
@@ -487,6 +578,22 @@ impl Pane for SqlPane {
                         }
                         Err(err) => format!("Error opening database: {err}"),
                     };
+                }
+                Event::Finished(result) if self.agent.is_some() => {
+                    let call = self.agent.take().expect("checked");
+                    let (ok, content) = match result {
+                        Ok(result) => (
+                            true,
+                            format!(
+                                "Database: {}\n\n{}",
+                                self.database_name(),
+                                robotou_sql::export::markdown(&result, call.max_rows)
+                            ),
+                        ),
+                        Err(err) => (false, err),
+                    };
+                    self.message = "Answered the agent's query.".into();
+                    answer(ctx, call.chat_id, call.call_id, ok, content);
                 }
                 Event::Finished(result) => match result {
                     Ok(result) => {
@@ -506,4 +613,14 @@ impl Pane for SqlPane {
         }
         changed
     }
+}
+
+/// Answers a `sql_query` call: the agent pane takes the result from the broadcast.
+fn answer(ctx: &mut Ctx, chat_id: u64, call_id: String, ok: bool, content: String) {
+    ctx.broadcast(PaneEvent::AgentToolResult {
+        chat_id,
+        call_id,
+        ok,
+        content,
+    });
 }

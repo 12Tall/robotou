@@ -301,7 +301,8 @@ api_key_command = ["pass", "show", "robotou/anthropic"]
 ```
 
 Use `/new-chat [provider]`, `/provider <name>` and `/ask <text>`.
-Mentions attach `@file path`, `@selection`, `@problems`, `@terminal` or `@page`.
+Mentions attach `@file path`, `@selection`, `@problems`, `@terminal`, `@page` or `@sql` (the open
+database, the SQL draft and the first 50 rows of your last result).
 Read-only local tools run automatically; edits, shell commands and network tools require approval.
 Review the diff or exact command before approving. `/agent log` shows the current chat's tool log.
 Chats and attached context are saved in sessions; treat session files as potentially sensitive.
@@ -341,6 +342,17 @@ characters within a value. Full-value inspection and result export are deferred.
 Writes require explicit confirmation and the header shows `WRITABLE!`. Cancellation is best effort,
 **not undo**: completed writes may persist. Disconnecting also rolls back any still-open transaction
 when the worker closes. Database creation already in progress is not undone by cancelling.
+
+The agent can read the open database with its `sql_query` tool, without asking: one statement that
+SQLite confirms cannot write (SELECT, WITH, VALUES, EXPLAIN) or an introspection pragma
+(`PRAGMA table_info(t)`, …), even when you enabled writable mode. Writes, transaction control and
+other pragmas are refused and left to you. It runs on the same connection, so it waits while your
+query runs ("busy"); your draft and results are not touched. It gets at most 500 rows (50 unless it
+asks) as a Markdown table.
+
+More SQL features (export, history, structure view, data view, editable grid, autocomplete, …) are
+being ported from an earlier implementation; see
+[the porting guide](milestones/m6-sql-port.md) for what exists and how to add one.
 
 Session restore keeps only the path and draft, not results, credentials, writable mode or live handles.
 Restored SQL panes stay disconnected until `/sql-connect`, and never replay saved SQL. Old SQL

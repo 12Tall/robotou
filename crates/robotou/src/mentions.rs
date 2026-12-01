@@ -2,7 +2,7 @@
 //! attach text to the message: the user sees each one as a chip, and the model gets the text as an
 //! extra block. The app supplies the data through [`Sources`]; this module only finds and formats it.
 
-use robotou_core::PageSnapshot;
+use robotou_core::{PageSnapshot, SqlSnapshot};
 
 /// Largest file `@file` attaches.
 pub const MAX_FILE_BYTES: u64 = 200 * 1024;
@@ -25,6 +25,8 @@ pub trait Sources {
     fn terminal(&self) -> Option<String>;
     /// The page the web tab shows, if one is loaded.
     fn page(&self) -> Option<PageSnapshot>;
+    /// The SQL tab: its database, statement and last result.
+    fn sql(&self) -> Option<SqlSnapshot>;
 }
 
 /// Attachments of a message as `(label, text)`. The label is the chip text, for example
@@ -80,6 +82,13 @@ pub fn expand(text: &str, sources: &dyn Sources) -> Result<Attachments, String> 
                     body,
                 )
             }
+            "@sql" => {
+                let sql = sources.sql().ok_or_else(|| {
+                    "no database to attach: open one in the sql tab with /sql-connect".to_string()
+                })?;
+                let label = format!("@sql {} · {} rows", sql.database, sql.rows);
+                (label, sql_body(&sql))
+            }
             "@page" => {
                 let page = sources.page().ok_or_else(|| {
                     "no page to attach: open a page in the web tab first".to_string()
@@ -98,6 +107,19 @@ pub fn expand(text: &str, sources: &dyn Sources) -> Result<Attachments, String> 
         }
     }
     Ok(out)
+}
+
+/// The database, the statement, then the last result.
+fn sql_body(sql: &SqlSnapshot) -> String {
+    let result = if sql.markdown.is_empty() {
+        "(no result yet)"
+    } else {
+        &sql.markdown
+    };
+    format!(
+        "Database: {}\n\nStatement:\n```sql\n{}\n```\n\nLast result:\n{result}",
+        sql.database, sql.statement
+    )
 }
 
 /// The title and URL of a page, then its text, cut to [`MAX_PAGE_BYTES`].
@@ -155,6 +177,7 @@ mod tests {
         terminal: Option<String>,
         problems: String,
         page: Option<PageSnapshot>,
+        sql: Option<SqlSnapshot>,
     }
 
     impl Sources for Fake {
@@ -176,6 +199,9 @@ mod tests {
         fn page(&self) -> Option<PageSnapshot> {
             self.page.clone()
         }
+        fn sql(&self) -> Option<SqlSnapshot> {
+            self.sql.clone()
+        }
     }
 
     fn none() -> Fake {
@@ -184,7 +210,28 @@ mod tests {
             terminal: None,
             problems: String::new(),
             page: None,
+            sql: None,
         }
+    }
+
+    #[test]
+    fn sql_mentions_attach_the_database_statement_and_result() {
+        let mut sources = none();
+        assert!(expand("look @sql", &sources)
+            .unwrap_err()
+            .contains("no database to attach"));
+        sources.sql = Some(SqlSnapshot {
+            database: "shop.db".into(),
+            statement: "SELECT * FROM t".into(),
+            rows: 1,
+            markdown: "| a |\n| --- |\n| 1 |\n\n1 rows\n".into(),
+        });
+        let found = expand("look @sql", &sources).unwrap();
+        assert_eq!(found[0].0, "@sql shop.db · 1 rows");
+        assert!(found[0]
+            .1
+            .starts_with("Database: shop.db\n\nStatement:\n```sql\nSELECT * FROM t\n```"));
+        assert!(found[0].1.contains("| 1 |"));
     }
 
     fn page(text: &str) -> PageSnapshot {
@@ -261,6 +308,7 @@ mod tests {
             terminal: Some("$ echo hi\nhi".into()),
             problems: String::new(),
             page: None,
+            sql: None,
         };
         let got = expand("@selection @terminal", &fake).unwrap();
         assert_eq!(got[0].0, "@selection · 2 lines");

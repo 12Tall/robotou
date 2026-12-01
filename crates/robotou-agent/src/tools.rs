@@ -104,6 +104,16 @@ pub fn all() -> Vec<ToolDef> {
             Risk::ReadOnly,
         ),
         def(
+            "sql_query",
+            "Run one read-only SQL statement on the SQLite database open in the user's sql tab and return the rows as a Markdown table. Accepted: statements SQLite confirms cannot write (SELECT, WITH … SELECT, VALUES, EXPLAIN) and introspection pragmas (PRAGMA table_info(t), index_list, foreign_key_list, …). Writes, transaction control and other pragmas are refused: ask the user to run those. Returns at most max_rows rows (default 50, at most 500).",
+            json!({
+                "sql": {"type": "string", "description": "One read-only SQL statement (SQLite dialect)."},
+                "max_rows": {"type": "integer", "description": "Rows to return (default 50, at most 500)."}
+            }),
+            &["sql"],
+            Risk::ReadOnly,
+        ),
+        def(
             "open_in_editor",
             "Open a file in the editor so the user sees it, optionally at a line. Does not change the file.",
             json!({
@@ -223,6 +233,7 @@ mod tests {
                 "read_page",
                 "run_command",
                 "search_text",
+                "sql_query",
                 "web_search",
                 "write_file"
             ]
@@ -239,6 +250,7 @@ mod tests {
             "git_status",
             "git_diff",
             "open_in_editor",
+            "sql_query",
         ] {
             assert_eq!(find(name).risk, Risk::ReadOnly, "{name}");
         }
@@ -288,6 +300,7 @@ mod tests {
             ("git_status", json!({})),
             ("git_diff", json!({"path": "a.rs"})),
             ("open_in_editor", json!({"path": "a.rs", "line": 4})),
+            ("sql_query", json!({"sql": "SELECT 1", "max_rows": 20})),
             ("write_file", json!({"path": "a.txt", "content": "x"})),
             (
                 "edit_file",
@@ -321,5 +334,6 @@ mod tests {
         .is_err());
         assert!(validate(&find("web_search").schema, &json!({"max_results": 3})).is_err());
         assert!(validate(&find("read_page").schema, &json!({})).is_err());
+        assert!(validate(&find("sql_query").schema, &json!({"max_rows": 3})).is_err());
     }
 }

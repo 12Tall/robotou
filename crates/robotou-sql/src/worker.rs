@@ -18,6 +18,8 @@ pub enum Event {
 struct Query {
     sql: String,
     cancelled: Arc<AtomicBool>,
+    /// `Some(rows)`: run only if it cannot change anything, keeping that many rows.
+    read_only_rows: Option<usize>,
 }
 
 /// Opening and all SQL work happen off the UI thread. Only one request can be active.
@@ -62,9 +64,11 @@ impl Worker {
                     return;
                 }
                 while let Ok(query) = incoming.recv() {
-                    let result = db
-                        .execute(&query.sql, query.cancelled)
-                        .map_err(|e| format!("{e:#}"));
+                    let result = match query.read_only_rows {
+                        Some(rows) => db.execute_read_only(&query.sql, rows, query.cancelled),
+                        None => db.execute(&query.sql, query.cancelled),
+                    }
+                    .map_err(|e| format!("{e:#}"));
                     if outgoing.send(Event::Finished(result)).is_err() {
                         break;
                     }
@@ -80,6 +84,15 @@ impl Worker {
     }
 
     pub fn execute(&mut self, sql: String) -> Result<()> {
+        self.send(sql, None)
+    }
+
+    /// Like [`Worker::execute`], through [`crate::Database::execute_read_only`].
+    pub fn execute_read_only(&mut self, sql: String, max_rows: usize) -> Result<()> {
+        self.send(sql, Some(max_rows))
+    }
+
+    fn send(&mut self, sql: String, read_only_rows: Option<usize>) -> Result<()> {
         if !self.ready {
             bail!("database is not ready");
         }
@@ -90,6 +103,7 @@ impl Worker {
         self.requests.try_send(Query {
             sql,
             cancelled: cancelled.clone(),
+            read_only_rows,
         })?;
         self.active = Some(cancelled);
         Ok(())
