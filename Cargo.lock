@@ -1994,6 +1994,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "robotou-dap"
+version = "0.1.0"
+dependencies = [
+ "robotou-lsp",
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
 name = "robotou-editor"
 version = "0.1.0"
 dependencies = [

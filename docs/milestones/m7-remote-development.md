@@ -464,3 +464,46 @@ connection.
   - Found by the gate: an `ssh` sent SIGTERM exits with 0 and is rightly treated as stopped, so
     the first outage method (killing `ssh`) did not model a dropped network. Fixed in the test.
     A forward whose `ssh` dies from a signal (code `None`) now counts as lost too.
+
+## M7.6 — Optional robotou server
+
+**Deferred** (2026-12-01, the user's decision). The lightweight mode (system OpenSSH, SFTP,
+tmux) passes every gate through M7.5, so a server deployed to hosts is not needed yet. Reasons
+to pick it up later: remote content search or file watching that is too slow over SFTP, or
+services that must outlive the SSH connection beyond what tmux gives. Until then nothing is
+deployed to hosts; `robotou-protocol` and `robotou-server` stay unbuilt.
+
+## M7.7 — Advanced development and final QA
+
+In progress. Gate: supported debug workflows verified, known limitations documented, no
+regressions in local or lightweight remote development.
+
+Plan:
+
+- [ ] Debugging over the Debug Adapter Protocol, with GDB's own adapter (`gdb -i dap`, GDB 14+)
+      as the first supported one. It speaks DAP over stdio, so it works like the language
+      servers: run locally, or as `ssh <host> -- gdb -i dap` in a remote workspace, with source
+      paths mapped between the cache and the host. No adapter has to be installed beyond gdb.
+  - [x] A DAP client and session (`robotou-dap`). `DapClient` runs the adapter on its own
+        threads (framing shared with the LSP crate), maps paths with the LSP crate's `UriMap`
+        when given one, refuses reverse requests (`runInTerminal`), and keeps the adapter's last
+        stderr to say why it ended. `Session` follows the protocol's order (`initialize`,
+        `launch`, breakpoints after `initialized`, then `configurationDone`). On a stop it asks
+        for the stack, the selected frame's scopes and their variables (expensive scopes on
+        demand); variables expand and collapse; answers about an earlier stop are dropped. A
+        step or continue counts as running at once (gdb sends no `continued`), and one that
+        fails leaves the program stopped where it was. Ending the adapter happens off the UI
+        thread.
+  - [x] Tests: a fake adapter over in-memory pipes (`testing` feature). Covered: protocol order,
+        stops with stack and variables, step and continue to the end with the exit code and
+        output, expand/collapse and expensive scopes, another frame, a failed step,
+        breakpoints changed while running, paths mapped both ways, an adapter that cannot
+        start or exits at once (its stderr is the reason). Real gdb (`tests/gdb.rs`, opt-in;
+        CI installs gdb on Linux and runs it): a Rust program built with debug info stops at
+        a breakpoint in `add` with `a = 2`, `b = 3`, steps forward, shows `x = 2` in
+        `main`'s frame, and runs to exit code 0 with its output.
+  - [ ] A debug pane and commands; breakpoints in the editor gutter; the stopped line shown.
+  - [ ] Remote: the adapter on the host, paths mapped, sources fetched on demand.
+- [ ] Mosh: assess as an optional terminal transport (findings only).
+- [ ] Containers, WSL and other architectures: assess (findings only).
+- [ ] Hardening: performance, security, cross-platform and long-running regression checks.

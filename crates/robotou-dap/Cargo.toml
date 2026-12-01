@@ -1,0 +1,15 @@
+[package]
+name = "robotou-dap"
+version.workspace = true
+edition.workspace = true
+description = "Debugging for robotou: a Debug Adapter Protocol client and the debug session it drives"
+publish = false
+
+[dependencies]
+robotou-lsp = { path = "../robotou-lsp" }
+serde_json.workspace = true
+tracing.workspace = true
+
+[features]
+# A fake debug adapter for tests of this crate and of the app.
+testing = []
