@@ -3,6 +3,7 @@
 
 mod database;
 pub mod export;
+pub mod split;
 mod worker;
 
 pub use database::{

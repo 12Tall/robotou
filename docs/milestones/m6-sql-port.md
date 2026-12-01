@@ -45,7 +45,7 @@ Steps for a feature:
 | --- | --- | --- | --- |
 | Agent `sql_query` (read-only) and `@sql` | `pane/agent_sql.rs`, `robotou/src/agent_tools.rs`, `mentions.rs` | Database (`execute_read_only`), worker, pane, agent | **Ported** (see below) |
 | Copy/export results: CSV, JSON, Markdown, SQL INSERTs | `export.rs` | Export, pane menu | **Ported** (see below) |
-| Statement splitter; run the statement under the cursor / run all | `sqlsplit.rs`, `pane/console.rs` | Database (splitter), pane | Not yet |
+| Statement splitter; run the statement under the cursor / run all | `sqlsplit.rs`, `pane/console.rs` | Database (splitter), pane | **Ported** (see below) |
 | Query history per connection, searchable | `pane/history.rs` | Pane, data dir | Not yet |
 | SQL log strip (every statement run, with time and rows) | `pane/views.rs`, `pane/draw.rs` | Pane | Not yet |
 | Structure view (columns, indexes, foreign keys, checks, CREATE) | `schema.rs`, `pane/structure.rs` | Database (schema), pane | Not yet; main has `/sql-columns` |
@@ -84,3 +84,16 @@ Steps for a feature:
   clipboard. `/sql-export <format> <new-path>` writes a new file (never overwriting); INSERTs
   name the table after the file. Both are in the Esc menu (`y`, `x`).
 - #8's copy of the cell or row under the cursor is not ported; it belongs with the data view.
+
+### Ported: statement splitter, run statement at cursor, run all
+
+- `robotou_sql::split` is #8's lexer and splitter (strings, quoted names, comments, trigger
+  bodies) with byte ranges. #8's `classify`, `is_unbounded_write` and `leading_keyword` are not
+  ported: main relies on SQLite's own read-only check. Port them with the feature that needs them
+  (the unbounded-write prompt, say).
+- `statement_at` differs from #8: between statements it gives the nearest one before the cursor
+  (the first, above it), not nothing.
+- Ctrl+Enter / `/sql-run` runs the selection or the statement at the cursor. Ctrl+Shift+Enter /
+  `/sql-run-all` / Esc `u` queues the statements in the pane and sends them to the worker one
+  at a time, stopping at the first error or a cancel. Unlike #8 there is no automatic `BEGIN`:
+  that comes with explicit transactions. #8's F9 keys are not used: F9 is the breakpoint key.
