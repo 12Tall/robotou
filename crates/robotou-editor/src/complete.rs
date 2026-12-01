@@ -61,6 +61,26 @@ pub fn rank(items: &[CompletionItem], prefix: &str) -> Vec<usize> {
     scored.into_iter().map(|(_, index)| index).collect()
 }
 
+/// The characters that ask a language server for completions or parameter help.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Triggers {
+    pub completion: Vec<char>,
+    pub signature: Vec<char>,
+    pub signature_retrigger: Vec<char>,
+}
+
+impl Default for Triggers {
+    /// Until a server says otherwise: member access and paths for completions, a call's `(` for
+    /// parameter help and `,` to update it.
+    fn default() -> Triggers {
+        Triggers {
+            completion: vec!['.', ':', '>'],
+            signature: vec!['('],
+            signature_retrigger: vec![','],
+        }
+    }
+}
+
 /// Text to insert with snippet syntax removed: `$0` and `$1` go, `${1:name}` leaves `name`.
 pub fn strip_snippet(text: &str) -> String {
     if !text.contains('$') {
@@ -324,6 +344,16 @@ impl EditorPane {
         }
     }
 
+    /// The trigger characters for the active file: its language server's, once it has said,
+    /// else the defaults.
+    fn active_triggers(&self) -> Triggers {
+        self.active_path()
+            .and_then(robotou_core::lsp::language_for_path)
+            .and_then(|language| self.triggers.get(language))
+            .cloned()
+            .unwrap_or_default()
+    }
+
     /// Asks for parameter help at the cursor.
     pub(crate) fn request_signature(&mut self, ctx: &mut Ctx) {
         self.lsp_at_cursor(ctx, |pos| LspCallKind::SignatureHelp { pos });
@@ -519,36 +549,53 @@ impl EditorPane {
         if !changed {
             return;
         }
-        match typed {
-            Some(c) if is_word_char(c) => {
-                if word_before {
-                    self.request_completion(ctx, None, false);
-                }
+        let Some(c) = typed else {
+            return;
+        };
+        let triggers = self.active_triggers();
+        if is_word_char(c) {
+            if word_before {
+                self.request_completion(ctx, None, false);
             }
-            Some(c @ ('.' | ':' | '>')) => self.request_completion(ctx, Some(c), false),
-            Some('(') => {
-                match self.signature.as_mut() {
-                    Some(sig) if sig.line == line => sig.depth += 1,
-                    _ => {
-                        self.signature = Some(Signature {
-                            line,
-                            depth: 1,
-                            shown: None,
-                        })
-                    }
+        } else if triggers.completion.contains(&c) {
+            self.request_completion(ctx, Some(c), false);
+        }
+        // Parameter help: `(` and `)` keep count of the calls opened on this line, so the popup
+        // closes with the call it was opened for.
+        match c {
+            '(' => match self.signature.as_mut() {
+                Some(sig) if sig.line == line => sig.depth += 1,
+                _ => {
+                    self.signature = Some(Signature {
+                        line,
+                        depth: 1,
+                        shown: None,
+                    })
                 }
-                self.request_signature(ctx);
-            }
-            Some(',') if self.signature.is_some() => self.request_signature(ctx),
-            Some(')') => {
+            },
+            ')' => {
                 if let Some(sig) = self.signature.as_mut() {
                     sig.depth = sig.depth.saturating_sub(1);
                     if sig.depth == 0 {
                         self.signature = None;
                     }
                 }
+                return;
             }
             _ => {}
+        }
+        let open = self.signature.is_some();
+        if c == '(' || (open && triggers.signature_retrigger.contains(&c)) {
+            self.request_signature(ctx);
+        } else if triggers.signature.contains(&c) {
+            if !open {
+                self.signature = Some(Signature {
+                    line,
+                    depth: 1,
+                    shown: None,
+                });
+            }
+            self.request_signature(ctx);
         }
     }
 
@@ -857,6 +904,67 @@ mod tests {
         let mut ctx = Ctx::new();
         pane.handle_key(KeyEvent::new(code, mods), &mut ctx);
         ctx
+    }
+
+    /// The LSP calls a key press asked for: completion triggers and parameter-help requests.
+    fn calls(mut ctx: Ctx) -> Vec<String> {
+        ctx.take_requests()
+            .into_iter()
+            .filter_map(|r| match r {
+                robotou_core::Request::Lsp(call) => Some(match call.kind {
+                    LspCallKind::Completion { trigger, .. } => format!("complete {trigger:?}"),
+                    LspCallKind::SignatureHelp { .. } => "signature".to_string(),
+                    other => format!("{other:?}"),
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn typed_characters_trigger_what_the_language_server_declared() {
+        let path = scratch("triggers.rs", "x\n");
+        let mut pane = pane_with(&path);
+        let type_char = |pane: &mut EditorPane, c: char| {
+            calls(press(pane, KeyCode::Char(c), KeyModifiers::NONE))
+        };
+        // Before the server has said: the defaults.
+        assert_eq!(type_char(&mut pane, '.'), ["complete Some('.')"]);
+        assert!(type_char(&mut pane, '$').is_empty());
+
+        let triggers = LspReply::Triggers {
+            language: "rust".into(),
+            completion: vec!['$'],
+            signature: vec!['(', '<'],
+            signature_retrigger: vec![','],
+        };
+        pane.handle_event(
+            &PaneEvent::Lsp(std::sync::Arc::new(triggers)),
+            &mut Ctx::new(),
+        );
+        assert_eq!(type_char(&mut pane, '$'), ["complete Some('$')"]);
+        assert!(
+            type_char(&mut pane, '.').is_empty(),
+            "not a trigger of this server"
+        );
+        // `,` asks again only while parameter help is open; `<` opens it.
+        assert!(type_char(&mut pane, ',').is_empty());
+        assert_eq!(type_char(&mut pane, '<'), ["signature"]);
+        assert_eq!(type_char(&mut pane, ','), ["signature"]);
+
+        // Another language keeps the defaults.
+        let other = scratch("triggers.py", "x\n");
+        let mut pane = pane_with(&other);
+        pane.handle_event(
+            &PaneEvent::Lsp(std::sync::Arc::new(LspReply::Triggers {
+                language: "rust".into(),
+                completion: vec!['$'],
+                signature: Vec::new(),
+                signature_retrigger: Vec::new(),
+            })),
+            &mut Ctx::new(),
+        );
+        assert_eq!(type_char(&mut pane, '.'), ["complete Some('.')"]);
     }
 
     fn make_value() -> CompletionItem {

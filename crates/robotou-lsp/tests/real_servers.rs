@@ -125,4 +125,18 @@ fn rust_analyzer_hovers_a_function_signature() {
         found,
         "no hover with the signature within 120 s; status: {status:?}; replies: {seen:?}"
     );
+    // It declared its trigger characters when it started: `.` for member completion and `(`
+    // for parameter help.
+    let triggers = seen.iter().find_map(|reply| match reply {
+        LspReply::Triggers {
+            language,
+            completion,
+            signature,
+            ..
+        } if language == "rust" => Some((completion.clone(), signature.clone())),
+        _ => None,
+    });
+    let (completion, signature) = triggers.expect("no trigger characters from rust-analyzer");
+    assert!(completion.contains(&'.'), "{completion:?}");
+    assert!(signature.contains(&'('), "{signature:?}");
 }

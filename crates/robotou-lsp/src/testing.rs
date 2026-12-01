@@ -95,6 +95,11 @@ fn fake_server(
                     json!({"capabilities": {
                         "textDocumentSync": {"openClose": true, "change": sync},
                         "positionEncoding": opts.encoding,
+                        "completionProvider": {"triggerCharacters": [".", "::", "$"]},
+                        "signatureHelpProvider": {
+                            "triggerCharacters": ["(", "<"],
+                            "retriggerCharacters": [","]
+                        },
                     }}),
                 ));
             }

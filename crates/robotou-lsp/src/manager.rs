@@ -512,6 +512,13 @@ impl LspManager {
             }
         };
         let (encoding, incremental) = translate::negotiated(&value);
+        let (completion, signature, signature_retrigger) = translate::triggers(&value);
+        self.out.push(LspReply::Triggers {
+            language: key.0.clone(),
+            completion,
+            signature,
+            signature_retrigger,
+        });
         server.encoding = encoding;
         server.incremental = incremental;
         server.state = ServerState::Running;
