@@ -254,18 +254,39 @@ impl SqlPane {
         }
         let width = results.width.clamp(1, 24);
         let visible_cols = (results.width / width).max(1) as usize;
-        // Keys of the visible rows, when the data view's table can be edited.
+        // The columns shown follow the cell cursor.
+        self.col = self.col.min(result.columns.len().saturating_sub(1));
+        if self.col < self.left {
+            self.left = self.col;
+        } else if self.col >= self.left + visible_cols {
+            self.left = self.col + 1 - visible_cols;
+        }
+        // The data view's edits, when its table can be edited: rows of the page by key, then
+        // the new rows after them.
         let edits = self
             .edits
             .as_ref()
             .filter(|_| self.result_kind == super::ResultKind::Data);
-        let keys: Vec<Option<Vec<String>>> = result
-            .rows
-            .iter()
-            .skip(self.top)
-            .take(visible_rows)
-            .map(|row| edits.and_then(|e| e.row_key(&result.columns, row).ok()))
+        let new_rows = edits.map_or(0, |e| e.new_rows());
+        let shown: Vec<(usize, Option<super::RowRef>)> = (self.top
+            ..(result.rows.len() + new_rows).min(self.top + visible_rows))
+            .map(|index| {
+                let row = match result.rows.get(index) {
+                    Some(row) => edits
+                        .and_then(|e| e.row_key(&result.columns, row).ok())
+                        .map(super::RowRef::Existing),
+                    None => Some(super::RowRef::New(index - result.rows.len())),
+                };
+                (index, row)
+            })
             .collect();
+        let pending_text = |value: &robotou_sql::edits::Value| match value {
+            robotou_sql::edits::Value::Null => "NULL".to_string(),
+            robotou_sql::edits::Value::Text(t) => display_cell(&Cell::Text {
+                text: t.clone(),
+                truncated: false,
+            }),
+        };
         for (slot, column) in (self.left..result.columns.len())
             .take(visible_cols)
             .enumerate()
@@ -283,42 +304,47 @@ impl SqlPane {
                 },
                 _ => "",
             };
-            Paragraph::new(format!("{}{marker}", result.columns[column]))
+            let name = &result.columns[column];
+            Paragraph::new(format!("{name}{marker}"))
                 .style(Style::default().add_modifier(Modifier::BOLD))
                 .render(Rect::new(x, results.y + 1, cell_width, 1), buf);
-            for (offset, row) in result
-                .rows
-                .iter()
-                .skip(self.top)
-                .take(visible_rows)
-                .enumerate()
-            {
-                let selected = self.top + offset == self.selected;
-                let mut style = if focused && self.results_focus && selected {
+            for (offset, (index, row)) in shown.iter().enumerate() {
+                let selected = *index == self.selected;
+                let active = focused && self.results_focus;
+                let mut style = if active && selected {
                     Style::default().bg(Color::DarkGray)
                 } else {
                     Style::default()
                 };
-                let key = keys[offset].as_deref();
-                let mut text = display_cell(&row[column]);
-                if let (Some(edits), Some(key)) = (edits, key) {
-                    if edits.is_deleted(key) {
-                        style = style.fg(Color::Red).add_modifier(Modifier::CROSSED_OUT);
-                    } else if let Some(value) = edits.pending(key, &result.columns[column]) {
-                        style = style.fg(Color::Yellow);
-                        text = match value {
-                            robotou_sql::edits::Value::Null => "NULL".into(),
-                            robotou_sql::edits::Value::Text(t) => display_cell(&Cell::Text {
-                                text: t.clone(),
-                                truncated: false,
-                            }),
-                        };
+                let mut text = match result.rows.get(*index) {
+                    Some(cells) => display_cell(&cells[column]),
+                    None => "DEFAULT".into(),
+                };
+                match (edits, row) {
+                    (Some(edits), Some(super::RowRef::Existing(key))) => {
+                        if edits.is_deleted(key) {
+                            style = style.fg(Color::Red).add_modifier(Modifier::CROSSED_OUT);
+                        } else if let Some(value) = edits.pending(key, name) {
+                            style = style.fg(Color::Yellow);
+                            text = pending_text(value);
+                        }
                     }
+                    (Some(edits), Some(super::RowRef::New(i))) => {
+                        style = style.fg(Color::Green);
+                        match edits.new_value(*i, name) {
+                            Some(value) => text = pending_text(value),
+                            None => style = style.add_modifier(Modifier::DIM),
+                        }
+                    }
+                    _ => {}
+                }
+                if active && selected && column == self.col {
+                    style = style.add_modifier(Modifier::REVERSED);
                 }
                 if let Some(edit) = self
                     .cell_edit
                     .as_ref()
-                    .filter(|e| selected && column == self.left && Some(e.key.as_slice()) == key)
+                    .filter(|e| selected && column == self.col && Some(&e.row) == row.as_ref())
                 {
                     style = Style::default().fg(Color::Black).bg(Color::Yellow);
                     // The end of the text, so the cursor stays in view.
