@@ -4,6 +4,7 @@ mod agent;
 mod agent_remote;
 mod agent_tools;
 mod app;
+mod debug;
 mod logging;
 mod lsp;
 mod mentions;
@@ -19,6 +20,8 @@ mod ui;
 
 #[cfg(test)]
 mod agent_tests;
+#[cfg(test)]
+mod debug_tests;
 #[cfg(test)]
 mod lsp_tests;
 #[cfg(test)]

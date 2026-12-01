@@ -980,7 +980,11 @@ impl Pane for AgentPane {
                     self.chats[index].set_card_lines(call_id, lines.clone());
                 }
             }
-            PaneEvent::GitStatus(_) | PaneEvent::Lsp(_) | PaneEvent::Locations { .. } => {}
+            PaneEvent::GitStatus(_)
+            | PaneEvent::Lsp(_)
+            | PaneEvent::Locations { .. }
+            | PaneEvent::DebugMarks(_)
+            | PaneEvent::Debug(_) => {}
         }
     }
 

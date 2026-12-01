@@ -1,0 +1,220 @@
+//! The debug pane: the session's state, the stack of the paused thread, the variables of the
+//! selected frame, the program's output and the breakpoints. The app owns the session and sends
+//! a snapshot ([`DebugView`]) whenever it changes; Enter on a row asks the app to act.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use ratatui::buffer::Buffer;
+use ratatui::crossterm::event::{KeyCode, KeyEvent};
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Paragraph, Widget};
+use robotou_core::{Ctx, DebugView, Handled, Pane, PaneEvent, PaneKind};
+
+use super::list::{display_path, render_rows, ListCursor};
+
+/// Output lines shown at the bottom of the pane.
+const OUTPUT_SHOWN: usize = 12;
+
+/// What Enter does on a row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Action {
+    /// Show this frame's variables and its place.
+    Frame(usize),
+    /// Expand or collapse a variable (or fetch an expensive scope: row 0 of an empty scope).
+    Toggle(usize, usize),
+    /// Open a file at a 1-based line.
+    Open(std::path::PathBuf, usize),
+}
+
+/// The debug pane.
+#[derive(Default)]
+pub struct DebugPane {
+    root: Option<std::path::PathBuf>,
+    view: Arc<DebugView>,
+    cursor: ListCursor,
+}
+
+impl DebugPane {
+    pub fn from_state(state: &serde_json::Value) -> Self {
+        DebugPane {
+            root: super::list::root_from_state(state),
+            ..Self::default()
+        }
+    }
+
+    fn place(&self, path: &Path, line: usize) -> String {
+        let name = display_path(path, self.root.as_deref());
+        format!("{name}:{line}")
+    }
+
+    /// The lines drawn, each with what Enter does on it (`None`: a heading or plain text).
+    fn rows(&self) -> Vec<(Line<'static>, Option<Action>)> {
+        let view = &self.view;
+        let bold = Style::default().add_modifier(Modifier::BOLD);
+        let dim = Style::default().fg(Color::DarkGray);
+        let mut rows = vec![(Line::styled(view.status.clone(), bold), None)];
+        if !view.active && view.frames.is_empty() {
+            rows.push((
+                Line::styled(
+                    "F9 sets a breakpoint on the cursor line; /debug <program> [args] starts.",
+                    dim,
+                ),
+                None,
+            ));
+        }
+        if view.paused {
+            rows.push((Line::styled("Stack", bold), None));
+            for (i, frame) in view.frames.iter().enumerate() {
+                let mark = if i == view.selected_frame {
+                    "▸ "
+                } else {
+                    "  "
+                };
+                let place = frame
+                    .place
+                    .as_ref()
+                    .map(|(p, l)| self.place(p, *l))
+                    .unwrap_or_else(|| "(no source)".into());
+                let line = Line::from(vec![
+                    Span::raw(format!("{mark}{} ", frame.name)),
+                    Span::styled(place, dim),
+                ]);
+                rows.push((line, Some(Action::Frame(i))));
+            }
+            for (s, scope) in view.scopes.iter().enumerate() {
+                rows.push((Line::styled(scope.name.clone(), bold), None));
+                if scope.rows.is_empty() {
+                    let (text, action) = if scope.expensive {
+                        ("  (Enter to load)", Some(Action::Toggle(s, 0)))
+                    } else {
+                        ("  (none)", None)
+                    };
+                    rows.push((Line::styled(text, dim), action));
+                }
+                for (r, var) in scope.rows.iter().enumerate() {
+                    let indent = "  ".repeat(var.depth + 1);
+                    let fold = match (var.expandable, var.expanded) {
+                        (true, true) => "▾ ",
+                        (true, false) => "▸ ",
+                        _ => "  ",
+                    };
+                    let mut spans = vec![Span::raw(format!("{indent}{fold}{}", var.name))];
+                    if let Some(t) = &var.type_name {
+                        spans.push(Span::styled(format!(": {t}"), dim));
+                    }
+                    spans.push(Span::raw(format!(" = {}", var.value)));
+                    let action = var.expandable.then_some(Action::Toggle(s, r));
+                    rows.push((Line::from(spans), action));
+                }
+            }
+        }
+        if !view.breakpoints.is_empty() {
+            rows.push((Line::styled("Breakpoints", bold), None));
+            for (path, line, verified) in &view.breakpoints {
+                let glyph = if *verified { "● " } else { "○ " };
+                let text = Line::from(vec![
+                    Span::styled(format!("  {glyph}"), Style::default().fg(Color::Red)),
+                    Span::raw(self.place(path, *line)),
+                ]);
+                rows.push((text, Some(Action::Open(path.clone(), *line))));
+            }
+        }
+        if !view.output.is_empty() {
+            rows.push((Line::styled("Output", bold), None));
+            let skip = view.output.len().saturating_sub(OUTPUT_SHOWN);
+            for line in &view.output[skip..] {
+                rows.push((Line::raw(format!("  {line}")), None));
+            }
+        }
+        rows
+    }
+
+    /// Indexes (into [`DebugPane::rows`]) of the rows Enter does something on.
+    fn actionable(rows: &[(Line<'static>, Option<Action>)]) -> Vec<usize> {
+        rows.iter()
+            .enumerate()
+            .filter(|(_, (_, a))| a.is_some())
+            .map(|(i, _)| i)
+            .collect()
+    }
+}
+
+impl Pane for DebugPane {
+    fn kind(&self) -> PaneKind {
+        PaneKind::Debug
+    }
+
+    fn title(&self) -> String {
+        "Debug".into()
+    }
+
+    fn save_state(&self) -> serde_json::Value {
+        serde_json::json!({ "root": self.root.as_ref().map(|r| r.to_string_lossy().into_owned()) })
+    }
+
+    fn render(&mut self, area: Rect, screen: &mut Buffer, _focused: bool) {
+        let rows = self.rows();
+        let actionable = Self::actionable(&rows);
+        if actionable.is_empty() {
+            let lines: Vec<Line> = rows.into_iter().map(|(l, _)| l).collect();
+            Paragraph::new(lines).render(area, screen);
+            return;
+        }
+        self.cursor.clamp(actionable.len());
+        let selected_row = actionable[self.cursor.selected];
+        let lines = rows.into_iter().map(|(l, _)| l).collect();
+        render_rows(area, screen, lines, selected_row, &mut self.cursor);
+    }
+
+    fn handle_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
+        let rows = self.rows();
+        let actionable = Self::actionable(&rows);
+        if self.cursor.handle_key(&key, actionable.len()) {
+            return Handled::Yes;
+        }
+        if key.code != KeyCode::Enter {
+            return Handled::No;
+        }
+        let Some(action) = actionable
+            .get(self.cursor.selected)
+            .and_then(|&i| rows[i].1.clone())
+        else {
+            return Handled::Yes;
+        };
+        match action {
+            Action::Frame(i) => ctx.run("debug.frame", vec![i.to_string()]),
+            Action::Toggle(s, r) => ctx.run("debug.toggle_var", vec![s.to_string(), r.to_string()]),
+            Action::Open(path, line) => ctx.run(
+                "lsp.jump",
+                vec![
+                    path.to_string_lossy().into_owned(),
+                    line.saturating_sub(1).to_string(),
+                    "0".into(),
+                ],
+            ),
+        }
+        Handled::Yes
+    }
+
+    fn handle_event(&mut self, ev: &PaneEvent, _ctx: &mut Ctx) {
+        if let PaneEvent::Debug(view) = ev {
+            self.view = Arc::clone(view);
+        }
+    }
+
+    fn hints(&self) -> Vec<(String, String)> {
+        [
+            ("Enter", "open"),
+            ("F5", "continue"),
+            ("F10", "over"),
+            ("F11", "into"),
+            ("⇧F5", "stop"),
+        ]
+        .into_iter()
+        .map(|(key, label)| (key.to_string(), label.to_string()))
+        .collect()
+    }
+}

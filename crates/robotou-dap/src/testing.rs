@@ -82,7 +82,12 @@ impl Fake {
                     );
                 }
                 "launch" => {
-                    self.source = args["source"].as_str().unwrap_or_default().to_string();
+                    // The program is its own source when no `source` is given.
+                    self.source = args["source"]
+                        .as_str()
+                        .or(args["program"].as_str())
+                        .unwrap_or_default()
+                        .to_string();
                     self.lines = args["lines"].as_u64().unwrap_or(10) as u32;
                     self.launch_seq = Some(seq);
                     send(&mut self, json!({"type": "event", "event": "initialized"}));
@@ -139,7 +144,8 @@ impl Fake {
                 "scopes" => {
                     let scopes = json!([
                         {"name": "Locals", "variablesReference": 1, "expensive": false},
-                        {"name": "Registers", "variablesReference": 2, "expensive": true}
+                        {"name": "Registers", "variablesReference": 2, "expensive": false,
+                         "presentationHint": "registers"}
                     ]);
                     send(&mut self, ok(json!({"scopes": scopes})));
                 }

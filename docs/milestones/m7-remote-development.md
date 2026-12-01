@@ -502,7 +502,25 @@ Plan:
         CI installs gdb on Linux and runs it): a Rust program built with debug info stops at
         a breakpoint in `add` with `a = 2`, `b = 3`, steps forward, shows `x = 2` in
         `main`'s frame, and runs to exit code 0 with its output.
-  - [ ] A debug pane and commands; breakpoints in the editor gutter; the stopped line shown.
+  - [x] A debug pane and commands; breakpoints in the editor gutter; the stopped line shown.
+    - `robotou-core` carries the data only (`DebugMarks` for editors, `DebugView` for the pane,
+      `PaneKind::Debug`), so panes do not depend on the debugger crate. The app owns the session
+      and the breakpoints (kept between runs) and broadcasts marks and view only when they
+      change.
+    - `/debug <program> [args…]` (relative to the project), F5 continue or run the last program
+      again, F10/F11/Shift+F11 step, Shift+F5 stop, F9 breakpoint on the cursor line,
+      `/debug pause`, `/debug open`. Debug commands do not ask to leave the focused editor.
+    - Gutter: `▶` (and a tint) on the paused line, `●` for a breakpoint gdb confirmed, `○`
+      before that. A pause opens the editor at its line. The pane lists the status, the stack,
+      the selected frame's variables (Enter: frame, expand, load), breakpoints (Enter opens) and
+      the last output lines.
+    - Register scopes load on demand: gdb does not mark them costly, and they pushed everything
+      else out of the pane in the real-gdb run.
+    - Tests: F9 marks, usage and missing-program notices, a whole run with the fake adapter
+      (pause, step, continue, expand, end, F5 again, Shift+F5), a breakpoint set while running,
+      Enter in the pane, an adapter that cannot start. Real gdb in the app (opt-in, run in CI on
+      Linux): F9, `/debug prog`, the pause in the gutter and the pane (`a = 2`, `b = 3`, both
+      frames), a step, and the end with the program's output.
   - [ ] Remote: the adapter on the host, paths mapped, sources fetched on demand.
 - [ ] Mosh: assess as an optional terminal transport (findings only).
 - [ ] Containers, WSL and other architectures: assess (findings only).

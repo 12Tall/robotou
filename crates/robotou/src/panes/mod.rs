@@ -1,6 +1,7 @@
 //! Pane construction. Every pane is created through [`make_pane`], so that the default
 //! workspace and restored sessions share one path.
 
+pub(crate) mod debug;
 mod list;
 pub mod placeholder;
 mod problems;
@@ -40,6 +41,7 @@ pub fn make_pane(kind: &PaneKind, state: &Value) -> Box<dyn robotou_core::Pane> 
             return Box::new(sql::SqlPane::from_state(state));
         }
         PaneKind::Problems => return Box::new(ProblemsPane::from_state(state)),
+        PaneKind::Debug => return Box::new(debug::DebugPane::from_state(state)),
         PaneKind::Usages => return Box::new(UsagesPane::from_state(state)),
         PaneKind::Placeholder(name) if name == "keys" => ("keys".into(), saved_lines(state)),
         PaneKind::Placeholder(name) if name == "empty" => {

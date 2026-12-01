@@ -237,6 +237,12 @@ impl Keymap {
         add(&mut km, "alt+q", "app.quit");
         add(&mut km, "ctrl+alt+left", "nav.back");
         add(&mut km, "ctrl+alt+right", "nav.forward");
+        add(&mut km, "f5", "debug.continue");
+        add(&mut km, "shift+f5", "debug.stop");
+        add(&mut km, "f9", "debug.toggle_breakpoint");
+        add(&mut km, "f10", "debug.step_over");
+        add(&mut km, "f11", "debug.step_in");
+        add(&mut km, "shift+f11", "debug.step_out");
         add(&mut km, "f2", "problems.next");
         add(&mut km, "shift+f2", "problems.prev");
         for (key, cmd) in [

@@ -1925,6 +1925,7 @@ dependencies = [
  "robotou-agent",
  "robotou-browser",
  "robotou-core",
+ "robotou-dap",
  "robotou-editor",
  "robotou-files",
  "robotou-git",

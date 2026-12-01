@@ -14,6 +14,7 @@ serde.workspace = true
 robotou-agent = { path = "../robotou-agent" }
 robotou-browser = { path = "../robotou-browser" }
 robotou-core = { path = "../robotou-core" }
+robotou-dap = { path = "../robotou-dap" }
 robotou-editor = { path = "../robotou-editor" }
 robotou-files = { path = "../robotou-files" }
 robotou-git = { path = "../robotou-git" }
@@ -40,3 +41,4 @@ vt100.workspace = true
 robotou-agent = { path = "../robotou-agent", features = ["testing"] }
 robotou-browser = { path = "../robotou-browser", features = ["testing"] }
 robotou-lsp = { path = "../robotou-lsp", features = ["testing"] }
+robotou-dap = { path = "../robotou-dap", features = ["testing"] }

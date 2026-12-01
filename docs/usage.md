@@ -238,6 +238,27 @@ Ctrl+Space completes, Ctrl+Q shows documentation, Ctrl+B jumps to a definition,
 Alt+F7 finds usages, Shift+F6 renames, and `/format` formats.
 Ctrl+click opens URLs, not definitions. Completion snippets currently become plain text.
 
+## Debugging
+
+Debugging uses gdb's own Debug Adapter Protocol server (`gdb -i dap`), so it needs GDB 14 or
+later on PATH. Build the program with debug info first (`cargo build` does), then:
+
+| Key / command | Does |
+| --- | --- |
+| F9 | Sets or clears a breakpoint on the cursor line |
+| `/debug <program> [args…]` | Starts the program (path relative to the project) under gdb |
+| F5 | Continues; with no session, starts the last program again |
+| F10 / F11 / Shift+F11 | Step over / into / out |
+| Shift+F5, `/debug stop` | Stops the program |
+| `/debug pause`, `/debug open` | Pauses it; shows the Debug pane |
+
+Breakpoints show in the editor's gutter: `○` until gdb finds code at the line, then `●`. The
+paused line gets `▶` and a tint, and the editor goes there when the program pauses. The Debug
+pane lists the stack, the selected frame's variables, the breakpoints and the program's output.
+Enter on a frame shows its variables and place, on a variable expands or collapses it, and on a
+breakpoint opens its line. Registers load only when asked for (Enter on their row). Breakpoints
+are kept between runs, not between sessions of robotou.
+
 ## Agent
 
 Preset providers are `claude`, `openai`, `ollama`, `gemini` and `openrouter`. Their usual credential

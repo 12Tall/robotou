@@ -582,7 +582,9 @@ impl Pane for TerminalPane {
             | PaneEvent::Locations { .. }
             | PaneEvent::AgentSendExpanded { .. }
             | PaneEvent::AgentToolResult { .. }
-            | PaneEvent::AgentPreview { .. } => Ok(()),
+            | PaneEvent::AgentPreview { .. }
+            | PaneEvent::DebugMarks(_)
+            | PaneEvent::Debug(_) => Ok(()),
         };
         if let Err(message) = result {
             ctx.notify(message);

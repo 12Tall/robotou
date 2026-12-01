@@ -45,6 +45,8 @@ fn severity_color(severity: Severity) -> Color {
 
 /// Background of the lines an agent just changed.
 const FLASH_BG: Color = Color::Rgb(70, 60, 20);
+/// Background of the line where the debugged program is paused.
+const STOPPED_BG: Color = Color::Rgb(30, 60, 40);
 
 /// Decorations drawn beside and over the text: git marks, diagnostics of the file and the lines
 /// highlighted after an agent change.
@@ -55,6 +57,10 @@ pub struct Decor<'a> {
     pub diagnostics: &'a [Diagnostic],
     /// Zero-based lines to highlight (see [`crate::buffer::Buffer::flash_lines`]).
     pub flash: &'a [usize],
+    /// Zero-based breakpoint lines, with whether the debugger found code there.
+    pub breakpoints: &'a [(usize, bool)],
+    /// The zero-based line where the debugged program is paused.
+    pub stopped: Option<usize>,
 }
 
 /// The mark to draw for each line: added and modified win over deleted.
@@ -188,7 +194,9 @@ impl Body<'_> {
 
 /// Draws the visible lines of `text` into `area`. The caller has already scrolled `text` and
 /// refreshed its highlights. Diagnostics are underlined; a line with a diagnostic and no git
-/// mark shows a dot in the gutter.
+/// mark shows a dot in the gutter. Debugging marks come first in the mark column: `▶` on the
+/// paused line (which is also tinted), a red `●` on a breakpoint (`○` while the debugger has
+/// not found code there).
 pub fn draw(
     area: Rect,
     screen: &mut Screen,
@@ -238,7 +246,14 @@ pub fn draw(
             break;
         }
         let y = area.y + row as u16;
-        if let Some(kind) = git.get(&line) {
+        let breakpoint = decor.breakpoints.iter().find(|(l, _)| *l == line);
+        if decor.stopped == Some(line) {
+            let style = Style::default().fg(Color::Yellow);
+            screen.set_stringn(area.x, y, "▶", 1, style);
+        } else if let Some((_, verified)) = breakpoint {
+            let glyph = if *verified { "●" } else { "○" };
+            screen.set_stringn(area.x, y, glyph, 1, Style::default().fg(Color::Red));
+        } else if let Some(kind) = git.get(&line) {
             let (glyph, style) = mark_glyph(*kind);
             screen.set_stringn(area.x, y, glyph, 1, style);
         } else if let Some(severity) = problem_lines.get(&line) {
@@ -248,10 +263,17 @@ pub fn draw(
         let number = format!("{:>number_width$} ", line + 1);
         screen.set_stringn(area.x + 1, y, &number, gutter as usize - 1, dim);
 
-        if decor.flash.contains(&line) {
+        let tint = if decor.flash.contains(&line) {
+            Some(FLASH_BG)
+        } else if decor.stopped == Some(line) {
+            Some(STOPPED_BG)
+        } else {
+            None
+        };
+        if let Some(bg) = tint {
             for x in area.x..area.x + area.width {
                 if let Some(cell) = screen.cell_mut((x, y)) {
-                    cell.set_bg(FLASH_BG);
+                    cell.set_bg(bg);
                 }
             }
         }

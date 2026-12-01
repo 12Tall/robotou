@@ -1,0 +1,367 @@
+//! Debugging in the app (M7.7): the session, the breakpoints and the commands.
+//!
+//! The adapter is gdb's own (`gdb -q -i dap`), started in the project root. `/debug <program>
+//! [args…]` starts the program under it; F5 continues (or starts the last program again), F10,
+//! F11 and Shift+F11 step, Shift+F5 stops, and F9 sets or clears a breakpoint on the cursor line.
+//! Breakpoints live here, so they are kept between runs and sent to every new session. Editors
+//! get the breakpoints and the paused line as [`DebugMarks`]; the debug pane gets a
+//! [`DebugView`] snapshot. When the program pauses, its line is shown in the editor.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use robotou_core::{
+    DebugFrame, DebugMarks, DebugScope, DebugVar, DebugView, LspPos, PaneEvent, PaneKind,
+};
+use robotou_dap::{DapClient, Session, SessionState};
+use robotou_lsp::UriMap;
+
+use crate::app::App;
+
+/// Starts a debug adapter: its command, the directory, the path map for a remote one.
+pub type SpawnAdapter = fn(&[String], &Path, Option<Arc<UriMap>>) -> io::Result<DapClient>;
+
+/// The adapter used: gdb's built-in DAP server (GDB 14 or later).
+pub const GDB_DAP: [&str; 4] = ["gdb", "-q", "-i", "dap"];
+
+/// Debugging state the app keeps.
+pub struct DebugState {
+    /// The current or last session; kept after it ends, for its output and exit status.
+    pub session: Option<Session>,
+    /// Breakpoint lines (one based) per file.
+    pub breakpoints: BTreeMap<PathBuf, BTreeSet<u32>>,
+    /// The adapter's command.
+    pub adapter: Vec<String>,
+    /// Starts the adapter; a fake in tests.
+    pub spawn: SpawnAdapter,
+    /// The program and arguments last started, for F5 with no session.
+    last: Option<Vec<String>>,
+    /// The session was paused at a known place at the last poll, so a new pause is shown once.
+    was_paused: bool,
+    /// What was sent last, so panes hear only of changes.
+    sent_marks: Option<Arc<DebugMarks>>,
+    sent_view: Option<Arc<DebugView>>,
+}
+
+impl DebugState {
+    pub fn new() -> DebugState {
+        DebugState {
+            session: None,
+            breakpoints: BTreeMap::new(),
+            adapter: GDB_DAP.map(String::from).to_vec(),
+            spawn: if cfg!(test) {
+                // A test never starts a real debugger by accident.
+                |_, _, _| Err(io::Error::other("this test did not set DebugState::spawn"))
+            } else {
+                |argv, cwd, map| DapClient::spawn(argv, cwd, map)
+            },
+            last: None,
+            was_paused: false,
+            sent_marks: None,
+            sent_view: None,
+        }
+    }
+
+    /// A session runs (paused or not).
+    fn active(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| !s.ended())
+    }
+
+    fn marks(&self) -> DebugMarks {
+        let reported = self.session.as_ref().map(Session::breakpoints);
+        let breakpoints = self
+            .breakpoints
+            .iter()
+            .map(|(path, lines)| {
+                let found = |line: u32| {
+                    reported
+                        .and_then(|r| r.get(path))
+                        .is_some_and(|list| list.iter().any(|b| b.line == line && b.verified))
+                };
+                let marks = lines
+                    .iter()
+                    .map(|&l| (l.saturating_sub(1) as usize, found(l)))
+                    .collect();
+                (path.clone(), marks)
+            })
+            .collect();
+        let stopped_at = self
+            .session
+            .as_ref()
+            .and_then(Session::current_location)
+            .map(|(path, line)| (path.to_path_buf(), line.saturating_sub(1) as usize));
+        DebugMarks {
+            breakpoints,
+            stopped_at,
+        }
+    }
+
+    fn view(&self, marks: &DebugMarks) -> DebugView {
+        let breakpoints = marks
+            .breakpoints
+            .iter()
+            .flat_map(|(path, lines)| {
+                lines
+                    .iter()
+                    .map(move |(line, found)| (path.clone(), line + 1, *found))
+            })
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let Some(session) = &self.session else {
+            return DebugView {
+                status: "No debug session.".into(),
+                breakpoints,
+                ..DebugView::default()
+            };
+        };
+        let status = match session.state() {
+            SessionState::Starting => "starting…".to_string(),
+            SessionState::Running => "running".to_string(),
+            SessionState::Stopped { reason, .. } => match session.current_location() {
+                Some((path, line)) => format!(
+                    "paused ({reason}) at {}:{line}",
+                    path.file_name().unwrap_or_default().to_string_lossy()
+                ),
+                None => format!("paused ({reason})"),
+            },
+            SessionState::Ended(how) => how.clone(),
+        };
+        let paused = matches!(session.state(), SessionState::Stopped { .. });
+        DebugView {
+            status,
+            active: !session.ended(),
+            paused,
+            frames: session
+                .frames()
+                .iter()
+                .map(|f| DebugFrame {
+                    name: f.name.clone(),
+                    place: f.path.clone().map(|p| (p, f.line as usize)),
+                })
+                .collect(),
+            selected_frame: session.selected_frame(),
+            scopes: session
+                .scopes()
+                .iter()
+                .map(|s| DebugScope {
+                    name: s.name.clone(),
+                    expensive: s.expensive,
+                    rows: s
+                        .rows
+                        .iter()
+                        .map(|r| DebugVar {
+                            depth: r.depth,
+                            name: r.name.clone(),
+                            value: r.value.clone(),
+                            type_name: r.type_name.clone(),
+                            expandable: r.reference != 0,
+                            expanded: r.expanded,
+                        })
+                        .collect(),
+                })
+                .collect(),
+            output: session.output().to_vec(),
+            breakpoints,
+        }
+    }
+}
+
+impl App {
+    /// Runs a `debug.*` command.
+    pub(crate) fn debug_command(&mut self, id: &str, args: &[String]) {
+        match id {
+            "debug.start" => self.debug_start(args),
+            "debug.continue" => {
+                let paused = self
+                    .debug
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| matches!(s.state(), SessionState::Stopped { .. }));
+                if paused {
+                    self.with_session(Session::resume);
+                } else if self.debug.active() {
+                    self.notify("the program is running; Shift+F5 stops it");
+                } else {
+                    self.debug_start(&[]);
+                }
+            }
+            "debug.step_over" => self.with_session(Session::step_over),
+            "debug.step_in" => self.with_session(Session::step_in),
+            "debug.step_out" => self.with_session(Session::step_out),
+            "debug.pause" => self.with_session(Session::pause),
+            "debug.stop" => {
+                if self.debug.active() {
+                    self.with_session(Session::stop);
+                } else {
+                    self.notify("no program is being debugged");
+                }
+            }
+            "debug.toggle_breakpoint" => self.toggle_breakpoint(),
+            "debug.frame" => {
+                let index = args.first().and_then(|a| a.parse().ok()).unwrap_or(0);
+                self.with_session(|s| s.select_frame(index));
+                self.reveal_paused_line();
+            }
+            "debug.toggle_var" => {
+                let n = |i: usize| args.get(i).and_then(|a| a.parse().ok()).unwrap_or(0);
+                let (scope, row) = (n(0), n(1));
+                self.with_session(|s| s.toggle(scope, row));
+            }
+            "debug.open" => self.open_debug_pane(),
+            _ => self.notify(format!("unknown debug command {id}")),
+        }
+    }
+
+    fn with_session(&mut self, act: impl FnOnce(&mut Session)) {
+        match self.debug.session.as_mut() {
+            Some(session) if !session.ended() => act(session),
+            _ => return self.notify("no program is being debugged; /debug <program> starts one"),
+        }
+        self.debug_changed();
+    }
+
+    /// `/debug <program> [args…]`: starts `program` (relative to the project root) under the
+    /// debugger; with no arguments, the program started last.
+    fn debug_start(&mut self, args: &[String]) {
+        let words =
+            if args.is_empty() {
+                match self.debug.last.clone() {
+                    Some(words) => words,
+                    None => return self.notify(
+                        "usage: /debug <program> [args…], e.g. /debug target/debug/app (build it \
+                         with debug info first)",
+                    ),
+                }
+            } else {
+                args.to_vec()
+            };
+        let root = self.local_root();
+        // `/` as typed becomes the platform's separator, so the path is spelled like the
+        // editor's (the adapter and the gutter compare paths as text).
+        let program = root.join(words[0].replace('/', std::path::MAIN_SEPARATOR_STR));
+        if !program.is_file() {
+            return self.notify(format!(
+                "no program at {}; build it first (e.g. cargo build)",
+                program.display()
+            ));
+        }
+        if let Some(mut old) = self.debug.session.take() {
+            old.stop();
+        }
+        let launch = serde_json::json!({
+            "program": program,
+            "args": &words[1..],
+            "cwd": root,
+        });
+        let client = match (self.debug.spawn)(&self.debug.adapter, &root, None) {
+            Ok(client) => client,
+            Err(err) => {
+                return self.notify(format!(
+                    "cannot start the debugger ({}): {err}",
+                    self.debug.adapter.join(" ")
+                ))
+            }
+        };
+        let wanted = self
+            .debug
+            .breakpoints
+            .iter()
+            .map(|(path, lines)| (path.clone(), lines.iter().copied().collect()))
+            .collect();
+        self.debug.session = Some(Session::start(client, launch, wanted));
+        self.debug.last = Some(words);
+        self.debug.was_paused = false;
+        self.open_debug_pane();
+        self.debug_changed();
+    }
+
+    /// F9: sets or clears a breakpoint on the cursor line of the editor.
+    fn toggle_breakpoint(&mut self) {
+        let place = self
+            .location_pane()
+            .and_then(|id| self.panes.get(&id))
+            .and_then(|pane| pane.location());
+        let Some((path, pos)) = place else {
+            return self.notify("open a file in the editor first");
+        };
+        let line = pos.line + 1;
+        let lines = self.debug.breakpoints.entry(path.clone()).or_default();
+        if !lines.remove(&line) {
+            lines.insert(line);
+        }
+        let now: Vec<u32> = lines.iter().copied().collect();
+        if now.is_empty() {
+            self.debug.breakpoints.remove(&path);
+        }
+        if let Some(session) = self.debug.session.as_mut().filter(|s| !s.ended()) {
+            session.set_breakpoints(&path, now);
+        }
+        self.debug_changed();
+    }
+
+    /// `/debug open`: shows the debug pane, opening it when it is not there.
+    fn open_debug_pane(&mut self) {
+        let id = match self.find_center_pane(&PaneKind::Debug) {
+            Some(id) => id,
+            None => {
+                let id = self.open_center_pane(PaneKind::Debug);
+                // A new pane gets the current state at once.
+                self.debug.sent_view = None;
+                id
+            }
+        };
+        self.focus_pane(id);
+        self.debug_changed();
+    }
+
+    /// Handles what the adapter sent; true when something changed.
+    pub(crate) fn poll_debug(&mut self) -> bool {
+        let changed = self.debug.session.as_mut().is_some_and(Session::poll);
+        if changed {
+            self.debug_changed();
+        }
+        let paused_at = self
+            .debug
+            .session
+            .as_ref()
+            .and_then(Session::current_location)
+            .is_some();
+        if paused_at && !self.debug.was_paused {
+            self.reveal_paused_line();
+        }
+        self.debug.was_paused = paused_at;
+        changed
+    }
+
+    /// Opens the editor where the program is paused (the selected frame).
+    fn reveal_paused_line(&mut self) {
+        let place = self
+            .debug
+            .session
+            .as_ref()
+            .and_then(Session::current_location)
+            .map(|(path, line)| (path.to_path_buf(), line));
+        if let Some((path, line)) = place {
+            self.open_place(&path, LspPos::new(line.saturating_sub(1), 0));
+        }
+    }
+
+    /// Tells the panes about the session, when anything they show changed.
+    fn debug_changed(&mut self) {
+        let marks = self.debug.marks();
+        let view = self.debug.view(&marks);
+        if self.debug.sent_marks.as_deref() != Some(&marks) {
+            let marks = Arc::new(marks);
+            self.debug.sent_marks = Some(Arc::clone(&marks));
+            self.broadcast(&PaneEvent::DebugMarks(marks));
+        }
+        if self.debug.sent_view.as_deref() != Some(&view) {
+            let view = Arc::new(view);
+            self.debug.sent_view = Some(Arc::clone(&view));
+            self.broadcast(&PaneEvent::Debug(view));
+        }
+    }
+}
