@@ -806,13 +806,14 @@ fn the_schema_query_is_read_only_and_lists_tables_views_and_columns() {
     let f = Fixture::new();
     f.create();
     let db = f.db(OpenMode::ReadWrite);
-    run(
-        &db,
-        "CREATE TABLE t(id INTEGER PRIMARY KEY, \"odd name\" TEXT)",
-    )
-    .unwrap();
-    run(&db, "CREATE VIEW v AS SELECT id FROM t").unwrap();
-    run(&db, "CREATE INDEX i ON t(id)").unwrap();
+    for sql in [
+        "CREATE TABLE p(k TEXT PRIMARY KEY)",
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, \"odd name\" TEXT, pk TEXT REFERENCES p(k))",
+        "CREATE VIEW v AS SELECT id FROM t",
+        "CREATE INDEX j ON t(pk)",
+    ] {
+        run(&db, sql).unwrap();
+    }
     let result = db
         .execute_read_only(SCHEMA_QUERY, MAX_ROWS, Arc::new(AtomicBool::new(false)))
         .unwrap();
@@ -822,11 +823,15 @@ fn the_schema_query_is_read_only_and_lists_tables_views_and_columns() {
         .iter()
         .map(|t| (t.name.as_str(), t.view, t.columns.len()))
         .collect();
-    assert_eq!(names, [("t", false, 2), ("v", true, 1)]);
-    assert_eq!(
-        schema.tables[0].columns[1],
-        ("odd name".into(), "TEXT".into())
-    );
+    assert_eq!(names, [("p", false, 1), ("t", false, 3), ("v", true, 1)]);
+    let t = &schema.tables[1];
+    assert_eq!((t.columns[0].name.as_str(), t.columns[0].pk), ("id", 1));
+    assert_eq!(t.columns[1].name, "odd name");
+    assert_eq!(t.columns[1].decl, "TEXT");
+    // The rowid key needs no index of its own; `pk` has one.
+    assert!(!t.columns[0].indexed && !t.columns[1].indexed && t.columns[2].indexed);
+    assert_eq!(t.columns[2].references.as_deref(), Some("p.k"));
+    assert_eq!(t.columns[0].references, None);
 }
 
 #[test]

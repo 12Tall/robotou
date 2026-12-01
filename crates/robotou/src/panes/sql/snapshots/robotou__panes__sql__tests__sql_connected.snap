@@ -4,21 +4,21 @@ expression: screen(&mut p)
 ---
 SQL [READ ONLY] connected | no database
 Connected. Ctrl+Enter runs SQL; /sql-tables browses schema.
- 1 SELECT NULL, '', '你 好 ';
-
-
-
-
-
-
-
-Results | F6: focus results
-No results. /sql-tables lists tables; Ctrl+Enter runs the statement at the
-cursor.
-
-
-
-
-
-
++ open a database    │ 1 SELECT NULL, '', '你 好 ';
+                     │
+                     │
+                     │
+                     │
+                     │
+                     │
+                     │
+                     │Results | F6: focus results
+                     │No results. /sql-tables lists tables; Ctrl+Enter runs the
+                     │statement at the cursor.
+                     │
+                     │
+                     │
+                     │
+                     │
+                     │
 log ▸ nothing run yet (Alt+L opens)

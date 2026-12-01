@@ -159,21 +159,43 @@ impl SqlPane {
             );
         }
         let content_height = area.height.saturating_sub(2 + log_height);
+        // The tree on the left, when shown and there is room; the draft and results beside it.
+        let tree_width = if self.tree.open && area.width >= 60 {
+            (area.width / 4).clamp(22, 36)
+        } else {
+            0
+        };
+        self.tree.area = Rect::new(0, 2, tree_width, content_height);
+        if tree_width > 0 {
+            self.draw_tree(
+                Rect::new(area.x, area.y + 2, tree_width, content_height),
+                buf,
+                focused,
+            );
+        } else {
+            self.tree.focus = false;
+        }
+        let width = area.width - tree_width;
         let editor_height = content_height / 2;
-        self.editor_area = Rect::new(0, 2, area.width, editor_height);
+        self.editor_area = Rect::new(tree_width, 2, width, editor_height);
         self.result_area = Rect::new(
-            0,
+            tree_width,
             2 + editor_height,
-            area.width,
+            width,
             content_height - editor_height,
         );
         self.editor.render(
-            Rect::new(area.x, area.y.saturating_add(2), area.width, editor_height),
+            Rect::new(
+                area.x + tree_width,
+                area.y.saturating_add(2),
+                width,
+                editor_height,
+            ),
             buf,
-            focused && !self.results_focus,
+            focused && !self.results_focus && !self.tree.focus,
         );
         let results = Rect::new(
-            area.x,
+            area.x + self.result_area.x,
             area.y.saturating_add(self.result_area.y),
             self.result_area.width,
             self.result_area.height,

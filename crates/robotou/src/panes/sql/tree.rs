@@ -1,0 +1,357 @@
+//! The tree on the left of the SQL pane: the open databases, their tables and views, and each
+//! table's columns with their keys. Ported from draft PR #8 (`pane/tree.rs`). The rows are
+//! built from the connections on every use, so the selection is an index into them.
+
+use std::path::PathBuf;
+
+use ratatui::{
+    buffer::Buffer,
+    crossterm::event::{KeyCode, KeyEvent},
+    layout::Rect,
+    style::{Color, Modifier, Style},
+    widgets::{Paragraph, Widget},
+};
+use robotou_core::{Ctx, Pane};
+
+use super::{Conn, SqlPane};
+
+/// One row of the tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Node {
+    /// A database, by its place in the list.
+    Conn(usize),
+    /// A table or view: database, table.
+    Table(usize, usize),
+    /// A column: database, table, column.
+    Column(usize, usize, usize),
+    /// A line under a database that is not open.
+    Note(usize, &'static str),
+    /// `+ open a database`.
+    Add,
+}
+
+/// What is unfolded: databases by path, tables by database path and name.
+#[derive(Debug, Default)]
+pub(super) struct Tree {
+    pub(super) open: bool,
+    pub(super) focus: bool,
+    pub(super) selected: usize,
+    top: usize,
+    expanded: Vec<PathBuf>,
+    tables: Vec<(PathBuf, String)>,
+    /// Where it was drawn, relative to the pane, for clicks.
+    pub(super) area: Rect,
+}
+
+impl Tree {
+    pub(super) fn new() -> Self {
+        Self {
+            open: true,
+            ..Self::default()
+        }
+    }
+
+    fn conn_open(&self, conn: &Conn) -> bool {
+        conn.path
+            .as_ref()
+            .is_some_and(|p| self.expanded.contains(p))
+    }
+
+    fn table_open(&self, conn: &Conn, table: &str) -> bool {
+        conn.path
+            .as_ref()
+            .is_some_and(|p| self.tables.iter().any(|(tp, t)| tp == p && t == table))
+    }
+
+    /// Unfolds a database (`open`) or folds it.
+    pub(super) fn set_conn(&mut self, conn: &Conn, open: bool) {
+        let Some(path) = &conn.path else {
+            return;
+        };
+        self.expanded.retain(|p| p != path);
+        if open {
+            self.expanded.push(path.clone());
+        }
+    }
+
+    fn set_table(&mut self, conn: &Conn, table: &str, open: bool) {
+        let Some(path) = &conn.path else {
+            return;
+        };
+        self.tables.retain(|(p, t)| !(p == path && t == table));
+        if open {
+            self.tables.push((path.clone(), table.to_string()));
+        }
+    }
+
+    /// The rows shown, in order.
+    pub(super) fn nodes(&self, conns: &[Conn]) -> Vec<Node> {
+        let mut out = Vec::new();
+        for (ci, conn) in conns.iter().enumerate() {
+            if conn.path.is_none() {
+                continue;
+            }
+            out.push(Node::Conn(ci));
+            if !self.conn_open(conn) {
+                continue;
+            }
+            if conn.opening {
+                out.push(Node::Note(ci, "opening…"));
+            } else if !conn.connected {
+                out.push(Node::Note(ci, "closed: Enter opens it"));
+            } else if conn.schema.tables.is_empty() {
+                out.push(Node::Note(ci, "no tables"));
+            }
+            for (ti, table) in conn.schema.tables.iter().enumerate() {
+                if !conn.connected {
+                    break;
+                }
+                out.push(Node::Table(ci, ti));
+                if self.table_open(conn, &table.name) {
+                    out.extend((0..table.columns.len()).map(|k| Node::Column(ci, ti, k)));
+                }
+            }
+        }
+        out.push(Node::Add);
+        out
+    }
+}
+
+/// The text of a row, and whether it stands out (the active database).
+fn row_text(conns: &[Conn], tree: &Tree, node: &Node, active: usize) -> (String, Style) {
+    let plain = Style::default();
+    match node {
+        Node::Conn(i) => {
+            let conn = &conns[*i];
+            let state = if conn.opening {
+                "…"
+            } else if conn.connected {
+                "●"
+            } else {
+                "○"
+            };
+            let mut text = format!(
+                "{} {state} {}",
+                if tree.conn_open(conn) { "▾" } else { "▸" },
+                conn.name()
+            );
+            if conn.mode == robotou_sql::OpenMode::ReadWrite {
+                text.push_str(" [W]");
+            }
+            if conn.tx_open {
+                text.push_str(" tx");
+            }
+            let style = if *i == active {
+                plain.add_modifier(Modifier::BOLD).fg(Color::Cyan)
+            } else {
+                plain
+            };
+            (text, style)
+        }
+        Node::Table(c, t) => {
+            let table = &conns[*c].schema.tables[*t];
+            let mark = if table.columns.is_empty() {
+                " "
+            } else if tree.table_open(&conns[*c], &table.name) {
+                "▾"
+            } else {
+                "▸"
+            };
+            let kind = if table.view { " (view)" } else { "" };
+            (format!("  {mark} {}{kind}", table.name), plain)
+        }
+        Node::Column(c, t, k) => {
+            let column = &conns[*c].schema.tables[*t].columns[*k];
+            let mut text = format!("      {}", column.name);
+            if !column.decl.is_empty() {
+                text.push_str(&format!(" {}", column.decl));
+            }
+            if column.pk > 0 {
+                text.push_str(" 🔑");
+            }
+            if column.indexed {
+                text.push_str(" ⚡");
+            }
+            if let Some(target) = &column.references {
+                text.push_str(&format!(" → {target}"));
+            }
+            (text, plain.fg(Color::Gray))
+        }
+        Node::Note(_, note) => (format!("    {note}"), plain.fg(Color::DarkGray)),
+        Node::Add => ("+ open a database".into(), plain.fg(Color::DarkGray)),
+    }
+}
+
+impl SqlPane {
+    pub(super) fn draw_tree(&mut self, area: Rect, buf: &mut Buffer, focused: bool) {
+        let nodes = self.tree.nodes(&self.conns);
+        let height = usize::from(area.height);
+        self.tree.selected = self.tree.selected.min(nodes.len().saturating_sub(1));
+        if self.tree.selected < self.tree.top {
+            self.tree.top = self.tree.selected;
+        } else if height > 0 && self.tree.selected >= self.tree.top + height {
+            self.tree.top = self.tree.selected + 1 - height;
+        }
+        let text_width = area.width.saturating_sub(1);
+        for (row, node) in nodes.iter().enumerate().skip(self.tree.top).take(height) {
+            let (text, mut style) = row_text(&self.conns, &self.tree, node, self.active);
+            if row == self.tree.selected && self.tree.focus && focused {
+                style = style.bg(Color::DarkGray);
+            }
+            let y = area.y + (row - self.tree.top) as u16;
+            Paragraph::new(text)
+                .style(style)
+                .render(Rect::new(area.x, y, text_width, 1), buf);
+        }
+        // A line between the tree and the draft.
+        for y in area.y..area.bottom() {
+            buf[(area.right().saturating_sub(1), y)]
+                .set_symbol("│")
+                .set_style(Style::default().fg(Color::DarkGray));
+        }
+    }
+
+    /// A key while the tree has the focus. Returns false for keys it leaves alone.
+    pub(super) fn tree_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> bool {
+        let nodes = self.tree.nodes(&self.conns);
+        let last = nodes.len().saturating_sub(1);
+        let node = nodes.get(self.tree.selected).cloned();
+        let page = usize::from(self.tree.area.height.max(1));
+        match key.code {
+            KeyCode::Up => self.tree.selected = self.tree.selected.saturating_sub(1),
+            KeyCode::Down => self.tree.selected = (self.tree.selected + 1).min(last),
+            KeyCode::PageUp => self.tree.selected = self.tree.selected.saturating_sub(page),
+            KeyCode::PageDown => self.tree.selected = (self.tree.selected + page).min(last),
+            KeyCode::Home => self.tree.selected = 0,
+            KeyCode::End => self.tree.selected = last,
+            KeyCode::Right => {
+                if let Some(node) = node {
+                    self.unfold(&node, true, ctx);
+                }
+            }
+            KeyCode::Left => match node {
+                Some(Node::Conn(c)) => self.tree.set_conn(&self.conns[c], false),
+                Some(Node::Table(c, t)) if self.table_unfolded(c, t) => {
+                    let name = self.conns[c].schema.tables[t].name.clone();
+                    self.tree.set_table(&self.conns[c], &name, false);
+                }
+                // Up to the parent row.
+                Some(node) => {
+                    if let Some(parent) = nodes[..self.tree.selected]
+                        .iter()
+                        .rposition(|n| is_parent(n, &node))
+                    {
+                        self.tree.selected = parent;
+                    }
+                }
+                None => {}
+            },
+            KeyCode::Enter => {
+                if let Some(node) = node {
+                    let result = self.activate(&node, ctx);
+                    self.report(result, ctx);
+                }
+            }
+            KeyCode::Char('v') => {
+                if let Some(Node::Table(c, t)) = node {
+                    let name = self.conns[c].schema.tables[t].name.clone();
+                    let result = self.switch(c).and_then(|()| self.open_data(&name));
+                    self.report(result, ctx);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn table_unfolded(&self, c: usize, t: usize) -> bool {
+        let conn = &self.conns[c];
+        self.tree.table_open(conn, &conn.schema.tables[t].name)
+    }
+
+    /// Right on a row, or a click on its marker: unfolds (`open`) or folds it. A closed
+    /// database is opened.
+    fn unfold(&mut self, node: &Node, open: bool, ctx: &mut Ctx) {
+        match *node {
+            Node::Conn(c) => {
+                self.tree.set_conn(&self.conns[c], open);
+                if open && self.conns[c].worker.is_none() {
+                    let result = self.use_command(&(c + 1).to_string());
+                    self.report(result, ctx);
+                }
+            }
+            Node::Table(c, t) => {
+                let name = self.conns[c].schema.tables[t].name.clone();
+                self.tree.set_table(&self.conns[c], &name, open);
+            }
+            _ => {}
+        }
+    }
+
+    /// Enter on a row: a database becomes the active one (opened if closed); a table shows its
+    /// structure; a column goes into the draft; `+` asks for a path.
+    fn activate(&mut self, node: &Node, ctx: &mut Ctx) -> anyhow::Result<()> {
+        match *node {
+            Node::Conn(c) => {
+                self.tree.set_conn(&self.conns[c], true);
+                self.use_command(&(c + 1).to_string())
+            }
+            Node::Table(c, t) => {
+                let name = self.conns[c].schema.tables[t].name.clone();
+                self.switch(c)?;
+                self.structure(&name)
+            }
+            Node::Column(c, t, k) => {
+                let name = self.conns[c].schema.tables[t].columns[k].name.clone();
+                self.editor.run_command(
+                    "editor.insert_text",
+                    &[robotou_sql::complete::ident(&name)],
+                    ctx,
+                );
+                self.tree.focus = false;
+                self.results_focus = false;
+                Ok(())
+            }
+            Node::Note(c, _) => self.use_command(&(c + 1).to_string()),
+            Node::Add => {
+                ctx.run("cmdline.prefill", vec!["/sql-connect ".into()]);
+                Ok(())
+            }
+        }
+    }
+
+    /// A click in the tree (`row` from its top): selects the row; a second click on the
+    /// selected database or table folds or unfolds it.
+    pub(super) fn tree_click(&mut self, row: usize, ctx: &mut Ctx) {
+        let nodes = self.tree.nodes(&self.conns);
+        let index = self.tree.top + row;
+        let Some(node) = nodes.get(index).cloned() else {
+            return;
+        };
+        let again = index == self.tree.selected && self.tree.focus;
+        self.tree.focus = true;
+        self.tree.selected = index;
+        if !again {
+            return;
+        }
+        let open = match node {
+            Node::Conn(c) => !self.tree.conn_open(&self.conns[c]),
+            Node::Table(c, t) => !self.table_unfolded(c, t),
+            _ => {
+                let result = self.activate(&node, ctx);
+                self.report(result, ctx);
+                return;
+            }
+        };
+        self.unfold(&node, open, ctx);
+    }
+}
+
+/// Whether `parent` is the row a child `node` hangs from.
+fn is_parent(parent: &Node, node: &Node) -> bool {
+    match (parent, node) {
+        (Node::Conn(c), Node::Table(nc, _) | Node::Note(nc, _)) => c == nc,
+        (Node::Table(c, t), Node::Column(nc, nt, _)) => c == nc && t == nt,
+        _ => false,
+    }
+}

@@ -165,8 +165,14 @@ const CLAUSE_WORDS: &[&str] = &[
     "RETURNING",
 ];
 
-/// Tables and views with their columns, from [`SCHEMA_QUERY`]: one row per column.
-pub const SCHEMA_QUERY: &str = "SELECT s.name, s.type, c.name, c.type \
+/// Tables and views with their columns, one row per column: table, type, column, declared
+/// type, place in the primary key, the foreign key it is part of (`table.column`), and whether
+/// an index covers it.
+pub const SCHEMA_QUERY: &str = "SELECT s.name, s.type, c.name, c.type, c.pk, \
+     (SELECT f.\"table\" || coalesce('.' || f.\"to\", '') \
+        FROM pragma_foreign_key_list(s.name) AS f WHERE f.\"from\" = c.name LIMIT 1), \
+     EXISTS (SELECT 1 FROM pragma_index_list(s.name) AS il, pragma_index_info(il.name) AS ii \
+        WHERE ii.name = c.name) \
      FROM sqlite_schema AS s LEFT JOIN pragma_table_info(s.name) AS c \
      WHERE s.type IN ('table', 'view') AND s.name NOT LIKE 'sqlite\\_%' ESCAPE '\\' \
      ORDER BY s.name, c.cid";
@@ -180,8 +186,20 @@ pub struct Schema {
 pub struct Table {
     pub name: String,
     pub view: bool,
-    /// Name and declared type (empty when none).
-    pub columns: Vec<(String, String)>,
+    pub columns: Vec<Column>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Column {
+    pub name: String,
+    /// The declared type; empty when none.
+    pub decl: String,
+    /// Place in the primary key, from 1; 0 when not in it.
+    pub pk: i64,
+    /// The foreign key it is part of: `table.column` (or `table` for its primary key).
+    pub references: Option<String>,
+    /// An index covers it.
+    pub indexed: bool,
 }
 
 impl Schema {
@@ -206,13 +224,19 @@ impl Schema {
                     columns: Vec::new(),
                 });
             }
-            if let Some(column) = text(row.get(2)) {
-                let decl = text(row.get(3)).unwrap_or_default();
-                tables
-                    .last_mut()
-                    .expect("pushed")
-                    .columns
-                    .push((column, decl));
+            if let Some(name) = text(row.get(2)) {
+                let integer = |i: usize| match row.get(i) {
+                    Some(Cell::Integer(n)) => *n,
+                    _ => 0,
+                };
+                let column = Column {
+                    name,
+                    decl: text(row.get(3)).unwrap_or_default(),
+                    pk: integer(4),
+                    references: text(row.get(5)),
+                    indexed: integer(6) != 0,
+                };
+                tables.last_mut().expect("pushed").columns.push(column);
             }
         }
         Self { tables }
@@ -425,7 +449,7 @@ fn table_refs(statement: &str) -> Vec<TableRef> {
 }
 
 /// `name` as written in SQL: bare when it is a plain name and not a keyword, else quoted.
-fn ident(name: &str) -> String {
+pub fn ident(name: &str) -> String {
     let plain = name
         .chars()
         .next()
@@ -484,11 +508,11 @@ fn columns(schema: &Schema, table: &str) -> Vec<Item> {
         .map(|t| {
             t.columns
                 .iter()
-                .map(|(name, decl)| Item {
-                    label: name.clone(),
+                .map(|c| Item {
+                    label: c.name.clone(),
                     kind: "column",
-                    detail: decl.clone(),
-                    insert: ident(name),
+                    detail: c.decl.clone(),
+                    insert: ident(&c.name),
                 })
                 .collect()
         })
@@ -523,7 +547,11 @@ mod tests {
             view,
             columns: columns
                 .iter()
-                .map(|(n, t)| (n.to_string(), t.to_string()))
+                .map(|(n, t)| Column {
+                    name: n.to_string(),
+                    decl: t.to_string(),
+                    ..Column::default()
+                })
                 .collect(),
         };
         Schema {
@@ -606,8 +634,24 @@ mod tests {
         let result = QueryResult {
             columns: vec![],
             rows: vec![
-                vec![text("a"), text("table"), text("x"), text("INT")],
-                vec![text("a"), text("table"), text("y"), text("")],
+                vec![
+                    text("a"),
+                    text("table"),
+                    text("x"),
+                    text("INT"),
+                    Cell::Integer(1),
+                    Cell::Null,
+                    Cell::Integer(1),
+                ],
+                vec![
+                    text("a"),
+                    text("table"),
+                    text("y"),
+                    text(""),
+                    Cell::Integer(0),
+                    text("b.id"),
+                    Cell::Integer(0),
+                ],
                 vec![text("v"), text("view"), text("z"), Cell::Null],
                 vec![text("e"), text("table"), Cell::Null, Cell::Null],
             ],
@@ -619,7 +663,20 @@ mod tests {
         assert_eq!(schema.tables.len(), 3);
         assert_eq!(
             schema.tables[0].columns,
-            [("x".into(), "INT".into()), ("y".into(), "".into())]
+            [
+                Column {
+                    name: "x".into(),
+                    decl: "INT".into(),
+                    pk: 1,
+                    references: None,
+                    indexed: true,
+                },
+                Column {
+                    name: "y".into(),
+                    references: Some("b.id".into()),
+                    ..Column::default()
+                },
+            ]
         );
         assert!(schema.tables[1].view);
         assert!(schema.tables[2].columns.is_empty());
