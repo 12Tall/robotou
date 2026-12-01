@@ -319,6 +319,9 @@ and switch to SQL. Paths are literal file paths; no SQLite URI parameters or rem
 | Explicitly create a new file (refuses existing paths) | `/sql-create <new-path>` |
 | Close the active database / stop active work | `/sql-disconnect` |
 | Switch database, or list them | `/sql-use <number\|name>`, `/sql-use` |
+| Add a database with a form (name, file, create, read only, colour), saved and opened | `/sql-new-connection`, or `+ new connection` in the tree |
+| Edit the active database's saved connection / remove a saved one | `/sql-edit-connection` / `/sql-forget-connection [name]` |
+| Open the demo database (users, issues, commits; made on first use) | `/sql-demo` |
 | Show or hide the tree of databases and tables (it takes the focus) | Alt+B / `/sql-tree` |
 | Move the focus: tree, draft, results | F6 |
 | Request writable mode | `/sql-writable`, then Enter to confirm or Esc to reject |
@@ -367,6 +370,26 @@ primary key, `⚡` indexed and `→ table.column` for a foreign key. In the tree
 (and opens a closed database), ← folds or goes up, Enter makes a database the active one, shows a
 table's structure or puts a column's name in the draft, `v` browses a table, and `+ open a database`
 asks for a path. A click selects a row; a second click folds or unfolds it.
+
+Saved connections live in `connections.toml` in the config folder, written by the connection
+form and readable by hand:
+
+```toml
+[[databases]]
+name = "shop"
+path = "/home/me/shop.db"
+read_only = true   # /sql-writable is refused for it
+color = "green"    # red, green, yellow, blue, magenta, cyan or #rrggbb
+```
+
+The tree lists saved databases even when they are closed (`▸ ○ shop`, in their colour); Enter opens
+one. An open database that is saved shows under its saved name, also in `/sql-use`. In the form,
+Tab or ↑/↓ move between fields, Space ticks Create or Read only and changes the colour, Enter
+checks the file (it must exist, or must not when Create is ticked), saves the entry and opens the
+database, and Esc closes the form. A `connections.toml` that cannot be read is reported and never
+overwritten. `/sql-demo` makes `robotou-demo.db` in the data folder on a background thread the first
+time (40 users, 80 issues, 80 commits, with foreign keys, a unique index and CHECK constraints) and
+opens it; later it opens the same file, changes included.
 
 Several databases can be open at once. `/sql-connect <path>` (and `/sql-create`) opens another one
 beside those already open and makes it the active one; a path already in the list is switched to.

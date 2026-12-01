@@ -5,6 +5,7 @@ mod log;
 #[cfg(test)]
 mod tests;
 mod tree;
+mod wizard;
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -21,6 +22,7 @@ use ratatui::{
 use robotou_core::{CommandSpec, Ctx, Handled, MenuItem, Pane, PaneEvent, PaneKind, SqlSnapshot};
 use robotou_editor::EditorPane;
 use robotou_sql::complete::{self, Schema};
+use robotou_sql::connections::{Connections, Entry};
 use robotou_sql::dataview::{DataView, PAGE_SIZE};
 use robotou_sql::edits::{self, Edits};
 use robotou_sql::export::{self, Format};
@@ -95,11 +97,19 @@ struct Conn {
     tx_changes: u64,
     /// Its tables and columns, from the worker's [`Event::Schema`].
     schema: Schema,
+    /// From its saved entry in `connections.toml`, if it has one: name, colour, and whether
+    /// writable mode is refused.
+    label: Option<String>,
+    color: Option<String>,
+    locked: bool,
 }
 
 impl Conn {
-    /// The file name, for the header, the tree and `/sql-use`.
+    /// The saved name, else the file name, for the header, the tree and `/sql-use`.
     fn name(&self) -> String {
+        if let Some(label) = &self.label {
+            return label.clone();
+        }
         self.path
             .as_ref()
             .and_then(|p| p.file_name())
@@ -167,6 +177,17 @@ pub struct SqlPane {
     schema: Rc<RefCell<Schema>>,
     /// The databases and their tables on the left.
     tree: tree::Tree,
+    /// `connections.toml` (`None` keeps nothing: tests, no config folder), what it lists, and
+    /// why it could not be read (it is then never overwritten).
+    connections_file: Option<PathBuf>,
+    saved: Connections,
+    saved_error: Option<String>,
+    /// The connection form, while it is open.
+    wizard: Option<wizard::Wizard>,
+    /// Where `/sql-demo` makes its database (`None`: no data folder), and the answer of the
+    /// thread making it.
+    demo_file: Option<PathBuf>,
+    demo: Option<std::sync::mpsc::Receiver<std::result::Result<bool, String>>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -222,7 +243,7 @@ impl SqlPane {
             state.get("draft").and_then(Value::as_str).unwrap_or(""),
             &schema,
         );
-        Self {
+        let mut pane = Self {
             editor,
             message: if restored {
                 "Restored draft; disconnected. /sql-connect to open read-only."
@@ -267,7 +288,210 @@ impl SqlPane {
             data_note: None,
             schema,
             tree: tree::Tree::new(),
+            connections_file: None,
+            saved: Connections::default(),
+            saved_error: None,
+            wizard: None,
+            demo_file: if cfg!(test) {
+                None
+            } else {
+                robotou_core::config::data_dir().map(|d| d.join(robotou_sql::demo::FILE_NAME))
+            },
+            demo: None,
+        };
+        if !cfg!(test) {
+            pane.connections_file = robotou_core::config::config_dir()
+                .map(|d| d.join(robotou_sql::connections::FILE_NAME));
         }
+        pane.load_saved();
+        pane
+    }
+
+    /// Reads `connections.toml` again. A file that cannot be read is reported and left alone.
+    fn load_saved(&mut self) {
+        let Some(file) = &self.connections_file else {
+            return;
+        };
+        match Connections::load(file) {
+            Ok(saved) => {
+                self.saved = saved;
+                self.saved_error = None;
+            }
+            Err(err) => {
+                self.saved_error = Some(format!("{}: {err}", file.display()));
+                self.message = format!("Saved connections not read: {}", file.display());
+            }
+        }
+        self.apply_saved();
+    }
+
+    /// Gives each open database the name, colour and lock of its saved entry.
+    fn apply_saved(&mut self) {
+        for conn in &mut self.conns {
+            let entry = conn.path.as_deref().and_then(|p| self.saved.for_path(p));
+            conn.label = entry.map(|e| e.name.clone());
+            conn.color = entry.and_then(|e| e.color.clone());
+            conn.locked = entry.is_some_and(|e| e.read_only);
+        }
+    }
+
+    /// Writes `connections.toml`.
+    fn write_saved(&mut self) -> Result<()> {
+        if let Some(err) = &self.saved_error {
+            bail!("{err}; fix or remove it first, it is not overwritten");
+        }
+        let file = self
+            .connections_file
+            .as_ref()
+            .context("no config folder to keep connections in")?;
+        self.saved
+            .save(file)
+            .with_context(|| format!("cannot write {}", file.display()))?;
+        self.apply_saved();
+        Ok(())
+    }
+
+    /// `/sql-new-connection`, `+ new connection`: the empty form.
+    fn new_connection(&mut self) -> Result<()> {
+        if self.busy() || self.confirm_write {
+            bail!("wait for the operation to finish first");
+        }
+        self.wizard = Some(wizard::Wizard::new());
+        Ok(())
+    }
+
+    /// `/sql-edit-connection`: the form for the active database (its saved entry, if any).
+    fn edit_connection(&mut self) -> Result<()> {
+        let conn = &self.conns[self.active];
+        let path = conn.path.clone().context("open a database first")?;
+        let entry = self.saved.for_path(&path);
+        self.wizard = Some(wizard::Wizard::edit(
+            &conn.name(),
+            &path,
+            entry.is_some_and(|e| e.read_only),
+            entry.and_then(|e| e.color.as_deref()),
+        ));
+        Ok(())
+    }
+
+    /// Enter in the form: checks it, saves the entry and opens the database.
+    fn submit_wizard(&mut self) -> Result<()> {
+        let form = self.wizard.clone().context("no form")?;
+        let path = form.path.trim();
+        if path.is_empty() {
+            bail!("enter the database file");
+        }
+        let path = PathBuf::from(path);
+        let path = if path.is_absolute() {
+            path
+        } else {
+            std::env::current_dir()?.join(path)
+        };
+        if form.create && path.exists() {
+            bail!("{} exists; untick Create to open it", path.display());
+        }
+        if !form.create && !path.is_file() {
+            bail!("{} is not a file; tick Create to make it", path.display());
+        }
+        let name = match form.name.trim() {
+            "" => path
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "database".into()),
+            name => name.to_string(),
+        };
+        if let Some(old) = &form.editing {
+            self.saved.remove(&old.to_string_lossy());
+        }
+        self.saved.put(Entry {
+            name: name.clone(),
+            path: path.clone(),
+            read_only: form.read_only,
+            color: form.color_name(),
+        });
+        self.write_saved()?;
+        self.wizard = None;
+        let open = self.conns[self.active].path.as_ref() == Some(&path)
+            && self.conns[self.active].worker.is_some();
+        if !open {
+            self.open_database(path, form.create)?;
+        }
+        if form.read_only && self.conns[self.active].mode == OpenMode::ReadWrite {
+            self.connect(
+                self.conns[self.active].path.clone().expect("open"),
+                OpenMode::ReadOnly,
+                false,
+            )?;
+        }
+        self.message = format!("Saved {name} in connections.toml.");
+        Ok(())
+    }
+
+    /// `/sql-forget-connection [name]`: removes a saved entry (the active database's when no
+    /// name is given). The database itself is not touched.
+    fn forget_connection(&mut self, name: &str) -> Result<()> {
+        let key = if name.is_empty() {
+            self.conns[self.active]
+                .path
+                .as_ref()
+                .and_then(|p| self.saved.for_path(p))
+                .map(|e| e.name.clone())
+                .context("the active database is not saved; name one")?
+        } else {
+            name.to_string()
+        };
+        if !self.saved.remove(&key) {
+            bail!("no saved connection {key}");
+        }
+        self.write_saved()?;
+        self.message = format!("Forgot {key}; the file is untouched.");
+        Ok(())
+    }
+
+    /// `/sql-demo`: makes the demo database in the data folder (once; it is reused after) on
+    /// another thread, then opens it.
+    fn demo(&mut self) -> Result<()> {
+        if self.demo.is_some() {
+            bail!("the demo database is being made");
+        }
+        let path = self
+            .demo_file
+            .clone()
+            .context("no data folder for the demo database")?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("robotou-sql-demo".into())
+            .spawn(move || {
+                let _ = tx.send(robotou_sql::demo::create(&path).map_err(|e| format!("{e:#}")));
+            })?;
+        self.demo = Some(rx);
+        self.message = "Making the demo database...".into();
+        Ok(())
+    }
+
+    /// The demo thread answered: open the database.
+    fn demo_ready(&mut self) -> bool {
+        let Some(answer) = self.demo.as_ref().and_then(|rx| match rx.try_recv() {
+            Ok(answer) => Some(answer),
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Some(Err("the demo thread stopped".into()))
+            }
+        }) else {
+            return false;
+        };
+        self.demo = None;
+        let opened = answer.map_err(anyhow::Error::msg).and_then(|made| {
+            let path = self.demo_file.clone().context("no data folder")?;
+            self.open_database(path, false)?;
+            Ok(made)
+        });
+        self.message = match opened {
+            Ok(true) => "Made the demo database: users, issues, commits. Opening...".into(),
+            Ok(false) => "Opening the demo database...".into(),
+            Err(err) => format!("Error: {err:#}"),
+        };
+        true
     }
 
     /// `/sql-begin`, `/sql-commit`, `/sql-rollback`. Logged, not kept in history, and the
@@ -1080,6 +1304,7 @@ impl SqlPane {
             _ => {}
         }
         self.connect(path, OpenMode::ReadOnly, create)?;
+        self.apply_saved();
         self.tree.set_conn(&self.conns[self.active], true);
         Ok(())
     }
@@ -1346,6 +1571,7 @@ impl SqlPane {
                 "sql.connect"
                     | "sql.create"
                     | "sql.use"
+                    | "sql.forget_connection"
                     | "sql.columns"
                     | "sql.copy"
                     | "sql.export"
@@ -1401,6 +1627,10 @@ impl SqlPane {
                 self.message = format!("Discarded {count} unsaved edits. {}", self.message);
                 Ok(())
             }
+            "sql.new_connection" => self.new_connection(),
+            "sql.edit_connection" => self.edit_connection(),
+            "sql.forget_connection" => self.forget_connection(&args.join(" ")),
+            "sql.demo" => self.demo(),
             "sql.begin" => self.transaction(TxCommand::Begin),
             "sql.commit" => self.transaction(TxCommand::Commit),
             "sql.rollback" => self.transaction(TxCommand::Rollback),
@@ -1410,6 +1640,9 @@ impl SqlPane {
                 }
                 if !self.conns[self.active].connected {
                     bail!("connect a database first");
+                }
+                if self.conns[self.active].locked {
+                    bail!("saved as read only in connections.toml (/sql-edit-connection)");
                 }
                 self.check_no_transaction()?;
                 self.confirm_write = true;
@@ -1489,6 +1722,26 @@ pub fn commands() -> Vec<CommandSpec> {
             "sql.disconnect",
             "SQL: close the active database / cancel",
             "sql-disconnect",
+        ),
+        (
+            "sql.new_connection",
+            "SQL: add a database (a form: name, file, read only, colour)",
+            "sql-new-connection",
+        ),
+        (
+            "sql.edit_connection",
+            "SQL: edit the active database's saved connection",
+            "sql-edit-connection",
+        ),
+        (
+            "sql.forget_connection",
+            "SQL: remove a saved connection (the file stays)",
+            "sql-forget-connection",
+        ),
+        (
+            "sql.demo",
+            "SQL: open the demo database (made on first use)",
+            "sql-demo",
         ),
         (
             "sql.tree",
@@ -1699,6 +1952,7 @@ impl Pane for SqlPane {
     }
     fn wants_esc(&self) -> bool {
         self.confirm_write
+            || self.wizard.is_some()
             || self.confirm_save.is_some()
             || self.cell_edit.is_some()
             || self.busy()
@@ -1770,6 +2024,22 @@ impl Pane for SqlPane {
                     self.message = "Writable mode rejected.".into();
                 }
                 _ => {}
+            }
+            return Handled::Yes;
+        }
+        if let Some(form) = self.wizard.as_mut() {
+            match form.key(key) {
+                wizard::Action::None => {}
+                wizard::Action::Cancel => self.wizard = None,
+                wizard::Action::Submit => {
+                    if let Err(err) = self.submit_wizard() {
+                        if let Some(form) = self.wizard.as_mut() {
+                            form.error = Some(format!("{err:#}"));
+                        } else {
+                            self.report(Err(err), ctx);
+                        }
+                    }
+                }
             }
             return Handled::Yes;
         }
@@ -1929,7 +2199,11 @@ impl Pane for SqlPane {
     }
 
     fn handle_mouse(&mut self, mut ev: MouseEvent, ctx: &mut Ctx) -> Handled {
-        if self.confirm_write || self.confirm_save.is_some() || self.cell_edit.is_some() {
+        if self.confirm_write
+            || self.wizard.is_some()
+            || self.confirm_save.is_some()
+            || self.cell_edit.is_some()
+        {
             return Handled::Yes;
         }
         if self.tree.area.contains((ev.column, ev.row).into()) {
@@ -2017,6 +2291,7 @@ impl Pane for SqlPane {
 
     fn tick_ctx(&mut self, ctx: &mut Ctx) -> bool {
         let mut changed = self.editor.tick();
+        changed |= self.demo_ready();
         let edited = self
             .editor
             .active_buffer()

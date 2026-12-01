@@ -55,8 +55,8 @@ Steps for a feature:
 | Autocomplete (tables, columns, aliases, keywords) | `pane/complete.rs` | Complete module, worker (schema), editor popup | **Ported** (see below) |
 | SQL syntax highlighting in the draft | `pane/highlight.rs` | Editor's highlighter (tree-sitter has no SQL grammar here) | **Ported** (see below) |
 | Error underline at the failing name | `pane/errors.rs` | Worker (offset), errors module, editor diagnostics | **Ported** (see below) |
-| Schema tree with connections | `pane/tree.rs`, `connections.rs` | Pane | **Ported** (see below); saved connections not yet |
-| Saved connections (`connections.toml`) and a demo database | `connections.rs`, `demo.rs` | Pane, config | Not yet |
+| Schema tree with connections | `pane/tree.rs`, `connections.rs` | Pane | **Ported** (see below) |
+| Saved connections (`connections.toml`) and a demo database | `connections.rs`, `demo.rs` | Connections and demo modules, pane form | **Ported** (see below) |
 | `Db` trait for other engines (PostgreSQL, …) | `db.rs` | Database | Not planned; main is SQLite only by design |
 
 ### Ported: `sql_query` and `@sql`
@@ -242,4 +242,20 @@ Steps for a feature:
 - Keys and mouse as described in the usage guide; F6 cycles tree, draft and results (focus is
   set through `focus_results` / `focus_draft`, so a result arriving takes it from the tree);
   Alt+B / `/sql-tree` shows or hides it. #8's connection colours come with saved connections.
+
+### Ported: saved connections and the demo database
+
+- `robotou_sql::connections`: `connections.toml` in the config folder, `[[databases]]` with
+  `name`, `path`, `read_only`, `color`. #8 used URLs (`sqlite:///…`); main opens literal file
+  paths only, so entries have a path. A file that does not parse is reported and never
+  overwritten; writes go through a temporary file.
+- Entries are made with a form (`panes/sql/wizard.rs`: name, file, create, read only, colour)
+  rather than typed as connection strings or edited by hand; `/sql-new-connection`,
+  `/sql-edit-connection`, `/sql-forget-connection`. #8 offered to save after `/connect`. A
+  `read_only` entry refuses `/sql-writable` (#8 opened it read-only; main is read-only until
+  confirmed anyway). Open databases take their entry's name and colour (`Conn::label`, `color`,
+  `locked`); closed entries are tree rows (`Node::Saved`).
+- `robotou_sql::demo`: #8's schema and rows. Unlike #8 it is never replaced: made once in a
+  temporary file and renamed into place, on a thread (`/sql-demo`), so no SQL runs on the UI
+  thread. #8 also saved the demo as a connection; main lists it only while open.
 

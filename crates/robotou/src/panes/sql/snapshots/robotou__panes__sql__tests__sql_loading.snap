@@ -4,7 +4,7 @@ expression: screen(&mut p)
 ---
 SQL [READ ONLY] opening | no database
 Opening database...
-+ open a database    │ 1 SELECT 1;
++ new connection     │ 1 SELECT 1;
                      │
                      │
                      │
