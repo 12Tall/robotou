@@ -2,8 +2,10 @@
 //! UI and session persistence stay in the app; this crate has no terminal dependencies.
 
 pub mod complete;
+pub mod connections;
 mod database;
 pub mod dataview;
+pub mod demo;
 pub mod edits;
 pub mod errors;
 pub mod export;

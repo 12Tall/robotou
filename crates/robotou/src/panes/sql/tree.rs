@@ -13,7 +13,9 @@ use ratatui::{
 };
 use robotou_core::{Ctx, Pane};
 
-use super::{Conn, SqlPane};
+use robotou_sql::connections::Connections;
+
+use super::{wizard, Conn, SqlPane};
 
 /// One row of the tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,7 +28,9 @@ pub(super) enum Node {
     Column(usize, usize, usize),
     /// A line under a database that is not open.
     Note(usize, &'static str),
-    /// `+ open a database`.
+    /// A database saved in `connections.toml` and not in the list: its entry.
+    Saved(usize),
+    /// `+ new connection`.
     Add,
 }
 
@@ -85,7 +89,7 @@ impl Tree {
     }
 
     /// The rows shown, in order.
-    pub(super) fn nodes(&self, conns: &[Conn]) -> Vec<Node> {
+    pub(super) fn nodes(&self, conns: &[Conn], saved: &Connections) -> Vec<Node> {
         let mut out = Vec::new();
         for (ci, conn) in conns.iter().enumerate() {
             if conn.path.is_none() {
@@ -112,13 +116,24 @@ impl Tree {
                 }
             }
         }
+        for (i, entry) in saved.databases.iter().enumerate() {
+            if !conns.iter().any(|c| c.path.as_ref() == Some(&entry.path)) {
+                out.push(Node::Saved(i));
+            }
+        }
         out.push(Node::Add);
         out
     }
 }
 
 /// The text of a row, and whether it stands out (the active database).
-fn row_text(conns: &[Conn], tree: &Tree, node: &Node, active: usize) -> (String, Style) {
+fn row_text(
+    conns: &[Conn],
+    saved: &Connections,
+    tree: &Tree,
+    node: &Node,
+    active: usize,
+) -> (String, Style) {
     let plain = Style::default();
     match node {
         Node::Conn(i) => {
@@ -141,11 +156,14 @@ fn row_text(conns: &[Conn], tree: &Tree, node: &Node, active: usize) -> (String,
             if conn.tx_open {
                 text.push_str(" tx");
             }
-            let style = if *i == active {
-                plain.add_modifier(Modifier::BOLD).fg(Color::Cyan)
-            } else {
-                plain
+            let mut style = match wizard::color(conn.color.as_deref()) {
+                Some(color) => plain.fg(color),
+                None if *i == active => plain.fg(Color::Cyan),
+                None => plain,
             };
+            if *i == active {
+                style = style.add_modifier(Modifier::BOLD);
+            }
             (text, style)
         }
         Node::Table(c, t) => {
@@ -178,13 +196,18 @@ fn row_text(conns: &[Conn], tree: &Tree, node: &Node, active: usize) -> (String,
             (text, plain.fg(Color::Gray))
         }
         Node::Note(_, note) => (format!("    {note}"), plain.fg(Color::DarkGray)),
-        Node::Add => ("+ open a database".into(), plain.fg(Color::DarkGray)),
+        Node::Saved(i) => {
+            let entry = &saved.databases[*i];
+            let style = wizard::color(entry.color.as_deref()).map_or(plain, |c| plain.fg(c));
+            (format!("▸ ○ {}", entry.name), style)
+        }
+        Node::Add => ("+ new connection".into(), plain.fg(Color::DarkGray)),
     }
 }
 
 impl SqlPane {
     pub(super) fn draw_tree(&mut self, area: Rect, buf: &mut Buffer, focused: bool) {
-        let nodes = self.tree.nodes(&self.conns);
+        let nodes = self.tree.nodes(&self.conns, &self.saved);
         let height = usize::from(area.height);
         self.tree.selected = self.tree.selected.min(nodes.len().saturating_sub(1));
         if self.tree.selected < self.tree.top {
@@ -194,7 +217,8 @@ impl SqlPane {
         }
         let text_width = area.width.saturating_sub(1);
         for (row, node) in nodes.iter().enumerate().skip(self.tree.top).take(height) {
-            let (text, mut style) = row_text(&self.conns, &self.tree, node, self.active);
+            let (text, mut style) =
+                row_text(&self.conns, &self.saved, &self.tree, node, self.active);
             if row == self.tree.selected && self.tree.focus && focused {
                 style = style.bg(Color::DarkGray);
             }
@@ -213,7 +237,7 @@ impl SqlPane {
 
     /// A key while the tree has the focus. Returns false for keys it leaves alone.
     pub(super) fn tree_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> bool {
-        let nodes = self.tree.nodes(&self.conns);
+        let nodes = self.tree.nodes(&self.conns, &self.saved);
         let last = nodes.len().saturating_sub(1);
         let node = nodes.get(self.tree.selected).cloned();
         let page = usize::from(self.tree.area.height.max(1));
@@ -284,8 +308,18 @@ impl SqlPane {
                 let name = self.conns[c].schema.tables[t].name.clone();
                 self.tree.set_table(&self.conns[c], &name, open);
             }
+            Node::Saved(i) if open => {
+                let result = self.open_saved(i);
+                self.report(result, ctx);
+            }
             _ => {}
         }
+    }
+
+    /// Opens saved entry `i` beside the open databases.
+    fn open_saved(&mut self, i: usize) -> anyhow::Result<()> {
+        let path = self.saved.databases[i].path.clone();
+        self.open_database(path, false)
     }
 
     /// Enter on a row: a database becomes the active one (opened if closed); a table shows its
@@ -313,17 +347,15 @@ impl SqlPane {
                 Ok(())
             }
             Node::Note(c, _) => self.use_command(&(c + 1).to_string()),
-            Node::Add => {
-                ctx.run("cmdline.prefill", vec!["/sql-connect ".into()]);
-                Ok(())
-            }
+            Node::Saved(i) => self.open_saved(i),
+            Node::Add => self.new_connection(),
         }
     }
 
     /// A click in the tree (`row` from its top): selects the row; a second click on the
     /// selected database or table folds or unfolds it.
     pub(super) fn tree_click(&mut self, row: usize, ctx: &mut Ctx) {
-        let nodes = self.tree.nodes(&self.conns);
+        let nodes = self.tree.nodes(&self.conns, &self.saved);
         let index = self.tree.top + row;
         let Some(node) = nodes.get(index).cloned() else {
             return;

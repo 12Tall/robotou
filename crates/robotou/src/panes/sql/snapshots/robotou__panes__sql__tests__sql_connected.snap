@@ -4,7 +4,7 @@ expression: screen(&mut p)
 ---
 SQL [READ ONLY] connected | no database
 Connected. Ctrl+Enter runs SQL; /sql-tables browses schema.
-+ open a database    │ 1 SELECT NULL, '', '你 好 ';
++ new connection     │ 1 SELECT NULL, '', '你 好 ';
                      │
                      │
                      │

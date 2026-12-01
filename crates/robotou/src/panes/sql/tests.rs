@@ -1403,7 +1403,7 @@ fn the_tree_lists_databases_tables_and_columns_and_acts_on_them() {
             "  ▸ adults (view)",
             "  ▸ people",
             "  ▸ pets",
-            "+ open a database"
+            "+ new connection"
         ]
     );
 
@@ -1490,5 +1490,144 @@ fn the_tree_lists_databases_tables_and_columns_and_acts_on_them() {
     wait(&mut restored);
     assert!(restored.conns[0].connected);
     close(&mut restored);
+    close(&mut p);
+}
+
+fn type_in(p: &mut SqlPane, text: &str) {
+    for c in text.chars() {
+        key(p, KeyCode::Char(c), KeyModifiers::NONE);
+    }
+}
+
+#[test]
+fn the_connection_form_saves_entries_that_the_tree_lists() {
+    let f = Fixture::new();
+    let _db = people(&f);
+    let file = f.0.join("config").join("connections.toml");
+    let mut p = SqlPane::from_state(&Value::Null);
+    p.connections_file = Some(file.clone());
+
+    // `+ new connection` opens the form; a missing file is refused until Create is ticked.
+    p.tree.focus = true;
+    p.tree.selected = 0;
+    key(&mut p, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(p.wizard.is_some() && p.wants_esc());
+    type_in(&mut p, "Shop");
+    key(&mut p, KeyCode::Tab, KeyModifiers::NONE);
+    type_in(&mut p, &f.0.join("new.db").display().to_string());
+    key(&mut p, KeyCode::Enter, KeyModifiers::NONE);
+    let error = p.wizard.as_ref().unwrap().error.clone().unwrap();
+    assert!(error.contains("tick Create"), "{error}");
+    assert!(screen(&mut p).contains("New connection"));
+    key(&mut p, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(p.wizard.is_none());
+
+    // The people database: name, read only, green.
+    p.command("sql.new_connection", &[]).unwrap();
+    type_in(&mut p, "people db");
+    key(&mut p, KeyCode::Tab, KeyModifiers::NONE);
+    type_in(&mut p, &f.path().display().to_string());
+    key(&mut p, KeyCode::Tab, KeyModifiers::NONE);
+    key(&mut p, KeyCode::Tab, KeyModifiers::NONE);
+    type_in(&mut p, " ");
+    key(&mut p, KeyCode::Tab, KeyModifiers::NONE);
+    type_in(&mut p, "  ");
+    key(&mut p, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(
+        p.wizard.is_none(),
+        "{:?}",
+        p.wizard.as_ref().map(|w| &w.error)
+    );
+    wait(&mut p);
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.contains("name = \"people db\""), "{text}");
+    assert!(
+        text.contains("read_only = true") && text.contains("color = \"green\""),
+        "{text}"
+    );
+    assert_eq!(p.conns[p.active].name(), "people db");
+    assert!(p.conns[p.active].connected);
+    let err = p.command("sql.writable", &[]).unwrap_err().to_string();
+    assert!(err.contains("saved as read only"), "{err}");
+    assert_eq!(tree_rows(&mut p)[0], "▾ ● people db");
+
+    // Edited: renamed, writable allowed again.
+    p.command("sql.edit_connection", &[]).unwrap();
+    key(&mut p, KeyCode::Char('u'), KeyModifiers::CONTROL);
+    type_in(&mut p, "crm");
+    for _ in 0..3 {
+        key(&mut p, KeyCode::Tab, KeyModifiers::NONE);
+    }
+    type_in(&mut p, " ");
+    key(&mut p, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(p.wizard.is_none());
+    let saved = robotou_sql::connections::Connections::load(&file).unwrap();
+    assert_eq!(saved.databases.len(), 1);
+    assert_eq!(saved.databases[0].name, "crm");
+    assert!(!saved.databases[0].read_only);
+    p.command("sql.writable", &[]).unwrap();
+    key(&mut p, KeyCode::Esc, KeyModifiers::NONE);
+
+    // Closed, it stays in the tree; Enter opens it again.
+    let mut later = SqlPane::from_state(&Value::Null);
+    later.connections_file = Some(file.clone());
+    later.load_saved();
+    assert_eq!(tree_rows(&mut later), ["▸ ○ crm", "+ new connection"]);
+    later.tree.focus = true;
+    key(&mut later, KeyCode::Enter, KeyModifiers::NONE);
+    wait(&mut later);
+    assert_eq!(later.conns[later.active].name(), "crm");
+    assert!(later.conns[later.active].connected);
+
+    // Forgotten: the file is untouched.
+    later.command("sql.forget_connection", &[]).unwrap();
+    assert!(robotou_sql::connections::Connections::load(&file)
+        .unwrap()
+        .databases
+        .is_empty());
+    assert!(f.path().exists());
+    assert_eq!(later.conns[later.active].name(), "db.sqlite");
+
+    // A file that does not read is reported and never overwritten.
+    std::fs::write(&file, "databases = 3").unwrap();
+    later.load_saved();
+    let err = later.forget_connection("x").unwrap_err().to_string();
+    assert!(err.contains("no saved connection"), "{err}");
+    later.saved.put(robotou_sql::connections::Entry {
+        name: "x".into(),
+        path: f.path(),
+        read_only: false,
+        color: None,
+    });
+    let err = later.write_saved().unwrap_err().to_string();
+    assert!(err.contains("not overwritten"), "{err}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "databases = 3");
+    close(&mut later);
+    close(&mut p);
+}
+
+#[test]
+fn the_demo_database_is_made_once_and_opened() {
+    let f = Fixture::new();
+    let mut p = SqlPane::from_state(&Value::Null);
+    p.demo_file = Some(f.0.join("data").join(robotou_sql::demo::FILE_NAME));
+    p.command("sql.demo", &[]).unwrap();
+    assert!(p.command("sql.demo", &[]).is_err(), "one at a time");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !p.conns[p.active].connected {
+        p.tick();
+        assert!(Instant::now() < deadline, "{}", p.message);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(p.conns[p.active].name(), "robotou-demo.db");
+    wait(&mut p);
+    let tables: Vec<_> = p
+        .schema
+        .borrow()
+        .tables
+        .iter()
+        .map(|t| t.name.clone())
+        .collect();
+    assert_eq!(tables, ["commits", "issues", "users"]);
     close(&mut p);
 }
