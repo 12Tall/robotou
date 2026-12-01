@@ -7,8 +7,11 @@ use robotou_sql::{Cell, Database, Event, OpenMode, Worker};
 fn next(worker: &mut Worker) -> Event {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        if let Some(event) = worker.poll() {
-            return event;
+        match worker.poll() {
+            // Read by the worker on its own; tests of the schema look for it themselves.
+            Some(Event::Schema(_)) => continue,
+            Some(event) => return event,
+            None => {}
         }
         assert!(Instant::now() < deadline, "worker timed out");
         std::thread::sleep(Duration::from_millis(2));

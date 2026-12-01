@@ -288,6 +288,9 @@ impl EditorPane {
         trigger: Option<char>,
         explicit: bool,
     ) {
+        if self.complete_locally(explicit, ctx) {
+            return;
+        }
         self.completion_explicit = explicit;
         if !self.lsp_at_cursor(ctx, |pos| LspCallKind::Completion { pos, trigger }) {
             self.completion_explicit = false;
@@ -295,6 +298,33 @@ impl EditorPane {
                 ctx.notify("no completions");
             }
         }
+    }
+
+    /// A draft with a [`crate::Completer`]: the candidates now, without a server. False when
+    /// the buffer is a file (its server answers) or there is no completer.
+    fn complete_locally(&mut self, explicit: bool, ctx: &mut Ctx) -> bool {
+        let Some(completer) = &self.completer else {
+            return false;
+        };
+        let Some(buf) = self.buffers.get(self.active).filter(|b| b.path.is_none()) else {
+            return false;
+        };
+        let (line, col) = buf.cursor;
+        let offset = buf
+            .rope
+            .char_to_byte(buf.char_index(buf.cursor).min(buf.rope.len_chars()));
+        let chars: Vec<char> = buf.line_chars(line).collect();
+        let start = word_start(&chars, col);
+        let range = LspRange {
+            start: lsp_of((line, start)),
+            end: lsp_of((line, col)),
+        };
+        let mut items = completer(&buf.rope.to_string(), offset);
+        for item in &mut items {
+            item.insert.range = range;
+        }
+        self.open_completion(items, explicit, ctx);
+        true
     }
 
     /// The trigger characters for the active file: its language server's, once it has said,
@@ -338,12 +368,22 @@ impl EditorPane {
         if self.active_path() != Some(path) {
             return;
         }
+        if self
+            .buffers
+            .get(self.active)
+            .is_none_or(|buf| version < buf.lsp_version())
+        {
+            return;
+        }
+        self.open_completion(items.to_vec(), explicit, ctx);
+    }
+
+    /// Opens the popup on `items`, ranked against the word before the cursor; says so when
+    /// nothing matches and the user asked.
+    fn open_completion(&mut self, items: Vec<CompletionItem>, explicit: bool, ctx: &mut Ctx) {
         let Some(buf) = self.buffers.get(self.active) else {
             return;
         };
-        if version < buf.lsp_version() {
-            return;
-        }
         let (line, col) = buf.cursor;
         let chars: Vec<char> = buf.line_chars(line).collect();
         let start = word_start(&chars, col);
@@ -351,7 +391,7 @@ impl EditorPane {
         let mut popup = Completion {
             line,
             start,
-            items: items.to_vec(),
+            items,
             shown: Vec::new(),
             selected: 0,
             top: 0,
@@ -774,6 +814,47 @@ mod tests {
             extra_edits: Vec::new(),
             snippet: false,
         }
+    }
+
+    #[test]
+    fn a_draft_completes_with_its_completer_while_typing_and_on_request() {
+        use ratatui::crossterm::event::{KeyEvent, KeyModifiers};
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let log = seen.clone();
+        let mut pane = EditorPane::draft("SQL draft", "");
+        pane.set_completer(Box::new(move |text: &str, offset: usize| {
+            log.borrow_mut().push((text.to_string(), offset));
+            vec![item("users"), item("issues"), item("\"user log\"")]
+        }));
+        let mut ctx = Ctx::new();
+        let key = |pane: &mut EditorPane, code: KeyCode, ctx: &mut Ctx| {
+            pane.handle_key(KeyEvent::new(code, KeyModifiers::NONE), ctx);
+        };
+        for c in "é us".chars() {
+            key(&mut pane, KeyCode::Char(c), &mut ctx);
+        }
+        // Asked on the second letter of a word, with the byte offset of the cursor.
+        assert_eq!(seen.borrow().last().unwrap(), &("é us".to_string(), 5));
+        let popup = pane.completion.as_ref().expect("popup open");
+        assert_eq!(popup.start, 2);
+        assert_eq!(
+            popup.items[popup.shown[0]].label, "users",
+            "best match first"
+        );
+        key(&mut pane, KeyCode::Char('e'), &mut ctx);
+        key(&mut pane, KeyCode::Enter, &mut ctx);
+        assert_eq!(pane.active_buffer().unwrap().rope.to_string(), "é users");
+        assert!(ctx
+            .take_requests()
+            .iter()
+            .all(|r| !format!("{r:?}").contains("Lsp")));
+
+        // Ctrl+Space with nothing typed offers everything; Esc closes.
+        key(&mut pane, KeyCode::Char(' '), &mut ctx);
+        pane.run_command("editor.complete", &[], &mut ctx);
+        assert_eq!(pane.completion.as_ref().unwrap().shown.len(), 3);
+        key(&mut pane, KeyCode::Esc, &mut ctx);
+        assert!(pane.completion.is_none());
     }
 
     #[test]

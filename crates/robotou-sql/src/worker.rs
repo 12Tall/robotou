@@ -12,6 +12,10 @@ use crate::{Database, OpenMode, QueryResult};
 #[derive(Debug)]
 pub enum Event {
     Opened(std::result::Result<(), String>),
+    /// The tables and columns ([`crate::complete::SCHEMA_QUERY`]), read by the worker itself
+    /// after opening and, before the statement's own [`Event::Finished`], after a statement
+    /// that may have changed them. Not a request of the caller: the worker is not busy for it.
+    Schema(std::result::Result<QueryResult, String>),
     Finished(std::result::Result<QueryResult, String>),
 }
 
@@ -20,6 +24,16 @@ struct Query {
     cancelled: Arc<AtomicBool>,
     /// `Some(rows)`: run only if it cannot change anything, keeping that many rows.
     read_only_rows: Option<usize>,
+    /// Read the schema again after the statement ([`Event::Schema`]).
+    refresh_schema: bool,
+}
+
+/// The schema, read on `db` with the request's cancellation token.
+fn read_schema(db: &Database, cancelled: Arc<AtomicBool>) -> Event {
+    Event::Schema(
+        db.execute_read_only(crate::complete::SCHEMA_QUERY, crate::MAX_ROWS, cancelled)
+            .map_err(|e| format!("{e:#}")),
+    )
 }
 
 /// Opening and all SQL work happen off the UI thread. Only one request can be active.
@@ -64,15 +78,27 @@ impl Worker {
                         return;
                     }
                 };
-                if outgoing.send(Event::Opened(Ok(()))).is_err() {
+                if outgoing.send(Event::Opened(Ok(()))).is_err()
+                    || outgoing
+                        .send(read_schema(&db, Arc::new(AtomicBool::new(false))))
+                        .is_err()
+                {
                     return;
                 }
                 while let Ok(query) = incoming.recv() {
                     let result = match query.read_only_rows {
-                        Some(rows) => db.execute_read_only(&query.sql, rows, query.cancelled),
-                        None => db.execute(&query.sql, query.cancelled),
+                        Some(rows) => {
+                            db.execute_read_only(&query.sql, rows, query.cancelled.clone())
+                        }
+                        None => db.execute(&query.sql, query.cancelled.clone()),
                     }
                     .map_err(|e| format!("{e:#}"));
+                    if query.refresh_schema
+                        && result.is_ok()
+                        && outgoing.send(read_schema(&db, query.cancelled)).is_err()
+                    {
+                        break;
+                    }
                     // Stored before the answer is sent, so whoever receives it reads the state
                     // after this statement.
                     transaction.store(db.in_transaction(), Ordering::Release);
@@ -91,16 +117,30 @@ impl Worker {
         })
     }
 
+    /// Runs `sql`; a statement that may change the schema (CREATE, ALTER, DROP, ROLLBACK) also
+    /// reads it again ([`Event::Schema`]).
     pub fn execute(&mut self, sql: String) -> Result<()> {
-        self.send(sql, None)
+        let refresh = crate::complete::changes_schema(&sql);
+        self.send(sql, None, refresh)
+    }
+
+    /// Like [`Worker::execute`], and reads the schema again whatever the statement is (another
+    /// connection may have changed it).
+    pub fn execute_and_read_schema(&mut self, sql: String) -> Result<()> {
+        self.send(sql, None, true)
     }
 
     /// Like [`Worker::execute`], through [`crate::Database::execute_read_only`].
     pub fn execute_read_only(&mut self, sql: String, max_rows: usize) -> Result<()> {
-        self.send(sql, Some(max_rows))
+        self.send(sql, Some(max_rows), false)
     }
 
-    fn send(&mut self, sql: String, read_only_rows: Option<usize>) -> Result<()> {
+    fn send(
+        &mut self,
+        sql: String,
+        read_only_rows: Option<usize>,
+        refresh_schema: bool,
+    ) -> Result<()> {
         if !self.ready {
             bail!("database is not ready");
         }
@@ -112,6 +152,7 @@ impl Worker {
             sql,
             cancelled: cancelled.clone(),
             read_only_rows,
+            refresh_schema,
         })?;
         self.active = Some(cancelled);
         Ok(())
@@ -145,6 +186,7 @@ impl Worker {
             Ok(event) => {
                 match &event {
                     Event::Opened(result) => self.ready = result.is_ok(),
+                    Event::Schema(_) => {}
                     Event::Finished(_) => self.active = None,
                 }
                 Some(event)

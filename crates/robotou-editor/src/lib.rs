@@ -111,7 +111,14 @@ pub struct EditorPane {
     actions: Option<Actions>,
     /// The rename prompt, with the new name typed so far.
     rename: Option<String>,
+    /// Completions for a buffer without a file (a draft), where no language server can answer.
+    completer: Option<Completer>,
 }
+
+/// Gives the completion candidates of a draft: called with its text and the cursor's byte
+/// offset. The editor ranks them against the word before the cursor and replaces that word
+/// with the accepted one, so each item's `insert.range` is ignored.
+pub type Completer = Box<dyn Fn(&str, usize) -> Vec<robotou_core::CompletionItem>>;
 
 impl Default for EditorPane {
     fn default() -> Self {
@@ -154,7 +161,14 @@ impl EditorPane {
             signature: None,
             actions: None,
             rename: None,
+            completer: None,
         }
+    }
+
+    /// Completes the drafts of this pane with `completer` (Ctrl+Space, and while typing a word
+    /// or after a `.`, as a language server would).
+    pub fn set_completer(&mut self, completer: Completer) {
+        self.completer = Some(completer);
     }
 
     /// Computes the git gutter marks of `path` on a short-lived thread. The result arrives in

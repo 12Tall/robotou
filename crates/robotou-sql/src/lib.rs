@@ -1,6 +1,7 @@
 //! Bounded SQLite execution on a dedicated worker, used by the app's SQL workspace.
 //! UI and session persistence stay in the app; this crate has no terminal dependencies.
 
+pub mod complete;
 mod database;
 pub mod dataview;
 pub mod edits;

@@ -40,7 +40,7 @@ const INTROSPECTION_PRAGMAS: &[&str] = &[
 ];
 
 /// `sql` without the whitespace and comments (`-- …` and `/* … */`) it starts with.
-fn skip_leading_comments(mut sql: &str) -> &str {
+pub(crate) fn skip_leading_comments(mut sql: &str) -> &str {
     loop {
         sql = sql.trim_start();
         if let Some(rest) = sql.strip_prefix("--") {

@@ -41,8 +41,11 @@ fn run(db: &Database, sql: &str) -> anyhow::Result<QueryResult> {
 fn event(worker: &mut Worker) -> Event {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        if let Some(event) = worker.poll() {
-            return event;
+        match worker.poll() {
+            // Read by the worker on its own; tests of the schema look for it themselves.
+            Some(Event::Schema(_)) => continue,
+            Some(event) => return event,
+            None => {}
         }
         assert!(Instant::now() < deadline, "worker timed out");
         std::thread::sleep(Duration::from_millis(2));
@@ -795,4 +798,78 @@ fn saved_edits_change_exactly_the_rows_they_name() {
         ],
         "typed text takes the column's affinity"
     );
+}
+
+#[test]
+fn the_schema_query_is_read_only_and_lists_tables_views_and_columns() {
+    use crate::complete::{Schema, SCHEMA_QUERY};
+    let f = Fixture::new();
+    f.create();
+    let db = f.db(OpenMode::ReadWrite);
+    run(
+        &db,
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, \"odd name\" TEXT)",
+    )
+    .unwrap();
+    run(&db, "CREATE VIEW v AS SELECT id FROM t").unwrap();
+    run(&db, "CREATE INDEX i ON t(id)").unwrap();
+    let result = db
+        .execute_read_only(SCHEMA_QUERY, MAX_ROWS, Arc::new(AtomicBool::new(false)))
+        .unwrap();
+    let schema = Schema::from_result(&result);
+    let names: Vec<_> = schema
+        .tables
+        .iter()
+        .map(|t| (t.name.as_str(), t.view, t.columns.len()))
+        .collect();
+    assert_eq!(names, [("t", false, 2), ("v", true, 1)]);
+    assert_eq!(
+        schema.tables[0].columns[1],
+        ("odd name".into(), "TEXT".into())
+    );
+}
+
+#[test]
+fn the_worker_reads_the_schema_after_opening_and_after_schema_changes() {
+    let f = Fixture::new();
+    f.create();
+    let mut worker = Worker::open(f.path(), OpenMode::ReadWrite).unwrap();
+    // Every event in order, Schema included: until a Finished, or the first two after opening.
+    fn events(worker: &mut Worker, until_finished: bool) -> Vec<Event> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut out = Vec::new();
+        loop {
+            let Some(event) = worker.poll() else {
+                assert!(Instant::now() < deadline, "worker timed out");
+                std::thread::sleep(Duration::from_millis(2));
+                continue;
+            };
+            let finished = matches!(event, Event::Finished(_));
+            out.push(event);
+            if (until_finished && finished) || (!until_finished && out.len() == 2) {
+                return out;
+            }
+        }
+    }
+    let opened = events(&mut worker, false);
+    assert!(matches!(opened[0], Event::Opened(Ok(()))));
+    assert!(matches!(&opened[1], Event::Schema(Ok(r)) if r.rows.is_empty()));
+
+    worker
+        .execute("CREATE TABLE t(a INTEGER, b TEXT)".into())
+        .unwrap();
+    let created = events(&mut worker, true);
+    assert_eq!(created.len(), 2, "the schema comes before the result");
+    let Event::Schema(Ok(schema)) = &created[0] else {
+        panic!("{created:?}");
+    };
+    assert_eq!(schema.rows.len(), 2);
+
+    worker
+        .execute("INSERT INTO t VALUES (1, 'x')".into())
+        .unwrap();
+    assert_eq!(events(&mut worker, true).len(), 1, "no schema change");
+    worker.execute_and_read_schema("SELECT 1".into()).unwrap();
+    assert!(matches!(events(&mut worker, true)[0], Event::Schema(Ok(_))));
+    worker.close().join().unwrap();
 }
