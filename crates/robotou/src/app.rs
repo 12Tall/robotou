@@ -162,8 +162,8 @@ pub struct App {
     pub screen: Rect,
     /// When true, the focused centre pane fills the body.
     pub zoomed: bool,
-    /// Command-line history, oldest first.
-    pub history: Vec<String>,
+    /// Command-line history by tab name, oldest first: each tab browses its own.
+    pub histories: HashMap<String, Vec<String>>,
     /// Something changed since the last save.
     pub changed: bool,
     /// Whether sessions are read and written at all (off in tests).
@@ -250,7 +250,7 @@ impl App {
             session_name,
             screen: Rect::new(0, 0, 100, 30),
             zoomed: false,
-            history: Vec::new(),
+            histories: HashMap::new(),
             changed: false,
             persist: false,
             last_save: Instant::now(),

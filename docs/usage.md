@@ -36,6 +36,11 @@ and, from the first or last line, through the history; Home/End go to the start 
 line, Ctrl+Home/Ctrl+End of the whole text. A message too long for the status line, or of several
 lines, shows in full just above it for as long as it lasts.
 
+The command line follows the active tab. Tab completion and the palette (Alt+A) list the
+commands of the tab's panes first (in the sql tab, the `/sql-…` commands), then the others. Each
+tab keeps its own history of the lines typed there (100 lines, for the session), so ↑ in the sql
+tab brings back what you ran there, not what you typed in the code tab.
+
 Some terminals cannot distinguish every modified key; use the palette or slash commands when needed.
 Sessions restore workspace state, not running shell processes or network connections.
 

@@ -1492,7 +1492,7 @@ fn the_command_bar_takes_several_lines_and_grows_upward() {
     press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
     app.handle_paste("nosuch one\r\ntwo");
     press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-    assert_eq!(app.history.last().unwrap(), "nosuch one\ntwo");
+    assert_eq!(app.history().last().unwrap(), "nosuch one\ntwo");
     press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
     press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
     press(&mut app, KeyCode::Up, KeyModifiers::NONE);
@@ -1519,4 +1519,63 @@ fn a_message_too_long_for_the_status_line_shows_in_full_above_it() {
     app.notify("saved");
     let (rows, _) = screen_rows(&mut app);
     assert!(!rows[27].contains("saved") && rows[28].contains("saved"));
+}
+
+#[test]
+fn the_command_bar_offers_the_tab_s_commands_first_and_keeps_a_history_per_tab() {
+    let mut app = App::new_default();
+    let open = |app: &mut App| {
+        press(app, KeyCode::Esc, KeyModifiers::NONE);
+        press(app, KeyCode::Char('/'), KeyModifiers::NONE);
+    };
+    let completions = |app: &mut App, typed: &str| {
+        open(app);
+        type_text(app, typed);
+        press(app, KeyCode::Tab, KeyModifiers::NONE);
+        let Mode::CmdLine(state) = &app.mode else {
+            panic!("command line open")
+        };
+        let names = state.completions.clone();
+        press(app, KeyCode::Esc, KeyModifiers::NONE);
+        names
+    };
+
+    // In the sql tab its commands come first; in the code tab, in plain order.
+    app.execute("tab.goto", vec!["sql".into()]).unwrap();
+    let names = completions(&mut app, "s");
+    let first_other = names.iter().position(|n| !n.starts_with("sql-")).unwrap();
+    assert!(first_other > 0, "{names:?}");
+    assert!(
+        names[first_other..].iter().all(|n| !n.starts_with("sql-")),
+        "{names:?}"
+    );
+    assert!(app.palette_items("")[0].id.0.starts_with("sql."));
+    app.execute("tab.goto", vec!["code".into()]).unwrap();
+    let names = completions(&mut app, "s");
+    assert!(!names[0].starts_with("sql-"), "{names:?}");
+    assert!(!app.palette_items("")[0].id.0.starts_with("sql."));
+
+    // Each tab browses its own lines.
+    open(&mut app);
+    type_text(&mut app, "nosuch code-line");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    app.execute("tab.goto", vec!["sql".into()]).unwrap();
+    open(&mut app);
+    type_text(&mut app, "nosuch sql-line");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    open(&mut app);
+    press(&mut app, KeyCode::Up, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Up, KeyModifiers::NONE);
+    let Mode::CmdLine(state) = &app.mode else {
+        panic!()
+    };
+    assert_eq!(state.text(), "nosuch sql-line", "only this tab's");
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    app.execute("tab.goto", vec!["code".into()]).unwrap();
+    open(&mut app);
+    press(&mut app, KeyCode::Up, KeyModifiers::NONE);
+    let Mode::CmdLine(state) = &app.mode else {
+        panic!()
+    };
+    assert_eq!(state.text(), "nosuch code-line");
 }
