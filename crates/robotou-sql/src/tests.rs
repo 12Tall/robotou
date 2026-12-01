@@ -684,3 +684,115 @@ fn the_worker_reports_the_transaction_and_closing_rolls_it_back() {
         "the open transaction was rolled back"
     );
 }
+
+#[test]
+fn the_key_query_finds_primary_keys_rowids_and_refuses_views() {
+    use crate::edits::{key_from, key_query, Key};
+    let f = Fixture::new();
+    f.create();
+    let db = f.db(OpenMode::ReadWrite);
+    for sql in [
+        "CREATE TABLE plain(a, b)",
+        "CREATE TABLE ip(id INTEGER PRIMARY KEY, x)",
+        "CREATE TABLE compound(x, b, a, PRIMARY KEY (a, b)) WITHOUT ROWID",
+        "CREATE TABLE shadow(rowid, x)",
+        "CREATE TABLE hidden(rowid, _rowid_, oid)",
+        "CREATE VIEW v AS SELECT 1",
+    ] {
+        run(&db, sql).unwrap();
+    }
+    let key = |table: &str| {
+        let result = db
+            .execute_read_only(
+                &key_query(table),
+                MAX_ROWS,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .unwrap();
+        key_from(&result).map_err(|e| e.to_string())
+    };
+    assert_eq!(key("plain"), Ok(Key::Rowid("rowid".into())));
+    assert_eq!(
+        key("PLAIN"),
+        Ok(Key::Rowid("rowid".into())),
+        "names ignore case"
+    );
+    assert_eq!(key("ip"), Ok(Key::Columns(vec!["id".into()])));
+    assert_eq!(
+        key("compound"),
+        Ok(Key::Columns(vec!["a".into(), "b".into()]))
+    );
+    assert_eq!(key("shadow"), Ok(Key::Rowid("_rowid_".into())));
+    assert!(key("hidden").unwrap_err().contains("hide its rowid"));
+    assert!(key("v").unwrap_err().contains("this is a view"));
+    assert!(key("missing").unwrap_err().contains("no such table"));
+    assert!(key("x' OR 1 --").unwrap_err().contains("no such table"));
+}
+
+#[test]
+fn saved_edits_change_exactly_the_rows_they_name() {
+    use crate::dataview::DataView;
+    use crate::edits::{key_from, key_query, Edits, Value};
+    let f = Fixture::new();
+    f.create();
+    let db = f.db(OpenMode::ReadWrite);
+    run(&db, "CREATE TABLE t(name TEXT, n INTEGER, r REAL)").unwrap();
+    run(
+        &db,
+        "INSERT INTO t VALUES ('a', 1, 0.1), ('b', 2, 0.2), ('c', NULL, NULL)",
+    )
+    .unwrap();
+    let key = key_from(&run(&db, &key_query("t")).unwrap()).unwrap();
+    let mut view = DataView::new("t");
+    view.rowid = Some("rowid".into());
+    let page = run(&db, &view.query()).unwrap();
+    assert_eq!(page.columns, ["rowid", "name", "n", "r"]);
+    let mut edits = Edits::new("t", key);
+    let keys: Vec<_> = page
+        .rows
+        .iter()
+        .map(|row| edits.row_key(&page.columns, row).unwrap())
+        .collect();
+    edits.set(
+        keys[0].clone(),
+        "n",
+        Value::Text("10".into()),
+        &page.rows[0][2],
+    );
+    edits.set(
+        keys[0].clone(),
+        "name",
+        Value::Text("it's".into()),
+        &page.rows[0][1],
+    );
+    edits.set(
+        keys[2].clone(),
+        "r",
+        Value::Text("2.5".into()),
+        &page.rows[2][3],
+    );
+    edits.toggle_delete(keys[1].clone());
+    for sql in edits.statements() {
+        assert_eq!(run(&db, &sql).unwrap().affected_rows, 1, "{sql}");
+    }
+    let rows = run(&db, "SELECT name, n, typeof(n), r FROM t ORDER BY rowid")
+        .unwrap()
+        .rows;
+    let text = |t: &str| Cell::Text {
+        text: t.into(),
+        truncated: false,
+    };
+    assert_eq!(
+        rows,
+        vec![
+            vec![
+                text("it's"),
+                Cell::Integer(10),
+                text("integer"),
+                Cell::Real(0.1)
+            ],
+            vec![text("c"), Cell::Null, text("null"), Cell::Real(2.5)],
+        ],
+        "typed text takes the column's affinity"
+    );
+}

@@ -704,7 +704,9 @@ fn data_view_pages_filters_and_sorts_read_only() {
     key(&mut p, KeyCode::Char('s'), KeyModifiers::NONE);
     wait(&mut p);
     assert_eq!(first(&p), Cell::Integer(450));
-    assert!(screen(&mut p).contains("i ▼"));
+    // No primary key: the rowid comes first, so rows can be edited.
+    assert_eq!(p.result.as_ref().unwrap().columns, ["rowid", "i", "odd"]);
+    assert!(screen(&mut p).contains("rowid ▼"));
     let header = p.result_area.y + 1;
     p.handle_mouse(
         MouseEvent {
@@ -716,7 +718,7 @@ fn data_view_pages_filters_and_sorts_read_only() {
         &mut Ctx::new(),
     );
     wait(&mut p);
-    assert_eq!(p.data.as_ref().unwrap().sort, Some(("odd".into(), true)));
+    assert_eq!(p.data.as_ref().unwrap().sort, Some(("i".into(), true)));
 
     p.command("sql.filter", &["i".into(), "<=".into(), "3".into()])
         .unwrap();
@@ -883,5 +885,271 @@ fn a_failed_run_all_in_a_transaction_can_be_rolled_back() {
         "{}",
         p.message
     );
+    close(&mut p);
+}
+
+/// A database with `people(id INTEGER PRIMARY KEY, name TEXT NOT NULL, age INTEGER)` and three
+/// rows, and a view.
+fn people(f: &Fixture) -> Database {
+    Database::create(&f.path()).unwrap();
+    let db = Database::open(&f.path(), OpenMode::ReadWrite).unwrap();
+    let token = || std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    for sql in [
+        "CREATE TABLE people(id INTEGER PRIMARY KEY, name TEXT NOT NULL, age INTEGER)",
+        "INSERT INTO people VALUES (1, 'ann', 30), (2, 'bob', 40), (3, 'cy', 50)",
+        "CREATE VIEW adults AS SELECT * FROM people",
+    ] {
+        db.execute(sql, token()).unwrap();
+    }
+    db
+}
+
+fn rows(db: &Database) -> Vec<Vec<Cell>> {
+    db.execute(
+        "SELECT id, name, age FROM people ORDER BY id",
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    )
+    .unwrap()
+    .rows
+}
+
+fn text(t: &str) -> Cell {
+    Cell::Text {
+        text: t.into(),
+        truncated: false,
+    }
+}
+
+fn type_text(p: &mut SqlPane, text: &str) {
+    for c in text.chars() {
+        key(p, KeyCode::Char(c), KeyModifiers::NONE);
+    }
+}
+
+#[test]
+fn data_view_cells_are_edited_rows_deleted_and_saved_in_a_savepoint() {
+    let f = Fixture::new();
+    let db = people(&f);
+    let mut p = SqlPane::from_state(&Value::Null);
+    p.connect(f.path(), OpenMode::ReadOnly, false).unwrap();
+    wait(&mut p);
+    p.command("sql.data", &["people".into()]).unwrap();
+    wait(&mut p);
+    assert_eq!(p.result.as_ref().unwrap().rows.len(), 3);
+    assert_eq!(p.result.as_ref().unwrap().columns, ["id", "name", "age"]);
+    let err = p.start_cell_edit().unwrap_err().to_string();
+    assert!(err.contains("writable"), "{err}");
+
+    // Reconnecting writable shows the table again.
+    p.connect(f.path(), OpenMode::ReadWrite, false).unwrap();
+    wait(&mut p);
+    assert!(p.result_kind == ResultKind::Data);
+    assert!(p.message.contains("Enter: edit"), "{}", p.message);
+
+    // name of ann: "ann" -> "anna" (typed, with a Backspace).
+    key(&mut p, KeyCode::Right, KeyModifiers::NONE);
+    key(&mut p, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(p.cell_edit.is_some());
+    assert!(p.wants_esc());
+    type_text(&mut p, "ax");
+    key(&mut p, KeyCode::Backspace, KeyModifiers::NONE);
+    assert!(screen(&mut p).contains("anna▏"));
+    key(&mut p, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(p.cell_edit.is_none());
+    assert!(screen(&mut p).contains("\"anna\""));
+    // Esc drops an edit; unchanged text is no change.
+    key(&mut p, KeyCode::Enter, KeyModifiers::NONE);
+    type_text(&mut p, "zzz");
+    key(&mut p, KeyCode::Esc, KeyModifiers::NONE);
+    key(&mut p, KeyCode::Down, KeyModifiers::NONE);
+    key(&mut p, KeyCode::Enter, KeyModifiers::NONE);
+    key(&mut p, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(p.edits.as_ref().unwrap().count(), 1);
+
+    // age of bob: NULL. cy: deleted.
+    key(&mut p, KeyCode::Right, KeyModifiers::NONE);
+    p.command("sql.null", &[]).unwrap();
+    key(&mut p, KeyCode::Down, KeyModifiers::NONE);
+    key(&mut p, KeyCode::Delete, KeyModifiers::NONE);
+    assert!(p.message.contains("3 unsaved"), "{}", p.message);
+    assert!(p.start_cell_edit().is_err(), "a deleted row is not edited");
+    assert_eq!(p.unsaved_files(), ["3 unsaved SQL edits to people"]);
+
+    // Nothing drops them unsaved.
+    for (id, args) in [
+        ("sql.data", vec!["adults".to_string()]),
+        ("sql.disconnect", vec![]),
+        ("sql.readonly", vec![]),
+    ] {
+        let err = p.command(id, &args).unwrap_err().to_string();
+        assert!(err.contains("/sql-save or /sql-discard"), "{id}: {err}");
+    }
+
+    // Paging and sorting keep them.
+    key(&mut p, KeyCode::Char('s'), KeyModifiers::NONE);
+    wait(&mut p);
+    assert_eq!(p.edits.as_ref().unwrap().count(), 3);
+
+    // The preview, then the save.
+    p.command("sql.save", &[]).unwrap();
+    let shown = screen(&mut p);
+    assert!(shown.contains("Save 3 changes?"), "{shown}");
+    assert!(shown.contains("UPDATE \"people\" SET \"name\" = 'anna' WHERE \"id\" = 1"));
+    assert!(shown.contains("DELETE FROM \"people\" WHERE \"id\" = 3"));
+    key(&mut p, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(p.confirm_save.is_none());
+    assert_eq!(rows(&db).len(), 3, "nothing ran");
+    p.run_command("sql.save", &[], &mut Ctx::new());
+    key(&mut p, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(p.busy());
+    wait(&mut p);
+    assert!(p.message.starts_with("Saved 3 changes"), "{}", p.message);
+    assert_eq!(
+        rows(&db),
+        vec![
+            vec![Cell::Integer(1), text("anna"), Cell::Integer(30)],
+            vec![Cell::Integer(2), text("bob"), Cell::Null],
+        ]
+    );
+    assert!(p.edits.as_ref().unwrap().is_empty());
+    assert!(!p.tx_open);
+    assert_eq!(p.result.as_ref().unwrap().rows.len(), 2, "reloaded");
+    let logged: Vec<_> = p
+        .log
+        .iter()
+        .filter(|e| e.source == log::Source::Edit)
+        .collect();
+    assert_eq!(logged.len(), 5, "savepoint, 3 changes, release");
+
+    assert!(p.command("sql.save", &[]).is_err(), "nothing left to save");
+    p.command("sql.disconnect", &[]).unwrap();
+}
+
+#[test]
+fn a_failing_or_stale_change_rolls_the_whole_save_back() {
+    let f = Fixture::new();
+    let db = people(&f);
+    let mut p = SqlPane::from_state(&Value::Null);
+    p.connect(f.path(), OpenMode::ReadWrite, false).unwrap();
+    wait(&mut p);
+    p.command("sql.data", &["people".into()]).unwrap();
+    wait(&mut p);
+    // age of ann, then name of bob to NULL (NOT NULL fails).
+    key(&mut p, KeyCode::Right, KeyModifiers::NONE);
+    key(&mut p, KeyCode::Right, KeyModifiers::NONE);
+    key(&mut p, KeyCode::Enter, KeyModifiers::NONE);
+    key(&mut p, KeyCode::Char('u'), KeyModifiers::CONTROL);
+    type_text(&mut p, "31");
+    key(&mut p, KeyCode::Enter, KeyModifiers::NONE);
+    key(&mut p, KeyCode::Left, KeyModifiers::NONE);
+    key(&mut p, KeyCode::Down, KeyModifiers::NONE);
+    p.command("sql.null", &[]).unwrap();
+    p.command("sql.save", &[]).unwrap();
+    p.start_save().unwrap();
+    wait(&mut p);
+    assert!(
+        p.message
+            .starts_with("Nothing saved: change 2 of 2 failed: NOT NULL"),
+        "{}",
+        p.message
+    );
+    assert_eq!(rows(&db)[0][2], Cell::Integer(30), "change 1 was undone");
+    assert_eq!(p.edits.as_ref().unwrap().count(), 2, "the edits are kept");
+    assert!(!p.tx_open);
+
+    // Rename ann instead; meanwhile another connection deletes her row.
+    p.command("sql.discard", &[]).unwrap();
+    assert!(p.edits.as_ref().unwrap().is_empty());
+    key(&mut p, KeyCode::Up, KeyModifiers::NONE);
+    key(&mut p, KeyCode::Enter, KeyModifiers::NONE);
+    type_text(&mut p, "!");
+    key(&mut p, KeyCode::Enter, KeyModifiers::NONE);
+    db.execute(
+        "DELETE FROM people WHERE id = 1",
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    )
+    .unwrap();
+    p.command("sql.save", &[]).unwrap();
+    p.start_save().unwrap();
+    wait(&mut p);
+    assert!(
+        p.message.contains("it changed 0 rows, not 1"),
+        "{}",
+        p.message
+    );
+    close(&mut p);
+}
+
+#[test]
+fn views_are_shown_but_not_edited_and_saves_join_an_open_transaction() {
+    let f = Fixture::new();
+    let db = people(&f);
+    let mut p = SqlPane::from_state(&Value::Null);
+    p.connect(f.path(), OpenMode::ReadWrite, false).unwrap();
+    wait(&mut p);
+    p.command("sql.data", &["adults".into()]).unwrap();
+    wait(&mut p);
+    assert_eq!(p.result.as_ref().unwrap().rows.len(), 3);
+    assert!(
+        p.message.contains("not editable: only tables"),
+        "{}",
+        p.message
+    );
+    let err = p.start_cell_edit().unwrap_err().to_string();
+    assert!(err.contains("this is a view"), "{err}");
+
+    p.command("sql.begin", &[]).unwrap();
+    wait(&mut p);
+    p.command("sql.data", &["people".into()]).unwrap();
+    wait(&mut p);
+    key(&mut p, KeyCode::Delete, KeyModifiers::NONE);
+    p.command("sql.save", &[]).unwrap();
+    p.start_save().unwrap();
+    wait(&mut p);
+    assert!(
+        p.message.contains("/sql-commit writes them"),
+        "{}",
+        p.message
+    );
+    assert!(p.tx_open);
+    p.command("sql.rollback", &[]).unwrap();
+    wait(&mut p);
+    assert_eq!(rows(&db).len(), 3, "rolled back with the transaction");
+    close(&mut p);
+}
+
+#[test]
+fn a_deferred_constraint_failing_at_release_undoes_the_save() {
+    let f = Fixture::new();
+    let db = people(&f);
+    let token = || std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    db.execute(
+        "CREATE TABLE pets(id INTEGER PRIMARY KEY, owner INTEGER REFERENCES people(id) DEFERRABLE INITIALLY DEFERRED)",
+        token(),
+    )
+    .unwrap();
+    db.execute("INSERT INTO pets VALUES (1, 3)", token())
+        .unwrap();
+    let mut p = SqlPane::from_state(&Value::Null);
+    p.connect(f.path(), OpenMode::ReadWrite, false).unwrap();
+    wait(&mut p);
+    p.execute_sql("PRAGMA foreign_keys = ON".into(), ResultKind::Query)
+        .unwrap();
+    wait(&mut p);
+    p.command("sql.data", &["people".into()]).unwrap();
+    wait(&mut p);
+    key(&mut p, KeyCode::End, KeyModifiers::NONE);
+    key(&mut p, KeyCode::Delete, KeyModifiers::NONE);
+    p.command("sql.save", &[]).unwrap();
+    p.start_save().unwrap();
+    wait(&mut p);
+    assert!(
+        p.message
+            .starts_with("Nothing saved: ending the save failed: FOREIGN KEY"),
+        "{}",
+        p.message
+    );
+    assert!(!p.tx_open);
+    assert_eq!(rows(&db).len(), 3);
     close(&mut p);
 }

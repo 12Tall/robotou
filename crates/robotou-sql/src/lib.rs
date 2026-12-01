@@ -3,6 +3,7 @@
 
 mod database;
 pub mod dataview;
+pub mod edits;
 pub mod export;
 pub mod history;
 pub mod split;
