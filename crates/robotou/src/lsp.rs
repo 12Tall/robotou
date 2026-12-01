@@ -256,7 +256,7 @@ impl App {
         self.open_place(&path, pos);
     }
 
-    fn open_place(&mut self, path: &Path, pos: LspPos) {
+    pub(crate) fn open_place(&mut self, path: &Path, pos: LspPos) {
         // A file of a remote workspace may have to be fetched first.
         if self.open_remote_at(path, pos.line, pos.col) {
             return;

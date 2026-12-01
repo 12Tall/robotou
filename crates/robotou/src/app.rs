@@ -184,6 +184,8 @@ pub struct App {
     pub last_click: Option<(u16, u16, Instant)>,
     /// The language servers of this session.
     pub lsp: LspManager,
+    /// The debug session and the breakpoints.
+    pub debug: crate::debug::DebugState,
     /// Diagnostics of every file, as the servers last published them.
     pub problems: BTreeMap<PathBuf, Vec<Diagnostic>>,
     /// Places to go back to with Ctrl+Alt+Left, most recent last.
@@ -269,6 +271,7 @@ impl App {
             browser_config: String::new(),
             show_pages: true,
             remote: crate::remote::RemoteState::new(),
+            debug: crate::debug::DebugState::new(),
         }
     }
 
@@ -563,6 +566,7 @@ impl App {
         }
         dirty |= self.poll_remote();
         dirty |= self.poll_lsp();
+        dirty |= self.poll_debug();
         dirty |= self.poll_agent_jobs();
         if self
             .status
@@ -1099,6 +1103,7 @@ impl App {
     /// Runs the command `id` with its arguments.
     pub fn execute(&mut self, id: &str, args: Vec<String>) -> anyhow::Result<()> {
         let in_place = id.starts_with("settings.")
+            || id.starts_with("debug.")
             || (id.starts_with("editor.") && id != "editor.open")
             || matches!(
                 id,
@@ -1271,6 +1276,7 @@ impl App {
             }
             "lsp.status" => self.lsp_command(&args)?,
             "problems.open" => self.open_problems(),
+            id if id.starts_with("debug.") => self.debug_command(id, &args),
             "nav.back" => self.nav_back(),
             "nav.forward" => self.nav_forward(),
             other => {
@@ -1612,6 +1618,15 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("nav.back", "Navigate back"),
         CommandSpec::new("nav.forward", "Navigate forward"),
         CommandSpec::new("problems.open", "Show problems").slash("problems"),
+        CommandSpec::new("debug.start", "Debug: start a program").slash("debug"),
+        CommandSpec::new("debug.open", "Debug: show the debug pane").slash("debug open"),
+        CommandSpec::new("debug.continue", "Debug: continue (or start again)"),
+        CommandSpec::new("debug.stop", "Debug: stop").slash("debug stop"),
+        CommandSpec::new("debug.pause", "Debug: pause").slash("debug pause"),
+        CommandSpec::new("debug.step_over", "Debug: step over"),
+        CommandSpec::new("debug.step_in", "Debug: step into"),
+        CommandSpec::new("debug.step_out", "Debug: step out"),
+        CommandSpec::new("debug.toggle_breakpoint", "Debug: toggle breakpoint"),
         CommandSpec::new("problems.next", "Next problem"),
         CommandSpec::new("problems.prev", "Previous problem"),
         CommandSpec::new("lsp.status", "Language servers").slash("lsp"),

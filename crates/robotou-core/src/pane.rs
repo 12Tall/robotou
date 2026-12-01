@@ -40,6 +40,8 @@ pub enum PaneKind {
     Sql,
     /// Validated user configuration editor.
     Settings,
+    /// The debug session: stack, variables and output.
+    Debug,
     /// Stand-in pane with a label.
     Placeholder(String),
 }
@@ -58,6 +60,7 @@ impl PaneKind {
             PaneKind::Browser => "browser",
             PaneKind::Sql => "sql",
             PaneKind::Settings => "settings",
+            PaneKind::Debug => "debug",
             PaneKind::Placeholder(name) => name,
         }
     }
@@ -108,6 +111,10 @@ pub enum PaneEvent {
         ok: bool,
         content: String,
     },
+    /// Breakpoints and the paused line, for the editors. Sent to every pane when they change.
+    DebugMarks(Arc<crate::debug::DebugMarks>),
+    /// The debug session as the debug pane shows it. Sent to every pane when it changes.
+    Debug(Arc<crate::debug::DebugView>),
     /// The preview of a call that waits for approval: a diff, or the command with its directory.
     /// Each line starts with `+`, `-`, a space, `@` or is plain text.
     AgentPreview {

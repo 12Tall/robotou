@@ -59,7 +59,8 @@ pub struct VarRow {
 pub struct Scope {
     pub name: String,
     pub reference: i64,
-    /// Not fetched by itself; the adapter says it is costly (registers, globals).
+    /// Not fetched by itself: the adapter says it is costly (globals), or it holds registers,
+    /// which gdb does not mark costly but which would push everything else out of view.
     pub expensive: bool,
     pub rows: Vec<VarRow>,
 }
@@ -463,7 +464,8 @@ impl Session {
                             .map(|s| Scope {
                                 name: s["name"].as_str().unwrap_or("?").to_string(),
                                 reference: s["variablesReference"].as_i64().unwrap_or(0),
-                                expensive: s["expensive"].as_bool().unwrap_or(false),
+                                expensive: s["expensive"].as_bool().unwrap_or(false)
+                                    || s["presentationHint"] == "registers",
                                 rows: Vec::new(),
                             })
                             .collect()

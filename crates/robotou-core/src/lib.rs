@@ -5,6 +5,7 @@
 pub mod cmdline;
 pub mod command;
 pub mod config;
+pub mod debug;
 pub mod hitmap;
 pub mod keymap;
 pub mod layout;
@@ -18,6 +19,7 @@ pub mod workspace;
 pub mod workspace_fs;
 
 pub use command::{CommandId, CommandRegistry, CommandSpec};
+pub use debug::{DebugFrame, DebugMarks, DebugScope, DebugVar, DebugView};
 pub use hitmap::{DividerId, Hit, HitMap};
 pub use keymap::{Binding, Chord, Keymap, KeymapError, When};
 pub use layout::{neighbor_in, Direction, Layout, SplitDir};

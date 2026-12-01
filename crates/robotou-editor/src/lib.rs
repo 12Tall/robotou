@@ -14,6 +14,7 @@ mod view;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
 
 use ratatui::buffer::Buffer as Screen;
 use ratatui::crossterm::event::{
@@ -87,6 +88,8 @@ pub struct EditorPane {
     page_height: usize,
     /// Git gutter marks by file, filled by threads started in [`EditorPane::request_marks`].
     git_marks: HashMap<PathBuf, Vec<LineMark>>,
+    /// Breakpoints and the paused line of the debug session, from the app.
+    debug_marks: Arc<robotou_core::DebugMarks>,
     mark_tx: Sender<(PathBuf, Vec<LineMark>)>,
     mark_rx: Receiver<(PathBuf, Vec<LineMark>)>,
     /// The one-time "read-only" notice was shown for the scratch buffer in view.
@@ -134,6 +137,7 @@ impl EditorPane {
             strip_width: 0,
             page_height: 1,
             git_marks: HashMap::new(),
+            debug_marks: Arc::default(),
             mark_tx,
             mark_rx,
             read_only_warned: false,
@@ -763,6 +767,15 @@ impl Pane for EditorPane {
         let caret = self.caret_char();
         let current = find::current_index(&self.find.matches, selection.as_ref(), caret);
         let git = text_marks(&self.git_marks, self.buffers.get(self.active));
+        let active_path = self.buffers.get(self.active).and_then(|b| b.path.clone());
+        let breakpoints: &[(usize, bool)] = active_path
+            .as_ref()
+            .and_then(|p| self.debug_marks.breakpoints.get(p))
+            .map_or(&[], Vec::as_slice);
+        let stopped = match (&self.debug_marks.stopped_at, &active_path) {
+            (Some((at, line)), Some(path)) if at == path => Some(*line),
+            _ => None,
+        };
         let text = &mut self.buffers[self.active];
         let gutter = view::gutter_width(text.line_count());
         let width = (text_area.width as usize)
@@ -782,6 +795,8 @@ impl Pane for EditorPane {
             git,
             diagnostics: &text.diagnostics,
             flash: text.flashing(),
+            breakpoints,
+            stopped,
         };
         view::draw(
             text_area,
@@ -875,7 +890,9 @@ impl Pane for EditorPane {
             PaneEvent::Locations { .. }
             | PaneEvent::AgentSendExpanded { .. }
             | PaneEvent::AgentToolResult { .. }
-            | PaneEvent::AgentPreview { .. } => {}
+            | PaneEvent::AgentPreview { .. }
+            | PaneEvent::Debug(_) => {}
+            PaneEvent::DebugMarks(marks) => self.debug_marks = Arc::clone(marks),
         }
     }
 
