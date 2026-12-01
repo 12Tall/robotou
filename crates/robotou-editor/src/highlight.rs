@@ -52,6 +52,8 @@ pub enum Language {
     Markdown,
     /// Unified diff text, highlighted line by line.
     Diff,
+    /// SQL (SQLite's dialect), highlighted by a small lexer: no grammar is bundled.
+    Sql,
 }
 
 impl Language {
@@ -71,6 +73,7 @@ impl Language {
             "sh" | "bash" => Some(Language::Bash),
             "md" | "markdown" => Some(Language::Markdown),
             "diff" | "patch" => Some(Language::Diff),
+            "sql" => Some(Language::Sql),
             _ => None,
         }
     }
@@ -85,6 +88,7 @@ impl Language {
             Language::Bash => "bash",
             Language::Markdown => "markdown",
             Language::Diff => "diff",
+            Language::Sql => "sql",
         }
     }
 }
@@ -140,7 +144,7 @@ fn config(lang: Language) -> Option<&'static HighlightConfiguration> {
             tree_sitter_md::LANGUAGE.into(),
             tree_sitter_md::HIGHLIGHT_QUERY_BLOCK,
         ),
-        Language::Diff => return None,
+        Language::Diff | Language::Sql => return None,
     };
     Some(cell.get_or_init(|| {
         let mut config = HighlightConfiguration::new(grammar, name, query, "", "")
@@ -155,8 +159,10 @@ pub fn highlight(lang: Language, text: &str) -> Vec<Span> {
     if text.len() >= MAX_HIGHLIGHT_BYTES {
         return Vec::new();
     }
-    if lang == Language::Diff {
-        return diff_spans(text);
+    match lang {
+        Language::Diff => return diff_spans(text),
+        Language::Sql => return sql_spans(text),
+        _ => {}
     }
     let Some(config) = config(lang) else {
         return Vec::new();
@@ -183,6 +189,283 @@ pub fn highlight(lang: Language, text: &str) -> Vec<Span> {
         }
     }
     spans
+}
+
+/// SQLite's keywords (from draft PR #8's SQL highlighter), upper case and sorted. NULL, TRUE,
+/// FALSE and the CURRENT_ values are constants, not keywords.
+const SQL_KEYWORDS: &[&str] = &[
+    "ABORT",
+    "ACTION",
+    "ADD",
+    "ALL",
+    "ALTER",
+    "ALWAYS",
+    "AND",
+    "ANY",
+    "AS",
+    "ASC",
+    "ATTACH",
+    "AUTOINCREMENT",
+    "BEGIN",
+    "BETWEEN",
+    "BY",
+    "CASE",
+    "CAST",
+    "CHECK",
+    "COLLATE",
+    "COLUMN",
+    "COMMIT",
+    "CONFLICT",
+    "CONSTRAINT",
+    "CREATE",
+    "CROSS",
+    "CURRENT",
+    "DATABASE",
+    "DEFAULT",
+    "DEFERRABLE",
+    "DEFERRED",
+    "DELETE",
+    "DESC",
+    "DETACH",
+    "DISTINCT",
+    "DO",
+    "DROP",
+    "EACH",
+    "ELSE",
+    "END",
+    "ESCAPE",
+    "EXCEPT",
+    "EXCLUDE",
+    "EXCLUSIVE",
+    "EXISTS",
+    "EXPLAIN",
+    "FILTER",
+    "FIRST",
+    "FOLLOWING",
+    "FOR",
+    "FOREIGN",
+    "FROM",
+    "FULL",
+    "GENERATED",
+    "GLOB",
+    "GROUP",
+    "HAVING",
+    "IF",
+    "IGNORE",
+    "IMMEDIATE",
+    "IN",
+    "INDEX",
+    "INDEXED",
+    "INITIALLY",
+    "INNER",
+    "INSERT",
+    "INSTEAD",
+    "INTERSECT",
+    "INTO",
+    "IS",
+    "ISNULL",
+    "JOIN",
+    "KEY",
+    "LAST",
+    "LEFT",
+    "LIKE",
+    "LIMIT",
+    "MATCH",
+    "MATERIALIZED",
+    "NATURAL",
+    "NO",
+    "NOT",
+    "NOTHING",
+    "NOTNULL",
+    "NULLS",
+    "OF",
+    "OFFSET",
+    "ON",
+    "OR",
+    "ORDER",
+    "OTHERS",
+    "OUTER",
+    "OVER",
+    "PARTITION",
+    "PLAN",
+    "PRAGMA",
+    "PRECEDING",
+    "PRIMARY",
+    "QUERY",
+    "RAISE",
+    "RANGE",
+    "RECURSIVE",
+    "REFERENCES",
+    "REGEXP",
+    "REINDEX",
+    "RELEASE",
+    "RENAME",
+    "REPLACE",
+    "RESTRICT",
+    "RETURNING",
+    "RIGHT",
+    "ROLLBACK",
+    "ROW",
+    "ROWS",
+    "SAVEPOINT",
+    "SELECT",
+    "SET",
+    "STRICT",
+    "TABLE",
+    "TEMP",
+    "TEMPORARY",
+    "THEN",
+    "TIES",
+    "TO",
+    "TRANSACTION",
+    "TRIGGER",
+    "UNBOUNDED",
+    "UNION",
+    "UNIQUE",
+    "UPDATE",
+    "USING",
+    "VACUUM",
+    "VALUES",
+    "VIEW",
+    "VIRTUAL",
+    "WHEN",
+    "WHERE",
+    "WINDOW",
+    "WITH",
+    "WITHOUT",
+];
+
+/// Colours for SQL: keywords, strings and blobs, quoted names, numbers, comments, parameters,
+/// constants and operators. A lexer, not a parser: an unfinished string or comment runs to the
+/// end, as SQLite would read it. Ported from draft PR #8 (`pane/highlight.rs`).
+fn sql_spans(text: &str) -> Vec<Span> {
+    let bytes = text.as_bytes();
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80;
+    // The end of a run closed by `close`, where a doubled `close` is an escaped one.
+    let closed_by = |from: usize, close: u8| {
+        let mut i = from;
+        while i < bytes.len() {
+            if bytes[i] == close {
+                if close != b']' && bytes.get(i + 1) == Some(&close) {
+                    i += 2;
+                    continue;
+                }
+                return i + 1;
+            }
+            i += 1;
+        }
+        bytes.len()
+    };
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let start = i;
+        let capture = match b {
+            b'-' if bytes.get(i + 1) == Some(&b'-') => {
+                i = text[i..].find('\n').map_or(bytes.len(), |n| i + n);
+                "comment"
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i = text[i + 2..]
+                    .find("*/")
+                    .map_or(bytes.len(), |n| i + 2 + n + 2);
+                "comment"
+            }
+            b'\'' => {
+                i = closed_by(i + 1, b'\'');
+                "string"
+            }
+            b'x' | b'X' if bytes.get(i + 1) == Some(&b'\'') => {
+                i = closed_by(i + 2, b'\'');
+                "string"
+            }
+            b'"' | b'`' => {
+                i = closed_by(i + 1, b);
+                "property"
+            }
+            b'[' => {
+                i = closed_by(i + 1, b']');
+                "property"
+            }
+            b'0'..=b'9' => {
+                i += 1;
+                while i < bytes.len() {
+                    let c = bytes[i];
+                    let sign = matches!(c, b'+' | b'-') && matches!(bytes[i - 1], b'e' | b'E');
+                    if word(c) || c == b'.' || (sign && !text[start..i].starts_with("0x")) {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                "number"
+            }
+            b'.' if bytes.get(i + 1).is_some_and(u8::is_ascii_digit) => {
+                i += 1;
+                while i < bytes.len() && (word(bytes[i]) || bytes[i] == b'.') {
+                    i += 1;
+                }
+                "number"
+            }
+            b'?' | b':' | b'@' | b'$' => {
+                i += 1;
+                while i < bytes.len() && word(bytes[i]) {
+                    i += 1;
+                }
+                if i == start + 1 && b != b'?' {
+                    continue;
+                }
+                "variable"
+            }
+            _ if word(b) => {
+                while i < bytes.len() && word(bytes[i]) {
+                    i += 1;
+                }
+                let upper = text[start..i].to_ascii_uppercase();
+                if matches!(
+                    upper.as_str(),
+                    "NULL"
+                        | "TRUE"
+                        | "FALSE"
+                        | "CURRENT_DATE"
+                        | "CURRENT_TIME"
+                        | "CURRENT_TIMESTAMP"
+                ) {
+                    "constant.builtin"
+                } else if SQL_KEYWORDS.binary_search(&upper.as_str()).is_ok() {
+                    "keyword"
+                } else {
+                    continue;
+                }
+            }
+            _ if is_sql_operator(b) => {
+                // `>=`, `<>`, `||` are one run; a comment after them is not part of it.
+                i += 1;
+                while i < bytes.len()
+                    && is_sql_operator(bytes[i])
+                    && !matches!(&bytes[i..], [b'-', b'-', ..] | [b'/', b'*', ..])
+                {
+                    i += 1;
+                }
+                "operator"
+            }
+            _ => {
+                // One whole character, so ranges stay on character boundaries.
+                i += text[i..].chars().next().map_or(1, char::len_utf8);
+                continue;
+            }
+        };
+        spans.push((start..i, capture));
+    }
+    spans
+}
+
+fn is_sql_operator(b: u8) -> bool {
+    matches!(
+        b,
+        b'=' | b'<' | b'>' | b'!' | b'|' | b'+' | b'-' | b'*' | b'/' | b'%' | b'&' | b'~'
+    )
 }
 
 /// Colours for unified diff text, line by line: added green, removed red, hunk headers cyan,
@@ -229,6 +512,60 @@ mod tests {
 
     fn has(spans: &[(String, &'static str)], text: &str, capture: &str) -> bool {
         spans.iter().any(|(t, c)| t == text && *c == capture)
+    }
+
+    #[test]
+    fn sql_keywords_are_sorted_upper_case_and_unique() {
+        assert!(SQL_KEYWORDS.windows(2).all(|w| w[0] < w[1]));
+        assert!(SQL_KEYWORDS
+            .iter()
+            .all(|k| k.chars().all(|c| c.is_ascii_uppercase())));
+    }
+
+    #[test]
+    fn sql_is_coloured_by_its_lexer() {
+        let text = "select \"a\"\"b\", [c d], `e`, 'it''s', x'0A', 12, 3.5e-2, .5, 0x1F, null\n\
+                    FROM t -- note\nWHERE x >= :name AND y <> ?2 /* block */ || 'open";
+        assert_eq!(Language::from_extension("sql"), Some(Language::Sql));
+        let spans = text_of(&highlight(Language::Sql, text), text);
+        for (part, capture) in [
+            ("select", "keyword"),
+            ("FROM", "keyword"),
+            ("\"a\"\"b\"", "property"),
+            ("[c d]", "property"),
+            ("`e`", "property"),
+            ("'it''s'", "string"),
+            ("x'0A'", "string"),
+            ("12", "number"),
+            ("3.5e-2", "number"),
+            (".5", "number"),
+            ("0x1F", "number"),
+            ("null", "constant.builtin"),
+            ("-- note", "comment"),
+            ("/* block */", "comment"),
+            (">=", "operator"),
+            (":name", "variable"),
+            ("?2", "variable"),
+            ("'open", "string"),
+            ("<>", "operator"),
+            ("||", "operator"),
+        ] {
+            assert!(
+                has(&spans, part, capture),
+                "{part} as {capture} in {spans:?}"
+            );
+        }
+        assert!(
+            !spans.iter().any(|(t, _)| t == "t" || t == "x"),
+            "names are plain"
+        );
+        // Ranges never split a character, and do not overlap.
+        let text = "SELECT 'é' AS «x», 名前 FROM t";
+        let spans = highlight(Language::Sql, text);
+        assert!(spans.windows(2).all(|w| w[0].0.end <= w[1].0.start));
+        assert!(spans
+            .iter()
+            .all(|(r, _)| text.is_char_boundary(r.start) && text.is_char_boundary(r.end)));
     }
 
     #[test]

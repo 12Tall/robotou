@@ -203,6 +203,13 @@ impl EditorPane {
         self.read_only_warned = false;
     }
 
+    /// Highlights the active buffer as `language` (a draft has no file name to judge by).
+    pub fn set_language(&mut self, language: Language) {
+        if let Some(buf) = self.buffers.get_mut(self.active) {
+            buf.language = Some(language);
+        }
+    }
+
     /// A writable, pathless draft owned and persisted by an embedding pane (for example SQL).
     /// This does not open files, start language servers or create an undo entry.
     pub fn draft(title: &str, text: &str) -> Self {

@@ -1182,3 +1182,24 @@ fn the_draft_completes_tables_columns_and_new_tables() {
     assert_eq!(p.draft(), "INSERT INTO \"order lines\"");
     close(&mut p);
 }
+
+#[test]
+fn the_draft_is_highlighted_as_sql() {
+    let mut p = SqlPane::from_state(&json!({"draft": "SELECT 'x' -- c"}));
+    let area = Rect::new(0, 0, 60, 12);
+    let mut buf = Buffer::empty(area);
+    p.render(area, &mut buf, true);
+    let style_of = |text: &str| {
+        let y = 2;
+        let row: String = (0..area.width).map(|x| buf[(x, y)].symbol()).collect();
+        let x = row
+            .find(text)
+            .unwrap_or_else(|| panic!("{text} in {row:?}"));
+        let x = row[..x].chars().count() as u16;
+        buf[(x, y)].fg
+    };
+    let theme = |capture| robotou_core::theme::style_for_capture(capture).fg;
+    assert_eq!(Some(style_of("SELECT")), theme("keyword"));
+    assert_eq!(Some(style_of("'x'")), theme("string"));
+    assert_eq!(Some(style_of("-- c")), theme("comment"));
+}
