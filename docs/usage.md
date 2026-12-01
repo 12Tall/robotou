@@ -320,7 +320,8 @@ and switch to SQL. Paths are literal file paths; no SQLite URI parameters or rem
 | Disconnect / stop active work | `/sql-disconnect` |
 | Request writable mode | `/sql-writable`, then Enter to confirm or Esc to reject |
 | Reconnect read-only | `/sql-readonly` |
-| Run selected SQL, or the whole draft | Ctrl+Enter / `/sql-run` |
+| Run the selection, or the statement under the cursor | Ctrl+Enter / `/sql-run`, or Esc then `r` |
+| Run every statement (of the selection, or the draft) in turn | Ctrl+Shift+Enter / `/sql-run-all`, or Esc then `u` |
 | Cancel current operation | Esc / `/sql-cancel` |
 | Refresh tables and views | `/sql-tables` |
 | Inspect columns | Enter on a table result, or `/sql-columns <table>` |
@@ -332,8 +333,15 @@ and switch to SQL. Paths are literal file paths; no SQLite URI parameters or rem
 
 The draft reuses editor selection, undo/redo, clipboard, find/replace and go-to-line. It is not a file;
 Ctrl+S saves the session. Use `--` or `/* ... */` for SQL comments (the generic editor's Ctrl+/ comment
-shortcut is disabled here). Only one SQL statement may execute at a time; select one statement in a
-multi-statement draft. Bound parameters are not supported yet.
+shortcut is disabled here). Bound parameters are not supported yet.
+
+Statements end at `;` (not inside strings, quoted names, comments, or a trigger's `BEGIN … END`).
+Ctrl+Enter runs the statement the cursor is in; on a blank line or comment it runs the nearest
+statement before the cursor (the first, above it). A selection runs exactly as selected, and must
+be one statement. Run all sends the statements one at a time and shows the last result. It stops at
+the first error or at Esc; statements that already ran are not undone, since there is no wrapping
+transaction. Ctrl+Shift+Enter needs a terminal that reports Shift with Enter; otherwise use
+`/sql-run-all`.
 
 Results retain at most 1,000 rows and approximately 4 MiB of cell/column payload. Truncation is shown
 in the status message; strings are quoted so `NULL`, `""` and `"NULL"` remain distinct. Text payloads

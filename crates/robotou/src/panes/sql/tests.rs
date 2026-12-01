@@ -150,12 +150,19 @@ fn selection_is_executed_and_schema_can_be_browsed_without_changing_draft() {
     let mut p = SqlPane::from_state(&json!({"draft":"SELECT 1; SELECT 2;"}));
     p.connect(f.path(), OpenMode::ReadOnly, false).unwrap();
     wait(&mut p);
-    p.execute_draft().unwrap();
-    wait(&mut p);
-    assert!(p.message.contains("failed"));
-    for _ in 0..9 {
+    // A selection runs as it is: two statements are refused.
+    for _ in 0..19 {
         p.editor.handle_key(
             KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT),
+            &mut Ctx::new(),
+        );
+    }
+    p.execute_draft().unwrap();
+    wait(&mut p);
+    assert!(p.message.contains("failed"), "{}", p.message);
+    for _ in 0..10 {
+        p.editor.handle_key(
+            KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT),
             &mut Ctx::new(),
         );
     }
@@ -366,4 +373,117 @@ fn the_menu_prompts_for_copy_and_export() {
     assert!(menu.contains(&"sql.prompt_copy".to_string()));
     let mut ctx = Ctx::new();
     assert!(p.run_command("sql.prompt_export", &[], &mut ctx));
+}
+
+fn key(p: &mut SqlPane, code: KeyCode, modifiers: KeyModifiers) {
+    p.handle_key(KeyEvent::new(code, modifiers), &mut Ctx::new());
+}
+
+#[test]
+fn ctrl_enter_runs_the_statement_under_the_cursor() {
+    let f = Fixture::new();
+    Database::create(&f.path()).unwrap();
+    let mut p = SqlPane::from_state(&json!({"draft":"-- two\nSELECT 1;\n\nSELECT 'a;b';\n"}));
+    p.connect(f.path(), OpenMode::ReadOnly, false).unwrap();
+    wait(&mut p);
+    // Above the first statement: the first.
+    key(&mut p, KeyCode::Enter, KeyModifiers::CONTROL);
+    wait(&mut p);
+    assert_eq!(p.result.as_ref().unwrap().rows[0], vec![Cell::Integer(1)]);
+    // On the blank last line, after the second statement: the second.
+    p.results_focus = false;
+    key(&mut p, KeyCode::End, KeyModifiers::CONTROL);
+    key(&mut p, KeyCode::Enter, KeyModifiers::CONTROL);
+    wait(&mut p);
+    assert_eq!(
+        p.result.as_ref().unwrap().rows[0],
+        vec![Cell::Text {
+            text: "a;b".into(),
+            truncated: false
+        }]
+    );
+    let mut empty = SqlPane::from_state(&json!({"draft":"-- nothing\n"}));
+    assert!(empty.execute_draft().is_err());
+    close(&mut p);
+}
+
+#[test]
+fn run_all_runs_each_statement_in_turn_and_stops_at_the_first_error() {
+    let f = Fixture::new();
+    Database::create(&f.path()).unwrap();
+    let mut p = SqlPane::from_state(&json!({"draft":
+        "CREATE TABLE t(x);\nINSERT INTO t VALUES (1), (2);\nSELECT count(*) FROM t;"}));
+    p.connect(f.path(), OpenMode::ReadWrite, false).unwrap();
+    wait(&mut p);
+    key(
+        &mut p,
+        KeyCode::Enter,
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    );
+    assert!(
+        p.message.starts_with("Running statement 1 of 3"),
+        "{}",
+        p.message
+    );
+    assert!(p.busy());
+    wait(&mut p);
+    assert!(
+        p.message.starts_with("Statement 3 of 3: 1 rows shown"),
+        "{}",
+        p.message
+    );
+    assert_eq!(p.result.as_ref().unwrap().rows[0], vec![Cell::Integer(2)]);
+    assert_eq!(p.batch_total, 0);
+
+    // The failing statement stops the run; the ones before it stay done.
+    p.editor = EditorPane::draft(
+        "SQL draft",
+        "INSERT INTO t VALUES (3); SELECT nope; INSERT INTO t VALUES (4);",
+    );
+    p.command("sql.run_all", &[]).unwrap();
+    wait(&mut p);
+    assert!(
+        p.message.starts_with("Statement 2 of 3: Query failed"),
+        "{}",
+        p.message
+    );
+    assert!(p
+        .message
+        .ends_with("the statements before it ran and are not undone"));
+    p.execute_sql("SELECT group_concat(x) FROM t".into(), ResultKind::Query)
+        .unwrap();
+    wait(&mut p);
+    assert_eq!(
+        p.result.as_ref().unwrap().rows[0],
+        vec![Cell::Text {
+            text: "1,2,3".into(),
+            truncated: false
+        }]
+    );
+    assert!(p.command("sql.run_all", &[]).is_ok());
+    wait(&mut p);
+    close(&mut p);
+}
+
+#[test]
+fn cancel_drops_the_rest_of_a_run_all_and_the_agent_waits_for_it() {
+    let f = Fixture::new();
+    Database::create(&f.path()).unwrap();
+    let mut p = SqlPane::from_state(&json!({"draft":
+        "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<1000000000) SELECT sum(x) FROM n; SELECT 2;"}));
+    p.connect(f.path(), OpenMode::ReadOnly, false).unwrap();
+    wait(&mut p);
+    p.command("sql.run_all", &[]).unwrap();
+    let mut ctx = Ctx::new();
+    p.agent_query(r#"{"chat_id":1,"call_id":"c","sql":"SELECT 1"}"#, &mut ctx);
+    assert!(p.agent.is_none(), "refused while the run is going");
+    key(&mut p, KeyCode::Esc, KeyModifiers::NONE);
+    wait(&mut p);
+    assert!(
+        p.message.starts_with("Statement 1 of 2: Query failed"),
+        "{}",
+        p.message
+    );
+    assert!(p.result.is_none(), "the second statement did not run");
+    close(&mut p);
 }

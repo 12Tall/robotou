@@ -4,6 +4,7 @@ mod draw;
 #[cfg(test)]
 mod tests;
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
@@ -15,7 +16,7 @@ use ratatui::{
 use robotou_core::{CommandSpec, Ctx, Handled, MenuItem, Pane, PaneEvent, PaneKind, SqlSnapshot};
 use robotou_editor::EditorPane;
 use robotou_sql::export::{self, Format};
-use robotou_sql::{Cell, Event, OpenMode, QueryResult, Worker};
+use robotou_sql::{split, Cell, Event, OpenMode, QueryResult, Worker};
 use serde_json::{json, Value};
 
 /// Rows `sql_query` returns when the call does not say, and at most.
@@ -61,6 +62,11 @@ pub struct SqlPane {
     agent: Option<AgentCall>,
     /// Tests collect copies here instead of touching the clipboard.
     copies: Option<Vec<String>>,
+    /// Run all: the statements still to run, the number of the running one (from 1) and how
+    /// many there were. One at a time; the first error or a cancel drops the rest.
+    batch: VecDeque<String>,
+    batch_number: usize,
+    batch_total: usize,
 }
 
 impl SqlPane {
@@ -93,7 +99,62 @@ impl SqlPane {
             result_area: Rect::default(),
             agent: None,
             copies: None,
+            batch: VecDeque::new(),
+            batch_number: 0,
+            batch_total: 0,
         }
+    }
+
+    /// The selection, else the statement under the cursor (or the nearest one before it).
+    fn statement_to_run(&self) -> Result<String> {
+        if let Some(selection) = self.editor.selection_text() {
+            return Ok(selection);
+        }
+        let buffer = self
+            .editor
+            .active_buffer()
+            .context("enter a SQL statement")?;
+        let offset = buffer.rope.char_to_byte(
+            buffer
+                .char_index(buffer.cursor)
+                .min(buffer.rope.len_chars()),
+        );
+        let statements = split::split(&buffer.rope.to_string());
+        split::statement_at(&statements, offset)
+            .map(|s| s.text.clone())
+            .context("enter a SQL statement")
+    }
+
+    /// Runs every statement of the selection, or of the draft, one after another.
+    fn run_all(&mut self) -> Result<()> {
+        let text = self.editor.selection_text().unwrap_or_else(|| self.draft());
+        let statements: VecDeque<String> =
+            split::split(&text).into_iter().map(|s| s.text).collect();
+        let Some(first) = statements.front().cloned() else {
+            bail!("enter a SQL statement");
+        };
+        self.execute_sql(first, ResultKind::Query)?;
+        self.batch_total = statements.len();
+        self.batch_number = 1;
+        self.batch = statements;
+        self.batch.pop_front();
+        self.batch_message();
+        Ok(())
+    }
+
+    fn batch_message(&mut self) {
+        if self.batch_total > 1 {
+            self.message = format!(
+                "Running statement {} of {}... Esc cancels the rest; completed statements are not undone.",
+                self.batch_number, self.batch_total
+            );
+        }
+    }
+
+    fn end_batch(&mut self) {
+        self.batch.clear();
+        self.batch_number = 0;
+        self.batch_total = 0;
     }
 
     /// The last result as `format`, or why it cannot be exported.
@@ -226,7 +287,7 @@ impl SqlPane {
     }
 
     fn busy(&self) -> bool {
-        self.opening || self.worker.as_ref().is_some_and(Worker::is_busy)
+        self.opening || !self.batch.is_empty() || self.worker.as_ref().is_some_and(Worker::is_busy)
     }
 
     fn connect(&mut self, path: PathBuf, mode: OpenMode, create: bool) -> Result<()> {
@@ -244,6 +305,7 @@ impl SqlPane {
             Worker::open(path.clone(), mode)?
         };
         self.worker = Some(worker);
+        self.end_batch();
         self.path = Some(path);
         self.mode = mode;
         self.connected = false;
@@ -257,6 +319,7 @@ impl SqlPane {
     fn disconnect(&mut self) {
         // Worker::drop requests cancellation and detaches: never join the UI thread.
         self.worker = None;
+        self.end_batch();
         self.connected = false;
         self.opening = false;
         self.mode = OpenMode::ReadOnly;
@@ -286,7 +349,7 @@ impl SqlPane {
     }
 
     fn execute_draft(&mut self) -> Result<()> {
-        let text = self.editor.selection_text().unwrap_or_else(|| self.draft());
+        let text = self.statement_to_run()?;
         self.execute_sql(text, ResultKind::Query)
     }
 
@@ -363,10 +426,12 @@ impl SqlPane {
                 false,
             ),
             "sql.execute" => self.execute_draft(),
+            "sql.run_all" => self.run_all(),
             "sql.cancel" => {
                 if self.opening {
                     self.disconnect();
                 } else if let Some(worker) = &self.worker {
+                    self.batch.clear();
                     worker.cancel();
                     self.message =
                         "Cancellation requested (completed writes are not undone).".into();
@@ -413,7 +478,16 @@ pub fn commands() -> Vec<CommandSpec> {
             "sql-writable",
         ),
         ("sql.readonly", "SQL: reconnect read-only", "sql-readonly"),
-        ("sql.execute", "SQL: run selection or draft", "sql-run"),
+        (
+            "sql.execute",
+            "SQL: run selection or statement at cursor",
+            "sql-run",
+        ),
+        (
+            "sql.run_all",
+            "SQL: run every statement in turn",
+            "sql-run-all",
+        ),
         ("sql.cancel", "SQL: cancel operation", "sql-cancel"),
         ("sql.tables", "SQL: refresh tables and views", "sql-tables"),
         ("sql.columns", "SQL: inspect table columns", "sql-columns"),
@@ -454,6 +528,7 @@ impl Pane for SqlPane {
     fn hints(&self) -> Vec<(String, String)> {
         [
             ("Ctrl+Enter", "run"),
+            ("Ctrl+Shift+Enter", "run all"),
             ("F6", "query/results"),
             ("Esc", "cancel/menu"),
             ("Ctrl+S", "save session"),
@@ -464,7 +539,8 @@ impl Pane for SqlPane {
     }
     fn menu(&self) -> Vec<MenuItem> {
         [
-            ("r", "run query", "sql.execute"),
+            ("r", "run statement", "sql.execute"),
+            ("u", "run all statements", "sql.run_all"),
             ("b", "tables", "sql.tables"),
             ("c", "connect", "sql.prompt_connect"),
             ("d", "disconnect", "sql.disconnect"),
@@ -562,7 +638,11 @@ impl Pane for SqlPane {
             return Handled::Yes;
         }
         if key.code == KeyCode::Enter && key.modifiers.contains(KeyModifiers::CONTROL) {
-            let result = self.execute_draft();
+            let result = if key.modifiers.contains(KeyModifiers::SHIFT) {
+                self.run_all()
+            } else {
+                self.execute_draft()
+            };
             self.report(result, ctx);
             return Handled::Yes;
         }
@@ -707,23 +787,67 @@ impl Pane for SqlPane {
                     self.message = "Answered the agent's query.".into();
                     answer(ctx, call.chat_id, call.call_id, ok, content);
                 }
-                Event::Finished(result) => match result {
-                    Ok(result) => {
-                        self.message = format!(
-                            "{} rows shown{}; {} changes; {:.1} ms",
-                            result.rows.len(),
-                            if result.truncated { " (TRUNCATED)" } else { "" },
-                            result.affected_rows,
-                            result.elapsed.as_secs_f64() * 1000.0
-                        );
-                        self.result = Some(result);
-                        self.results_focus = true;
-                    }
-                    Err(err) => self.message = format!("Query failed: {err}"),
-                },
+                Event::Finished(result) => self.finished(result),
             }
         }
         changed
+    }
+}
+
+impl SqlPane {
+    /// The user's statement finished: show it, then run the next statement of a run all.
+    fn finished(&mut self, result: std::result::Result<QueryResult, String>) {
+        let (number, total) = (self.batch_number, self.batch_total);
+        let step = if total > 1 {
+            format!("Statement {number} of {total}: ")
+        } else {
+            String::new()
+        };
+        match result {
+            Ok(result) => {
+                self.message = format!(
+                    "{step}{} rows shown{}; {} changes; {:.1} ms",
+                    result.rows.len(),
+                    if result.truncated { " (TRUNCATED)" } else { "" },
+                    result.affected_rows,
+                    result.elapsed.as_secs_f64() * 1000.0
+                );
+                self.result = Some(result);
+                self.results_focus = true;
+                self.selected = 0;
+                self.top = 0;
+                self.left = 0;
+            }
+            Err(err) => {
+                self.message = format!("{step}Query failed: {err}");
+                if number > 1 {
+                    self.message
+                        .push_str("; the statements before it ran and are not undone");
+                }
+                self.end_batch();
+                return;
+            }
+        }
+        let Some(next) = self.batch.pop_front() else {
+            self.end_batch();
+            return;
+        };
+        let started = self
+            .worker
+            .as_mut()
+            .map(|worker| worker.execute(next))
+            .unwrap_or_else(|| Err(anyhow::anyhow!("no database is open")));
+        match started {
+            Ok(()) => {
+                self.result_kind = ResultKind::Query;
+                self.batch_number += 1;
+                self.batch_message();
+            }
+            Err(err) => {
+                self.message = format!("Statement {} of {total} not started: {err:#}", number + 1);
+                self.end_batch();
+            }
+        }
     }
 }
 
