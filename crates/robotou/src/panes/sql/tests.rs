@@ -228,7 +228,16 @@ fn results_navigation_mouse_and_small_sizes() {
     );
     screen(&mut p);
     assert_eq!(p.selected, 29);
-    assert_eq!(p.left, 1);
+    assert_eq!((p.col, p.left), (1, 0), "Right moves the cell cursor");
+    for _ in 0..10 {
+        p.handle_key(
+            KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+            &mut Ctx::new(),
+        );
+    }
+    screen(&mut p);
+    assert_eq!(p.col, 5, "the last column");
+    assert!(p.left > 0, "the columns shown follow it");
     assert!(p.top > 0);
     p.handle_mouse(
         MouseEvent {
@@ -1641,4 +1650,67 @@ fn the_tree_says_when_the_schema_is_still_being_read() {
     assert_eq!(tree_rows(&mut p)[..2], ["▾ ● a.db", "    reading schema…"]);
     p.conns[0].schema_read = true;
     assert_eq!(tree_rows(&mut p)[1], "    no tables");
+}
+
+#[test]
+fn any_cell_is_edited_and_new_rows_are_inserted_on_save() {
+    let f = Fixture::new();
+    let db = people(&f);
+    let mut p = SqlPane::from_state(&Value::Null);
+    p.connect(f.path(), OpenMode::ReadWrite, false).unwrap();
+    wait(&mut p);
+    p.command("sql.data", &["people".into()]).unwrap();
+    wait(&mut p);
+
+    // bob's age, two cells to the right.
+    key(&mut p, KeyCode::Down, KeyModifiers::NONE);
+    key(&mut p, KeyCode::Right, KeyModifiers::NONE);
+    key(&mut p, KeyCode::Right, KeyModifiers::NONE);
+    key(&mut p, KeyCode::Enter, KeyModifiers::NONE);
+    key(&mut p, KeyCode::Char('u'), KeyModifiers::CONTROL);
+    type_text(&mut p, "41");
+    key(&mut p, KeyCode::Enter, KeyModifiers::NONE);
+
+    // A new row: selected after the page's rows, at its first column; its cells start at DEFAULT.
+    key(&mut p, KeyCode::Char('+'), KeyModifiers::NONE);
+    assert_eq!((p.selected, p.col), (3, 0));
+    assert!(screen(&mut p).contains("DEFAULT"));
+    key(&mut p, KeyCode::Right, KeyModifiers::NONE);
+    key(&mut p, KeyCode::Enter, KeyModifiers::NONE);
+    type_text(&mut p, "dee");
+    key(&mut p, KeyCode::Enter, KeyModifiers::NONE);
+    // Another, dropped again with Delete.
+    key(&mut p, KeyCode::Insert, KeyModifiers::NONE);
+    assert_eq!(p.selected, 4);
+    key(&mut p, KeyCode::Delete, KeyModifiers::NONE);
+    assert_eq!(p.edits.as_ref().unwrap().new_rows(), 1);
+    assert_eq!(p.selected, 3);
+
+    p.command("sql.save", &[]).unwrap();
+    assert_eq!(
+        p.confirm_save.as_deref().unwrap(),
+        [
+            "UPDATE \"people\" SET \"age\" = '41' WHERE \"id\" = 2",
+            "INSERT INTO \"people\" (\"name\") VALUES ('dee')",
+        ]
+    );
+    p.start_save().unwrap();
+    wait(&mut p);
+    assert!(p.message.starts_with("Saved 2 changes"), "{}", p.message);
+    assert_eq!(rows(&db)[1][2], Cell::Integer(41));
+    assert_eq!(
+        rows(&db)[3],
+        vec![Cell::Integer(4), text("dee"), Cell::Null]
+    );
+    assert_eq!(p.result.as_ref().unwrap().rows.len(), 4, "reloaded with it");
+
+    // A new row that breaks NOT NULL (no name) undoes the whole save.
+    key(&mut p, KeyCode::Char('+'), KeyModifiers::NONE);
+    p.command("sql.save", &[]).unwrap();
+    p.start_save().unwrap();
+    wait(&mut p);
+    assert!(p.message.contains("NOT NULL"), "{}", p.message);
+    assert_eq!(rows(&db).len(), 4);
+    assert_eq!(p.edits.as_ref().unwrap().new_rows(), 1, "kept to fix");
+    close(&mut p);
 }

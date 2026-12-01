@@ -50,7 +50,7 @@ Steps for a feature:
 | SQL log strip (every statement run, with time and rows) | `pane/views.rs`, `pane/draw.rs` | Pane | **Ported** (see below) |
 | Structure view (columns, indexes, foreign keys, checks, CREATE) | `schema.rs`, `pane/structure.rs` | Database (schema), pane | **Ported** (see below) |
 | Data view: filter bar, sort by header, paging | `pane/dataview.rs`, worker paging | Worker (paging), pane | **Ported** (see below) |
-| Editable grid with save preview (UPDATE/DELETE/INSERT in a savepoint) | `edits.rs`, `pane/grid.rs`, `pane/save.rs` | Edits module, pane (data view) | **Ported** for UPDATE and DELETE in the data view (see below); adding rows not yet |
+| Editable grid with save preview (UPDATE/DELETE/INSERT in a savepoint) | `edits.rs`, `pane/grid.rs`, `pane/save.rs` | Edits module, pane (data view) | **Ported** in the data view: UPDATE, DELETE, INSERT (see below) |
 | Explicit transactions with a commit/rollback toolbar | `db.rs`, worker | Worker, pane | **Ported** (see below) |
 | Autocomplete (tables, columns, aliases, keywords) | `pane/complete.rs` | Complete module, worker (schema), editor popup | **Ported** (see below) |
 | SQL syntax highlighting in the draft | `pane/highlight.rs` | Editor's highlighter (tree-sitter has no SQL grammar here) | **Ported** (see below) |
@@ -178,9 +178,13 @@ Steps for a feature:
   DELETE that does not change exactly one row (#8 did not check), sends `ROLLBACK TO` and
   `RELEASE` and keeps the edits. A failed `RELEASE` (a deferred foreign key) is rolled back too.
   Unlike #8 no transaction is begun around the save; it joins one the user began.
-- Not ported: adding rows (#8's `+`), typing to start editing, editing any cell under a column
-  cursor (main's data view has no cell cursor; the first visible column is the edited one, as
-  for `s`), re-running other consoles after a save (main has one result).
+- Later: a cell cursor in the results (`SqlPane::col`; the columns shown follow it) so any cell
+  is edited, and new rows (#8's `+`, also Insert): `Edits::add_row` / `set_new` / `remove_new`,
+  saved as `INSERT … (columns given) VALUES …` or `DEFAULT VALUES` after the UPDATEs and
+  DELETEs, each checked to change one row. New rows are shown after the page's rows
+  (`RowRef::New`).
+- Not ported: typing to start editing (letters are keys of the data view), re-running other
+  consoles after a save (main has one result).
 
 ### Ported: autocomplete
 

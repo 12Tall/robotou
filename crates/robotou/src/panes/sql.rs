@@ -61,8 +61,15 @@ enum ResultKind {
 }
 
 /// A cell of the data view being edited in place.
+/// A row of the data view: one of the page, by its key, or a new one, by its number.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RowRef {
+    Existing(Vec<String>),
+    New(usize),
+}
+
 struct CellEdit {
-    key: Vec<String>,
+    row: RowRef,
     column: String,
     original: Cell,
     /// The text editing started from, and the text now.
@@ -132,7 +139,9 @@ pub struct SqlPane {
     results_focus: bool,
     selected: usize,
     top: usize,
+    /// The first column shown, and the selected one (the cell cursor's column).
     left: usize,
+    col: usize,
     message: String,
     editor_area: Rect,
     result_area: Rect,
@@ -263,6 +272,7 @@ impl SqlPane {
             selected: 0,
             top: 0,
             left: 0,
+            col: 0,
             editor_area: Rect::default(),
             result_area: Rect::default(),
             agent: None,
@@ -622,9 +632,8 @@ impl SqlPane {
         }
     }
 
-    /// The selected row's key and the column being edited (the first one shown), or why the
-    /// cell cannot be edited now.
-    fn edit_target(&self) -> Result<(Vec<String>, String, Cell)> {
+    /// Whether the data view's rows can be edited now, and why not.
+    fn check_editable(&self) -> Result<()> {
         if self.result_kind != ResultKind::Data {
             bail!("edit a table in the data view: v on a /sql-tables row, or /sql-data <table>");
         }
@@ -637,25 +646,40 @@ impl SqlPane {
         if self.conns[self.active].mode == OpenMode::ReadOnly {
             bail!("editing needs writable mode: /sql-writable");
         }
-        let edits = self.edits.as_ref().context("open the table again")?;
+        self.edits.as_ref().context("open the table again")?;
+        Ok(())
+    }
+
+    /// The selected row (a row of the page, or a new row after them), the selected column and
+    /// the cell's value as loaded (NULL for a new row), or why it cannot be edited now.
+    fn edit_target(&self) -> Result<(RowRef, String, Cell)> {
+        self.check_editable()?;
+        let edits = self.edits.as_ref().expect("checked");
         let result = self.result.as_ref().context("no rows")?;
-        let row = result
-            .rows
-            .get(self.selected)
-            .context("no row is selected")?;
-        let key = edits.row_key(&result.columns, row)?;
-        let column = result.columns.get(self.left).context("no column")?.clone();
-        Ok((key, column, row[self.left].clone()))
+        let column = result.columns.get(self.col).context("no column")?.clone();
+        if let Some(row) = result.rows.get(self.selected) {
+            let key = edits.row_key(&result.columns, row)?;
+            return Ok((RowRef::Existing(key), column, row[self.col].clone()));
+        }
+        let new = self.selected - result.rows.len();
+        if new >= edits.new_rows() {
+            bail!("no row is selected");
+        }
+        Ok((RowRef::New(new), column, Cell::Null))
     }
 
     /// Enter on a cell of the data view: edit it in place, starting from its pending value.
     fn start_cell_edit(&mut self) -> Result<()> {
-        let (key, column, original) = self.edit_target()?;
+        let (row, column, original) = self.edit_target()?;
         let edits = self.edits.as_ref().expect("edit_target checked");
-        if edits.is_deleted(&key) {
-            bail!("the row is marked deleted; Delete unmarks it");
-        }
-        let start = match edits.pending(&key, &column) {
+        let pending = match &row {
+            RowRef::Existing(key) if edits.is_deleted(key) => {
+                bail!("the row is marked deleted; Delete unmarks it")
+            }
+            RowRef::Existing(key) => edits.pending(key, &column),
+            RowRef::New(i) => edits.new_value(*i, &column),
+        };
+        let start = match pending {
             Some(edits::Value::Text(text)) => text.clone(),
             Some(edits::Value::Null) => String::new(),
             None => edits::edit_text(&original).context(
@@ -663,7 +687,7 @@ impl SqlPane {
             )?,
         };
         self.cell_edit = Some(CellEdit {
-            key,
+            row,
             column,
             original,
             text: start.clone(),
@@ -680,12 +704,11 @@ impl SqlPane {
         };
         if edit.text != edit.start {
             if let Some(edits) = self.edits.as_mut() {
-                edits.set(
-                    edit.key,
-                    &edit.column,
-                    edits::Value::Text(edit.text),
-                    &edit.original,
-                );
+                let value = edits::Value::Text(edit.text);
+                match edit.row {
+                    RowRef::Existing(key) => edits.set(key, &edit.column, value, &edit.original),
+                    RowRef::New(i) => edits.set_new(i, &edit.column, value),
+                }
             }
         }
         self.data_message();
@@ -693,22 +716,52 @@ impl SqlPane {
 
     /// `/sql-null`: the selected cell's pending value becomes NULL.
     fn set_null(&mut self) -> Result<()> {
-        let (key, column, original) = self.edit_target()?;
+        let (row, column, original) = self.edit_target()?;
         let edits = self.edits.as_mut().expect("edit_target checked");
-        edits.set(key, &column, edits::Value::Null, &original);
+        match row {
+            RowRef::Existing(key) => edits.set(key, &column, edits::Value::Null, &original),
+            RowRef::New(i) => edits.set_new(i, &column, edits::Value::Null),
+        }
         self.data_message();
         Ok(())
     }
 
-    /// Delete on a row: marks it to be deleted on save, or not any more.
+    /// Delete on a row: marks it to be deleted on save, or not any more; a new row goes.
     fn toggle_delete(&mut self) -> Result<()> {
-        let (key, _, _) = self.edit_target()?;
-        self.edits
-            .as_mut()
-            .expect("edit_target checked")
-            .toggle_delete(key);
+        let (row, _, _) = self.edit_target()?;
+        let edits = self.edits.as_mut().expect("edit_target checked");
+        match row {
+            RowRef::Existing(key) => {
+                edits.toggle_delete(key);
+            }
+            RowRef::New(i) => {
+                edits.remove_new(i);
+                self.selected = self.selected.min(self.row_count().saturating_sub(1));
+            }
+        }
         self.data_message();
         Ok(())
+    }
+
+    /// `+` / Insert: a new row after the page's rows, selected, at its first column.
+    fn add_row(&mut self) -> Result<()> {
+        self.check_editable()?;
+        let rows = self.result.as_ref().map_or(0, |r| r.rows.len());
+        let new = self.edits.as_mut().expect("checked").add_row();
+        self.selected = rows + new;
+        self.col = 0;
+        self.data_message();
+        Ok(())
+    }
+
+    /// Rows the results show: the result's, and in the data view the new rows after them.
+    fn row_count(&self) -> usize {
+        let rows = self.result.as_ref().map_or(0, |r| r.rows.len());
+        let new = match (&self.result_kind, &self.edits) {
+            (ResultKind::Data, Some(edits)) => edits.new_rows(),
+            _ => 0,
+        };
+        rows + new
     }
 
     /// `/sql-save`: shows the statements; Enter runs them.
@@ -859,12 +912,12 @@ impl SqlPane {
             .map(|note| format!("{note}. "))
             .unwrap_or_default();
         message.push_str(&format!(
-            "{} · n/p: page · s: sort by first column · f: filter",
+            "{} · n/p: page · s: sort by this column · f: filter",
             view.describe(rows)
         ));
         match (&self.edits, &self.not_editable) {
             (Some(edits), _) if self.conns[self.active].mode == OpenMode::ReadWrite => {
-                message.push_str(" · Enter: edit first column · Del: delete row");
+                message.push_str(" · Enter: edit cell · +: new row · Del: delete row");
                 if !edits.is_empty() {
                     message.push_str(&format!(
                         " · {} unsaved: /sql-save (Esc p) or /sql-discard",
@@ -899,6 +952,7 @@ impl SqlPane {
         self.top = 0;
         if fresh {
             self.left = 0;
+            self.col = 0;
         }
         self.message = "Loading... Esc cancels.".into();
         Ok(())
@@ -1011,6 +1065,7 @@ impl SqlPane {
         self.selected = 0;
         self.top = 0;
         self.left = 0;
+        self.col = 0;
         Ok(())
     }
 
@@ -1517,6 +1572,7 @@ impl SqlPane {
         self.selected = 0;
         self.top = 0;
         self.left = 0;
+        self.col = 0;
         self.message = "Running... Esc cancels; cancellation is not undo.".into();
         Ok(())
     }
@@ -1642,6 +1698,7 @@ impl SqlPane {
                 let count = edits.count();
                 *edits = Edits::new(&edits.table.clone(), edits.key.clone());
                 self.cell_edit = None;
+                self.selected = self.selected.min(self.row_count().saturating_sub(1));
                 self.data_message();
                 self.message = format!("Discarded {count} unsaved edits. {}", self.message);
                 Ok(())
@@ -1721,10 +1778,7 @@ impl SqlPane {
     }
 
     fn move_result(&mut self, step: isize) {
-        let max = self
-            .result
-            .as_ref()
-            .map_or(0, |r| r.rows.len().saturating_sub(1));
+        let max = self.row_count().saturating_sub(1);
         self.selected = self.selected.saturating_add_signed(step).min(max);
     }
 }
@@ -2155,13 +2209,18 @@ impl Pane for SqlPane {
             KeyCode::PageDown => self.move_result(page),
             KeyCode::Home => self.selected = 0,
             KeyCode::End => self.move_result(isize::MAX),
-            KeyCode::Left => self.left = self.left.saturating_sub(1),
+            // The cell cursor; the columns shown follow it.
+            KeyCode::Left => self.col = self.col.saturating_sub(1),
             KeyCode::Right => {
-                self.left = (self.left + 1).min(
+                self.col = (self.col + 1).min(
                     self.result
                         .as_ref()
                         .map_or(0, |r| r.columns.len().saturating_sub(1)),
                 )
+            }
+            KeyCode::Char('+') | KeyCode::Insert if self.result_kind == ResultKind::Data => {
+                let result = self.add_row();
+                self.report(result, ctx);
             }
             KeyCode::Enter if self.result_kind == ResultKind::History => {
                 self.insert_from_history(self.selected, ctx);
@@ -2181,7 +2240,12 @@ impl Pane for SqlPane {
                 self.report(result, ctx);
             }
             KeyCode::Char('s') if self.result_kind == ResultKind::Data => {
-                if let Some(column) = self.column_at(self.result_area.x) {
+                let column = self
+                    .result
+                    .as_ref()
+                    .and_then(|r| r.columns.get(self.col))
+                    .cloned();
+                if let Some(column) = column {
                     let result = self.change_view(|view| {
                         view.cycle_sort(&column);
                         true
@@ -2280,11 +2344,12 @@ impl Pane for SqlPane {
                 }
                 MouseEventKind::Down(MouseButton::Left) if ev.row >= self.result_area.y + 2 => {
                     let row = self.top + (ev.row - self.result_area.y - 2) as usize;
-                    self.selected = row.min(
-                        self.result
-                            .as_ref()
-                            .map_or(0, |r| r.rows.len().saturating_sub(1)),
-                    );
+                    self.selected = row.min(self.row_count().saturating_sub(1));
+                    // The cell under the pointer.
+                    let width = self.result_area.width.clamp(1, 24);
+                    let slot = usize::from((ev.column - self.result_area.x) / width);
+                    let columns = self.result.as_ref().map_or(0, |r| r.columns.len());
+                    self.col = (self.left + slot).min(columns.saturating_sub(1));
                 }
                 _ => {}
             }
@@ -2493,6 +2558,7 @@ impl SqlPane {
                 self.selected = 0;
                 self.top = 0;
                 self.left = 0;
+                self.col = 0;
             }
             Ok(result) => {
                 self.message = format!(
@@ -2507,6 +2573,7 @@ impl SqlPane {
                 self.selected = 0;
                 self.top = 0;
                 self.left = 0;
+                self.col = 0;
             }
             Err(err) => {
                 self.mark_error(from, &err);

@@ -132,6 +132,8 @@ pub struct Edits {
     pub key: Key,
     updates: BTreeMap<Vec<String>, BTreeMap<String, Value>>,
     deletes: BTreeSet<Vec<String>>,
+    /// New rows: the values set, by column; the others take their defaults.
+    inserts: Vec<BTreeMap<String, Value>>,
 }
 
 impl Edits {
@@ -141,6 +143,7 @@ impl Edits {
             key,
             updates: BTreeMap::new(),
             deletes: BTreeSet::new(),
+            inserts: Vec::new(),
         }
     }
 
@@ -199,13 +202,43 @@ impl Edits {
         self.deletes.contains(key)
     }
 
-    /// Rows changed or deleted.
+    /// Adds a new row, all defaults so far. Returns its number among the new rows.
+    pub fn add_row(&mut self) -> usize {
+        self.inserts.push(BTreeMap::new());
+        self.inserts.len() - 1
+    }
+
+    /// New rows waiting to be inserted.
+    pub fn new_rows(&self) -> usize {
+        self.inserts.len()
+    }
+
+    /// The value set for `column` of new row `row`; `None` leaves the default.
+    pub fn new_value(&self, row: usize, column: &str) -> Option<&Value> {
+        self.inserts.get(row)?.get(column)
+    }
+
+    pub fn set_new(&mut self, row: usize, column: &str, value: Value) {
+        if let Some(values) = self.inserts.get_mut(row) {
+            values.insert(column.to_string(), value);
+        }
+    }
+
+    /// Drops new row `row`.
+    pub fn remove_new(&mut self, row: usize) {
+        if row < self.inserts.len() {
+            self.inserts.remove(row);
+        }
+    }
+
+    /// Rows changed, deleted or added.
     pub fn count(&self) -> usize {
         self.updates
             .keys()
             .filter(|key| !self.deletes.contains(*key))
             .count()
             + self.deletes.len()
+            + self.inserts.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -213,7 +246,7 @@ impl Edits {
     }
 
     /// The statements that save the edits: UPDATEs, then DELETEs (a deleted row is not updated
-    /// first). Each must change exactly one row.
+    /// first), then INSERTs. Each must change exactly one row.
     pub fn statements(&self) -> Vec<String> {
         let table = quote_ident(&self.table);
         let mut out = Vec::new();
@@ -233,6 +266,19 @@ impl Edits {
         }
         for key in &self.deletes {
             out.push(format!("DELETE FROM {table} WHERE {}", self.predicate(key)));
+        }
+        for values in &self.inserts {
+            if values.is_empty() {
+                out.push(format!("INSERT INTO {table} DEFAULT VALUES"));
+                continue;
+            }
+            let columns: Vec<String> = values.keys().map(|c| quote_ident(c)).collect();
+            let literals: Vec<String> = values.values().map(Value::literal).collect();
+            out.push(format!(
+                "INSERT INTO {table} ({}) VALUES ({})",
+                columns.join(", "),
+                literals.join(", ")
+            ));
         }
         out
     }
@@ -296,6 +342,37 @@ mod tests {
         edits.set(one.clone(), "k", Value::Text("a'b".into()), &text("a'b"));
         assert!(edits.is_empty());
         assert!(edits.statements().is_empty());
+    }
+
+    #[test]
+    fn new_rows_are_inserted_after_the_other_changes() {
+        let mut edits = Edits::new("t", Key::Rowid("rowid".into()));
+        edits.toggle_delete(vec!["3".into()]);
+        let first = edits.add_row();
+        let second = edits.add_row();
+        edits.set_new(first, "name", Value::Text("it's".into()));
+        edits.set_new(first, "age", Value::Null);
+        assert_eq!(
+            edits.new_value(first, "name"),
+            Some(&Value::Text("it's".into()))
+        );
+        assert_eq!(edits.new_value(second, "name"), None);
+        assert_eq!(edits.count(), 3);
+        assert_eq!(
+            edits.statements(),
+            [
+                "DELETE FROM \"t\" WHERE \"rowid\" = 3",
+                "INSERT INTO \"t\" (\"age\", \"name\") VALUES (NULL, 'it''s')",
+                "INSERT INTO \"t\" DEFAULT VALUES",
+            ]
+        );
+        edits.remove_new(first);
+        assert_eq!(edits.new_rows(), 1);
+        assert_eq!(
+            edits.new_value(0, "name"),
+            None,
+            "the second is now the first"
+        );
     }
 
     #[test]
