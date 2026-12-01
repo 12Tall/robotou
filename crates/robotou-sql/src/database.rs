@@ -90,7 +90,7 @@ pub enum OpenMode {
 }
 
 /// Display values retain SQLite types; NULL is never confused with an empty string.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Cell {
     Null,
     Integer(i64),

@@ -5,6 +5,7 @@ mod database;
 pub mod export;
 pub mod history;
 pub mod split;
+pub mod structure;
 mod worker;
 
 pub use database::{

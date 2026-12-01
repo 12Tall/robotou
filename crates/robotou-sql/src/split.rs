@@ -1,5 +1,5 @@
 //! Splits a script into statements, so the SQL pane can run the statement under the cursor or
-//! every statement in turn. Ported from draft PR #8 (`sqlsplit.rs`); see
+//! every statement in turn, and finds the CHECK clauses of a CREATE statement. Ported from draft PR #8 (`sqlsplit.rs`); see
 //! `docs/milestones/m6-sql-port.md`.
 //!
 //! The lexer understands `'…'` strings (and `x'…'` blobs) with `''` escapes, `"…"`, `` `…` ``
@@ -65,6 +65,38 @@ pub fn statement_at(statements: &[Statement], offset: usize) -> Option<&Statemen
         .rev()
         .find(|s| s.range.start <= offset)
         .or(statements.first())
+}
+
+/// The expression of every `CHECK (…)` clause in a CREATE statement (column or table level),
+/// without the keyword and the outer parentheses. Unbalanced clauses are skipped.
+pub fn check_clauses(sql: &str) -> Vec<String> {
+    let toks = lex(sql);
+    let mut out = Vec::new();
+    for (i, tok) in toks.iter().enumerate() {
+        let is_check =
+            tok.kind == TokKind::Word && sql[tok.start..tok.end].eq_ignore_ascii_case("CHECK");
+        let Some(open) = toks.get(i + 1).filter(|t| t.kind == TokKind::Punct('(')) else {
+            continue;
+        };
+        if !is_check {
+            continue;
+        }
+        let mut depth = 0i32;
+        for close in &toks[i + 1..] {
+            match close.kind {
+                TokKind::Punct('(') => depth += 1,
+                TokKind::Punct(')') => {
+                    depth -= 1;
+                    if depth == 0 {
+                        out.push(sql[open.end..close.start].trim().to_string());
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -284,5 +316,24 @@ mod tests {
         let parts = texts("create temp trigger x before delete on t begin select 1; select 2; end");
         assert_eq!(parts.len(), 1);
         assert_eq!(texts("BEGIN; SELECT 1; COMMIT;").len(), 3);
+    }
+
+    #[test]
+    fn check_clauses_are_found_at_column_and_table_level() {
+        let sql = "CREATE TABLE t(\n  a INT CHECK (a > 0),\n  b TEXT CHECK(length(b) < 5 AND b <> ')'),\n  \"check\" INT,\n  CONSTRAINT c CHECK ((a + 1) * 2 > 0),\n  -- CHECK (in a comment)\n  d INT CHECK (d > 0\n)";
+        assert_eq!(
+            check_clauses(sql),
+            [
+                "a > 0",
+                "length(b) < 5 AND b <> ')'",
+                "(a + 1) * 2 > 0",
+                "d > 0"
+            ]
+        );
+        assert!(check_clauses("CREATE TABLE t(x)").is_empty());
+        assert!(
+            check_clauses("CREATE TABLE t(a CHECK (a > (0)").is_empty(),
+            "unbalanced"
+        );
     }
 }

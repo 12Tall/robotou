@@ -265,15 +265,12 @@ fn table_selection_inspects_columns_and_refresh_sees_schema_changes() {
         &mut Ctx::new(),
     );
     wait(&mut p);
+    assert!(p.result_kind == ResultKind::Structure("a'b".into()));
+    assert_eq!(p.selected_text(1).as_deref(), Some("id"));
+    p.columns("a'b").unwrap();
+    wait(&mut p);
     assert!(p.result_kind == ResultKind::Columns);
     assert_eq!(p.result.as_ref().unwrap().rows.len(), 2);
-    assert_eq!(
-        p.result.as_ref().unwrap().rows[0][1],
-        Cell::Text {
-            text: "id".into(),
-            truncated: false
-        }
-    );
     db.execute("CREATE TABLE second(x)", token()).unwrap();
     p.tables().unwrap();
     wait(&mut p);
@@ -606,4 +603,56 @@ fn the_log_records_every_statement_with_who_ran_it() {
     insta::assert_snapshot!("sql_log_open", screen(&mut p));
     p.command("sql.log", &[]).unwrap();
     assert!(!p.log_open);
+}
+
+#[test]
+fn structure_view_follows_foreign_keys_and_reports_missing_tables() {
+    let f = Fixture::new();
+    Database::create(&f.path()).unwrap();
+    let db = Database::open(&f.path(), OpenMode::ReadWrite).unwrap();
+    let token = || std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    db.execute("CREATE TABLE owners(id INTEGER PRIMARY KEY)", token())
+        .unwrap();
+    db.execute(
+        "CREATE TABLE pets(owner INT REFERENCES owners(id) CHECK (owner > 0))",
+        token(),
+    )
+    .unwrap();
+    let mut p = SqlPane::from_state(&Value::Null);
+    p.connect(f.path(), OpenMode::ReadOnly, false).unwrap();
+    wait(&mut p);
+    p.command("sql.structure", &["pets".into()]).unwrap();
+    wait(&mut p);
+    let sections: Vec<String> = (0..p.result.as_ref().unwrap().rows.len())
+        .map(|i| {
+            p.selected = i;
+            p.selected_text(0).unwrap()
+        })
+        .collect();
+    assert_eq!(sections, ["column", "references", "check", "create"]);
+    // Enter on the foreign key opens the table it references, and back.
+    p.selected = 1;
+    key(&mut p, KeyCode::Enter, KeyModifiers::NONE);
+    wait(&mut p);
+    assert!(p.result_kind == ResultKind::Structure("owners".into()));
+    p.selected = 1;
+    assert_eq!(p.selected_text(0).as_deref(), Some("referenced by"));
+    key(&mut p, KeyCode::Enter, KeyModifiers::NONE);
+    wait(&mut p);
+    assert!(p.result_kind == ResultKind::Structure("pets".into()));
+    // Enter elsewhere does nothing.
+    p.selected = 0;
+    key(&mut p, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(!p.busy());
+
+    p.command("sql.structure", &["nope".into()]).unwrap();
+    wait(&mut p);
+    assert!(
+        p.message.contains("no table or view named nope"),
+        "{}",
+        p.message
+    );
+    assert!(p.command("sql.structure", &[]).is_err());
+    assert_eq!(p.log.back().unwrap().source, log::Source::Schema);
+    close(&mut p);
 }

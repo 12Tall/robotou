@@ -37,13 +37,15 @@ struct AgentCall {
     max_rows: usize,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum ResultKind {
     Query,
     Tables,
     Columns,
     /// `/sql-history`: Enter puts the statement into the draft.
     History,
+    /// `/sql-structure` of this table: Enter on a foreign key opens the other table's.
+    Structure(String),
 }
 
 pub struct SqlPane {
@@ -502,6 +504,28 @@ impl SqlPane {
         )
     }
 
+    /// `/sql-structure <table>`: columns, indexes, keys both ways, triggers, checks, CREATE.
+    fn structure(&mut self, name: &str) -> Result<()> {
+        if name.is_empty() {
+            bail!("usage: /sql-structure <table>");
+        }
+        self.execute_sql(
+            robotou_sql::structure::query(name),
+            ResultKind::Structure(name.to_string()),
+        )
+    }
+
+    /// The text of column `column` of the selected result row, if it is whole text.
+    fn selected_text(&self, column: usize) -> Option<String> {
+        match self.result.as_ref()?.rows.get(self.selected)?.get(column)? {
+            Cell::Text {
+                text,
+                truncated: false,
+            } => Some(text.clone()),
+            _ => None,
+        }
+    }
+
     fn report(&mut self, result: Result<()>, ctx: &mut Ctx) {
         if let Err(err) = result {
             self.message = format!("Error: {err:#}");
@@ -519,6 +543,7 @@ impl SqlPane {
                     | "sql.copy"
                     | "sql.export"
                     | "sql.history"
+                    | "sql.structure"
             )
         {
             bail!("this SQL command does not accept arguments; edit/select SQL in the draft");
@@ -570,6 +595,7 @@ impl SqlPane {
             }
             "sql.tables" => self.tables(),
             "sql.columns" => self.columns(&args.join(" ")),
+            "sql.structure" => self.structure(&args.join(" ")),
             "sql.copy" => self.copy(args),
             "sql.history" => self.show_history(&args.join(" ")),
             "sql.export" => self.export_file(args),
@@ -626,6 +652,11 @@ pub fn commands() -> Vec<CommandSpec> {
         ("sql.cancel", "SQL: cancel operation", "sql-cancel"),
         ("sql.tables", "SQL: refresh tables and views", "sql-tables"),
         ("sql.columns", "SQL: inspect table columns", "sql-columns"),
+        (
+            "sql.structure",
+            "SQL: table structure (columns, keys, indexes, CREATE)",
+            "sql-structure",
+        ),
         (
             "sql.copy",
             "SQL: copy result as CSV, JSON, Markdown or INSERTs",
@@ -836,20 +867,21 @@ impl Pane for SqlPane {
                 self.insert_from_history(self.selected, ctx);
             }
             KeyCode::Enter if self.result_kind == ResultKind::Tables => {
-                let name = self
-                    .result
-                    .as_ref()
-                    .and_then(|r| r.rows.get(self.selected))
-                    .and_then(|r| r.first())
-                    .and_then(|c| match c {
-                        Cell::Text {
-                            text,
-                            truncated: false,
-                        } => Some(text.clone()),
-                        _ => None,
-                    });
-                if let Some(name) = name {
-                    let result = self.columns(&name);
+                if let Some(name) = self.selected_text(0) {
+                    let result = self.structure(&name);
+                    self.report(result, ctx);
+                }
+            }
+            KeyCode::Enter if matches!(self.result_kind, ResultKind::Structure(_)) => {
+                let section = self.selected_text(0);
+                let linked = matches!(
+                    section.as_deref(),
+                    Some(
+                        robotou_sql::structure::REFERENCES | robotou_sql::structure::REFERENCED_BY
+                    )
+                );
+                if let Some(name) = self.selected_text(1).filter(|_| linked) {
+                    let result = self.structure(&name);
                     self.report(result, ctx);
                 }
             }
@@ -972,7 +1004,22 @@ impl SqlPane {
         } else {
             String::new()
         };
+        let result = match (&self.result_kind, result) {
+            (ResultKind::Structure(table), Ok(result)) => {
+                robotou_sql::structure::finish(table, result).map_err(|e| e.to_string())
+            }
+            (_, result) => result,
+        };
         match result {
+            Ok(result) if matches!(self.result_kind, ResultKind::Structure(_)) => {
+                self.message =
+                    "Structure. Enter on a references / referenced by row opens that table.".into();
+                self.result = Some(result);
+                self.results_focus = true;
+                self.selected = 0;
+                self.top = 0;
+                self.left = 0;
+            }
             Ok(result) => {
                 self.message = format!(
                     "{step}{} rows shown{}; {} changes; {:.1} ms",
