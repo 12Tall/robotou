@@ -46,7 +46,7 @@ Steps for a feature:
 | Agent `sql_query` (read-only) and `@sql` | `pane/agent_sql.rs`, `robotou/src/agent_tools.rs`, `mentions.rs` | Database (`execute_read_only`), worker, pane, agent | **Ported** (see below) |
 | Copy/export results: CSV, JSON, Markdown, SQL INSERTs | `export.rs` | Export, pane menu | **Ported** (see below) |
 | Statement splitter; run the statement under the cursor / run all | `sqlsplit.rs`, `pane/console.rs` | Database (splitter), pane | **Ported** (see below) |
-| Query history per connection, searchable | `pane/history.rs` | Pane, data dir | Not yet |
+| Query history per connection, searchable | `pane/history.rs` | Pane, data dir | **Ported** (see below) |
 | SQL log strip (every statement run, with time and rows) | `pane/views.rs`, `pane/draw.rs` | Pane | Not yet |
 | Structure view (columns, indexes, foreign keys, checks, CREATE) | `schema.rs`, `pane/structure.rs` | Database (schema), pane | Not yet; main has `/sql-columns` |
 | Data view: filter bar, sort by header, paging | `pane/dataview.rs`, worker paging | Worker (paging), pane | Not yet |
@@ -97,3 +97,13 @@ Steps for a feature:
   `/sql-run-all` / Esc `u` queues the statements in the pane and sends them to the worker one
   at a time, stopping at the first error or a cancel. Unlike #8 there is no automatic `BEGIN`:
   that comes with explicit transactions. #8's F9 keys are not used: F9 is the breakpoint key.
+
+### Ported: query history
+
+- `robotou_sql::history::History` keeps statements per database path (main has no named
+  connections), newest first without repeats, in `<data>/sql-history.json`. It is capped by
+  count and bytes per database and by number of databases, since the pane reads and writes it
+  on the UI thread for each statement; written through a temporary file, owner-only on Unix.
+- The pane records what the user sends (Ctrl+Enter and each statement of run all), not its own
+  schema queries or the agent's. `/sql-history [words]` (Esc `i`) shows the list in the results
+  grid instead of #8's popup; Enter adds the statement to the end of the draft.

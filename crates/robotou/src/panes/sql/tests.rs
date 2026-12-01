@@ -487,3 +487,70 @@ fn cancel_drops_the_rest_of_a_run_all_and_the_agent_waits_for_it() {
     assert!(p.result.is_none(), "the second statement did not run");
     close(&mut p);
 }
+
+#[test]
+fn history_keeps_what_the_user_ran_and_puts_it_back_into_the_draft() {
+    let f = Fixture::new();
+    Database::create(&f.path()).unwrap();
+    let mut p = SqlPane::from_state(&json!({"draft":"SELECT 1;\nSELECT 'x'\n  AS y;"}));
+    assert!(p.show_history("").is_err(), "no database yet");
+    p.history_file = Some(f.0.join("data").join(robotou_sql::history::FILE_NAME));
+    p.connect(f.path(), OpenMode::ReadOnly, false).unwrap();
+    wait(&mut p);
+    p.command("sql.run_all", &[]).unwrap();
+    wait(&mut p);
+    p.tables().unwrap(); // the pane's own queries are not kept
+    wait(&mut p);
+    let mut ctx = Ctx::new();
+    // The agent's queries are not kept either.
+    p.agent_query(r#"{"chat_id":1,"call_id":"c","sql":"SELECT 42"}"#, &mut ctx);
+    wait(&mut p);
+
+    p.command("sql.history", &[]).unwrap();
+    assert!(p.result_kind == ResultKind::History);
+    let rows = &p.result.as_ref().unwrap().rows;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows[0][1],
+        Cell::Text {
+            text: "SELECT 'x' AS y;".into(),
+            truncated: false
+        },
+        "newest first, on one line"
+    );
+    p.command("sql.history", &["select".into(), "1".into()])
+        .unwrap();
+    assert_eq!(p.history_rows, ["SELECT 1;"]);
+
+    // Enter adds it at the end of the draft, where Ctrl+Enter runs it.
+    key(&mut p, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(p.draft(), "SELECT 1;\nSELECT 'x'\n  AS y;\nSELECT 1;");
+    assert!(!p.results_focus);
+    key(&mut p, KeyCode::Enter, KeyModifiers::CONTROL);
+    wait(&mut p);
+    assert_eq!(p.result.as_ref().unwrap().rows[0], vec![Cell::Integer(1)]);
+
+    // Kept per database, across panes.
+    let mut other = SqlPane::from_state(&Value::Null);
+    other.history_file = p.history_file.clone();
+    other.path = Some(f.0.join("other.sqlite"));
+    other.command("sql.history", &[]).unwrap();
+    assert!(other.history_rows.is_empty());
+    other.path = Some(f.path());
+    other.command("sql.history", &[]).unwrap();
+    assert_eq!(other.history_rows.len(), 2);
+
+    // A damaged file is reported and left alone, not replaced by an empty history.
+    let file = p.history_file.clone().unwrap();
+    std::fs::write(&file, "{damaged").unwrap();
+    insert(&mut p, "\nSELECT 3");
+    p.execute_draft().unwrap();
+    wait(&mut p);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "{damaged");
+    assert!(p
+        .show_history("")
+        .unwrap_err()
+        .to_string()
+        .contains("cannot read SQL history"));
+    close(&mut p);
+}

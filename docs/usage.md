@@ -324,6 +324,7 @@ and switch to SQL. Paths are literal file paths; no SQLite URI parameters or rem
 | Run every statement (of the selection, or the draft) in turn | Ctrl+Shift+Enter / `/sql-run-all`, or Esc then `u` |
 | Cancel current operation | Esc / `/sql-cancel` |
 | Refresh tables and views | `/sql-tables` |
+| Statements run on this database, newest first; Enter adds one to the draft | `/sql-history [words]`, or Esc then `i` |
 | Inspect columns | Enter on a table result, or `/sql-columns <table>` |
 | Switch query / results focus | F6 |
 | Move through result rows / columns | arrows, PgUp/PgDn, Home/End, mouse wheel |
@@ -370,7 +371,14 @@ other pragmas are refused and left to you. It runs on the same connection, so it
 query runs ("busy"); your draft and results are not touched. It gets at most 500 rows (50 unless it
 asks) as a Markdown table.
 
-More SQL features (history, structure view, data view, editable grid, autocomplete, …) are
+History keeps the statements you run (Ctrl+Enter, run all), per database file, in
+`<data>/sql-history.json`: the last 500 (and 256 KiB) per database, for the 20 databases used most
+recently. Statements over 16 KiB are not kept. The pane's own queries (`/sql-tables`, …) and the
+agent's are not kept. `/sql-history users select` lists only statements containing every word.
+Like drafts, history can hold sensitive literals; on Unix the file is readable only by you. Delete
+it to clear the history. A damaged file is reported and left as it is, never overwritten.
+
+More SQL features (structure view, data view, editable grid, autocomplete, …) are
 being ported from an earlier implementation; see
 [the porting guide](milestones/m6-sql-port.md) for what exists and how to add one.
 
