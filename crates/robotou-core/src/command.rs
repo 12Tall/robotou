@@ -45,6 +45,9 @@ pub struct CommandSpec {
     pub slash: Option<String>,
     /// Whether the command is listed on the hint line.
     pub hint: bool,
+    /// On the command line, the rest of the line after the name is one argument, exactly as
+    /// typed (quotes kept), instead of quoted words. For arguments that are code, such as SQL.
+    pub raw: bool,
 }
 
 impl CommandSpec {
@@ -55,12 +58,19 @@ impl CommandSpec {
             title: title.to_string(),
             slash: None,
             hint: false,
+            raw: false,
         }
     }
 
     /// Sets the command-line name.
     pub fn slash(mut self, name: &str) -> Self {
         self.slash = Some(name.to_string());
+        self
+    }
+
+    /// Takes the rest of the command line as typed: see [`CommandSpec::raw`].
+    pub fn raw(mut self) -> Self {
+        self.raw = true;
         self
     }
 

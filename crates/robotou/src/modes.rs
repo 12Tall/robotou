@@ -444,8 +444,21 @@ impl App {
                 return;
             }
         }
-        match self.registry.find_slash(&name).map(|s| s.id.0.clone()) {
-            Some(id) => self.run_command(&id, args),
+        match self
+            .registry
+            .find_slash(&name)
+            .map(|s| (s.id.0.clone(), s.raw))
+        {
+            Some((id, true)) => {
+                let rest = robotou_core::cmdline::rest_of_line(line);
+                let args = if rest.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![rest.to_string()]
+                };
+                self.run_command(&id, args)
+            }
+            Some((id, false)) => self.run_command(&id, args),
             None => self.notify(format!("unknown command: /{name}")),
         }
     }

@@ -889,7 +889,15 @@ pub fn commands() -> Vec<CommandSpec> {
         ),
     ]
     .into_iter()
-    .map(|(id, title, slash)| CommandSpec::new(id, title).slash(slash))
+    .map(|(id, title, slash)| {
+        let spec = CommandSpec::new(id, title).slash(slash);
+        // A filter is SQL: its quotes are part of it.
+        if id == "sql.filter" {
+            spec.raw()
+        } else {
+            spec
+        }
+    })
     .collect()
 }
 
