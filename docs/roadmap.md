@@ -58,7 +58,8 @@ are listed in the M7 tracking document. M7 is complete apart from the deferred M
 - [ ] Verify configured Agent providers against real endpoints without committing credentials or logs.
 - [x] Record Linux/Windows/macOS interactive smoke tests: a scripted PTY run of the real binary (open,
       edit, save, quit) in CI ([merged run](https://github.com/12Tall/robotou/actions/runs/46326330491)). Human visual acceptance is still tracked under M6.
-- [ ] Add a credential-store/keyring design (current credentials come from environment variables).
+- [x] Add a credential-store/keyring design: [ADR 0002](architecture/adr-0002-credential-store.md)
+      (proposed: `api_key_command` helpers first, an optional OS keyring later).
 
 ### Deferred product areas
 
