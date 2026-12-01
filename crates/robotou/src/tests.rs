@@ -715,6 +715,7 @@ fn menu_context_keys_do_not_shadow_global_keys() {
         .chain(terminal.menu())
         .chain(git.menu())
         .chain(browser.menu())
+        .chain(crate::panes::sql::SqlPane::from_state(&serde_json::Value::Null).menu())
     {
         assert!(
             !global.contains(&item.key.as_str()),

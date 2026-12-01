@@ -295,3 +295,75 @@ fn escape_cancels_query_then_editor_and_connection_are_reusable() {
     assert_eq!(p.result.as_ref().unwrap().rows[0], vec![Cell::Integer(1)]);
     close(&mut p);
 }
+
+#[test]
+fn results_are_copied_and_exported_to_new_files() {
+    let f = Fixture::new();
+    Database::create(&f.path()).unwrap();
+    let mut p = SqlPane::from_state(&json!({"draft":"SELECT 1 AS id, 'it''s' AS name"}));
+    p.copies = Some(Vec::new());
+    let s = |v: &[&str]| v.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+    let mut ctx = Ctx::new();
+    assert!(p.run_command("sql.copy", &s(&["csv"]), &mut ctx));
+    assert!(p.message.contains("no result to copy"), "{}", p.message);
+
+    p.connect(f.path(), OpenMode::ReadOnly, false).unwrap();
+    wait(&mut p);
+    p.execute_draft().unwrap();
+    wait(&mut p);
+
+    p.run_command("sql.copy", &s(&["csv"]), &mut ctx);
+    assert_eq!(p.message, "Copied 1 rows as CSV");
+    p.run_command("sql.copy", &s(&["sql", "my", "table"]), &mut ctx);
+    assert_eq!(
+        p.copies.as_ref().unwrap(),
+        &[
+            "id,name\r\n1,it's\r\n".to_string(),
+            "INSERT INTO \"my table\" (\"id\", \"name\") VALUES (1, 'it''s');\n".to_string(),
+        ]
+    );
+    p.run_command("sql.copy", &s(&["xml"]), &mut ctx);
+    assert!(p.message.contains("usage: /sql-copy"), "{}", p.message);
+    p.run_command("sql.copy", &s(&["csv", "t"]), &mut ctx);
+    assert!(p.message.contains("only for sql"), "{}", p.message);
+
+    // A file named after the table; never over an existing file.
+    let out = f.0.join("people.sql");
+    p.run_command(
+        "sql.export",
+        &s(&["sql", &out.display().to_string()]),
+        &mut ctx,
+    );
+    assert!(
+        p.message.starts_with("Wrote 1 rows as SQL INSERTs"),
+        "{}",
+        p.message
+    );
+    assert_eq!(
+        std::fs::read_to_string(&out).unwrap(),
+        "INSERT INTO \"people\" (\"id\", \"name\") VALUES (1, 'it''s');\n"
+    );
+    p.run_command(
+        "sql.export",
+        &s(&["json", &out.display().to_string()]),
+        &mut ctx,
+    );
+    assert!(p.message.contains("not overwritten"), "{}", p.message);
+    assert!(std::fs::read_to_string(&out).unwrap().starts_with("INSERT"));
+    p.run_command("sql.export", &s(&["json"]), &mut ctx);
+    assert!(p.message.contains("usage: /sql-export"), "{}", p.message);
+    close(&mut p);
+}
+
+#[test]
+fn the_menu_prompts_for_copy_and_export() {
+    let mut p = SqlPane::from_state(&Value::Null);
+    let menu: Vec<String> = p
+        .menu()
+        .into_iter()
+        .map(|m| m.command.as_str().to_string())
+        .collect();
+    assert!(menu.contains(&"sql.prompt_copy".to_string()));
+    let mut ctx = Ctx::new();
+    assert!(p.run_command("sql.prompt_export", &[], &mut ctx));
+}

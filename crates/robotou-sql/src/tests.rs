@@ -399,3 +399,117 @@ fn the_worker_runs_read_only_requests() {
         other => panic!("{other:?}"),
     }
 }
+
+#[test]
+fn export_formats_write_exact_cells_exactly() {
+    use export::{export, Format};
+    let fixture = Fixture::new();
+    fixture.create();
+    let db = fixture.db(OpenMode::ReadWrite);
+    run(&db, "CREATE TABLE t(id INTEGER, name TEXT, x REAL)").unwrap();
+    run(
+        &db,
+        "INSERT INTO t VALUES (1, 'a, \"b\"', NULL), (2, 'line\nbreak', 1.0), (3, 'it''s', -2.5)",
+    )
+    .unwrap();
+    let result = run(&db, "SELECT * FROM t ORDER BY id").unwrap();
+
+    let csv = export(&result, Format::Csv, "t").unwrap();
+    assert_eq!(
+        csv.text,
+        "id,name,x\r\n1,\"a, \"\"b\"\"\",\r\n2,\"line\nbreak\",1.0\r\n3,it's,-2.5\r\n"
+    );
+    assert_eq!((csv.rows, csv.inexact_cells, csv.more_rows), (3, 0, false));
+    assert_eq!(csv.summary(Format::Csv), "3 rows as CSV");
+
+    let json: serde_json::Value =
+        serde_json::from_str(&export(&result, Format::Json, "t").unwrap().text).unwrap();
+    assert_eq!(json[0]["name"], "a, \"b\"");
+    assert!(json[0]["x"].is_null());
+    assert_eq!(json[1]["x"], 1.0);
+    assert_eq!(json[2]["id"], 3);
+
+    let md = export(&result, Format::Markdown, "t").unwrap().text;
+    assert_eq!(
+        md,
+        "| id | name | x |\n| --- | --- | --- |\n| 1 | a, \"b\" | NULL |\n\
+         | 2 | line break | 1 |\n| 3 | it's | -2.5 |\n"
+    );
+
+    // INSERTs read back to the same rows, types included.
+    let inserts = export(&result, Format::Inserts, "copy \"of\" t")
+        .unwrap()
+        .text;
+    assert!(inserts.starts_with(
+        "INSERT INTO \"copy \"\"of\"\" t\" (\"id\", \"name\", \"x\") VALUES (1, 'a, \"b\"', NULL);\n"
+    ));
+    run(&db, "CREATE TABLE \"copy \"\"of\"\" t\"(id, name, x)").unwrap();
+    for statement in inserts.split_inclusive(";\n") {
+        run(&db, statement).unwrap();
+    }
+    let copied = run(
+        &db,
+        "SELECT id, name, x, typeof(x) FROM \"copy \"\"of\"\" t\" ORDER BY id",
+    )
+    .unwrap();
+    for (a, b) in result.rows.iter().zip(&copied.rows) {
+        assert_eq!(a[..], b[..3]);
+    }
+    assert_eq!(
+        copied.rows[1][3],
+        Cell::Text {
+            text: "real".into(),
+            truncated: false
+        }
+    );
+}
+
+#[test]
+fn exports_count_inexact_cells_and_inserts_refuse_them() {
+    use export::{export, Format};
+    let fixture = Fixture::new();
+    fixture.create();
+    let db = fixture.db(OpenMode::ReadWrite);
+    let result = run(
+        &db,
+        &format!(
+            "SELECT x'0102' AS b, '{}' AS long, 'short' AS s",
+            "y".repeat(MAX_CELL_BYTES + 10)
+        ),
+    )
+    .unwrap();
+    let csv = export(&result, Format::Csv, "t").unwrap();
+    assert_eq!(csv.inexact_cells, 2);
+    assert!(csv.text.contains("<blob 2 bytes>,"));
+    assert!(csv.text.contains("y…,short"));
+    assert!(csv
+        .summary(Format::Csv)
+        .ends_with("; 2 cut text or blob cells written as placeholders"));
+    let err = export(&result, Format::Inserts, "t")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("2 cells hold cut text or blobs"), "{err}");
+
+    let changed = run(&db, "CREATE TABLE t(a)").unwrap();
+    assert!(export(&changed, Format::Csv, "t").is_err());
+
+    // Rows past the cap are reported, not silently dropped.
+    let many = run(
+        &db,
+        &format!(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n LIMIT {}) SELECT i FROM n",
+            MAX_ROWS + 5
+        ),
+    )
+    .unwrap();
+    let out = export(&many, Format::Json, "t").unwrap();
+    assert!(out.more_rows);
+    assert_eq!(out.rows, MAX_ROWS);
+    assert!(out
+        .summary(Format::Json)
+        .contains("the query had more rows"));
+
+    assert_eq!(Format::parse("MD"), Some(Format::Markdown));
+    assert_eq!(Format::parse("sql"), Some(Format::Inserts));
+    assert_eq!(Format::parse("xml"), None);
+}

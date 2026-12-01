@@ -44,7 +44,7 @@ Steps for a feature:
 | Feature | In #8 | Fits on main | Status |
 | --- | --- | --- | --- |
 | Agent `sql_query` (read-only) and `@sql` | `pane/agent_sql.rs`, `robotou/src/agent_tools.rs`, `mentions.rs` | Database (`execute_read_only`), worker, pane, agent | **Ported** (see below) |
-| Copy/export results: CSV, JSON, Markdown, SQL INSERTs | `export.rs` | Export, pane menu | Markdown only (for the agent) |
+| Copy/export results: CSV, JSON, Markdown, SQL INSERTs | `export.rs` | Export, pane menu | **Ported** (see below) |
 | Statement splitter; run the statement under the cursor / run all | `sqlsplit.rs`, `pane/console.rs` | Database (splitter), pane | Not yet |
 | Query history per connection, searchable | `pane/history.rs` | Pane, data dir | Not yet |
 | SQL log strip (every statement run, with time and rows) | `pane/views.rs`, `pane/draw.rs` | Pane | Not yet |
@@ -71,3 +71,16 @@ Steps for a feature:
   most, saying how many were left out.
 - `@sql` attaches the database name, the draft (or its selection) and the first 50 rows of the
   user's last result.
+
+### Ported: copy and export of results
+
+- `export::export(result, format, table)` gives CSV (RFC 4180), JSON, Markdown or SQL INSERTs of
+  the rows a result holds, with how many rows and inexact cells there were. #8 kept full values;
+  `main` keeps at most 4,096 bytes of text per cell and only a blob's size, so those cells are
+  written as placeholders and counted, and INSERTs refuse them rather than store wrong data.
+  Reals are written so they read back as reals (`1.0`).
+- `/sql-copy <format> [table]` puts it on the clipboard through the draft editor's clipboard
+  (`EditorPane::copy_to_clipboard`), which keeps a copy in memory when there is no system
+  clipboard. `/sql-export <format> <new-path>` writes a new file (never overwriting); INSERTs
+  name the table after the file. Both are in the Esc menu (`y`, `x`).
+- #8's copy of the cell or row under the cursor is not ported; it belongs with the data view.

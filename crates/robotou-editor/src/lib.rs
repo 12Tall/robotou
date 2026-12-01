@@ -356,6 +356,13 @@ impl EditorPane {
         self.with_buf(|b| b.insert_text(text));
     }
 
+    /// Puts `text` on this editor's clipboard, so it pastes here even without a system
+    /// clipboard. True when the system clipboard took it too.
+    pub fn copy_to_clipboard(&mut self, text: &str) -> bool {
+        self.line_copy = None;
+        self.clipboard.set(text)
+    }
+
     /// The active buffer, if any file is open.
     pub fn active_buffer(&self) -> Option<&Buffer> {
         self.buffers.get(self.active)

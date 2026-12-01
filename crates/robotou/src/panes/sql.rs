@@ -14,6 +14,7 @@ use ratatui::{
 };
 use robotou_core::{CommandSpec, Ctx, Handled, MenuItem, Pane, PaneEvent, PaneKind, SqlSnapshot};
 use robotou_editor::EditorPane;
+use robotou_sql::export::{self, Format};
 use robotou_sql::{Cell, Event, OpenMode, QueryResult, Worker};
 use serde_json::{json, Value};
 
@@ -22,6 +23,8 @@ const AGENT_ROWS: usize = 50;
 const AGENT_MAX_ROWS: usize = 500;
 /// Rows of the last result `@sql` attaches.
 const SNAPSHOT_ROWS: usize = 50;
+/// The table `/sql-copy sql` writes INSERTs for when none is named.
+const INSERT_TABLE: &str = "query_result";
 
 /// A `sql_query` call of the agent, answered when its result comes back.
 struct AgentCall {
@@ -56,6 +59,8 @@ pub struct SqlPane {
     result_area: Rect,
     /// The agent's query running on the worker, if the running query is the agent's.
     agent: Option<AgentCall>,
+    /// Tests collect copies here instead of touching the clipboard.
+    copies: Option<Vec<String>>,
 }
 
 impl SqlPane {
@@ -87,7 +92,89 @@ impl SqlPane {
             editor_area: Rect::default(),
             result_area: Rect::default(),
             agent: None,
+            copies: None,
         }
+    }
+
+    /// The last result as `format`, or why it cannot be exported.
+    fn export(&self, format: Format, table: &str) -> Result<export::Export> {
+        let result = self
+            .result
+            .as_ref()
+            .context("no result to copy; run a query first")?;
+        export::export(result, format, table)
+    }
+
+    /// `/sql-copy <format> [table]`: the last result on the clipboard. The draft's clipboard
+    /// keeps it too, so Ctrl+V in the draft works without a system clipboard.
+    fn copy(&mut self, args: &[String]) -> Result<()> {
+        let usage = "usage: /sql-copy <csv|json|md|sql> [table]";
+        let format = args.first().and_then(|a| Format::parse(a)).context(usage)?;
+        if args.len() > 1 && format != Format::Inserts {
+            bail!("{usage}; a table is named only for sql");
+        }
+        let table = args.get(1..).map(|a| a.join(" ")).unwrap_or_default();
+        let table = if table.is_empty() {
+            INSERT_TABLE
+        } else {
+            &table
+        };
+        let out = self.export(format, table)?;
+        let system = match &mut self.copies {
+            Some(copies) => {
+                copies.push(out.text.clone());
+                true
+            }
+            None => self.editor.copy_to_clipboard(&out.text),
+        };
+        self.message = format!(
+            "Copied {}{}",
+            out.summary(format),
+            if system {
+                ""
+            } else {
+                ". No system clipboard: it pastes only in this draft; /sql-export writes a file"
+            }
+        );
+        Ok(())
+    }
+
+    /// `/sql-export <format> <path>`: the last result written to a new file. INSERTs name the
+    /// table after the file (`users.sql` gives `users`).
+    fn export_file(&mut self, args: &[String]) -> Result<()> {
+        let usage = "usage: /sql-export <csv|json|md|sql> <new-path>";
+        let format = args.first().and_then(|a| Format::parse(a)).context(usage)?;
+        let path = args.get(1..).map(|a| a.join(" ")).unwrap_or_default();
+        if path.is_empty() {
+            bail!(usage);
+        }
+        let path = PathBuf::from(path);
+        let path = if path.is_absolute() {
+            path
+        } else {
+            std::env::current_dir()?.join(path)
+        };
+        let table = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| INSERT_TABLE.into());
+        let out = self.export(format, &table)?;
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .with_context(|| {
+                format!(
+                    "cannot create {} (existing files are not overwritten)",
+                    path.display()
+                )
+            })?;
+        file.write_all(out.text.as_bytes())
+            .with_context(|| format!("writing {}", path.display()))?;
+        self.message = format!("Wrote {} to {}", out.summary(format), path.display());
+        Ok(())
     }
 
     /// `sql_query` from the agent (`request` is JSON: `chat_id`, `call_id`, `sql`, `max_rows`):
@@ -235,7 +322,12 @@ impl SqlPane {
     }
 
     fn command(&mut self, id: &str, args: &[String]) -> Result<()> {
-        if !args.is_empty() && !matches!(id, "sql.connect" | "sql.create" | "sql.columns") {
+        if !args.is_empty()
+            && !matches!(
+                id,
+                "sql.connect" | "sql.create" | "sql.columns" | "sql.copy" | "sql.export"
+            )
+        {
             bail!("this SQL command does not accept arguments; edit/select SQL in the draft");
         }
         match id {
@@ -283,6 +375,8 @@ impl SqlPane {
             }
             "sql.tables" => self.tables(),
             "sql.columns" => self.columns(&args.join(" ")),
+            "sql.copy" => self.copy(args),
+            "sql.export" => self.export_file(args),
             "sql.focus" => {
                 self.results_focus = !self.results_focus;
                 Ok(())
@@ -324,6 +418,16 @@ pub fn commands() -> Vec<CommandSpec> {
         ("sql.tables", "SQL: refresh tables and views", "sql-tables"),
         ("sql.columns", "SQL: inspect table columns", "sql-columns"),
         (
+            "sql.copy",
+            "SQL: copy result as CSV, JSON, Markdown or INSERTs",
+            "sql-copy",
+        ),
+        (
+            "sql.export",
+            "SQL: write result to a new file",
+            "sql-export",
+        ),
+        (
             "sql.focus",
             "SQL: switch query / results focus",
             "sql-focus",
@@ -364,6 +468,8 @@ impl Pane for SqlPane {
             ("b", "tables", "sql.tables"),
             ("c", "connect", "sql.prompt_connect"),
             ("d", "disconnect", "sql.disconnect"),
+            ("y", "copy result", "sql.prompt_copy"),
+            ("x", "export result", "sql.prompt_export"),
         ]
         .into_iter()
         .map(|(key, label, command)| MenuItem {
@@ -391,8 +497,14 @@ impl Pane for SqlPane {
             self.agent_query(args.first().map_or("", String::as_str), ctx);
             return true;
         }
-        if id == "sql.prompt_connect" {
-            ctx.run("cmdline.prefill", vec!["/sql-connect ".into()]);
+        let prompt = match id {
+            "sql.prompt_connect" => Some("/sql-connect "),
+            "sql.prompt_copy" => Some("/sql-copy "),
+            "sql.prompt_export" => Some("/sql-export "),
+            _ => None,
+        };
+        if let Some(prompt) = prompt {
+            ctx.run("cmdline.prefill", vec![prompt.into()]);
             return true;
         }
         if commands().iter().any(|c| c.id.as_str() == id) {
