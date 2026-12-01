@@ -475,8 +475,40 @@ deployed to hosts; `robotou-protocol` and `robotou-server` stay unbuilt.
 
 ## M7.7 — Advanced development and final QA
 
-In progress. Gate: supported debug workflows verified, known limitations documented, no
-regressions in local or lightweight remote development.
+**Gate met** (2026-12-01). Gate: supported debug workflows verified, known limitations
+documented, no regressions in local or lightweight remote development.
+
+Gate evidence:
+
+- Debug workflows: gdb's DAP adapter, locally and on a remote host. Breakpoints from the
+  gutter, pause, stack, variables, step over/in/out, continue, stop, output, a file fetched when
+  stepping into it. Tests: the crate and the app against real gdb (here 16.3, CI 17.1), and the
+  real-host test (`remote_debugging_on_a_real_host`).
+- No regressions, all on main after the last M7.7 change:
+  - workspace tests: 819 passed;
+  - CI: all 8 jobs green, including Windows, macOS acceptance, the SSH containers, and gdb on
+    Linux;
+  - opt-in on the loopback host: `pty_ssh` 5/5; the MVP gate, the remote LSP test, the M7.5
+    outage gate, remote debugging, and the performance checks, 7/7 with the app's gdb test;
+  - the gdb crate test; the terminal smoke test 2/2; SFTP and backend against a local
+    `sftp-server` 16/16; the long-running check, 150 outage cycles without leaks.
+  - Not run here: pyright's real-server test, since pyright is not installed on this machine.
+    It passed in all three acceptance jobs.
+
+Known limitations (M7 as delivered):
+
+- A remote debug session does not survive a lost connection (gdb runs under that `ssh`); F5
+  starts it again. The terminal does survive (tmux).
+- Remote development over a real SSH connection is verified from Linux clients only; Windows
+  and macOS clients are covered by fake-host tests and the real `ssh` client check.
+- Only gdb (14+) is supported as a debugger; no lldb-dap yet.
+- Timings were measured on a loopback host; a distant host adds its round trips (no latency
+  simulation without shaping the network).
+- Remote content search and file watching go through the shell and SFTP; the optional server
+  that would speed them up (M7.6) is deferred. Mosh, containers and WSL are assessed, not
+  built.
+- The agent's remote tools were verified by calling them directly; a run with a real model
+  provider is still open (backlog RM-04, needs a key).
 
 Plan:
 
@@ -539,8 +571,42 @@ Plan:
       `main.rs` paused at line 5 with `▶` in the gutter; stepping into `other::add` fetched
       `other.rs` (never opened) and showed `▶` at its line 2 with `a = 2`; continuing ended
       with exit code 0 and "sum is 5"; no gdb left on the host.
-- [ ] Mosh: assess as an optional terminal transport (findings only).
-- [ ] Containers, WSL and other architectures: assess (findings only).
+- [x] Mosh: assess as an optional terminal transport (findings only).
+  - What it would add: local echo and roaming (a changed client address) for the terminal,
+    over UDP. What it would not: files, git, language servers, the debugger and forwards
+    still need SSH, so it would be a second connection beside it.
+  - Costs: `mosh-server` on every host and UDP ports (60000–61000 by default) open through
+    firewalls, which many hosts do not allow. It also keeps its own screen state, which
+    fights tmux's (scrollback is tmux's job here).
+  - What robotou already has: the terminal runs in tmux on the host and reattaches by itself
+    after a drop (M7.3, `Relaunch`), so work survives outages; only typing latency on a slow
+    link is not helped.
+  - Recommendation: not now. If wanted later, it fits as another terminal command (the remote
+    terminal is already just a command line for the terminal pane: `mosh <host> -- tmux
+    new-session -A …`) behind a profile option, with no change to the other channels. Not
+    tested: mosh is not installed here.
+- [x] Containers, WSL and other architectures: assess (findings only).
+  - Seams that exist: commands go through the `Transport` trait (one quoted command line, a
+    timeout, cancel); files go through the SFTP client over the stdio of whatever command
+    starts `sftp-server` (`Sftp::spawn(Command)`); terminals, language servers and the
+    debugger are command lines. The tests already run the SFTP client and `RemoteBackend`
+    against a local `sftp-server` with no SSH at all (`ROBOTOU_TEST_SFTP_SERVER`), which is
+    what a container backend would do.
+  - Containers: a transport built on `docker exec -i <container> sh -c …` (or `podman`), and
+    files via `docker exec -i <container> <sftp-server>`, would reuse everything above when
+    the image has an `sftp-server`; otherwise one would have to be copied in, which is the
+    deployment M7.6 deferred. A container reached over SSH already works today as any host.
+  - WSL (Windows clients): `wsl.exe -d <distro> -- …` in place of `ssh <host> --`; paths in
+    the distro are POSIX, which the cache↔host map already handles, separators included. SSH
+    into WSL already works as any host. Not tested: no Windows client here.
+  - Other architectures: lightweight mode deploys nothing, so the host's architecture only
+    matters for what the host itself runs (sh, sftp-server, tmux, git, gdb, the language
+    servers), and the probe already reports it (`uname -m`). gdb's DAP mode is the same on
+    aarch64. Only the deferred M7.6 server would need per-architecture builds.
+  - Recommendation: do not expand now (the plan: not before core behavior is stable). The
+    first step, when asked for, is a container transport behind the `Transport` trait plus an
+    `sftp-server` command; WSL next, as the same shape. Not tested: Docker, Podman and WSL are
+    not on this machine.
 - [x] Hardening: performance, security, cross-platform and long-running regression checks.
   - Security review:
     - No `StrictHostKeyChecking` override anywhere but the CI containers' own `yes`. Every
