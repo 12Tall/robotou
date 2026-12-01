@@ -258,17 +258,30 @@ fn remote_lsp_spawner(
     let root = root.to_string();
     let map = robotou_lsp::UriMap::new(cache_root, &root).map(Arc::new);
     Box::new(move |id, argv, cwd, events| {
-        use robotou_remote::quote::{sh_command, sh_quote};
         let words: Vec<&str> = argv.iter().map(String::as_str).collect();
-        let command = format!(
-            "cd {} && exec \"${{SHELL:-sh}}\" -lc {}",
-            sh_quote(&root),
-            sh_quote(&sh_command(&words))
-        );
-        let mut full = vec![ssh.options.program.to_string_lossy().into_owned()];
-        full.extend(ssh.args(&destination, &command));
+        let full = host_command(&ssh, &destination, &root, &words);
         robotou_lsp::Client::spawn_mapped(id, &full, cwd, events, map.clone())
     })
+}
+
+/// The command line that runs `argv` on `destination` in `root`, through the login shell so the
+/// user's PATH finds the program: `ssh <host> -- cd <root> && exec "$SHELL" -lc '<argv>'`, with
+/// the usual non-interactive options and no terminal. Language servers and the debugger use it.
+pub(crate) fn host_command(
+    ssh: &robotou_remote::OpenSsh,
+    destination: &str,
+    root: &str,
+    argv: &[&str],
+) -> Vec<String> {
+    use robotou_remote::quote::{sh_command, sh_quote};
+    let command = format!(
+        "cd {} && exec \"${{SHELL:-sh}}\" -lc {}",
+        sh_quote(root),
+        sh_quote(&sh_command(argv))
+    );
+    let mut full = vec![ssh.options.program.to_string_lossy().into_owned()];
+    full.extend(ssh.args(destination, &command));
+    full
 }
 
 /// A cache directory name for `key`: letters, digits, `-`, `_` and `.` kept, others `_`.
@@ -646,6 +659,7 @@ impl App {
             Some(ws) => {
                 self.close_remote_terminal(ws.terminal.clone());
                 self.lsp.clear_remote();
+                self.stop_host_debugging();
                 self.stop_forwards();
                 for (id, pane) in ws.local_panes {
                     self.panes.insert(id, pane);

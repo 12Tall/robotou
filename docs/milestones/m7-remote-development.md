@@ -521,7 +521,24 @@ Plan:
       Enter in the pane, an adapter that cannot start. Real gdb in the app (opt-in, run in CI on
       Linux): F9, `/debug prog`, the pause in the gutter and the pane (`a = 2`, `b = 3`, both
       frames), a step, and the end with the program's output.
-  - [ ] Remote: the adapter on the host, paths mapped, sources fetched on demand.
+  - [x] Remote: the adapter on the host, paths mapped, sources fetched on demand.
+    - In a remote workspace `/debug` runs `ssh <host> -- cd <root> && exec "$SHELL" -lc 'gdb -q
+      -i dap'` (`remote::host_command`, now shared with the language servers) with the
+      cache↔host `UriMap`. The program and cwd are given as cache paths and mapped; the program
+      is only on the host, so it is not checked locally (gdb says when it is missing).
+      Closing the workspace stops the session and forgets the host program for F5.
+    - `UriMap` now also converts separators in plain paths when the local one is `\`, so a
+      Windows cache path reaches the host as `/home/…/src/a.rs` and comes back with
+      backslashes (DAP uses plain paths; URIs were already fine).
+    - Known limitation: the session does not survive a lost connection (gdb runs under that
+      `ssh`); F5 starts it again.
+    - Tests: fake host and adapter: the command line, host paths in `launch` and
+      `setBreakpoints`, the pause back on the cached copy, close stops it, F5 then does not
+      start the host program. Real host (opt-in `remote_debugging_on_a_real_host`, 3/3 on the
+      loopback host): a two-file Rust program built on the host; a breakpoint set in the cached
+      `main.rs` paused at line 5 with `▶` in the gutter; stepping into `other::add` fetched
+      `other.rs` (never opened) and showed `▶` at its line 2 with `a = 2`; continuing ended
+      with exit code 0 and "sum is 5"; no gdb left on the host.
 - [ ] Mosh: assess as an optional terminal transport (findings only).
 - [ ] Containers, WSL and other architectures: assess (findings only).
 - [ ] Hardening: performance, security, cross-platform and long-running regression checks.
