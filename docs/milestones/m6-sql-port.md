@@ -53,7 +53,7 @@ Steps for a feature:
 | Editable grid with save preview (UPDATE/DELETE/INSERT in a savepoint) | `edits.rs`, `pane/grid.rs`, `pane/save.rs` | Edits module, pane (data view) | **Ported** for UPDATE and DELETE in the data view (see below); adding rows not yet |
 | Explicit transactions with a commit/rollback toolbar | `db.rs`, worker | Worker, pane | **Ported** (see below) |
 | Autocomplete (tables, columns, aliases, keywords) | `pane/complete.rs` | Complete module, worker (schema), editor popup | **Ported** (see below) |
-| SQL syntax highlighting in the draft | `pane/highlight.rs` | Editor's highlighter (tree-sitter has no SQL grammar here) | Not yet |
+| SQL syntax highlighting in the draft | `pane/highlight.rs` | Editor's highlighter (tree-sitter has no SQL grammar here) | **Ported** (see below) |
 | Error underline at the failing name | `pane/errors.rs` | Pane | Not yet |
 | Schema tree with connections | `pane/tree.rs`, `connections.rs` | Pane | Not yet; main has `/sql-tables` |
 | Saved connections (`connections.toml`) and a demo database | `connections.rs`, `demo.rs` | Pane, config | Not yet |
@@ -196,4 +196,14 @@ Steps for a feature:
   not in the SQL log.
 - `EditorPane::set_completer`: a draft (a buffer without a file) gets its candidates from a
   closure instead of a language server, through the same popup, triggers and accept.
+
+### Ported: syntax highlighting
+
+- `robotou_editor::highlight::Language::Sql` (`.sql`), like `Diff` without a grammar: `sql_spans` is
+  #8's lexer on byte ranges with the editor's capture names (`keyword`, `string`, `property` for
+  quoted names, `number`, `comment`, `variable` for parameters, `constant.builtin` for NULL / TRUE /
+  FALSE / CURRENT_*, `operator`), so the theme colours it. Added over #8: blob literals, hex
+  numbers, and an operator run stops where a comment starts.
+- `EditorPane::set_language` sets the draft's language (it has no file name).
+- #8's mark of the statement under the cursor in the gutter is not ported.
 

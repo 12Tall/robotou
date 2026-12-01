@@ -1872,9 +1872,10 @@ impl SqlPane {
     }
 }
 
-/// The draft editor, completing from `schema`.
+/// The draft editor, highlighted as SQL and completing from `schema`.
 fn draft_editor(text: &str, schema: &Rc<RefCell<Schema>>) -> EditorPane {
     let mut editor = EditorPane::draft("SQL draft", text);
+    editor.set_language(robotou_editor::highlight::Language::Sql);
     let schema = schema.clone();
     editor.set_completer(Box::new(move |sql, offset| {
         complete::complete(&schema.borrow(), sql, offset)

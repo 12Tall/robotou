@@ -343,6 +343,10 @@ and switch to SQL. Paths are literal file paths; no SQLite URI parameters or rem
 | Write the result to a new file | `/sql-export <csv\|json\|md\|sql> <new-path>`, or Esc then `x` |
 | Save draft and connection path in the session | Ctrl+S / `/save` |
 
+The draft is highlighted as SQL: keywords, strings and `x'…'` blobs, quoted names, numbers,
+comments, parameters (`?1`, `:name`), NULL / TRUE / FALSE and operators. `.sql` files in the code
+tab are highlighted the same way.
+
 The draft completes as you type: after FROM, JOIN, UPDATE or INTO the tables and views, after
 SELECT, WHERE, SET, ON, … the columns of the statement's tables (then keywords and functions), after
 `alias.` or `table.` that table's columns, and keywords and functions elsewhere. The popup opens on
