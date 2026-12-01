@@ -169,7 +169,15 @@ impl SqlPane {
                 .saturating_sub(1)
                 .max(1)
                 .min(results.right().saturating_sub(x));
-            Paragraph::new(result.columns[column].as_str())
+            let marker = match (&self.result_kind, &self.data) {
+                (super::ResultKind::Data, Some(view)) => match &view.sort {
+                    Some((name, true)) if *name == result.columns[column] => " ▲",
+                    Some((name, false)) if *name == result.columns[column] => " ▼",
+                    _ => "",
+                },
+                _ => "",
+            };
+            Paragraph::new(format!("{}{marker}", result.columns[column]))
                 .style(Style::default().add_modifier(Modifier::BOLD))
                 .render(Rect::new(x, results.y + 1, cell_width, 1), buf);
             for (offset, row) in result

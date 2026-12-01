@@ -328,6 +328,10 @@ and switch to SQL. Paths are literal file paths; no SQLite URI parameters or rem
 | Show or hide the log of statements run this session | Alt+L / `/sql-log`, or Esc then `m` |
 | Table structure: columns, indexes, keys, triggers, checks, CREATE | Enter on a `/sql-tables` row, or `/sql-structure <table>` |
 | Inspect columns only (`pragma table_info`) | `/sql-columns <table>` |
+| Browse a table page by page | `v` on a `/sql-tables` row, or `/sql-data <table>` |
+| Data view: next / previous page | `n` / `p` (results focused) |
+| Data view: filter (a WHERE expression; empty clears) | `f`, or `/sql-filter <expression>` |
+| Data view: sort (ascending, descending, off) | `s` (first visible column), a click on a header, or `/sql-sort [column [asc\|desc]]` |
 | Switch query / results focus | F6 |
 | Move through result rows / columns | arrows, PgUp/PgDn, Home/End, mouse wheel |
 | Copy the result as CSV, JSON, Markdown or INSERTs | `/sql-copy <csv\|json\|md\|sql> [table]`, or Esc then `y` |
@@ -390,13 +394,20 @@ it shows in the log as `schema`, and `/sql-copy` copies it. Rows are not counted
 whole table): run `SELECT count(*) FROM t` for that. Text over 4,096 bytes per cell is cut, so a
 very long CREATE statement ends in `…` and CHECKs after the cut are not listed.
 
+The data view shows 200 rows at a time and fetches one more to know whether another page follows,
+so `rows 1–200+` means there is more. Filters and sorts start again at the first page; the sorted
+column's header shows ▲ or ▼. The filter is your own SQL, used as `WHERE (<filter>)`; the page
+runs read-only even in writable mode, and as one statement only, so a filter cannot change the
+database. The data view leaves your draft alone and stays available after other queries: `/sql-filter`,
+`/sql-sort` and paging go back to it. Its pages show in the log as `view`.
+
 The log strip at the bottom of the SQL pane shows the last statement sent to the database; Alt+L
 opens the last 12. It lists everything run this session, with who asked for it: `you`, `schema`
 (`/sql-tables`, `/sql-columns`) or `agent` (its `sql_query`), the UTC time it finished (`09:41:07Z`),
 how long it took, and the rows, changes or error (in red). Rows ending in `+` were cut off. The log
 keeps 1,000 entries in memory and is not saved.
 
-More SQL features (data view, editable grid, autocomplete, …) are
+More SQL features (editable grid, autocomplete, …) are
 being ported from an earlier implementation; see
 [the porting guide](milestones/m6-sql-port.md) for what exists and how to add one.
 
