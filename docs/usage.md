@@ -285,6 +285,21 @@ model = "your-installed-model"
 api_key_env = "" # no key; otherwise give the environment variable name, not its value
 ```
 
+Instead of keeping a key in an environment variable, a provider can get it from your password
+manager with `api_key_command`, a command that prints the key on its first line. It runs without
+a shell and must not ask for input (it gives up after 15 s). It runs the first time a request
+needs the key, and the key then stays in memory only; robotou never writes or logs it. A rejected
+key (HTTP 401/403) makes it run again once, for rotated keys. The environment variable, when set,
+still wins.
+
+```toml
+[providers.claude]
+api_key_command = ["pass", "show", "robotou/anthropic"]
+# 1Password: ["op", "read", "op://Private/Anthropic/credential"]
+# GNOME keyring / KWallet (Secret Service): ["secret-tool", "lookup", "service", "anthropic"]
+# macOS Keychain: ["security", "find-generic-password", "-s", "anthropic", "-w"]
+```
+
 Use `/new-chat [provider]`, `/provider <name>` and `/ask <text>`.
 Mentions attach `@file path`, `@selection`, `@problems`, `@terminal` or `@page`.
 Read-only local tools run automatically; edits, shell commands and network tools require approval.

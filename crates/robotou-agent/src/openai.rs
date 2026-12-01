@@ -17,7 +17,9 @@ pub struct OpenAiProvider {
     pub name: String,
     pub base_url: String,
     /// Sent as `Authorization: Bearer`. `None` for keyless servers.
-    pub api_key: Option<String>,
+    pub api_key: Option<crate::credential::Secret>,
+    /// Where the key comes from when there is no `api_key` (ADR 0002).
+    pub key_command: Option<crate::credential::KeyCommand>,
     /// Extra headers, for example routing headers some gateways want.
     pub extra_headers: Vec<(String, String)>,
     pub http: ureq::Agent,
@@ -29,7 +31,8 @@ impl OpenAiProvider {
         Self {
             name,
             base_url,
-            api_key,
+            api_key: api_key.map(crate::credential::Secret::from),
+            key_command: None,
             extra_headers: Vec::new(),
             http: http_agent(),
             retry: RetryPolicy::default(),
@@ -41,9 +44,17 @@ impl OpenAiProvider {
     }
 
     pub fn headers(&self) -> Vec<(String, String)> {
+        self.headers_with(self.api_key.as_ref())
+    }
+
+    /// The headers, with `key` as the bearer token.
+    fn headers_with(&self, key: Option<&crate::credential::Secret>) -> Vec<(String, String)> {
         let mut h = vec![("content-type".to_string(), "application/json".to_string())];
-        if let Some(key) = &self.api_key {
-            h.push(("authorization".to_string(), format!("Bearer {key}")));
+        if let Some(key) = key {
+            h.push((
+                "authorization".to_string(),
+                format!("Bearer {}", key.expose()),
+            ));
         }
         h.extend(self.extra_headers.iter().cloned());
         h
@@ -160,16 +171,19 @@ impl Provider for OpenAiProvider {
         sink: &mut dyn FnMut(StreamEvent),
     ) -> Result<Turn> {
         let body = serde_json::to_string(&self.request_body(req))?;
-        let Some(resp) = post_with_retry(
-            &self.http,
-            &self.url(),
-            &self.headers(),
-            &body,
-            &self.retry,
-            cancel,
-            sink,
-        )?
-        else {
+        let resp = crate::credential::with_command_key(self.key_command.as_ref(), |key| {
+            let headers = self.headers_with(key.or(self.api_key.as_ref()));
+            post_with_retry(
+                &self.http,
+                &self.url(),
+                &headers,
+                &body,
+                &self.retry,
+                cancel,
+                sink,
+            )
+        })?;
+        let Some(resp) = resp else {
             return Ok(cancelled_turn(String::new()));
         };
         let reader = std::io::BufReader::new(resp.into_body().into_reader());
@@ -683,6 +697,64 @@ data: [DONE]
             );
             assert!(raw.contains("\"stream\":true"), "{raw}");
         }
+    }
+
+    /// A key command that prints `key1`, then `key2`, … (one more each run).
+    #[cfg(unix)]
+    fn counting_key_command(name: &str) -> crate::credential::KeyCommand {
+        let dir = std::env::temp_dir().join(format!("robotou-oai-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let counter = dir.join("n");
+        crate::credential::KeyCommand {
+            provider: "openai".into(),
+            argv: vec![
+                "sh".into(),
+                "-c".into(),
+                format!(
+                    "n=$(cat '{c}' 2>/dev/null || echo 0); n=$((n+1)); echo $n > '{c}'; echo key$n",
+                    c = counter.display()
+                ),
+            ],
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_key_is_sent_and_a_rejected_one_is_fetched_again_once() {
+        let (base, requests) = serve(vec![
+            Canned::json(401, r#"{"error":{"message":"key revoked"}}"#),
+            Canned::sse(FIXTURE.to_string()),
+        ]);
+        let mut p = provider(&base, None);
+        p.key_command = Some(counting_key_command("retry"));
+        let req = request(vec![Message::user_text("hi")]);
+        let turn = p
+            .stream(&req, &AtomicBool::new(false), &mut |_| {})
+            .unwrap();
+        assert_eq!(turn.stop, StopReason::ToolUse);
+        let first = requests.recv().unwrap().to_lowercase();
+        let second = requests.recv().unwrap().to_lowercase();
+        assert!(first.contains("authorization: bearer key1"), "{first}");
+        assert!(second.contains("authorization: bearer key2"), "{second}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_second_rejection_is_reported_not_retried_again() {
+        let (base, requests) = serve(vec![
+            Canned::json(401, r#"{"error":{"message":"bad key"}}"#),
+            Canned::json(401, r#"{"error":{"message":"bad key"}}"#),
+        ]);
+        let mut p = provider(&base, None);
+        p.key_command = Some(counting_key_command("twice"));
+        let req = request(vec![Message::user_text("hi")]);
+        let err = p
+            .stream(&req, &AtomicBool::new(false), &mut |_| {})
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "HTTP 401: bad key");
+        assert_eq!(requests.iter().count(), 2);
     }
 
     #[test]

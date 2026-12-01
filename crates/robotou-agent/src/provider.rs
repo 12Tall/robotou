@@ -43,6 +43,8 @@ pub struct ProviderConfig {
     pub model: String,
     /// Environment variable holding the key. `None` for keyless servers such as Ollama.
     pub api_key_env: Option<String>,
+    /// A command that prints the key, used when the variable is not set (ADR 0002).
+    pub api_key_command: Option<Vec<String>>,
     /// Claude only: opt into server-side fallbacks.
     pub fallbacks: bool,
 }
@@ -52,6 +54,8 @@ pub struct ProviderConfig {
 pub enum ProviderError {
     #[error("set {vars} to use the {provider} provider")]
     MissingKey { provider: String, vars: String },
+    #[error("the api_key_command of {provider} failed: {message}")]
+    KeyCommand { provider: String, message: String },
     #[error("HTTP {status}: {message}")]
     Api { status: u16, message: String },
 }
@@ -80,6 +84,7 @@ pub fn presets() -> Vec<ProviderConfig> {
             base_url: base.to_string(),
             model: model.to_string(),
             api_key_env: key.map(str::to_string),
+            api_key_command: None,
             fallbacks,
         };
     vec![
@@ -140,6 +145,8 @@ struct OverrideEntry {
     model: Option<String>,
     /// Empty string means "no key".
     api_key_env: Option<String>,
+    /// An empty list means "no command".
+    api_key_command: Option<Vec<String>>,
     fallbacks: Option<bool>,
 }
 
@@ -167,6 +174,7 @@ pub fn configured(config_toml: &str) -> Result<Vec<ProviderConfig>> {
                     base_url,
                     model,
                     api_key_env: None,
+                    api_key_command: None,
                     fallbacks: false,
                 });
                 list.last_mut().expect("just pushed")
@@ -183,6 +191,12 @@ pub fn configured(config_toml: &str) -> Result<Vec<ProviderConfig>> {
         }
         if let Some(key) = entry.api_key_env {
             cfg.api_key_env = if key.is_empty() { None } else { Some(key) };
+        }
+        if let Some(command) = entry.api_key_command {
+            if command.iter().any(|word| word.trim().is_empty()) {
+                anyhow::bail!("[providers.{name}] api_key_command must not have empty words");
+            }
+            cfg.api_key_command = (!command.is_empty()).then_some(command);
         }
         if let Some(fallbacks) = entry.fallbacks {
             cfg.fallbacks = fallbacks;
@@ -208,29 +222,43 @@ pub fn configured(config_toml: &str) -> Result<Vec<ProviderConfig>> {
     Ok(list)
 }
 
-/// Builds the provider for a config, reading keys from the environment.
+/// The provider's key command, when one is configured. It is not run here.
+pub(crate) fn key_command(cfg: &ProviderConfig) -> Option<crate::credential::KeyCommand> {
+    cfg.api_key_command
+        .clone()
+        .map(|argv| crate::credential::KeyCommand {
+            provider: cfg.name.clone(),
+            argv,
+        })
+}
+
+/// Builds the provider for a config, reading keys from the environment. A key command is only
+/// attached: it runs when a request needs the key, on the request's thread.
 pub fn build(cfg: &ProviderConfig) -> Result<Box<dyn Provider>> {
     match cfg.kind {
         ProviderKind::Claude => Ok(Box::new(ClaudeProvider::from_env(cfg)?)),
         ProviderKind::OpenAi => {
-            let api_key = match &cfg.api_key_env {
-                None => None,
-                Some(var) => match std::env::var(var) {
-                    Ok(v) if !v.trim().is_empty() => Some(v),
-                    _ => {
+            let from_env = cfg
+                .api_key_env
+                .as_deref()
+                .and_then(|var| std::env::var(var).ok())
+                .filter(|v| !v.trim().is_empty());
+            let mut provider =
+                OpenAiProvider::new(cfg.name.clone(), cfg.base_url.clone(), from_env.clone());
+            if from_env.is_none() {
+                match (&cfg.api_key_env, key_command(cfg)) {
+                    (_, Some(command)) => provider.key_command = Some(command),
+                    (Some(var), None) => {
                         return Err(ProviderError::MissingKey {
                             provider: cfg.name.clone(),
-                            vars: var.clone(),
+                            vars: format!("{var} (or api_key_command)"),
                         }
                         .into())
                     }
-                },
-            };
-            Ok(Box::new(OpenAiProvider::new(
-                cfg.name.clone(),
-                cfg.base_url.clone(),
-                api_key,
-            )))
+                    (None, None) => {}
+                }
+            }
+            Ok(Box::new(provider))
         }
     }
 }
@@ -444,7 +472,7 @@ mod tests {
         let err = build(&cfg).err().expect("missing key is an error");
         assert_eq!(
             err.to_string(),
-            "set ROBOTOU_TEST_NO_SUCH_KEY_VAR to use the openai provider"
+            "set ROBOTOU_TEST_NO_SUCH_KEY_VAR (or api_key_command) to use the openai provider"
         );
     }
 
@@ -475,6 +503,64 @@ mod tests {
         for s in [400, 401, 403, 404, 413] {
             assert!(!is_retryable(s));
         }
+    }
+}
+
+#[cfg(test)]
+mod key_command_tests {
+    use super::*;
+
+    #[test]
+    fn api_key_command_is_read_and_checked() {
+        let list = configured(
+            "[providers.openai]\napi_key_command = [\"pass\", \"show\", \"openai\"]\n\
+             [providers.claude]\napi_key_command = []\n",
+        )
+        .unwrap();
+        let get = |name: &str| list.iter().find(|c| c.name == name).unwrap().clone();
+        assert_eq!(
+            get("openai").api_key_command,
+            Some(vec!["pass".into(), "show".into(), "openai".into()])
+        );
+        assert_eq!(get("claude").api_key_command, None, "empty means none");
+        let err = configured("[providers.openai]\napi_key_command = [\"pass\", \" \"]\n")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("api_key_command must not have empty words"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn building_a_provider_does_not_run_its_key_command() {
+        // A command that would fail: building still works, because the command only runs
+        // when a request needs the key.
+        let cfg = ProviderConfig {
+            api_key_env: Some("ROBOTOU_TEST_NO_SUCH_VARIABLE".into()),
+            api_key_command: Some(vec!["robotou-no-such-helper".into()]),
+            ..presets().into_iter().find(|c| c.name == "openai").unwrap()
+        };
+        assert!(build(&cfg).is_ok());
+        let claude = ProviderConfig {
+            api_key_env: Some("ROBOTOU_TEST_NO_SUCH_VARIABLE".into()),
+            api_key_command: Some(vec!["robotou-no-such-helper".into()]),
+            ..presets().into_iter().find(|c| c.name == "claude").unwrap()
+        };
+        let p = crate::claude::ClaudeProvider::from_lookup(&claude, |_| None).unwrap();
+        assert!(matches!(p.auth, crate::claude::Auth::Command(_)));
+        assert!(!p.headers().iter().any(|(k, _)| k == "x-api-key"));
+
+        // Without either, the message names both ways.
+        let none = ProviderConfig {
+            api_key_command: None,
+            ..cfg
+        };
+        let err = build(&none).err().unwrap().to_string();
+        assert_eq!(
+            err,
+            "set ROBOTOU_TEST_NO_SUCH_VARIABLE (or api_key_command) to use the openai provider"
+        );
     }
 }
 
