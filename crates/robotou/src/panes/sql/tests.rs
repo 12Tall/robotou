@@ -232,7 +232,7 @@ fn results_navigation_mouse_and_small_sizes() {
     p.handle_mouse(
         MouseEvent {
             kind: MouseEventKind::ScrollUp,
-            column: 0,
+            column: p.result_area.x,
             row: p.result_area.y + 2,
             modifiers: KeyModifiers::NONE,
         },
@@ -1358,4 +1358,137 @@ fn several_databases_stay_open_and_the_active_one_takes_the_statements() {
     p.command("sql.disconnect", &[]).unwrap();
     assert_eq!(p.conns.len(), 1);
     assert_eq!(p.conns[0].path.as_deref(), Some(f.path().as_path()));
+}
+
+/// The tree's rows as shown, without trailing spaces.
+fn tree_rows(p: &mut SqlPane) -> Vec<String> {
+    let area = Rect::new(0, 0, 160, 30);
+    let mut buf = Buffer::empty(area);
+    p.render(area, &mut buf, true);
+    let tree = p.tree.area;
+    (tree.y..tree.bottom())
+        .map(|y| {
+            (tree.x..tree.right().saturating_sub(1))
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        })
+        .filter(|row| !row.is_empty())
+        .collect()
+}
+
+#[test]
+fn the_tree_lists_databases_tables_and_columns_and_acts_on_them() {
+    let f = Fixture::new();
+    let db = people(&f);
+    let token = || std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    db.execute(
+        "CREATE TABLE pets(id INTEGER PRIMARY KEY, owner INTEGER REFERENCES people(id))",
+        token(),
+    )
+    .unwrap();
+    db.execute("CREATE INDEX by_owner ON pets(owner)", token())
+        .unwrap();
+    let second = f.0.join("second.sqlite");
+    Database::create(&second).unwrap();
+    let mut p = SqlPane::from_state(&Value::Null);
+    p.command("sql.connect", &[f.path().display().to_string()])
+        .unwrap();
+    wait(&mut p);
+    assert_eq!(
+        tree_rows(&mut p),
+        [
+            "▾ ● db.sqlite",
+            "  ▸ adults (view)",
+            "  ▸ people",
+            "  ▸ pets",
+            "+ open a database"
+        ]
+    );
+
+    // Alt+B focuses (and shows) the tree; Right unfolds a table.
+    key(&mut p, KeyCode::Char('b'), KeyModifiers::ALT);
+    key(&mut p, KeyCode::Char('b'), KeyModifiers::ALT);
+    assert!(p.tree.open && p.tree.focus);
+    for _ in 0..3 {
+        key(&mut p, KeyCode::Down, KeyModifiers::NONE);
+    }
+    key(&mut p, KeyCode::Right, KeyModifiers::NONE);
+    let rows = tree_rows(&mut p);
+    assert_eq!(rows[4], "      id INTEGER 🔑");
+    // A wide character takes two cells.
+    assert!(rows[5].starts_with("      owner INTEGER ⚡"), "{}", rows[5]);
+    assert!(rows[5].ends_with(" → people.id"), "{}", rows[5]);
+
+    // Enter on a column puts its name in the draft; on a table, its structure.
+    key(&mut p, KeyCode::Down, KeyModifiers::NONE);
+    key(&mut p, KeyCode::Down, KeyModifiers::NONE);
+    key(&mut p, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(p.draft(), "owner");
+    assert!(!p.tree.focus, "the draft has the focus");
+    key(&mut p, KeyCode::F(6), KeyModifiers::NONE);
+    key(&mut p, KeyCode::F(6), KeyModifiers::NONE);
+    assert!(p.tree.focus, "F6: draft, results, tree");
+    key(&mut p, KeyCode::Left, KeyModifiers::NONE);
+    assert_eq!(p.tree.selected, 3, "Left goes up to the table");
+    key(&mut p, KeyCode::Left, KeyModifiers::NONE);
+    assert_eq!(tree_rows(&mut p).len(), 5, "and folds it");
+    key(&mut p, KeyCode::Enter, KeyModifiers::NONE);
+    wait(&mut p);
+    assert!(matches!(&p.result_kind, ResultKind::Structure(t) if t == "pets"));
+    // v browses it.
+    p.tree.focus = true;
+    key(&mut p, KeyCode::Char('v'), KeyModifiers::NONE);
+    wait(&mut p);
+    assert!(p.result_kind == ResultKind::Data);
+    assert_eq!(p.data.as_ref().unwrap().table, "pets");
+
+    // A second database shows below; Enter on the first switches back.
+    p.command("sql.connect", &[second.display().to_string()])
+        .unwrap();
+    wait(&mut p);
+    let rows = tree_rows(&mut p);
+    assert_eq!(rows[4], "▾ ● second.sqlite");
+    assert_eq!(rows[5], "    no tables");
+    p.tree.focus = true;
+    p.tree.selected = 0;
+    key(&mut p, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(p.active, 0);
+
+    // A click selects a row; a second click on it folds it.
+    let (x, y) = (p.tree.area.x + 2, p.tree.area.y + 4);
+    let click = |p: &mut SqlPane| {
+        p.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: x,
+                row: y,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut Ctx::new(),
+        );
+    };
+    p.tree.focus = false;
+    click(&mut p);
+    assert_eq!((p.tree.selected, p.tree.focus), (4, true));
+    click(&mut p);
+    assert_eq!(tree_rows(&mut p)[4], "▸ ● second.sqlite");
+
+    // A closed database says so and opens on Enter.
+    p.command("sql.use", &["2".into()]).unwrap();
+    p.command("sql.disconnect", &[]).unwrap();
+    let mut restored = SqlPane::from_state(&p.save_state());
+    restored.tree.set_conn(&restored.conns[0], true);
+    assert_eq!(
+        tree_rows(&mut restored)[..2],
+        ["▾ ○ db.sqlite", "    closed: Enter opens it"]
+    );
+    restored.tree.focus = true;
+    restored.tree.selected = 1;
+    key(&mut restored, KeyCode::Enter, KeyModifiers::NONE);
+    wait(&mut restored);
+    assert!(restored.conns[0].connected);
+    close(&mut restored);
+    close(&mut p);
 }

@@ -4,6 +4,7 @@ mod draw;
 mod log;
 #[cfg(test)]
 mod tests;
+mod tree;
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -164,6 +165,8 @@ pub struct SqlPane {
     /// The active connection's tables and columns, shared with the draft's completer (a copy
     /// of its [`Conn::schema`]).
     schema: Rc<RefCell<Schema>>,
+    /// The databases and their tables on the left.
+    tree: tree::Tree,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -263,6 +266,7 @@ impl SqlPane {
             save: None,
             data_note: None,
             schema,
+            tree: tree::Tree::new(),
         }
     }
 
@@ -776,7 +780,7 @@ impl SqlPane {
             elapsed: std::time::Duration::ZERO,
         });
         self.result_kind = ResultKind::History;
-        self.results_focus = true;
+        self.focus_results();
         self.selected = 0;
         self.top = 0;
         self.left = 0;
@@ -798,7 +802,7 @@ impl SqlPane {
             format!("\n{sql}")
         };
         self.editor.run_command("editor.insert_text", &[text], ctx);
-        self.results_focus = false;
+        self.focus_draft();
         self.message = "Statement added to the draft; Ctrl+Enter runs it.".into();
     }
 
@@ -1075,7 +1079,41 @@ impl SqlPane {
             }
             _ => {}
         }
-        self.connect(path, OpenMode::ReadOnly, create)
+        self.connect(path, OpenMode::ReadOnly, create)?;
+        self.tree.set_conn(&self.conns[self.active], true);
+        Ok(())
+    }
+
+    fn focus_results(&mut self) {
+        self.results_focus = true;
+        self.tree.focus = false;
+    }
+
+    fn focus_draft(&mut self) {
+        self.results_focus = false;
+        self.tree.focus = false;
+    }
+
+    /// F6: the tree (when shown), the draft, the results, in turn.
+    fn cycle_focus(&mut self) {
+        if self.tree.focus {
+            self.tree.focus = false;
+            self.focus_draft();
+        } else if !self.results_focus {
+            self.focus_results();
+        } else {
+            self.results_focus = false;
+            self.tree.focus = self.tree.open;
+        }
+    }
+
+    /// Alt+B, `/sql-tree`: shows the tree with the focus, or hides it.
+    fn toggle_tree(&mut self) {
+        self.tree.open = !self.tree.open;
+        self.tree.focus = self.tree.open;
+        if self.tree.focus {
+            self.results_focus = false;
+        }
     }
 
     /// Refuses to leave the active connection while it is in use or has unsaved edits.
@@ -1419,7 +1457,11 @@ impl SqlPane {
                 Ok(())
             }
             "sql.focus" => {
-                self.results_focus = !self.results_focus;
+                self.cycle_focus();
+                Ok(())
+            }
+            "sql.tree" => {
+                self.toggle_tree();
                 Ok(())
             }
             _ => bail!("unknown SQL command: {id}"),
@@ -1447,6 +1489,11 @@ pub fn commands() -> Vec<CommandSpec> {
             "sql.disconnect",
             "SQL: close the active database / cancel",
             "sql-disconnect",
+        ),
+        (
+            "sql.tree",
+            "SQL: show or hide the tree of databases and tables",
+            "sql-tree",
         ),
         (
             "sql.use",
@@ -1579,7 +1626,8 @@ impl Pane for SqlPane {
             ("Ctrl+Enter", "run"),
             ("Ctrl+Shift+Enter", "run all"),
             ("Alt+L", "log"),
-            ("F6", "query/results"),
+            ("F6", "tree/query/results"),
+            ("Alt+B", "tree"),
             ("Esc", "cancel/menu"),
             ("Ctrl+S", "save session"),
         ]
@@ -1695,7 +1743,7 @@ impl Pane for SqlPane {
                 | "editor.duplicate_line"
         ) {
             if !self.confirm_write {
-                self.results_focus = false;
+                self.focus_draft();
                 return self.editor.run_command(id, args, ctx);
             }
             return true;
@@ -1778,7 +1826,14 @@ impl Pane for SqlPane {
             return Handled::Yes;
         }
         if key.code == KeyCode::F(6) {
-            self.results_focus = !self.results_focus;
+            self.cycle_focus();
+            return Handled::Yes;
+        }
+        if key.code == KeyCode::Char('b') && key.modifiers == KeyModifiers::ALT {
+            self.toggle_tree();
+            return Handled::Yes;
+        }
+        if self.tree.focus && self.tree_key(key, ctx) {
             return Handled::Yes;
         }
         if key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL) {
@@ -1877,14 +1932,35 @@ impl Pane for SqlPane {
         if self.confirm_write || self.confirm_save.is_some() || self.cell_edit.is_some() {
             return Handled::Yes;
         }
+        if self.tree.area.contains((ev.column, ev.row).into()) {
+            let row = usize::from(ev.row - self.tree.area.y);
+            match ev.kind {
+                MouseEventKind::Down(MouseButton::Left) => {
+                    self.results_focus = false;
+                    self.tree_click(row, ctx);
+                }
+                MouseEventKind::ScrollDown => {
+                    self.tree.focus = true;
+                    self.tree_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), ctx);
+                }
+                MouseEventKind::ScrollUp => {
+                    self.tree.focus = true;
+                    self.tree_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), ctx);
+                }
+                _ => {}
+            }
+            return Handled::Yes;
+        }
         if self.editor_area.contains((ev.column, ev.row).into()) {
-            self.results_focus = false;
+            self.tree.focus = false;
+            self.focus_draft();
             ev.column -= self.editor_area.x;
             ev.row -= self.editor_area.y;
             return self.editor.handle_mouse(ev, ctx);
         }
         if self.result_area.contains((ev.column, ev.row).into()) {
-            self.results_focus = true;
+            self.tree.focus = false;
+            self.focus_results();
             match ev.kind {
                 MouseEventKind::ScrollDown => self.move_result(3),
                 MouseEventKind::ScrollUp => self.move_result(-3),
@@ -2093,7 +2169,7 @@ impl SqlPane {
                     result.truncated = false;
                 }
                 self.result = Some(result);
-                self.results_focus = true;
+                self.focus_results();
                 self.selected = self.selected.min(
                     self.result
                         .as_ref()
@@ -2105,7 +2181,7 @@ impl SqlPane {
                 self.message =
                     "Structure. Enter on a references / referenced by row opens that table.".into();
                 self.result = Some(result);
-                self.results_focus = true;
+                self.focus_results();
                 self.selected = 0;
                 self.top = 0;
                 self.left = 0;
@@ -2119,7 +2195,7 @@ impl SqlPane {
                     result.elapsed.as_secs_f64() * 1000.0
                 );
                 self.result = Some(result);
-                self.results_focus = true;
+                self.focus_results();
                 self.selected = 0;
                 self.top = 0;
                 self.left = 0;

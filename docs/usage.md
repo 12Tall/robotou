@@ -319,6 +319,8 @@ and switch to SQL. Paths are literal file paths; no SQLite URI parameters or rem
 | Explicitly create a new file (refuses existing paths) | `/sql-create <new-path>` |
 | Close the active database / stop active work | `/sql-disconnect` |
 | Switch database, or list them | `/sql-use <number\|name>`, `/sql-use` |
+| Show or hide the tree of databases and tables (it takes the focus) | Alt+B / `/sql-tree` |
+| Move the focus: tree, draft, results | F6 |
 | Request writable mode | `/sql-writable`, then Enter to confirm or Esc to reject |
 | Reconnect read-only | `/sql-readonly` |
 | Run the selection, or the statement under the cursor | Ctrl+Enter / `/sql-run`, or Esc then `r` |
@@ -357,6 +359,14 @@ read. The tables come from the open database, read after connecting, after a CRE
 ROLLBACK you run, and on `/sql-tables` (for changes made elsewhere); that read is not in the log.
 It keeps the first 1,000 columns (by table name), so in a larger schema later tables complete
 without their columns.
+
+The tree on the left (when the pane is at least 60 columns wide) lists the databases: `●` open,
+`○` closed, `[W]` writable, `tx` with an open transaction, the active one in bold. Under an unfolded
+database are its tables and views; under an unfolded table, its columns with their type, `🔑` in the
+primary key, `⚡` indexed and `→ table.column` for a foreign key. In the tree: ↑/↓ move, → unfolds
+(and opens a closed database), ← folds or goes up, Enter makes a database the active one, shows a
+table's structure or puts a column's name in the draft, `v` browses a table, and `+ open a database`
+asks for a path. A click selects a row; a second click folds or unfolds it.
 
 Several databases can be open at once. `/sql-connect <path>` (and `/sql-create`) opens another one
 beside those already open and makes it the active one; a path already in the list is switched to.

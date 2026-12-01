@@ -55,7 +55,7 @@ Steps for a feature:
 | Autocomplete (tables, columns, aliases, keywords) | `pane/complete.rs` | Complete module, worker (schema), editor popup | **Ported** (see below) |
 | SQL syntax highlighting in the draft | `pane/highlight.rs` | Editor's highlighter (tree-sitter has no SQL grammar here) | **Ported** (see below) |
 | Error underline at the failing name | `pane/errors.rs` | Worker (offset), errors module, editor diagnostics | **Ported** (see below) |
-| Schema tree with connections | `pane/tree.rs`, `connections.rs` | Pane | Several connections **ported** (see below); the tree not yet |
+| Schema tree with connections | `pane/tree.rs`, `connections.rs` | Pane | **Ported** (see below); saved connections not yet |
 | Saved connections (`connections.toml`) and a demo database | `connections.rs`, `demo.rs` | Pane, config | Not yet |
 | `Db` trait for other engines (PostgreSQL, …) | `db.rs` | Database | Not planned; main is SQLite only by design |
 
@@ -231,4 +231,15 @@ Steps for a feature:
 - `/sql-connect <path>` adds a connection (or switches to the one with that path, or reopens the
   active one as before); `/sql-disconnect` removes the active one unless it is the last. Sessions
   save `connections` and `active` (and `path`, as before).
+
+### Ported: the tree
+
+- `panes/sql/tree.rs`: #8's rows (database, table, column, note, `+`) rebuilt from `conns` on
+  each use; what is unfolded is kept by database path and table name, so it survives switching
+  and reconnecting. Columns show `🔑` / `⚡` / `→ table.column` from `complete::Schema`, whose
+  query now also reads the primary key place, the foreign key and index coverage of each column.
+  #8 also listed each table's indexes as rows; main shows them in the structure view.
+- Keys and mouse as described in the usage guide; F6 cycles tree, draft and results (focus is
+  set through `focus_results` / `focus_draft`, so a result arriving takes it from the tree);
+  Alt+B / `/sql-tree` shows or hides it. #8's connection colours come with saved connections.
 

@@ -4,21 +4,21 @@ expression: screen(&mut p)
 ---
 SQL [READ ONLY] disconnected | no database
 Use /sql-connect <path> or /sql-create <new-path>.
- 1
-
-
-
-
-
-
-
-Results | F6: focus results
-No results. /sql-tables lists tables; Ctrl+Enter runs the statement at the
-cursor.
-
-
-
-
-
++ open a database    │ 1
+                     │
+                     │
+                     │
+                     │
+                     │
+                     │
+                     │
+                     │Results | F6: focus results
+                     │No results. /sql-tables lists tables; Ctrl+Enter runs the
+                     │statement at the cursor.
+                     │
+                     │
+                     │
+                     │
+                     │
 09:41:00Z      3 ms  you     1 rows     SELECT 0 FROM t
 09:41:01Z      3 ms  you     error: no such table: t SELECT 1 FROM t
