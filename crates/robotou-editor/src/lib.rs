@@ -8,6 +8,7 @@ mod find;
 pub mod highlight;
 mod lsp;
 pub mod search;
+mod snippet;
 mod tabs;
 mod view;
 
@@ -92,6 +93,8 @@ pub struct EditorPane {
     debug_marks: Arc<robotou_core::DebugMarks>,
     /// Trigger characters per language, as each language's server declared them.
     triggers: HashMap<String, complete::Triggers>,
+    /// The stops of a completion snippet being filled in.
+    snippet: Option<snippet::Session>,
     mark_tx: Sender<(PathBuf, Vec<LineMark>)>,
     mark_rx: Receiver<(PathBuf, Vec<LineMark>)>,
     /// The one-time "read-only" notice was shown for the scratch buffer in view.
@@ -141,6 +144,7 @@ impl EditorPane {
             git_marks: HashMap::new(),
             debug_marks: Arc::default(),
             triggers: HashMap::new(),
+            snippet: None,
             mark_tx,
             mark_rx,
             read_only_warned: false,
@@ -512,6 +516,9 @@ impl EditorPane {
         if let Some(handled) = self.popup_key(key, ctx) {
             return handled;
         }
+        if let Some(handled) = self.snippet_key(&key) {
+            return handled;
+        }
         if self.goto.is_some() {
             return self.goto_key(key, ctx);
         }
@@ -521,7 +528,9 @@ impl EditorPane {
             }
         }
         let before = self.active_buffer().map_or(0, Buffer::version);
+        let snippet = self.snippet_before();
         let handled = self.edit_key(key, ctx);
+        self.snippet_after(snippet);
         self.after_key(&key, before, ctx);
         handled
     }

@@ -792,3 +792,45 @@ fn a_started_server_tells_its_trigger_characters() {
         "{replies:?}"
     );
 }
+
+#[test]
+fn completion_items_say_whether_they_are_snippets() {
+    let call = LspCall {
+        path: PathBuf::from("/p/a.rs"),
+        version: 1,
+        kind: LspCallKind::Completion {
+            pos: LspPos::new(0, 2),
+            trigger: None,
+        },
+    };
+    let answer = json!([
+        {"label": "f", "insertText": "f(${1:x})$0", "insertTextFormat": 2},
+        {"label": "$HOME", "insertText": "$HOME", "insertTextFormat": 1},
+        {"label": "g"}
+    ]);
+    let text_of = |_: &Path| Some(std::borrow::Cow::Borrowed("ab\n"));
+    let reply = crate::translate::reply_for(&call, answer, crate::Encoding::Utf16, &text_of)
+        .unwrap()
+        .unwrap();
+    let LspReply::Completion { items, .. } = reply else {
+        panic!("{reply:?}")
+    };
+    let flags: Vec<(String, bool)> = items
+        .iter()
+        .map(|i| (i.insert.text.clone(), i.snippet))
+        .collect();
+    assert_eq!(
+        flags,
+        [
+            ("f(${1:x})$0".to_string(), true),
+            ("$HOME".to_string(), false),
+            ("g".to_string(), false)
+        ]
+    );
+    // And robotou tells servers it takes snippets.
+    let params = crate::translate::initialize_params(Path::new("/p"));
+    assert_eq!(
+        params["capabilities"]["textDocument"]["completion"]["completionItem"]["snippetSupport"],
+        true
+    );
+}

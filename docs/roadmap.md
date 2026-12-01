@@ -50,8 +50,9 @@ are listed in the M7 tracking document. M7 is complete apart from the deferred M
 
 ### Existing feature completeness
 
-- [ ] Read LSP completion/signature trigger characters from server capabilities.
-- [ ] Support completion snippet placeholders and navigation (currently plain-text expansion).
+- [x] Read LSP completion/signature trigger characters from server capabilities (#42).
+- [x] Support completion snippet placeholders and navigation: fields, Tab/Shift+Tab, nested
+      placeholders, choices, mirrors; only snippet items are parsed (plain `$` text stays).
 - [x] Run and document real-server LSP acceptance: pyright diagnostics and rust-analyzer hover run in
       CI on Linux/Windows/macOS ([merged run](https://github.com/12Tall/robotou/actions/runs/46326330491)); see README "Local checks".
 - [ ] Verify configured Agent providers against real endpoints without committing credentials or logs.
