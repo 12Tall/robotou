@@ -31,7 +31,8 @@ CI passing. Settings is merged with Linux/Windows CI passing; human terminal acc
 - [x] Replace the settings placeholder with validated configuration editing.
 - [x] Add settings documentation, deterministic tests and Linux real-PTY smoke.
 - [x] Confirm Settings Linux/Windows CI for its submitted revision ([PR run](https://github.com/12Tall/robotou/actions/runs/45974272219), [merged run](https://github.com/12Tall/robotou/actions/runs/46240421797)).
-- [ ] Complete human visual/interactive terminal acceptance on Linux and Windows.
+- [ ] Complete human visual/interactive terminal acceptance on Linux and Windows
+      ([checklist](acceptance.md)).
 
 ## Next stage: M7 Remote Development
 
@@ -56,6 +57,7 @@ are listed in the M7 tracking document. M7 is complete apart from the deferred M
 - [x] Run and document real-server LSP acceptance: pyright diagnostics and rust-analyzer hover run in
       CI on Linux/Windows/macOS ([merged run](https://github.com/12Tall/robotou/actions/runs/46326330491)); see README "Local checks".
 - [ ] Verify configured Agent providers against real endpoints without committing credentials or logs.
+      The check exists (`live_providers`, see [acceptance](acceptance.md)); it needs a run with real keys.
 - [x] Record Linux/Windows/macOS interactive smoke tests: a scripted PTY run of the real binary (open,
       edit, save, quit) in CI ([merged run](https://github.com/12Tall/robotou/actions/runs/46326330491)). Human visual acceptance is still tracked under M6.
 - [x] Add a credential-store/keyring design: [ADR 0002](architecture/adr-0002-credential-store.md)

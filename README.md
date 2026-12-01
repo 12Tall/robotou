@@ -50,6 +50,9 @@ cargo test -p robotou-lsp --test real_servers -- --ignored
 cargo test -p robotou --test pty_smoke -- --ignored
 ```
 
+Checking the app by hand in real terminals, and the Agent against real providers (an ignored
+test that needs your keys), is described in [docs/acceptance.md](docs/acceptance.md).
+
 The remote tests against real SSH servers need Docker. `ci/sshd/start.sh` starts two throwaway
 servers on `127.0.0.1:2201` and `:2202`, with keys it makes itself, and writes an SSH config for
 them; CI runs them on Linux:
