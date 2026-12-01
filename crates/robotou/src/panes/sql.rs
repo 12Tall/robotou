@@ -17,6 +17,7 @@ use ratatui::{
 };
 use robotou_core::{CommandSpec, Ctx, Handled, MenuItem, Pane, PaneEvent, PaneKind, SqlSnapshot};
 use robotou_editor::EditorPane;
+use robotou_sql::dataview::{DataView, PAGE_SIZE};
 use robotou_sql::export::{self, Format};
 use robotou_sql::history::{self, History};
 use robotou_sql::{split, Cell, Event, OpenMode, QueryResult, Worker};
@@ -46,6 +47,8 @@ enum ResultKind {
     History,
     /// `/sql-structure` of this table: Enter on a foreign key opens the other table's.
     Structure(String),
+    /// A page of the data view (`data`).
+    Data,
 }
 
 pub struct SqlPane {
@@ -83,6 +86,8 @@ pub struct SqlPane {
     /// This session's statements, oldest first; `log_open` shows the last [`log::LOG_LINES`].
     log: VecDeque<log::Entry>,
     log_open: bool,
+    /// The data view: kept while other results show, so `/sql-filter` and paging resume it.
+    data: Option<DataView>,
 }
 
 impl SqlPane {
@@ -127,7 +132,75 @@ impl SqlPane {
             running: None,
             log: VecDeque::new(),
             log_open: false,
+            data: None,
         }
+    }
+
+    /// `/sql-data <table>`: the table's first page.
+    fn open_data(&mut self, table: &str) -> Result<()> {
+        if table.is_empty() {
+            bail!("usage: /sql-data <table>");
+        }
+        self.load_page(DataView::new(table), true)
+    }
+
+    /// Runs `view`'s page read-only, so a filter cannot write even in writable mode. `fresh`
+    /// starts at the first column; paging and sorting keep the columns in view.
+    fn load_page(&mut self, view: DataView, fresh: bool) -> Result<()> {
+        if self.confirm_write {
+            bail!("confirm or reject writable mode first");
+        }
+        let sql = view.query();
+        self.worker
+            .as_mut()
+            .context("connect a database first")?
+            .execute_read_only(sql.clone(), PAGE_SIZE + 1)?;
+        self.sent(log::Source::View, &sql);
+        self.data = Some(view);
+        self.result = None;
+        self.result_kind = ResultKind::Data;
+        self.selected = 0;
+        self.top = 0;
+        if fresh {
+            self.left = 0;
+        }
+        self.message = "Loading... Esc cancels.".into();
+        Ok(())
+    }
+
+    /// The data view, changed by `change`, loaded again. `change` returns false when there is
+    /// nothing to load (no next page, say).
+    fn change_view(&mut self, change: impl FnOnce(&mut DataView) -> bool) -> Result<()> {
+        let mut view = self
+            .data
+            .clone()
+            .context("open a table with /sql-data <table> first")?;
+        if !change(&mut view) {
+            return Ok(());
+        }
+        self.load_page(view, false)
+    }
+
+    /// `/sql-sort [column [asc|desc]]`; no arguments clears the sort.
+    fn sort_command(&mut self, args: &[String]) -> Result<()> {
+        let sort = match args {
+            [] => None,
+            [column] => Some((column.clone(), true)),
+            [column, dir] if dir.eq_ignore_ascii_case("asc") => Some((column.clone(), true)),
+            [column, dir] if dir.eq_ignore_ascii_case("desc") => Some((column.clone(), false)),
+            _ => bail!("usage: /sql-sort [column [asc|desc]]"),
+        };
+        self.change_view(|view| {
+            view.set_sort(sort);
+            true
+        })
+    }
+
+    /// The column whose header is at pane column `x` in the results, if any.
+    fn column_at(&self, x: u16) -> Option<String> {
+        let width = self.result_area.width.clamp(1, 24);
+        let slot = usize::from(x.checked_sub(self.result_area.x)? / width);
+        self.result.as_ref()?.columns.get(self.left + slot).cloned()
     }
 
     /// Notes the statement just sent to the worker, for the log.
@@ -544,6 +617,9 @@ impl SqlPane {
                     | "sql.export"
                     | "sql.history"
                     | "sql.structure"
+                    | "sql.data"
+                    | "sql.filter"
+                    | "sql.sort"
             )
         {
             bail!("this SQL command does not accept arguments; edit/select SQL in the draft");
@@ -596,6 +672,15 @@ impl SqlPane {
             "sql.tables" => self.tables(),
             "sql.columns" => self.columns(&args.join(" ")),
             "sql.structure" => self.structure(&args.join(" ")),
+            "sql.data" => self.open_data(&args.join(" ")),
+            "sql.filter" => {
+                let filter = args.join(" ");
+                self.change_view(|view| {
+                    view.set_filter(&filter);
+                    true
+                })
+            }
+            "sql.sort" => self.sort_command(args),
             "sql.copy" => self.copy(args),
             "sql.history" => self.show_history(&args.join(" ")),
             "sql.export" => self.export_file(args),
@@ -656,6 +741,17 @@ pub fn commands() -> Vec<CommandSpec> {
             "sql.structure",
             "SQL: table structure (columns, keys, indexes, CREATE)",
             "sql-structure",
+        ),
+        ("sql.data", "SQL: browse a table page by page", "sql-data"),
+        (
+            "sql.filter",
+            "SQL: filter the data view (WHERE expression; empty clears)",
+            "sql-filter",
+        ),
+        (
+            "sql.sort",
+            "SQL: sort the data view by a column",
+            "sql-sort",
         ),
         (
             "sql.copy",
@@ -866,6 +962,33 @@ impl Pane for SqlPane {
             KeyCode::Enter if self.result_kind == ResultKind::History => {
                 self.insert_from_history(self.selected, ctx);
             }
+            KeyCode::Char('v') if self.result_kind == ResultKind::Tables => {
+                if let Some(name) = self.selected_text(0) {
+                    let result = self.open_data(&name);
+                    self.report(result, ctx);
+                }
+            }
+            KeyCode::Char('n') if self.result_kind == ResultKind::Data => {
+                let result = self.change_view(DataView::next_page);
+                self.report(result, ctx);
+            }
+            KeyCode::Char('p') if self.result_kind == ResultKind::Data => {
+                let result = self.change_view(DataView::prev_page);
+                self.report(result, ctx);
+            }
+            KeyCode::Char('s') if self.result_kind == ResultKind::Data => {
+                if let Some(column) = self.column_at(self.result_area.x) {
+                    let result = self.change_view(|view| {
+                        view.cycle_sort(&column);
+                        true
+                    });
+                    self.report(result, ctx);
+                }
+            }
+            KeyCode::Char('f') if self.result_kind == ResultKind::Data => {
+                let filter = self.data.as_ref().map_or("", |v| v.filter.as_str());
+                ctx.run("cmdline.prefill", vec![format!("/sql-filter {filter}")]);
+            }
             KeyCode::Enter if self.result_kind == ResultKind::Tables => {
                 if let Some(name) = self.selected_text(0) {
                     let result = self.structure(&name);
@@ -905,6 +1028,19 @@ impl Pane for SqlPane {
             match ev.kind {
                 MouseEventKind::ScrollDown => self.move_result(3),
                 MouseEventKind::ScrollUp => self.move_result(-3),
+                MouseEventKind::Down(MouseButton::Left)
+                    if ev.row == self.result_area.y + 1
+                        && self.result_kind == ResultKind::Data
+                        && !self.busy() =>
+                {
+                    if let Some(column) = self.column_at(ev.column) {
+                        let result = self.change_view(|view| {
+                            view.cycle_sort(&column);
+                            true
+                        });
+                        self.report(result, ctx);
+                    }
+                }
                 MouseEventKind::Down(MouseButton::Left) if ev.row >= self.result_area.y + 2 => {
                     let row = self.top + (ev.row - self.result_area.y - 2) as usize;
                     self.selected = row.min(
@@ -1011,6 +1147,19 @@ impl SqlPane {
             (_, result) => result,
         };
         match result {
+            Ok(mut result) if self.result_kind == ResultKind::Data => {
+                if let Some(view) = self.data.as_mut() {
+                    let keep = view.page_fetched(result.rows.len());
+                    result.rows.truncate(keep);
+                    result.truncated = false;
+                    self.message = format!(
+                        "{} · n/p: page · s: sort by first column · f: filter",
+                        view.describe(keep)
+                    );
+                }
+                self.result = Some(result);
+                self.results_focus = true;
+            }
             Ok(result) if matches!(self.result_kind, ResultKind::Structure(_)) => {
                 self.message =
                     "Structure. Enter on a references / referenced by row opens that table.".into();

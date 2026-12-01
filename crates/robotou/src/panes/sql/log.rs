@@ -19,6 +19,8 @@ pub enum Source {
     User,
     /// The pane's own queries: `/sql-tables`, `/sql-columns`.
     Schema,
+    /// Pages of the data view (`/sql-data`).
+    View,
     /// The agent's `sql_query`.
     Agent,
 }
@@ -28,6 +30,7 @@ impl Source {
         match self {
             Self::User => "you",
             Self::Schema => "schema",
+            Self::View => "view",
             Self::Agent => "agent",
         }
     }

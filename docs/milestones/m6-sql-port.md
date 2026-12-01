@@ -49,7 +49,7 @@ Steps for a feature:
 | Query history per connection, searchable | `pane/history.rs` | Pane, data dir | **Ported** (see below) |
 | SQL log strip (every statement run, with time and rows) | `pane/views.rs`, `pane/draw.rs` | Pane | **Ported** (see below) |
 | Structure view (columns, indexes, foreign keys, checks, CREATE) | `schema.rs`, `pane/structure.rs` | Database (schema), pane | **Ported** (see below) |
-| Data view: filter bar, sort by header, paging | `pane/dataview.rs`, worker paging | Worker (paging), pane | Not yet |
+| Data view: filter bar, sort by header, paging | `pane/dataview.rs`, worker paging | Worker (paging), pane | **Ported** (see below) |
 | Editable grid with save preview (UPDATE/DELETE/INSERT in a savepoint) | `edits.rs`, `pane/grid.rs`, `pane/save.rs` | Database (edits, savepoint), worker, pane | Not yet; needs writable mode and transactions |
 | Explicit transactions with a commit/rollback toolbar | `db.rs`, worker | Worker, pane | Not yet |
 | Autocomplete (tables, columns, aliases, keywords) | `pane/complete.rs` | Pane (schema cache) | Not yet |
@@ -131,3 +131,14 @@ Steps for a feature:
   schema, which can be built from the same pragmas when they are ported.
 - `/sql-structure <table>`; Enter on a `/sql-tables` row now opens the structure (was
   `/sql-columns`, which stays); Enter on a `references` / `referenced by` row follows the link.
+
+### Ported: data view
+
+- `robotou_sql::dataview::DataView` builds `SELECT * FROM t [WHERE (filter)] [ORDER BY c]
+  LIMIT 201 OFFSET n`: one row past the page tells whether a next page exists (#8 guessed from a
+  full page). The pane runs it through `execute_read_only`, so a filter cannot write even in
+  writable mode, and no worker paging was needed (#8 kept a cursor open on the worker).
+- Commands and keys instead of #8's filter bar and console: `/sql-data`, `/sql-filter`,
+  `/sql-sort`; `v` on a table row, `n`/`p`, `s`, `f`, and a click on a header. The generated
+  SELECT is not put in the draft (it is in the log). Fixed page size of 200 (#8 cycled
+  50/200/1000).

@@ -656,3 +656,103 @@ fn structure_view_follows_foreign_keys_and_reports_missing_tables() {
     assert_eq!(p.log.back().unwrap().source, log::Source::Schema);
     close(&mut p);
 }
+
+#[test]
+fn data_view_pages_filters_and_sorts_read_only() {
+    let f = Fixture::new();
+    Database::create(&f.path()).unwrap();
+    let db = Database::open(&f.path(), OpenMode::ReadWrite).unwrap();
+    let token = || std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    db.execute("CREATE TABLE n(i INTEGER, odd INTEGER)", token())
+        .unwrap();
+    db.execute(
+        "INSERT INTO n WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM c WHERE i < 450) SELECT i, i % 2 FROM c",
+        token(),
+    )
+    .unwrap();
+    let mut p = SqlPane::from_state(&json!({"draft":"-- mine"}));
+    p.connect(f.path(), OpenMode::ReadWrite, false).unwrap();
+    wait(&mut p);
+    let first = |p: &SqlPane| p.result.as_ref().unwrap().rows[0][0].clone();
+    let count = |p: &SqlPane| p.result.as_ref().unwrap().rows.len();
+
+    // Opened from the table list with v.
+    p.tables().unwrap();
+    wait(&mut p);
+    key(&mut p, KeyCode::Char('v'), KeyModifiers::NONE);
+    wait(&mut p);
+    assert!(p.result_kind == ResultKind::Data);
+    assert_eq!((count(&p), first(&p)), (200, Cell::Integer(1)));
+    assert!(p.message.starts_with("n: rows 1–200+ ·"), "{}", p.message);
+    assert_eq!(p.log.back().unwrap().source, log::Source::View);
+
+    key(&mut p, KeyCode::Char('n'), KeyModifiers::NONE);
+    wait(&mut p);
+    key(&mut p, KeyCode::Char('n'), KeyModifiers::NONE);
+    wait(&mut p);
+    assert_eq!((count(&p), first(&p)), (50, Cell::Integer(401)));
+    assert!(p.message.starts_with("n: rows 401–450 ·"), "{}", p.message);
+    key(&mut p, KeyCode::Char('n'), KeyModifiers::NONE);
+    assert!(!p.busy(), "no page after the last");
+    key(&mut p, KeyCode::Char('p'), KeyModifiers::NONE);
+    wait(&mut p);
+    assert_eq!(first(&p), Cell::Integer(201));
+
+    // Sorting by the first visible column, then by a header click; both start at page one.
+    key(&mut p, KeyCode::Char('s'), KeyModifiers::NONE);
+    wait(&mut p);
+    key(&mut p, KeyCode::Char('s'), KeyModifiers::NONE);
+    wait(&mut p);
+    assert_eq!(first(&p), Cell::Integer(450));
+    assert!(screen(&mut p).contains("i ▼"));
+    let header = p.result_area.y + 1;
+    p.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: p.result_area.x + 25,
+            row: header,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut Ctx::new(),
+    );
+    wait(&mut p);
+    assert_eq!(p.data.as_ref().unwrap().sort, Some(("odd".into(), true)));
+
+    p.command("sql.filter", &["i".into(), "<=".into(), "3".into()])
+        .unwrap();
+    wait(&mut p);
+    p.command("sql.sort", &["i".into(), "desc".into()]).unwrap();
+    wait(&mut p);
+    assert_eq!((count(&p), first(&p)), (3, Cell::Integer(3)));
+    assert!(
+        p.message.contains("filter: i <= 3 · sort: i desc"),
+        "{}",
+        p.message
+    );
+
+    // A filter is the user's SQL but cannot write, even on a writable connection.
+    p.command(
+        "sql.filter",
+        &["1); DELETE FROM n; SELECT * FROM n WHERE (1".into()],
+    )
+    .unwrap();
+    wait(&mut p);
+    assert!(p.message.contains("Query failed"), "{}", p.message);
+    let left = db.execute("SELECT count(*) FROM n", token()).unwrap().rows[0][0].clone();
+    assert_eq!(left, Cell::Integer(450));
+    p.command("sql.filter", &["nope = 1".into()]).unwrap();
+    wait(&mut p);
+    assert!(p.message.contains("Query failed"), "{}", p.message);
+    p.command("sql.filter", &[]).unwrap();
+    wait(&mut p);
+    assert_eq!(count(&p), 200);
+    assert!(p
+        .command("sql.sort", &["a".into(), "b".into(), "c".into()])
+        .is_err());
+    assert_eq!(p.draft(), "-- mine", "the draft is never touched");
+    close(&mut p);
+
+    let mut fresh = SqlPane::from_state(&Value::Null);
+    assert!(fresh.command("sql.filter", &["x".into()]).is_err());
+    assert!(fresh.command("sql.data", &[]).is_err());
+}
