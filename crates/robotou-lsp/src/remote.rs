@@ -39,34 +39,67 @@ impl UriMap {
 
     /// A message for the server: cache names become host names.
     pub fn to_remote(&self, message: Value) -> Value {
+        let sep = std::path::MAIN_SEPARATOR;
         rewrite(
             message,
             &[
-                (&self.local_uri, &self.remote_uri),
-                (&self.local_path, &self.remote_path),
+                Pair::uri(&self.local_uri, &self.remote_uri),
+                Pair::path(&self.local_path, &self.remote_path, (sep, '/')),
             ],
         )
     }
 
     /// A message from the server: host names become cache names.
     pub fn to_local(&self, message: Value) -> Value {
+        let sep = std::path::MAIN_SEPARATOR;
         rewrite(
             message,
             &[
-                (&self.remote_uri, &self.local_uri),
-                (&self.remote_path, &self.local_path),
+                Pair::uri(&self.remote_uri, &self.local_uri),
+                Pair::path(&self.remote_path, &self.local_path, ('/', sep)),
             ],
         )
     }
 }
 
+/// One prefix to swap. For a plain path, the rest of the path also changes separator (`from`
+/// to `to`): a cache path on Windows (`C:\\…\\src\\a.rs`) becomes `/home/…/src/a.rs` on
+/// the host, and back. URIs always use `/`.
+struct Pair<'a> {
+    from: &'a str,
+    to: &'a str,
+    separators: Option<(char, char)>,
+}
+
+impl<'a> Pair<'a> {
+    fn uri(from: &'a str, to: &'a str) -> Pair<'a> {
+        Pair {
+            from,
+            to,
+            separators: None,
+        }
+    }
+
+    fn path(from: &'a str, to: &'a str, separators: (char, char)) -> Pair<'a> {
+        Pair {
+            from,
+            to,
+            separators: (separators.0 != separators.1).then_some(separators),
+        }
+    }
+}
+
 /// `text` with the first matching prefix replaced, when it is the prefix itself or continues
 /// with a path separator.
-fn swap(text: &str, pairs: &[(&String, &String)]) -> Option<String> {
-    for (from, to) in pairs {
-        if let Some(rest) = text.strip_prefix(from.as_str()) {
+fn swap(text: &str, pairs: &[Pair<'_>]) -> Option<String> {
+    for pair in pairs {
+        if let Some(rest) = text.strip_prefix(pair.from) {
             if rest.is_empty() || rest.starts_with('/') || rest.starts_with('\\') {
-                return Some(format!("{to}{rest}"));
+                let rest = match pair.separators {
+                    Some((from, to)) => rest.replace(from, &to.to_string()),
+                    None => rest.to_string(),
+                };
+                return Some(format!("{}{rest}", pair.to));
             }
         }
     }
@@ -75,7 +108,7 @@ fn swap(text: &str, pairs: &[(&String, &String)]) -> Option<String> {
 
 /// `value` with every string, and every object key (a `WorkspaceEdit` is keyed by URI),
 /// rewritten.
-fn rewrite(value: Value, pairs: &[(&String, &String)]) -> Value {
+fn rewrite(value: Value, pairs: &[Pair<'_>]) -> Value {
     match value {
         Value::String(text) => Value::String(swap(&text, pairs).unwrap_or(text)),
         Value::Array(items) => Value::Array(items.into_iter().map(|v| rewrite(v, pairs)).collect()),
@@ -121,5 +154,25 @@ mod tests {
         assert_eq!(remote["other"], local["other"]);
         assert_eq!(remote["text"], local["text"]);
         assert_eq!(map.to_local(remote), local);
+    }
+
+    #[test]
+    fn a_windows_cache_path_changes_separators_on_the_way_and_back() {
+        let to_host = [Pair::path(r"C:\cache\p", "/home/deb/p", ('\\', '/'))];
+        assert_eq!(
+            swap(r"C:\cache\p\src\a.rs", &to_host).as_deref(),
+            Some("/home/deb/p/src/a.rs")
+        );
+        let to_cache = [Pair::path("/home/deb/p", r"C:\cache\p", ('/', '\\'))];
+        assert_eq!(
+            swap("/home/deb/p/src/a.rs", &to_cache).as_deref(),
+            Some(r"C:\cache\p\src\a.rs")
+        );
+        // On Unix both separators are `/`: a backslash in a name is left alone.
+        let unix = [Pair::path("/cache/p", "/home/deb/p", ('/', '/'))];
+        assert_eq!(
+            swap(r"/cache/p/odd\name", &unix).as_deref(),
+            Some(r"/home/deb/p/odd\name")
+        );
     }
 }

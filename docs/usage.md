@@ -259,6 +259,13 @@ Enter on a frame shows its variables and place, on a variable expands or collaps
 breakpoint opens its line. Registers load only when asked for (Enter on their row). Breakpoints
 are kept between runs, not between sessions of robotou.
 
+In a remote workspace, gdb runs on the host (through your login shell, in the workspace's root
+there), so gdb and the built program must be on the host: build there first, e.g. in the remote
+terminal. Paths are mapped both ways, so breakpoints set in the cached copies work, and stepping
+into a file you have not opened fetches it. A debug session does not survive a lost connection
+(gdb runs under that `ssh`); start it again with F5 once the host is back. Closing the remote
+workspace stops it.
+
 ## Agent
 
 Preset providers are `claude`, `openai`, `ollama`, `gemini` and `openrouter`. Their usual credential

@@ -40,6 +40,8 @@ pub struct DebugState {
     last: Option<Vec<String>>,
     /// The session was paused at a known place at the last poll, so a new pause is shown once.
     was_paused: bool,
+    /// The session runs on the host of the remote workspace.
+    on_host: bool,
     /// What was sent last, so panes hear only of changes.
     sent_marks: Option<Arc<DebugMarks>>,
     sent_view: Option<Arc<DebugView>>,
@@ -59,6 +61,7 @@ impl DebugState {
             },
             last: None,
             was_paused: false,
+            on_host: false,
             sent_marks: None,
             sent_view: None,
         }
@@ -224,7 +227,9 @@ impl App {
     }
 
     /// `/debug <program> [args…]`: starts `program` (relative to the project root) under the
-    /// debugger; with no arguments, the program started last.
+    /// debugger; with no arguments, the program started last. In a remote workspace gdb runs on
+    /// the host, in the workspace's root there, and paths are mapped between the cache and the
+    /// host both ways; the program is only on the host, so gdb says when it is not there.
     fn debug_start(&mut self, args: &[String]) {
         let words =
             if args.is_empty() {
@@ -238,11 +243,26 @@ impl App {
             } else {
                 args.to_vec()
             };
-        let root = self.local_root();
+        let host = self
+            .remote
+            .workspace
+            .as_ref()
+            .map(|ws| (ws.destination.clone(), ws.root.clone()));
+        let (root, argv, map) = match &host {
+            Some((destination, host_root)) => {
+                let cache_root = self.files_root();
+                let words: Vec<&str> = self.debug.adapter.iter().map(String::as_str).collect();
+                let argv =
+                    crate::remote::host_command(&self.remote.ssh, destination, host_root, &words);
+                let map = UriMap::new(&cache_root, host_root).map(Arc::new);
+                (cache_root, argv, map)
+            }
+            None => (self.local_root(), self.debug.adapter.clone(), None),
+        };
         // `/` as typed becomes the platform's separator, so the path is spelled like the
         // editor's (the adapter and the gutter compare paths as text).
         let program = root.join(words[0].replace('/', std::path::MAIN_SEPARATOR_STR));
-        if !program.is_file() {
+        if host.is_none() && !program.is_file() {
             return self.notify(format!(
                 "no program at {}; build it first (e.g. cargo build)",
                 program.display()
@@ -256,7 +276,7 @@ impl App {
             "args": &words[1..],
             "cwd": root,
         });
-        let client = match (self.debug.spawn)(&self.debug.adapter, &root, None) {
+        let client = match (self.debug.spawn)(&argv, &root, map) {
             Ok(client) => client,
             Err(err) => {
                 return self.notify(format!(
@@ -273,6 +293,7 @@ impl App {
             .collect();
         self.debug.session = Some(Session::start(client, launch, wanted));
         self.debug.last = Some(words);
+        self.debug.on_host = host.is_some();
         self.debug.was_paused = false;
         self.open_debug_pane();
         self.debug_changed();
@@ -314,6 +335,20 @@ impl App {
             }
         };
         self.focus_pane(id);
+        self.debug_changed();
+    }
+
+    /// The remote workspace closes: a session on its host stops (gdb would be left running
+    /// there), and F5 no longer starts the host's program.
+    pub(crate) fn stop_host_debugging(&mut self) {
+        if !self.debug.on_host {
+            return;
+        }
+        self.debug.on_host = false;
+        self.debug.last = None;
+        if let Some(session) = self.debug.session.as_mut().filter(|s| !s.ended()) {
+            session.stop();
+        }
         self.debug_changed();
     }
 

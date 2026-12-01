@@ -1826,3 +1826,216 @@ fn a_profiles_forwards_start_with_its_workspace_and_stop_on_disconnect() {
         "disconnecting stops forwards"
     );
 }
+
+thread_local! {
+    /// What the debug spawner of the remote debugging test was asked to start, and what its
+    /// fake adapter received.
+    static DEBUG_SPAWNED: std::cell::RefCell<Option<(Vec<String>, robotou_dap::testing::Received)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[test]
+fn in_a_remote_workspace_gdb_runs_on_the_host_with_host_paths() {
+    new_host("debug");
+    let local = scratch("local-dbg");
+    let mut app = remote_workspace_app(&local, &scratch("cache-dbg"));
+    app.debug.spawn = |argv, _, map| {
+        let (client, received) = robotou_dap::testing::fake_adapter_mapped(map);
+        DEBUG_SPAWNED.with(|s| *s.borrow_mut() = Some((argv.to_vec(), received)));
+        Ok(client)
+    };
+    let copy = app.files_root().join("src").join("main.rs");
+    app.open_file(copy.clone());
+    editor_text(&mut app, &copy);
+    app.execute("debug.toggle_breakpoint", Vec::new()).unwrap();
+    // The fake adapter runs the file it is given: the copy, as the host knows it.
+    app.execute("debug.start", vec!["src/main.rs".into()])
+        .unwrap();
+    wait_until(&mut app, "never paused", |app| {
+        app.debug
+            .session
+            .as_ref()
+            .and_then(|s| s.current_location().map(|(p, l)| (p.to_path_buf(), l)))
+            == Some((copy.clone(), 1))
+    });
+    let (argv, received) = DEBUG_SPAWNED.with(|s| s.borrow_mut().take()).unwrap();
+    assert!(argv.contains(&"BatchMode=yes".to_string()), "{argv:?}");
+    assert_eq!(argv[argv.len() - 3..argv.len() - 1], ["--", "deb@dev"]);
+    assert_eq!(
+        argv.last().unwrap(),
+        "cd /home/deb/p && exec \"${SHELL:-sh}\" -lc 'gdb -q -i dap'"
+    );
+    let sent = received.lock().unwrap().clone();
+    let launch = sent.iter().find(|m| m["command"] == "launch").unwrap();
+    assert_eq!(launch["arguments"]["program"], "/home/deb/p/src/main.rs");
+    assert_eq!(launch["arguments"]["cwd"], "/home/deb/p");
+    let breakpoints = sent
+        .iter()
+        .find(|m| m["command"] == "setBreakpoints")
+        .unwrap();
+    assert_eq!(
+        breakpoints["arguments"]["source"]["path"],
+        "/home/deb/p/src/main.rs"
+    );
+
+    // Closing the workspace stops the session on the host, and F5 does not start the host's
+    // program here.
+    app.execute("remote.close", Vec::new()).unwrap();
+    assert!(app.debug.session.as_ref().is_some_and(|s| s.ended()));
+    app.execute("debug.continue", Vec::new()).unwrap();
+    assert!(app
+        .status
+        .as_ref()
+        .is_some_and(|(s, _)| s.starts_with("usage: /debug")));
+}
+
+/// Debugging in a remote workspace on a real host (M7.7): gdb runs on the host behind ssh,
+/// breakpoints set in the cached copies reach it as host paths, and its places come back as
+/// cache paths. Stepping into a function of a file never opened fetches that file and shows the
+/// paused line there. Needs `ROBOTOU_TEST_SSH_HOST` with gdb 14+ and rustc (`~/.cargo/bin`) on
+/// the host; the project is `~/robotou-remote-test/m7-7-debug`, made and removed here.
+#[test]
+#[ignore = "needs ROBOTOU_TEST_SSH_HOST with gdb 14+ and rustc on the host"]
+fn remote_debugging_on_a_real_host() {
+    let host = std::env::var("ROBOTOU_TEST_SSH_HOST").expect("set ROBOTOU_TEST_SSH_HOST");
+    let home = on_host(&host, "printf %s \"$HOME\"");
+    let root = format!("{home}/robotou-remote-test/m7-7-debug");
+    on_host(
+        &host,
+        &format!(
+            "rm -rf '{root}' && mkdir -p '{root}/src' && cd '{root}' && \
+             printf 'mod other;\\n\\nfn main() {{\\n    let x = 2;\\n    let y = other::add(x, 3);\\n    println!(\"sum is {{y}}\");\\n}}\\n' > src/main.rs && \
+             printf 'pub fn add(a: u32, b: u32) -> u32 {{\\n    let sum = a + b;\\n    sum\\n}}\\n' > src/other.rs && \
+             \"$HOME/.cargo/bin/rustc\" -g -o prog src/main.rs"
+        ),
+    );
+    let local = scratch("debug-local");
+    let mut app = App::new_with_root(&local);
+    app.remote.transport = Arc::new(robotou_remote::OpenSsh::default());
+    app.remote.open_files = crate::remote::open_over_ssh;
+    app.remote.cache_base = Some(scratch("debug-cache"));
+    app.remote.hosts = robotou_remote::hosts::profiles_from_toml(&format!(
+        "[[remote.hosts]]\nid = 'dbg'\ndestination = '{host}'\nroot = '{root}'\n"
+    ))
+    .unwrap();
+    app.debug.spawn = |argv, cwd, map| robotou_dap::DapClient::spawn(argv, cwd, map);
+    app.execute("remote.open", vec!["dbg".into()]).unwrap();
+    wait_until(&mut app, "the workspace never opened", |app| {
+        app.tick();
+        app.remote.workspace.is_some()
+    });
+    let main = app.files_root().join("src").join("main.rs");
+    let other = app.files_root().join("src").join("other.rs");
+    app.open_file(main.clone());
+    editor_text(&mut app, &main);
+    app.open_place(&main, robotou_core::LspPos::new(4, 0));
+    app.execute("debug.toggle_breakpoint", Vec::new()).unwrap();
+    app.execute("debug.start", vec!["prog".into()]).unwrap();
+
+    let paused = |app: &App| {
+        app.debug
+            .session
+            .as_ref()
+            .and_then(|s| s.current_location().map(|(p, l)| (p.to_path_buf(), l)))
+    };
+    let wait_long = |app: &mut App, what: &str, done: &dyn Fn(&App) -> bool| {
+        let start = Instant::now();
+        while !done(app) {
+            assert!(
+                start.elapsed() < Duration::from_secs(90),
+                "{what}: {:?}; output: {:?}",
+                app.debug.session.as_ref().map(|s| s.state().clone()),
+                app.debug.session.as_ref().map(|s| s.output().to_vec())
+            );
+            app.tick();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    wait_long(&mut app, "never paused in main", &|app| {
+        paused(app) == Some((main.clone(), 5))
+    });
+    let at_main = screen_text_sized(&mut app, 160, 48);
+    assert!(!other.exists(), "other.rs is not fetched yet");
+
+    // Into `other::add`, in a file never opened: it is fetched and shown at the paused line.
+    app.execute("debug.step_in", Vec::new()).unwrap();
+    wait_long(&mut app, "never stepped into other.rs", &|app| {
+        paused(app).is_some_and(|(p, _)| p == other)
+            && app
+                .panes
+                .values()
+                .any(|p| p.open_file_text(&other).is_some())
+    });
+    let wait_var = |app: &mut App| {
+        let start = Instant::now();
+        loop {
+            let found = app.debug.session.as_ref().and_then(|s| {
+                s.scopes()
+                    .iter()
+                    .flat_map(|sc| &sc.rows)
+                    .find(|r| r.name == "a")
+                    .map(|r| r.value.clone())
+            });
+            if found.is_some() || start.elapsed() > Duration::from_secs(30) {
+                return found;
+            }
+            app.tick();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let a = wait_var(&mut app);
+    let at_other = screen_text_sized(&mut app, 160, 48);
+    let other_line = paused(&app).map(|(_, l)| l);
+
+    app.execute("debug.continue", Vec::new()).unwrap();
+    wait_long(&mut app, "never ended", &|app| {
+        app.debug.session.as_ref().is_some_and(|s| s.ended())
+    });
+    let session = app.debug.session.as_ref().unwrap();
+    let ended = session.state().clone();
+    let output = session.output().to_vec();
+
+    app.execute("remote.close", Vec::new()).unwrap();
+    drop(app);
+    // Processes named exactly `gdb` running the adapter (a pattern over whole command lines
+    // would also match shells that mention it). Ending happens in the background, so give it a
+    // moment.
+    let start = Instant::now();
+    let left = loop {
+        let left: String = on_host(&host, "pgrep -ax gdb || true")
+            .lines()
+            .filter(|l| l.contains("-i dap"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if left.trim().is_empty() || start.elapsed() > Duration::from_secs(10) {
+            break left;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    on_host(&host, &format!("rm -rf '{root}'"));
+
+    assert!(
+        at_main.contains("paused (breakpoint) at main.rs:5"),
+        "{at_main}"
+    );
+    assert!(
+        at_main
+            .lines()
+            .any(|l| l.contains('▶') && l.contains("let y = other::add(x, 3);")),
+        "{at_main}"
+    );
+    assert_eq!(other_line, Some(2), "{at_other}");
+    assert!(
+        at_other
+            .lines()
+            .any(|l| l.contains('▶') && l.contains("let sum = a + b;")),
+        "{at_other}"
+    );
+    assert_eq!(a.as_deref(), Some("2"));
+    assert_eq!(
+        ended,
+        robotou_dap::SessionState::Ended("the program exited with code 0".into())
+    );
+    assert!(output.iter().any(|l| l.contains("sum is 5")), "{output:?}");
+    assert!(left.trim().is_empty(), "gdb left on the host: {left}");
+}
