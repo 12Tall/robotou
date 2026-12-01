@@ -326,6 +326,8 @@ and switch to SQL. Paths are literal file paths; no SQLite URI parameters or rem
 | Inspect columns | Enter on a table result, or `/sql-columns <table>` |
 | Switch query / results focus | F6 |
 | Move through result rows / columns | arrows, PgUp/PgDn, Home/End, mouse wheel |
+| Copy the result as CSV, JSON, Markdown or INSERTs | `/sql-copy <csv\|json\|md\|sql> [table]`, or Esc then `y` |
+| Write the result to a new file | `/sql-export <csv\|json\|md\|sql> <new-path>`, or Esc then `x` |
 | Save draft and connection path in the session | Ctrl+S / `/save` |
 
 The draft reuses editor selection, undo/redo, clipboard, find/replace and go-to-line. It is not a file;
@@ -337,7 +339,17 @@ Results retain at most 1,000 rows and approximately 4 MiB of cell/column payload
 in the status message; strings are quoted so `NULL`, `""` and `"NULL"` remain distinct. Text payloads
 are capped at 4,096 bytes per cell and blobs show their byte count. Table columns are clipped to the
 available display width (up to 23 cells each); horizontal navigation switches visible columns, not
-characters within a value. Full-value inspection and result export are deferred.
+characters within a value. Full-value inspection is deferred.
+
+`/sql-copy` and `/sql-export` write the rows the result holds, so a result cut at 1,000 rows or
+4 MiB exports only those (the status line says so). CSV follows RFC 4180 (CRLF, NULL as an empty
+field); JSON is an array of objects; Markdown is a table. Cells the result could not hold exactly,
+text cut at 4,096 bytes and blobs, are written as `text…` and `<blob N bytes>`, and the status line
+counts them. SQL INSERTs refuse such results instead, since running them would store wrong data.
+INSERTs go into `query_result` unless `/sql-copy sql <table>` names a table; `/sql-export` names it
+after the file (`people.sql` gives `people`). Copies also stay in the draft's clipboard, so Ctrl+V in
+the draft works without a system clipboard (over SSH, for example); use `/sql-export` to get them
+elsewhere. `/sql-export` never overwrites an existing file.
 
 Writes require explicit confirmation and the header shows `WRITABLE!`. Cancellation is best effort,
 **not undo**: completed writes may persist. Disconnecting also rolls back any still-open transaction
@@ -350,7 +362,7 @@ other pragmas are refused and left to you. It runs on the same connection, so it
 query runs ("busy"); your draft and results are not touched. It gets at most 500 rows (50 unless it
 asks) as a Markdown table.
 
-More SQL features (export, history, structure view, data view, editable grid, autocomplete, …) are
+More SQL features (history, structure view, data view, editable grid, autocomplete, …) are
 being ported from an earlier implementation; see
 [the porting guide](milestones/m6-sql-port.md) for what exists and how to add one.
 

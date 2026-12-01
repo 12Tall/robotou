@@ -57,17 +57,18 @@ impl Clipboard {
         }
     }
 
-    /// Puts `text` on the clipboard. A failing system clipboard is dropped silently; the
-    /// in-memory copy is always updated.
-    pub fn set(&mut self, text: &str) {
+    /// Puts `text` on the clipboard and says whether the system clipboard took it. A failing
+    /// system clipboard is dropped; the in-memory copy is always updated.
+    pub fn set(&mut self, text: &str) -> bool {
         self.internal = text.to_string();
-        let failed = match self.system() {
-            Some(clipboard) => clipboard.set_text(text).is_err(),
-            None => false,
+        let ok = match self.system() {
+            Some(clipboard) => clipboard.set_text(text).is_ok(),
+            None => return false,
         };
-        if failed {
+        if !ok {
             self.system = System::Unavailable;
         }
+        ok
     }
 
     /// The clipboard text: the system clipboard when it holds text, else the in-memory copy.
