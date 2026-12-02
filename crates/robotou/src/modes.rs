@@ -603,7 +603,9 @@ impl App {
                 goto_matches(&files.files, query)
                     .into_iter()
                     .take(MAX_SUGGESTIONS)
-                    .map(|i| files.files[i].to_string_lossy().into_owned())
+                    // Forward slashes on every system: they work everywhere and need no
+                    // escaping on the command line.
+                    .map(|i| files.files[i].to_string_lossy().replace('\\', "/"))
                     .collect()
             }
             "tab.goto" => self
