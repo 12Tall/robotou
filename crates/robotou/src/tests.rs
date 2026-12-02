@@ -1536,17 +1536,8 @@ fn the_command_bar_offers_the_tab_s_commands_first_and_keeps_a_history_per_tab()
     let open = |app: &mut App| {
         press(app, KeyCode::Esc, KeyModifiers::NONE);
     };
-    let completions = |app: &mut App, typed: &str| {
-        open(app);
-        type_text(app, typed);
-        press(app, KeyCode::Tab, KeyModifiers::NONE);
-        let Mode::CmdLine(state) = &app.mode else {
-            panic!("command line open")
-        };
-        let names = state.completions.clone();
-        press(app, KeyCode::Esc, KeyModifiers::NONE);
-        names
-    };
+    // Every candidate, in order; the bar shows the first few as they are typed.
+    let completions = |app: &mut App, typed: &str| app.completion_candidates(typed);
 
     // The focused pane's actions come first, without its name; then one-word commands; then
     // other panes' full names.
@@ -1737,4 +1728,94 @@ fn another_panes_action_is_not_guessed_and_the_full_names_are_suggested() {
         message,
         "unknown command: run — did you mean term run or sql run?"
     );
+}
+
+/// The labels of the suggestions shown for what is typed so far, and the signature.
+fn suggestions(app: &App) -> (Vec<String>, Option<String>) {
+    let Mode::CmdLine(state) = &app.mode else {
+        panic!("command line open")
+    };
+    (
+        state.suggestions.iter().map(|s| s.label.clone()).collect(),
+        state.signature.clone(),
+    )
+}
+
+fn bar_text(app: &App) -> String {
+    let Mode::CmdLine(state) = &app.mode else {
+        panic!("command line open")
+    };
+    state.text()
+}
+
+#[test]
+fn the_command_bar_suggests_as_you_type_and_tab_takes_the_suggestion() {
+    let mut app = App::new_default();
+    app.focus = Focus::Center;
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    type_text(&mut app, "spl");
+    let (names, _) = suggestions(&app);
+    assert_eq!(names, ["split"], "shown without pressing Tab");
+    let Mode::CmdLine(state) = &app.mode else {
+        panic!()
+    };
+    assert_eq!(state.ghost().as_deref(), Some("it"), "the rest, dimmed");
+    let shown = screen(&mut app);
+    assert!(shown.contains("Split"), "titles are shown:\n{shown}");
+    // Right takes the dimmed rest.
+    press(&mut app, KeyCode::Right, KeyModifiers::NONE);
+    assert_eq!(bar_text(&app), "split");
+
+    // Several suggestions: Tab takes the highlighted one, then moves on; Shift+Tab goes back.
+    press(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+    type_text(&mut app, "git ");
+    let (names, _) = suggestions(&app);
+    assert_eq!(names, ["git commit", "git push"]);
+    press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+    assert_eq!(bar_text(&app), "git commit");
+    press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+    assert_eq!(bar_text(&app), "git push");
+    press(&mut app, KeyCode::BackTab, KeyModifiers::SHIFT);
+    assert_eq!(bar_text(&app), "git commit");
+
+    // A single suggestion is taken with a space when the command takes arguments, and the
+    // arguments are shown.
+    press(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+    type_text(&mut app, "session l");
+    press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+    assert_eq!(bar_text(&app), "session load ");
+    let (_, signature) = suggestions(&app);
+    assert_eq!(
+        signature.as_deref(),
+        Some("session load <session>  Load session")
+    );
+    assert!(screen(&mut app).contains("session load <session>"));
+}
+
+#[test]
+fn the_command_bar_completes_tab_names_and_project_files() {
+    let fixture = Fixture::new();
+    let mut app = App::new_with_root(&fixture.root());
+    app.focus = Focus::Center;
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    type_text(&mut app, "tab s");
+    let (names, _) = suggestions(&app);
+    assert_eq!(names, ["sql", "settings"]);
+    press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+    assert_eq!(bar_text(&app), "tab sql");
+
+    // The files arrive from a worker thread; the list fills in when they do.
+    press(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+    type_text(&mut app, "open main.r");
+    let start = Instant::now();
+    while suggestions(&app).0.is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(10), "no files");
+        app.tick();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let (names, signature) = suggestions(&app);
+    assert_eq!(names[0], "src/main.rs", "{names:?}");
+    assert_eq!(signature.as_deref(), Some("open <path>  Open file"));
+    press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+    assert_eq!(bar_text(&app), "open src/main.rs");
 }

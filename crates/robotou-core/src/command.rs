@@ -48,6 +48,8 @@ pub struct CommandSpec {
     /// On the command line, the rest of the line after the name is one argument, exactly as
     /// typed (quotes kept), instead of quoted words. For arguments that are code, such as SQL.
     pub raw: bool,
+    /// The arguments it takes, as shown while typing it (e.g. `<path>` or `[name]`).
+    pub args: Option<String>,
 }
 
 impl CommandSpec {
@@ -59,6 +61,7 @@ impl CommandSpec {
             slash: None,
             hint: false,
             raw: false,
+            args: None,
         }
     }
 
@@ -71,6 +74,12 @@ impl CommandSpec {
     /// Takes the rest of the command line as typed: see [`CommandSpec::raw`].
     pub fn raw(mut self) -> Self {
         self.raw = true;
+        self
+    }
+
+    /// Sets the arguments shown while the command is typed: see [`CommandSpec::args`].
+    pub fn args(mut self, args: &str) -> Self {
+        self.args = Some(args.to_string());
         self
     }
 

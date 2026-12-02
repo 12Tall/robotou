@@ -174,6 +174,9 @@ pub struct App {
     pub last_editor: Option<PaneId>,
     /// The first Ctrl+Q with unsaved files was shown; a second one quits.
     pub quit_armed: bool,
+    /// Project files for completing `open` on the command line, listed the first time they are
+    /// needed and dropped when the command line closes.
+    pub cmdline_files: Option<GotoState>,
     /// Rectangles of the last render, for mouse hit testing.
     pub hitmap: HitMap,
     /// The clickable hints of the hint line, as last drawn.
@@ -258,6 +261,7 @@ impl App {
             last_save: Instant::now(),
             last_editor: None,
             quit_armed: false,
+            cmdline_files: None,
             hitmap: HitMap::new(),
             hint_targets: Vec::new(),
             drag: None,
@@ -571,6 +575,16 @@ impl App {
         if let Mode::GotoFile(state) = &mut self.mode {
             dirty |= state.poll();
         }
+        if !matches!(self.mode, Mode::CmdLine(_)) {
+            self.cmdline_files = None;
+        } else if self.cmdline_files.as_mut().is_some_and(GotoState::poll) {
+            // The files for `open` arrived: suggest them.
+            if let Mode::CmdLine(mut state) = std::mem::take(&mut self.mode) {
+                self.suggest(&mut state);
+                self.mode = Mode::CmdLine(state);
+            }
+            dirty = true;
+        }
         dirty |= self.poll_remote();
         dirty |= self.poll_lsp();
         dirty |= self.poll_debug();
@@ -648,7 +662,10 @@ impl App {
                 state.text.insert(state.cursor, c);
                 state.cursor += 1;
             }
-            state.completions.clear();
+            if let Mode::CmdLine(mut state) = std::mem::take(&mut self.mode) {
+                self.suggest(&mut state);
+                self.mode = Mode::CmdLine(state);
+            }
             return;
         }
         if !matches!(self.mode, Mode::Normal) {
@@ -1107,9 +1124,14 @@ impl App {
 
     /// Opens the go-to-file popup over the project files.
     fn open_goto(&mut self) {
+        self.mode = Mode::GotoFile(self.project_listing());
+    }
+
+    /// The project files, listed on a worker thread: of the remote workspace when one is open.
+    pub(crate) fn project_listing(&self) -> GotoState {
         if let Some(ws) = &self.remote.workspace {
             let files = ws.files();
-            self.mode = Mode::GotoFile(GotoState::loading(move || {
+            return GotoState::loading(move || {
                 let mut paths: Vec<PathBuf> = files
                     .list_files(PROJECT_FILE_CAP)
                     .unwrap_or_default()
@@ -1118,13 +1140,10 @@ impl App {
                     .collect();
                 paths.sort();
                 paths
-            }));
-            return;
+            });
         }
         let root = self.files_root();
-        self.mode = Mode::GotoFile(GotoState::loading(move || {
-            robotou_files::project_files(&root, PROJECT_FILE_CAP)
-        }));
+        GotoState::loading(move || robotou_files::project_files(&root, PROJECT_FILE_CAP))
     }
 
     /// Runs the command `id` with its arguments.
@@ -1539,7 +1558,9 @@ fn build_registry() -> CommandRegistry {
     let specs = [
         CommandSpec::new("tab.next", "Next tab").hint(),
         CommandSpec::new("tab.prev", "Previous tab").hint(),
-        CommandSpec::new("tab.goto", "Go to tab").slash("tab"),
+        CommandSpec::new("tab.goto", "Go to tab")
+            .slash("tab")
+            .args("<name>"),
         CommandSpec::new("pane.focus", "Focus pane by number"),
         CommandSpec::new("focus.left", "Focus left"),
         CommandSpec::new("focus.right", "Focus right"),
@@ -1554,18 +1575,33 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("panel.toggle_git", "Toggle git panel").slash("git"),
         CommandSpec::new("panel.toggle_terminal", "Toggle terminal panel").slash("term"),
         CommandSpec::new("panel.toggle_agent", "Toggle agent panel").slash("agent"),
-        CommandSpec::new("agent.ask", "Ask the agent").slash("ask"),
-        CommandSpec::new("agent.new_chat", "New agent chat").slash("agent new"),
-        CommandSpec::new("agent.provider", "Agent: set provider").slash("agent provider"),
-        CommandSpec::new("agent.model", "Agent: set model").slash("agent model"),
-        CommandSpec::new("agent.effort", "Agent: set effort").slash("agent effort"),
+        CommandSpec::new("agent.ask", "Ask the agent")
+            .slash("ask")
+            .args("<text>"),
+        CommandSpec::new("agent.new_chat", "New agent chat")
+            .slash("agent new")
+            .args("[provider]"),
+        CommandSpec::new("agent.provider", "Agent: set provider")
+            .slash("agent provider")
+            .args("<name>"),
+        CommandSpec::new("agent.model", "Agent: set model")
+            .slash("agent model")
+            .args("<id>"),
+        CommandSpec::new("agent.effort", "Agent: set effort")
+            .slash("agent effort")
+            .args("<low|medium|high|xhigh|max>"),
         CommandSpec::new("agent.cancel", "Agent: stop reply"),
         CommandSpec::new("agent.cycle_provider", "Agent: next provider"),
         CommandSpec::new("agent.log", "Agent: action log of this chat").slash("agent log"),
         CommandSpec::new("agent.compare", "Agent: same task on every provider")
-            .slash("agent compare"),
-        CommandSpec::new("browser.open", "Browser: open URL").slash("web go"),
-        CommandSpec::new("browser.search", "Browser: search the web").slash("web"),
+            .slash("agent compare")
+            .args("<task>"),
+        CommandSpec::new("browser.open", "Browser: open URL")
+            .slash("web go")
+            .args("<url>"),
+        CommandSpec::new("browser.search", "Browser: search the web")
+            .slash("web")
+            .args("<query>"),
         CommandSpec::new("browser.new_tab", "Browser: new page tab"),
         CommandSpec::new("browser.back", "Browser: back"),
         CommandSpec::new("browser.forward", "Browser: forward"),
@@ -1579,13 +1615,19 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("subtab.close", "Close sub-tab").slash("subtab close"),
         CommandSpec::new("pane.send_esc", "Send Esc to pane"),
         CommandSpec::new("term.new", "New terminal session").slash("term new"),
-        CommandSpec::new("term.rename", "Rename terminal session").slash("term rename"),
-        CommandSpec::new("term.run", "Run command in terminal").slash("term run"),
+        CommandSpec::new("term.rename", "Rename terminal session")
+            .slash("term rename")
+            .args("<name>"),
+        CommandSpec::new("term.run", "Run command in terminal")
+            .slash("term run")
+            .args("<command>"),
         CommandSpec::new("term.next", "Next terminal session").slash("term next"),
         CommandSpec::new("term.prev", "Previous terminal session").slash("term prev"),
         CommandSpec::new("term.close", "Close terminal session").slash("term close"),
         CommandSpec::new("term.scroll_bottom", "Terminal: scroll to bottom"),
-        CommandSpec::new("editor.open", "Open file").slash("open"),
+        CommandSpec::new("editor.open", "Open file")
+            .slash("open")
+            .args("<path>"),
         CommandSpec::new("editor.next_tab", "Editor: next tab"),
         CommandSpec::new("editor.prev_tab", "Editor: previous tab"),
         CommandSpec::new("editor.close_tab", "Editor: close tab").slash("editor close"),
@@ -1609,7 +1651,8 @@ fn build_registry() -> CommandRegistry {
             "remote.open",
             "Remote: open a host's project as the workspace",
         )
-        .slash("remote open"),
+        .slash("remote open")
+        .args("[profile id or alias]"),
         CommandSpec::new("remote.close", "Remote: back to the local project").slash("remote close"),
         CommandSpec::new(
             "remote.terminal",
@@ -1631,18 +1674,28 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("remote.diff", "Remote: compare this file with the host's")
             .slash("remote diff"),
         CommandSpec::new("remote.forward", "Remote: forward a local port to the host")
-            .slash("remote forward"),
+            .slash("remote forward")
+            .args("<port | local:remote | local:host:remote>"),
         CommandSpec::new("remote.unforward", "Remote: stop forwarding a port")
-            .slash("remote unforward"),
+            .slash("remote unforward")
+            .args("<local port>"),
         CommandSpec::new("remote.forwards", "Remote: list port forwards").slash("remote forwards"),
-        CommandSpec::new("ssh.connect", "SSH: connect to a host").slash("ssh connect"),
+        CommandSpec::new("ssh.connect", "SSH: connect to a host")
+            .slash("ssh connect")
+            .args("[alias or user@host]"),
         CommandSpec::new("ssh.disconnect", "SSH: disconnect").slash("ssh disconnect"),
         CommandSpec::new("ssh.status", "SSH: connection status").slash("ssh status"),
-        CommandSpec::new("session.save", "Save session").slash("session save"),
-        CommandSpec::new("session.load", "Load session").slash("session load"),
+        CommandSpec::new("session.save", "Save session")
+            .slash("session save")
+            .args("[session]"),
+        CommandSpec::new("session.load", "Load session")
+            .slash("session load")
+            .args("<session>"),
         CommandSpec::new("app.quit", "Quit").slash("quit"),
         CommandSpec::new("keys.show", "Show all keys").slash("keys"),
-        CommandSpec::new("git.commit", "Git commit").slash("git commit"),
+        CommandSpec::new("git.commit", "Git commit")
+            .slash("git commit")
+            .args("<message>"),
         CommandSpec::new("git.push", "Git push").slash("git push"),
         CommandSpec::new("git.refresh", "Refresh git panel"),
         CommandSpec::new("editor.hover", "Show documentation"),
@@ -1652,7 +1705,9 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("nav.back", "Navigate back"),
         CommandSpec::new("nav.forward", "Navigate forward"),
         CommandSpec::new("problems.open", "Show problems").slash("problems"),
-        CommandSpec::new("debug.start", "Debug: start a program").slash("debug"),
+        CommandSpec::new("debug.start", "Debug: start a program")
+            .slash("debug")
+            .args("<program> [args…]"),
         CommandSpec::new("debug.open", "Debug: show the debug pane").slash("debug show"),
         CommandSpec::new("debug.continue", "Debug: continue (or start again)"),
         CommandSpec::new("debug.stop", "Debug: stop").slash("debug stop"),
@@ -1666,7 +1721,9 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("lsp.status", "Language servers").slash("lsp"),
         CommandSpec::new("editor.complete", "Complete"),
         CommandSpec::new("editor.signature_help", "Signature help").slash("editor signature"),
-        CommandSpec::new("lsp.rename", "Rename symbol").slash("editor rename"),
+        CommandSpec::new("lsp.rename", "Rename symbol")
+            .slash("editor rename")
+            .args("<new name>"),
         CommandSpec::new("lsp.format", "Format document").slash("editor format"),
         CommandSpec::new("lsp.code_action", "Code actions"),
     ];

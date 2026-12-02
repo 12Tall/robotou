@@ -1916,7 +1916,10 @@ pub fn commands() -> Vec<CommandSpec> {
     ]
     .into_iter()
     .map(|(id, title, slash)| {
-        let spec = CommandSpec::new(id, title).slash(slash);
+        let mut spec = CommandSpec::new(id, title).slash(slash);
+        if let Some(args) = sql_args(id) {
+            spec = spec.args(args);
+        }
         // A filter is SQL: its quotes are part of it.
         if id == "sql.filter" {
             spec.raw()
@@ -1925,6 +1928,23 @@ pub fn commands() -> Vec<CommandSpec> {
         }
     })
     .collect()
+}
+
+/// The arguments of the SQL commands that take some, as shown while typing them.
+fn sql_args(id: &str) -> Option<&'static str> {
+    Some(match id {
+        "sql.connect" => "<path>",
+        "sql.create" => "<new-path>",
+        "sql.forget" => "[name]",
+        "sql.use" => "<number|name>",
+        "sql.go" | "sql.data" | "sql.columns" | "sql.structure" => "<table>",
+        "sql.filter" => "<expression>",
+        "sql.sort" => "[column [asc|desc]]",
+        "sql.copy" => "<csv|json|md|sql> [table]",
+        "sql.export" => "<csv|json|md|sql> <new-path>",
+        "sql.history" => "[words]",
+        _ => return None,
+    })
 }
 
 impl Pane for SqlPane {
