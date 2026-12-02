@@ -21,11 +21,13 @@ pub struct DockVisibility {
 
 impl Default for DockVisibility {
     fn default() -> Self {
+        // Files and the editor only; git, the terminal and the agent are a key or a click on
+        // the tab bar away.
         DockVisibility {
             files: true,
-            git: true,
-            terminal: true,
-            agent: true,
+            git: false,
+            terminal: false,
+            agent: false,
         }
     }
 }
@@ -336,8 +338,12 @@ mod tests {
     #[test]
     fn docks_are_per_tab() {
         let mut ws = Workspace::default_tabs();
-        ws.tabs[1].docks.terminal = false;
-        assert!(ws.tabs[0].docks.terminal);
-        assert!(!ws.tabs[1].docks.terminal);
+        assert!(
+            ws.tabs[0].docks.files && !ws.tabs[0].docks.terminal,
+            "files only at first"
+        );
+        ws.tabs[1].docks.terminal = true;
+        assert!(!ws.tabs[0].docks.terminal);
+        assert!(ws.tabs[1].docks.terminal);
     }
 }

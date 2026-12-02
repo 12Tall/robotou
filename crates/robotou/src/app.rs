@@ -511,33 +511,37 @@ impl App {
         let body = geo.body;
         let mut out = Vec::new();
         if geo.left.width >= 2 && (tab.docks.files || tab.docks.git) {
+            // The left column's right border.
             let boundary = Rect {
                 x: geo.left.right() - 1,
-                width: 2,
+                width: 1,
                 ..body
             };
             out.push((DividerId::LeftWidth, boundary, body));
         }
         if let (Some(_), Some(git)) = (geo.files, geo.git) {
+            // The git panel's header row.
             let boundary = Rect {
-                y: git.y.saturating_sub(1),
-                height: 2,
+                y: git.y,
+                height: 1,
                 ..geo.left
             };
             out.push((DividerId::LeftSplit, boundary, geo.left));
         }
         if geo.right.width >= 2 && tab.docks.agent {
+            // The centre column's right border.
             let boundary = Rect {
                 x: geo.right.x.saturating_sub(1),
-                width: 2,
+                width: 1,
                 ..body
             };
             out.push((DividerId::RightWidth, boundary, body));
         }
         if let Some(bottom) = geo.bottom {
+            // The terminal's header row.
             let boundary = Rect {
-                y: bottom.y.saturating_sub(1),
-                height: 2,
+                y: bottom.y,
+                height: 1,
                 ..geo.center
             };
             out.push((DividerId::BottomHeight, boundary, body));

@@ -4,7 +4,7 @@
 use ratatui::layout::{Constraint, Layout as RLayout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, Paragraph};
+use ratatui::widgets::{Block, Clear, Paragraph, Widget};
 use ratatui::Frame;
 use robotou_core::hitmap::contains;
 use robotou_core::{Hit, HitMap, Pane};
@@ -49,14 +49,19 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     let r = regions(area);
     let rects = app.pane_rects(area);
     let focused = app.focused_id();
-    let numbers = app.numbered_panes();
+    // Pane numbers are only shown while the Esc menu is open, where 1-9 focuses a pane.
+    let numbers = if matches!(app.mode, Mode::Menu) {
+        app.numbered_panes()
+    } else {
+        Vec::new()
+    };
 
     let mut hits = HitMap::new();
     for &(id, rect) in &rects {
         hits.push(rect, Hit::Pane(id));
         let number = numbers.iter().position(|p| *p == id).map(|i| i + 1);
         if let Some(pane) = app.panes.get_mut(&id) {
-            draw_pane(frame, rect, pane.as_mut(), number, id == focused);
+            draw_pane(frame, rect, r.body, pane.as_mut(), number, id == focused);
         }
     }
 
@@ -94,34 +99,99 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     }
 }
 
+/// Where a pane's parts go: a header row with its title and a rule, which also separates it from
+/// a pane above, a `│` on its right edge when another pane is to its right, and the rest, one
+/// column in from the left so text does not touch the line before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Chrome {
+    pub header: Rect,
+    /// The column of the right border, when there is one.
+    pub border: Option<Rect>,
+    pub inner: Rect,
+}
+
+/// The chrome of a pane at `rect` in the panes' `body`.
+pub fn chrome(rect: Rect, body: Rect) -> Chrome {
+    let has_border = rect.right() < body.right() && rect.width >= 2;
+    let width = rect.width.saturating_sub(u16::from(has_border));
+    let header = Rect::new(rect.x, rect.y, rect.width, rect.height.min(1));
+    let border = has_border.then(|| {
+        Rect::new(
+            rect.right() - 1,
+            rect.y + 1,
+            1,
+            rect.height.saturating_sub(1),
+        )
+    });
+    let pad = u16::from(width >= 2);
+    let inner = Rect::new(
+        rect.x + pad,
+        rect.y + 1,
+        width - pad,
+        rect.height.saturating_sub(1),
+    );
+    Chrome {
+        header,
+        border,
+        inner,
+    }
+}
+
 fn draw_pane(
     frame: &mut Frame,
     rect: Rect,
+    body: Rect,
     pane: &mut dyn Pane,
     number: Option<usize>,
     focused: bool,
 ) {
+    let parts = chrome(rect, body);
     let title = pane.title();
-    let header = match number {
+    let label = match number {
         Some(n) => format!(" {n} {title} "),
         None => format!(" {title} "),
     };
-    let border = if focused {
+    let line_style = if focused {
         Style::default().fg(Color::Cyan)
     } else {
         Style::default().fg(Color::DarkGray)
     };
     let title_style = if focused {
-        border.add_modifier(Modifier::BOLD)
+        Style::default()
+            .fg(Color::Black)
+            .bg(Color::Cyan)
+            .add_modifier(Modifier::BOLD)
     } else {
-        border
+        Style::default().fg(Color::Gray)
     };
-    let block = Block::bordered()
-        .border_style(border)
-        .title(Line::styled(header, title_style));
-    let inner = block.inner(rect);
-    frame.render_widget(block, rect);
-    pane.render(inner, frame.buffer_mut(), focused);
+    let buf = frame.buffer_mut();
+    if parts.header.height > 0 {
+        let used = unicode_width::UnicodeWidthStr::width(label.as_str()) as u16;
+        let mut spans = vec![Span::styled(label, title_style)];
+        let mut rule = parts.header.width.saturating_sub(used) as usize;
+        let corner = parts.border.map(|_| {
+            rule = rule.saturating_sub(1);
+            // `┤` joins the border of a pane above; `┐` starts one.
+            if rect.y > body.y {
+                "┤"
+            } else {
+                "┐"
+            }
+        });
+        spans.push(Span::styled("─".repeat(rule), line_style));
+        if let Some(corner) = corner {
+            spans.push(Span::styled(corner, line_style));
+        }
+        Paragraph::new(Line::from(spans)).render(parts.header, buf);
+    }
+    if let Some(border) = parts.border {
+        for y in border.top()..border.bottom() {
+            if let Some(cell) = buf.cell_mut((border.x, y)) {
+                cell.set_symbol("│").set_style(line_style);
+            }
+        }
+    }
+    pane.render(parts.inner, buf, focused);
 }
 
 /// Adds one label followed by a space at column `x` of row `y`. Returns the column after it.

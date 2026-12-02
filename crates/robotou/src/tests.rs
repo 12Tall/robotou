@@ -522,6 +522,7 @@ fn alt_f12_focuses_then_hides_then_shows_terminal() {
 #[test]
 fn alt_2_focuses_git() {
     let mut app = App::new_default();
+    app.ws.active_tab_mut().docks.git = true;
     press(&mut app, KeyCode::Char('2'), KeyModifiers::ALT);
     assert_eq!(app.focus, Focus::Dock(DockKind::Git));
 }
@@ -1115,6 +1116,7 @@ fn dragging_the_left_dock_edge_changes_its_width() {
 #[test]
 fn dragging_the_files_git_divider_changes_the_left_column_split() {
     let mut app = App::new_default();
+    app.ws.active_tab_mut().docks.git = true;
     draw(&mut app);
     let divider = rect_of(&app, &Hit::Divider(DividerId::LeftSplit));
     let column = app
