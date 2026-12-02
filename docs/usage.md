@@ -340,8 +340,10 @@ While a remote workspace is open:
 - `term run <command>` types the command into the remote terminal (opening it when needed), so it runs
   on the host in the project root under your login shell, with its PATH (`~/.cargo/bin` and the
   like). It is never run in a local shell: without a connection it is refused with the reason;
-- `sql connect <path>` and `sql create <path>` with a path in the workspace (relative, or under
-  its root on the host) open the database on the host: robotou fetches a copy into the cache
+- a SQLite database in the workspace opens from the files tree (Enter or a click: `.db`,
+  `.sqlite`, `.sqlite3`, `.db3` go to the SQL tab, not the editor), from the SQL tab's form (`+`
+  in its tree, or `sql new`), or with `sql connect <path>` / `sql create <path>` (relative to
+  the workspace, or under its root on the host): robotou fetches a copy into the cache
   (up to 512 MB) and opens it; after each write (with no transaction left open) the copy is
   sent back with the same conflict check as your saves. Connecting again uses the open copy;
 - new panes start in the local project;
@@ -702,8 +704,9 @@ pixels; this also works over SSH, where the environment does not say):
 | Anything else | coloured half blocks (`▀`), which work everywhere |
 
 Inside tmux, robotou turns on `allow-passthrough` for its own pane and asks the terminal around
-tmux what it is, so a VTE terminal you reach tmux from (over SSH, say) still gets octants. Sixel
-is used in tmux only when tmux knows its terminal has it (`terminal-features` with `sixel`).
+tmux what it is, over SSH too: a terminal with sixel gets its images through tmux (nothing to set
+up in tmux), and a VTE without it gets octants, with a note on entering the pixel view saying
+how to turn sixel on in GNOME Terminal for full resolution.
 
 GNOME Terminal and other VTE terminals (Linux Mint, Ubuntu, Debian) can show sixel images, but
 it is off until turned on: Preferences → your profile → Compatibility → *Enable SIXEL images*

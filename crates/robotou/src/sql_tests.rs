@@ -311,3 +311,26 @@ fn plain_text_in_the_command_bar_runs_as_sql_and_comes_back_from_the_history() {
     drop(app);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_sqlite_file_opened_from_the_files_tree_goes_to_the_sql_tab() {
+    let dir = std::env::temp_dir().join(format!("robotou-sql-open-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("shop.db");
+    robotou_sql::Database::create(&path).unwrap();
+    // A `.db` that is not SQLite stays a file for the editor.
+    let notes = dir.join("notes.db");
+    std::fs::write(&notes, "just text\n").unwrap();
+
+    let mut app = App::new_default();
+    app.open_file(path);
+    tick_until(&mut app, "never connected", |app| {
+        sql_status(app).starts_with("Connected")
+    });
+    app.open_file(notes.clone());
+    assert!(app
+        .panes
+        .values()
+        .any(|p| p.open_file_text(&notes).is_some()));
+}

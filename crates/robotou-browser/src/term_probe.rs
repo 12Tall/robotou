@@ -22,6 +22,9 @@ pub struct Probed {
     /// Inside tmux: the version of the VTE terminal (GNOME Terminal and the like) around it,
     /// from its secondary device attributes asked through tmux (8000 is VTE 0.80).
     pub outer_vte: Option<u32>,
+    /// Inside tmux: the terminal around it has sixel (its own primary device attributes, asked
+    /// through tmux, include 4): images are sent to it through tmux.
+    pub outer_sixel: bool,
 }
 
 static PROBED: OnceLock<Probed> = OnceLock::new();
@@ -44,7 +47,7 @@ const QUERY: &[u8] = b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[16t\x1b[14
 /// inside tmux its `VTE_VERSION` never arrives. No Kitty graphics query: tmux does not pass
 /// Kitty images, and takes the query for a window title.
 #[cfg_attr(not(unix), allow(dead_code))]
-const QUERY_TMUX: &[u8] = b"\x1b[16t\x1b[14t\x1b[18t\x1bPtmux;\x1b\x1b[>c\x1b\\\x1b[c";
+const QUERY_TMUX: &[u8] = b"\x1b[16t\x1b[14t\x1b[18t\x1bPtmux;\x1b\x1b[>c\x1b\x1b[c\x1b\\\x1b[c";
 
 /// How long to wait for the answers: long enough for a slow SSH link.
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -176,21 +179,29 @@ fn parse(answer: &[u8], tmux: bool) -> (Probed, bool) {
         }
         _ => None,
     });
-    // Device attributes: CSI ? n ; n ; … c
+    // Device attributes: CSI ? n ; n ; … c. Inside tmux, tmux's own answer starts 1;2 and
+    // another is the terminal around it.
     let mut done = false;
+    let mut outer_da1 = false;
     for (start, _) in text.match_indices("\x1b[?") {
         let rest = &text[start + 3..];
         let Some(end) = rest.find(|c: char| !c.is_ascii_digit() && c != ';') else {
             continue;
         };
         if rest[end..].starts_with('c') {
-            done = true;
-            found.sixel = rest[..end].split(';').any(|n| n == "4");
+            let params = &rest[..end];
+            let sixel = params.split(';').any(|n| n == "4");
+            if tmux && !params.starts_with("1;2") {
+                outer_da1 = true;
+                found.outer_sixel = sixel;
+            } else {
+                done = true;
+                found.sixel = sixel;
+            }
         }
     }
     // Secondary device attributes: CSI > kind ; version ; n c. VTE's kind is 65; tmux (84)
-    // answers too, for itself, so only another kind is the terminal around it.
-    let mut outer = false;
+    // answers too, for itself.
     for (start, _) in text.match_indices("\x1b[>") {
         let rest = &text[start + 3..];
         let Some(end) = rest.find(|c: char| !c.is_ascii_digit() && c != ';') else {
@@ -198,17 +209,13 @@ fn parse(answer: &[u8], tmux: bool) -> (Probed, bool) {
         };
         if rest[end..].starts_with('c') {
             let mut numbers = rest[..end].split(';');
-            match numbers.next() {
-                Some("84") => {}
-                Some("65") => {
-                    outer = true;
-                    found.outer_vte = numbers.next().and_then(|v| v.parse().ok());
-                }
-                _ => outer = true,
+            if numbers.next() == Some("65") {
+                found.outer_vte = numbers.next().and_then(|v| v.parse().ok());
             }
         }
     }
-    (found, done && (!tmux || outer))
+    // The terminal around tmux answers in order: its primary attributes come last.
+    (found, done && (!tmux || outer_da1))
 }
 
 /// The (width, height) in a window report `CSI kind ; height ; width t`, when both are above 0.
@@ -240,7 +247,8 @@ mod tests {
                     kitty: true,
                     sixel: false,
                     cell: Some((10, 20)),
-                    outer_vte: None
+                    outer_vte: None,
+                    outer_sixel: false
                 },
                 true
             )
@@ -279,9 +287,9 @@ mod tests {
         // tmux answers at once; the VTE around it answers later, over the link.
         let tmux_only = b"\x1b[?1;2;4c\x1b[>84;0;0c";
         assert!(!parse(tmux_only, true).1, "waits for the outer terminal");
-        let both = b"\x1b[?1;2;4c\x1b[>65;8000;1c";
+        let vte = b"\x1b[?1;2;4c\x1b[>84;0;0c\x1b[>65;8000;1c\x1b[?65;1;9c";
         assert_eq!(
-            parse(both, true),
+            parse(vte, true),
             (
                 Probed {
                     sixel: true,
@@ -291,9 +299,11 @@ mod tests {
                 true
             )
         );
-        // Another terminal around tmux: heard, and not a VTE.
-        let kitty = b"\x1b[?1;2;4c\x1b[>1;4000;29c";
-        assert_eq!(parse(kitty, true).0.outer_vte, None);
-        assert!(parse(kitty, true).1);
+        // The same VTE with sixel turned on in its profile.
+        let vte_sixel = b"\x1b[?1;2;4c\x1b[>65;8000;1c\x1b[?65;1;4;9c";
+        let found = parse(vte_sixel, true);
+        assert!(found.1 && found.0.outer_sixel, "{found:?}");
+        // Outside tmux, a terminal's attributes are its own.
+        assert!(!parse(b"\x1b[?65;1;9c", false).0.outer_sixel);
     }
 }

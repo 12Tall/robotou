@@ -845,6 +845,13 @@ impl App {
         } else {
             self.files_root().join(path)
         };
+        if is_sqlite(&path) {
+            let arg = path.to_string_lossy().into_owned();
+            if let Err(err) = self.execute("sql.connect", vec![arg]) {
+                self.notify(format!("{err:#}"));
+            }
+            return;
+        }
         if self.fetch_remote_file(&path) {
             return;
         }
@@ -1034,6 +1041,8 @@ impl App {
                 .split(target, SplitDir::Right, new_id);
             self.panes
                 .insert(new_id, make_pane(&PaneKind::Sql, &Value::Null));
+            let remote = self.remote.workspace.is_some();
+            self.tell_sql_panes(remote);
             new_id
         };
         self.focus_pane(pane_id);
@@ -1860,4 +1869,22 @@ fn build_registry() -> CommandRegistry {
         r.register(spec);
     }
     r
+}
+
+/// Whether `path` is a SQLite database, opened in the SQL tab rather than the editor: by its
+/// first bytes when it is here, else (a remote file not fetched yet) by its extension.
+fn is_sqlite(path: &std::path::Path) -> bool {
+    use std::io::Read;
+    let named = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        ["db", "sqlite", "sqlite3", "db3"]
+            .iter()
+            .any(|x| e.eq_ignore_ascii_case(x))
+    });
+    let mut head = [0u8; 16];
+    match std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut head)) {
+        Ok(()) => &head == b"SQLite format 3\0",
+        // Not here (a remote file), or shorter than the header: by its name, if it is here
+        // only when it does not exist.
+        Err(_) => named && !path.is_file(),
+    }
 }

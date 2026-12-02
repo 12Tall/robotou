@@ -2844,3 +2844,46 @@ fn the_ports_popup_lists_the_hosts_ports_and_forwards_and_stops_them() {
     assert!(app.remote.forwards.is_empty());
     drop(held);
 }
+
+#[test]
+fn a_database_on_the_host_opens_from_the_files_tree_and_from_the_sql_form() {
+    let host = new_host("sql-open");
+    make_database(&host.root.join("shop.db"));
+    make_database(&host.root.join("other.sqlite"));
+    let mut app = remote_workspace_app(&scratch("local-sqlo"), &scratch("cache-sqlo"));
+
+    // Opened from the files tree (or go to file): to the SQL tab, not the editor.
+    let copy = app.files_root().join("shop.db");
+    app.open_file(copy.clone());
+    wait_until(&mut app, "the tree's database never opened", |app| {
+        sql_status(app).starts_with("Connected")
+    });
+    assert!(copy.is_file());
+    assert!(
+        !app.panes
+            .values()
+            .any(|p| p.open_file_text(&copy).is_some()),
+        "not in the editor"
+    );
+
+    // The SQL tab's form, with the path as seen on the host's workspace.
+    app.execute("sql.new_connection", Vec::new()).unwrap();
+    app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    for c in "other.sqlite".chars() {
+        app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    wait_until(
+        &mut app,
+        "the form's database never came from the host",
+        |app| {
+            app.files_root().join("other.sqlite").is_file()
+                && sql_status(app).starts_with("Connected")
+        },
+    );
+    assert!(host
+        .fetches
+        .lock()
+        .unwrap()
+        .contains(&"other.sqlite".to_string()));
+}
