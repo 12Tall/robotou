@@ -31,4 +31,4 @@ expression: screen(&mut app)
 "                           │                                                                        "
 "                           │                                                                        "
 " code · editor     split  Split down                                                                "
-" COMMAND  editor: split            Enter run · Tab complete · / shortcuts · ↑↓ history · Esc cancel "
+" COMMAND  editor: split     Enter run · Tab complete · / shortcuts · ↑↓ choose/history · Esc cancel "

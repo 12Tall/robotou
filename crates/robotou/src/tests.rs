@@ -1554,6 +1554,48 @@ fn a_message_too_long_for_the_status_line_shows_in_full_above_it() {
 }
 
 #[test]
+fn arrows_choose_a_suggestion_and_enter_takes_it() {
+    let mut app = App::new_default();
+    let state = |app: &App| match &app.mode {
+        Mode::CmdLine(st) => (st.text(), st.selected, st.suggestions.clone()),
+        other => panic!("no command line: {other:?}"),
+    };
+    // An earlier line, so Up could browse the history.
+    app.execute("cmdline.open", Vec::new()).unwrap();
+    type_text(&mut app, "nosuch earlier");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+
+    app.execute("cmdline.open", Vec::new()).unwrap();
+    type_text(&mut app, "sess");
+    let (_, selected, suggestions) = state(&app);
+    assert!(suggestions.len() >= 2, "{suggestions:?}");
+    assert_eq!(selected, 0);
+    // Down moves the highlight; the line stays as typed. Up from the first wraps to the last.
+    press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    assert_eq!(state(&app).0, "sess");
+    assert_eq!(state(&app).1, 1);
+    press(&mut app, KeyCode::Up, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Up, KeyModifiers::NONE);
+    assert_eq!(state(&app).1, suggestions.len() - 1, "wraps around");
+    press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    // Enter takes the chosen one instead of running the line.
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    let (text, _, _) = state(&app);
+    assert!(
+        text.trim_end() == suggestions[1].line,
+        "{text:?} is not {:?}",
+        suggestions[1].line
+    );
+
+    // With nothing suggested, Up still browses the history.
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    app.execute("cmdline.open", Vec::new()).unwrap();
+    press(&mut app, KeyCode::Up, KeyModifiers::NONE);
+    assert_eq!(state(&app).0, "nosuch earlier");
+}
+
+#[test]
 fn the_command_bar_offers_the_tab_s_commands_first_and_keeps_a_history_per_tab() {
     let mut app = App::new_default();
     let open = |app: &mut App| {
