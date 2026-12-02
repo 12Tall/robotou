@@ -97,6 +97,10 @@ the mouse (vim, htop, tmux with `mouse on`), the drag goes to the program; hold 
 instead. Ctrl+Shift+C copies the selection and Ctrl+Shift+V pastes the clipboard; the program sees
 neither. Pasting with your terminal's own paste also works, and the shortcut menu has `y` copy
 selection and `p` paste.
+
+A terminal sub-tab closes when its shell ends (`exit`, Ctrl+D), or with Alt+W. Closing the last one
+hides the terminal panel; showing it again starts a fresh shell.
+
 Sessions restore workspace state, not running shell processes or network connections.
 
 ## Configuration files
@@ -261,6 +265,9 @@ status line shows `forwards up/total`.
 While a remote workspace is open:
 
 - sessions keep the local project, so the next start opens it as before;
+- the terminal panel is on the host: showing it (Alt+F12) opens a terminal there, and Alt+T or
+  `term new [name]` opens another (`<profile> (remote) 2`, … each its own tmux session). Local
+  sessions restored from the last run stay until closed; no new local shell starts;
 - `remote terminal` opens a sub-tab `<profile> (remote)` in the terminal panel. With tmux on the
   host it is the tmux session `robotou-<profile>`: what runs in it keeps running if the connection
   drops, the sub-tab shows `(reconnecting in Ns)` and reattaches by itself (1 s, doubling to 30 s),
@@ -277,7 +284,7 @@ While a remote workspace is open:
 - `term run <command>` types the command into the remote terminal (opening it when needed), so it runs
   on the host in the project root under your login shell, with its PATH (`~/.cargo/bin` and the
   like). It is never run in a local shell: without a connection it is refused with the reason;
-- other terminal sessions and new panes start in the local project;
+- new panes start in the local project;
 - the agent works on the host: `read_file` copies the host's file into the cache (as opening it
   does); `write_file` and `edit_file` write that copy and save it to the host with the same
   conflict check as your saves, and the agent is told whether the host has it; `list_dir`,

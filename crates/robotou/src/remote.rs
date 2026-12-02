@@ -50,8 +50,8 @@ pub struct RemoteWorkspace {
     pub destination: String,
     /// The profile id, or the destination: names the cache and the tmux session.
     pub key: String,
-    /// The terminal sub-tab opened by `remote terminal`, if any.
-    pub terminal: Option<String>,
+    /// The terminal sub-tabs opened on the host, the first by `remote terminal`.
+    pub terminals: Vec<String>,
     /// The root on the host.
     pub root: String,
     files: Arc<dyn RemoteFiles>,
@@ -211,17 +211,27 @@ impl Default for RemoteState {
     }
 }
 
-/// The terminal pane command that opens `ws`'s remote terminal, and its arguments
+/// The terminal pane command that opens one of `ws`'s remote terminals, and its arguments
 /// (`[sub-tab name, program, args…]`): tmux's `new-session -A` when the host has tmux, so the
-/// same command reattaches; a login shell otherwise.
+/// same command reattaches; a login shell otherwise. `extra` names any but the first terminal
+/// (`2`, `3`, or a name of the user's): its sub-tab and its own tmux session.
 fn terminal_command(
     ws: &RemoteWorkspace,
     caps: &robotou_remote::Capabilities,
     ssh: &robotou_remote::OpenSsh,
+    extra: Option<&str>,
 ) -> (&'static str, Vec<String>) {
     use robotou_remote::quote::{sh_command, sh_quote};
-    let name = format!("{} (remote)", ws.key);
-    let tmux_session = format!("robotou-{}", safe_name(&ws.key));
+    let (name, tmux_session) = match extra {
+        None => (
+            format!("{} (remote)", ws.key),
+            format!("robotou-{}", safe_name(&ws.key)),
+        ),
+        Some(extra) => (
+            format!("{} (remote) {extra}", ws.key),
+            format!("robotou-{}-{}", safe_name(&ws.key), safe_name(extra)),
+        ),
+    };
     let (command, remote_command) = match &caps.tmux {
         Some(_) => (
             "term.open_relaunch",
@@ -471,7 +481,7 @@ impl App {
         let previous = match self.remote.workspace.take() {
             // Switching between remote workspaces keeps the local panes put aside first.
             Some(ws) => {
-                self.close_remote_terminal(ws.terminal.clone());
+                self.close_remote_terminals(&ws.terminals);
                 ws.local_panes
             }
             None => [self.docks.files, self.docks.git]
@@ -488,10 +498,12 @@ impl App {
         );
         let (copies, problem) = Copies::load(&cache_root);
         let kept = copies.not_on_host();
+        // New terminals are on the host from now on.
+        self.run_on_terminal("term.remote_mode", &["on".into()]);
         self.remote.workspace = Some(RemoteWorkspace {
             destination: destination.to_string(),
             key: key.to_string(),
-            terminal: None,
+            terminals: Vec::new(),
             root: root.to_string(),
             files,
             local_panes: previous,
@@ -515,6 +527,13 @@ impl App {
             .unwrap_or_default();
         for rule in approved {
             self.remote_forward(&rule);
+        }
+        // A terminal panel on screen follows the workspace to the host at once; a hidden one
+        // does when it is shown.
+        if crate::app::DockKind::Terminal.visible(self.ws.active_tab()) {
+            if let Err(why) = self.open_remote_terminal_named(None, false) {
+                self.notify(why);
+            }
         }
         // Saves that did not reach the host last time go now (still checked for conflicts).
         if self
@@ -541,6 +560,53 @@ impl App {
     /// Opens the remote terminal, or switches to it when it is open, and shows the terminal
     /// panel. Returns its sub-tab name, or why there is none.
     pub(crate) fn open_remote_terminal(&mut self) -> Result<String, String> {
+        self.open_remote_terminal_named(None, true)
+    }
+
+    /// `remote.terminal_new [name]`, which the terminal panel asks for in a remote workspace
+    /// (Alt+T, `term new`, or shown with no terminal): the first terminal on the host when it is
+    /// not open, else another one, called `name` or numbered.
+    pub(crate) fn remote_terminal_new(&mut self, name: Option<&str>) {
+        let Some(ws) = self.remote.workspace.as_ref() else {
+            return self.notify("no remote workspace is open");
+        };
+        let first = format!("{} (remote)", ws.key);
+        let extra = match name {
+            Some(name) if !name.trim().is_empty() => Some(name.trim().to_string()),
+            _ if !self.terminal_has(&first) => None,
+            _ => (2..)
+                .map(|n| n.to_string())
+                .find(|n| !self.terminal_has(&format!("{first} {n}"))),
+        };
+        let focus = self.focus == crate::app::Focus::Dock(crate::app::DockKind::Terminal);
+        if let Err(why) = self.open_remote_terminal_named(extra.as_deref(), focus) {
+            self.notify(why);
+        }
+    }
+
+    /// Whether the terminal panel has a session called `name`.
+    fn terminal_has(&self, name: &str) -> bool {
+        self.panes
+            .get(&self.docks.terminal)
+            .is_some_and(|pane| pane.recent_output_in(name, 0).is_some())
+    }
+
+    /// Runs a command on the terminal panel.
+    fn run_on_terminal(&mut self, command: &str, args: &[String]) {
+        let mut ctx = robotou_core::Ctx::new();
+        if let Some(pane) = self.panes.get_mut(&self.docks.terminal) {
+            pane.run_command(command, args, &mut ctx);
+        }
+        self.process_requests(ctx.take_requests());
+    }
+
+    /// Opens a terminal on the host (see [`terminal_command`] for `extra`), or switches to it
+    /// when it is open; with `focus`, shows and focuses the terminal panel.
+    fn open_remote_terminal_named(
+        &mut self,
+        extra: Option<&str>,
+        focus: bool,
+    ) -> Result<String, String> {
         let Some(ws) = self.remote.workspace.as_ref() else {
             return Err("open a remote workspace first: remote open".into());
         };
@@ -548,17 +614,15 @@ impl App {
             Some(ConnectionState::Connected(caps)) => caps.clone(),
             _ => return Err("not connected to the host; ssh status says why".into()),
         };
-        let (command, args) = terminal_command(ws, &caps, &self.remote.ssh);
+        let (command, args) = terminal_command(ws, &caps, &self.remote.ssh, extra);
         let name = args[0].clone();
-        let mut ctx = robotou_core::Ctx::new();
-        if let Some(pane) = self.panes.get_mut(&self.docks.terminal) {
-            pane.run_command(command, &args, &mut ctx);
-        }
-        self.process_requests(ctx.take_requests());
+        self.run_on_terminal(command, &args);
         if let Some(ws) = self.remote.workspace.as_mut() {
-            ws.terminal = Some(name.clone());
+            if !ws.terminals.contains(&name) {
+                ws.terminals.push(name.clone());
+            }
         }
-        if self.focus != crate::app::Focus::Dock(crate::app::DockKind::Terminal) {
+        if focus && self.focus != crate::app::Focus::Dock(crate::app::DockKind::Terminal) {
             self.toggle_dock(crate::app::DockKind::Terminal);
         }
         if caps.tmux.is_none() {
@@ -587,16 +651,13 @@ impl App {
         }
     }
 
-    /// Closes the remote terminal sub-tab of `ws`, if it has one. tmux keeps the session on the
-    /// host, so `remote terminal` reattaches to it later.
-    fn close_remote_terminal(&mut self, terminal: Option<String>) {
-        if let Some(name) = terminal {
-            let mut ctx = robotou_core::Ctx::new();
-            if let Some(pane) = self.panes.get_mut(&self.docks.terminal) {
-                pane.run_command("term.close_named", &[name], &mut ctx);
-            }
-            self.process_requests(ctx.take_requests());
+    /// Closes a workspace's terminal sub-tabs on the host, and makes new terminals local again.
+    /// tmux keeps the sessions on the host, so `remote terminal` reattaches to them later.
+    fn close_remote_terminals(&mut self, terminals: &[String]) {
+        for name in terminals {
+            self.run_on_terminal("term.close_named", std::slice::from_ref(name));
         }
+        self.run_on_terminal("term.remote_mode", &["off".into()]);
     }
 
     /// `remote forward <rule>`: forwards a local port (on 127.0.0.1 only) to the connected host,
@@ -678,7 +739,7 @@ impl App {
     pub(crate) fn remote_close(&mut self) {
         match self.remote.workspace.take() {
             Some(ws) => {
-                self.close_remote_terminal(ws.terminal.clone());
+                self.close_remote_terminals(&ws.terminals);
                 self.lsp.clear_remote();
                 self.stop_host_debugging();
                 self.stop_forwards();
@@ -804,7 +865,7 @@ mod tests {
         RemoteWorkspace {
             destination: "deb@dev".into(),
             key: key.into(),
-            terminal: None,
+            terminals: Vec::new(),
             root: root.into(),
             files: Arc::new(NoFiles),
             local_panes: Vec::new(),
@@ -819,7 +880,8 @@ mod tests {
             tmux: Some("tmux 3.5a".into()),
             ..Default::default()
         };
-        let (command, args) = terminal_command(&ws, &caps, &robotou_remote::OpenSsh::default());
+        let (command, args) =
+            terminal_command(&ws, &caps, &robotou_remote::OpenSsh::default(), None);
         assert_eq!(command, "term.open_relaunch");
         assert_eq!(args[0], "dev (remote)");
         assert_eq!(args[1], "ssh");
@@ -838,7 +900,8 @@ mod tests {
     fn without_tmux_the_remote_terminal_is_a_login_shell_that_is_not_relaunched() {
         let ws = workspace("deb@dev", "/srv/app");
         let caps = robotou_remote::Capabilities::default();
-        let (command, args) = terminal_command(&ws, &caps, &robotou_remote::OpenSsh::default());
+        let (command, args) =
+            terminal_command(&ws, &caps, &robotou_remote::OpenSsh::default(), None);
         assert_eq!(
             command, "term.open_command",
             "a new shell would not be the same session"

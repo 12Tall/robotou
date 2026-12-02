@@ -256,20 +256,49 @@ fn empty_arguments_are_refused_with_a_message() {
 }
 
 #[test]
-fn closing_sub_tabs_and_the_last_one_starts_a_fresh_one() {
+fn closing_the_last_sub_tab_hides_the_panel() {
     let mut pane = detached();
     let mut ctx = Ctx::new();
     pane.handle_event(&PaneEvent::NewSubTab, &mut ctx);
     pane.handle_event(&PaneEvent::NewSubTab, &mut ctx);
     pane.handle_event(&PaneEvent::CloseSubTab, &mut ctx);
     assert_eq!(names(&pane), ["shell 1"]);
+    assert!(pane.tick_ctx(&mut ctx) || ctx.is_empty());
+    assert!(ctx.is_empty(), "a session is left: the panel stays");
     pane.handle_event(&PaneEvent::CloseSubTab, &mut ctx);
+    assert!(names(&pane).is_empty(), "no fresh shell takes its place");
+    pane.tick_ctx(&mut ctx);
     assert_eq!(
-        names(&pane),
-        ["shell 1"],
-        "closing the last starts a fresh one"
+        ctx.take_requests(),
+        vec![robotou_core::Request::Run {
+            command: "panel.hide_terminal".into(),
+            args: Vec::new()
+        }]
     );
-    assert!(ctx.is_empty());
+    pane.tick_ctx(&mut ctx);
+    assert!(ctx.is_empty(), "asked once");
+}
+
+#[test]
+fn in_a_remote_workspace_new_sessions_are_asked_of_the_app() {
+    let mut pane = detached();
+    let mut ctx = Ctx::new();
+    pane.run_command("term.remote_mode", &["on".into()], &mut ctx);
+    pane.handle_event(&PaneEvent::NewSubTab, &mut ctx);
+    pane.run_command("term.new", &["build".into()], &mut ctx);
+    assert!(names(&pane).is_empty(), "no local shell starts");
+    pane.tick_ctx(&mut ctx);
+    assert_eq!(
+        ctx.take_requests(),
+        vec![robotou_core::Request::Run {
+            command: "remote.terminal_new".into(),
+            args: vec!["build".into()]
+        }],
+        "the newest request wins"
+    );
+    pane.run_command("term.remote_mode", &["off".into()], &mut ctx);
+    pane.handle_event(&PaneEvent::NewSubTab, &mut ctx);
+    assert_eq!(names(&pane), ["shell 1"], "local again");
 }
 
 #[test]
@@ -602,15 +631,12 @@ fn a_session_that_ends_by_itself_is_not_started_again() {
         Duration::from_millis(50),
     )
     .unwrap();
-    tick_until(&mut pane, "never said it ended", |p| {
-        p.recent_output(5)
-            .unwrap_or_default()
-            .contains("the session ended")
-    });
+    let gone = |p: &mut TerminalPane| p.session_names().iter().all(|n| n != "dev (remote)");
+    tick_until(&mut pane, "never ended", gone);
     std::thread::sleep(Duration::from_millis(300));
     pane.tick();
     assert_eq!(launch_count(&count), 1);
-    assert!(pane.tab_labels()[pane.active].0.contains("(ended)"));
+    assert!(gone(&mut pane), "its sub-tab went with it");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
