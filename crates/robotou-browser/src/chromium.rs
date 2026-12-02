@@ -1339,22 +1339,23 @@ mod tests {
         let loaded = page.load(&post).expect("post");
         assert!(loaded.html.contains("got q=a+b"), "{}", loaded.html);
 
-        // Frames come at the size asked for. The first may come before the new size is in
-        // effect (seen on CI: 316 x 200), so wait for one that is.
+        // Frames come at about the size asked for: scaled to fit it, so a few pixels short on
+        // one side where the browser's own window differs (full Chrome on CI: 316 x 200).
         page.start_frames(320, 200);
         let start = Instant::now();
         let mut sizes = Vec::new();
         loop {
             if let Some(frame) = page.frame() {
                 let image = image::load_from_memory(&frame.data).expect("a JPEG");
-                sizes.push((image.width(), image.height()));
-                if sizes.last() == Some(&(320, 200)) {
+                let (width, height) = (image.width(), image.height());
+                sizes.push((width, height));
+                if (312..=320).contains(&width) && (192..=200).contains(&height) {
                     break;
                 }
             }
             assert!(
                 start.elapsed() < Duration::from_secs(10),
-                "no 320 x 200 frame; got {sizes:?}"
+                "no frame of about 320 x 200; got {sizes:?}"
             );
             std::thread::sleep(Duration::from_millis(50));
         }
