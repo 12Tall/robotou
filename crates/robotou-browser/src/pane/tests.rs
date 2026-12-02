@@ -713,7 +713,9 @@ fn chromium_text_view_runs_scripts_and_the_pixel_view_takes_keys() {
     let mut pane = BrowserPane::new();
     pane.configure("[browser]\nengine = \"chromium\"\n")
         .unwrap();
-    open(&mut pane, &format!("{base}/one"));
+    // Chromium's first start can take a while on a busy machine: not `open`, which allows 5 s.
+    let mut ctx = Ctx::new();
+    assert!(pane.run_command("browser.open", &[format!("{base}/one")], &mut ctx));
     settle_long(&mut pane);
     assert!(
         screen(&mut pane).contains("made by script"),

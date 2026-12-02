@@ -391,6 +391,8 @@ impl Browser {
         let (found_tx, found_rx) = mpsc::channel();
         std::thread::spawn(move || {
             let mut found_tx = Some(found_tx);
+            // Its error lines (a crash dump follows them), else its last lines.
+            let mut errors = Vec::new();
             let mut tail = Vec::new();
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
                 if let Some(url) = line.strip_prefix("DevTools listening on ") {
@@ -398,21 +400,33 @@ impl Browser {
                         let _ = tx.send(Ok(url.trim().to_string()));
                     }
                 } else if found_tx.is_some() {
+                    if (line.contains("FATAL") || line.contains("ERROR")) && errors.len() < 3 {
+                        errors.push(line.trim().to_string());
+                    }
                     tail.push(line);
                     if tail.len() > 5 {
                         tail.remove(0);
                     }
                 }
             }
-            // It ended before saying where it listens: pass on its last words.
+            // It ended before saying where it listens: pass on why.
             if let Some(tx) = found_tx {
-                let _ = tx.send(Err(tail.join("\n")));
+                let said = if errors.is_empty() { tail } else { errors };
+                let _ = tx.send(Err(said.join("\n")));
             }
         });
         let ws_url = match found_rx.recv_timeout(Duration::from_secs(20)) {
             Ok(Ok(url)) => url,
             Ok(Err(said)) => {
                 let _ = child.kill();
+                let _ = child.wait();
+                if said.to_lowercase().contains("sandbox") {
+                    bail!(
+                        "it exited: its sandbox is not available on this system ({said}); \
+                         set ROBOTOU_CHROMIUM_NO_SANDBOX=1 to run it without one (less safe), \
+                         or [browser] engine = \"text\""
+                    );
+                }
                 bail!("it exited: {said}");
             }
             Err(_) => {
@@ -818,12 +832,12 @@ impl Page {
                 self.eval(&script)?;
             }
         }
-        let loaded = self.browser.wait_event(mark, LOAD_TIMEOUT, |e| {
-            self.is_mine(e) && e["method"] == "Page.loadEventFired"
-        });
-        if loaded.is_none() {
+        if !self.wait_loaded(mark) {
             // Some pages never finish loading (a stream, a hung script): read what is there.
-            log_note(&format!("{}: no load event, reading it anyway", req.url));
+            log_note(&format!(
+                "{}: not loaded in time, reading it anyway",
+                req.url
+            ));
         }
         let document = self
             .browser
@@ -865,6 +879,42 @@ impl Page {
             mime,
             html,
         })
+    }
+
+    /// Waits for the navigation started after `mark` to load: its load event, or, should that
+    /// be missed, a document that is complete at an address other than `about:blank`. False
+    /// after [`LOAD_TIMEOUT`].
+    fn wait_loaded(&self, mark: u64) -> bool {
+        let deadline = Instant::now() + LOAD_TIMEOUT;
+        while Instant::now() < deadline {
+            let event = self
+                .browser
+                .wait_event(mark, Duration::from_millis(250), |e| {
+                    self.is_mine(e) && e["method"] == "Page.loadEventFired"
+                });
+            if event.is_some() {
+                return true;
+            }
+            let state = self
+                .eval("document.readyState + ' ' + location.href")
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_default();
+            if state.starts_with("complete ") && !state.ends_with(" about:blank") {
+                // A complete document from before the navigation would still be the old page:
+                // only trust it once the navigation was seen to commit.
+                let committed = !self
+                    .browser
+                    .events_since(mark, |e| {
+                        self.is_mine(e) && e["method"] == "Page.frameNavigated"
+                    })
+                    .is_empty();
+                if committed {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Waits until the page stops changing (its HTML length the same 300 ms apart), for at most

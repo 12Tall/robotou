@@ -610,7 +610,10 @@ one Playwright downloaded (`npx playwright install chromium`); `[browser] chromi
 instead. `engine = "chromium"` makes a missing Chromium an error instead of falling back to text.
 Chromium keeps its cookies and logins in robotou's cache folder (a profile of its own; a second
 robotou running at the same time gets a profile for that run only). It stops with robotou, also
-when the terminal is closed or robotou is killed.
+when the terminal is closed or robotou is killed. Where Chromium's sandbox is not available (some
+containers, and Ubuntu 24.04 for Chromium builds without an AppArmor profile, such as
+Playwright's), it does not start, and the error says so; `ROBOTOU_CHROMIUM_NO_SANDBOX=1` runs it
+without the sandbox, which is less safe on untrusted pages.
 
 **Pixel view** — Alt+P (or `p`, or `web pixels`) shows the page as Chromium draws it, and Alt+P
 again goes back to the text view at the page it ended on. In the pixel view, clicks, the wheel,
