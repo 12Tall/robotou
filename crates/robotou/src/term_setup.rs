@@ -89,6 +89,7 @@ pub fn install_panic_hook() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         restore();
+        robotou_browser::chromium::shutdown();
         tracing::error!("panic: {info}");
         previous(info);
     }));

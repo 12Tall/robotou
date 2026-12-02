@@ -18,6 +18,10 @@ pub(super) const ADDRESS_TEXT_COLUMN: u16 = 7;
 const WHEEL_LINES: isize = 3;
 
 pub(super) fn handle(p: &mut BrowserPane, ev: MouseEvent, ctx: &mut Ctx) -> Handled {
+    if let (Some(view), 2..) = (p.pixels.as_ref(), ev.row) {
+        view.mouse(ev, ev.column, ev.row - 2);
+        return Handled::Yes;
+    }
     match ev.row {
         0 => strip_mouse(p, ev),
         1 => address_mouse(p, ev, ctx),

@@ -163,6 +163,9 @@ base_url = "http://localhost:11434/v1"
 
 [browser]
 search_url = "https://www.bing.com/search?q={}"  # the default
+engine = "auto"       # auto (Chromium when found) | chromium | text
+# chromium = "/usr/bin/chromium"   # instead of looking for one
+graphics = "auto"     # pixel view: auto | kitty | sixel | iterm2 | halfblocks
 
 [lsp.rust]
 command = ["rust-analyzer"]
@@ -595,5 +598,42 @@ through Bing's and DuckDuckGo's redirects are followed to their target directly,
 redirects need JavaScript. DuckDuckGo's HTML endpoint now answers text browsers with a picture
 challenge instead of results, which is why it is no longer the default.
 
-The browser does not execute JavaScript. Cookies are in-memory only, and Agent web tools do not
-share browser cookies. Restored POST history entries are fetched using GET, without saved form data.
+### Chromium: JavaScript and the pixel view
+
+When a Chromium is found, pages load in it, headless: their JavaScript runs, and the text view
+shows the page as the scripts left it, with links, forms, find and `@page` working as before.
+What is not a web page (a PDF, an image, plain text) is still fetched directly. Without Chromium,
+or with `[browser] engine = "text"`, the built-in engine loads pages and no JavaScript runs.
+
+robotou looks for Chrome, Chromium or Edge on `PATH` and in their usual install places, then for
+one Playwright downloaded (`npx playwright install chromium`); `[browser] chromium` names one
+instead. `engine = "chromium"` makes a missing Chromium an error instead of falling back to text.
+Chromium keeps its cookies and logins in robotou's cache folder (a profile of its own; a second
+robotou running at the same time gets a profile for that run only). It stops with robotou, also
+when the terminal is closed or robotou is killed. Where Chromium's sandbox is not available (some
+containers, and Ubuntu 24.04 for Chromium builds without an AppArmor profile, such as
+Playwright's), it does not start, and the error says so; `ROBOTOU_CHROMIUM_NO_SANDBOX=1` runs it
+without the sandbox, which is less safe on untrusted pages.
+
+**Pixel view** — Alt+P (or `p`, or `web pixels`) shows the page as Chromium draws it, and Alt+P
+again goes back to the text view at the page it ended on. In the pixel view, clicks, the wheel,
+typing, Enter, Tab, the arrows and Esc go to the page; Ctrl+L still opens the address bar, and
+the address shows where the page is as it follows links. Pages are laid out at least 1024 pixels
+wide, as on a desktop, and scaled to the pane.
+
+How the image is drawn depends on the terminal, worked out from its environment (the terminal is
+never queried):
+
+| Terminal | Drawn with |
+| --- | --- |
+| Kitty, Ghostty, WezTerm | Kitty graphics |
+| iTerm2 | iTerm2 images |
+| Windows Terminal, foot, Konsole, mlterm, contour | sixel |
+| Anything else, and inside tmux | coloured half blocks (`▀`), which work everywhere |
+
+When the guess is wrong for your terminal, set `[browser] graphics`. The status line names the
+method in use.
+
+Without Chromium the browser does not execute JavaScript, and its cookies are in-memory only.
+Agent web tools do not share browser cookies. Restored POST history entries are fetched using
+GET, without saved form data.

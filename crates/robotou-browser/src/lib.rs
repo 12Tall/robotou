@@ -4,6 +4,7 @@
 
 pub mod about;
 pub mod address;
+pub mod chromium;
 pub mod cookies;
 pub mod fetch;
 pub mod layout;

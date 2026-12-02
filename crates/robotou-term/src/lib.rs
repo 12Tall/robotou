@@ -815,6 +815,10 @@ impl Pane for TerminalPane {
         changed
     }
 
+    fn esc_hint(&self) -> String {
+        "goes to the program".into()
+    }
+
     fn wants_esc(&self) -> bool {
         self.alternate_screen()
     }

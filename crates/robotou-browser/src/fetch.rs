@@ -80,6 +80,8 @@ struct RawResponse {
 pub struct Fetcher {
     agent: ureq::Agent,
     cookies: CookieJar,
+    /// Pages go through Chromium when it is in use: see [`crate::chromium`].
+    chromium: crate::chromium::Link,
 }
 
 impl Default for Fetcher {
@@ -96,7 +98,10 @@ impl Fetcher {
         if let Some(agent) = TEST_AGENT.get() {
             return Self::with_agent(agent.clone());
         }
-        Self::with_agent(default_agent())
+        Self {
+            chromium: crate::chromium::Link::default(),
+            ..Self::with_agent(default_agent())
+        }
     }
 
     /// A fetcher with a caller-built agent. Tests use this to bypass proxies for 127.0.0.1.
@@ -104,7 +109,13 @@ impl Fetcher {
         Self {
             agent,
             cookies: CookieJar::new(),
+            chromium: crate::chromium::Link::text_only(),
         }
+    }
+
+    /// The engine settings and Chromium tab this fetcher uses, to share with its pane.
+    pub fn chromium(&self) -> crate::chromium::Link {
+        self.chromium.clone()
     }
 
     pub fn cookies(&self) -> &CookieJar {
@@ -113,7 +124,36 @@ impl Fetcher {
 
     /// Sends `req`, following up to [`MAX_REDIRECTS`] redirects. HTTP error statuses are returned
     /// as responses, not errors. `about:` URLs are an error: the pane renders them itself.
+    ///
+    /// With Chromium in use, an `http`/`https` page is loaded there, its scripts run, and the
+    /// response is the HTML they leave. What is not a page (a PDF, an image, plain text), and a
+    /// GET that Chromium cannot load, is fetched directly instead.
     pub fn fetch(&mut self, req: FetchRequest) -> Result<Response> {
+        if matches!(req.url.scheme(), "http" | "https") {
+            if let Some(page) = self.chromium.page().map_err(|e| anyhow::anyhow!(e))? {
+                match page.load(&req) {
+                    Ok(loaded) if loaded.mime.contains("html") => {
+                        let redirects = if loaded.final_url == req.url {
+                            Vec::new()
+                        } else {
+                            vec![loaded.final_url.clone()]
+                        };
+                        return Ok(Response {
+                            final_url: loaded.final_url,
+                            status: loaded.status,
+                            content_type: format!("{}; charset=utf-8", loaded.mime),
+                            body: loaded.html.into_bytes(),
+                            redirects,
+                            truncated: false,
+                        });
+                    }
+                    Ok(_) => {}
+                    // A form may have been sent: never send it twice.
+                    Err(e) if matches!(req.method, Method::Post { .. }) => return Err(e),
+                    Err(_) => {}
+                }
+            }
+        }
         let FetchRequest {
             mut url,
             mut method,

@@ -83,6 +83,15 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String>
 }
 
 fn main() -> Result<()> {
+    // Run as the browser's Chromium watchdog: see `robotou_browser::chromium`.
+    let mut raw = std::env::args_os().skip(1);
+    if raw
+        .next()
+        .is_some_and(|a| a == robotou_browser::chromium::WATCHDOG_ARG)
+    {
+        robotou_browser::chromium::watchdog_main(raw.collect());
+    }
+    robotou_browser::chromium::use_watchdog();
     let opts = match parse_args(std::env::args().skip(1)) {
         Ok(Parsed::Run(opts)) => opts,
         Ok(Parsed::Print(text)) => {
@@ -102,7 +111,10 @@ fn main() -> Result<()> {
     term_setup::install_panic_hook();
     let mut app = persist::start(&opts.session, opts.fresh);
     let (mut terminal, _guard) = term_setup::enter()?;
-    run::run(&mut terminal, &mut app)
+    let result = run::run(&mut terminal, &mut app);
+    // Chromium, if the browser started it, does not outlive robotou.
+    robotou_browser::chromium::shutdown();
+    result
 }
 
 #[cfg(test)]

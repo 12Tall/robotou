@@ -52,6 +52,10 @@ pub(super) fn render(p: &mut BrowserPane, area: Rect, buf: &mut Buffer, _focused
 
     p.page_height = usize::from(area.height - 2);
     let page = Rect::new(area.x, area.y + 2, area.width, area.height - 2);
+    if let Some(view) = p.pixels.as_mut() {
+        view.render(page, buf);
+        return;
+    }
     let scroll = p.active_tab().scroll;
     p.set_scroll(scroll);
     let hscroll = p.active_tab().hscroll.min(p.max_hscroll());
@@ -107,7 +111,13 @@ fn draw_address(p: &BrowserPane, area: Rect, buf: &mut Buffer) {
             }
         }
         None => {
-            write_str(buf, start, area.y, end, &p.current_url(), bar);
+            // In the pixel view, where the page is now (it follows links by itself).
+            let url = p
+                .pixels
+                .as_ref()
+                .and_then(|view| view.page().url())
+                .map_or_else(|| p.current_url(), |url| url.to_string());
+            write_str(buf, start, area.y, end, &url, bar);
         }
     }
 }
@@ -314,6 +324,12 @@ fn write_str(buf: &mut Buffer, x: u16, y: u16, end: u16, text: &str, style: Styl
 
 /// The status line text while the pane has focus.
 pub(super) fn status(p: &BrowserPane) -> Option<String> {
+    if let (Some(view), None) = (p.pixels.as_ref(), p.address.as_ref()) {
+        return Some(format!(
+            "pixel view ({}): clicks and keys go to the page · Alt+P text view",
+            view.method()
+        ));
+    }
     if p.address.is_some() {
         return Some("address: Enter opens, Esc cancels".into());
     }

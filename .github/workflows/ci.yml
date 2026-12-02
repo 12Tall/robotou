@@ -48,6 +48,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --all-features
+        env:
+          # The browser tests start Chrome on local pages only; Ubuntu 24.04 runners do not
+          # allow its sandbox (unprivileged user namespaces are restricted).
+          ROBOTOU_CHROMIUM_NO_SANDBOX: "1"
 
   acceptance:
     name: Acceptance (${{ matrix.os }})

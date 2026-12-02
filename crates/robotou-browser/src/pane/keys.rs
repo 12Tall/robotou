@@ -15,6 +15,23 @@ const HINT_KEYS: &[u8] = b"asdfghjkl";
 const MAX_DIGITS: usize = 7;
 
 pub(super) fn handle_key(p: &mut BrowserPane, key: KeyEvent, ctx: &mut Ctx) -> Handled {
+    // Alt+P switches between the text and pixel views, from either.
+    if key.code == KeyCode::Char('p') && key.modifiers == KeyModifiers::ALT {
+        if let Some(message) = p.toggle_pixels() {
+            ctx.notify(message);
+        }
+        return Handled::Yes;
+    }
+    // The pixel view gives the page every key it takes; the address bar still works.
+    if p.address.is_none() {
+        if let Some(view) = p.pixels.as_ref() {
+            return if view.key(key) {
+                Handled::Yes
+            } else {
+                page_key(p, key, ctx)
+            };
+        }
+    }
     if p.address.is_some() {
         address_key(p, key, ctx);
     } else if p.hints.is_some() {
@@ -180,6 +197,12 @@ fn page_key(p: &mut BrowserPane, key: KeyEvent, ctx: &mut Ctx) -> Handled {
     }
     if ctrl || alt {
         return Handled::No;
+    }
+    if key.code == KeyCode::Char('p') && p.pending.is_empty() && p.pixels.is_none() {
+        if let Some(message) = p.toggle_pixels() {
+            ctx.notify(message);
+        }
+        return Handled::Yes;
     }
     if !p.pending.is_empty() {
         match key.code {
