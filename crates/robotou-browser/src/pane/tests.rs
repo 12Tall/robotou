@@ -767,7 +767,9 @@ fn settle_long(pane: &mut BrowserPane) {
         }
         assert!(
             start.elapsed() < Duration::from_secs(30),
-            "page did not load"
+            "page did not load: {} · {:?}",
+            url_of(pane),
+            pane.status()
         );
         thread::sleep(Duration::from_millis(10));
     }
