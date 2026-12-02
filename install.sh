@@ -4,7 +4,8 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/12Tall/robotou/main/install.sh | sh
 #
-# Installs to ~/.local/bin, or to $ROBOTOU_INSTALL_DIR. Later, `robotou update` updates it.
+# Installs to ~/.local/bin, or to $ROBOTOU_INSTALL_DIR, and puts that on PATH in the shell's
+# startup file (not with ROBOTOU_NO_MODIFY_PATH=1). Later, `robotou update` updates it.
 set -eu
 
 repo="12Tall/robotou"
@@ -64,8 +65,41 @@ chmod 755 "$dir/.robotou.new"
 mv -f "$dir/.robotou.new" "$dir/robotou"
 echo "installed $("$dir/robotou" --version) to $dir/robotou"
 
-case ":$PATH:" in
-    *":$dir:"*) ;;
-    *) echo "note: $dir is not on your PATH; add it, e.g. echo 'export PATH=\"$dir:\$PATH\"' >> ~/.profile" ;;
-esac
+# Puts $dir on PATH for new shells: one marked line in the shell's startup file, added once.
+# ROBOTOU_NO_MODIFY_PATH=1 leaves the startup files alone.
+on_path() {
+    case ":$PATH:" in
+        *":$dir:"*) return 0 ;;
+    esac
+    return 1
+}
+add_to_path() {
+    marker="# robotou: on PATH"
+    case "$(basename "${SHELL:-sh}")" in
+        zsh) rc="$HOME/.zshrc"; line="export PATH=\"$dir:\$PATH\" $marker" ;;
+        bash) rc="$HOME/.bashrc"; line="export PATH=\"$dir:\$PATH\" $marker" ;;
+        fish)
+            rc="$HOME/.config/fish/conf.d/robotou.fish"
+            line="fish_add_path -g \"$dir\" $marker"
+            mkdir -p "$(dirname "$rc")"
+            ;;
+        *) rc="$HOME/.profile"; line="export PATH=\"$dir:\$PATH\" $marker" ;;
+    esac
+    if [ -f "$rc" ] && grep -F "$marker" "$rc" | grep -qF "$dir"; then
+        echo "$dir is put on PATH by $rc; open a new terminal to use robotou"
+        return
+    fi
+    printf '\n%s\n' "$line" >>"$rc" || {
+        echo "note: could not write $rc; add $dir to your PATH yourself"
+        return
+    }
+    echo "added $dir to PATH in $rc; open a new terminal (or run: export PATH=\"$dir:\$PATH\")"
+}
+if on_path; then
+    :
+elif [ "${ROBOTOU_NO_MODIFY_PATH:-}" = 1 ]; then
+    echo "note: $dir is not on your PATH (ROBOTOU_NO_MODIFY_PATH=1: startup files left alone)"
+else
+    add_to_path
+fi
 echo "update later with: robotou update"

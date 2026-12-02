@@ -126,6 +126,9 @@ pub fn run(check: bool, force: bool, say: Say) -> Result<()> {
     match current {
         Some(_) if release.is_current() && !force => {
             say(&format!("robotou is up to date ({})", release.short()));
+            if let Ok(exe) = std::env::current_exe() {
+                ensure_on_path(&exe, say);
+            }
             return Ok(());
         }
         None if !force => {
@@ -158,7 +161,117 @@ pub fn run(check: bool, force: bool, say: Say) -> Result<()> {
         exe.display(),
         release.short()
     ));
+    ensure_on_path(&exe, say);
     Ok(())
+}
+
+/// Marks the line robotou adds to a startup file, so it is added once (`install.sh` uses it too).
+const PATH_MARKER: &str = "# robotou: on PATH";
+
+/// Puts the folder of `exe` on PATH for new shells when it is not there yet, as the install
+/// scripts do: a marked line in the shell's startup file, or on Windows the user PATH.
+/// `ROBOTOU_NO_MODIFY_PATH=1` leaves things alone.
+fn ensure_on_path(exe: &Path, say: Say) {
+    let Some(dir) = exe.parent() else {
+        return;
+    };
+    let on_path =
+        std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d == dir));
+    if on_path {
+        return;
+    }
+    if std::env::var("ROBOTOU_NO_MODIFY_PATH").is_ok_and(|v| v == "1") {
+        say(&format!(
+            "note: {} is not on your PATH (ROBOTOU_NO_MODIFY_PATH=1)",
+            dir.display()
+        ));
+        return;
+    }
+    match add_to_path(dir) {
+        Ok(Some(place)) => say(&format!(
+            "added {} to PATH in {place}; open a new terminal to use it",
+            dir.display()
+        )),
+        Ok(None) => {}
+        Err(e) => say(&format!(
+            "note: {} is not on your PATH and could not be added: {e:#}",
+            dir.display()
+        )),
+    }
+}
+
+#[cfg(windows)]
+fn add_to_path(dir: &Path) -> Result<Option<String>> {
+    // The user PATH in the registry, as install.ps1 sets it; PowerShell does the registry work.
+    let script =
+        "$d = $env:ROBOTOU_DIR; $p = [Environment]::GetEnvironmentVariable('Path', 'User'); \
+         if (-not (($p -split ';') -contains $d)) { [Environment]::SetEnvironmentVariable('Path', \
+         ($(if ($p) { \"$p;\" } else { '' }) + $d), 'User'); 'added' }";
+    let out = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("ROBOTOU_DIR", dir)
+        .output()
+        .context("cannot run powershell")?;
+    if !out.status.success() {
+        bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    let added = String::from_utf8_lossy(&out.stdout).contains("added");
+    Ok(added.then(|| "your user PATH".to_string()))
+}
+
+#[cfg(not(windows))]
+fn add_to_path(dir: &Path) -> Result<Option<String>> {
+    let home = std::env::var_os("HOME").context("HOME is not set")?;
+    let shell = std::env::var("SHELL").unwrap_or_default();
+    let (rc, line) = path_line(Path::new(&home), &shell, dir);
+    if add_line_once(&rc, &line, dir)? {
+        Ok(Some(rc.display().to_string()))
+    } else {
+        Ok(None)
+    }
+}
+
+/// The startup file for `shell` (a path such as `/bin/zsh`) under `home`, and the line that puts
+/// `dir` on PATH there.
+#[cfg_attr(windows, allow(dead_code))]
+fn path_line(home: &Path, shell: &str, dir: &Path) -> (PathBuf, String) {
+    let dir = dir.display();
+    let export = format!("export PATH=\"{dir}:$PATH\" {PATH_MARKER}");
+    match shell.rsplit('/').next().unwrap_or("") {
+        "zsh" => (home.join(".zshrc"), export),
+        "bash" => (home.join(".bashrc"), export),
+        "fish" => (
+            home.join(".config/fish/conf.d/robotou.fish"),
+            format!("fish_add_path -g \"{dir}\" {PATH_MARKER}"),
+        ),
+        _ => (home.join(".profile"), export),
+    }
+}
+
+/// Appends `line` to `rc` unless a marked line for `dir` is there already. Returns whether it
+/// was added.
+#[cfg_attr(windows, allow(dead_code))]
+fn add_line_once(rc: &Path, line: &str, dir: &Path) -> Result<bool> {
+    let text = std::fs::read_to_string(rc).unwrap_or_default();
+    let dir = dir.display().to_string();
+    if text
+        .lines()
+        .any(|l| l.contains(PATH_MARKER) && l.contains(&dir))
+    {
+        return Ok(false);
+    }
+    if let Some(parent) = rc.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("cannot create {}", parent.display()))?;
+    }
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(rc)
+        .with_context(|| format!("cannot write {}", rc.display()))?;
+    writeln!(file, "\n{line}").with_context(|| format!("cannot write {}", rc.display()))?;
+    Ok(true)
 }
 
 /// Downloads `release`, checks it, and puts its binary in place of `exe`.
@@ -384,6 +497,34 @@ pub fn check_in_background(settings: UpdateSettings) -> Option<std::sync::mpsc::
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_path_line_goes_to_the_shells_startup_file_once() {
+        let home = std::env::temp_dir().join(format!("robotou-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let dir = Path::new("/opt/robo bin");
+        let (rc, line) = path_line(&home, "/usr/bin/zsh", dir);
+        assert_eq!(rc, home.join(".zshrc"));
+        assert_eq!(
+            line,
+            "export PATH=\"/opt/robo bin:$PATH\" # robotou: on PATH"
+        );
+        assert_eq!(path_line(&home, "/bin/bash", dir).0, home.join(".bashrc"));
+        assert_eq!(path_line(&home, "", dir).0, home.join(".profile"));
+        let (fish, fish_line) = path_line(&home, "/usr/bin/fish", dir);
+        assert!(fish.ends_with("conf.d/robotou.fish"));
+        assert!(fish_line.starts_with("fish_add_path -g \"/opt/robo bin\""));
+
+        assert!(
+            add_line_once(&fish, &fish_line, dir).unwrap(),
+            "made with its folders"
+        );
+        assert!(add_line_once(&rc, &line, dir).unwrap());
+        assert!(!add_line_once(&rc, &line, dir).unwrap(), "not twice");
+        let text = std::fs::read_to_string(&rc).unwrap();
+        assert_eq!(text.matches(PATH_MARKER).count(), 1);
+        let _ = std::fs::remove_dir_all(&home);
+    }
 
     fn answer() -> Value {
         json!({
