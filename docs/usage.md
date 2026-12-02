@@ -31,7 +31,7 @@ every command) always stay.
 | --- | --- | --- |
 | `WORK` | Keys go to the focused pane: typing edits, the pane's shortcuts apply | The pane's own keys, then Esc command, Esc / shortcuts and all actions; with a full-screen program in the terminal (vim, htop, tmux) Esc goes to it, and the line says so |
 | `MENU` | The shortcut menu is open | a letter runs an entry, Esc goes back to work |
-| `COMMAND` | The command line is open | Enter run, Alt+Enter new line, Tab complete (on an empty line: plain text for the SQL pane or agent), `/` on an empty line: shortcuts, ↑↓ lines then history, Esc cancel |
+| `COMMAND` | The command line is open | Enter run, Alt+Enter new line, Tab take the suggestion (again: the next one; Shift+Tab the previous; on an empty line: plain text for the SQL pane or agent), Right/End take the dimmed rest, `/` on an empty line: shortcuts, ↑↓ lines then history, Esc cancel |
 | `ACTIONS` | The command palette is open | Enter run, ↑↓ choose, type to filter, Ctrl+U clear, Esc close |
 | `GO TO FILE` | The go-to-file popup is open | Enter open, and the same list keys |
 | `PICK HOST` | The host picker is open | Enter connect (or open its project, from `remote open`), and the same list keys |
@@ -54,10 +54,16 @@ unknown with the full names that have it (`run` from the editor: did you mean `t
 `sql run`?). Sub-tabs of the focused pane are `subtab new`, `subtab close`, `subtab next` and
 `subtab prev`.
 
-The command line follows the active tab. Tab completion and the palette (Alt+A) list the
-focused pane's actions first (without its name), then the one-word commands, then every other
-full name; after a pane's name and a space, Tab completes that pane's actions. Each
-tab keeps its own history of the lines typed there (100 lines, for the session), so ↑ in the sql
+Suggestions show above the command line as you type: matching commands with their arguments and
+titles, the focused pane's actions first (without its name), then the one-word commands, then
+every other full name. The highlighted one's rest shows dimmed after the cursor; Right or End
+takes it, Tab takes the highlighted suggestion and further Tabs move through the others
+(Shift+Tab back). Taking a command that has arguments adds a space, and once the command is
+known its arguments and title stay shown (`session load <session>  Load session`). `open`
+suggests project files (fuzzy, like go to file) and `tab` the tab names. The palette (Alt+A)
+lists the focused pane's commands first too.
+
+The command line follows the active tab. Each tab keeps its own history of the lines typed there (100 lines, for the session), so ↑ in the sql
 tab brings back what you ran there, not what you typed in the code tab.
 
 Some panes take plain text from the command line. With the SQL pane or the agent focused, Tab

@@ -213,10 +213,15 @@ pub struct CmdLineState {
     pub text: Vec<char>,
     /// Cursor as a character index into `text`.
     pub cursor: usize,
-    /// Candidates of the last Tab, shown above the input line.
-    pub completions: Vec<String>,
-    /// Index of the candidate Tab last put in the line.
-    pub completion_idx: usize,
+    /// What the typed text can become, shown above the line as it is typed: command names
+    /// with their arguments and titles, or values for the argument being typed.
+    pub suggestions: Vec<Suggestion>,
+    /// The highlighted suggestion: Tab takes it, and its rest shows dimmed after the cursor.
+    pub selected: usize,
+    /// The last key was Tab or Shift+Tab: the next one moves to another suggestion.
+    pub cycling: bool,
+    /// Once the command is known: its name, arguments and title, shown above the line.
+    pub signature: Option<String>,
     /// Position in the history while browsing with Up/Down.
     pub history_pos: Option<usize>,
     /// Text typed before browsing the history, restored on Down past the newest entry.
@@ -243,6 +248,35 @@ impl CmdLineState {
             Some(_) => format!("{PLAIN}{}", self.text()),
             None => self.text(),
         }
+    }
+}
+
+/// The most suggestions shown at once.
+pub const MAX_SUGGESTIONS: usize = 8;
+
+/// One suggestion of the command line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Suggestion {
+    /// The whole line once the suggestion is taken.
+    pub line: String,
+    /// The name or value shown.
+    pub label: String,
+    /// Shown dimmed after the label: a command's arguments and title.
+    pub detail: String,
+}
+
+impl CmdLineState {
+    /// The rest of the highlighted suggestion after what is typed, shown dimmed after the
+    /// cursor and taken by Right or End.
+    pub fn ghost(&self) -> Option<String> {
+        if self.cursor != self.text.len() {
+            return None;
+        }
+        let line = &self.suggestions.get(self.selected)?.line;
+        let typed = self.text();
+        line.strip_prefix(&typed)
+            .filter(|rest| !rest.is_empty())
+            .map(str::to_string)
     }
 }
 
@@ -418,7 +452,7 @@ impl App {
     /// Names that complete what is typed, in groups, each sorted: the focused pane's actions
     /// (without its name), the one-word commands, then every other full name. After a pane's
     /// name and a space, that pane's actions.
-    fn completion_candidates(&self, text: &str) -> Vec<String> {
+    pub(crate) fn completion_candidates(&self, text: &str) -> Vec<String> {
         let typed = text.trim_start();
         let words: Vec<&str> = typed.split_whitespace().collect();
         let complete_second = words.len() == 1 && typed.ends_with(char::is_whitespace)
@@ -478,6 +512,126 @@ impl App {
         out
     }
 
+    /// Puts suggestion `index` in the line, with a space after a command that takes
+    /// arguments, and suggests again from there.
+    fn take_suggestion(&mut self, st: &mut CmdLineState, index: usize) {
+        let Some(line) = st.suggestions.get(index).map(|s| s.line.clone()) else {
+            return;
+        };
+        let words: Vec<String> = line.split_whitespace().map(str::to_string).collect();
+        let scope = self.focused_kind().scope();
+        let takes_args = matches!(
+            self.registry.resolve(&words, scope),
+            Resolved::Found { spec, words: used } if used == words.len() && spec.args.is_some()
+        );
+        st.set_text(&if takes_args { format!("{line} ") } else { line });
+        self.suggest(st);
+    }
+
+    /// Works out the suggestions for what is typed: command names while the name is being
+    /// typed, then the command's arguments and title, and values for the arguments of `open`
+    /// (project files) and `tab` (tab names). Nothing for plain text, several lines, or with
+    /// the cursor before the end.
+    pub(crate) fn suggest(&mut self, st: &mut CmdLineState) {
+        st.suggestions.clear();
+        st.selected = 0;
+        st.cycling = false;
+        st.signature = None;
+        let text = st.text();
+        if st.plain.is_some()
+            || text.contains('\n')
+            || st.cursor != st.text.len()
+            || text.trim().is_empty()
+        {
+            return;
+        }
+        let scope = self.focused_kind().scope();
+        let detail = |spec: &CommandSpec| match &spec.args {
+            Some(args) => format!("{args}  {}", spec.title),
+            None => spec.title.clone(),
+        };
+        let names = self.completion_candidates(&text);
+        // Only what is typed, exactly: past the name, on to its arguments.
+        let done = names.len() == 1 && names[0] == text.trim();
+        if !names.is_empty() && !done {
+            st.suggestions = names
+                .into_iter()
+                .take(MAX_SUGGESTIONS)
+                .map(|name| {
+                    let words: Vec<String> = name.split_whitespace().map(str::to_string).collect();
+                    let detail = match self.registry.resolve(&words, scope) {
+                        Resolved::Found { spec, .. } => detail(spec),
+                        Resolved::Unknown(_) => String::new(),
+                    };
+                    Suggestion {
+                        line: name.clone(),
+                        label: name,
+                        detail,
+                    }
+                })
+                .collect();
+            return;
+        }
+        let words: Vec<String> = text.split_whitespace().map(str::to_string).collect();
+        let Resolved::Found { spec, words: used } = self.registry.resolve(&words, scope) else {
+            return;
+        };
+        let name = words[..used].join(" ");
+        st.signature = Some(match &spec.args {
+            Some(args) => format!("{name} {args}  {}", spec.title),
+            None => format!("{name}  {}", spec.title),
+        });
+        let id = spec.id.0.clone();
+        // The argument being typed, and the line before it.
+        let rest = robotou_core::cmdline::rest_after(&text, used);
+        let past_name = words.len() > used || text.ends_with(char::is_whitespace);
+        if !past_name {
+            return;
+        }
+        let head = if rest.is_empty() {
+            text.clone()
+        } else {
+            text.trim_end()[..text.trim_end().len() - rest.len()].to_string()
+        };
+        let query = rest.trim_matches('"');
+        let values: Vec<String> = match id.as_str() {
+            "editor.open" => {
+                if self.cmdline_files.is_none() {
+                    self.cmdline_files = Some(self.project_listing());
+                }
+                let files = self.cmdline_files.as_ref().expect("just set");
+                goto_matches(&files.files, query)
+                    .into_iter()
+                    .take(MAX_SUGGESTIONS)
+                    .map(|i| files.files[i].to_string_lossy().into_owned())
+                    .collect()
+            }
+            "tab.goto" => self
+                .ws
+                .tabs
+                .iter()
+                .map(|tab| tab.name.clone())
+                .filter(|name| name.starts_with(query) && name != query)
+                .collect(),
+            _ => Vec::new(),
+        };
+        st.suggestions = values
+            .into_iter()
+            .map(|value| {
+                let quoted = if value.contains(char::is_whitespace) {
+                    format!("\"{value}\"")
+                } else {
+                    value.clone()
+                };
+                Suggestion {
+                    line: format!("{head}{quoted}"),
+                    label: value,
+                    detail: String::new(),
+                }
+            })
+            .collect();
+    }
+
     /// Keys in the command line: editing, Tab completion, history and Enter to run.
     pub fn handle_cmdline_key(&mut self, key: KeyEvent) {
         let mut st = match std::mem::take(&mut self.mode) {
@@ -489,7 +643,7 @@ impl App {
         };
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let len = st.text.len();
-        let mut keep_completions = false;
+        let mut keep_suggestions = false;
         match key.code {
             KeyCode::Esc => return,
             // Alt+Enter (and Shift+Enter, where the terminal tells it apart) starts a new line.
@@ -521,17 +675,28 @@ impl App {
                     None => self.bar_input(),
                 };
             }
-            KeyCode::Tab => {
-                keep_completions = true;
-                if st.completions.is_empty() {
-                    st.completions = self.completion_candidates(&st.text());
-                    st.completion_idx = 0;
+            KeyCode::Tab | KeyCode::BackTab if !st.suggestions.is_empty() => {
+                let count = st.suggestions.len();
+                if count == 1 {
+                    self.take_suggestion(&mut st, 0);
                 } else {
-                    st.completion_idx = (st.completion_idx + 1) % st.completions.len();
+                    let back = key.code == KeyCode::BackTab;
+                    st.selected = match (st.cycling, back) {
+                        (false, false) => st.selected,
+                        (false, true) => count - 1,
+                        (true, false) => (st.selected + 1) % count,
+                        (true, true) => (st.selected + count - 1) % count,
+                    };
+                    let line = st.suggestions[st.selected].line.clone();
+                    st.set_text(&line);
+                    st.cycling = true;
+                    keep_suggestions = true;
                 }
-                if let Some(name) = st.completions.get(st.completion_idx).cloned() {
-                    st.set_text(&name);
-                }
+            }
+            // Right or End at the end of the line takes the dimmed rest of the suggestion.
+            KeyCode::Right | KeyCode::End if st.ghost().is_some() => {
+                let selected = st.selected;
+                self.take_suggestion(&mut st, selected);
             }
             // Within several lines, Up and Down move between them; from the first or last
             // line they browse the history.
@@ -595,8 +760,8 @@ impl App {
             }
             _ => {}
         }
-        if !keep_completions {
-            st.completions.clear();
+        if !keep_suggestions {
+            self.suggest(&mut st);
         }
         self.mode = Mode::CmdLine(st);
     }

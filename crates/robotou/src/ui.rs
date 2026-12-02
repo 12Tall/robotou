@@ -384,8 +384,17 @@ fn render_cmdline(frame: &mut Frame, hint: Rect, app: &App, state: &CmdLineState
         } else {
             vec![Span::raw(" ".repeat(indent))]
         };
-        let used = indent + unicode_width::UnicodeWidthStr::width(text.as_str());
+        let mut used = indent + unicode_width::UnicodeWidthStr::width(text.as_str());
         spans.push(Span::raw(text));
+        // The rest of the highlighted suggestion, dimmed after the cursor at the end.
+        if i == rows.len() - 1 {
+            if let Some(ghost) = state.ghost() {
+                let room = (hint.width as usize).saturating_sub(used);
+                let ghost: String = ghost.chars().take(room).collect();
+                used += unicode_width::UnicodeWidthStr::width(ghost.as_str());
+                spans.push(Span::styled(ghost, Style::default().fg(Color::DarkGray)));
+            }
+        }
         let room = (hint.width as usize).saturating_sub(used);
         if i == top + height - 1 && room >= keys.chars().count() + 2 {
             spans.push(Span::raw(" ".repeat(room - keys.chars().count())));
@@ -403,26 +412,65 @@ fn render_cmdline(frame: &mut Frame, hint: Rect, app: &App, state: &CmdLineState
         area.y + (row - top) as u16,
     ));
 
-    if !state.completions.is_empty() && area.y > 0 {
-        let mut spans = Vec::new();
-        for (i, name) in state.completions.iter().enumerate() {
-            let style = if i == state.completion_idx {
-                Style::default().add_modifier(Modifier::REVERSED)
-            } else {
-                Style::default()
-            };
-            spans.push(Span::styled(format!(" {name} "), style));
-            spans.push(Span::raw(" "));
-        }
-        let above = Rect {
-            y: area.y - 1,
-            height: 1,
-            ..area
-        };
-        frame.render_widget(Clear, above);
-        let style = Style::default().fg(Color::White).bg(Color::DarkGray);
-        frame.render_widget(Paragraph::new(Line::from(spans)).style(style), above);
+    render_suggestions(frame, area, hint.x + indent as u16, state);
+}
+
+/// What the typed text can become, in a list just above the command bar, starting under the
+/// typed text: the suggestions with their details dimmed, the highlighted one reversed; or,
+/// once the command is known, its arguments and title.
+fn render_suggestions(frame: &mut Frame, bar: Rect, x: u16, state: &CmdLineState) {
+    let width = unicode_width::UnicodeWidthStr::width;
+    let rows: Vec<(String, String, bool)> = if !state.suggestions.is_empty() {
+        state
+            .suggestions
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.label.clone(), s.detail.clone(), i == state.selected))
+            .collect()
+    } else if let Some(signature) = &state.signature {
+        vec![(String::new(), signature.clone(), false)]
+    } else {
+        return;
+    };
+    let height = (rows.len() as u16).min(bar.y);
+    if height == 0 {
+        return;
     }
+    let label_width = rows.iter().map(|r| width(r.0.as_str())).max().unwrap_or(0);
+    let full = rows
+        .iter()
+        .map(|r| label_width + width(r.1.as_str()) + 4)
+        .max()
+        .unwrap_or(0) as u16;
+    let screen = frame.area();
+    let w = full.min(screen.width);
+    let x = x.saturating_sub(1).min(screen.right().saturating_sub(w));
+    let area = Rect {
+        x,
+        y: bar.y - height,
+        width: w,
+        height,
+    };
+    let base = Style::default().fg(Color::White).bg(Color::DarkGray);
+    let lines: Vec<Line> = rows
+        .into_iter()
+        .take(height as usize)
+        .map(|(label, detail, selected)| {
+            let style = if selected {
+                base.add_modifier(Modifier::REVERSED)
+            } else {
+                base
+            };
+            let pad = " ".repeat(label_width - width(label.as_str()));
+            let gap = if label.is_empty() { " " } else { "  " };
+            Line::from(vec![
+                Span::styled(format!(" {label}{pad}"), style),
+                Span::styled(format!("{gap}{detail} "), base.fg(Color::Gray)),
+            ])
+        })
+        .collect();
+    frame.render_widget(Clear, area);
+    frame.render_widget(Paragraph::new(lines).style(base), area);
 }
 
 /// A message the status line cut short (too long, or of several lines) in full above it, up to
