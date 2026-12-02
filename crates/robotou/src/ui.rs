@@ -86,6 +86,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     app.hint_targets = hint_targets;
     match &app.mode {
         Mode::Menu => render_menu(frame, r.body, app),
+        Mode::Context(menu) => crate::context_menu::render(frame, area, menu),
         Mode::Palette(state) => render_palette(frame, area, app, state),
         Mode::GotoFile(state) => render_goto(frame, area, state),
         Mode::HostPicker(state) => render_host_picker(frame, area, state),

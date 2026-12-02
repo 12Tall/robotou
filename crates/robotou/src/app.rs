@@ -607,6 +607,7 @@ impl App {
             Mode::Palette(_) => self.handle_palette_key(key),
             Mode::GotoFile(_) => self.handle_goto_key(key),
             Mode::HostPicker(_) => self.handle_host_picker_key(key),
+            Mode::Context(_) => self.handle_context_key(key),
         }
         self.note_editor_focus();
     }
@@ -1124,6 +1125,7 @@ impl App {
                     | "cmdline.open"
                     | "palette.open"
                     | "menu.open"
+                    | "context.open"
                     | "pane.send_esc"
                     | "session.save"
                     | "remote.open"
@@ -1206,6 +1208,7 @@ impl App {
             "palette.open" => self.mode = Mode::Palette(PaletteState::default()),
             "cmdline.open" => self.mode = Mode::CmdLine(CmdLineState::default()),
             "menu.open" => self.mode = Mode::Menu,
+            "context.open" => self.open_context_menu_by_key(),
             "session.save" => {
                 if let Some(name) = args.first() {
                     robotou_core::session::session_path(name).context("invalid session name")?;
@@ -1584,6 +1587,7 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("palette.open", "Command palette"),
         CommandSpec::new("cmdline.open", "Command line"),
         CommandSpec::new("menu.open", "Menu"),
+        CommandSpec::new("context.open", "Right-click menu of the focused pane"),
         CommandSpec::new(
             "remote.open",
             "Remote: open a host's project as the workspace",

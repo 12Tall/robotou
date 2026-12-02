@@ -382,6 +382,10 @@ pub trait Pane {
     fn commands(&self) -> Vec<CommandSpec> {
         Vec::new()
     }
+    /// Entries of the right-click menu. The Esc menu's entries unless the pane has better ones.
+    fn context_menu(&self) -> Vec<MenuItem> {
+        self.menu()
+    }
     /// Entries for the context group of the Esc menu.
     fn menu(&self) -> Vec<MenuItem> {
         Vec::new()
