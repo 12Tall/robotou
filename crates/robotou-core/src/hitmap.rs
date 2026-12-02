@@ -38,6 +38,8 @@ pub enum Hit {
     DockToggle(&'static str),
     /// A divider between two panes or docks.
     Divider(DividerId),
+    /// The main menu (≡) at the left of the tab bar.
+    MainMenu,
 }
 
 /// Rectangles in the order they were drawn. Later entries are on top of earlier ones.

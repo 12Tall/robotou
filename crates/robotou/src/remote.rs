@@ -381,7 +381,13 @@ impl App {
     /// `remote open <profile id or destination>`: connects and opens the profile's root, or the
     /// home directory of a destination that no profile names.
     pub(crate) fn remote_open(&mut self, target: &str) {
-        let (destination, pending) = match self.remote.hosts.iter().find(|h| h.id == target) {
+        self.remote_open_at(target, None);
+    }
+
+    /// `remote open <profile id or destination> [root]`: like [`App::remote_open`], at `root`
+    /// when it is given.
+    pub(crate) fn remote_open_at(&mut self, target: &str, root: Option<String>) {
+        let (destination, mut pending) = match self.remote.hosts.iter().find(|h| h.id == target) {
             Some(profile) => (
                 profile.destination.clone(),
                 PendingOpen {
@@ -397,6 +403,9 @@ impl App {
                 },
             ),
         };
+        if let Some(root) = root.filter(|r| !r.trim().is_empty()) {
+            pending.root = Some(root);
+        }
         let connected = self.remote.connection.as_ref().is_some_and(|c| {
             c.destination() == destination && matches!(c.state(), ConnectionState::Connected(_))
         });
@@ -498,6 +507,10 @@ impl App {
         );
         let (copies, problem) = Copies::load(&cache_root);
         let kept = copies.not_on_host();
+        crate::workspaces::remember(crate::workspaces::Place::Remote {
+            target: key.to_string(),
+            root: root.to_string(),
+        });
         // New terminals are on the host from now on.
         self.run_on_terminal("term.remote_mode", &["on".into()]);
         self.remote.workspace = Some(RemoteWorkspace {

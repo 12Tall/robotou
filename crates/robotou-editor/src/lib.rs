@@ -11,6 +11,8 @@ mod snippet;
 mod tabs;
 mod view;
 
+pub use view::WELCOME_ACTIONS;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -872,6 +874,16 @@ impl Pane for EditorPane {
             ev.kind,
             MouseEventKind::Down(_) | MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
         );
+        if self.buffers.get(self.active).is_none() {
+            // The welcome page: its start actions are clickable.
+            if ev.kind == MouseEventKind::Down(MouseButton::Left) {
+                if let Some(command) = view::welcome_action(ev.row) {
+                    ctx.run(command, Vec::new());
+                    return Handled::Yes;
+                }
+            }
+            return Handled::No;
+        }
         if ev.row == 0 && presses && self.strip_rows() > 0 {
             return self.strip_mouse(ev, ctx);
         }

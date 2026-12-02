@@ -79,11 +79,36 @@ fn marks_by_line(marks: &[LineMark]) -> HashMap<usize, MarkKind> {
     by_line
 }
 
-/// Key list shown when no file is open.
+/// The welcome page's clickable rows: (row, label, command).
+pub const WELCOME_ACTIONS: [(u16, &str, &str); 3] = [
+    (3, "  Open folder…", "workspace.open_prompt"),
+    (4, "  Connect to host…", "remote.open"),
+    (5, "  Recent workspaces…      Alt+O", "workspace.pick"),
+];
+
+/// The command of the welcome page's row `row`, when it is one to click.
+pub fn welcome_action(row: u16) -> Option<&'static str> {
+    WELCOME_ACTIONS
+        .iter()
+        .find(|(at, _, _)| *at == row)
+        .map(|(_, _, command)| *command)
+}
+
+/// Key list shown when no file is open, after the clickable start actions.
 pub fn welcome(area: Rect, screen: &mut Screen) {
+    let action = Style::default().fg(Color::Cyan);
+    let mut start = vec![
+        Line::raw("Welcome to robotou."),
+        Line::raw(""),
+        Line::styled("Start", Style::default().add_modifier(Modifier::BOLD)),
+    ];
+    start.extend(
+        WELCOME_ACTIONS
+            .iter()
+            .map(|(_, label, _)| Line::styled(*label, action)),
+    );
+    start.push(Line::raw(""));
     let lines = [
-        "Welcome to robotou.",
-        "",
         "Esc            command (open, split, quit, …)",
         "Esc /          shortcuts",
         "Ctrl+Shift+A   all actions",
@@ -95,9 +120,9 @@ pub fn welcome(area: Rect, screen: &mut Screen) {
         "               (Ctrl+Shift+Q / Alt+Q in the editor)",
     ]
     .iter()
-    .map(|s| Line::raw(*s))
-    .collect::<Vec<_>>();
-    Paragraph::new(lines).render(area, screen);
+    .map(|s| Line::raw(*s));
+    start.extend(lines);
+    Paragraph::new(start).render(area, screen);
 }
 
 /// A diagnostic range in text positions, with its severity.

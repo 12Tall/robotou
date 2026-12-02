@@ -21,6 +21,7 @@ mod run;
 mod term_setup;
 mod ui;
 mod update;
+mod workspaces;
 
 #[cfg(test)]
 mod agent_tests;
@@ -38,10 +39,11 @@ mod tests;
 use anyhow::{bail, Result};
 use robotou_core::session::session_path;
 
-const USAGE: &str = "usage: robotou [--session <name>] [--fresh] [--version]
+const USAGE: &str = "usage: robotou [<folder>] [--session <name>] [--fresh] [--version]
        robotou update [--check] [--force]
 
-  --session <name>  session to load and save (default: default)
+  <folder>          open this folder, with its own session (default: the last workspace)
+  --session <name>  session to load and save
   --fresh           ignore the saved session and start a new workspace
   --version         print the version and exit
   update            install the newest build (the nightly release) over this one
@@ -63,7 +65,10 @@ fn version_line() -> String {
 
 #[derive(Debug, PartialEq, Eq)]
 struct Options {
-    session: String,
+    /// The session named with `--session`.
+    session: Option<String>,
+    /// The folder to open.
+    folder: Option<String>,
     fresh: bool,
 }
 
@@ -76,7 +81,8 @@ enum Parsed {
 
 fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String> {
     let mut opts = Options {
-        session: "default".to_string(),
+        session: None,
+        folder: None,
         fresh: false,
     };
     let mut iter = args.into_iter().peekable();
@@ -99,9 +105,13 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String>
             "-h" | "--help" => return Ok(Parsed::Print(USAGE.to_string())),
             "--fresh" => opts.fresh = true,
             "--session" => {
-                opts.session = iter
-                    .next()
-                    .ok_or_else(|| "--session needs a name".to_string())?;
+                opts.session = Some(
+                    iter.next()
+                        .ok_or_else(|| "--session needs a name".to_string())?,
+                );
+            }
+            other if !other.starts_with('-') && opts.folder.is_none() => {
+                opts.folder = Some(other.to_string());
             }
             other => return Err(format!("unknown argument: {other}\n{USAGE}")),
         }
@@ -133,16 +143,62 @@ fn main() -> Result<()> {
             std::process::exit(2);
         }
     };
-    if session_path(&opts.session).is_none() {
-        bail!("invalid session name: {}", opts.session);
+    // The workspace to start with: the folder given, the session named, or the last one.
+    let mut next = match (&opts.folder, &opts.session) {
+        (Some(_), Some(_)) => bail!("give a folder or --session, not both"),
+        (Some(folder), None) => {
+            let folder = std::fs::canonicalize(workspaces::expand(folder))
+                .map_err(|e| anyhow::anyhow!("cannot open {folder}: {e}"))?;
+            if !folder.is_dir() {
+                bail!("{} is not a folder", folder.display());
+            }
+            workspaces::Switch {
+                session: workspaces::session_for_folder(&folder),
+                folder: Some(folder),
+            }
+        }
+        (None, Some(session)) => workspaces::Switch {
+            session: session.clone(),
+            folder: None,
+        },
+        (None, None) => workspaces::Switch {
+            session: workspaces::last_session(),
+            folder: None,
+        },
+    };
+    if session_path(&next.session).is_none() {
+        bail!("invalid session name: {}", next.session);
     }
 
     let _log = logging::init();
     term_setup::install_panic_hook();
     update::clean_up();
-    let mut app = persist::start(&opts.session, opts.fresh);
+    let mut fresh = opts.fresh;
     let (mut terminal, _guard) = term_setup::enter()?;
-    let result = run::run(&mut terminal, &mut app);
+    // Each workspace runs until it quits, or switches to another (`workspace open`, the picker).
+    let result = loop {
+        if let Some(folder) = &next.folder {
+            if let Err(e) = std::env::set_current_dir(folder) {
+                tracing::warn!("cannot enter {}: {e}", folder.display());
+            }
+        }
+        let mut app = persist::start(&next.session, fresh);
+        fresh = false;
+        workspaces::set_last_session(&next.session);
+        workspaces::remember(workspaces::Place::Local(app.files_root()));
+        if let Err(err) = run::run(&mut terminal, &mut app) {
+            break Err(err);
+        }
+        match app.switch_to.take() {
+            Some(to) => next = to,
+            None => break Ok(()),
+        }
+        // Nothing of the workspace left behind stays on screen, images included.
+        drop(app);
+        if let Err(err) = terminal.clear() {
+            break Err(err.into());
+        }
+    };
     // Chromium, if the browser started it, does not outlive robotou.
     robotou_browser::chromium::shutdown();
     result
@@ -165,12 +221,21 @@ mod main_tests {
         assert_eq!(
             parsed,
             Parsed::Run(Options {
-                session: "work".into(),
+                session: Some("work".into()),
+                folder: None,
                 fresh: true
             })
         );
         assert!(parse_args(["--session".to_string()]).is_err());
         assert!(parse_args(["--bogus".to_string()]).is_err());
+        let Ok(Parsed::Run(opts)) = parse_args(["~/src/app".to_string()]) else {
+            panic!("a folder is an argument");
+        };
+        assert_eq!(opts.folder.as_deref(), Some("~/src/app"));
+        assert!(
+            parse_args(["a", "b"].map(String::from)).is_err(),
+            "one folder"
+        );
         assert!(matches!(
             parse_args(["--version".to_string()]),
             Ok(Parsed::Print(_))
