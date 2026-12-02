@@ -1339,17 +1339,25 @@ mod tests {
         let loaded = page.load(&post).expect("post");
         assert!(loaded.html.contains("got q=a+b"), "{}", loaded.html);
 
+        // Frames come at the size asked for. The first may come before the new size is in
+        // effect (seen on CI: 316 x 200), so wait for one that is.
         page.start_frames(320, 200);
         let start = Instant::now();
-        let frame = loop {
+        let mut sizes = Vec::new();
+        loop {
             if let Some(frame) = page.frame() {
-                break frame;
+                let image = image::load_from_memory(&frame.data).expect("a JPEG");
+                sizes.push((image.width(), image.height()));
+                if sizes.last() == Some(&(320, 200)) {
+                    break;
+                }
             }
-            assert!(start.elapsed() < Duration::from_secs(10), "no frame");
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "no 320 x 200 frame; got {sizes:?}"
+            );
             std::thread::sleep(Duration::from_millis(50));
-        };
-        let image = image::load_from_memory(&frame.data).expect("a JPEG");
-        assert_eq!((image.width(), image.height()), (320, 200));
+        }
         page.stop_frames();
     }
 
