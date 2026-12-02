@@ -77,7 +77,7 @@ impl Mode {
             }
             Mode::Palette(_) => vec![("Enter", "run")],
             Mode::GotoFile(_) => vec![("Enter", "open")],
-            Mode::HostPicker(st) if st.open_workspace => vec![("Enter", "open its project")],
+            Mode::HostPicker(st) if st.open_workspace => vec![("Enter", "choose its folder")],
             Mode::HostPicker(_) => vec![("Enter", "connect")],
             Mode::Workspaces(_) => vec![("Enter", "open"), ("Del", "remove")],
         };
@@ -124,6 +124,29 @@ impl HostPickerState {
         (0..self.hosts.len())
             .filter(|&i| self.hosts[i].label.to_lowercase().contains(&query))
             .collect()
+    }
+
+    /// The rows shown: the hosts that match, then what was typed as a destination of its own
+    /// (`user@host`), unless a listed host is exactly that.
+    pub fn rows(&self) -> Vec<HostChoice> {
+        let mut rows: Vec<HostChoice> = self
+            .matches()
+            .into_iter()
+            .map(|i| self.hosts[i].clone())
+            .collect();
+        let typed = self.query.trim();
+        let listed = self
+            .hosts
+            .iter()
+            .any(|h| h.destination == typed || h.profile.as_deref() == Some(typed));
+        if !typed.is_empty() && !typed.contains(char::is_whitespace) && !listed {
+            rows.push(HostChoice {
+                label: format!("⇄ {typed}  (as typed)"),
+                destination: typed.to_string(),
+                profile: None,
+            });
+        }
+        rows
     }
 }
 
@@ -911,12 +934,11 @@ impl App {
                 return;
             }
         };
-        let count = st.matches().len();
+        let count = st.rows().len();
         match key.code {
             KeyCode::Esc => return,
             KeyCode::Enter => {
-                let chosen = st.matches().get(st.selected).map(|&i| st.hosts[i].clone());
-                if let Some(host) = chosen {
+                if let Some(host) = st.rows().get(st.selected).cloned() {
                     self.pick_host(&host, st.open_workspace);
                 }
                 return;

@@ -122,7 +122,7 @@ fn ssh_connect_shows_the_connection_whatever_has_focus_and_disconnect_clears_it(
 #[test]
 fn the_picker_lists_profiles_then_new_aliases_and_connects_the_choice() {
     let (mut app, fake) = app_with(probe_ok());
-    app.execute("remote.open", Vec::new()).unwrap();
+    app.execute("ssh.connect", Vec::new()).unwrap();
     let Mode::HostPicker(state) = &app.mode else {
         panic!("no picker: {:?}", app.mode);
     };
@@ -141,6 +141,90 @@ fn the_picker_lists_profiles_then_new_aliases_and_connects_the_choice() {
     assert!(status_line(&mut app).contains("SSH pi: connected"));
 }
 
+/// The text on the command line, when it is open.
+fn cmdline_text(app: &App) -> String {
+    match &app.mode {
+        Mode::CmdLine(st) => st.text.iter().collect(),
+        other => panic!("no command line: {other:?}"),
+    }
+}
+
+fn type_text(app: &mut App, text: &str) {
+    for c in text.chars() {
+        press(app, KeyCode::Char(c));
+    }
+}
+
+#[test]
+fn choosing_a_host_to_open_asks_for_its_folder_first() {
+    let (mut app, fake) = app_with(probe_ok());
+    app.execute("remote.open", Vec::new()).unwrap();
+    type_text(&mut app, "dev");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(cmdline_text(&app), "remote open dev /home/deb/p");
+    press(&mut app, KeyCode::Esc);
+
+    app.execute("remote.open", Vec::new()).unwrap();
+    type_text(&mut app, "pi");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(cmdline_text(&app), "remote open pi ~/");
+    assert!(
+        fake.destinations.lock().unwrap().is_empty(),
+        "nothing connects before the folder is chosen"
+    );
+}
+
+thread_local! {
+    static ASKED_ROOT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Records the root asked for and fails, so no workspace opens.
+fn record_root(
+    _ssh: &robotou_remote::OpenSsh,
+    _destination: &str,
+    root: &str,
+) -> Result<Arc<dyn robotou_remote::RemoteFiles>, String> {
+    ASKED_ROOT.with(|r| *r.borrow_mut() = Some(root.to_string()));
+    Err("recorded".into())
+}
+
+#[test]
+fn a_typed_destination_opens_and_a_home_relative_folder_is_made_absolute() {
+    let (mut app, fake) = app_with(probe_ok());
+    app.remote.hosts.clear();
+    app.remote.ssh_aliases = Vec::new;
+    app.remote.open_files = record_root;
+    app.execute("remote.open", Vec::new()).unwrap();
+    assert!(matches!(app.mode, Mode::HostPicker(_)), "{:?}", app.mode);
+    type_text(&mut app, "me@box");
+    let Mode::HostPicker(state) = &app.mode else {
+        panic!("no picker");
+    };
+    assert_eq!(state.rows()[0].label, "⇄ me@box  (as typed)");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(cmdline_text(&app), "remote open me@box ~/");
+    type_text(&mut app, "src/app/");
+    press(&mut app, KeyCode::Enter);
+    settle(&mut app);
+    assert_eq!(*fake.destinations.lock().unwrap(), ["me@box"]);
+    assert_eq!(
+        ASKED_ROOT.with(|r| r.borrow().clone()).as_deref(),
+        Some("/home/deb/src/app")
+    );
+}
+
+#[test]
+fn host_folders_resolve_against_home() {
+    use crate::remote::host_folder;
+    assert_eq!(host_folder("", "/home/deb"), "/home/deb");
+    assert_eq!(host_folder("~", "/home/deb/"), "/home/deb");
+    assert_eq!(host_folder("~/p/", "/home/deb"), "/home/deb/p");
+    assert_eq!(host_folder("p", "/home/deb"), "/home/deb/p");
+    assert_eq!(host_folder("/srv/x/", "/home/deb"), "/srv/x");
+    assert_eq!(host_folder("/", "/home/deb"), "/");
+    assert_eq!(host_folder("\"/a b\"", "/home/deb"), "/a b");
+}
+
 #[test]
 fn ssh_connect_without_a_host_opens_the_picker_and_esc_closes_it() {
     let (mut app, fake) = app_with(probe_ok());
@@ -152,13 +236,18 @@ fn ssh_connect_without_a_host_opens_the_picker_and_esc_closes_it() {
 }
 
 #[test]
-fn with_no_hosts_the_picker_explains_how_to_add_one() {
+fn with_no_hosts_the_picker_still_opens_for_a_typed_one() {
     let (mut app, _) = app_with(probe_ok());
     app.remote.hosts.clear();
     app.remote.ssh_aliases = Vec::new;
     app.execute("remote.open", Vec::new()).unwrap();
+    let Mode::HostPicker(state) = &app.mode else {
+        panic!("no picker: {:?}", app.mode);
+    };
+    assert!(state.rows().is_empty());
+    // Enter on nothing does nothing.
+    press(&mut app, KeyCode::Enter);
     assert!(matches!(app.mode, Mode::Normal));
-    assert!(status_line(&mut app).contains("no remote hosts"));
 }
 
 #[test]
@@ -502,6 +591,31 @@ fn remote_open_shows_the_hosts_tree_and_close_brings_back_the_local_one() {
     assert!(app.remote.workspace.is_none());
     assert_eq!(app.files_root(), local);
     assert!(app.remote.connection.is_some(), "the connection stays");
+}
+
+#[test]
+fn open_folder_in_a_remote_workspace_stays_on_the_host() {
+    new_host("open-folder");
+    let mut app = remote_workspace_app(&scratch("local-of"), &scratch("cache-of"));
+    app.execute("workspace.open_prompt", Vec::new()).unwrap();
+    assert_eq!(cmdline_text(&app), "remote open dev /home/deb/");
+}
+
+#[test]
+fn a_folder_missing_on_the_host_is_not_opened() {
+    let host = new_host("missing");
+    std::fs::remove_dir_all(&host.root).unwrap();
+    let (mut app, _) = app_with(probe_ok());
+    app.remote.open_files = open_host_files;
+    app.remote.cache_base = Some(scratch("cache-missing"));
+    app.execute("remote.open", vec!["dev".into()]).unwrap();
+    settle(&mut app);
+    assert!(app.remote.workspace.is_none());
+    let line = status_line(&mut app);
+    assert!(
+        line.contains("remote workspace not opened: cannot open deb@dev:/home/deb/p"),
+        "{line}"
+    );
 }
 
 #[test]
@@ -849,7 +963,7 @@ fn the_hint_line_names_the_mode_and_shows_its_keys() {
     app.execute("remote.open", Vec::new()).unwrap();
     let (line, bg) = hint_line(&mut app);
     assert!(
-        line.starts_with(" PICK HOST   Enter open its project  ↑↓ choose  type filter"),
+        line.starts_with(" PICK HOST   Enter choose its folder  ↑↓ choose  type filter"),
         "{line}"
     );
     assert!(line.contains("Esc close"), "{line}");

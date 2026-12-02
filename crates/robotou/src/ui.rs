@@ -592,11 +592,11 @@ fn render_workspace_picker(
 }
 
 fn render_host_picker(frame: &mut Frame, screen: Rect, state: &HostPickerState) {
-    let rows: Vec<String> = state
-        .matches()
-        .into_iter()
-        .map(|i| state.hosts[i].label.clone())
-        .collect();
+    let mut rows: Vec<String> = state.rows().into_iter().map(|h| h.label).collect();
+    if rows.is_empty() {
+        // Nothing to choose yet: a hint, which Enter and clicks ignore (there is no row).
+        rows.push("type user@host, or add a Host to ~/.ssh/config".into());
+    }
     render_popup(
         frame,
         screen,

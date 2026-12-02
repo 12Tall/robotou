@@ -36,7 +36,7 @@ every command) always stay.
 | `COMMAND` | The command line is open | Enter run, Alt+Enter new line, Tab take the suggestion (again: the next one; Shift+Tab the previous; on an empty line: plain text for the SQL pane or agent), Right/End take the dimmed rest, `/` on an empty line: shortcuts, ↑↓ lines then history, Esc cancel |
 | `ACTIONS` | The command palette is open | Enter run, ↑↓ choose, type to filter, Ctrl+U clear, Esc close |
 | `GO TO FILE` | The go-to-file popup is open | Enter open, and the same list keys |
-| `PICK HOST` | The host picker is open | Enter connect (or open its project, from `remote open`), and the same list keys |
+| `PICK HOST` | The host picker is open | Enter connect (or choose its folder, from `remote open`); a typed `user@host` is a row too; the same list keys |
 
 `WORK` is shown in cyan; the modes that take keys away from the pane are yellow.
 
@@ -84,8 +84,11 @@ lines are clickable), or Alt+O, which lists:
 
 - **Open folder…**: the command line with `workspace open <folder>`, the folders completed as
   you type (`~` is your home folder);
-- **Connect to host…**: the host picker (see Remote hosts); `remote open <host> [root]` opens a
-  root other than the profile's;
+- **Connect to host…**: the host picker (see Remote hosts), or type `user@host` in it; the
+  command line then asks for the folder there (the profile's root, else `~/`), which opens as
+  the workspace. `~/…` and relative folders are in the home folder; a folder that is not there
+  is reported, not opened. In a remote workspace **Open folder…** offers a folder on the same
+  host;
 - the recent workspaces, local and remote, newest first; Del takes one off the list;
 - the sessions saved under a name (`session save <name>`); Del twice deletes one.
 
@@ -227,8 +230,9 @@ accept key or agent login without a prompt. Host key checking is never turned of
 
 | Action | Command |
 | --- | --- |
-| Open a host's project as the workspace (pick a host) | `remote open` |
-| Open a profile's root, or a host's home directory | `remote open <profile id or alias>` |
+| Open a folder on a host as the workspace (pick or type a host, then the folder) | `remote open` |
+| Open a profile's root, or a host's home directory | `remote open <profile id, alias or user@host>` |
+| Open another folder there | `remote open <host> <folder>` (`~/p`, `p` or `/srv/p`) |
 | Back to the local project (the connection stays) | `remote close` |
 | A terminal on the host, in the workspace's root | `remote terminal` |
 | Run a build or test on the host | `term run <command>` (in a remote workspace) |
