@@ -41,6 +41,9 @@ pub use worker::{GitJob, GitResult, GitWorker};
 /// How often the status is refreshed while the panel is on screen.
 pub const REFRESH_EVERY: Duration = Duration::from_secs(5);
 
+/// How often the status is refreshed while the panel is hidden: the files tree still shows it.
+pub const HIDDEN_REFRESH_EVERY: Duration = Duration::from_secs(15);
+
 /// Saved form of the panel: the directory the repository is found from, the sub-tab, the
 /// tree/flat choice and the folded folders.
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -727,6 +730,8 @@ impl Pane for GitPane {
     }
 
     fn tick_ctx(&mut self, ctx: &mut Ctx) -> bool {
+        // Started even while hidden: the files tree shows the status it broadcasts.
+        self.ensure_started();
         let results = self
             .worker
             .as_ref()
@@ -739,11 +744,13 @@ impl Pane for GitPane {
         let visible = self
             .last_render
             .is_some_and(|at| at.elapsed() < REFRESH_EVERY);
-        if visible
-            && self
-                .last_refresh
-                .is_none_or(|at| at.elapsed() >= REFRESH_EVERY)
-        {
+        // Hidden, it still refreshes now and then: the files tree colours changed files.
+        let every = if visible {
+            REFRESH_EVERY
+        } else {
+            HIDDEN_REFRESH_EVERY
+        };
+        if self.last_refresh.is_none_or(|at| at.elapsed() >= every) {
             self.refresh();
         }
         changed
