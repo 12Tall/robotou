@@ -120,7 +120,8 @@ impl App {
         });
     }
 
-    /// The main menu (≡ at the left of the tab bar): workspaces, sessions, settings, detach, quit.
+    /// The main menu (≡ at the left of the tab bar): workspaces, sessions, the host's ports and
+    /// terminal (when connected), settings, detach, quit.
     pub fn open_main_menu(&mut self, at: (u16, u16)) {
         let item = |key: &str, label: &str, command: &str| MenuItem {
             key: key.into(),
@@ -137,7 +138,16 @@ impl App {
             ),
             item("s", "Save session as…", "session.save_prompt"),
         ];
+        // Work on the host, while connected to one.
+        if self.remote.connection.is_some() {
+            items.push(item(
+                "p",
+                "Ports: forward one here…  Ctrl+Alt+P",
+                "remote.ports",
+            ));
+        }
         if self.remote.workspace.is_some() {
+            items.push(item("t", "Terminal on the host", "remote.terminal"));
             items.push(item("c", "Close remote workspace", "remote.close"));
         }
         items.push(item(",", "Settings", "app.settings"));

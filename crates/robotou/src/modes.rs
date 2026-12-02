@@ -29,6 +29,8 @@ pub enum Mode {
     GotoFile(GotoState),
     /// The remote host picker is open.
     HostPicker(HostPickerState),
+    /// The ports popup: the host's listening ports and the forwards.
+    Ports(crate::ports::PortsState),
     /// The right-click menu is open.
     Context(crate::context_menu::ContextMenu),
     /// The workspace picker is open.
@@ -46,6 +48,7 @@ impl Mode {
             Mode::Palette(_) => "ACTIONS",
             Mode::GotoFile(_) => "GO TO FILE",
             Mode::HostPicker(_) => "PICK HOST",
+            Mode::Ports(_) => "PORTS",
             Mode::Context(_) => "MENU",
             Mode::Workspaces(_) => "WORKSPACES",
         }
@@ -79,6 +82,7 @@ impl Mode {
             Mode::GotoFile(_) => vec![("Enter", "open")],
             Mode::HostPicker(st) if st.open_workspace => vec![("Enter", "choose its folder")],
             Mode::HostPicker(_) => vec![("Enter", "connect")],
+            Mode::Ports(_) => vec![("Enter", "forward / stop"), ("type", "8080:3000")],
             Mode::Workspaces(_) => vec![("Enter", "open"), ("Del", "remove")],
         };
         keys.extend(list);

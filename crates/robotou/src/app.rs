@@ -599,6 +599,10 @@ impl App {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
+        if let Mode::Ports(state) = &mut self.mode {
+            // The forwards' states change too (starting, up, retrying): redraw now and then.
+            dirty |= state.poll();
+        }
         if let Mode::GotoFile(state) = &mut self.mode {
             dirty |= state.poll();
         }
@@ -660,6 +664,7 @@ impl App {
             Mode::Palette(_) => self.handle_palette_key(key),
             Mode::GotoFile(_) => self.handle_goto_key(key),
             Mode::HostPicker(_) => self.handle_host_picker_key(key),
+            Mode::Ports(_) => self.handle_ports_key(key),
             Mode::Workspaces(_) => self.handle_workspace_picker_key(key),
             Mode::Context(_) => self.handle_context_key(key),
         }
@@ -1213,6 +1218,7 @@ impl App {
                     | "remote.revert"
                     | "remote.diff"
                     | "remote.forward"
+                    | "remote.ports"
                     | "remote.unforward"
                     | "remote.forwards"
                     | "ssh.connect"
@@ -1359,6 +1365,7 @@ impl App {
             },
             "remote.unforward" => self.remote_unforward(&args.join(" ")),
             "remote.forwards" => self.remote_list_forwards(),
+            "remote.ports" => self.open_ports(),
             "ssh.connect" => match args.first() {
                 Some(destination) => self.ssh_connect(destination),
                 None => self.open_host_picker(false),
@@ -1799,6 +1806,11 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("session.load", "Load session")
             .slash("session load")
             .args("<session>"),
+        CommandSpec::new(
+            "remote.ports",
+            "Remote: ports on the host — forward one here, or stop a forward",
+        )
+        .slash("ports"),
         CommandSpec::new("app.quit", "Quit, ending its terminals").slash("quit"),
         CommandSpec::new(
             "app.detach",

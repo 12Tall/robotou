@@ -2785,3 +2785,62 @@ fn sql_connect_opens_a_database_on_the_host_and_writes_go_back_to_it() {
             && state_of(app, "new.db") == Some(crate::remote_files::CopyState::OnHost)
     });
 }
+
+#[cfg(unix)]
+#[test]
+fn the_ports_popup_lists_the_hosts_ports_and_forwards_and_stops_them() {
+    let open_here = free_port();
+    let held = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let taken = held.local_addr().unwrap().port();
+    let listing = format!(
+        "{REPORT}LISTEN 0 511 *:{open_here} *:* users:((\"node\",pid=12,fd=20))\n\
+         LISTEN 0 511 127.0.0.1:{taken} 0.0.0.0:*\n"
+    );
+    let (mut app, _) = app_with(Ok(RunOutput {
+        status: Some(0),
+        stdout: listing.into_bytes(),
+        stderr: String::new(),
+    }));
+    app.remote.ssh = idle_ssh("ports");
+    app.execute("remote.ports", Vec::new()).unwrap();
+    assert!(status_line(&mut app).contains("not connected"));
+    app.execute("ssh.connect", vec!["deb@dev".into()]).unwrap();
+    settle(&mut app);
+
+    app.execute("remote.ports", Vec::new()).unwrap();
+    wait_until(
+        &mut app,
+        "the host's ports never came",
+        |app| matches!(&app.mode, Mode::Ports(st) if !st.listening.is_empty()),
+    );
+    let rows = |app: &App| match &app.mode {
+        Mode::Ports(st) => crate::ports::rows(st, &app.forward_rows()),
+        _ => panic!("the popup closed"),
+    };
+    let listed = rows(&app);
+    assert_eq!(listed.len(), 2, "{listed:?}");
+    assert!(listed.iter().any(|(label, _)| label.contains("node")));
+    // The port held here goes to the next free one.
+    let moved = listed
+        .iter()
+        .find(|(_, a)| matches!(a, crate::ports::PortAction::Forward(s) if s.ends_with(&format!(":{taken}"))));
+    assert!(moved.is_some(), "{listed:?}");
+
+    // Enter forwards the first; the popup stays and shows it as a forward, first.
+    let first = listed
+        .iter()
+        .position(|(label, _)| label.contains("node"))
+        .unwrap();
+    for _ in 0..first {
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    }
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.remote.forwards.len(), 1);
+    assert_eq!(app.remote.forwards[0].rule.local, open_here);
+    let after = rows(&app);
+    assert!(after[0].0.starts_with("⇄ "), "{after:?}");
+    // The highlight followed it, so Enter again stops it.
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.remote.forwards.is_empty());
+    drop(held);
+}

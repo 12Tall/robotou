@@ -16,6 +16,7 @@ mod modes;
 mod mouse;
 mod panes;
 mod persist;
+mod ports;
 mod remote;
 mod remote_dirs;
 mod remote_files;
