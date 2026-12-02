@@ -145,7 +145,7 @@ fn ask_shows_the_dock_and_sends_to_the_current_chat() {
     let mut app = App::new_with_agent(&fixture.root(), &fake);
     app.ws.active_tab_mut().docks.agent = false;
     app.run_command("agent.ask", vec!["hello".into(), "agent".into()]);
-    assert!(app.ws.active_tab().docks.agent, "/ask shows the dock");
+    assert!(app.ws.active_tab().docks.agent, "ask shows the dock");
     assert_eq!(app.focus, Focus::Dock(DockKind::Agent));
     wait_idle(&mut app);
     assert_eq!(
@@ -174,15 +174,21 @@ fn provider_and_model_commands_change_the_model_row_from_anywhere() {
 }
 
 #[test]
-fn slash_commands_are_registered_with_their_names() {
+fn agent_commands_are_registered_with_their_names() {
     let app = App::new_default();
-    for slash in ["ask", "new-chat", "provider", "model", "effort"] {
+    for slash in [
+        "ask",
+        "agent new",
+        "agent provider",
+        "agent model",
+        "agent effort",
+    ] {
         assert!(
             app.registry
                 .list()
                 .iter()
                 .any(|spec| spec.slash.as_deref() == Some(slash)),
-            "/{slash} is a registered command"
+            "`{slash}` is a registered command"
         );
     }
 }
@@ -248,14 +254,14 @@ fn alt_t_and_alt_w_make_and_close_chats_while_the_agent_has_focus() {
 }
 
 #[test]
-fn esc_with_an_empty_input_opens_the_menu_and_with_text_clears_it() {
+fn esc_with_an_empty_input_opens_the_command_line_and_with_text_clears_it() {
     let fixture = Fixture::new();
     let fake = Fake::new();
     let mut app = agent_app(&fixture, &fake);
     app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     assert!(
-        matches!(app.mode, crate::modes::Mode::Menu),
-        "Esc opens the menu"
+        matches!(app.mode, crate::modes::Mode::CmdLine(_)),
+        "Esc opens the command line"
     );
     app.mode = crate::modes::Mode::Normal;
     type_text(&mut app, "draft");
@@ -459,9 +465,9 @@ fn a_approves_the_tool_and_the_next_edit_runs_without_a_card() {
     assert!(log.contains("approved-all"), "{log}");
 }
 
-/// Opens the action log of the agent's active chat (`/agent log`) and returns the screen.
+/// Opens the action log of the agent's active chat (`agent log`) and returns the screen.
 fn agent_log(app: &mut App) -> String {
-    app.run_cmdline("/agent log");
+    app.run_cmdline("agent log");
     screen(app)
 }
 
@@ -593,7 +599,7 @@ fn agent_log_and_compare_run_from_the_command_line() {
     type_text(&mut app, "list");
     press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     wait_idle(&mut app);
-    app.run_cmdline("/agent log");
+    app.run_cmdline("agent log");
     let shown = screen(&mut app);
     assert!(
         shown.contains("agent log"),
@@ -602,7 +608,7 @@ fn agent_log_and_compare_run_from_the_command_line() {
     assert!(shown.contains("list_dir"), "{shown}");
     assert!(shown.contains("auto"), "{shown}");
 
-    app.run_cmdline("/compare explain main");
+    app.run_cmdline("agent compare explain main");
     let (status, _) = app.status.clone().expect("a status line");
     assert!(status.starts_with("compare: 5 chats"), "{status}");
 }
@@ -760,7 +766,7 @@ fn page_mention_attaches_the_text_of_the_web_tabs_page() {
 }
 
 #[test]
-fn esc_menu_i_on_the_web_tab_prefills_at_page_in_the_agent_input() {
+fn shortcut_i_on_the_web_tab_prefills_at_page_in_the_agent_input() {
     robotou_browser::testing::install_test_agent();
     let base = robotou_browser::testing::serve(|_| {
         robotou_browser::testing::Reply::text(200, "<title>Fixture</title><p>Hello</p>")
@@ -771,7 +777,9 @@ fn esc_menu_i_on_the_web_tab_prefills_at_page_in_the_agent_input() {
     app.execute("browser.open", vec![format!("{base}/")])
         .expect("browser.open");
     wait_for_text(&mut app, "Hello");
+    // Esc opens the command line, `/` its shortcuts.
     press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
     press(&mut app, KeyCode::Char('i'), KeyModifiers::NONE);
     assert_eq!(app.focus, Focus::Dock(DockKind::Agent));
     assert!(screen(&mut app).contains("@page"), "{}", screen(&mut app));
@@ -786,9 +794,8 @@ fn plain_text_in_the_command_bar_is_sent_to_the_agent() {
     let fixture = Fixture::new();
     let mut app = agent_app(&fixture, &fake);
     press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-    press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
-    // Backspace at the start drops the slash: the agent's prompt.
-    press(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
+    // Tab on the empty line switches to the agent's prompt.
+    press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
     type_text(&mut app, "look at this");
     press(&mut app, KeyCode::Enter, KeyModifiers::ALT);
     type_text(&mut app, "and this");

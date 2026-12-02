@@ -248,8 +248,8 @@ fn empty_arguments_are_refused_with_a_message() {
     assert_eq!(
         ctx.take_requests(),
         vec![
-            robotou_core::Request::Notify("usage: /run <command>".into()),
-            robotou_core::Request::Notify("usage: /rename <name>".into()),
+            robotou_core::Request::Notify("usage: term run <command>".into()),
+            robotou_core::Request::Notify("usage: term rename <name>".into()),
         ]
     );
     assert!(names(&pane).is_empty(), "refused commands open nothing");

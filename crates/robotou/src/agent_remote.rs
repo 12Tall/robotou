@@ -204,7 +204,7 @@ impl App {
                         false,
                         format!(
                             "{done}, but only here: the host's file changed since it was read \
-                             ({why}); the user decides with /remote overwrite or /remote revert"
+                             ({why}); the user decides with remote overwrite or remote revert"
                         ),
                     )
                 }

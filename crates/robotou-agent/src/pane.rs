@@ -751,12 +751,12 @@ impl AgentPane {
         }
     }
 
-    /// `/compare <task>`: the same task on a new chat for every provider that can be built. The
+    /// `agent compare <task>`: the same task on a new chat for every provider that can be built. The
     /// providers that cannot (no key) are named in the status line.
     fn compare(&mut self, task: &str, ctx: &mut Ctx) -> Result<(), String> {
         let task = task.trim().to_string();
         if task.is_empty() {
-            return Err("usage: /compare <task>".to_string());
+            return Err("usage: agent compare <task>".to_string());
         }
         let mut opened = Vec::new();
         let mut skipped = Vec::new();
@@ -794,7 +794,7 @@ impl AgentPane {
         let result = match id {
             "agent.ask" => {
                 if rest.trim().is_empty() {
-                    Err("usage: /ask <text>".to_string())
+                    Err("usage: ask <text>".to_string())
                 } else if self.active_chat().is_busy() {
                     Err("a reply is still running: Esc stops it".to_string())
                 } else {
@@ -808,10 +808,10 @@ impl AgentPane {
             }
             "agent.provider" => match args.first() {
                 Some(name) => self.set_provider(name),
-                None => Err("usage: /provider <name>".to_string()),
+                None => Err("usage: agent provider <name>".to_string()),
             },
             "agent.model" => match rest.trim() {
-                "" => Err("usage: /model <id>".to_string()),
+                "" => Err("usage: agent model <id>".to_string()),
                 model => {
                     let model = model.to_string();
                     self.active_chat_mut().model = model;
@@ -821,7 +821,7 @@ impl AgentPane {
             },
             "agent.effort" => match args.first() {
                 Some(level) => self.set_effort(level),
-                None => Err(format!("usage: /effort {}", EFFORTS.join("|"))),
+                None => Err(format!("usage: agent effort {}", EFFORTS.join("|"))),
             },
             "agent.log" => {
                 let chat = self.active_chat();

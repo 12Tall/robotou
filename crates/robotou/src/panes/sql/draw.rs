@@ -228,7 +228,7 @@ impl SqlPane {
             .render(Rect::new(results.x, results.y, results.width, 1), buf);
         let Some(result) = &self.result else {
             Paragraph::new(
-                "No results. /sql-tables lists tables; Ctrl+Enter runs the statement at the cursor.",
+                "No results. sql tables lists tables; Ctrl+Enter runs the statement at the cursor.",
             )
             .wrap(Wrap { trim: false })
             .render(

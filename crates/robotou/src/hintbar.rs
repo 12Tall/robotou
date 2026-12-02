@@ -131,8 +131,8 @@ pub fn hints(app: &App) -> (Vec<Hint>, usize) {
         ]
     } else {
         vec![
-            Hint::command("Esc", "menu", "menu.open"),
-            Hint::command("Esc /", "command line", "cmdline.open"),
+            Hint::command("Esc", "command", "cmdline.open"),
+            Hint::command("Esc /", "shortcuts", "menu.open"),
             Hint::command(palette, "all actions", "palette.open"),
         ]
     };

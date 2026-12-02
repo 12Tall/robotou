@@ -59,7 +59,7 @@ impl DebugPane {
         if !view.active && view.frames.is_empty() {
             rows.push((
                 Line::styled(
-                    "F9 sets a breakpoint on the cursor line; /debug <program> [args] starts.",
+                    "F9 sets a breakpoint on the cursor line; debug <program> [args] starts.",
                     dim,
                 ),
                 None,

@@ -1,5 +1,5 @@
 //! Debugging in the app, against the fake adapter of `robotou_dap::testing`: its "program" is
-//! the file given to `/debug`, run one line at a time.
+//! the file given to `debug`, run one line at a time.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -115,7 +115,7 @@ fn debug_needs_a_program_that_exists() {
     let (mut app, _) = debug_app("usage");
     app.execute("debug.start", Vec::new()).unwrap();
     assert!(
-        notice(&app).starts_with("usage: /debug <program>"),
+        notice(&app).starts_with("usage: debug <program>"),
         "{}",
         notice(&app)
     );
@@ -257,7 +257,7 @@ fn a_debugger_that_cannot_start_says_so() {
     assert!(app.debug.session.is_none());
 }
 
-/// The app with gdb's own adapter on a Rust program built here: F9 in the editor, `/debug`,
+/// The app with gdb's own adapter on a Rust program built here: F9 in the editor, `debug`,
 /// the pause shown in the editor and the pane, a step, and the end. Needs gdb 14+ and rustc.
 #[test]
 #[ignore = "needs gdb 14+ and rustc"]

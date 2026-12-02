@@ -1,11 +1,11 @@
 //! The app's side of remote hosts (M7): the host picker, connecting and disconnecting, the
 //! connection on the status line, and the remote workspace.
 //!
-//! A remote workspace (`/remote open`) shows a root on the host in the files tree and go-to-file,
+//! A remote workspace (`remote open`) shows a root on the host in the files tree and go-to-file,
 //! listed over SFTP as folders are expanded. Files are edited as local copies in a cache
 //! (`<data>/remote/<host>/<root>/…`) and saved back with a conflict check: see
 //! [`crate::remote_files`]. The session keeps the local project: the local files tree is put
-//! aside and restored by `/remote close`, and it is what a session saves. The agent is refused
+//! aside and restored by `remote close`, and it is what a session saves. The agent is refused
 //! while a remote workspace is open, since its tools work on local files.
 
 use std::path::{Path, PathBuf};
@@ -50,7 +50,7 @@ pub struct RemoteWorkspace {
     pub destination: String,
     /// The profile id, or the destination: names the cache and the tmux session.
     pub key: String,
-    /// The terminal sub-tab opened by `/remote terminal`, if any.
+    /// The terminal sub-tab opened by `remote terminal`, if any.
     pub terminal: Option<String>,
     /// The root on the host.
     pub root: String,
@@ -346,7 +346,7 @@ impl App {
         if hosts.is_empty() {
             self.notify(
                 "no remote hosts: add [[remote.hosts]] to config.toml or a Host to ~/.ssh/config, \
-                 or use /ssh connect <user@host>",
+                 or use ssh connect <user@host>",
             );
             return;
         }
@@ -368,7 +368,7 @@ impl App {
         }
     }
 
-    /// `/remote open <profile id or destination>`: connects and opens the profile's root, or the
+    /// `remote open <profile id or destination>`: connects and opens the profile's root, or the
     /// home directory of a destination that no profile names.
     pub(crate) fn remote_open(&mut self, target: &str) {
         let (destination, pending) = match self.remote.hosts.iter().find(|h| h.id == target) {
@@ -498,9 +498,11 @@ impl App {
             copies,
         });
         let message = if kept > 0 {
-            format!("remote workspace {destination}:{root} · {kept} not on host: /remote push")
+            format!("remote workspace {destination}:{root} · {kept} not on host: remote push")
         } else {
-            format!("remote workspace {destination}:{root} · /remote close returns to the local project")
+            format!(
+                "remote workspace {destination}:{root} · remote close returns to the local project"
+            )
         };
         self.notify(problem.unwrap_or(message));
         // The profile's approved forwards start with its workspace.
@@ -526,7 +528,7 @@ impl App {
         Ok(())
     }
 
-    /// `/remote terminal`: a terminal on the host in the workspace's root. With tmux there it is
+    /// `remote terminal`: a terminal on the host in the workspace's root. With tmux there it is
     /// the tmux session `robotou-<profile>`, made or reattached (`new-session -A`): what runs in it
     /// keeps running when the connection drops, and the terminal reattaches by itself once the
     /// host is back. Without tmux it is a plain login shell, which ends with the connection.
@@ -540,11 +542,11 @@ impl App {
     /// panel. Returns its sub-tab name, or why there is none.
     pub(crate) fn open_remote_terminal(&mut self) -> Result<String, String> {
         let Some(ws) = self.remote.workspace.as_ref() else {
-            return Err("open a remote workspace first: /remote open".into());
+            return Err("open a remote workspace first: remote open".into());
         };
         let caps = match self.remote.connection.as_ref().map(|c| c.state()) {
             Some(ConnectionState::Connected(caps)) => caps.clone(),
-            _ => return Err("not connected to the host; /ssh status says why".into()),
+            _ => return Err("not connected to the host; ssh status says why".into()),
         };
         let (command, args) = terminal_command(ws, &caps, &self.remote.ssh);
         let name = args[0].clone();
@@ -568,7 +570,7 @@ impl App {
         Ok(name)
     }
 
-    /// `/run <command>` in a remote workspace: typed into the remote terminal (opened when
+    /// `term run <command>` in a remote workspace: typed into the remote terminal (opened when
     /// needed), so builds and tests run on the host in the project root, under the login shell.
     /// Never falls back to a local shell.
     pub(crate) fn remote_run(&mut self, line: &str) -> anyhow::Result<()> {
@@ -586,7 +588,7 @@ impl App {
     }
 
     /// Closes the remote terminal sub-tab of `ws`, if it has one. tmux keeps the session on the
-    /// host, so `/remote terminal` reattaches to it later.
+    /// host, so `remote terminal` reattaches to it later.
     fn close_remote_terminal(&mut self, terminal: Option<String>) {
         if let Some(name) = terminal {
             let mut ctx = robotou_core::Ctx::new();
@@ -597,7 +599,7 @@ impl App {
         }
     }
 
-    /// `/remote forward <rule>`: forwards a local port (on 127.0.0.1 only) to the connected host,
+    /// `remote forward <rule>`: forwards a local port (on 127.0.0.1 only) to the connected host,
     /// e.g. `8080`, `8080:3000` or `15432:db:5432`. Refused when the port is taken here.
     pub(crate) fn remote_forward(&mut self, spec: &str) {
         let rule = match robotou_remote::forward::ForwardRule::parse(spec) {
@@ -608,7 +610,7 @@ impl App {
             Some(conn) if matches!(conn.state(), ConnectionState::Connected(_)) => {
                 conn.destination().to_string()
             }
-            _ => return self.notify("not connected to a host; /ssh connect or /remote open first"),
+            _ => return self.notify("not connected to a host; ssh connect or remote open first"),
         };
         if self
             .remote
@@ -628,10 +630,10 @@ impl App {
         }
     }
 
-    /// `/remote unforward <local port>`.
+    /// `remote unforward <local port>`.
     pub(crate) fn remote_unforward(&mut self, port: &str) {
         let Ok(port) = port.trim().parse::<u16>() else {
-            return self.notify("usage: /remote unforward <local port>");
+            return self.notify("usage: remote unforward <local port>");
         };
         let before = self.remote.forwards.len();
         self.remote.forwards.retain(|f| f.rule.local != port);
@@ -642,10 +644,10 @@ impl App {
         }
     }
 
-    /// `/remote forwards`: each forward and its state.
+    /// `remote forwards`: each forward and its state.
     pub(crate) fn remote_list_forwards(&mut self) {
         if self.remote.forwards.is_empty() {
-            return self.notify("no port forwards; /remote forward <port> adds one");
+            return self.notify("no port forwards; remote forward <port> adds one");
         }
         let now = Instant::now();
         let list: Vec<String> = self
@@ -672,7 +674,7 @@ impl App {
         }
     }
 
-    /// `/remote close`: back to the local files tree. The connection stays.
+    /// `remote close`: back to the local files tree. The connection stays.
     pub(crate) fn remote_close(&mut self) {
         match self.remote.workspace.take() {
             Some(ws) => {

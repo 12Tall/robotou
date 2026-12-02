@@ -84,8 +84,8 @@ pub fn welcome(area: Rect, screen: &mut Screen) {
     let lines = [
         "Welcome to robotou.",
         "",
-        "Esc            menu",
-        "Esc /          command line",
+        "Esc            command (open, split, quit, …)",
+        "Esc /          shortcuts",
         "Ctrl+Shift+A   all actions",
         "Right click    pane menu",
         "Alt+PgUp/PgDn  tabs",

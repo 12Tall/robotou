@@ -1,4 +1,4 @@
-//! Session model: what is saved on quit or `/save` and how it is read back.
+//! Session model: what is saved on quit or `session save` and how it is read back.
 
 use std::fs;
 use std::path::{Path, PathBuf};

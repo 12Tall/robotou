@@ -92,11 +92,11 @@ impl App {
         self.process_requests(ctx.take_requests());
     }
 
-    /// Runs an `agent.*` command on the agent dock. `/ask` also shows and focuses the dock, and so
+    /// Runs an `agent.*` command on the agent dock. `ask` also shows and focuses the dock, and so
     /// does `agent.prefill` (the web tab's "send page" key).
     pub(crate) fn run_agent_command(&mut self, id: &str, args: Vec<String>) -> anyhow::Result<()> {
         if id == "agent.ask" && args.is_empty() {
-            bail!("usage: /ask <text>");
+            bail!("usage: ask <text>");
         }
         if id == "agent.ask" || id == "agent.prefill" {
             DockKind::Agent.set_visible(self.ws.active_tab_mut(), true);

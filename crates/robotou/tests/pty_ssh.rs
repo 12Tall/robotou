@@ -1,5 +1,5 @@
-//! The M7.1 gate through the real UI: connect to a real host with `/ssh connect`, see the
-//! connection and its capabilities on the status line, then `/ssh disconnect`. It needs
+//! The M7.1 gate through the real UI: connect to a real host with `ssh connect`, see the
+//! connection and its capabilities on the status line, then `ssh disconnect`. It needs
 //! `ROBOTOU_TEST_SSH_HOST`, a destination with non-interactive key login that is already in
 //! `known_hosts`, so it is not run in CI:
 //!
@@ -24,14 +24,12 @@ fn connect_and_disconnect_a_real_host_from_the_ui() {
     let mut app = App::start(&project, &home, &session, true);
     app.wait_for("local.txt");
     app.send(b"\x1b");
-    app.send(b"/");
     app.send(format!("ssh connect {host}").as_bytes());
     app.send(b"\r");
     app.wait_for(&format!("SSH {host}: connected"));
     let connected = app.contents();
 
     app.send(b"\x1b");
-    app.send(b"/");
     app.send(b"ssh disconnect");
     app.send(b"\r");
     app.wait_for(&format!("SSH {host}: disconnected"));
@@ -73,7 +71,7 @@ fn on_host(host: &str, command: &str) -> String {
 /// The M7.2 gate through the real UI: open a profile's root on the host as the workspace,
 /// open a file from go-to-file (fetched over SFTP), edit and save it and find the change on the
 /// host; then a change made on the host meanwhile stops a save, and a save that fails (the
-/// directory made read-only) keeps the text and is sent by `/remote push` once it can be. The
+/// directory made read-only) keeps the text and is sent by `remote push` once it can be. The
 /// host root is `~/robotou-remote-test/m7-2-gate`, made and removed here.
 #[test]
 #[ignore = "needs ROBOTOU_TEST_SSH_HOST and a real host"]
@@ -102,7 +100,6 @@ fn edit_and_save_a_remote_file_from_the_ui() {
     let session = format!("pty-ssh-ws-{}", std::process::id());
     let command = |app: &mut App, line: &str| {
         app.send(b"\x1b");
-        app.send(b"/");
         app.send(line.as_bytes());
         app.send(b"\r");
     };
@@ -231,7 +228,6 @@ fn a_remote_command_survives_a_lost_connection_and_the_terminal_reattaches() {
     let name = format!("pty-ssh-m73-{}", std::process::id());
     let command = |app: &mut App, line: &str| {
         app.send(b"\x1b");
-        app.send(b"/");
         app.send(line.as_bytes());
         app.send(b"\r");
     };
@@ -371,7 +367,6 @@ fn the_git_panel_shows_the_hosts_repository() {
     let session = format!("pty-ssh-git-{}", std::process::id());
     let command = |app: &mut App, line: &str| {
         app.send(b"\x1b");
-        app.send(b"/");
         app.send(line.as_bytes());
         app.send(b"\r");
     };
@@ -401,7 +396,7 @@ fn the_git_panel_shows_the_hosts_repository() {
     assert!(succeeded, "robotou exited with an error:\n{screen}");
 }
 
-/// Tasks on the host through the real UI: in a remote workspace `/run cargo test` runs on the
+/// Tasks on the host through the real UI: in a remote workspace `term run cargo test` runs on the
 /// host, in the project root, under the login shell (where `~/.cargo/bin` is on the PATH, unlike
 /// a plain `ssh host cmd`). The project is `~/robotou-remote-test/m7-4-run`, made and removed here.
 #[test]
@@ -432,7 +427,6 @@ fn run_builds_and_tests_on_the_host() {
     let name = format!("pty-ssh-run-{}", std::process::id());
     let command = |app: &mut App, line: &str| {
         app.send(b"\x1b");
-        app.send(b"/");
         app.send(line.as_bytes());
         app.send(b"\r");
     };

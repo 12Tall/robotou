@@ -634,7 +634,7 @@ impl Pane for GitPane {
                     return Handled::Yes;
                 }
                 if ctrl {
-                    ctx.run("cmdline.prefill", vec!["/commit ".into()]);
+                    ctx.run("cmdline.prefill", vec!["git commit ".into()]);
                     return Handled::Yes;
                 }
                 if alt {
@@ -771,7 +771,7 @@ impl Pane for GitPane {
                 self.refresh_pending = false;
                 self.refresh();
             }
-            "git.commit_prompt" => ctx.run("cmdline.prefill", vec!["/commit ".into()]),
+            "git.commit_prompt" => ctx.run("cmdline.prefill", vec!["git commit ".into()]),
             "git.diff" => self.activate(ctx),
             "git.toggle_stage" => self.toggle_stage(ctx),
             "git.toggle_tree" => self.toggle_flat(),

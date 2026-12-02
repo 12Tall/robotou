@@ -81,6 +81,19 @@ impl CommandSpec {
     }
 }
 
+/// What a command line names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Resolved<'a> {
+    /// A command, named by the first `words` words of the line.
+    Found {
+        spec: &'a CommandSpec,
+        words: usize,
+    },
+    /// An action that several panes have and the focused one does not: their full names.
+    Ambiguous(Vec<String>),
+    Unknown,
+}
+
 /// Holds all known commands, in registration order.
 #[derive(Debug, Default, Clone)]
 pub struct CommandRegistry {
@@ -116,6 +129,49 @@ impl CommandRegistry {
     /// Looks up a command by its command-line name.
     pub fn find_slash(&self, name: &str) -> Option<&CommandSpec> {
         self.specs.iter().find(|s| s.slash.as_deref() == Some(name))
+    }
+
+    /// The command `words` name, with the focused pane's `scope` (such as `sql`) first. Names
+    /// are `<scope> <action>` for a pane's commands and one word for the others. In order:
+    /// the first two words as a full name; the first word as an action of the focused pane;
+    /// the first word as a one-word name; the first word as the action of exactly one pane.
+    pub fn resolve(&self, words: &[String], scope: Option<&str>) -> Resolved<'_> {
+        let Some(first) = words.first() else {
+            return Resolved::Unknown;
+        };
+        let found = |name: &str, words: usize| {
+            self.find_slash(name)
+                .map(|spec| Resolved::Found { spec, words })
+        };
+        if let Some(second) = words.get(1) {
+            if let Some(hit) = found(&format!("{first} {second}"), 2) {
+                return hit;
+            }
+        }
+        if let Some(hit) = scope.and_then(|scope| found(&format!("{scope} {first}"), 1)) {
+            return hit;
+        }
+        if let Some(hit) = found(first, 1) {
+            return hit;
+        }
+        let mut owners: Vec<&CommandSpec> = self
+            .specs
+            .iter()
+            .filter(|s| {
+                s.slash
+                    .as_deref()
+                    .and_then(|name| name.split_once(' '))
+                    .is_some_and(|(_, action)| action == first)
+            })
+            .collect();
+        match owners.len() {
+            0 => Resolved::Unknown,
+            1 => Resolved::Found {
+                spec: owners.remove(0),
+                words: 1,
+            },
+            _ => Resolved::Ambiguous(owners.iter().filter_map(|s| s.slash.clone()).collect()),
+        }
     }
 
     /// All commands in registration order.
@@ -174,6 +230,59 @@ mod tests {
         );
         assert_eq!(r.get("editor.save").unwrap().title, "Save");
         assert!(r.get("missing").is_none());
+    }
+
+    fn words(line: &str) -> Vec<String> {
+        line.split_whitespace().map(str::to_string).collect()
+    }
+
+    fn resolved(r: &CommandRegistry, line: &str, scope: Option<&str>) -> Option<(String, usize)> {
+        match r.resolve(&words(line), scope) {
+            Resolved::Found { spec, words } => Some((spec.id.0.clone(), words)),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn names_resolve_with_the_focused_pane_first() {
+        let mut r = CommandRegistry::new();
+        for (id, name) in [
+            ("subtab.close", "close"),
+            ("term.close", "term close"),
+            ("sql.disconnect", "sql close"),
+            ("term.run", "term run"),
+            ("sql.execute", "sql run"),
+            ("git.commit", "git commit"),
+            ("panel.toggle_git", "git"),
+        ] {
+            r.register(CommandSpec::new(id, id).slash(name));
+        }
+        let id = |line, scope| resolved(&r, line, scope);
+        // The full name works from anywhere and uses two words.
+        assert_eq!(
+            id("sql close", Some("term")),
+            Some(("sql.disconnect".into(), 2))
+        );
+        // A bare action is the focused pane's, else the one-word command.
+        assert_eq!(id("close", Some("sql")), Some(("sql.disconnect".into(), 1)));
+        assert_eq!(
+            id("close", Some("editor")),
+            Some(("subtab.close".into(), 1))
+        );
+        assert_eq!(id("run make", Some("term")), Some(("term.run".into(), 1)));
+        // An action only one pane has works anywhere.
+        assert_eq!(
+            id("commit -m x", Some("editor")),
+            Some(("git.commit".into(), 1))
+        );
+        // A scope word alone is its own command when there is one.
+        assert_eq!(id("git", None), Some(("panel.toggle_git".into(), 1)));
+        // Several panes have `run`: the full names are offered.
+        assert_eq!(
+            r.resolve(&words("run"), Some("editor")),
+            Resolved::Ambiguous(vec!["term run".into(), "sql run".into()])
+        );
+        assert_eq!(r.resolve(&words("nope"), None), Resolved::Unknown);
     }
 
     #[test]

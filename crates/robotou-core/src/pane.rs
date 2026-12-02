@@ -64,6 +64,24 @@ impl PaneKind {
             PaneKind::Placeholder(name) => name,
         }
     }
+
+    /// The first word of this pane's commands on the command line (`term run`, `sql go`), which
+    /// can be left out while the pane has focus.
+    pub fn scope(&self) -> Option<&'static str> {
+        Some(match self {
+            PaneKind::Editor => "editor",
+            PaneKind::Files => "files",
+            PaneKind::Git => "git",
+            PaneKind::Terminal => "term",
+            PaneKind::Agent => "agent",
+            PaneKind::Problems => "problems",
+            PaneKind::Browser => "web",
+            PaneKind::Sql => "sql",
+            PaneKind::Settings => "settings",
+            PaneKind::Debug => "debug",
+            PaneKind::Usages | PaneKind::Placeholder(_) => return None,
+        })
+    }
 }
 
 /// Whether a pane used a key press.
@@ -382,11 +400,11 @@ pub trait Pane {
     fn commands(&self) -> Vec<CommandSpec> {
         Vec::new()
     }
-    /// Entries of the right-click menu. The Esc menu's entries unless the pane has better ones.
+    /// Entries of the right-click menu. The shortcut menu's entries unless the pane has better ones.
     fn context_menu(&self) -> Vec<MenuItem> {
         self.menu()
     }
-    /// Entries for the context group of the Esc menu.
+    /// Entries for the context group of the shortcut menu.
     fn menu(&self) -> Vec<MenuItem> {
         Vec::new()
     }
@@ -451,7 +469,7 @@ pub trait Pane {
     fn recent_output(&self, _lines: usize) -> Option<String> {
         None
     }
-    /// Plain text typed in the command bar (without a leading `/`) goes to this pane when it
+    /// Plain text typed in the command bar (Tab on an empty line switches to it) goes to this pane when it
     /// takes it: the prompt the bar shows (`sql`) and the command that gets the text as its one
     /// argument.
     fn bar_input(&self) -> Option<(&'static str, &'static str)> {

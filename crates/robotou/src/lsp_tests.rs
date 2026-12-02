@@ -1,5 +1,5 @@
 //! App tests with a fake language server (the `testing` module of robotou-lsp): document sync,
-//! diagnostics, the Problems pane, hover, go to definition, usages and the jump list, and `/lsp`.
+//! diagnostics, the Problems pane, hover, go to definition, usages and the jump list, and `lsp`.
 
 use std::fs;
 use std::path::PathBuf;
@@ -391,7 +391,7 @@ fn problems_pane_updates_live_when_diagnostics_arrive() {
         .count();
     assert_eq!(
         panes, 1,
-        "/problems focuses the open pane instead of adding one"
+        "problems focuses the open pane instead of adding one"
     );
 }
 

@@ -77,7 +77,7 @@ fn loading_and_error_screens() {
 fn connected_and_result_screens() {
     let mut p = SqlPane::from_state(&json!({"draft":"SELECT NULL, '', '你好';"}));
     p.conns[p.active].connected = true;
-    p.message = "Connected. Ctrl+Enter runs SQL; /sql-tables browses schema.".into();
+    p.message = "Connected. Ctrl+Enter runs SQL; sql tables browses schema.".into();
     insta::assert_snapshot!("sql_connected", screen(&mut p));
     p.result = Some(QueryResult {
         columns: vec!["null_value".into(), "empty_text".into(), "greeting".into()],
@@ -338,7 +338,7 @@ fn results_are_copied_and_exported_to_new_files() {
         ]
     );
     p.run_command("sql.copy", &s(&["xml"]), &mut ctx);
-    assert!(p.message.contains("usage: /sql-copy"), "{}", p.message);
+    assert!(p.message.contains("usage: sql copy"), "{}", p.message);
     p.run_command("sql.copy", &s(&["csv", "t"]), &mut ctx);
     assert!(p.message.contains("only for sql"), "{}", p.message);
 
@@ -366,7 +366,7 @@ fn results_are_copied_and_exported_to_new_files() {
     assert!(p.message.contains("not overwritten"), "{}", p.message);
     assert!(std::fs::read_to_string(&out).unwrap().starts_with("INSERT"));
     p.run_command("sql.export", &s(&["json"]), &mut ctx);
-    assert!(p.message.contains("usage: /sql-export"), "{}", p.message);
+    assert!(p.message.contains("usage: sql export"), "{}", p.message);
     close(&mut p);
 }
 
@@ -808,7 +808,7 @@ fn transactions_are_shown_counted_committed_and_rolled_back() {
         ("sql.connect", vec![f.path().display().to_string()]),
     ] {
         let err = p.command(id, &args).unwrap_err().to_string();
-        assert!(err.contains("/sql-commit or /sql-rollback"), "{id}: {err}");
+        assert!(err.contains("sql commit or sql rollback"), "{id}: {err}");
     }
     assert!(p.conns[p.active].connected && p.conns[p.active].tx_open);
 
@@ -865,7 +865,7 @@ fn a_failed_run_all_in_a_transaction_can_be_rolled_back() {
     p.command("sql.run_all", &[]).unwrap();
     wait(&mut p);
     assert!(
-        p.message.ends_with("/sql-rollback undoes them"),
+        p.message.ends_with("sql rollback undoes them"),
         "{}",
         p.message
     );
@@ -993,7 +993,7 @@ fn data_view_cells_are_edited_rows_deleted_and_saved_in_a_savepoint() {
         ("sql.readonly", vec![]),
     ] {
         let err = p.command(id, &args).unwrap_err().to_string();
-        assert!(err.contains("/sql-save or /sql-discard"), "{id}: {err}");
+        assert!(err.contains("sql save or sql discard"), "{id}: {err}");
     }
 
     // Paging and sorting keep them.
@@ -1118,7 +1118,7 @@ fn views_are_shown_but_not_edited_and_saves_join_an_open_transaction() {
     p.start_save().unwrap();
     wait(&mut p);
     assert!(
-        p.message.contains("/sql-commit writes them"),
+        p.message.contains("sql commit writes them"),
         "{}",
         p.message
     );
@@ -1344,7 +1344,7 @@ fn several_databases_stay_open_and_the_active_one_takes_the_statements() {
     p.command("sql.use", &[]).unwrap();
     assert_eq!(
         p.message,
-        "Connections: 1 db.sqlite ●, ▸2 second.sqlite. /sql-use <number|name>"
+        "Connections: 1 db.sqlite ●, ▸2 second.sqlite. sql use <number|name>"
     );
     assert!(p.command("sql.use", &["9".into()]).is_err());
 

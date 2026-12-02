@@ -342,7 +342,7 @@ impl EditorPane {
         self.lsp_at_cursor(ctx, |pos| LspCallKind::SignatureHelp { pos });
     }
 
-    /// `/signature` and the palette: parameter help for the call around the cursor.
+    /// `editor signature` and the palette: parameter help for the call around the cursor.
     pub(crate) fn signature_help_command(&mut self, ctx: &mut Ctx) {
         let Some(buf) = self.active_buffer() else {
             return;

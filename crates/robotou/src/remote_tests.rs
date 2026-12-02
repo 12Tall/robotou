@@ -92,7 +92,6 @@ fn press(app: &mut App, code: KeyCode) {
 fn ssh_connect_shows_the_connection_whatever_has_focus_and_disconnect_clears_it() {
     let (mut app, fake) = app_with(probe_ok());
     press(&mut app, KeyCode::Esc);
-    press(&mut app, KeyCode::Char('/'));
     for c in "ssh connect deb@dev".chars() {
         press(&mut app, KeyCode::Char(c));
     }
@@ -844,7 +843,7 @@ fn the_hint_line_names_the_mode_and_shows_its_keys() {
     let (mut app, _) = app_with(probe_ok());
     let (line, bg) = hint_line(&mut app);
     assert!(line.starts_with(" WORK "), "{line}");
-    assert!(line.contains("Esc menu  Esc / command line"), "{line}");
+    assert!(line.contains("Esc command  Esc / shortcuts"), "{line}");
     assert_eq!(bg, Color::Cyan);
 
     app.execute("remote.open", Vec::new()).unwrap();
@@ -911,7 +910,7 @@ fn remote_terminal_needs_a_remote_workspace() {
 fn with_a_full_screen_program_the_hint_line_says_esc_goes_to_it() {
     let (mut app, _) = app_with(probe_ok());
     app.execute("panel.toggle_terminal", Vec::new()).unwrap();
-    assert!(hint_line(&mut app).0.contains("Esc menu"));
+    assert!(hint_line(&mut app).0.contains("Esc command"));
     // The program switches to the alternate screen, as vim, htop and tmux do.
     app.execute("term.run", vec!["\x1b[?1049h".into()]).unwrap();
     let (line, _) = hint_line(&mut app);
@@ -1491,7 +1490,7 @@ impl FlakyLink {
 /// outage a save is kept and queued and the forward waits; when the host is back the forward
 /// is up again, the queued save reaches the host and the language server is started again; an
 /// edit queued before quitting is sent when the app opens the workspace again; a file changed
-/// on the host is not overwritten, and `/remote diff` shows both sides.
+/// on the host is not overwritten, and `remote diff` shows both sides.
 /// Needs `ROBOTOU_TEST_SSH_HOST=user@address` (port 22), `nc`, and rust-analyzer on the host;
 /// the project is `~/robotou-remote-test/m7-5-gate`, made and removed here.
 #[cfg(unix)]
@@ -1666,7 +1665,7 @@ fn offline_forwarding_and_language_servers_survive_an_outage_on_a_real_host() {
     settle_files(&mut app);
 
     // e. Changed on the host meanwhile: a save is refused, nothing is overwritten, and
-    //    /remote diff shows both sides.
+    //    remote diff shows both sides.
     app.open_file(lib.clone());
     editor_text(&mut app, &lib);
     on_host(
@@ -1924,7 +1923,7 @@ fn in_a_remote_workspace_gdb_runs_on_the_host_with_host_paths() {
     assert!(app
         .status
         .as_ref()
-        .is_some_and(|(s, _)| s.starts_with("usage: /debug")));
+        .is_some_and(|(s, _)| s.starts_with("usage: debug")));
 }
 
 /// Debugging in a remote workspace on a real host (M7.7): gdb runs on the host behind ssh,

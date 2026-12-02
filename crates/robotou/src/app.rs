@@ -150,7 +150,7 @@ pub struct App {
     pub registry: CommandRegistry,
     /// Key bindings.
     pub keymap: Keymap,
-    /// Normal input, the Esc menu, the command line or the palette.
+    /// Normal input, the shortcut menu, the command line or the palette.
     pub mode: Mode,
     /// Transient message and when it was set.
     pub status: Option<(String, Instant)>,
@@ -170,7 +170,7 @@ pub struct App {
     pub persist: bool,
     /// When the session was last saved.
     pub last_save: Instant,
-    /// The editor pane that had focus most recently; `/open` and commands go there.
+    /// The editor pane that had focus most recently; `open` and commands go there.
     pub last_editor: Option<PaneId>,
     /// The first Ctrl+Q with unsaved files was shown; a second one quits.
     pub quit_armed: bool,
@@ -623,7 +623,7 @@ impl App {
             .is_some_and(|b| b.command.as_str() == "app.quit")
     }
 
-    /// Remembers the centre editor that has focus, so that `/open` goes there.
+    /// Remembers the centre editor that has focus, so that `open` goes there.
     fn note_editor_focus(&mut self) {
         if self.focus != Focus::Center {
             return;
@@ -670,10 +670,12 @@ impl App {
 
     pub fn handle_normal_key(&mut self, key: KeyEvent) {
         if key.code == KeyCode::Esc {
+            // Esc opens the command line, unless the pane has something to close or cancel
+            // (or runs a full-screen program).
             if self.focused_wants_esc() {
                 self.dispatch_to_pane(key);
             } else {
-                self.mode = Mode::Menu;
+                self.mode = Mode::CmdLine(CmdLineState::default());
             }
             return;
         }
@@ -1043,12 +1045,12 @@ impl App {
         Ok(())
     }
 
-    /// Runs a `term.*` command on the terminal dock, whether or not it has focus. `/run` also
+    /// Runs a `term.*` command on the terminal dock, whether or not it has focus. `term run` also
     /// shows and focuses the dock so the output can be seen.
     fn run_terminal_command(&mut self, id: &str, args: Vec<String>) -> anyhow::Result<()> {
         if id == "term.run" {
             if args.is_empty() {
-                bail!("usage: /run <command>");
+                bail!("usage: term run <command>");
             }
             if self.remote.workspace.is_some() {
                 return self.remote_run(&args.join(" "));
@@ -1087,7 +1089,14 @@ impl App {
     /// Opens the command line with `args` joined as its text (a leading slash is dropped).
     fn prefill_cmdline(&mut self, args: &[String]) {
         let line = args.join(" ");
-        let text: Vec<char> = line.strip_prefix('/').unwrap_or(&line).chars().collect();
+        let line = line.strip_prefix('/').unwrap_or(&line);
+        // The focused pane's own commands are shown without its name, as they can be typed.
+        let line = self
+            .focused_kind()
+            .scope()
+            .and_then(|scope| line.strip_prefix(scope)?.strip_prefix(' '))
+            .unwrap_or(line);
+        let text: Vec<char> = line.chars().collect();
         let cursor = text.len();
         self.mode = Mode::CmdLine(CmdLineState {
             text,
@@ -1157,7 +1166,7 @@ impl App {
             "tab.next" => self.switch_tab(|ws| ws.next_tab()),
             "tab.prev" => self.switch_tab(|ws| ws.prev_tab()),
             "tab.goto" => {
-                let name = args.first().context("usage: /tab <name>")?;
+                let name = args.first().context("usage: tab <name>")?;
                 if !self.ws.select_tab_named(name) {
                     bail!("no tab named {name}");
                 }
@@ -1197,7 +1206,7 @@ impl App {
             }
             "editor.open" => {
                 if args.is_empty() {
-                    bail!("usage: /open <path>");
+                    bail!("usage: open <path>");
                 }
                 self.open_file(PathBuf::from(args.join(" ")));
             }
@@ -1223,7 +1232,7 @@ impl App {
                     match args.first() {
                         Some(name) if *name != self.session_name => self.persist = true,
                         _ => bail!(
-                            "not saving over session {}: use /save <new name>",
+                            "not saving over session {}: use session save <new name>",
                             self.session_name
                         ),
                     }
@@ -1247,7 +1256,7 @@ impl App {
             "remote.forward" => match args.first() {
                 Some(spec) => self.remote_forward(spec),
                 None => self.notify(
-                    "usage: /remote forward <port>, <local>:<remote> or <local>:<host>:<remote>",
+                    "usage: remote forward <port>, <local>:<remote> or <local>:<host>:<remote>",
                 ),
             },
             "remote.unforward" => self.remote_unforward(&args.join(" ")),
@@ -1265,7 +1274,10 @@ impl App {
                 self.notify(text);
             }
             "session.load" => {
-                let name = args.first().context("usage: /load <session>")?.clone();
+                let name = args
+                    .first()
+                    .context("usage: session load <session>")?
+                    .clone();
                 self.load_named(&name)?;
                 self.notify(format!("loaded session {name}"));
             }
@@ -1535,7 +1547,7 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("focus.down", "Focus down"),
         CommandSpec::new("pane.split_right", "Split right").slash("vsplit"),
         CommandSpec::new("pane.split_down", "Split down").slash("split"),
-        CommandSpec::new("pane.close", "Close pane").slash("close"),
+        CommandSpec::new("pane.close", "Close pane").slash("pane close"),
         CommandSpec::new("pane.resize", "Resize pane"),
         CommandSpec::new("pane.zoom", "Zoom pane").slash("zoom"),
         CommandSpec::new("panel.toggle_files", "Toggle files panel").slash("files"),
@@ -1543,15 +1555,16 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("panel.toggle_terminal", "Toggle terminal panel").slash("term"),
         CommandSpec::new("panel.toggle_agent", "Toggle agent panel").slash("agent"),
         CommandSpec::new("agent.ask", "Ask the agent").slash("ask"),
-        CommandSpec::new("agent.new_chat", "New agent chat").slash("new-chat"),
-        CommandSpec::new("agent.provider", "Agent: set provider").slash("provider"),
-        CommandSpec::new("agent.model", "Agent: set model").slash("model"),
-        CommandSpec::new("agent.effort", "Agent: set effort").slash("effort"),
+        CommandSpec::new("agent.new_chat", "New agent chat").slash("agent new"),
+        CommandSpec::new("agent.provider", "Agent: set provider").slash("agent provider"),
+        CommandSpec::new("agent.model", "Agent: set model").slash("agent model"),
+        CommandSpec::new("agent.effort", "Agent: set effort").slash("agent effort"),
         CommandSpec::new("agent.cancel", "Agent: stop reply"),
         CommandSpec::new("agent.cycle_provider", "Agent: next provider"),
         CommandSpec::new("agent.log", "Agent: action log of this chat").slash("agent log"),
-        CommandSpec::new("agent.compare", "Agent: same task on every provider").slash("compare"),
-        CommandSpec::new("browser.open", "Browser: open URL").slash("open-url"),
+        CommandSpec::new("agent.compare", "Agent: same task on every provider")
+            .slash("agent compare"),
+        CommandSpec::new("browser.open", "Browser: open URL").slash("web go"),
         CommandSpec::new("browser.search", "Browser: search the web").slash("web"),
         CommandSpec::new("browser.new_tab", "Browser: new page tab"),
         CommandSpec::new("browser.back", "Browser: back"),
@@ -1560,33 +1573,33 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("browser.home", "Browser: home page"),
         CommandSpec::new("browser.copy_url", "Browser: copy URL"),
         CommandSpec::new("browser.focus_address", "Browser: focus address bar"),
-        CommandSpec::new("subtab.prev", "Previous sub-tab"),
-        CommandSpec::new("subtab.next", "Next sub-tab"),
-        CommandSpec::new("subtab.new", "New sub-tab"),
-        CommandSpec::new("subtab.close", "Close sub-tab"),
+        CommandSpec::new("subtab.prev", "Previous sub-tab").slash("prev"),
+        CommandSpec::new("subtab.next", "Next sub-tab").slash("next"),
+        CommandSpec::new("subtab.new", "New sub-tab").slash("new"),
+        CommandSpec::new("subtab.close", "Close sub-tab").slash("close"),
         CommandSpec::new("pane.send_esc", "Send Esc to pane"),
-        CommandSpec::new("term.new", "New terminal session").slash("new"),
-        CommandSpec::new("term.rename", "Rename terminal session").slash("rename"),
-        CommandSpec::new("term.run", "Run command in terminal").slash("run"),
-        CommandSpec::new("term.next", "Next terminal session").slash("next"),
-        CommandSpec::new("term.prev", "Previous terminal session").slash("prev"),
-        CommandSpec::new("term.close", "Close terminal session").slash("close-tab"),
+        CommandSpec::new("term.new", "New terminal session").slash("term new"),
+        CommandSpec::new("term.rename", "Rename terminal session").slash("term rename"),
+        CommandSpec::new("term.run", "Run command in terminal").slash("term run"),
+        CommandSpec::new("term.next", "Next terminal session").slash("term next"),
+        CommandSpec::new("term.prev", "Previous terminal session").slash("term prev"),
+        CommandSpec::new("term.close", "Close terminal session").slash("term close"),
         CommandSpec::new("term.scroll_bottom", "Terminal: scroll to bottom"),
         CommandSpec::new("editor.open", "Open file").slash("open"),
         CommandSpec::new("editor.next_tab", "Editor: next tab"),
         CommandSpec::new("editor.prev_tab", "Editor: previous tab"),
-        CommandSpec::new("editor.close_tab", "Editor: close tab").slash("close-file"),
+        CommandSpec::new("editor.close_tab", "Editor: close tab").slash("editor close"),
         CommandSpec::new("goto.file", "Go to file"),
-        CommandSpec::new("editor.save", "Save file").slash("w"),
+        CommandSpec::new("editor.save", "Save file").slash("editor save"),
         CommandSpec::new("editor.undo", "Undo"),
         CommandSpec::new("editor.redo", "Redo"),
         CommandSpec::new("editor.duplicate_line", "Duplicate line"),
         CommandSpec::new("editor.toggle_comment", "Toggle comment"),
-        CommandSpec::new("editor.find", "Find in file").slash("find"),
+        CommandSpec::new("editor.find", "Find in file").slash("editor find"),
         CommandSpec::new("editor.replace", "Replace in file"),
         CommandSpec::new("editor.find_next", "Find next"),
         CommandSpec::new("editor.find_prev", "Find previous"),
-        CommandSpec::new("editor.goto_line", "Go to line").slash("goto"),
+        CommandSpec::new("editor.goto_line", "Go to line").slash("editor go"),
         CommandSpec::new("files.refresh", "Refresh file tree"),
         CommandSpec::new("palette.open", "Command palette"),
         CommandSpec::new("cmdline.open", "Command line"),
@@ -1625,17 +1638,17 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("ssh.connect", "SSH: connect to a host").slash("ssh connect"),
         CommandSpec::new("ssh.disconnect", "SSH: disconnect").slash("ssh disconnect"),
         CommandSpec::new("ssh.status", "SSH: connection status").slash("ssh status"),
-        CommandSpec::new("session.save", "Save session").slash("save"),
-        CommandSpec::new("session.load", "Load session").slash("load"),
+        CommandSpec::new("session.save", "Save session").slash("session save"),
+        CommandSpec::new("session.load", "Load session").slash("session load"),
         CommandSpec::new("app.quit", "Quit").slash("quit"),
         CommandSpec::new("keys.show", "Show all keys").slash("keys"),
-        CommandSpec::new("git.commit", "Git commit").slash("commit"),
-        CommandSpec::new("git.push", "Git push").slash("push"),
+        CommandSpec::new("git.commit", "Git commit").slash("git commit"),
+        CommandSpec::new("git.push", "Git push").slash("git push"),
         CommandSpec::new("git.refresh", "Refresh git panel"),
         CommandSpec::new("editor.hover", "Show documentation"),
         CommandSpec::new("editor.open_url", "Open URL under cursor in browser"),
-        CommandSpec::new("lsp.goto_definition", "Go to definition"),
-        CommandSpec::new("lsp.references", "Find usages").slash("usages"),
+        CommandSpec::new("lsp.goto_definition", "Go to definition").slash("editor definition"),
+        CommandSpec::new("lsp.references", "Find usages").slash("editor usages"),
         CommandSpec::new("nav.back", "Navigate back"),
         CommandSpec::new("nav.forward", "Navigate forward"),
         CommandSpec::new("problems.open", "Show problems").slash("problems"),
@@ -1652,9 +1665,9 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("problems.prev", "Previous problem"),
         CommandSpec::new("lsp.status", "Language servers").slash("lsp"),
         CommandSpec::new("editor.complete", "Complete"),
-        CommandSpec::new("editor.signature_help", "Signature help").slash("signature"),
-        CommandSpec::new("lsp.rename", "Rename symbol"),
-        CommandSpec::new("lsp.format", "Format document").slash("format"),
+        CommandSpec::new("editor.signature_help", "Signature help").slash("editor signature"),
+        CommandSpec::new("lsp.rename", "Rename symbol").slash("editor rename"),
+        CommandSpec::new("lsp.format", "Format document").slash("editor format"),
         CommandSpec::new("lsp.code_action", "Code actions"),
     ];
     for spec in specs
