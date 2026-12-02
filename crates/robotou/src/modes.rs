@@ -71,7 +71,7 @@ impl Mode {
                     ("Enter", "run"),
                     ("Tab", "complete"),
                     ("/", "shortcuts"),
-                    ("↑↓", "history"),
+                    ("↑↓", "choose/history"),
                     ("Esc", "cancel"),
                 ]
             }
@@ -247,6 +247,8 @@ pub struct CmdLineState {
     pub selected: usize,
     /// The last key was Tab or Shift+Tab: the next one moves to another suggestion.
     pub cycling: bool,
+    /// The highlight was moved with Up/Down: Enter takes it rather than running the line.
+    pub arrowed: bool,
     /// Once the command is known: its name, arguments and title, shown above the line.
     pub signature: Option<String>,
     /// Position in the history while browsing with Up/Down.
@@ -562,6 +564,7 @@ impl App {
     pub(crate) fn suggest(&mut self, st: &mut CmdLineState) {
         st.suggestions.clear();
         st.selected = 0;
+        st.arrowed = false;
         st.cycling = false;
         st.signature = None;
         let text = st.text();
@@ -690,6 +693,19 @@ impl App {
                 st.text.insert(st.cursor, '\n');
                 st.cursor += 1;
             }
+            // After choosing with the arrows, Enter takes the suggestion (as Tab does); the next
+            // Enter runs the line.
+            KeyCode::Enter
+                if st.arrowed
+                    && st
+                        .suggestions
+                        .get(st.selected)
+                        .is_some_and(|s| s.line != st.text()) =>
+            {
+                let selected = st.selected;
+                self.take_suggestion(&mut st, selected);
+                keep_suggestions = true;
+            }
             KeyCode::Enter => {
                 match st.plain {
                     Some((_, command)) => self.run_plain(&st.entry(), command, st.text()),
@@ -735,6 +751,20 @@ impl App {
             }
             // Within several lines, Up and Down move between them; from the first or last
             // line they browse the history.
+            // With suggestions shown (and not browsing the history), the arrows choose one.
+            KeyCode::Up | KeyCode::Down
+                if !st.suggestions.is_empty() && st.history_pos.is_none() =>
+            {
+                let count = st.suggestions.len();
+                st.selected = if key.code == KeyCode::Down {
+                    (st.selected + 1) % count
+                } else {
+                    (st.selected + count - 1) % count
+                };
+                st.arrowed = true;
+                st.cycling = false;
+                keep_suggestions = true;
+            }
             KeyCode::Up if crate::cmdbar::vertical(&st.text, st.cursor, true).is_some() => {
                 st.cursor = crate::cmdbar::vertical(&st.text, st.cursor, true).expect("checked");
             }

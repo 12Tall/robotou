@@ -35,7 +35,7 @@ every command) always stay.
 | --- | --- | --- |
 | `WORK` | Keys go to the focused pane: typing edits, the pane's shortcuts apply | The pane's own keys, then Esc command, Esc / shortcuts and all actions; with a full-screen program in the terminal (vim, htop, tmux) Esc goes to it, and the line says so |
 | `MENU` | The shortcut menu is open | a letter runs an entry, Esc goes back to work |
-| `COMMAND` | The command line is open | Enter run, Alt+Enter new line, Tab take the suggestion (again: the next one; Shift+Tab the previous; on an empty line: plain text for the SQL pane or agent), Right/End take the dimmed rest, `/` on an empty line: shortcuts, ↑↓ lines then history, Esc cancel |
+| `COMMAND` | The command line is open | Enter run, Alt+Enter new line, Tab take the suggestion (again: the next one; Shift+Tab the previous; on an empty line: plain text for the SQL pane or agent), Right/End take the dimmed rest, `/` on an empty line: shortcuts, ↑↓ choose a suggestion (Enter then takes it, as Tab does), else lines then history, Esc cancel |
 | `ACTIONS` | The command palette is open | Enter run, ↑↓ choose, type to filter, Ctrl+U clear, Esc close |
 | `GO TO FILE` | The go-to-file popup is open | Enter open, and the same list keys |
 | `PICK HOST` | The host picker is open | Enter connect (or choose its folder, from `remote open`); a typed `user@host` is a row too; the same list keys |
