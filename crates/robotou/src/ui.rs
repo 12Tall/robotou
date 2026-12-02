@@ -95,6 +95,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         Mode::Palette(state) => render_palette(frame, area, app, state),
         Mode::GotoFile(state) => render_goto(frame, area, state),
         Mode::HostPicker(state) => render_host_picker(frame, area, state),
+        Mode::Ports(state) => render_ports(frame, area, app, state),
         Mode::Workspaces(state) => render_workspace_picker(frame, area, state),
         _ => {}
     }
@@ -585,6 +586,24 @@ fn render_workspace_picker(
         frame,
         screen,
         " Open a workspace (Del removes) ",
+        &state.query,
+        &rows,
+        state.selected,
+    );
+}
+
+fn render_ports(frame: &mut Frame, screen: Rect, app: &App, state: &crate::ports::PortsState) {
+    let mut rows: Vec<String> = crate::ports::rows(state, &app.forward_rows())
+        .into_iter()
+        .map(|(label, _)| label)
+        .collect();
+    if let Some(note) = &state.note {
+        rows.push(format!("  ({note})"));
+    }
+    render_popup(
+        frame,
+        screen,
+        " Ports on the host — Enter forwards here or stops ",
         &state.query,
         &rows,
         state.selected,

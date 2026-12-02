@@ -256,6 +256,7 @@ accept key or agent login without a prompt. Host key checking is never turned of
 | After a conflict: replace the host's file with yours | `remote overwrite` |
 | After a conflict: take the host's file instead of yours | `remote revert` |
 | Compare your copy with the host's file | `remote diff` |
+| Pick a port the host listens on and forward it here (Enter again stops it) | `ports` (Ctrl+Alt+P, or ≡ → Ports) |
 | Forward a local port to the host | `remote forward 8080`, `8080:3000` or `15432:db:5432` |
 | Stop forwarding / list forwards | `remote unforward <port>` / `remote forwards` |
 | Connect only (pick a host) | `ssh connect` |
@@ -302,6 +303,11 @@ half written, and it keeps its permissions. The status line says `saved to the h
   the host, so diagnostics, hover, completion and going to a definition work; a definition in a
   file not opened yet is fetched first. After an outage the servers are started again. A rename
   that would change files not fetched yet is not applied (open them first).
+
+**Ports** (`ports`, Ctrl+Alt+P, or ≡ → Ports) lists the TCP ports the host listens on (from
+`ss`, `netstat` or `lsof`, with the program when the host says), the forwards running first
+(⇄). Enter forwards a port to the same port here, or the next free one when something here holds
+it, and stops a forward; the popup stays open. Typing filters, or types a rule such as `8080:3000`.
 
 **Port forwards** listen on `127.0.0.1` only, never on the network: `remote forward 8080` makes
 `http://127.0.0.1:8080` reach port 8080 on the host (`8080:3000` reaches its port 3000,
