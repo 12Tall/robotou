@@ -329,7 +329,7 @@ While a remote workspace is open:
   says so: Alt+F12 leaves the terminal panel, Ctrl+Shift+A opens the actions;
 - the git panel shows the repository on the host: log, changes, diffs, staging, commit and push
   all run there (`ssh <host> -- cd <dir> && git …`, never prompting), and changed files are
-  coloured in the files tree. A repository whose top level is above the workspace root works
+  coloured and badged (M, A, U, D; ● on a folder holding changes) in the files tree. A repository whose top level is above the workspace root works
   too. The editor's change marks in the gutter are not shown for remote files yet;
 - `term run <command>` types the command into the remote terminal (opening it when needed), so it runs
   on the host in the project root under your login shell, with its PATH (`~/.cargo/bin` and the

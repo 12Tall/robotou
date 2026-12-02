@@ -105,14 +105,16 @@ impl FilesPane {
         self.git_status = map;
     }
 
-    /// Colour of a row: by status letter for files, blue for folders that contain changes.
+    /// Colour of a row's name: by git status letter for a changed file; folders bold blue,
+    /// dotfiles and dot-folders dimmed, other files plain.
     fn row_style(&self, row: &Row) -> Style {
+        if row.is_dir && row.name.starts_with('.') {
+            return Style::default().fg(Color::Indexed(245));
+        }
         if row.is_dir {
-            return if self.git_dirty_dirs.contains(&row.path) {
-                Style::default().fg(Color::Blue)
-            } else {
-                Style::default()
-            };
+            return Style::default()
+                .fg(Color::Indexed(110))
+                .add_modifier(Modifier::BOLD);
         }
         let colour = match self.git_status.get(&row.path) {
             Some('M') => Color::Blue,
@@ -120,9 +122,31 @@ impl FilesPane {
             Some('?' | 'D' | 'U') => Color::Red,
             Some('R' | 'C') => Color::Cyan,
             Some('!') => Color::DarkGray,
+            _ if row.name.starts_with('.') => Color::Indexed(245),
             _ => return Style::default(),
         };
         Style::default().fg(colour)
+    }
+
+    /// The git badge at the right of a row: the file's status letter in its colour, or `●` on a
+    /// folder that holds changes.
+    fn badge(&self, row: &Row) -> Option<(&'static str, Color)> {
+        if row.is_dir {
+            return self
+                .git_dirty_dirs
+                .contains(&row.path)
+                .then_some(("●", Color::Indexed(179)));
+        }
+        Some(match self.git_status.get(&row.path)? {
+            'M' => ("M", Color::Blue),
+            'A' => ("A", Color::Green),
+            '?' => ("U", Color::Red),
+            'D' => ("D", Color::Red),
+            'U' => ("!", Color::Red),
+            'R' => ("R", Color::Cyan),
+            'C' => ("C", Color::Cyan),
+            _ => return None,
+        })
     }
 
     /// Rebuilds the pane from a saved state. A root that no longer exists falls back to the
@@ -327,24 +351,19 @@ impl Pane for FilesPane {
         } else if index >= self.top + height {
             self.top = index + 1 - height;
         }
-        let selected_style = if focused {
-            Style::default().add_modifier(Modifier::REVERSED)
+        // The selected row is a bar, so its colours stay readable: blue when focused.
+        let bar = if focused {
+            Style::default().bg(Color::Indexed(24))
         } else {
-            Style::default().add_modifier(Modifier::BOLD)
+            Style::default().bg(Color::Indexed(237))
         };
+        let guide = Style::default().fg(Color::Indexed(238));
+        let fold = Style::default().fg(Color::Indexed(244));
+        let width = area.width as usize;
         for (offset, row) in rows.iter().skip(self.top).take(height).enumerate() {
             let y = area.y + offset as u16;
-            let marker = match (row.is_dir, row.expanded) {
-                (true, true) => "▾ ",
-                (true, false) => "▸ ",
-                (false, _) => "  ",
-            };
             let selected = self.top + offset == index;
-            let style = self.row_style(row).patch(if selected {
-                selected_style
-            } else {
-                Style::default()
-            });
+            let on = |style: Style| if selected { style.patch(bar) } else { style };
             screen.set_style(
                 Rect {
                     x: area.x,
@@ -352,25 +371,39 @@ impl Pane for FilesPane {
                     width: area.width,
                     height: 1,
                 },
-                style,
+                on(Style::default()),
             );
-            let lead = format!("{}{marker}", "  ".repeat(row.depth));
-            let width = area.width as usize;
-            let (mut x, _) = screen.set_stringn(area.x, y, &lead, width, style);
+            let mut x = area.x;
+            let mut put = |x: &mut u16, text: &str, style: Style| {
+                let used = usize::from(*x - area.x);
+                (*x, _) = screen.set_stringn(*x, y, text, width.saturating_sub(used), on(style));
+            };
+            // Indent guides, one per level.
+            put(&mut x, &"│ ".repeat(row.depth), guide);
+            let marker = match (row.is_dir, row.expanded) {
+                (true, true) => "▾ ",
+                (true, false) => "▸ ",
+                (false, _) => "  ",
+            };
+            put(&mut x, marker, fold);
             if icons::shown() {
                 let (icon, colour) = icons::icon(&row.name, row.is_dir, row.expanded);
-                let used = usize::from(x - area.x);
-                let icon_style = if selected { style } else { style.fg(colour) };
-                (x, _) = screen.set_stringn(
-                    x,
-                    y,
-                    format!("{icon} "),
-                    width.saturating_sub(used),
-                    icon_style,
-                );
+                put(&mut x, &format!("{icon} "), Style::default().fg(colour));
             }
-            let used = usize::from(x - area.x);
-            screen.set_stringn(x, y, &row.name, width.saturating_sub(used), style);
+            put(&mut x, &row.name, self.row_style(row));
+            // The git badge, at the right edge when there is room after the name.
+            if let Some((badge, colour)) = self.badge(row) {
+                let right = area.x + area.width.saturating_sub(2);
+                if right > x {
+                    screen.set_stringn(
+                        right,
+                        y,
+                        badge,
+                        1,
+                        on(Style::default().fg(colour).add_modifier(Modifier::BOLD)),
+                    );
+                }
+            }
         }
     }
 
@@ -761,14 +794,26 @@ mod tests {
         };
         assert_eq!(fg_of("main.rs"), Color::Blue);
         assert_eq!(fg_of("README.md"), Color::Red);
-        assert_eq!(fg_of(".gitignore"), Color::Reset, "clean file");
-        assert_eq!(fg_of("src"), Color::Blue, "folder tinted");
-        let root_name = project
-            .0
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .into_owned();
-        assert_eq!(fg_of(&root_name), Color::Blue, "root tinted");
+        assert_eq!(
+            fg_of(".gitignore"),
+            Color::Indexed(245),
+            "clean dotfile, dimmed"
+        );
+        assert_eq!(fg_of("src"), Color::Indexed(110), "folders are blue");
+        // The badge at the right edge of each row: the status letter, `●` on folders.
+        let badge_of = |name: &str| {
+            (0..area.height)
+                .find_map(|y| {
+                    let text: String = (0..area.width).map(|x| screen[(x, y)].symbol()).collect();
+                    text.contains(&format!(" {name}"))
+                        .then(|| screen[(area.width - 2, y)].clone())
+                })
+                .expect("row is drawn")
+        };
+        assert_eq!(badge_of("main.rs").symbol(), "M");
+        assert_eq!(badge_of("main.rs").fg, Color::Blue);
+        assert_eq!(badge_of("README.md").symbol(), "U");
+        assert_eq!(badge_of("src").symbol(), "●", "a folder holding changes");
+        assert_eq!(badge_of(".gitignore").symbol(), " ", "clean");
     }
 }
