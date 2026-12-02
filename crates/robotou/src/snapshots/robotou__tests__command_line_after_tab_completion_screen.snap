@@ -1,14 +1,13 @@
 ---
 source: crates/robotou/src/tests.rs
-assertion_line: 358
 expression: screen(&mut app)
 ---
 " 1 code   2 sql   3 web   4 settings                                    files   git   term   agent  "
 " files ────────────────────┐ editor ────────────────────────────────────────────────────────────────"
-" ▾ project                 │ Welcome to robotou.                                                    "
-"   ▸ src                   │                                                                        "
-"     .gitignore            │ Esc            command (open, split, quit, …)                          "
-"     README.md             │ Esc /          shortcuts                                               "
+" ▾ 🗁 project               │ Welcome to robotou.                                                    "
+"   ▸ 🗀 src                 │                                                                        "
+"     ⚑ .gitignore          │ Esc            command (open, split, quit, …)                          "
+"     🗎 README.md           │ Esc /          shortcuts                                               "
 "                           │ Ctrl+Shift+A   all actions                                             "
 "                           │ Right click    pane menu                                               "
 "                           │ Alt+PgUp/PgDn  tabs                                                    "

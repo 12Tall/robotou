@@ -2411,6 +2411,7 @@ dependencies = [
  "robotou-core",
  "serde",
  "serde_json",
+ "unicode-width",
 ]
 
 [[package]]
