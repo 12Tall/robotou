@@ -167,7 +167,7 @@ fn method(choice: Graphics) -> Method {
             let probed = probed();
             // A VTE draws octants: the one robotou runs in, or (inside tmux) the one around it.
             let vte = vte_draws_octants(env) || probed.outer_vte.is_some_and(|v| v >= 8000);
-            detect(env).is_none() && !probed.kitty && !probed.sixel && vte
+            detect(env).is_none() && !probed.kitty && !probed.sixel && !probed.outer_sixel && vte
         }
         _ => false,
     };
@@ -182,9 +182,11 @@ fn method(choice: Graphics) -> Method {
 fn picker(choice: Graphics) -> Picker {
     let probed = probed();
     let protocol = match choice {
+        // Inside tmux, sixel the terminal around it has goes to it through tmux (the picker
+        // wraps it for tmux's passthrough).
         Graphics::Auto => detect(|name| std::env::var(name).ok()).or(if probed.kitty {
             Some(ProtocolType::Kitty)
-        } else if probed.sixel {
+        } else if probed.sixel || probed.outer_sixel {
             Some(ProtocolType::Sixel)
         } else {
             None
@@ -268,6 +270,17 @@ impl PixelView {
             100 => self.method.name().to_string(),
             percent => format!("{} · {percent}%", self.method.name()),
         }
+    }
+
+    /// How to get a sharper view, when there is a way: a VTE drawing octants shows real images
+    /// once sixel is on in its profile (off by default).
+    pub(super) fn sharper(&self) -> Option<&'static str> {
+        let vte = probed().outer_vte.is_some()
+            || std::env::var_os("VTE_VERSION").is_some_and(|v| !v.is_empty());
+        (matches!(self.method, Method::Octants(_)) && vte).then_some(
+            "for full resolution, turn on SIXEL images in GNOME Terminal (Preferences → your \
+             profile → Compatibility), then restart robotou",
+        )
     }
 
     fn zoom_percent(&self) -> u32 {
