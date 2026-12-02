@@ -11,6 +11,7 @@ use robotou_core::layout::{MAX_RATIO, MIN_RATIO};
 use robotou_core::{Ctx, DividerId, DockSizes, Handled, Hit, PaneId, SplitDir};
 
 use crate::app::{App, DockKind};
+use crate::hintbar::HintAction;
 use crate::modes::Mode;
 use crate::ui;
 
@@ -58,6 +59,9 @@ impl App {
     /// Handles a mouse event; `now` is the time of the event, taken as an argument so that
     /// double clicks can be tested.
     pub fn handle_mouse_at(&mut self, ev: MouseEvent, now: Instant) {
+        if ev.kind == MouseEventKind::Down(MouseButton::Left) && self.click_hint(ev) {
+            return;
+        }
         if !matches!(self.mode, Mode::Normal) {
             if ev.kind == MouseEventKind::Down(MouseButton::Left) {
                 self.click_in_overlay(ev);
@@ -264,6 +268,28 @@ impl App {
             Some((column, row, now))
         };
         double
+    }
+
+    /// A click on a hint of the hint line does what its key does. Returns whether there was one.
+    fn click_hint(&mut self, ev: MouseEvent) -> bool {
+        let Some(action) = self
+            .hint_targets
+            .iter()
+            .find(|(rect, _)| contains(*rect, ev.column, ev.row))
+            .map(|(_, action)| action.clone())
+        else {
+            return false;
+        };
+        match action {
+            HintAction::Command(id) => self.run_command(id, Vec::new()),
+            HintAction::Keys(keys) => {
+                for key in keys {
+                    self.handle_key(key);
+                }
+            }
+            HintAction::None => {}
+        }
+        true
     }
 
     /// A click while the menu, command line, palette or go-to-file popup is open closes it.

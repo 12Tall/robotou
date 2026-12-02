@@ -1579,3 +1579,41 @@ fn the_command_bar_offers_the_tab_s_commands_first_and_keeps_a_history_per_tab()
     };
     assert_eq!(state.text(), "nosuch code-line");
 }
+
+#[test]
+fn clicking_a_hint_does_what_its_key_does() {
+    use crate::hintbar::HintAction;
+    let target = |app: &App, wanted: &HintAction| {
+        app.hint_targets
+            .iter()
+            .find(|(_, action)| action == wanted)
+            .map(|(rect, _)| *rect)
+            .unwrap_or_else(|| panic!("no hint for {wanted:?}"))
+    };
+    let mut app = App::new_default();
+    draw(&mut app);
+    // The space before a hint is not part of it.
+    let (first, _) = app.hint_targets[0].clone();
+    click(&mut app, first.x - 1, first.y);
+    assert!(
+        matches!(app.mode, Mode::Normal),
+        "a click beside a hint does nothing"
+    );
+    let menu = target(&app, &HintAction::Command("menu.open"));
+    click(&mut app, menu.x + 1, menu.y);
+    assert!(matches!(app.mode, Mode::Menu));
+
+    // In the menu, the hint to leave it is a key: Esc.
+    draw(&mut app);
+    let back = target(
+        &app,
+        &HintAction::Keys(vec![KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]),
+    );
+    click(&mut app, back.x, back.y);
+    assert!(matches!(app.mode, Mode::Normal));
+
+    draw(&mut app);
+    let palette = target(&app, &HintAction::Command("palette.open"));
+    click(&mut app, palette.x + palette.width - 1, palette.y);
+    assert!(matches!(app.mode, Mode::Palette(_)));
+}

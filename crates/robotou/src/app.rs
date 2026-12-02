@@ -176,6 +176,8 @@ pub struct App {
     pub quit_armed: bool,
     /// Rectangles of the last render, for mouse hit testing.
     pub hitmap: HitMap,
+    /// The clickable hints of the hint line, as last drawn.
+    pub hint_targets: Vec<(Rect, crate::hintbar::HintAction)>,
     /// A divider is being dragged.
     pub drag: Option<Drag>,
     /// The pane that received the last left press, which keeps getting its drags.
@@ -257,6 +259,7 @@ impl App {
             last_editor: None,
             quit_armed: false,
             hitmap: HitMap::new(),
+            hint_targets: Vec::new(),
             drag: None,
             press_target: None,
             last_click: None,

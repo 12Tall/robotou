@@ -10,6 +10,7 @@ use robotou_core::hitmap::contains;
 use robotou_core::{Hit, HitMap, Pane};
 
 use crate::app::{App, DockKind};
+use crate::hintbar::{self, HintAction};
 use crate::modes::{CmdLineState, GotoState, HostPickerState, Mode, PaletteState, MENU_GLOBAL};
 
 /// The rows of the screen: tab bar, body, status line and hint line.
@@ -69,15 +70,20 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     app.hitmap = hits;
 
     let cut = render_status(frame, r.status, app);
-    match &app.mode {
-        Mode::CmdLine(state) => render_cmdline(frame, r.hint, app, state),
+    let hint_targets = match &app.mode {
+        Mode::CmdLine(state) => {
+            render_cmdline(frame, r.hint, app, state);
+            Vec::new()
+        }
         _ => {
-            render_hint(frame, r.hint, app);
+            let targets = render_hint(frame, r.hint, app);
             if cut {
                 render_message(frame, r.status, app);
             }
+            targets
         }
-    }
+    };
+    app.hint_targets = hint_targets;
     match &app.mode {
         Mode::Menu => render_menu(frame, r.body, app),
         Mode::Palette(state) => render_palette(frame, area, app, state),
@@ -256,41 +262,12 @@ fn mode_label(mode: &Mode) -> Span<'static> {
     )
 }
 
-fn render_hint(frame: &mut Frame, area: Rect, app: &App) {
-    let mut text = String::new();
-    let keys = app.mode.keys();
-    if keys.is_empty() {
-        let chord = app
-            .keymap
-            .chord_for("palette.open")
-            .unwrap_or_else(|| "Ctrl+Shift+A".to_string());
-        let program_has_esc = app
-            .panes
-            .get(&app.focused_id())
-            .is_some_and(|p| p.wants_esc());
-        if program_has_esc {
-            // A full-screen program (vim, htop, tmux) gets Esc; robotou's shortcuts still work.
-            let leave = app
-                .keymap
-                .chord_for("panel.toggle_terminal")
-                .unwrap_or_else(|| "Alt+F12".to_string());
-            text.push_str(&format!(
-                " Esc goes to the program · {chord} actions · {leave} terminal panel"
-            ));
-        } else {
-            text.push_str(&format!(" Esc menu · Esc / commands · {chord} actions"));
-        }
-        if let Some(pane) = app.panes.get(&app.focused_id()) {
-            for (key, label) in pane.hints() {
-                text.push_str(&format!(" · {key} {label}"));
-            }
-        }
-    } else {
-        let parts: Vec<String> = keys.iter().map(|(k, l)| format!("{k} {l}")).collect();
-        text = format!(" {}", parts.join(" · "));
-    }
-    let line = Line::from(vec![mode_label(&app.mode), Span::raw(text)]);
-    frame.render_widget(Paragraph::new(line), area);
+fn render_hint(frame: &mut Frame, area: Rect, app: &App) -> Vec<(Rect, HintAction)> {
+    let label = mode_label(&app.mode);
+    let (mut spans, targets) = hintbar::spans(app, area, hintbar::mode_width(&app.mode));
+    spans.insert(0, label);
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    targets
 }
 
 /// The command bar: as many rows as its text takes (wrapped, and at its newlines), up to a third
