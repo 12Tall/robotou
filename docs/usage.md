@@ -2,6 +2,11 @@
 
 ## Navigation
 
+A new workspace shows the files tree and the editor. Git, the terminal and the agent are
+hidden until you open them: click `git`, `term` or `agent` at the right of the tab bar, or use
+Alt+F12 for the terminal. Panes are separated by a line; the focused pane's title is highlighted.
+Pane numbers show while the Esc menu is open, where 1-9 focuses a pane.
+
 | Action | Key / command |
 | --- | --- |
 | Context menu / command line | Esc / Esc then `/` |

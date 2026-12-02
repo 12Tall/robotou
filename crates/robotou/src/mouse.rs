@@ -27,16 +27,6 @@ pub struct Drag {
     pub area: Rect,
 }
 
-/// The area inside a pane's border.
-fn inner_of(rect: Rect) -> Rect {
-    Rect {
-        x: rect.x.saturating_add(1),
-        y: rect.y.saturating_add(1),
-        width: rect.width.saturating_sub(2),
-        height: rect.height.saturating_sub(2),
-    }
-}
-
 /// `pos` as a share of `start..start + len`, which may be below 0 or above 1 (the caller clamps).
 fn share(pos: u16, start: u16, len: u16) -> f32 {
     if len == 0 {
@@ -235,7 +225,7 @@ impl App {
         self.pane_rects(self.screen)
             .into_iter()
             .find(|(p, _)| *p == id)
-            .map(|(_, rect)| inner_of(rect))
+            .map(|(_, rect)| ui::chrome(rect, ui::regions(self.screen).body).inner)
     }
 
     /// The area a divider divides on the current screen.

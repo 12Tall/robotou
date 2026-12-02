@@ -196,13 +196,9 @@ impl Layout {
 /// `true` = `b`), the split direction, the 2-cell boundary and the split's whole area.
 pub type DividerSpot = (Vec<bool>, SplitDir, Rect, Rect);
 
-/// Width of a divider in cells: the last cell of child `a` and the first of child `b`. Both
-/// children draw their own border there, so the divider covers exactly the two borders.
-const DIVIDER_CELLS: u16 = 2;
-
 impl Layout {
-    /// Every split of the tree drawn in `area`, root first. The boundary rectangle is
-    /// [`DIVIDER_CELLS`] cells wide (or tall) and straddles the children's borders.
+    /// Every split of the tree drawn in `area`, root first. The boundary is the line between the
+    /// children: the first one's right border column, or the second one's header row.
     pub fn dividers(&self, area: Rect) -> Vec<DividerSpot> {
         let mut out = Vec::new();
         self.collect_dividers(area, &mut Vec::new(), &mut out);
@@ -215,14 +211,16 @@ impl Layout {
         };
         let (ra, rb) = split_rect(area, *dir, *ratio);
         let boundary = match dir {
+            // The first pane's right border.
             SplitDir::Right => Rect {
                 x: (area.x + ra.width).saturating_sub(1),
-                width: DIVIDER_CELLS.min(area.width),
+                width: 1.min(area.width),
                 ..area
             },
+            // The second pane's header row.
             SplitDir::Down => Rect {
-                y: (area.y + ra.height).saturating_sub(1),
-                height: DIVIDER_CELLS.min(area.height),
+                y: rb.y,
+                height: 1.min(rb.height),
                 ..area
             },
         };
@@ -468,18 +466,19 @@ mod tests {
         let l = three();
         let spots = l.dividers(area());
         assert_eq!(spots.len(), 2);
-        // Root: 1 | (2 over 3). The boundary is the last column of pane 1 and the first of the right side.
+        // Root: 1 | (2 over 3). The boundary is pane 1's right border, its last column.
         let (path, dir, boundary, whole) = &spots[0];
         assert!(path.is_empty());
         assert_eq!(*dir, SplitDir::Right);
         assert_eq!(*whole, area());
-        assert_eq!(*boundary, Rect::new(49, 0, 2, 30));
+        assert_eq!(*boundary, Rect::new(49, 0, 1, 30));
         // The nested split sits in the right half and is reached by path [true].
         let (path, dir, boundary, whole) = &spots[1];
         assert_eq!(path, &vec![true]);
         assert_eq!(*dir, SplitDir::Down);
         assert_eq!(*whole, Rect::new(50, 0, 50, 30));
-        assert_eq!(*boundary, Rect::new(50, 14, 50, 2));
+        // The header row of pane 3, the first row below pane 2.
+        assert_eq!(*boundary, Rect::new(50, 15, 50, 1));
     }
 
     #[test]
@@ -490,8 +489,8 @@ mod tests {
         assert!(l.set_ratio_at(&[true], 0.95));
         let spots = l.dividers(area());
         assert_eq!(
-            spots[1].2.y, 26,
-            "first child is 27 rows: boundary on its last row"
+            spots[1].2.y, 27,
+            "first child is 27 rows: boundary on the second child's header row"
         );
         assert!(l.set_ratio_at(&[], 0.0));
         assert!(matches!(l, Layout::Split { ratio, .. } if (ratio - MIN_RATIO).abs() < 1e-6));
