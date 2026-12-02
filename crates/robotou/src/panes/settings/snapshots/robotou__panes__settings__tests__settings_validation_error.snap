@@ -2,7 +2,7 @@
 source: crates/robotou/src/panes/settings/tests.rs
 expression: screen(&mut p)
 ---
-Settings: config.toml * unsaved | RESTART REQUIRED — active settings unchanged
+Settings › config.toml ● unsaved   RESTART REQUIRED — active settings unchanged
 <CONFIG>/config.toml
 Operation failed — Esc: return
 

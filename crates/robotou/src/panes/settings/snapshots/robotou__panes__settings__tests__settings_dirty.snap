@@ -2,7 +2,7 @@
 source: crates/robotou/src/panes/settings/tests.rs
 expression: screen(&mut p)
 ---
-Settings: config.toml * unsaved | no live reload
+Settings › config.toml ● unsaved   changes apply after restarting robotou
 <CONFIG>/config.toml
  1 [agent]
  2 provider = 'ollama'

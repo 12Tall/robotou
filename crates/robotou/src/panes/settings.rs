@@ -8,7 +8,8 @@ use ratatui::{
     buffer::Buffer,
     crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent},
     layout::Rect,
-    style::{Color, Style},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
     widgets::{Paragraph, Widget, Wrap},
 };
 use robotou_core::{CommandSpec, Ctx, Handled, MenuItem, Pane, PaneEvent, PaneKind};
@@ -16,7 +17,29 @@ use robotou_editor::EditorPane;
 use std::path::PathBuf;
 use storage::{Document, FileKind};
 
-const HELP: &str = "Settings v1 — changes apply only after restarting robotou\n\nc: open/create config.toml     k: open/create keymap.toml\nCtrl+S: validate and save     F1: help/editor     Esc: return\n/settings-reload: reload from disk (conflicts are never force-overwritten)\n\nconfig.toml example (local Ollama; install the model separately):\n[agent]\nprovider = \"ollama\"\neffort = \"medium\"  # low, medium, high, xhigh, max\nmax_tool_rounds = 25  # 1..100\nshow_pages = true\n[providers.ollama]\nmodel = \"llama3.1\"\nbase_url = \"http://localhost:11434/v1\"\napi_key_env = \"\"  # variable NAME only for remote providers, never the secret\n\nDefaults: Claude provider; medium effort; 25 tool rounds; show_pages=true.\nBrowser: Bing search; home=\"about:home\".\nLSP commands: rust-analyzer; pyright-langserver --stdio;\ntypescript-language-server --stdio; clangd; gopls; taplo lsp stdio.\nOverride with [lsp.rust] command=[\"rust-analyzer\"] or enabled=false.\nRemote hosts: [[remote.hosts]] id=\"dev\" destination=\"user@host\" root=\"/abs/path\";\naddress, port, user and keys stay in ~/.ssh/config.\n\nkeymap.toml example:\n[[bind]]\nkey = \"ctrl+s\"\ncommand = \"settings.save\"\nwhen = \"settings\"\nAn empty command removes the binding.\n\nNo environment secret values are read by this editor. Config drafts are not\nsaved in sessions. Unrelated sections/comments are preserved as typed.\nFiles over 1 MiB and symlink files are not edited. PgUp/PgDn scroll help/errors.";
+/// The examples at the foot of the overview.
+const EXAMPLES: &str = "# config.toml: a local Ollama model (install the model separately)
+[agent]
+provider = \"ollama\"        # default: claude
+effort = \"medium\"          # low, medium, high, xhigh, max
+[providers.ollama]
+model = \"llama3.1\"
+base_url = \"http://localhost:11434/v1\"
+api_key_env = \"\"           # a variable's NAME for remote providers, never the secret
+
+[lsp.rust]                  # language servers: another command, or enabled = false
+command = [\"rust-analyzer\"]
+
+[[remote.hosts]]            # address, port, user and keys stay in ~/.ssh/config
+id = \"dev\"
+destination = \"user@host\"
+root = \"/abs/path\"
+
+# keymap.toml: an empty command removes the binding
+[[bind]]
+key = \"ctrl+s\"
+command = \"settings.save\"
+when = \"settings\"";
 
 #[derive(Clone, Copy)]
 enum Pending {
@@ -53,7 +76,7 @@ impl SettingsPane {
             help: true,
             info_scroll: 0,
             restart_required: false,
-            message: "Open a configuration file to edit. Nothing is applied live.".into(),
+            message: "c or k opens a file to edit.".into(),
             editor_area: Rect::default(),
         }
     }
@@ -63,6 +86,78 @@ impl SettingsPane {
             .map(|b| b.rope.to_string())
             .unwrap_or_default()
     }
+    /// The overview: the two files and whether they exist, what config.toml sets, the keys,
+    /// then examples.
+    fn overview(&self) -> Vec<Line<'static>> {
+        let heading = |text: &str| {
+            Line::from(Span::styled(
+                text.to_string(),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ))
+        };
+        let key = |k: &str| Span::styled(format!("{k:<7}"), Style::default().fg(Color::Yellow));
+        let dim = Style::default().fg(Color::DarkGray);
+        let mut lines = vec![heading("Files")];
+        let Some(dir) = &self.dir else {
+            lines.push(Line::from(
+                "  no configuration folder here (HOME is not set)",
+            ));
+            return lines;
+        };
+        for (k, kind, name) in [
+            ("c", FileKind::Config, "config.toml"),
+            ("k", FileKind::Keymap, "keymap.toml"),
+        ] {
+            let path = dir.join(name);
+            let open = self.document.as_ref().is_some_and(|d| d.kind == kind);
+            let state = if open {
+                Span::styled("open", Style::default().fg(Color::Green))
+            } else if path.is_file() {
+                Span::raw("")
+            } else {
+                Span::styled("not made yet", dim)
+            };
+            lines.push(Line::from(vec![
+                Span::raw("  "),
+                key(k),
+                Span::styled(
+                    format!("{name:<13}"),
+                    Style::default().add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!("{}  ", home_short(&path)), dim),
+                state,
+            ]));
+        }
+        lines.push(Line::default());
+        lines.push(heading("In config.toml"));
+        lines.extend(config_summary(&dir.join("config.toml")));
+        lines.push(Line::default());
+        lines.push(heading("Keys"));
+        for (k, what) in [
+            ("c / k", "open config.toml / keymap.toml to edit"),
+            ("Ctrl+S", "check the file and save it"),
+            ("F1", "this page, or back to the file"),
+            ("Esc", "back to the file"),
+            ("PgUp/Dn", "scroll this page"),
+        ] {
+            lines.push(Line::from(vec![
+                Span::raw("  "),
+                key(k),
+                Span::raw(format!(" {what}")),
+            ]));
+        }
+        lines.push(Line::default());
+        lines.push(heading("Examples"));
+        lines.extend(
+            EXAMPLES
+                .lines()
+                .map(|l| Line::from(Span::styled(format!("  {l}"), dim))),
+        );
+        lines
+    }
+
     fn dirty(&self) -> bool {
         self.document
             .as_ref()
@@ -150,6 +245,56 @@ impl SettingsPane {
             ctx.notify(self.message.clone());
         }
     }
+}
+
+/// `path` with the home folder written `~`.
+fn home_short(path: &std::path::Path) -> String {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    match home.as_deref().and_then(|h| path.strip_prefix(h).ok()) {
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
+    }
+}
+
+/// One line per table of the config file at `path`: its name and its values (tables inside it
+/// by name), or why there is nothing to show.
+fn config_summary(path: &std::path::Path) -> Vec<Line<'static>> {
+    let dim = Style::default().fg(Color::DarkGray);
+    let note = |text: &str| vec![Line::from(Span::styled(format!("  {text}"), dim))];
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return note("nothing yet: every setting has its default");
+    };
+    let table = match text.parse::<toml::Table>() {
+        Ok(table) => table,
+        Err(_) => return note("not valid TOML: open it (c) to see where"),
+    };
+    if table.is_empty() {
+        return note("nothing set: every setting has its default");
+    }
+    let mut lines = Vec::new();
+    for (name, value) in &table {
+        let shown = match value {
+            toml::Value::Table(inner) => inner
+                .iter()
+                .map(|(k, v)| match v {
+                    toml::Value::Table(_) => format!("[{k}]"),
+                    v => format!("{k} = {v}"),
+                })
+                .collect::<Vec<_>>()
+                .join("  "),
+            toml::Value::Array(items) => format!("{} entries", items.len()),
+            other => other.to_string(),
+        };
+        lines.push(Line::from(vec![
+            Span::raw("  "),
+            Span::styled(
+                format!("{name:<13}"),
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(shown),
+        ]));
+    }
+    lines
 }
 
 pub fn commands() -> Vec<CommandSpec> {
@@ -248,36 +393,46 @@ impl Pane for SettingsPane {
             .as_ref()
             .map(|d| d.kind.name())
             .unwrap_or("overview");
-        let header = format!(
-            "Settings: {name}{} | {}",
-            if self.dirty() { " * unsaved" } else { "" },
-            if self.restart_required {
-                "RESTART REQUIRED — active settings unchanged"
-            } else {
-                "no live reload"
-            }
-        );
-        Paragraph::new(header)
-            .style(Style::default().fg(Color::Cyan))
-            .render(
-                Rect::new(area.x, area.y, area.width, area.height.min(1)),
-                buf,
-            );
-        let path = self
-            .document
-            .as_ref()
-            .map(|d| d.path.display().to_string())
-            .or_else(|| self.dir.as_ref().map(|d| d.display().to_string()))
-            .unwrap_or("configuration directory unavailable".into());
-        Paragraph::new(path).render(
-            Rect::new(
-                area.x,
-                area.y.saturating_add(1),
-                area.width,
-                area.height.saturating_sub(1).min(1),
-            ),
+        let accent = Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD);
+        let dim = Style::default().fg(Color::DarkGray);
+        let mut header = vec![Span::styled("Settings", accent)];
+        if self.document.is_some() {
+            header.push(Span::raw(format!(" › {name}")));
+        }
+        if self.dirty() {
+            header.push(Span::styled(
+                " ● unsaved",
+                Style::default().fg(Color::Yellow),
+            ));
+        }
+        header.push(if self.restart_required {
+            Span::styled(
+                "   RESTART REQUIRED — active settings unchanged",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else {
+            Span::styled("   changes apply after restarting robotou", dim)
+        });
+        Paragraph::new(Line::from(header)).render(
+            Rect::new(area.x, area.y, area.width, area.height.min(1)),
             buf,
         );
+        // The open file's path; the overview lists both files itself.
+        if let Some(doc) = &self.document {
+            Paragraph::new(Span::styled(home_short(&doc.path), dim)).render(
+                Rect::new(
+                    area.x,
+                    area.y.saturating_add(1),
+                    area.width,
+                    area.height.saturating_sub(1).min(1),
+                ),
+                buf,
+            );
+        }
         let body = Rect::new(
             area.x,
             area.y.saturating_add(2),
@@ -293,26 +448,14 @@ impl Pane for SettingsPane {
         } else if self.pending.is_some() {
             Paragraph::new("Unsaved settings draft\n\ns: validate and save\nd: discard draft changes\nEsc: cancel\n\nFor workspace navigation/quit, repeat the command after resolving this prompt.").wrap(Wrap{trim:false}).render(body,buf);
         } else if self.help || self.document.is_none() {
-            let paths = self
-                .dir
-                .as_ref()
-                .map(|d| {
-                    format!(
-                        "Config: {}\nKeys: {}\n\n",
-                        d.join("config.toml").display(),
-                        d.join("keymap.toml").display()
-                    )
-                })
-                .unwrap_or_default();
-            Paragraph::new(format!("{paths}{HELP}"))
-                .wrap(Wrap { trim: false })
+            Paragraph::new(self.overview())
                 .scroll((self.info_scroll, 0))
                 .render(body, buf);
         } else {
             self.editor.render(body, buf, focused);
         }
         if area.height > 2 {
-            Paragraph::new(self.message.as_str())
+            Paragraph::new(Span::styled(self.message.as_str(), dim))
                 .render(Rect::new(area.x, area.bottom() - 1, area.width, 1), buf);
         }
     }
