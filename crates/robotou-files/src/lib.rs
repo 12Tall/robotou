@@ -2,6 +2,7 @@
 //! in the session. Keys move the selection, expand and collapse directories, and open files
 //! through [`Ctx::open_file`].
 
+pub mod icons;
 pub mod tree;
 
 use std::collections::{HashMap, HashSet};
@@ -338,8 +339,8 @@ impl Pane for FilesPane {
                 (true, false) => "▸ ",
                 (false, _) => "  ",
             };
-            let text = format!("{}{marker}{}", "  ".repeat(row.depth), row.name);
-            let style = self.row_style(row).patch(if self.top + offset == index {
+            let selected = self.top + offset == index;
+            let style = self.row_style(row).patch(if selected {
                 selected_style
             } else {
                 Style::default()
@@ -353,7 +354,23 @@ impl Pane for FilesPane {
                 },
                 style,
             );
-            screen.set_stringn(area.x, y, text, area.width as usize, style);
+            let lead = format!("{}{marker}", "  ".repeat(row.depth));
+            let width = area.width as usize;
+            let (mut x, _) = screen.set_stringn(area.x, y, &lead, width, style);
+            if icons::shown() {
+                let (icon, colour) = icons::icon(&row.name, row.is_dir, row.expanded);
+                let used = usize::from(x - area.x);
+                let icon_style = if selected { style } else { style.fg(colour) };
+                (x, _) = screen.set_stringn(
+                    x,
+                    y,
+                    format!("{icon} "),
+                    width.saturating_sub(used),
+                    icon_style,
+                );
+            }
+            let used = usize::from(x - area.x);
+            screen.set_stringn(x, y, &row.name, width.saturating_sub(used), style);
         }
     }
 
@@ -688,6 +705,25 @@ mod tests {
     }
 
     #[test]
+    fn rows_show_an_icon_before_the_name() {
+        let project = Project::new("icons");
+        let mut pane = ready(FilesPane::new(&project.0));
+        let area = Rect::new(0, 0, 40, 6);
+        let mut screen = Screen::empty(area);
+        pane.render(area, &mut screen, false);
+        let text: String = (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| screen[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("▸ 🗀 src"), "{text}");
+        assert!(text.contains("🗎 README.md"), "{text}");
+    }
+
+    #[test]
     fn git_status_colours_files_and_tints_their_folders() {
         let project = Project::new("colours");
         let mut pane = ready(FilesPane::new(&project.0));
@@ -705,38 +741,34 @@ mod tests {
         let area = Rect::new(0, 0, 60, 8);
         let mut screen = Screen::empty(area);
         pane.render(area, &mut screen, false);
-        let row_of = |name: &str| {
+        // The colour of `name` where it is drawn (its first letter).
+        let fg_of = |name: &str| {
             (0..area.height)
-                .find(|y| {
-                    (0..area.width)
-                        .map(|x| screen[(x, *y)].symbol())
-                        .collect::<String>()
-                        .contains(name)
+                .find_map(|y| {
+                    let row: Vec<&str> = (0..area.width).map(|x| screen[(x, y)].symbol()).collect();
+                    let text: String = row.concat();
+                    let at = text.find(&format!(" {name}"))?;
+                    // Byte offset to cell: count the cells whose symbols come before it.
+                    let mut bytes = 0;
+                    let column = row.iter().position(|s| {
+                        let here = bytes > at;
+                        bytes += s.len();
+                        here
+                    })?;
+                    Some(screen[(column as u16, y)].fg)
                 })
                 .expect("row is drawn")
         };
-        assert_eq!(screen[(2, row_of("main.rs"))].fg, Color::Blue);
-        assert_eq!(screen[(2, row_of("README.md"))].fg, Color::Red);
-        assert_eq!(
-            screen[(2, row_of(".gitignore"))].fg,
-            Color::Reset,
-            "clean file"
-        );
-        assert_eq!(
-            screen[(2, row_of("▾ src"))].fg,
-            Color::Blue,
-            "folder tinted"
-        );
+        assert_eq!(fg_of("main.rs"), Color::Blue);
+        assert_eq!(fg_of("README.md"), Color::Red);
+        assert_eq!(fg_of(".gitignore"), Color::Reset, "clean file");
+        assert_eq!(fg_of("src"), Color::Blue, "folder tinted");
         let root_name = project
             .0
             .file_name()
             .unwrap()
             .to_string_lossy()
             .into_owned();
-        assert_eq!(
-            screen[(2, row_of(&root_name))].fg,
-            Color::Blue,
-            "root tinted"
-        );
+        assert_eq!(fg_of(&root_name), Color::Blue, "root tinted");
     }
 }

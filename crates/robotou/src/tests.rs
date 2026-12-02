@@ -1819,3 +1819,11 @@ fn the_command_bar_completes_tab_names_and_project_files() {
     press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
     assert_eq!(bar_text(&app), "open src/main.rs");
 }
+
+#[test]
+fn files_icons_setting_is_read_and_checked() {
+    use crate::persist::files_icons;
+    assert_eq!(files_icons(""), Ok(None));
+    assert_eq!(files_icons("[files]\nicons = false\n"), Ok(Some(false)));
+    assert!(files_icons("[files]\nicons = \"no\"\n").is_err());
+}

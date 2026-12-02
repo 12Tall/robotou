@@ -171,6 +171,9 @@ engine = "auto"       # auto (Chromium when found) | chromium | text
 # chromium = "/usr/bin/chromium"   # instead of looking for one
 graphics = "auto"     # pixel view: auto | kitty | sixel | iterm2 | halfblocks
 
+[files]
+icons = true          # icons before names in the files tree; false if your font shows boxes
+
 [lsp.rust]
 command = ["rust-analyzer"]
 

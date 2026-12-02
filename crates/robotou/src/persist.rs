@@ -67,15 +67,33 @@ pub fn start(session_name: &str, fresh: bool) -> App {
             remote_notice = Some(format!("remote hosts ignored: {err}"));
         }
     }
+    let files_notice = match files_icons(&config_text) {
+        Ok(icons) => {
+            robotou_files::icons::set_shown(icons.unwrap_or(true));
+            None
+        }
+        Err(err) => Some(err),
+    };
     app.run_command("browser.configure", vec![config_text.clone()]);
     app.run_command(
         "agent.configure",
         vec![root.to_string_lossy().into_owned(), config_text],
     );
-    if let Some(message) = notice.or(lsp_notice).or(remote_notice) {
+    if let Some(message) = notice.or(lsp_notice).or(remote_notice).or(files_notice) {
         app.notify(message);
     }
     app
+}
+
+/// `[files] icons` of a `config.toml` text: whether the files tree shows icons; `None` when it
+/// is not set.
+pub fn files_icons(text: &str) -> Result<Option<bool>, String> {
+    let value: toml::Table = toml::from_str(text).map_err(|e| e.to_string())?;
+    match value.get("files").and_then(|files| files.get("icons")) {
+        None => Ok(None),
+        Some(toml::Value::Boolean(on)) => Ok(Some(*on)),
+        Some(_) => Err("[files] icons must be true or false".into()),
+    }
 }
 
 /// The text of `config.toml` in the config directory, or an empty text when there is none.
