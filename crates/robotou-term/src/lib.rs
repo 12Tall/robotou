@@ -82,6 +82,17 @@ pub struct TerminalPane {
     /// A left button press started `selection` and has not been released yet.
     selecting: bool,
     clipboard: Clipboard,
+    /// A remote workspace is open: new sessions are terminals on its host, which the app opens
+    /// (`remote.terminal_new`), and no local shell starts by itself.
+    remote: bool,
+    /// The app is to be asked for a terminal on the host at the next tick: set when the pane is
+    /// shown with none in a remote workspace, or a new session is wanted there.
+    want_remote: Option<String>,
+    /// The host was asked for a terminal since the pane last had none, so an empty pane does
+    /// not ask again on every frame (when the host is down, say).
+    asked_remote: bool,
+    /// Every session was closed: the app is to hide the panel at the next tick.
+    hide: bool,
 }
 
 impl TerminalPane {
@@ -100,6 +111,10 @@ impl TerminalPane {
             selection: None,
             selecting: false,
             clipboard: Clipboard::new(),
+            remote: false,
+            want_remote: None,
+            asked_remote: false,
+            hide: false,
         }
     }
 
@@ -164,6 +179,9 @@ impl TerminalPane {
         }
         self.started = true;
         let specs = if self.pending.is_empty() {
+            if self.remote {
+                return;
+            }
             vec![SessionSpec {
                 name: shell_name(&default_shell()),
                 cwd: self.root.clone(),
@@ -194,11 +212,17 @@ impl TerminalPane {
         self.sessions.push(session);
         self.active = self.sessions.len() - 1;
         self.start_error = None;
+        self.hide = false;
         Ok(())
     }
 
-    /// A new session in the directory of the active one. `name` defaults to `shell N`.
+    /// A new session in the directory of the active one. `name` defaults to `shell N`. In a
+    /// remote workspace, a terminal on the host instead: asked of the app at the next tick.
     fn open_session(&mut self, name: Option<String>) -> Result<(), String> {
+        if self.remote {
+            self.want_remote = Some(name.unwrap_or_default());
+            return Ok(());
+        }
         self.ensure_started();
         let cwd = self
             .sessions
@@ -237,6 +261,8 @@ impl TerminalPane {
         session.relaunch = Some(r);
         self.sessions.push(session);
         self.active = self.sessions.len() - 1;
+        self.start_error = None;
+        self.hide = false;
         Ok(())
     }
 
@@ -246,7 +272,10 @@ impl TerminalPane {
         if let Some(index) = self.sessions.iter().position(|s| s.name == name) {
             let mut gone = self.sessions.remove(index);
             gone.kill();
-            if !self.sessions.is_empty() {
+            if self.sessions.is_empty() {
+                self.active = 0;
+                self.asked_remote = false;
+            } else {
                 self.active = self.active.min(self.sessions.len() - 1);
             }
         }
@@ -312,19 +341,71 @@ impl TerminalPane {
         self.sessions[self.active].unread = false;
     }
 
-    /// Kills the active session. Closing the last one starts a fresh session.
+    /// Kills the active session. Closing the last one hides the panel; showing it again starts
+    /// a fresh session.
     fn close_active(&mut self) -> Result<(), String> {
         if self.sessions.is_empty() {
+            self.hide = true;
             return Ok(());
         }
         let index = self.active;
         let mut gone = self.sessions.remove(index);
         gone.kill();
-        if self.sessions.is_empty() {
-            return self.open_session(None);
-        }
-        self.active = index.saturating_sub(1).min(self.sessions.len() - 1);
+        self.after_removal(index);
         Ok(())
+    }
+
+    /// After the session at `index` went: the one before it is active, or, with none left, the
+    /// panel is hidden.
+    fn after_removal(&mut self, index: usize) {
+        self.selection = None;
+        if self.sessions.is_empty() {
+            self.active = 0;
+            self.hide = true;
+            self.asked_remote = false;
+        } else {
+            self.active = index.saturating_sub(1).min(self.sessions.len() - 1);
+        }
+    }
+
+    /// Removes the sessions whose program ended by itself (`exit` typed, the tmux session
+    /// closed), as a terminal closes its tab; says so when it ended with an error. A remote
+    /// shell that lost its connection for good stays, with its note, until closed.
+    fn remove_ended(&mut self, ctx: &mut Ctx) -> bool {
+        let mut changed = false;
+        let mut index = 0;
+        while index < self.sessions.len() {
+            let session = &mut self.sessions[index];
+            let ended = match &session.relaunch {
+                Some(r) => r.ended_by_itself,
+                None => session.exited(),
+            };
+            if !ended {
+                index += 1;
+                continue;
+            }
+            let code = session.exit_status().map(|s| s.exit_code()).unwrap_or(0);
+            if code != 0 && session.relaunch.is_none() {
+                ctx.notify(format!("{} exited with code {code}", session.name));
+            }
+            self.sessions.remove(index);
+            let active = self.active;
+            if index < active || active >= self.sessions.len() {
+                self.active = active.saturating_sub(1);
+            }
+            if self.sessions.is_empty() {
+                self.after_removal(0);
+            }
+            changed = true;
+        }
+        changed
+    }
+
+    /// Switches to or from a remote workspace's terminals: see [`TerminalPane::remote`].
+    fn set_remote(&mut self, on: bool) {
+        self.remote = on;
+        self.want_remote = None;
+        self.asked_remote = false;
     }
 
     fn rename_active(&mut self, name: &str) -> Result<(), String> {
@@ -604,9 +685,27 @@ impl Pane for TerminalPane {
         }
         self.size = clamp_size((area.height.saturating_sub(1), area.width));
         self.ensure_started();
+        // While the panel is about to be hidden (its last session was just closed) nothing starts.
+        if self.sessions.is_empty() && !self.hide && self.start_error.is_none() {
+            if self.remote {
+                // Shown with nothing on the host yet: ask for a terminal there, once.
+                if !self.asked_remote {
+                    self.asked_remote = true;
+                    self.want_remote.get_or_insert_with(String::new);
+                }
+            } else if !self.detached {
+                // Shown again after its last session was closed.
+                if let Err(message) = self.open_session(None) {
+                    self.start_error = Some(message);
+                }
+            }
+        }
         if self.sessions.is_empty() {
             let text = match &self.start_error {
                 Some(message) => format!("terminal: {message}"),
+                None if self.remote => {
+                    "terminal on the host: opening… (remote terminal opens one)".to_string()
+                }
                 None => "terminal (not started)".to_string(),
             };
             view::draw_message(area, buf, &text);
@@ -690,6 +789,10 @@ impl Pane for TerminalPane {
             return None;
         }
         Some(self.type_into_named(name, line))
+    }
+
+    fn sub_tab_count(&self) -> usize {
+        self.sessions.len()
     }
 
     fn recent_output_in(&self, name: &str, lines: usize) -> Option<String> {
@@ -803,7 +906,24 @@ impl Pane for TerminalPane {
     }
 
     fn tick(&mut self) -> bool {
+        self.tick_ctx(&mut Ctx::new())
+    }
+
+    fn tick_ctx(&mut self, ctx: &mut Ctx) -> bool {
         let mut changed = self.relaunch_due(Instant::now());
+        changed |= self.remove_ended(ctx);
+        if let Some(name) = self.want_remote.take() {
+            let args = if name.is_empty() {
+                Vec::new()
+            } else {
+                vec![name]
+            };
+            ctx.run("remote.terminal_new", args);
+        }
+        if mem::take(&mut self.hide) {
+            ctx.run("panel.hide_terminal", Vec::new());
+            changed = true;
+        }
         for (index, session) in self.sessions.iter_mut().enumerate() {
             if session.take_dirty() {
                 changed = true;
@@ -861,6 +981,11 @@ impl Pane for TerminalPane {
             },
             "term.close_named" => {
                 self.close_named(&args.join(" "));
+                Ok(())
+            }
+            // The app opened or closed a remote workspace.
+            "term.remote_mode" => {
+                self.set_remote(args.first().is_some_and(|a| a == "on"));
                 Ok(())
             }
             "term.scroll_bottom" => {

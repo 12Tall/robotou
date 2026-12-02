@@ -1163,6 +1163,8 @@ impl App {
                     | "remote.open"
                     | "remote.close"
                     | "remote.terminal"
+                    | "remote.terminal_new"
+                    | "panel.hide_terminal"
                     | "remote.push"
                     | "remote.overwrite"
                     | "remote.revert"
@@ -1215,6 +1217,14 @@ impl App {
             "panel.toggle_files" => self.toggle_dock(DockKind::Files),
             "panel.toggle_git" => self.toggle_dock(DockKind::Git),
             "panel.toggle_terminal" => self.toggle_dock(DockKind::Terminal),
+            // The terminal panel's last session was closed.
+            "panel.hide_terminal" => {
+                DockKind::Terminal.set_visible(self.ws.active_tab_mut(), false);
+                if self.focus == Focus::Dock(DockKind::Terminal) {
+                    self.focus = Focus::Center;
+                    self.normalize_focus();
+                }
+            }
             "panel.toggle_agent" => self.toggle_dock(DockKind::Agent),
             "subtab.prev" => self.send_subtab(PaneEvent::SubTab(-1)),
             "subtab.next" => self.send_subtab(PaneEvent::SubTab(1)),
@@ -1268,6 +1278,7 @@ impl App {
             },
             "remote.close" => self.remote_close(),
             "remote.terminal" => self.remote_terminal(),
+            "remote.terminal_new" => self.remote_terminal_new(args.first().map(String::as_str)),
             "remote.push" => self.remote_push(),
             "remote.overwrite" => self.remote_overwrite(),
             "remote.revert" => self.remote_revert(),

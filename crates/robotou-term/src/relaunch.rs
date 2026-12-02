@@ -40,6 +40,9 @@ pub struct Relaunch {
     /// Never started again: its process ending ends the session (a remote shell without tmux,
     /// which a new connection could not bring back).
     pub once: bool,
+    /// It ended because its program did (the user typed `exit`, the tmux session was closed), not
+    /// because the connection was lost: its sub-tab can go.
+    pub ended_by_itself: bool,
 }
 
 impl Relaunch {
@@ -54,6 +57,7 @@ impl Relaunch {
             initial,
             launches: 1,
             once: false,
+            ended_by_itself: false,
         }
     }
 
@@ -67,6 +71,7 @@ impl Relaunch {
             return format!("\r\n[robotou: {how}]\r\n");
         }
         if !lost {
+            self.ended_by_itself = true;
             let how = if code == 0 {
                 "the session ended".to_string()
             } else {

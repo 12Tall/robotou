@@ -900,6 +900,44 @@ fn remote_terminal_opens_on_the_host_and_closes_with_the_workspace() {
 }
 
 #[test]
+fn in_a_remote_workspace_the_terminal_panel_is_on_the_host_and_closes() {
+    new_host("follow");
+    let mut app = remote_workspace_app(&scratch("local-follow"), &scratch("cache-follow"));
+    let terminal = app.docks.terminal;
+    let has = |app: &App, name: &str| app.panes[&terminal].recent_output_in(name, 1).is_some();
+    // Showing the panel opens a terminal on the host, not a local shell.
+    app.execute("panel.toggle_terminal", Vec::new()).unwrap();
+    status_line(&mut app);
+    app.tick();
+    assert!(
+        has(&app, "dev (remote)"),
+        "the panel did not follow the host"
+    );
+    assert_eq!(app.panes[&terminal].sub_tab_count(), 1, "no local shell");
+    // A new sub-tab is another terminal on the host.
+    app.execute("subtab.new", Vec::new()).unwrap();
+    app.tick();
+    assert!(has(&app, "dev (remote) 2"));
+    // Closing every sub-tab hides the panel instead of starting a local shell.
+    app.execute("subtab.close", Vec::new()).unwrap();
+    app.execute("subtab.close", Vec::new()).unwrap();
+    app.tick();
+    assert_eq!(app.panes[&terminal].sub_tab_count(), 0);
+    assert!(!crate::app::DockKind::Terminal.visible(app.ws.active_tab()));
+    // Shown again, it reattaches on the host.
+    app.execute("panel.toggle_terminal", Vec::new()).unwrap();
+    status_line(&mut app);
+    app.tick();
+    assert!(has(&app, "dev (remote)"));
+    // Back to the local project: new sub-tabs are local shells again.
+    app.execute("remote.close", Vec::new()).unwrap();
+    assert!(!has(&app, "dev (remote)"));
+    app.execute("term.new", Vec::new()).unwrap();
+    app.tick();
+    assert!(has(&app, "shell 1"), "a local shell");
+}
+
+#[test]
 fn remote_terminal_needs_a_remote_workspace() {
     let (mut app, _) = app_with(probe_ok());
     app.execute("remote.terminal", Vec::new()).unwrap();
