@@ -80,6 +80,9 @@ pub struct RemoteState {
     pub open_files: OpenFiles,
     /// How a host's folders are listed for completion; a fake in tests.
     pub open_dir_lister: crate::remote_dirs::OpenDirLister,
+    /// Terminals on the host to reattach once the workspace opens (by the extra part of their
+    /// names), when a session that was left with them is resumed.
+    pub reopen_terminals: Vec<String>,
     /// Where remote files are cached; `<data>/remote` unless a test sets it.
     pub cache_base: Option<PathBuf>,
     /// The connection, once one was asked for.
@@ -113,6 +116,7 @@ impl RemoteState {
             } else {
                 open_over_ssh
             },
+            reopen_terminals: Vec::new(),
             open_dir_lister: if cfg!(test) {
                 |_, _| Box::new(|_| Err("this test did not set open_dir_lister".into()))
             } else {
@@ -228,6 +232,24 @@ impl Default for RemoteState {
 /// (`[sub-tab name, program, args…]`): tmux's `new-session -A` when the host has tmux, so the
 /// same command reattaches; a login shell otherwise. `extra` names any but the first terminal
 /// (`2`, `3`, or a name of the user's): its sub-tab and its own tmux session.
+/// The tmux session on the host of a workspace's terminal: `robotou-<key>`, or with the extra
+/// part of its name (`robotou-<key>-<extra>`).
+pub(crate) fn host_tmux_name(key: &str, extra: Option<&str>) -> String {
+    let name = match extra {
+        None => format!("robotou-{}", safe_name(key)),
+        Some(extra) => format!("robotou-{}-{}", safe_name(key), safe_name(extra)),
+    };
+    // As tmux stores it: it turns `.` and `:` into `_` (they separate window and pane in a
+    // target), so a host such as `100.96.0.2` is found again by this name.
+    name.replace(['.', ':'], "_")
+}
+
+/// The extra part of a terminal sub-tab's name (`dev (remote) 2` → `2`; empty for the first).
+fn terminal_extra(key: &str, name: &str) -> Option<String> {
+    let rest = name.strip_prefix(&format!("{key} (remote)"))?;
+    Some(rest.trim().to_string())
+}
+
 fn terminal_command(
     ws: &RemoteWorkspace,
     caps: &robotou_remote::Capabilities,
@@ -235,16 +257,11 @@ fn terminal_command(
     extra: Option<&str>,
 ) -> (&'static str, Vec<String>) {
     use robotou_remote::quote::{sh_command, sh_quote};
-    let (name, tmux_session) = match extra {
-        None => (
-            format!("{} (remote)", ws.key),
-            format!("robotou-{}", safe_name(&ws.key)),
-        ),
-        Some(extra) => (
-            format!("{} (remote) {extra}", ws.key),
-            format!("robotou-{}-{}", safe_name(&ws.key), safe_name(extra)),
-        ),
+    let name = match extra {
+        None => format!("{} (remote)", ws.key),
+        Some(extra) => format!("{} (remote) {extra}", ws.key),
     };
+    let tmux_session = host_tmux_name(&ws.key, extra);
     let (command, remote_command) = match &caps.tmux {
         Some(_) => (
             "term.open_relaunch",
@@ -577,6 +594,13 @@ impl App {
                 self.notify(why);
             }
         }
+        // Resumed: the terminals that were left running on the host come back.
+        for extra in std::mem::take(&mut self.remote.reopen_terminals) {
+            let extra = (!extra.is_empty()).then_some(extra.as_str());
+            if let Err(why) = self.open_remote_terminal_named(extra, false) {
+                self.notify(why);
+            }
+        }
         // Saves that did not reach the host last time go now (still checked for conflicts).
         if self
             .remote
@@ -634,7 +658,7 @@ impl App {
     }
 
     /// Runs a command on the terminal panel.
-    fn run_on_terminal(&mut self, command: &str, args: &[String]) {
+    pub(crate) fn run_on_terminal(&mut self, command: &str, args: &[String]) {
         let mut ctx = robotou_core::Ctx::new();
         if let Some(pane) = self.panes.get_mut(&self.docks.terminal) {
             pane.run_command(command, args, &mut ctx);
@@ -774,6 +798,62 @@ impl App {
             if matches!(conn.state(), ConnectionState::Connected(_)) {
                 conn.connect();
             }
+        }
+    }
+
+    /// The remote workspace to open again at the next start, with its terminals.
+    pub(crate) fn remote_reopen(&self) -> Option<robotou_core::session::RemoteReopen> {
+        let ws = self.remote.workspace.as_ref()?;
+        Some(robotou_core::session::RemoteReopen {
+            target: ws.key.clone(),
+            root: ws.root.clone(),
+            terminals: ws
+                .terminals
+                .iter()
+                .filter_map(|name| terminal_extra(&ws.key, name))
+                .collect(),
+        })
+    }
+
+    /// `quit` in a remote workspace: its tmux sessions on the host end too (best effort, for a
+    /// few seconds at most), and are not reopened at the next start.
+    pub(crate) fn end_remote_terminals(&mut self) {
+        let Some(ws) = self.remote.workspace.as_mut() else {
+            return;
+        };
+        let names: Vec<String> = ws
+            .terminals
+            .drain(..)
+            .filter_map(|name| terminal_extra(&ws.key, &name))
+            .map(|extra| host_tmux_name(&ws.key, (!extra.is_empty()).then_some(extra.as_str())))
+            .collect();
+        let tmux = self.remote.connection.as_ref().is_some_and(
+            |c| matches!(c.state(), ConnectionState::Connected(caps) if caps.tmux.is_some()),
+        );
+        if names.is_empty() || !tmux {
+            return;
+        }
+        let line = names
+            .iter()
+            .map(|n| {
+                format!(
+                    "tmux kill-session -t {}",
+                    robotou_remote::quote::sh_quote(&format!("={n}"))
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let result = self.remote.transport.run(
+            &ws.destination,
+            &line,
+            std::time::Duration::from_secs(5),
+            &cancel,
+        );
+        match result {
+            Ok(out) if out.status == Some(0) => {}
+            Ok(out) => tracing::warn!("ending terminals on the host: {}", out.stderr.trim()),
+            Err(e) => tracing::warn!("ending terminals on the host: {e}"),
         }
     }
 

@@ -5,6 +5,7 @@
 //! nothing until it is shown. A detached pane ([`TerminalPane::new_detached`]) never starts a
 //! shell; it is what the tests use.
 
+pub mod kept;
 mod keys;
 mod mouse;
 mod relaunch;
@@ -50,6 +51,9 @@ struct SavedState {
 struct SavedSession {
     name: String,
     cwd: String,
+    /// The tmux session it is kept in (see [`kept`]), to reattach to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kept: Option<String>,
 }
 
 /// A session to start on the first render.
@@ -57,6 +61,18 @@ struct SavedSession {
 struct SessionSpec {
     name: String,
     cwd: PathBuf,
+    kept: Option<String>,
+}
+
+/// The directory a session's shell is in: asked of tmux for a kept one (the process robotou
+/// started is the tmux client, which stays where it began).
+fn session_cwd(session: &TermSession) -> PathBuf {
+    session
+        .kept
+        .as_deref()
+        .and_then(kept::current_dir)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| session.current_cwd())
 }
 
 /// The terminal pane: a list of shell sessions shown as sub-tabs, one of them active.
@@ -93,6 +109,8 @@ pub struct TerminalPane {
     asked_remote: bool,
     /// Every session was closed: the app is to hide the panel at the next tick.
     hide: bool,
+    /// New shells run in tmux, kept running by `detach` (see [`kept`]); the app turns it on.
+    keep: bool,
 }
 
 impl TerminalPane {
@@ -115,6 +133,7 @@ impl TerminalPane {
             want_remote: None,
             asked_remote: false,
             hide: false,
+            keep: false,
         }
     }
 
@@ -147,6 +166,7 @@ impl TerminalPane {
                 SessionSpec {
                     name: s.name,
                     cwd: if cwd.is_dir() { cwd } else { root.clone() },
+                    kept: s.kept,
                 }
             })
             .collect();
@@ -185,13 +205,14 @@ impl TerminalPane {
             vec![SessionSpec {
                 name: shell_name(&default_shell()),
                 cwd: self.root.clone(),
+                kept: None,
             }]
         } else {
             mem::take(&mut self.pending)
         };
         let active = self.pending_active;
         for spec in specs {
-            if let Err(message) = self.add_session(spec.name, spec.cwd) {
+            if let Err(message) = self.add_session(spec.name, spec.cwd, spec.kept) {
                 self.start_error = Some(message);
             }
         }
@@ -201,10 +222,23 @@ impl TerminalPane {
         }
     }
 
-    /// Appends a session and makes it the active one.
-    fn add_session(&mut self, name: String, cwd: PathBuf) -> Result<(), String> {
+    /// Appends a session and makes it the active one. With [`TerminalPane::keep`] its shell
+    /// runs in tmux: the session `kept` (reattached when it still runs), or a new one.
+    fn add_session(
+        &mut self,
+        name: String,
+        cwd: PathBuf,
+        kept: Option<String>,
+    ) -> Result<(), String> {
         let session = if self.detached {
             TermSession::detached(&name, &cwd, self.size)
+        } else if self.keep && kept::available() {
+            let tmux_name = kept.unwrap_or_else(|| self.fresh_kept_name());
+            let args = kept::attach_args(&tmux_name, &cwd, &default_shell());
+            let mut session = TermSession::spawn_argv(&name, &cwd, self.size, "tmux", &args)
+                .map_err(|err| format!("cannot start a shell in tmux: {err:#}"))?;
+            session.kept = Some(tmux_name);
+            session
         } else {
             TermSession::spawn(&name, &cwd, self.size, &default_shell())
                 .map_err(|err| format!("cannot start a shell: {err:#}"))?
@@ -227,10 +261,10 @@ impl TerminalPane {
         let cwd = self
             .sessions
             .get(self.active)
-            .map(TermSession::current_cwd)
+            .map(session_cwd)
             .unwrap_or_else(|| self.root.clone());
         let name = name.unwrap_or_else(|| self.fresh_name());
-        self.add_session(name, cwd)
+        self.add_session(name, cwd, None)
     }
 
     /// Opens a session running `program` with `args` instead of a shell, called `name`, or
@@ -281,6 +315,9 @@ impl TerminalPane {
         if let Some(index) = self.sessions.iter().position(|s| s.name == name) {
             let mut gone = self.sessions.remove(index);
             gone.kill();
+            if let Some(name) = &gone.kept {
+                kept::end(name);
+            }
             if self.sessions.is_empty() {
                 self.active = 0;
                 self.asked_remote = false;
@@ -331,6 +368,32 @@ impl TerminalPane {
         changed
     }
 
+    /// The first kept tmux session name of this workspace that no sub-tab uses.
+    fn fresh_kept_name(&self) -> String {
+        let used: Vec<&str> = self
+            .sessions
+            .iter()
+            .filter_map(|s| s.kept.as_deref())
+            .chain(self.pending.iter().filter_map(|s| s.kept.as_deref()))
+            .collect();
+        (1..)
+            .map(|n| kept::session_name(&self.root, n))
+            .find(|name| !used.contains(&name.as_str()))
+            .unwrap_or_default()
+    }
+
+    /// Ends every kept tmux session of this pane, started or still waiting to be (`quit`).
+    pub fn end_kept(&mut self) {
+        for name in self
+            .sessions
+            .iter()
+            .filter_map(|s| s.kept.clone())
+            .chain(self.pending.iter().filter_map(|s| s.kept.clone()))
+        {
+            kept::end(&name);
+        }
+    }
+
     /// The first `shell N` name that no session uses.
     fn fresh_name(&self) -> String {
         (1..)
@@ -360,6 +423,10 @@ impl TerminalPane {
         let index = self.active;
         let mut gone = self.sessions.remove(index);
         gone.kill();
+        // Closed by hand: its tmux session goes too.
+        if let Some(name) = &gone.kept {
+            kept::end(name);
+        }
         self.after_removal(index);
         Ok(())
     }
@@ -449,7 +516,7 @@ impl TerminalPane {
         let index = match self.sessions.iter().position(|s| s.name == name) {
             Some(index) => index,
             None => {
-                self.add_session(name.to_string(), self.root.clone())?;
+                self.add_session(name.to_string(), self.root.clone(), None)?;
                 self.sessions.len() - 1
             }
         };
@@ -885,6 +952,7 @@ impl Pane for TerminalPane {
                 .map(|spec| SavedSession {
                     name: spec.name.clone(),
                     cwd: spec.cwd.to_string_lossy().into_owned(),
+                    kept: spec.kept.clone(),
                 })
                 .collect();
             (saved, self.pending_active)
@@ -897,7 +965,8 @@ impl Pane for TerminalPane {
                 .filter(|s| s.relaunch.is_none())
                 .map(|s| SavedSession {
                     name: s.name.clone(),
-                    cwd: s.current_cwd().to_string_lossy().into_owned(),
+                    cwd: session_cwd(s).to_string_lossy().into_owned(),
+                    kept: s.kept.clone(),
                 })
                 .collect();
             let before = self.sessions[..self.active.min(self.sessions.len())]
@@ -988,6 +1057,16 @@ impl Pane for TerminalPane {
                 ),
                 _ => Err(format!("usage: {id} <name> <program> [args…]")),
             },
+            // The app found tmux and `[terminal] keep_running` on: new shells are kept.
+            "term.keep_running" => {
+                self.keep = args.first().is_some_and(|a| a == "on");
+                Ok(())
+            }
+            // `quit`: the kept shells end with robotou.
+            "term.end_kept" => {
+                self.end_kept();
+                Ok(())
+            }
             "term.close_named" => {
                 self.close_named(&args.join(" "));
                 Ok(())

@@ -2580,3 +2580,114 @@ fn remote_open_completes_hosts_then_folders_on_the_host() {
         "the session ends with the line"
     );
 }
+
+/// Answers like a reachable host with tmux and records each command run there.
+struct RecordingSsh {
+    commands: Mutex<Vec<String>>,
+}
+
+impl Transport for RecordingSsh {
+    fn run(
+        &self,
+        _destination: &str,
+        remote_command: &str,
+        _timeout: Duration,
+        _cancel: &AtomicBool,
+    ) -> Result<RunOutput, SshError> {
+        self.commands.lock().unwrap().push(remote_command.into());
+        probe_ok()
+    }
+}
+
+/// A remote workspace with two terminals on the host (`dev (remote)` and `dev (remote) 2`).
+fn workspace_with_two_terminals(tag: &str) -> (App, Arc<RecordingSsh>) {
+    new_host(tag);
+    let ssh = Arc::new(RecordingSsh {
+        commands: Mutex::new(Vec::new()),
+    });
+    let mut app = remote_workspace_app_with(
+        &scratch(&format!("local-{tag}")),
+        &scratch(&format!("cache-{tag}")),
+        ssh.clone(),
+    );
+    app.execute("remote.terminal", Vec::new()).unwrap();
+    app.execute("remote.terminal_new", vec!["2".into()])
+        .unwrap();
+    (app, ssh)
+}
+
+fn kills(ssh: &RecordingSsh) -> Vec<String> {
+    ssh.commands
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|c| c.contains("kill-session"))
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn detach_leaves_the_hosts_terminals_running_and_remembers_them() {
+    let (mut app, ssh) = workspace_with_two_terminals("detach");
+    app.execute("app.detach", Vec::new()).unwrap();
+    assert!(app.quit && app.detached);
+    assert!(kills(&ssh).is_empty(), "nothing ended on the host");
+    let reopen = app.capture().reopen.expect("the workspace is remembered");
+    assert_eq!(reopen.target, "dev");
+    assert_eq!(reopen.root, "/home/deb/p");
+    assert_eq!(reopen.terminals, ["", "2"]);
+}
+
+#[test]
+fn host_tmux_names_are_as_tmux_stores_them() {
+    assert_eq!(
+        crate::remote::host_tmux_name("me@10.0.0.2", Some("v1.2")),
+        "robotou-me_10_0_0_2-v1_2"
+    );
+}
+
+#[test]
+fn quit_ends_the_hosts_terminals() {
+    let (mut app, ssh) = workspace_with_two_terminals("quit-ends");
+    app.execute("app.quit", Vec::new()).unwrap();
+    assert!(app.quit && !app.detached);
+    let kills = kills(&ssh);
+    assert_eq!(kills.len(), 1, "{kills:?}");
+    assert_eq!(
+        kills[0],
+        "tmux kill-session -t =robotou-dev; tmux kill-session -t =robotou-dev-2"
+    );
+    let reopen = app
+        .capture()
+        .reopen
+        .expect("the workspace is still the last one");
+    assert!(reopen.terminals.is_empty(), "nothing to reattach");
+}
+
+#[test]
+fn resuming_reattaches_the_terminals_left_on_the_host() {
+    new_host("resume");
+    let mut app = App::new_with_root(&scratch("local-resume"));
+    let (fake_app, _) = app_with(probe_ok());
+    app.remote.hosts = fake_app.remote.hosts.clone();
+    let ssh = Arc::new(RecordingSsh {
+        commands: Mutex::new(Vec::new()),
+    });
+    app.remote.transport = ssh.clone();
+    app.remote.open_files = open_host_files;
+    app.remote.cache_base = Some(scratch("cache-resume"));
+    app.remote.reopen_terminals = vec!["".into(), "2".into()];
+    app.remote_open_at("dev", Some("/home/deb/p".into()));
+    settle(&mut app);
+    assert!(app.remote.workspace.is_some());
+    let terminal = app.docks.terminal;
+    for name in ["dev (remote)", "dev (remote) 2"] {
+        assert!(
+            app.panes[&terminal].recent_output_in(name, 1).is_some(),
+            "{name} not reattached"
+        );
+    }
+    // Quit after a resume ends them on the host too.
+    app.execute("app.quit", Vec::new()).unwrap();
+    assert_eq!(kills(&ssh).len(), 1, "{:?}", ssh.commands.lock().unwrap());
+}

@@ -176,7 +176,8 @@ fn main() -> Result<()> {
     term_setup::install_panic_hook();
     update::clean_up();
     let mut fresh = opts.fresh;
-    let (mut terminal, _guard) = term_setup::enter()?;
+    let (mut terminal, guard) = term_setup::enter()?;
+    let mut detached = false;
     // Each workspace runs until it quits, or switches to another (`workspace open`, the picker).
     let result = loop {
         if let Some(folder) = &next.folder {
@@ -193,7 +194,10 @@ fn main() -> Result<()> {
         }
         match app.switch_to.take() {
             Some(to) => next = to,
-            None => break Ok(()),
+            None => {
+                detached = app.detached;
+                break Ok(());
+            }
         }
         // Nothing of the workspace left behind stays on screen, images included.
         drop(app);
@@ -203,6 +207,11 @@ fn main() -> Result<()> {
     };
     // Chromium, if the browser started it, does not outlive robotou.
     robotou_browser::chromium::shutdown();
+    // The screen is the shell's again before saying anything.
+    drop(guard);
+    if detached && result.is_ok() {
+        println!("robotou detached: its terminals keep running; run robotou to resume");
+    }
     result
 }
 

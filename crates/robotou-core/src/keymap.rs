@@ -238,6 +238,7 @@ impl Keymap {
         add(&mut km, "ctrl+q", "app.quit");
         add(&mut km, "ctrl+shift+q", "app.quit");
         add(&mut km, "alt+q", "app.quit");
+        add(&mut km, "ctrl+alt+d", "app.detach");
         add(&mut km, "ctrl+alt+left", "nav.back");
         add(&mut km, "ctrl+alt+right", "nav.forward");
         add(&mut km, "f5", "debug.continue");

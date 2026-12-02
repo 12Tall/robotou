@@ -31,12 +31,17 @@ pub fn start(session_name: &str, fresh: bool) -> App {
 
     // Set when the saved session must not be written over (it is a remote workspace).
     let mut keep_saved = false;
+    // The remote workspace that was open when this session was left.
+    let mut reopen = None;
     let mut app = if fresh {
         App::fresh(keymap, session_name)
     } else {
         match load_named_file(session_name) {
             Ok(Some(file)) => match check_openable(&file, session_name) {
-                Ok(()) => App::from_session(file, session_name, keymap),
+                Ok(()) => {
+                    reopen = file.reopen.clone();
+                    App::from_session(file, session_name, keymap)
+                }
                 Err(err) => {
                     notice = Some(format!(
                         "{err:#}; this local workspace is not saved over it (session save <name> keeps it)"
@@ -74,6 +79,15 @@ pub fn start(session_name: &str, fresh: bool) -> App {
         }
         Err(err) => Some(err),
     };
+    let terminal_notice = match terminal_keep_running(&config_text) {
+        Ok(keep) => {
+            if keep.unwrap_or(true) && robotou_term::kept::available() {
+                app.run_on_terminal("term.keep_running", &["on".into()]);
+            }
+            None
+        }
+        Err(err) => Some(err),
+    };
     let update_notice = match crate::update::settings_from_toml(&config_text) {
         Ok(settings) => {
             app.update_check = crate::update::check_in_background(settings);
@@ -90,11 +104,28 @@ pub fn start(session_name: &str, fresh: bool) -> App {
         .or(lsp_notice)
         .or(remote_notice)
         .or(files_notice)
+        .or(terminal_notice)
         .or(update_notice)
     {
         app.notify(message);
     }
+    // Resume: the remote workspace that was open, and its terminals on the host.
+    if let Some(reopen) = reopen {
+        app.remote.reopen_terminals = reopen.terminals;
+        app.remote_open_at(&reopen.target, Some(reopen.root));
+    }
     app
+}
+
+/// `[terminal] keep_running` of a `config.toml` text: whether local terminals run in tmux, so
+/// `detach` leaves them running; `None` when it is not set (on, where tmux is).
+pub fn terminal_keep_running(text: &str) -> Result<Option<bool>, String> {
+    let value: toml::Table = toml::from_str(text).map_err(|e| e.to_string())?;
+    match value.get("terminal").and_then(|t| t.get("keep_running")) {
+        None => Ok(None),
+        Some(toml::Value::Boolean(on)) => Ok(Some(*on)),
+        Some(_) => Err("[terminal] keep_running must be true or false".into()),
+    }
 }
 
 /// `[files] icons` of a `config.toml` text: whether the files tree shows icons; `None` when it
@@ -180,7 +211,9 @@ impl App {
             })
             .collect();
         records.sort_by_key(|r| r.id);
-        SessionFile::capture(&self.ws, records)
+        let mut file = SessionFile::capture(&self.ws, records);
+        file.reopen = self.remote_reopen();
+        file
     }
 
     /// Writes the session to `path`.

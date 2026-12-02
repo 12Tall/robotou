@@ -156,6 +156,8 @@ pub struct App {
     pub status: Option<(String, Instant)>,
     /// Set by `app.quit`; the main loop stops.
     pub quit: bool,
+    /// Set by `app.detach`: the terminals were left running.
+    pub detached: bool,
     /// Name of the session that is saved and autosaved.
     pub session_name: String,
     /// Size of the whole screen as of the last render or resize.
@@ -273,6 +275,7 @@ impl App {
             last_save: Instant::now(),
             last_editor: None,
             quit_armed: false,
+            detached: false,
             cmdline_files: None,
             cmdline_remote_dirs: None,
             hitmap: HitMap::new(),
@@ -663,11 +666,11 @@ impl App {
         self.note_editor_focus();
     }
 
-    /// True when the key is bound to quit.
+    /// True when the key is bound to quit or detach.
     fn is_quit_key(&self, key: &KeyEvent) -> bool {
         self.keymap
             .lookup(key, None)
-            .is_some_and(|b| b.command.as_str() == "app.quit")
+            .is_some_and(|b| matches!(b.command.as_str(), "app.quit" | "app.detach"))
     }
 
     /// Remembers the centre editor that has focus, so that `open` goes there.
@@ -1375,15 +1378,23 @@ impl App {
                 self.load_named(&name)?;
                 self.notify(format!("loaded session {name}"));
             }
-            "app.quit" => {
+            "app.quit" | "app.detach" => {
                 let unsaved = self.unsaved_files();
                 if !unsaved.is_empty() && !self.quit_armed {
                     self.quit_armed = true;
                     self.notify(format!(
-                        "unsaved files: {} — quit again to confirm",
-                        unsaved.join(", ")
+                        "unsaved files: {} — {} again to confirm",
+                        unsaved.join(", "),
+                        if id == "app.quit" { "quit" } else { "detach" }
                     ));
                     return Ok(());
+                }
+                if id == "app.quit" {
+                    // Quit ends the terminals kept in tmux, here and on the host.
+                    self.run_on_terminal("term.end_kept", &[]);
+                    self.end_remote_terminals();
+                } else {
+                    self.detached = true;
                 }
                 if let Err(err) = self.save_now() {
                     self.notify(format!("save failed: {err}"));
@@ -1787,7 +1798,12 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("session.load", "Load session")
             .slash("session load")
             .args("<session>"),
-        CommandSpec::new("app.quit", "Quit").slash("quit"),
+        CommandSpec::new("app.quit", "Quit, ending its terminals").slash("quit"),
+        CommandSpec::new(
+            "app.detach",
+            "Detach: quit, leaving its terminals running (robotou resumes them)",
+        )
+        .slash("detach"),
         CommandSpec::new("keys.show", "Show all keys").slash("keys"),
         CommandSpec::new("git.commit", "Git commit")
             .slash("git commit")
