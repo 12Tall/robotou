@@ -16,11 +16,14 @@
 | Quit | `/quit` (editor: Ctrl+Shift+Q or Alt+Q) |
 | Show bindings | `/keys` |
 
-The bottom line names the current mode and lists its keys:
+The bottom line names the current mode and lists its keys, each key in bold cyan before what it
+does. Click a hint to do what its key does. When the line is too narrow, the focused pane's later
+hints are left out; `Esc menu`, `Esc / command line` and the palette (`all actions`, which lists
+every command) always stay.
 
 | Mode | When | Keys shown |
 | --- | --- | --- |
-| `WORK` | Keys go to the focused pane: typing edits, the pane's shortcuts apply | Esc menu, commands, actions, then the pane's own keys; with a full-screen program in the terminal (vim, htop, tmux) Esc goes to it, and the line says so |
+| `WORK` | Keys go to the focused pane: typing edits, the pane's shortcuts apply | The pane's own keys, then Esc menu, Esc / command line and all actions; with a full-screen program in the terminal (vim, htop, tmux) Esc goes to it, and the line says so |
 | `MENU` | The Esc menu is open | a letter runs an entry, Esc goes back to work |
 | `COMMAND` | The `/` command line is open | Enter run, Alt+Enter new line, Tab complete, ↑↓ lines then history, Backspace at the start: plain text for the SQL pane or agent, Esc cancel |
 | `ACTIONS` | The command palette is open | Enter run, ↑↓ choose, type to filter, Ctrl+U clear, Esc close |

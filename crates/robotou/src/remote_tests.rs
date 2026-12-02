@@ -843,13 +843,14 @@ fn the_hint_line_names_the_mode_and_shows_its_keys() {
     use ratatui::style::Color;
     let (mut app, _) = app_with(probe_ok());
     let (line, bg) = hint_line(&mut app);
-    assert!(line.starts_with(" WORK  Esc menu"), "{line}");
+    assert!(line.starts_with(" WORK "), "{line}");
+    assert!(line.contains("Esc menu  Esc / command line"), "{line}");
     assert_eq!(bg, Color::Cyan);
 
     app.execute("remote.open", Vec::new()).unwrap();
     let (line, bg) = hint_line(&mut app);
     assert!(
-        line.starts_with(" PICK HOST  Enter open its project · ↑↓ choose · type filter"),
+        line.starts_with(" PICK HOST   Enter open its project  ↑↓ choose  type filter"),
         "{line}"
     );
     assert!(line.contains("Esc close"), "{line}");
@@ -859,15 +860,17 @@ fn the_hint_line_names_the_mode_and_shows_its_keys() {
     app.execute("ssh.connect", Vec::new()).unwrap();
     assert!(hint_line(&mut app)
         .0
-        .starts_with(" PICK HOST  Enter connect"));
+        .starts_with(" PICK HOST   Enter connect"));
     press(&mut app, KeyCode::Esc);
 
     app.execute("goto.file", Vec::new()).unwrap();
-    assert!(hint_line(&mut app).0.starts_with(" GO TO FILE  Enter open"));
+    assert!(hint_line(&mut app)
+        .0
+        .starts_with(" GO TO FILE   Enter open"));
     press(&mut app, KeyCode::Esc);
 
     app.execute("palette.open", Vec::new()).unwrap();
-    assert!(hint_line(&mut app).0.starts_with(" ACTIONS  Enter run"));
+    assert!(hint_line(&mut app).0.starts_with(" ACTIONS   Enter run"));
     press(&mut app, KeyCode::Esc);
     assert!(hint_line(&mut app).0.starts_with(" WORK "), "back to work");
 }
@@ -912,7 +915,7 @@ fn with_a_full_screen_program_the_hint_line_says_esc_goes_to_it() {
     // The program switches to the alternate screen, as vim, htop and tmux do.
     app.execute("term.run", vec!["\x1b[?1049h".into()]).unwrap();
     let (line, _) = hint_line(&mut app);
-    assert!(line.starts_with(" WORK  Esc goes to the program"), "{line}");
+    assert!(line.contains("Esc goes to the program"), "{line}");
     assert!(line.contains("Alt+F12 terminal panel"), "{line}");
 }
 

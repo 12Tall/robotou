@@ -6,6 +6,7 @@ mod agent_tools;
 mod app;
 mod cmdbar;
 mod debug;
+mod hintbar;
 mod logging;
 mod lsp;
 mod mentions;

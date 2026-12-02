@@ -31,4 +31,4 @@ expression: screen(&mut app)
 "│                          ││                              ││› Message the agent…                  │"
 "└──────────────────────────┘└──────────────────────────────┘└──────────────────────────────────────┘"
 " code · agent                                                                                       "
-" WORK  Esc menu · Esc / commands · Ctrl+Shift+A actions · Enter send · Shift+Enter newline · Alt+T n"
+" WORK   Enter send  Shift+Enter newline  Esc menu  Esc / command line  Ctrl+Shift+A all actions     "
