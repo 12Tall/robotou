@@ -28,6 +28,8 @@ pub enum Mode {
     GotoFile(GotoState),
     /// The remote host picker is open.
     HostPicker(HostPickerState),
+    /// The right-click menu is open.
+    Context(crate::context_menu::ContextMenu),
 }
 
 impl Mode {
@@ -41,6 +43,7 @@ impl Mode {
             Mode::Palette(_) => "ACTIONS",
             Mode::GotoFile(_) => "GO TO FILE",
             Mode::HostPicker(_) => "PICK HOST",
+            Mode::Context(_) => "MENU",
         }
     }
 
@@ -51,6 +54,14 @@ impl Mode {
         let mut keys = match self {
             Mode::Normal => return Vec::new(),
             Mode::Menu => return vec![("letter", "run an entry"), ("Esc", "back to work")],
+            Mode::Context(_) => {
+                return vec![
+                    ("↑↓", "choose"),
+                    ("Enter", "run"),
+                    ("letter", "run an entry"),
+                    ("Esc", "close"),
+                ]
+            }
             Mode::CmdLine(_) => {
                 return vec![
                     ("Enter", "run"),

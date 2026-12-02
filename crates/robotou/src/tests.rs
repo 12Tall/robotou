@@ -1617,3 +1617,73 @@ fn clicking_a_hint_does_what_its_key_does() {
     click(&mut app, palette.x + palette.width - 1, palette.y);
     assert!(matches!(app.mode, Mode::Palette(_)));
 }
+
+fn right_click(app: &mut App, column: u16, row: u16) {
+    app.handle_mouse_at(
+        mouse(MouseEventKind::Down(MouseButton::Right), column, row),
+        Instant::now(),
+    );
+}
+
+#[test]
+fn right_click_opens_the_pane_menu_at_the_pointer_and_its_letters_run_entries() {
+    let mut app = App::new_default();
+    app.execute("subtab.new", Vec::new()).unwrap();
+    type_text(&mut app, "hello world");
+    draw(&mut app);
+    let pane = rect_of(&app, &Hit::Pane(app.focused_id()));
+    let at = (pane.x + 4, pane.y + 4);
+    right_click(&mut app, at.0, at.1);
+    let Mode::Context(menu) = &app.mode else {
+        panic!("no menu: {:?}", app.mode);
+    };
+    assert_eq!(menu.at, at);
+    let labels: Vec<&str> = menu.items.iter().map(|i| i.label.as_str()).collect();
+    assert_eq!(&labels[..4], ["cut", "copy", "paste", "select all"]);
+    let shown = screen(&mut app);
+    assert!(shown.contains("select all") && shown.contains("all actions…"));
+
+    // `a` selects all; typing then replaces it.
+    press(&mut app, KeyCode::Char('a'), KeyModifiers::NONE);
+    assert!(matches!(app.mode, Mode::Normal));
+    type_text(&mut app, "replaced");
+    let shown = screen(&mut app);
+    assert!(shown.contains("replaced") && !shown.contains("hello world"));
+
+    // Esc closes it, and so does a click elsewhere.
+    right_click(&mut app, at.0, at.1);
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(matches!(app.mode, Mode::Normal));
+    right_click(&mut app, at.0, at.1);
+    click(&mut app, 0, 0);
+    assert!(matches!(app.mode, Mode::Normal));
+}
+
+#[test]
+fn the_last_entry_opens_the_palette_and_shift_f10_opens_the_menu() {
+    let mut app = App::new_default();
+    app.execute("subtab.new", Vec::new()).unwrap();
+    draw(&mut app);
+    press(&mut app, KeyCode::F(10), KeyModifiers::SHIFT);
+    let Mode::Context(menu) = &app.mode else {
+        panic!("Shift+F10 opened no menu: {:?}", app.mode);
+    };
+    let area = menu.area(app.screen);
+    // The palette entry is the last row inside the border.
+    click(&mut app, area.x + 2, area.bottom() - 2);
+    assert!(matches!(app.mode, Mode::Palette(_)));
+}
+
+#[test]
+fn the_terminal_menu_starts_with_copy_and_paste() {
+    let mut app = App::new_default();
+    app.execute("panel.toggle_terminal", Vec::new()).unwrap();
+    draw(&mut app);
+    let pane = rect_of(&app, &Hit::Pane(app.focused_id()));
+    right_click(&mut app, pane.x + 3, pane.y + 3);
+    let Mode::Context(menu) = &app.mode else {
+        panic!("no menu: {:?}", app.mode);
+    };
+    let labels: Vec<&str> = menu.items.iter().map(|i| i.label.as_str()).collect();
+    assert_eq!(&labels[..2], ["copy selection", "paste"]);
+}

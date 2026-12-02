@@ -62,6 +62,18 @@ impl App {
         if ev.kind == MouseEventKind::Down(MouseButton::Left) && self.click_hint(ev) {
             return;
         }
+        if matches!(self.mode, Mode::Context(_)) {
+            match ev.kind {
+                MouseEventKind::Down(MouseButton::Left) => self.click_in_context_menu(ev),
+                // Another right click moves the menu there.
+                MouseEventKind::Down(MouseButton::Right) => {
+                    self.mode = Mode::Normal;
+                    self.mouse_right(ev);
+                }
+                _ => {}
+            }
+            return;
+        }
         if !matches!(self.mode, Mode::Normal) {
             if ev.kind == MouseEventKind::Down(MouseButton::Left) {
                 self.click_in_overlay(ev);
@@ -72,6 +84,7 @@ impl App {
             MouseEventKind::Down(MouseButton::Left) => self.mouse_down(ev, now),
             MouseEventKind::Drag(MouseButton::Left) => self.mouse_drag(ev),
             MouseEventKind::Down(MouseButton::Middle) => self.mouse_middle(ev),
+            MouseEventKind::Down(MouseButton::Right) => self.mouse_right(ev),
             MouseEventKind::Up(MouseButton::Left) => {
                 self.drag = None;
                 // The pane that got the press gets the release: a terminal ends its selection
@@ -164,6 +177,25 @@ impl App {
         }
     }
 
+    /// A right press focuses the pane under it, lets the pane react (an editor moves its cursor
+    /// there), then opens the pane's right-click menu at the pointer.
+    fn mouse_right(&mut self, ev: MouseEvent) {
+        let Some(Hit::Pane(id)) = self.hitmap.hit(ev.column, ev.row).cloned() else {
+            return;
+        };
+        if id != self.focused_id() && !self.allow_leave_focused() {
+            return;
+        }
+        self.focus_pane(id);
+        if self
+            .pane_inner(id)
+            .is_some_and(|inner| contains(inner, ev.column, ev.row))
+        {
+            self.forward(id, ev, false);
+        }
+        self.open_context_menu((ev.column, ev.row));
+    }
+
     /// The wheel goes to the pane under the pointer, focused or not, when it is inside a border.
     fn mouse_scroll(&mut self, ev: MouseEvent) {
         let Some(Hit::Pane(id)) = self.hitmap.hit(ev.column, ev.row).cloned() else {
@@ -199,7 +231,7 @@ impl App {
     }
 
     /// The inner area of a visible pane on the current screen.
-    fn pane_inner(&self, id: PaneId) -> Option<Rect> {
+    pub(crate) fn pane_inner(&self, id: PaneId) -> Option<Rect> {
         self.pane_rects(self.screen)
             .into_iter()
             .find(|(p, _)| *p == id)

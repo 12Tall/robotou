@@ -524,6 +524,10 @@ impl TerminalPane {
         let Some(session) = self.sessions.get(self.active) else {
             return Handled::No;
         };
+        // A right click opens robotou's menu; the program does not get it.
+        if ev.kind == MouseEventKind::Down(MouseButton::Right) {
+            return Handled::Yes;
+        }
         let mode = session.screen_with(|s| s.mouse_protocol_mode());
         let body = MouseEvent {
             row: ev.row - 1,
@@ -737,6 +741,13 @@ impl Pane for TerminalPane {
             command: command.into(),
         })
         .collect()
+    }
+
+    fn context_menu(&self) -> Vec<MenuItem> {
+        // Copy and paste first; then the Esc menu's entries.
+        let mut items = self.menu();
+        items.sort_by_key(|item| !matches!(item.key.as_str(), "y" | "p"));
+        items
     }
 
     fn hints(&self) -> Vec<(String, String)> {

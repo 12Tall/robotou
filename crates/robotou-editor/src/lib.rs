@@ -896,6 +896,25 @@ impl Pane for EditorPane {
                     buf.move_to(pos, false);
                 }
             }
+            // A right click moves the cursor there, unless it is in the selection, which the
+            // right-click menu then works on.
+            MouseEventKind::Down(MouseButton::Right) => {
+                if u32::from(ev.row) < u32::from(self.head_rows()) {
+                    return Handled::No;
+                }
+                self.close_popups();
+                let Some(pos) = self.text_pos_at(ev.column, ev.row) else {
+                    return Handled::No;
+                };
+                if let Some(buf) = self.buffers.get_mut(self.active) {
+                    let inside = buf
+                        .selection()
+                        .is_some_and(|(start, end)| start <= pos && pos < end);
+                    if !inside {
+                        buf.move_to(pos, false);
+                    }
+                }
+            }
             MouseEventKind::Drag(MouseButton::Left) => {
                 let Some(pos) = self.text_pos_at(ev.column, ev.row) else {
                     return Handled::No;
@@ -971,6 +990,33 @@ impl Pane for EditorPane {
             ("x", "replace", "editor.replace"),
             ("m", "go to line", "editor.goto_line"),
             ("y", "usages", "lsp.references"),
+        ]
+        .into_iter()
+        .map(|(key, label, command)| MenuItem {
+            key: key.to_string(),
+            label: label.to_string(),
+            command: CommandId::from(command),
+        })
+        .collect()
+    }
+
+    fn context_menu(&self) -> Vec<MenuItem> {
+        if self.buffers.is_empty() {
+            return Vec::new();
+        }
+        [
+            ("t", "cut", "editor.cut"),
+            ("c", "copy", "editor.copy"),
+            ("p", "paste", "editor.paste"),
+            ("a", "select all", "editor.select_all"),
+            ("d", "go to definition", "lsp.goto_definition"),
+            ("y", "usages", "lsp.references"),
+            ("n", "rename symbol", "lsp.rename"),
+            ("q", "quick fix", "lsp.code_action"),
+            ("f", "format", "lsp.format"),
+            ("m", "toggle comment", "editor.toggle_comment"),
+            ("u", "undo", "editor.undo"),
+            ("r", "redo", "editor.redo"),
         ]
         .into_iter()
         .map(|(key, label, command)| MenuItem {
@@ -1100,6 +1146,10 @@ impl Pane for EditorPane {
                 self.close_popups();
                 self.close_at(self.active, ctx);
             }
+            "editor.cut" => self.cut(),
+            "editor.copy" => self.copy(),
+            "editor.paste" => self.paste(),
+            "editor.select_all" => self.with_buf(Buffer::select_all),
             "editor.undo" => self.undo(),
             "editor.redo" => self.redo(),
             "editor.duplicate_line" | "editor.toggle_comment" if self.refuse_edit(ctx) => {}

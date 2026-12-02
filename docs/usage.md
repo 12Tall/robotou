@@ -5,6 +5,7 @@
 | Action | Key / command |
 | --- | --- |
 | Context menu / command line | Esc / Esc then `/` |
+| Right-click menu of a pane (cut, copy, paste, go to definition, …; copy and paste in the terminal) | Right click, or Shift+F10 |
 | Command palette | Ctrl+Shift+A (fallback Alt+A) |
 | Workspace tabs | Alt+PgUp / Alt+PgDn |
 | Pane sub-tabs | Alt+Left / Alt+Right |
@@ -51,6 +52,15 @@ or sends it to the agent as a prompt. `/` at the start goes back to commands. Pl
 in the tab's history and come back as plain text.
 
 Some terminals cannot distinguish every modified key; use the palette or slash commands when needed.
+
+### Right-click menu
+
+A right click on a pane opens its menu at the pointer: in the editor cut, copy, paste, select all,
+go to definition, usages, rename, quick fix, format, comment, undo and redo (a right click outside
+the selection moves the cursor there first); in the terminal copy selection and paste, then its
+session entries; elsewhere the pane's Esc-menu entries. Every menu ends with `all actions…`, the
+command palette. ↑↓ and Enter, an entry's letter, or a click run an entry; Esc or a click elsewhere
+closes it. Shift+F10 opens it from the keyboard.
 
 ### Copy and paste
 

@@ -227,6 +227,7 @@ impl Keymap {
         add(&mut km, "ctrl+alt+-", "pane.split_down");
         add(&mut km, "ctrl+f4", "pane.close");
         add(&mut km, "alt+f12", "panel.toggle_terminal");
+        add(&mut km, "shift+f10", "context.open");
         add(&mut km, "ctrl+shift+a", "palette.open");
         add(&mut km, "alt+a", "palette.open");
         add(&mut km, "ctrl+shift+n", "goto.file");

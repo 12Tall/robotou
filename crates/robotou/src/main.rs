@@ -5,6 +5,7 @@ mod agent_remote;
 mod agent_tools;
 mod app;
 mod cmdbar;
+mod context_menu;
 mod debug;
 mod hintbar;
 mod logging;
