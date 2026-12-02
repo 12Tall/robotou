@@ -75,7 +75,8 @@ These are intentional limitations, not failed M5 acceptance criteria:
 
 - Browser loads are serialised; cookies are ephemeral and separate from Agent requests.
 - Restored POST history uses GET; request bodies are not persisted.
-- Non-DuckDuckGo search extraction returns external links without snippets.
+- Search extraction reads DuckDuckGo and Bing result pages; other engines give their external links
+  without snippets.
 - Git uses the CLI; a future gix backend is optional, not required for current functionality.
 
 ## Documentation and validation policy

@@ -141,7 +141,7 @@ model = "llama3.1"
 base_url = "http://localhost:11434/v1"
 
 [browser]
-search_url = "https://html.duckduckgo.com/html/?q={}"
+search_url = "https://www.bing.com/search?q={}"  # the default
 
 [lsp.rust]
 command = ["rust-analyzer"]
@@ -568,6 +568,11 @@ treat session files accordingly.
 `/web <query>` searches; `/open-url <url>` opens a URL. Ctrl+L focuses the address bar.
 `t` creates a page tab, `x` closes it, `[` / `]` switches tabs, `b` goes back, `B` forward,
 and `/` searches within the page. Follow numbered links with their number and Enter.
+
+Searches go to Bing unless `[browser] search_url` names another engine (`{}` is the query). Links
+through Bing's and DuckDuckGo's redirects are followed to their target directly, since those
+redirects need JavaScript. DuckDuckGo's HTML endpoint now answers text browsers with a picture
+challenge instead of results, which is why it is no longer the default.
 
 The browser does not execute JavaScript. Cookies are in-memory only, and Agent web tools do not
 share browser cookies. Restored POST history entries are fetched using GET, without saved form data.

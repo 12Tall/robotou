@@ -29,12 +29,58 @@ pub struct SearchResult {
 /// against it, and its host is the engine's own, which the generic reading skips).
 pub fn extract_results(html: &str, base: &Url) -> Vec<SearchResult> {
     let document = Html::parse_document(html);
-    let results = duckduckgo_results(&document, base);
+    let mut results = duckduckgo_results(&document, base);
     if results.is_empty() {
-        generic_results(&document, base)
-    } else {
-        results
+        results = bing_results(&document, base);
     }
+    if results.is_empty() {
+        results = generic_results(&document, base);
+    }
+    results
+}
+
+/// The page a search engine's redirect link leads to: DuckDuckGo's `/l/?uddg=<url>` and Bing's
+/// `/ck/a?…&u=a1<base64url of the url>`. `None` for any other link. Bing answers its redirect
+/// with a script, which a text browser cannot run, so the browser follows the target itself.
+pub fn unwrap_redirect(url: &Url) -> Option<Url> {
+    let host = url.host_str()?;
+    let target = if host.ends_with("duckduckgo.com") {
+        let (_, value) = url.query_pairs().find(|(k, _)| k == "uddg")?;
+        Url::parse(&value).ok()?
+    } else if (host == "bing.com" || host.ends_with(".bing.com")) && url.path() == "/ck/a" {
+        let (_, value) = url.query_pairs().find(|(k, _)| k == "u")?;
+        let encoded = value.strip_prefix("a1")?;
+        let bytes = base64url_decode(encoded)?;
+        Url::parse(std::str::from_utf8(&bytes).ok()?).ok()?
+    } else {
+        return None;
+    };
+    matches!(target.scheme(), "http" | "https").then_some(target)
+}
+
+/// Decodes base64url (`-` and `_`), with or without padding.
+fn base64url_decode(text: &str) -> Option<Vec<u8>> {
+    let mut bits = 0u32;
+    let mut count = 0;
+    let mut out = Vec::with_capacity(text.len() * 3 / 4);
+    for c in text.bytes().take_while(|&c| c != b'=') {
+        let value = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'-' | b'+' => 62,
+            b'_' | b'/' => 63,
+            _ => return None,
+        };
+        bits = (bits << 6) | u32::from(value);
+        count += 6;
+        if count >= 8 {
+            count -= 8;
+            out.push((bits >> count) as u8);
+            bits &= (1 << count) - 1;
+        }
+    }
+    Some(out)
 }
 
 /// Runs a search with the engine `template` (`{}` is the query) and formats the first `max`
@@ -123,6 +169,45 @@ fn duckduckgo_results(document: &Html, base: &Url) -> Vec<SearchResult> {
     out
 }
 
+/// Bing's results: `li.b_algo` blocks with the title link in `h2` and the snippet in
+/// `.b_caption p`, less its "read more" link.
+fn bing_results(document: &Html, base: &Url) -> Vec<SearchResult> {
+    let block_sel = selector("li.b_algo");
+    let link_sel = selector("h2 a");
+    let snippet_sel = selector(".b_caption p");
+    let more_sel = selector("a.b_algoReadMore");
+    let mut out = Vec::new();
+    for block in document.select(&block_sel) {
+        let Some(link) = block.select(&link_sel).next() else {
+            continue;
+        };
+        let Some(url) = result_url(link, base) else {
+            continue;
+        };
+        let snippet = block
+            .select(&snippet_sel)
+            .next()
+            .map(|p| {
+                let text = text_of(p);
+                match p.select(&more_sel).next().map(text_of) {
+                    Some(more) if !more.is_empty() => text
+                        .strip_suffix(&more)
+                        .unwrap_or(&text)
+                        .trim_end()
+                        .to_string(),
+                    _ => text,
+                }
+            })
+            .unwrap_or_default();
+        out.push(SearchResult {
+            title: text_of(link),
+            url,
+            snippet,
+        });
+    }
+    out
+}
+
 /// Every external link with text, once each, skipping the engine's own host.
 fn generic_results(document: &Html, base: &Url) -> Vec<SearchResult> {
     let link_sel = selector("a[href]");
@@ -149,14 +234,11 @@ fn generic_results(document: &Html, base: &Url) -> Vec<SearchResult> {
 }
 
 /// The real target of a result link, or `None` for links that are not external pages. Links
-/// through the engine's `uddg` redirect are decoded to their target.
+/// through the engine's redirect are decoded to their target.
 fn result_url(link: ElementRef, base: &Url) -> Option<String> {
     let href = link.value().attr("href")?;
     let absolute = base.join(href.trim()).ok()?;
-    let target = match absolute.query_pairs().find(|(k, _)| k == "uddg") {
-        Some((_, value)) => Url::parse(&value).ok()?,
-        None => absolute,
-    };
+    let target = unwrap_redirect(&absolute).unwrap_or(absolute);
     if !matches!(target.scheme(), "http" | "https") {
         return None;
     }
@@ -240,6 +322,63 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// A trimmed Bing result page: two results, an ad-free sidebar link and Bing's own links.
+    const BING: &str = r#"<html><body><ol id="b_results">
+<li class="b_algo"><div class="b_tpcn"><a class="tilk" href="https://www.bing.com/ck/a?!&amp;&amp;p=1&amp;u=a1aHR0cHM6Ly9ydXN0LWxhbmcub3JnLw&amp;ntb=1"><cite>https://rust-lang.org</cite></a></div>
+<h2><a href="https://www.bing.com/ck/a?!&amp;&amp;p=1&amp;u=a1aHR0cHM6Ly9ydXN0LWxhbmcub3JnLw&amp;ntb=1"><strong>Rust</strong> Programming  Language</a></h2>
+<div class="b_caption"><p class="b_lineclamp2">Rust is blazingly fast and memory-efficient …<a class="b_algoReadMore" href="https://www.bing.com/ck/a?u=a1x">See more</a></p></div></li>
+<li class="b_algo"><h2><a href="https://ratatui.rs/">Ratatui</a></h2></li>
+</ol><a href="/search?q=rust&amp;first=11">Next</a></body></html>"#;
+
+    #[test]
+    fn bing_results_are_read_with_decoded_links_and_snippets() {
+        let base = Url::parse("https://www.bing.com/search?q=rust").unwrap();
+        assert_eq!(
+            extract_results(BING, &base),
+            vec![
+                SearchResult {
+                    title: "Rust Programming Language".into(),
+                    url: "https://rust-lang.org/".into(),
+                    snippet: "Rust is blazingly fast and memory-efficient …".into(),
+                },
+                SearchResult {
+                    title: "Ratatui".into(),
+                    url: "https://ratatui.rs/".into(),
+                    snippet: String::new(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn redirect_links_are_unwrapped_and_other_links_are_not() {
+        let unwrap = |s: &str| unwrap_redirect(&Url::parse(s).unwrap()).map(String::from);
+        assert_eq!(
+            unwrap("https://www.bing.com/ck/a?!&&p=x&u=a1aHR0cHM6Ly9ydXN0LWxhbmcub3JnL3Rvb2xzL2luc3RhbGwv&ntb=1")
+                .as_deref(),
+            Some("https://rust-lang.org/tools/install/")
+        );
+        assert_eq!(
+            unwrap("https://duckduckgo.com/l/?uddg=https%3A%2F%2Fratatui.rs%2F&rut=a").as_deref(),
+            Some("https://ratatui.rs/")
+        );
+        assert_eq!(unwrap("https://www.bing.com/search?q=rust"), None);
+        assert_eq!(unwrap("https://example.com/ck/a?u=a1aHR0cHM6Ly94Lw"), None);
+        // A target that is not a web page is not followed.
+        assert_eq!(
+            unwrap("https://www.bing.com/ck/a?u=a1amF2YXNjcmlwdDphbGVydCgxKQ"),
+            None
+        );
+    }
+
+    #[test]
+    fn base64url_decodes_with_and_without_padding() {
+        assert_eq!(base64url_decode("Zm9vYg").unwrap(), b"foob");
+        assert_eq!(base64url_decode("Zm9vYg==").unwrap(), b"foob");
+        assert_eq!(base64url_decode("_-8").unwrap(), [0xff, 0xef]);
+        assert_eq!(base64url_decode("a b"), None);
     }
 
     #[test]
