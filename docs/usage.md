@@ -334,8 +334,10 @@ While a remote workspace is open:
 - `term run <command>` types the command into the remote terminal (opening it when needed), so it runs
   on the host in the project root under your login shell, with its PATH (`~/.cargo/bin` and the
   like). It is never run in a local shell: without a connection it is refused with the reason;
-- `sql connect <path>` and `sql create <path>` with a path in the workspace (relative, or under
-  its root on the host) open the database on the host: robotou fetches a copy into the cache
+- a SQLite database in the workspace opens from the files tree (Enter or a click: `.db`,
+  `.sqlite`, `.sqlite3`, `.db3` go to the SQL tab, not the editor), from the SQL tab's form (`+`
+  in its tree, or `sql new`), or with `sql connect <path>` / `sql create <path>` (relative to
+  the workspace, or under its root on the host): robotou fetches a copy into the cache
   (up to 512 MB) and opens it; after each write (with no transaction left open) the copy is
   sent back with the same conflict check as your saves. Connecting again uses the open copy;
 - new panes start in the local project;
