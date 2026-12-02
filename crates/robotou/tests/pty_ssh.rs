@@ -437,7 +437,7 @@ fn run_builds_and_tests_on_the_host() {
     app.wait_for("Cargo.toml");
     command(
         &mut app,
-        "run cargo test -q > test.log 2>&1; echo $? > test.code",
+        "term run cargo test -q > test.log 2>&1; echo $? > test.code",
     );
     let start = std::time::Instant::now();
     let code = loop {

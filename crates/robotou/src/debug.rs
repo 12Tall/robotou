@@ -323,7 +323,7 @@ impl App {
         self.debug_changed();
     }
 
-    /// `debug open`: shows the debug pane, opening it when it is not there.
+    /// `debug show`: shows the debug pane, opening it when it is not there.
     fn open_debug_pane(&mut self) {
         let id = match self.find_center_pane(&PaneKind::Debug) {
             Some(id) => id,

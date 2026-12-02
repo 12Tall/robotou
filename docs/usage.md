@@ -45,10 +45,14 @@ and, from the first or last line, through the history; Home/End go to the start 
 line, Ctrl+Home/Ctrl+End of the whole text. A message too long for the status line, or of several
 lines, shows in full just above it for as long as it lasts.
 
-Commands are named `<pane> <action>`, such as `sql filter`, `term run` or `git commit`; a few
-that belong to no pane are one word (`open`, `split`, `quit`, `keys`). The focused pane's actions also work without its name: with the SQL pane focused,
-`close` is `sql close`; elsewhere `close` closes the sub-tab. An action only one pane has works
-anywhere by itself; one that several panes have and the focused one lacks asks which you mean.
+Commands are named `<pane> <action>`, such as `sql filter`, `term run` or `git commit`. A few
+that belong to no pane are one word (`open`, `split`, `quit`, `keys`); none of them is also a
+pane's action, so a bare word never means two things. The focused pane's actions work without
+its name: with the SQL pane focused, `close` is `sql close`, with the terminal focused `run make`
+is `term run make`. Another pane's action is always typed in full; typed bare, it is reported as
+unknown with the full names that have it (`run` from the editor: did you mean `term run` or
+`sql run`?). Sub-tabs of the focused pane are `subtab new`, `subtab close`, `subtab next` and
+`subtab prev`.
 
 The command line follows the active tab. Tab completion and the palette (Alt+A) list the
 focused pane's actions first (without its name), then the one-word commands, then every other
@@ -310,7 +314,7 @@ later on PATH. Build the program with debug info first (`cargo build` does), the
 | F5 | Continues; with no session, starts the last program again |
 | F10 / F11 / Shift+F11 | Step over / into / out |
 | Shift+F5, `debug stop` | Stops the program |
-| `debug pause`, `debug open` | Pauses it; shows the Debug pane |
+| `debug pause`, `debug show` | Pauses it; shows the Debug pane |
 
 Breakpoints show in the editor's gutter: `○` until gdb finds code at the line, then `●`. The
 paused line gets `▶` and a tint, and the editor goes there when the program pauses. The Debug
