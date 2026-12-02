@@ -2691,3 +2691,97 @@ fn resuming_reattaches_the_terminals_left_on_the_host() {
     app.execute("app.quit", Vec::new()).unwrap();
     assert_eq!(kills(&ssh).len(), 1, "{:?}", ssh.commands.lock().unwrap());
 }
+
+/// The SQL tab's status line.
+fn sql_status(app: &App) -> String {
+    app.panes
+        .values()
+        .find(|p| p.kind() == robotou_core::PaneKind::Sql)
+        .and_then(|p| p.status())
+        .unwrap_or_default()
+}
+
+/// Makes the SQLite database `path` with the table `items(name)` holding `pen`.
+fn make_database(path: &std::path::Path) {
+    robotou_sql::Database::create(path).unwrap();
+    let db = robotou_sql::Database::open(path, robotou_sql::OpenMode::ReadWrite).unwrap();
+    let token = || Arc::new(AtomicBool::new(false));
+    db.execute("CREATE TABLE items(name TEXT)", token())
+        .unwrap();
+    db.execute("INSERT INTO items VALUES ('pen')", token())
+        .unwrap();
+}
+
+#[test]
+fn sql_connect_opens_a_database_on_the_host_and_writes_go_back_to_it() {
+    let host = new_host("sql");
+    std::fs::create_dir_all(host.root.join("data")).unwrap();
+    make_database(&host.root.join("data/shop.db"));
+    let mut app = remote_workspace_app(&scratch("local-sql"), &scratch("cache-sql"));
+
+    // A path in the workspace, as typed in the command bar: fetched, then opened.
+    app.execute("sql.connect", vec!["data/shop.db".into()])
+        .unwrap();
+    wait_until(&mut app, "the host's database never opened", |app| {
+        sql_status(app).starts_with("Connected")
+    });
+    assert_eq!(*host.fetches.lock().unwrap(), ["data/shop.db"]);
+    let copy = app.files_root().join("data").join("shop.db");
+    assert!(copy.is_file(), "the copy is in the workspace's cache");
+
+    // A write, once writable mode is confirmed, is sent to the host.
+    app.execute("sql.writable", Vec::new()).unwrap();
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    wait_until(&mut app, "writable mode never opened", |app| {
+        sql_status(app).starts_with("Connected")
+    });
+    app.execute(
+        "sql.run_text",
+        vec!["INSERT INTO items VALUES ('ink')".into()],
+    )
+    .unwrap();
+    wait_until(&mut app, "the insert never ran", |app| {
+        sql_status(app).contains("1 changes")
+    });
+    wait_until(&mut app, "the write never reached the host", |app| {
+        state_of(app, "data/shop.db") == Some(crate::remote_files::CopyState::OnHost)
+            && std::fs::read(host.root.join("data/shop.db")).ok() == std::fs::read(&copy).ok()
+    });
+    let on_host = robotou_sql::Database::open(
+        &host.root.join("data/shop.db"),
+        robotou_sql::OpenMode::ReadOnly,
+    )
+    .unwrap();
+    let rows = on_host
+        .execute(
+            "SELECT name FROM items ORDER BY name",
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+    assert_eq!(rows.rows.len(), 2, "{rows:?}");
+
+    // Connecting again uses the copy that is open, rather than fetching over it.
+    app.execute("sql.connect", vec!["/home/deb/p/data/shop.db".into()])
+        .unwrap();
+    assert_eq!(host.fetches.lock().unwrap().len(), 1);
+    wait_until(&mut app, "never reconnected", |app| {
+        sql_status(app).starts_with("Connected")
+    });
+
+    // A new database is made here and sent to the host once something is written to it.
+    app.execute("sql.create", vec!["new.db".into()]).unwrap();
+    wait_until(&mut app, "the new database never opened", |app| {
+        sql_status(app).starts_with("Connected")
+    });
+    app.execute("sql.writable", Vec::new()).unwrap();
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    wait_until(&mut app, "writable mode never opened", |app| {
+        sql_status(app).starts_with("Connected")
+    });
+    app.execute("sql.run_text", vec!["CREATE TABLE t(x)".into()])
+        .unwrap();
+    wait_until(&mut app, "the new database never reached the host", |app| {
+        host.root.join("new.db").is_file()
+            && state_of(app, "new.db") == Some(crate::remote_files::CopyState::OnHost)
+    });
+}

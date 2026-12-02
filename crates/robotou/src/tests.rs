@@ -1622,7 +1622,7 @@ fn the_command_bar_offers_the_tab_s_commands_first_and_keeps_a_history_per_tab()
     assert!(names.contains(&"sql save".to_string()), "{names:?}");
     // After a pane's name, its actions.
     let names = completions(&mut app, "sql ro");
-    assert_eq!(names, ["sql rollback"]);
+    assert_eq!(names, ["sql rollback", "sql rows"]);
     assert!(!app.palette_items("")[0].id.0.starts_with("sql."));
 
     // Each tab browses its own lines.

@@ -334,6 +334,10 @@ While a remote workspace is open:
 - `term run <command>` types the command into the remote terminal (opening it when needed), so it runs
   on the host in the project root under your login shell, with its PATH (`~/.cargo/bin` and the
   like). It is never run in a local shell: without a connection it is refused with the reason;
+- `sql connect <path>` and `sql create <path>` with a path in the workspace (relative, or under
+  its root on the host) open the database on the host: robotou fetches a copy into the cache
+  (up to 512 MB) and opens it; after each write (with no transaction left open) the copy is
+  sent back with the same conflict check as your saves. Connecting again uses the open copy;
 - new panes start in the local project;
 - the agent works on the host: `read_file` copies the host's file into the cache (as opening it
   does); `write_file` and `edit_file` write that copy and save it to the host with the same
@@ -463,7 +467,7 @@ and switch to SQL. Paths are literal file paths; no SQLite URI parameters or rem
 | Show or hide the log of statements run this session | Alt+L / `sql log`, or Esc / `m` |
 | Table structure: columns, indexes, keys, triggers, checks, CREATE | Enter on a `sql tables` row, or `sql structure <table>` |
 | Inspect columns only (`pragma table_info`) | `sql columns <table>` |
-| Browse a table page by page | `v` on a `sql tables` row, or `sql go <table>` |
+| Browse a table page by page | `v` on a `sql tables` row, or `sql go <table>`; in the menu (Esc /, or right click), "show all rows" opens the table selected in the tree or list (`sql rows`) |
 | Data view: next / previous page | `n` / `p` (results focused) |
 | Results: move the cell cursor | arrows (the columns shown follow it), or a click |
 | Data view: edit the selected cell (writable mode) | Enter or F2, type, Enter keeps / Esc drops; `sql null` sets NULL |

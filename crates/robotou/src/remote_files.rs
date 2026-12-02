@@ -28,6 +28,9 @@ use crate::app::App;
 /// The largest remote file opened.
 pub const FETCH_LIMIT: u64 = 16 * 1024 * 1024;
 
+/// The largest SQLite database fetched for the SQL tab.
+pub const DATABASE_FETCH_LIMIT: u64 = 512 * 1024 * 1024;
+
 /// Where a local copy stands with the host.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -68,6 +71,8 @@ pub(crate) enum Purpose {
     },
     /// Take the host's file, replacing the copy (`remote revert`).
     Revert,
+    /// A SQLite database: opened in the SQL tab once it is here (`sql connect`).
+    Database,
     /// An agent tool call that needs the file first; it is run again once the copy is here (or
     /// with `missing` set when the host has no such file).
     Agent {
@@ -125,6 +130,9 @@ pub struct Copies {
     diffs: HashMap<PathBuf, Receiver<Result<Vec<u8>, String>>>,
     /// Copies saved again while their upload was running: uploaded once more after it.
     again: HashSet<PathBuf>,
+    /// Databases fetched for the SQL tab this session: connecting again uses the copy, which
+    /// may be open (fetching would replace the file under the open connection).
+    databases: HashSet<PathBuf>,
 }
 
 impl Copies {
@@ -162,6 +170,7 @@ impl Copies {
                 agent_waits: HashMap::new(),
                 diffs: HashMap::new(),
                 again: HashSet::new(),
+                databases: HashSet::new(),
             },
             problem,
         )
@@ -217,6 +226,26 @@ impl Copies {
     }
 
     /// The cache path of the workspace path `rel`.
+    /// Where a database path typed in a remote workspace is: its copy here and its path in the
+    /// workspace. `None` for a path outside the workspace (or a local file that exists), which
+    /// is opened here as typed.
+    fn database_target(&self, typed: &str, root: &str) -> Option<(PathBuf, RelPath)> {
+        let typed = typed.trim();
+        let path = Path::new(typed);
+        let rel = if path.starts_with(&self.cache_root) {
+            self.rel(path)?
+        } else if typed.starts_with('/') {
+            if path.exists() {
+                return None;
+            }
+            let inside = typed.strip_prefix(root.trim_end_matches('/'))?;
+            RelPath::parse(inside.trim_start_matches('/')).ok()?
+        } else {
+            RelPath::parse(typed.trim_start_matches("./")).ok()?
+        };
+        Some((rel.to_local(&self.cache_root), rel))
+    }
+
     fn local(&self, rel: &str) -> PathBuf {
         RelPath::parse(rel)
             .map(|r| r.to_local(&self.cache_root))
@@ -324,6 +353,58 @@ impl App {
         }
     }
 
+    /// `sql connect` / `sql create` in a remote workspace, for a database in it: the file is on
+    /// the host, so its copy is fetched first and opened when it is here; writes to it are sent
+    /// back like a saved file. Returns false (nothing done) for paths to open as typed.
+    pub(crate) fn remote_sql_open(&mut self, id: &str, args: &[String]) -> bool {
+        if args.is_empty() {
+            return false;
+        }
+        let Some(ws) = self.remote.workspace.as_ref() else {
+            return false;
+        };
+        let Some((local, rel)) = ws.copies.database_target(&args.join(" "), &ws.root) else {
+            return false;
+        };
+        let arg = vec![local.to_string_lossy().into_owned()];
+        if let Some(parent) = local.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if id == "sql.create" {
+            self.record_new_copy(&local);
+            if let Some(copies) = self.copies() {
+                copies.databases.insert(local.clone());
+            }
+            return self.open_database_copy("sql.create", arg);
+        }
+        let copies = self.copies().expect("remote workspace");
+        let unsent = copies
+            .entries
+            .get(rel.as_str())
+            .is_some_and(|e| e.state != CopyState::OnHost)
+            && local.is_file();
+        if copies.databases.contains(&local) || unsent {
+            if unsent {
+                self.notify(format!(
+                    "{}: your changes are not on the host yet; remote push sends them",
+                    rel.as_str()
+                ));
+            }
+            return self.open_database_copy("sql.connect", arg);
+        }
+        self.notify(format!("{}: fetching from the host…", rel.as_str()));
+        self.start_fetch(&local, rel, Purpose::Database);
+        true
+    }
+
+    /// Opens the database copy in the SQL tab, reporting what goes wrong.
+    fn open_database_copy(&mut self, id: &str, args: Vec<String>) -> bool {
+        if let Err(err) = self.run_sql_command(id, args) {
+            self.notify(format!("{err:#}"));
+        }
+        true
+    }
+
     pub(crate) fn start_fetch(&mut self, path: &Path, rel: RelPath, purpose: Purpose) {
         let Some(ws) = self.remote.workspace.as_mut() else {
             return;
@@ -334,9 +415,14 @@ impl App {
         let (tx, rx) = channel();
         let files = ws.files();
         let local = path.to_path_buf();
+        let limit = if purpose == Purpose::Database {
+            DATABASE_FETCH_LIMIT
+        } else {
+            FETCH_LIMIT
+        };
         std::thread::spawn(move || {
             let result = files
-                .fetch(&rel, FETCH_LIMIT)
+                .fetch(&rel, limit)
                 .map_err(|e| FetchError {
                     message: format!("cannot open {}: {e}", rel.as_str()),
                     kind: e.kind(),
@@ -613,6 +699,12 @@ impl App {
         };
         match purpose {
             Purpose::Open => self.show_remote_copy(path),
+            Purpose::Database => {
+                if let Some(copies) = self.copies() {
+                    copies.databases.insert(path.to_path_buf());
+                }
+                self.open_database_copy("sql.connect", vec![path.to_string_lossy().into_owned()]);
+            }
             Purpose::OpenAt { line, col } => self.show_remote_copy_at(path, line, col),
             Purpose::Revert => {
                 let arg = path.to_string_lossy().into_owned();
