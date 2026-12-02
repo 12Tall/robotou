@@ -1339,17 +1339,26 @@ mod tests {
         let loaded = page.load(&post).expect("post");
         assert!(loaded.html.contains("got q=a+b"), "{}", loaded.html);
 
+        // Frames come at about the size asked for: scaled to fit it, so a few pixels short on
+        // one side where the browser's own window differs (full Chrome on CI: 316 x 200).
         page.start_frames(320, 200);
         let start = Instant::now();
-        let frame = loop {
+        let mut sizes = Vec::new();
+        loop {
             if let Some(frame) = page.frame() {
-                break frame;
+                let image = image::load_from_memory(&frame.data).expect("a JPEG");
+                let (width, height) = (image.width(), image.height());
+                sizes.push((width, height));
+                if (312..=320).contains(&width) && (192..=200).contains(&height) {
+                    break;
+                }
             }
-            assert!(start.elapsed() < Duration::from_secs(10), "no frame");
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "no frame of about 320 x 200; got {sizes:?}"
+            );
             std::thread::sleep(Duration::from_millis(50));
-        };
-        let image = image::load_from_memory(&frame.data).expect("a JPEG");
-        assert_eq!((image.width(), image.height()), (320, 200));
+        }
         page.stop_frames();
     }
 

@@ -76,5 +76,13 @@ ROBOTOU_TEST_SFTP_SERVER=/usr/lib/openssh/sftp-server \
 
 ## Releases
 
-Push a tag like `v0.1.0` and GitHub Actions builds Linux, Windows and macOS binaries
-and attaches them to a GitHub release.
+Each commit to `main` that passes CI is built for Linux (x86_64), Windows (x86_64) and macOS
+(Apple silicon) and published as the rolling [`nightly`](https://github.com/12Tall/robotou/releases/tag/nightly)
+pre-release, replacing the previous build. Its download links stay the same, for example:
+
+```sh
+curl -L https://github.com/12Tall/robotou/releases/download/nightly/robotou-x86_64-unknown-linux-gnu.tar.gz | tar xz
+./robotou-x86_64-unknown-linux-gnu/robotou
+```
+
+Push a tag like `v0.1.0` for a versioned release: the same binaries, kept.
