@@ -113,11 +113,11 @@ impl SettingsPane {
             let path = dir.join(name);
             let open = self.document.as_ref().is_some_and(|d| d.kind == kind);
             let state = if open {
-                Span::styled("open", Style::default().fg(Color::Green))
+                Span::styled(format!("{:<14}", "open"), Style::default().fg(Color::Green))
             } else if path.is_file() {
-                Span::raw("")
+                Span::raw(format!("{:<14}", ""))
             } else {
-                Span::styled("not made yet", dim)
+                Span::styled(format!("{:<14}", "not made yet"), dim)
             };
             lines.push(Line::from(vec![
                 Span::raw("  "),
@@ -126,8 +126,8 @@ impl SettingsPane {
                     format!("{name:<13}"),
                     Style::default().add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(format!("{}  ", home_short(&path)), dim),
                 state,
+                Span::styled(home_short(&path), dim),
             ]));
         }
         lines.push(Line::default());

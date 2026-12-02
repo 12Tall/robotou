@@ -5,8 +5,8 @@ expression: screen(&mut p)
 Settings   changes apply after restarting robotou
 
 Files
-  c      config.toml  <CONFIG>/config.toml  not made yet
-  k      keymap.toml  <CONFIG>/keymap.toml  not made yet
+  c      config.toml  not made yet  <CONFIG>/config.toml
+  k      keymap.toml  not made yet  <CONFIG>/keymap.toml
 
 In config.toml
   nothing yet: every setting has its default
