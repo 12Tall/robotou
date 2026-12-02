@@ -1006,7 +1006,7 @@ impl App {
     }
 
     /// SQL commands always target a SQL pane in the SQL workspace, even from another tab.
-    fn run_sql_command(&mut self, id: &str, args: Vec<String>) -> anyhow::Result<()> {
+    pub(crate) fn run_sql_command(&mut self, id: &str, args: Vec<String>) -> anyhow::Result<()> {
         if !self.ws.select_tab_named("sql") {
             bail!("there is no SQL tab");
         }
@@ -1287,6 +1287,7 @@ impl App {
             id if id.starts_with("git.") => self.run_git_command(id, args)?,
             id if id.starts_with("agent.") => self.run_agent_command(id, args)?,
             id if id.starts_with("browser.") => self.run_browser_command(id, args)?,
+            "sql.connect" | "sql.create" if self.remote_sql_open(id, &args) => {}
             id if id.starts_with("sql.") => self.run_sql_command(id, args)?,
             id if id.starts_with("settings.") => self.run_settings_command(id, args)?,
             "goto.file" => self.open_goto(),

@@ -112,6 +112,15 @@ struct Conn {
     label: Option<String>,
     color: Option<String>,
     locked: bool,
+    /// The database file's size and modification time when last seen, so a write is noticed
+    /// and reported as a save (a remote workspace's copy then goes to the host).
+    stamp: Option<(u64, std::time::SystemTime)>,
+}
+
+/// The size and modification time of the file at `path`.
+fn file_stamp(path: &std::path::Path) -> Option<(u64, std::time::SystemTime)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()?))
 }
 
 impl Conn {
@@ -1615,6 +1624,26 @@ impl SqlPane {
     }
 
     /// The text of column `column` of the selected result row, if it is whole text.
+    /// The table "show all rows" is for, with its database: the one selected in the tables
+    /// tree (or whose column is), else the one selected in the `sql tables` list, else the
+    /// one the data view shows.
+    fn chosen_table(&self) -> Option<(usize, String)> {
+        if self.tree.open {
+            let nodes = self.tree.nodes(&self.conns, &self.saved);
+            if let Some(tree::Node::Table(c, t) | tree::Node::Column(c, t, _)) =
+                nodes.get(self.tree.selected)
+            {
+                return Some((*c, self.conns[*c].schema.tables[*t].name.clone()));
+            }
+        }
+        if self.result_kind == ResultKind::Tables {
+            return self.selected_text(0).map(|t| (self.active, t));
+        }
+        self.data
+            .as_ref()
+            .map(|view| (self.active, view.table.clone()))
+    }
+
     fn selected_text(&self, column: usize) -> Option<String> {
         match self.result.as_ref()?.rows.get(self.selected)?.get(column)? {
             Cell::Text {
@@ -1864,6 +1893,11 @@ pub fn commands() -> Vec<CommandSpec> {
             "sql go",
         ),
         (
+            "sql.show_rows",
+            "SQL: show all rows of the selected table, page by page",
+            "sql rows",
+        ),
+        (
             "sql.null",
             "SQL: set the data view's selected cell to NULL",
             "sql null",
@@ -1975,16 +2009,20 @@ impl Pane for SqlPane {
         .collect()
     }
     fn menu(&self) -> Vec<MenuItem> {
+        let rows = match self.chosen_table() {
+            Some((_, table)) => format!("show all rows of {table}"),
+            None => "show all rows of a table…".to_string(),
+        };
         [
             ("r", "run statement", "sql.execute"),
             ("u", "run all statements", "sql.run_all"),
+            ("m", rows.as_str(), "sql.show_rows"),
             ("b", "tables", "sql.tables"),
             ("c", "connect", "sql.prompt_connect"),
             ("d", "disconnect", "sql.disconnect"),
             ("y", "copy result", "sql.prompt_copy"),
             ("x", "export result", "sql.prompt_export"),
             ("i", "history", "sql.history"),
-            ("m", "log", "sql.log"),
             ("o", "commit transaction", "sql.commit"),
             ("n", "roll back transaction", "sql.rollback"),
             ("p", "save edits", "sql.save"),
@@ -2056,6 +2094,16 @@ impl Pane for SqlPane {
         }
         if id == "sql.agent_query" {
             self.agent_query(args.first().map_or("", String::as_str), ctx);
+            return true;
+        }
+        if id == "sql.show_rows" {
+            match self.chosen_table() {
+                Some((c, table)) => {
+                    let result = self.switch(c).and_then(|()| self.open_data(&table));
+                    self.report(result, ctx);
+                }
+                None => ctx.run("cmdline.prefill", vec!["sql go ".into()]),
+            }
             return true;
         }
         let prompt = match id {
@@ -2424,14 +2472,18 @@ impl Pane for SqlPane {
                 }
             }
         }
+        let mut finished = false;
         while let Some(event) = self.conns[self.active]
             .worker
             .as_mut()
             .and_then(Worker::poll)
         {
             changed = true;
+            finished |= matches!(event, Event::Finished(_));
             match event {
                 Event::Opened(result) => {
+                    let conn = &mut self.conns[self.active];
+                    conn.stamp = conn.path.as_deref().and_then(file_stamp);
                     self.conns[self.active].opening = false;
                     self.conns[self.active].connected = result.is_ok();
                     self.message = match result {
@@ -2510,11 +2562,31 @@ impl Pane for SqlPane {
                 }
             }
         }
+        if finished {
+            self.report_written(ctx);
+        }
         changed
     }
 }
 
 impl SqlPane {
+    /// After a statement, with no transaction left open: when the database file changed, it is
+    /// reported saved, so a copy from a remote workspace is sent to the host.
+    fn report_written(&mut self, ctx: &mut Ctx) {
+        let conn = &mut self.conns[self.active];
+        if conn.tx_open || !conn.connected {
+            return;
+        }
+        let Some(path) = conn.path.clone() else {
+            return;
+        };
+        let stamp = file_stamp(&path);
+        if stamp.is_some() && stamp != conn.stamp {
+            conn.stamp = stamp;
+            ctx.file_saved(path);
+        }
+    }
+
     /// Logs the statement that was running.
     fn log_finished(&mut self, result: &std::result::Result<QueryResult, String>) {
         if let Some((source, sql, at)) = self.running.take() {

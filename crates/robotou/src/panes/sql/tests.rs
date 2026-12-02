@@ -1453,6 +1453,19 @@ fn the_tree_lists_databases_tables_and_columns_and_acts_on_them() {
     wait(&mut p);
     assert!(p.result_kind == ResultKind::Data);
     assert_eq!(p.data.as_ref().unwrap().table, "pets");
+    // The menu offers all its rows, and the entry opens them.
+    let item = p
+        .menu()
+        .into_iter()
+        .find(|i| i.command.0 == "sql.show_rows")
+        .expect("menu entry");
+    assert_eq!(item.label, "show all rows of pets");
+    p.result_kind = ResultKind::Query;
+    p.data = None;
+    assert!(p.run_command("sql.show_rows", &[], &mut Ctx::new()));
+    wait(&mut p);
+    assert!(p.result_kind == ResultKind::Data);
+    assert_eq!(p.data.as_ref().unwrap().table, "pets");
 
     // A second database shows below; Enter on the first switches back.
     p.command("sql.connect", &[second.display().to_string()])
