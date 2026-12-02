@@ -78,7 +78,8 @@ ROBOTOU_TEST_SFTP_SERVER=/usr/lib/openssh/sftp-server \
 
 ## Install and update
 
-Linux (x86_64) and macOS (Apple silicon), into `~/.local/bin`:
+Linux (x86_64) and macOS (Apple silicon), into `~/.local/bin`, put on PATH by a line in your
+shell's startup file (`~/.zshrc`, `~/.bashrc`, fish's `conf.d`, else `~/.profile`):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/12Tall/robotou/main/install.sh | sh
@@ -91,7 +92,8 @@ irm https://raw.githubusercontent.com/12Tall/robotou/main/install.ps1 | iex
 ```
 
 Both install the newest `nightly` build and check its SHA-256 first. `ROBOTOU_INSTALL_DIR`
-installs elsewhere. Then:
+installs elsewhere; `ROBOTOU_NO_MODIFY_PATH=1` leaves PATH and startup files alone. `robotou
+update` puts its folder on PATH the same way when it is not there. Then:
 
 ```sh
 robotou update           # install the newest build over this one (used from the next start)
