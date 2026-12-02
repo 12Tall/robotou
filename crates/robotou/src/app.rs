@@ -168,6 +168,8 @@ pub struct App {
     pub changed: bool,
     /// Whether sessions are read and written at all (off in tests).
     pub persist: bool,
+    /// Set when the app leaves this workspace for another: the main loop starts it.
+    pub switch_to: Option<crate::workspaces::Switch>,
     /// The start-up update check, while it runs: its message, if any, goes on the status line.
     pub update_check: Option<std::sync::mpsc::Receiver<String>>,
     /// When the session was last saved.
@@ -261,6 +263,7 @@ impl App {
             changed: false,
             persist: false,
             update_check: None,
+            switch_to: None,
             last_save: Instant::now(),
             last_editor: None,
             quit_armed: false,
@@ -639,6 +642,7 @@ impl App {
             Mode::Palette(_) => self.handle_palette_key(key),
             Mode::GotoFile(_) => self.handle_goto_key(key),
             Mode::HostPicker(_) => self.handle_host_picker_key(key),
+            Mode::Workspaces(_) => self.handle_workspace_picker_key(key),
             Mode::Context(_) => self.handle_context_key(key),
         }
         self.note_editor_focus();
@@ -902,7 +906,7 @@ impl App {
     }
 
     /// Names of unsaved buffers in every pane, sorted.
-    fn unsaved_files(&self) -> Vec<String> {
+    pub(crate) fn unsaved_files(&self) -> Vec<String> {
         let mut names: Vec<String> = self
             .panes
             .values()
@@ -1129,11 +1133,14 @@ impl App {
             .unwrap_or(line);
         let text: Vec<char> = line.chars().collect();
         let cursor = text.len();
-        self.mode = Mode::CmdLine(CmdLineState {
+        let mut state = CmdLineState {
             text,
             cursor,
             ..CmdLineState::default()
-        });
+        };
+        // Suggestions at once, e.g. the folders of `workspace open ~/`.
+        self.suggest(&mut state);
+        self.mode = Mode::CmdLine(state);
     }
 
     /// Opens the go-to-file popup over the project files.
@@ -1178,6 +1185,9 @@ impl App {
                     | "remote.close"
                     | "remote.terminal"
                     | "remote.terminal_new"
+                    | "workspace.pick"
+                    | "workspace.open_prompt"
+                    | "menu.main"
                     | "panel.hide_terminal"
                     | "remote.push"
                     | "remote.overwrite"
@@ -1287,9 +1297,29 @@ impl App {
                 self.notify(format!("session saved: {}", self.session_name));
             }
             "remote.open" => match args.first() {
-                Some(target) => self.remote_open(target),
+                Some(target) => self.remote_open_at(target, args.get(1).cloned()),
                 None => self.open_host_picker(true),
             },
+            "workspace.pick" => self.open_workspace_picker(),
+            "workspace.open_prompt" => self.prompt_open_folder(),
+            "workspace.open" => {
+                let text = args.join(" ");
+                if text.trim().is_empty() {
+                    self.prompt_open_folder();
+                } else {
+                    self.workspace_open(&crate::workspaces::expand(&text));
+                }
+            }
+            "session.save_prompt" => {
+                self.run_command("cmdline.prefill", vec!["session save ".into()]);
+            }
+            "menu.main" => self.open_main_menu((0, 1)),
+            "app.settings" => {
+                if !self.ws.select_tab_named("settings") {
+                    bail!("there is no settings tab");
+                }
+                self.after_tab_change();
+            }
             "remote.close" => self.remote_close(),
             "remote.terminal" => self.remote_terminal(),
             "remote.terminal_new" => self.remote_terminal_new(args.first().map(String::as_str)),
@@ -1685,8 +1715,16 @@ fn build_registry() -> CommandRegistry {
             "Remote: open a host's project as the workspace",
         )
         .slash("remote open")
-        .args("[profile id or alias]"),
+        .args("[profile id or alias] [root]"),
         CommandSpec::new("remote.close", "Remote: back to the local project").slash("remote close"),
+        CommandSpec::new(
+            "workspace.pick",
+            "Workspaces: open a folder, a host, a recent workspace or a session",
+        )
+        .slash("workspaces"),
+        CommandSpec::new("workspace.open", "Workspaces: open a local folder")
+            .slash("workspace open")
+            .args("<folder>"),
         CommandSpec::new(
             "remote.terminal",
             "Remote: a terminal on the host (kept in tmux)",

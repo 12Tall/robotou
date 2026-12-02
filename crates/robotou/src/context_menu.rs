@@ -120,6 +120,35 @@ impl App {
         });
     }
 
+    /// The main menu (≡ at the left of the tab bar): workspaces, sessions, settings, quit.
+    pub fn open_main_menu(&mut self, at: (u16, u16)) {
+        let item = |key: &str, label: &str, command: &str| MenuItem {
+            key: key.into(),
+            label: label.into(),
+            command: command.into(),
+        };
+        let mut items = vec![
+            item("o", "Open folder…", "workspace.open_prompt"),
+            item("h", "Connect to host…", "remote.open"),
+            item(
+                "r",
+                "Recent workspaces and sessions…  Alt+O",
+                "workspace.pick",
+            ),
+            item("s", "Save session as…", "session.save_prompt"),
+        ];
+        if self.remote.workspace.is_some() {
+            items.push(item("c", "Close remote workspace", "remote.close"));
+        }
+        items.push(item(",", "Settings", "app.settings"));
+        items.push(item("q", "Quit", "app.quit"));
+        self.mode = Mode::Context(ContextMenu {
+            items,
+            at,
+            selected: 0,
+        });
+    }
+
     /// Shift+F10: the menu at the top-left of the focused pane.
     pub fn open_context_menu_by_key(&mut self) {
         let at = self

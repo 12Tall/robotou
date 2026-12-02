@@ -2285,6 +2285,7 @@ name = "robotou"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "directories",
  "ignore",
  "insta",
  "nucleo-matcher",

@@ -1827,3 +1827,140 @@ fn files_icons_setting_is_read_and_checked() {
     assert_eq!(files_icons("[files]\nicons = false\n"), Ok(Some(false)));
     assert!(files_icons("[files]\nicons = \"no\"\n").is_err());
 }
+
+#[test]
+fn alt_o_opens_the_workspace_picker_and_open_folder_asks_for_one() {
+    let root = TempFile::new("a.txt", "");
+    let mut app = App::new_with_root(&root.dir);
+    press(&mut app, KeyCode::Char('o'), KeyModifiers::ALT);
+    let Mode::Workspaces(state) = &app.mode else {
+        panic!("no picker: {:?}", app.mode.label());
+    };
+    let labels: Vec<String> = state.choices.iter().map(|c| c.label()).collect();
+    assert_eq!(labels[0], "🗀 Open folder…");
+    assert_eq!(labels[1], "⇄ Connect to host…");
+    assert!(
+        labels.iter().any(|l| l.contains(" (open)  ")),
+        "the open workspace is listed: {labels:?}"
+    );
+    let text = screen(&mut app);
+    assert!(text.contains("Open a workspace"), "{text}");
+    // Enter on the first row: the command line, ready for a folder next to this one.
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    let Mode::CmdLine(line) = &app.mode else {
+        panic!("no command line");
+    };
+    let text: String = line.text.iter().collect();
+    assert!(text.starts_with("workspace open "), "{text}");
+    assert!(text.ends_with('/'), "{text}");
+}
+
+#[test]
+fn workspace_open_switches_to_the_folders_own_session() {
+    let here = TempFile::new("a.txt", "");
+    let there = TempFile::new("b.txt", "");
+    let mut app = App::new_with_root(&here.dir);
+    app.execute(
+        "workspace.open",
+        vec![here.dir.to_string_lossy().into_owned()],
+    )
+    .unwrap();
+    assert!(
+        app.switch_to.is_none(),
+        "the open folder is not opened again"
+    );
+    assert!(status_text(&app).unwrap_or_default().ends_with("is open"));
+
+    app.execute(
+        "workspace.open",
+        vec![there.path.to_string_lossy().into_owned()],
+    )
+    .unwrap();
+    assert!(app.switch_to.is_none(), "a file is not a folder");
+
+    app.execute(
+        "workspace.open",
+        vec![there.dir.to_string_lossy().into_owned()],
+    )
+    .unwrap();
+    let to = app.switch_to.clone().expect("switches");
+    let folder = std::fs::canonicalize(&there.dir).unwrap();
+    assert_eq!(
+        to.session,
+        crate::workspaces::session_for_folder(to.folder.as_deref().unwrap())
+    );
+    assert_eq!(std::fs::canonicalize(to.folder.unwrap()).unwrap(), folder);
+    assert!(app.quit, "the main loop starts the folder");
+}
+
+#[test]
+fn the_menu_at_the_left_of_the_tab_bar_has_the_workspace_entries() {
+    let mut app = App::new_default();
+    screen(&mut app);
+    let menu = rect_of(&app, &Hit::MainMenu);
+    click(&mut app, menu.x + 1, menu.y);
+    let Mode::Context(open) = &app.mode else {
+        panic!("no menu");
+    };
+    let commands: Vec<&str> = open.items.iter().map(|i| i.command.as_str()).collect();
+    assert!(commands.contains(&"workspace.open_prompt"), "{commands:?}");
+    assert!(commands.contains(&"workspace.pick"), "{commands:?}");
+    assert!(commands.contains(&"remote.open"), "{commands:?}");
+    assert!(
+        !commands.contains(&"remote.close"),
+        "no remote workspace to close"
+    );
+    // Every entry is a command the app runs.
+    for command in &commands {
+        if *command == "app.quit" {
+            continue;
+        }
+        let mut other = App::new_default();
+        other
+            .execute(command, Vec::new())
+            .unwrap_or_else(|e| panic!("{command}: {e}"));
+    }
+    // `r` picks the recent workspaces.
+    press(&mut app, KeyCode::Char('r'), KeyModifiers::NONE);
+    assert!(matches!(app.mode, Mode::Workspaces(_)));
+}
+
+#[test]
+fn the_welcome_pages_start_actions_are_clickable() {
+    let mut app = App::new_default();
+    let text = screen(&mut app);
+    assert!(text.contains("Recent workspaces…"), "{text}");
+    let editor = app.focused_id();
+    let inner = app.pane_inner(editor).expect("editor on screen");
+    // The row of "Recent workspaces…".
+    let row = robotou_editor::WELCOME_ACTIONS[2].0;
+    click(&mut app, inner.x + 4, inner.y + row);
+    assert!(
+        matches!(app.mode, Mode::Workspaces(_)),
+        "{:?}",
+        app.mode.label()
+    );
+}
+
+#[test]
+fn workspace_open_completes_folders_on_the_command_line() {
+    let root = TempFile::new("a.txt", "");
+    std::fs::create_dir(root.dir.join("nested-folder")).unwrap();
+    let mut app = App::new_default();
+    let base = root.dir.to_string_lossy().replace('\\', "/");
+    app.execute(
+        "cmdline.prefill",
+        vec![format!("workspace open {base}/nes")],
+    )
+    .unwrap();
+    let Mode::CmdLine(line) = &app.mode else {
+        panic!("no command line");
+    };
+    assert!(
+        line.suggestions
+            .iter()
+            .any(|s| s.label == format!("{base}/nested-folder/")),
+        "{:?}",
+        line.suggestions
+    );
+}

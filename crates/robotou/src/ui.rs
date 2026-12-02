@@ -95,6 +95,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         Mode::Palette(state) => render_palette(frame, area, app, state),
         Mode::GotoFile(state) => render_goto(frame, area, state),
         Mode::HostPicker(state) => render_host_picker(frame, area, state),
+        Mode::Workspaces(state) => render_workspace_picker(frame, area, state),
         _ => {}
     }
 }
@@ -221,7 +222,11 @@ fn push_label(
 
 /// Draws the tab bar and returns the rectangle of every tab label and dock toggle.
 fn render_tab_bar(frame: &mut Frame, area: Rect, app: &App) -> Vec<(Rect, Hit)> {
-    let mut tabs = Vec::new();
+    let mut tabs = vec![(
+        " ≡ ".to_string(),
+        Style::default().add_modifier(Modifier::BOLD),
+        Hit::MainMenu,
+    )];
     for index in app.ws.visible_indices() {
         let number = app.ws.tab_number(index).unwrap_or(0);
         let name = &app.ws.tabs[index].name;
@@ -564,6 +569,26 @@ fn render_goto(frame: &mut Frame, screen: Rect, state: &GotoState) {
         " Go to file "
     };
     render_popup(frame, screen, title, &state.query, &rows, state.selected);
+}
+
+fn render_workspace_picker(
+    frame: &mut Frame,
+    screen: Rect,
+    state: &crate::workspaces::PickerState,
+) {
+    let rows: Vec<String> = state
+        .matches()
+        .into_iter()
+        .map(|i| state.choices[i].label())
+        .collect();
+    render_popup(
+        frame,
+        screen,
+        " Open a workspace (Del removes) ",
+        &state.query,
+        &rows,
+        state.selected,
+    );
 }
 
 fn render_host_picker(frame: &mut Frame, screen: Rect, state: &HostPickerState) {

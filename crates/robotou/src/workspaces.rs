@@ -1,0 +1,551 @@
+//! Workspaces, as in a desktop editor: a local folder (each with a session of its own) or a root
+//! on a host. `workspace open <folder>` switches to a folder; Alt+O (`workspaces`) opens the
+//! picker: open a folder, connect to a host, a recent workspace or a saved session. Recent
+//! workspaces are kept in `<data>/recent.json`, and `<data>/last-session` names the session a
+//! plain `robotou` starts with.
+
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::app::App;
+use crate::modes::Mode;
+
+/// How many recent workspaces are kept.
+const MAX_RECENT: usize = 15;
+
+/// A workspace that was open.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Place {
+    /// A local folder.
+    Local(PathBuf),
+    /// A root on a host: a profile id or SSH destination, and the root there.
+    Remote { target: String, root: String },
+}
+
+impl Place {
+    /// What the picker shows: `~/project`, or `dev:/home/deb/p`.
+    pub fn label(&self) -> String {
+        match self {
+            Place::Local(path) => tilde(path),
+            Place::Remote { target, root } => format!("{target}:{root}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Recent {
+    place: Place,
+    /// Seconds since the epoch.
+    used: u64,
+}
+
+/// A file of ours in the data folder; none in tests, which never touch the real one.
+fn data_file(name: &str) -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    robotou_core::config::data_dir().map(|d| d.join(name))
+}
+
+/// The recent workspaces, newest first.
+pub fn recent() -> Vec<Place> {
+    read_recent().into_iter().map(|r| r.place).collect()
+}
+
+fn read_recent() -> Vec<Recent> {
+    data_file("recent.json")
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+fn write_recent(list: &[Recent]) {
+    let Some(path) = data_file("recent.json") else {
+        return;
+    };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(text) = serde_json::to_string_pretty(list) {
+        let _ = std::fs::write(path, text);
+    }
+}
+
+/// Puts `place` first in the recent workspaces.
+pub fn remember(place: Place) {
+    let used = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let mut list = read_recent();
+    list.retain(|r| r.place != place);
+    list.insert(0, Recent { place, used });
+    list.truncate(MAX_RECENT);
+    write_recent(&list);
+}
+
+/// Takes `place` off the recent workspaces.
+pub fn forget(place: &Place) {
+    let mut list = read_recent();
+    list.retain(|r| r.place != *place);
+    write_recent(&list);
+}
+
+/// The session a plain `robotou` starts with: the last one used, else `default`.
+pub fn last_session() -> String {
+    data_file("last-session")
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .map(|text| text.trim().to_string())
+        .filter(|name| robotou_core::session::session_path(name).is_some())
+        .unwrap_or_else(|| "default".to_string())
+}
+
+/// Notes `name` as the session to start with next time.
+pub fn set_last_session(name: &str) {
+    if let Some(path) = data_file("last-session") {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(path, name);
+    }
+}
+
+/// The session of a local folder: `folder-<name>-<hash of its path>`, a valid session name for
+/// any path.
+pub fn session_for_folder(folder: &Path) -> String {
+    let name: String = folder
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "root".into())
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(40)
+        .collect();
+    let hash = Sha256::digest(folder.to_string_lossy().as_bytes());
+    let hex: String = hash[..4].iter().map(|b| format!("{b:02x}")).collect();
+    format!("folder-{name}-{hex}")
+}
+
+/// Whether a session is a folder's own (rather than one saved under a name).
+fn is_folder_session(name: &str) -> bool {
+    name.starts_with("folder-")
+}
+
+/// The user's home folder.
+fn home() -> Option<PathBuf> {
+    directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf())
+}
+
+/// `path` with the home folder written `~`.
+pub fn tilde(path: &Path) -> String {
+    match home().and_then(|h| path.strip_prefix(&h).ok().map(Path::to_path_buf)) {
+        Some(rest) if rest.as_os_str().is_empty() => "~".into(),
+        Some(rest) => format!("~/{}", rest.to_string_lossy().replace('\\', "/")),
+        None => path.to_string_lossy().into_owned(),
+    }
+}
+
+/// `text` with a leading `~` read as the home folder.
+pub fn expand(text: &str) -> PathBuf {
+    let text = text.trim().trim_matches('"');
+    match (text.strip_prefix('~'), home()) {
+        (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
+            home.join(rest.trim_start_matches(['/', '\\']))
+        }
+        _ => PathBuf::from(text),
+    }
+}
+
+/// Folders to complete `typed` with on the command line: the folders in its parent whose name
+/// starts with what follows the last slash, written as typed (`~/pro` → `~/projects/`).
+pub fn folder_completions(typed: &str, limit: usize) -> Vec<String> {
+    let typed = typed.trim_matches('"');
+    let (dir_text, prefix) = match typed.rfind(['/', '\\']) {
+        Some(i) => (&typed[..=i], &typed[i + 1..]),
+        None if typed == "~" => return vec!["~/".into()],
+        None => ("", typed),
+    };
+    let dir = if dir_text.is_empty() {
+        std::env::current_dir().unwrap_or_default()
+    } else {
+        expand(dir_text)
+    };
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let show_hidden = prefix.starts_with('.');
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()) || e.path().is_dir())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(prefix) && (show_hidden || !n.starts_with('.')))
+        .collect();
+    names.sort_by_key(|n| n.to_lowercase());
+    names
+        .into_iter()
+        .take(limit)
+        .map(|n| format!("{dir_text}{n}/"))
+        .collect()
+}
+
+/// The saved sessions with a name of their own (not a folder's), and the folder each shows.
+fn named_sessions() -> Vec<(String, Option<PathBuf>)> {
+    let Some(dir) =
+        robotou_core::session::session_path("x").and_then(|p| p.parent().map(Path::to_path_buf))
+    else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut sessions: Vec<(String, Option<PathBuf>)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e
+                .file_name()
+                .to_string_lossy()
+                .strip_suffix(".json")?
+                .to_string();
+            (!is_folder_session(&name) && robotou_core::session::session_path(&name).is_some())
+                .then_some((name, None))
+        })
+        .collect();
+    for (name, root) in &mut sessions {
+        *root = session_root(name);
+    }
+    sessions.sort();
+    sessions
+}
+
+/// The folder a saved session shows in its files tree.
+fn session_root(name: &str) -> Option<PathBuf> {
+    let path = robotou_core::session::session_path(name)?;
+    let file = robotou_core::session::load_session(&path).ok()?;
+    file.panes
+        .iter()
+        .find(|r| r.kind == robotou_core::PaneKind::Files)
+        .and_then(|r| r.state.get("root")?.as_str().map(PathBuf::from))
+}
+
+/// One row of the workspace picker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Choice {
+    OpenFolder,
+    ConnectHost,
+    /// A recent workspace; `current` when it is the one open.
+    Recent {
+        place: Place,
+        current: bool,
+    },
+    /// A saved session under a name of its own, and its folder.
+    Session {
+        name: String,
+        root: Option<PathBuf>,
+    },
+}
+
+impl Choice {
+    pub fn label(&self) -> String {
+        match self {
+            Choice::OpenFolder => "🗀 Open folder…".into(),
+            Choice::ConnectHost => "⇄ Connect to host…".into(),
+            Choice::Recent { place, current } => {
+                // The name first: a long path is cut at the popup's edge.
+                let (icon, name) = match place {
+                    Place::Local(path) => (
+                        "🗀",
+                        path.file_name()
+                            .map_or_else(|| tilde(path), |n| n.to_string_lossy().into_owned()),
+                    ),
+                    Place::Remote { target, .. } => ("⇄", target.clone()),
+                };
+                let now = if *current { " (open)" } else { "" };
+                format!("{icon} {name}{now}  {}", place.label())
+            }
+            Choice::Session { name, root } => match root {
+                Some(root) => format!("◆ session {name}  · {}", tilde(root)),
+                None => format!("◆ session {name}"),
+            },
+        }
+    }
+}
+
+/// State of the workspace picker.
+#[derive(Debug, Default)]
+pub struct PickerState {
+    pub query: String,
+    pub selected: usize,
+    pub choices: Vec<Choice>,
+    /// The row Delete was pressed on once: a second Delete removes it.
+    pub deleting: Option<usize>,
+}
+
+impl PickerState {
+    /// Indexes into `choices` whose label contains the query, ignoring case.
+    pub fn matches(&self) -> Vec<usize> {
+        let query = self.query.trim().to_lowercase();
+        (0..self.choices.len())
+            .filter(|&i| self.choices[i].label().to_lowercase().contains(&query))
+            .collect()
+    }
+}
+
+/// Where the app goes next when the main loop ends without quitting: the session to start, and
+/// the folder to start it in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Switch {
+    pub session: String,
+    pub folder: Option<PathBuf>,
+}
+
+impl App {
+    /// The workspace open now, for the picker and the recent list.
+    pub(crate) fn workspace_place(&self) -> Place {
+        match &self.remote.workspace {
+            Some(ws) => Place::Remote {
+                target: ws.key.clone(),
+                root: ws.root.clone(),
+            },
+            None => Place::Local(self.files_root()),
+        }
+    }
+
+    /// `workspaces` (Alt+O): the picker.
+    pub(crate) fn open_workspace_picker(&mut self) {
+        let current = self.workspace_place();
+        let mut choices = vec![Choice::OpenFolder, Choice::ConnectHost];
+        let mut places = recent();
+        if !places.contains(&current) {
+            places.insert(0, current.clone());
+        }
+        choices.extend(places.into_iter().map(|place| Choice::Recent {
+            current: place == current,
+            place,
+        }));
+        choices.extend(
+            named_sessions()
+                .into_iter()
+                .map(|(name, root)| Choice::Session { name, root }),
+        );
+        self.mode = Mode::Workspaces(PickerState {
+            choices,
+            ..PickerState::default()
+        });
+    }
+
+    /// Runs a picker row.
+    pub(crate) fn pick_workspace(&mut self, choice: Choice) {
+        self.mode = Mode::Normal;
+        match choice {
+            Choice::OpenFolder => self.prompt_open_folder(),
+            Choice::ConnectHost => self.open_host_picker(true),
+            Choice::Recent { current: true, .. } => self.notify("that workspace is open"),
+            Choice::Recent {
+                place: Place::Local(folder),
+                ..
+            } => self.workspace_open(&folder),
+            Choice::Recent {
+                place: Place::Remote { target, root },
+                ..
+            } => self.remote_open_at(&target, Some(root)),
+            Choice::Session { name, root } => {
+                if name == self.session_name {
+                    return self.notify(format!("session {name} is open"));
+                }
+                self.switch_workspace(Switch {
+                    session: name,
+                    folder: root.filter(|r| r.is_dir()),
+                });
+            }
+        }
+    }
+
+    /// Delete in the picker: a recent workspace is forgotten; a session, once Delete is
+    /// pressed again on it, is deleted. Returns whether the row went.
+    pub(crate) fn delete_workspace_choice(&mut self, state: &mut PickerState, index: usize) {
+        let Some(choice) = state.choices.get(index).cloned() else {
+            return;
+        };
+        match choice {
+            Choice::Recent { current: true, .. } => self.notify("that workspace is open"),
+            Choice::Recent { place, .. } => {
+                forget(&place);
+                state.choices.remove(index);
+                self.notify(format!("{} taken off the recent list", place.label()));
+            }
+            Choice::Session { name, .. } if name == self.session_name => {
+                self.notify(format!("session {name} is open; it cannot be deleted"));
+            }
+            Choice::Session { name, .. } if state.deleting != Some(index) => {
+                state.deleting = Some(index);
+                self.notify(format!("press Delete again to delete session {name}"));
+                return;
+            }
+            Choice::Session { name, .. } => {
+                match robotou_core::session::session_path(&name).map(std::fs::remove_file) {
+                    Some(Ok(())) => {
+                        state.choices.remove(index);
+                        self.notify(format!("session {name} deleted"));
+                    }
+                    Some(Err(e)) => self.notify(format!("session {name} not deleted: {e}")),
+                    None => {}
+                }
+            }
+            Choice::OpenFolder | Choice::ConnectHost => {}
+        }
+        state.deleting = None;
+        state.selected = state.selected.min(state.matches().len().saturating_sub(1));
+    }
+
+    /// Open folder…: the command line, ready for a folder, with folders completed as typed.
+    pub(crate) fn prompt_open_folder(&mut self) {
+        let start = match self.workspace_place() {
+            Place::Local(root) => root.parent().map(Path::to_path_buf).unwrap_or(root),
+            Place::Remote { .. } => home().unwrap_or_default(),
+        };
+        let mut text = tilde(&start);
+        if !text.ends_with('/') {
+            text.push('/');
+        }
+        self.run_command("cmdline.prefill", vec![format!("workspace open {text}")]);
+    }
+
+    /// `workspace open <folder>`: switches to the folder, with its own session (made fresh the
+    /// first time).
+    pub(crate) fn workspace_open(&mut self, folder: &Path) {
+        let folder = match std::fs::canonicalize(folder) {
+            Ok(path) if path.is_dir() => path,
+            Ok(path) => return self.notify(format!("{} is not a folder", path.display())),
+            Err(e) => return self.notify(format!("cannot open {}: {e}", folder.display())),
+        };
+        let folder = strip_verbatim(folder);
+        if self.remote.workspace.is_none() && same_folder(&self.files_root(), &folder) {
+            return self.notify(format!("{} is open", tilde(&folder)));
+        }
+        self.switch_workspace(Switch {
+            session: session_for_folder(&folder),
+            folder: Some(folder),
+        });
+    }
+
+    /// Leaves this workspace for `to`: like quitting (unsaved files are asked about first, and
+    /// the session is saved), after which the main loop starts `to`.
+    pub(crate) fn switch_workspace(&mut self, to: Switch) {
+        let unsaved = self.unsaved_files();
+        if !unsaved.is_empty() && !self.quit_armed {
+            self.quit_armed = true;
+            return self.notify(format!(
+                "unsaved files: {} — choose it again to leave them",
+                unsaved.join(", ")
+            ));
+        }
+        if let Err(err) = self.save_now() {
+            self.notify(format!("session not saved: {err}"));
+        }
+        self.lsp.shutdown_all();
+        self.switch_to = Some(to);
+        self.quit = true;
+    }
+}
+
+/// Windows' `\\?\C:\…` from canonicalize, as people write it.
+fn strip_verbatim(path: PathBuf) -> PathBuf {
+    let text = path.to_string_lossy();
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) if !rest.starts_with("UNC") => PathBuf::from(rest),
+        _ => path,
+    }
+}
+
+fn same_folder(a: &Path, b: &Path) -> bool {
+    let canon = |p: &Path| {
+        std::fs::canonicalize(p)
+            .map(strip_verbatim)
+            .unwrap_or(p.to_path_buf())
+    };
+    canon(a) == canon(b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_folders_session_is_named_after_it_and_its_path() {
+        let one = session_for_folder(Path::new("/home/me/my project"));
+        assert!(one.starts_with("folder-my_project-"), "{one}");
+        assert!(
+            robotou_core::session::session_path(&one).is_some(),
+            "a valid name"
+        );
+        assert_ne!(one, session_for_folder(Path::new("/srv/my project")));
+        assert_eq!(one, session_for_folder(Path::new("/home/me/my project")));
+        assert!(is_folder_session(&one));
+    }
+
+    #[test]
+    fn home_is_written_as_a_tilde_and_read_back() {
+        let Some(home) = home() else { return };
+        assert_eq!(tilde(&home.join("src").join("app")), "~/src/app");
+        assert_eq!(tilde(&home), "~");
+        assert_eq!(expand("~/src"), home.join("src"));
+        assert_eq!(expand("/etc"), PathBuf::from("/etc"));
+    }
+
+    #[test]
+    fn folders_complete_from_what_is_typed() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["alpha", "alps", "beta", ".hidden"] {
+            std::fs::create_dir(dir.path().join(name)).unwrap();
+        }
+        std::fs::write(dir.path().join("almanac.txt"), "").unwrap();
+        let base = dir.path().to_string_lossy().replace('\\', "/");
+        assert_eq!(
+            folder_completions(&format!("{base}/al"), 10),
+            [format!("{base}/alpha/"), format!("{base}/alps/")],
+            "folders only, in order"
+        );
+        assert_eq!(
+            folder_completions(&format!("{base}/"), 10).len(),
+            3,
+            "no hidden ones"
+        );
+        assert_eq!(
+            folder_completions(&format!("{base}/.h"), 10),
+            [format!("{base}/.hidden/")]
+        );
+    }
+
+    #[test]
+    fn the_picker_filters_its_rows() {
+        let state = PickerState {
+            choices: vec![
+                Choice::OpenFolder,
+                Choice::ConnectHost,
+                Choice::Recent {
+                    place: Place::Remote {
+                        target: "dev".into(),
+                        root: "/srv/app".into(),
+                    },
+                    current: false,
+                },
+            ],
+            ..PickerState::default()
+        };
+        assert_eq!(state.matches(), [0, 1, 2]);
+        let state = PickerState {
+            query: "dev:".into(),
+            ..state
+        };
+        assert_eq!(state.matches(), [2]);
+    }
+}

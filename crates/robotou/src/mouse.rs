@@ -115,6 +115,7 @@ impl App {
                     self.toggle_dock(kind);
                 }
             }
+            Some(Hit::MainMenu) => self.open_main_menu((ev.column, ev.row + 1)),
             Some(Hit::Divider(id)) => {
                 if double {
                     self.reset_divider(&id);
@@ -337,6 +338,13 @@ impl App {
                 if let Some(rel) = row.map(|i| state.files[matches[i]].clone()) {
                     let path = self.files_root().join(rel);
                     self.open_file(path);
+                }
+            }
+            Mode::Workspaces(state) => {
+                let matches = state.matches();
+                let row = ui::popup_row_at(area, state.selected, matches.len(), ev.column, ev.row);
+                if let Some(choice) = row.map(|i| state.choices[matches[i]].clone()) {
+                    self.pick_workspace(choice);
                 }
             }
             Mode::HostPicker(state) => {

@@ -31,6 +31,8 @@ pub enum Mode {
     HostPicker(HostPickerState),
     /// The right-click menu is open.
     Context(crate::context_menu::ContextMenu),
+    /// The workspace picker is open.
+    Workspaces(crate::workspaces::PickerState),
 }
 
 impl Mode {
@@ -45,6 +47,7 @@ impl Mode {
             Mode::GotoFile(_) => "GO TO FILE",
             Mode::HostPicker(_) => "PICK HOST",
             Mode::Context(_) => "MENU",
+            Mode::Workspaces(_) => "WORKSPACES",
         }
     }
 
@@ -76,6 +79,7 @@ impl Mode {
             Mode::GotoFile(_) => vec![("Enter", "open")],
             Mode::HostPicker(st) if st.open_workspace => vec![("Enter", "open its project")],
             Mode::HostPicker(_) => vec![("Enter", "connect")],
+            Mode::Workspaces(_) => vec![("Enter", "open"), ("Del", "remove")],
         };
         keys.extend(list);
         keys.push(("Esc", "close"));
@@ -608,6 +612,7 @@ impl App {
                     .map(|i| files.files[i].to_string_lossy().replace('\\', "/"))
                     .collect()
             }
+            "workspace.open" => crate::workspaces::folder_completions(query, MAX_SUGGESTIONS),
             "tab.goto" => self
                 .ws
                 .tabs
@@ -933,6 +938,54 @@ impl App {
             _ => {}
         }
         self.mode = Mode::HostPicker(st);
+    }
+}
+
+impl App {
+    /// Keys in the workspace picker: like the host picker, and Delete removes a row.
+    pub fn handle_workspace_picker_key(&mut self, key: KeyEvent) {
+        let mut st = match std::mem::take(&mut self.mode) {
+            Mode::Workspaces(state) => state,
+            other => {
+                self.mode = other;
+                return;
+            }
+        };
+        let matches = st.matches();
+        let count = matches.len();
+        if key.code != KeyCode::Delete {
+            st.deleting = None;
+        }
+        match key.code {
+            KeyCode::Esc => return,
+            KeyCode::Enter => {
+                if let Some(choice) = matches.get(st.selected).map(|&i| st.choices[i].clone()) {
+                    self.pick_workspace(choice);
+                }
+                return;
+            }
+            KeyCode::Delete => {
+                if let Some(&index) = matches.get(st.selected) {
+                    self.delete_workspace_choice(&mut st, index);
+                }
+            }
+            KeyCode::Up => st.selected = st.selected.saturating_sub(1),
+            KeyCode::Down => st.selected = (st.selected + 1).min(count.saturating_sub(1)),
+            KeyCode::Backspace => {
+                st.query.pop();
+                st.selected = 0;
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                st.query.clear();
+                st.selected = 0;
+            }
+            KeyCode::Char(c) if !has_ctrl_or_alt(&key) => {
+                st.query.push(c);
+                st.selected = 0;
+            }
+            _ => {}
+        }
+        self.mode = Mode::Workspaces(st);
     }
 }
 

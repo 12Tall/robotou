@@ -18,6 +18,8 @@ Pane numbers show while the shortcut menu is open, where 1-9 focuses a pane.
 | Find / replace | Ctrl+F / Ctrl+R |
 | Save file | Ctrl+S |
 | Toggle terminal | Alt+F12 |
+| Open a folder, a host, a recent workspace or a session | Alt+O (`workspaces`), or the `≡` menu |
+| Open a folder | `workspace open <folder>` (Tab completes folders) |
 | Save session | `session save [session]` |
 | Quit | `quit` (editor: Ctrl+Shift+Q or Alt+Q) |
 | Show bindings | `keys` |
@@ -73,6 +75,25 @@ the agent as a prompt. Tab on an empty line again goes back to commands. Plain l
 the tab's history and come back as plain text.
 
 Some terminals cannot distinguish every modified key; use the palette or the command line when needed.
+
+### Workspaces
+
+A workspace is a local folder or a folder on a host, as in a desktop editor. Open one from the
+`≡` menu at the left of the tab bar, the welcome page (shown when no file is open; its `Start`
+lines are clickable), or Alt+O, which lists:
+
+- **Open folder…**: the command line with `workspace open <folder>`, the folders completed as
+  you type (`~` is your home folder);
+- **Connect to host…**: the host picker (see Remote hosts); `remote open <host> [root]` opens a
+  root other than the profile's;
+- the recent workspaces, local and remote, newest first; Del takes one off the list;
+- the sessions saved under a name (`session save <name>`); Del twice deletes one.
+
+Each local folder has a session of its own, so its tabs, open files and panels come back when it
+is opened again. Switching saves the session of the one you leave (unsaved files are asked about
+first, as on quit). `robotou <folder>` starts in a folder; a plain `robotou` starts with the last
+workspace; `robotou --session <name>` with a named session. The recent list is kept in
+`<data>/recent.json`.
 
 ### Right-click menu
 
