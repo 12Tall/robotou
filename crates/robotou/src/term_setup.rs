@@ -62,6 +62,7 @@ fn setup() -> io::Result<Stdout> {
     // first draw clears it), and before anything reads the keyboard, so the answers do not
     // reach the event loop.
     robotou_browser::probe_terminal();
+    tracing::info!("terminal answered: {:?}", robotou_browser::probed());
     if matches!(supports_keyboard_enhancement(), Ok(true)) {
         execute!(out, PushKeyboardEnhancementFlags(FLAGS))?;
         ENHANCED.store(true, Ordering::SeqCst);
