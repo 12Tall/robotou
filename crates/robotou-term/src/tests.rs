@@ -782,3 +782,79 @@ fn ctrl_shift_c_and_v_copy_and_paste_and_never_reach_the_program() {
     pane.run_command("term.paste_clipboard", &[], &mut ctx);
     assert!(pane.pending_writes().ends_with(b"echo oneoneone"));
 }
+
+/// Whether robotou's tmux server has the session `name`.
+#[cfg(unix)]
+fn kept_alive(name: &str) -> bool {
+    std::process::Command::new("tmux")
+        .args([
+            "-L",
+            crate::kept::SOCKET,
+            "has-session",
+            "-t",
+            &format!("={name}"),
+        ])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_kept_shell_outlives_the_pane_and_is_reattached_then_ended() {
+    if !crate::kept::available() {
+        eprintln!("skipped: no tmux");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("robotou-kept-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut ctx = Ctx::new();
+    let mut pane = TerminalPane::new(dir.clone());
+    pane.run_command("term.keep_running", &["on".into()], &mut ctx);
+    pane.ensure_started();
+    assert_eq!(pane.sessions.len(), 1);
+    let name = pane.sessions[pane.active]
+        .kept
+        .clone()
+        .expect("kept in tmux");
+    tick_until(&mut pane, "tmux never started", |_| kept_alive(&name));
+    pane.run_command("term.paste", &["echo kept-$((40+2))".into()], &mut ctx);
+    pane.handle_key(key(KeyCode::Enter, KeyModifiers::NONE), &mut ctx);
+    let start = Instant::now();
+    while !pane
+        .recent_output(10)
+        .unwrap_or_default()
+        .contains("kept-42")
+    {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "the command never ran: {:?}",
+            pane.recent_output(10)
+        );
+        pane.tick();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let state = pane.save_state();
+    assert!(state.to_string().contains(&name), "{state}");
+
+    // Detach: robotou goes, the shell stays.
+    drop(pane);
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(kept_alive(&name), "the tmux session outlived robotou");
+
+    // The next start reattaches to it: the earlier output is there.
+    let mut again = TerminalPane::from_state(&state);
+    again.run_command("term.keep_running", &["on".into()], &mut ctx);
+    again.ensure_started();
+    assert_eq!(again.sessions[0].kept.as_deref(), Some(name.as_str()));
+    tick_until(&mut again, "not reattached", |p| {
+        p.recent_output(20).unwrap_or_default().contains("kept-42")
+    });
+
+    // Quit: it ends.
+    again.run_command("term.end_kept", &[], &mut ctx);
+    tick_until(&mut again, "the tmux session did not end", |_| {
+        !kept_alive(&name)
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}

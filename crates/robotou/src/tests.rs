@@ -1844,6 +1844,17 @@ fn the_command_bar_completes_tab_names_and_project_files() {
 }
 
 #[test]
+fn terminal_keep_running_setting_is_read_and_checked() {
+    use crate::persist::terminal_keep_running;
+    assert_eq!(terminal_keep_running(""), Ok(None));
+    assert_eq!(
+        terminal_keep_running("[terminal]\nkeep_running = false\n"),
+        Ok(Some(false))
+    );
+    assert!(terminal_keep_running("[terminal]\nkeep_running = 1\n").is_err());
+}
+
+#[test]
 fn files_icons_setting_is_read_and_checked() {
     use crate::persist::files_icons;
     assert_eq!(files_icons(""), Ok(None));

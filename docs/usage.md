@@ -22,7 +22,8 @@ Pane numbers show while the shortcut menu is open, where 1-9 focuses a pane.
 | Open a folder | `workspace open <folder>` (Tab completes folders) |
 | What you changed: this file (unsaved edits, then since the last commit), or everything | Alt+D (`changes`); again on the diff for every file |
 | Save session | `session save [session]` |
-| Quit | `quit` (editor: Ctrl+Shift+Q or Alt+Q) |
+| Quit, ending its terminals | `quit` (editor: Ctrl+Shift+Q or Alt+Q) |
+| Quit, leaving its terminals running (`robotou` resumes) | `detach` (Ctrl+Alt+D) |
 | Show bindings | `keys` |
 
 The bottom line names the current mode and lists its keys, each key in bold cyan before what it
@@ -127,7 +128,20 @@ selection and `p` paste.
 A terminal sub-tab closes when its shell ends (`exit`, Ctrl+D), or with Alt+W. Closing the last one
 hides the terminal panel; showing it again starts a fresh shell.
 
-Sessions restore workspace state, not running shell processes or network connections.
+**Detach and resume.** Where tmux is installed, each local shell runs in a tmux session of
+robotou's own tmux server (`tmux -L robotou`, apart from yours; its status bar is off), so it can
+outlive robotou:
+
+- `detach` (Ctrl+Alt+D) quits and leaves the shells running, here and on a host; what runs in
+  them goes on;
+- `robotou` again resumes: the last workspace opens with its shells reattached, and a remote
+  workspace that was open opens again, connects and reattaches its terminals on the host;
+- `quit` ends them, here and on the host; closing a sub-tab (Alt+W) ends its shell;
+- switching to another workspace keeps the one you leave running, for when you come back.
+
+Scrollback is tmux's then (its copy mode), not the pane's. `[terminal] keep_running = false` in
+`config.toml` turns this off; without tmux (Windows, say) shells end with robotou, as do debug
+sessions and language servers.
 
 ## Configuration files
 
@@ -307,8 +321,8 @@ While a remote workspace is open:
   host it is the tmux session `robotou-<profile>`: what runs in it keeps running if the connection
   drops, the sub-tab shows `(reconnecting in Ns)` and reattaches by itself (up to 3 tries, 1 s doubling;
   then it shows `(ended)` and the session keeps running on the host),
-  and `remote terminal` later, even after quitting robotou, reattaches to it. Typing `exit` in it
-  ends it for good. Without tmux it is a plain login shell, which ends with the connection.
+  and `remote terminal` later, even after `detach`, reattaches to it; `quit` ends it. Typing `exit`
+  in it ends it for good. Without tmux it is a plain login shell, which ends with the connection.
   `remote close` closes the sub-tab and leaves the tmux session running on the host (end it with
   `exit` or `tmux kill-session -t robotou-<profile>`);
 - tmux takes Esc, like any full-screen program; robotou's shortcuts still work, and the hint line

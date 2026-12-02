@@ -57,6 +57,20 @@ pub struct SessionFile {
     /// local; left out when local, so those files read the same in older builds.
     #[serde(default, skip_serializing_if = "WorkspaceTarget::is_local")]
     pub target: WorkspaceTarget,
+    /// The remote workspace that was open over this (local) session, to open again at the next
+    /// start, with its terminals on the host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reopen: Option<RemoteReopen>,
+}
+
+/// A remote workspace to open again at start: what `remote open <target> <root>` opens, and the
+/// terminals on the host to reattach (by the extra part of their names; empty for the first).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteReopen {
+    pub target: String,
+    pub root: String,
+    #[serde(default)]
+    pub terminals: Vec<String>,
 }
 
 impl SessionFile {
@@ -70,6 +84,7 @@ impl SessionFile {
             next_pane: ws.next_pane,
             panes,
             target: ws.target.clone(),
+            reopen: None,
         }
     }
 

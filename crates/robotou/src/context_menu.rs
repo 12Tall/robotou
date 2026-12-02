@@ -120,7 +120,7 @@ impl App {
         });
     }
 
-    /// The main menu (≡ at the left of the tab bar): workspaces, sessions, settings, quit.
+    /// The main menu (≡ at the left of the tab bar): workspaces, sessions, settings, detach, quit.
     pub fn open_main_menu(&mut self, at: (u16, u16)) {
         let item = |key: &str, label: &str, command: &str| MenuItem {
             key: key.into(),
@@ -141,6 +141,11 @@ impl App {
             items.push(item("c", "Close remote workspace", "remote.close"));
         }
         items.push(item(",", "Settings", "app.settings"));
+        items.push(item(
+            "d",
+            "Detach (terminals keep running)  Ctrl+Alt+D",
+            "app.detach",
+        ));
         items.push(item("q", "Quit", "app.quit"));
         self.mode = Mode::Context(ContextMenu {
             items,
