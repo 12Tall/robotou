@@ -171,6 +171,10 @@ engine = "auto"       # auto (Chromium when found) | chromium | text
 # chromium = "/usr/bin/chromium"   # instead of looking for one
 graphics = "auto"     # pixel view: auto | kitty | sixel | iterm2 | halfblocks
 
+[update]
+check = true          # look for a newer build once a day at start (release builds only)
+auto = false          # and install it, for the next start
+
 [files]
 icons = true          # icons before names in the files tree; false if your font shows boxes
 

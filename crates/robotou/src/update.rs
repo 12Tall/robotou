@@ -1,0 +1,468 @@
+//! `robotou update`: replaces this binary with the newest one the `nightly` release has for this
+//! platform, which CI built from a commit that passed on `main`. The download is checked against
+//! the SHA-256 digest GitHub lists for it, and the new binary must run (`--version`) before it
+//! takes the old one's place. At start, a release build also looks for a newer one once a day and
+//! says so (or, with `[update] auto = true`, installs it for the next start).
+//!
+//! A build knows its commit from `ROBOTOU_COMMIT`, which the release workflow sets; a local build
+//! has none and is only replaced with `robotou update --force`.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, SystemTime};
+
+use anyhow::{bail, Context, Result};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+/// Where releases come from.
+const REPO: &str = "12Tall/robotou";
+
+/// The commit this binary was built from, when a release workflow built it.
+pub const BUILD_COMMIT: Option<&str> = option_env!("ROBOTOU_COMMIT");
+
+/// How often the start-up check asks GitHub.
+const CHECK_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// The release target of this platform, the one in the asset names; `None` where no binary is
+/// published.
+pub fn target() -> Option<&'static str> {
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        Some("x86_64-unknown-linux-gnu")
+    } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        Some("x86_64-pc-windows-msvc")
+    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        Some("aarch64-apple-darwin")
+    } else {
+        None
+    }
+}
+
+/// The newest published build for a target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Release {
+    /// The commit it was built from.
+    pub commit: String,
+    pub asset: String,
+    pub url: String,
+    /// Hex SHA-256 of the asset.
+    pub sha256: String,
+}
+
+impl Release {
+    pub fn short(&self) -> &str {
+        &self.commit[..self.commit.len().min(7)]
+    }
+
+    /// Whether it is the build running now.
+    pub fn is_current(&self) -> bool {
+        BUILD_COMMIT.is_some_and(|built| built == self.commit)
+    }
+}
+
+/// Reads the release API answer (`/releases/tags/nightly`) for `target`'s asset.
+pub fn parse_release(json: &Value, target: &str) -> Result<Release> {
+    let commit = json["target_commitish"]
+        .as_str()
+        .filter(|c| c.len() == 40 && c.chars().all(|c| c.is_ascii_hexdigit()))
+        .context("the release names no commit")?;
+    let prefix = format!("robotou-{target}.");
+    let asset = json["assets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|a| a["name"].as_str().is_some_and(|n| n.starts_with(&prefix)))
+        .with_context(|| format!("the release has no build for {target}"))?;
+    let sha256 = asset["digest"]
+        .as_str()
+        .and_then(|d| d.strip_prefix("sha256:"))
+        .filter(|d| d.len() == 64 && d.chars().all(|c| c.is_ascii_hexdigit()))
+        .context("the release lists no SHA-256 for its download")?;
+    let url = asset["browser_download_url"]
+        .as_str()
+        .filter(|u| u.starts_with("https://github.com/"))
+        .context("the release lists no download link")?;
+    Ok(Release {
+        commit: commit.to_ascii_lowercase(),
+        asset: asset["name"].as_str().unwrap_or_default().to_string(),
+        url: url.to_string(),
+        sha256: sha256.to_ascii_lowercase(),
+    })
+}
+
+fn agent() -> ureq::Agent {
+    ureq::Agent::new_with_config(
+        ureq::Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(15)))
+            .timeout_global(Some(Duration::from_secs(300)))
+            .user_agent(format!("robotou/{}", env!("CARGO_PKG_VERSION")))
+            .build(),
+    )
+}
+
+/// Asks GitHub for the newest nightly build of this platform.
+pub fn latest() -> Result<Release> {
+    let target = target().context("no robotou build is published for this platform")?;
+    let url = format!("https://api.github.com/repos/{REPO}/releases/tags/nightly");
+    let json: Value = agent()
+        .get(&url)
+        .header("Accept", "application/vnd.github+json")
+        .call()
+        .with_context(|| format!("cannot reach {url}"))?
+        .body_mut()
+        .read_json()
+        .context("unreadable answer from GitHub")?;
+    parse_release(&json, target)
+}
+
+/// What `robotou update` printed, line by line, as it went.
+pub type Say<'a> = &'a mut dyn FnMut(&str);
+
+/// `robotou update`: installs the newest nightly over this binary unless it is the one running
+/// (or, without `force`, unless this is a local build). With `check`, only says what it would do.
+pub fn run(check: bool, force: bool, say: Say) -> Result<()> {
+    let release = latest()?;
+    let current = BUILD_COMMIT.map(|c| &c[..c.len().min(7)]);
+    match current {
+        Some(_) if release.is_current() && !force => {
+            say(&format!("robotou is up to date ({})", release.short()));
+            return Ok(());
+        }
+        None if !force => {
+            say(&format!(
+                "this robotou was built locally, not by a release; the newest nightly is {}. \
+                 robotou update --force installs it over this one",
+                release.short()
+            ));
+            return Ok(());
+        }
+        _ => {}
+    }
+    if check {
+        say(&format!(
+            "a newer robotou is available: {} (this is {}); robotou update installs it",
+            release.short(),
+            current.unwrap_or("a local build")
+        ));
+        return Ok(());
+    }
+    let exe = std::env::current_exe().context("cannot tell where this robotou is")?;
+    say(&format!(
+        "downloading {} ({})…",
+        release.asset,
+        release.short()
+    ));
+    install(&release, &exe)?;
+    say(&format!(
+        "updated {} to {}; it is used from the next start",
+        exe.display(),
+        release.short()
+    ));
+    Ok(())
+}
+
+/// Downloads `release`, checks it, and puts its binary in place of `exe`.
+pub fn install(release: &Release, exe: &Path) -> Result<()> {
+    let bytes = agent()
+        .get(&release.url)
+        .call()
+        .with_context(|| format!("cannot download {}", release.url))?
+        .body_mut()
+        .with_config()
+        .limit(200 * 1024 * 1024)
+        .read_to_vec()
+        .context("the download broke off")?;
+    verify(&bytes, &release.sha256)?;
+    let dir = exe.parent().context("the binary has no folder")?;
+    // Unpacked next to the binary, so the final rename stays on one file system.
+    let work = tempfile::Builder::new()
+        .prefix(".robotou-update-")
+        .tempdir_in(dir)
+        .with_context(|| format!("cannot write in {} (is it yours?)", dir.display()))?;
+    let archive = work.path().join(&release.asset);
+    std::fs::write(&archive, &bytes)?;
+    // tar unpacks both: GNU/BSD tar the .tar.gz, and Windows' own tar (bsdtar) the .zip.
+    let status = Command::new("tar")
+        .arg("-xf")
+        .arg(&archive)
+        .arg("-C")
+        .arg(work.path())
+        .status()
+        .context("cannot run tar to unpack the download")?;
+    if !status.success() {
+        bail!("tar could not unpack {}", release.asset);
+    }
+    let name = exe_name();
+    let fresh = find(work.path(), name).with_context(|| format!("no {name} in the download"))?;
+    let output = Command::new(&fresh)
+        .arg("--version")
+        .output()
+        .context("the downloaded robotou does not run here")?;
+    if !output.status.success() || !output.stdout.starts_with(b"robotou ") {
+        bail!("the downloaded robotou does not run here; nothing was changed");
+    }
+    replace(exe, &fresh)
+}
+
+fn exe_name() -> &'static str {
+    if cfg!(windows) {
+        "robotou.exe"
+    } else {
+        "robotou"
+    }
+}
+
+/// The file called `name` in `dir` or one folder down (the archive has one folder).
+fn find(dir: &Path, name: &str) -> Option<PathBuf> {
+    let direct = dir.join(name);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path().join(name))
+        .find(|path| path.is_file())
+}
+
+/// Puts `fresh` where `exe` is. On Unix the rename replaces the file in one step, and the
+/// running process keeps the old one open. Windows does not let a running program's file be
+/// replaced, but it can be renamed: it moves aside to `robotou.exe.old`, removed at the next
+/// start.
+fn replace(exe: &Path, fresh: &Path) -> Result<()> {
+    let staged = exe.with_extension("new");
+    std::fs::copy(fresh, &staged).with_context(|| format!("cannot write {}", staged.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))?;
+    }
+    #[cfg(windows)]
+    {
+        let old = old_path(exe);
+        let _ = std::fs::remove_file(&old);
+        std::fs::rename(exe, &old)
+            .with_context(|| format!("cannot move {} aside", exe.display()))?;
+    }
+    if let Err(err) = std::fs::rename(&staged, exe) {
+        #[cfg(windows)]
+        let _ = std::fs::rename(old_path(exe), exe);
+        let _ = std::fs::remove_file(&staged);
+        return Err(err).with_context(|| format!("cannot replace {}", exe.display()));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn old_path(exe: &Path) -> PathBuf {
+    exe.with_extension("exe.old")
+}
+
+/// Removes what an update on Windows left: the binary it replaced.
+pub fn clean_up() {
+    #[cfg(windows)]
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::fs::remove_file(old_path(&exe));
+    }
+}
+
+/// Refuses `bytes` unless their SHA-256 is `expected` (hex).
+fn verify(bytes: &[u8], expected: &str) -> Result<()> {
+    let got = hex(&Sha256::digest(bytes));
+    if got != expected {
+        bail!("the download does not match its SHA-256 (got {got}, expected {expected}); nothing was changed");
+    }
+    Ok(())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// `[update]` of `config.toml`: `check` (default true) looks for a newer build once a day at
+/// start; `auto` (default false) also installs it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UpdateSettings {
+    pub check: bool,
+    pub auto: bool,
+}
+
+impl Default for UpdateSettings {
+    fn default() -> Self {
+        UpdateSettings {
+            check: true,
+            auto: false,
+        }
+    }
+}
+
+pub fn settings_from_toml(text: &str) -> Result<UpdateSettings, String> {
+    let table: toml::Table = toml::from_str(text).map_err(|e| e.to_string())?;
+    let mut settings = UpdateSettings::default();
+    let Some(update) = table.get("update") else {
+        return Ok(settings);
+    };
+    let update = update.as_table().ok_or("[update] must be a table")?;
+    for (key, value) in update {
+        let on = value
+            .as_bool()
+            .ok_or_else(|| format!("[update] {key} must be true or false"))?;
+        match key.as_str() {
+            "check" => settings.check = on,
+            "auto" => settings.auto = on,
+            _ => return Err(format!("[update] has no setting {key} (check, auto)")),
+        }
+    }
+    Ok(settings)
+}
+
+/// The file that records when the start-up check last asked GitHub.
+fn stamp_path() -> Option<PathBuf> {
+    robotou_core::config::data_dir().map(|d| d.join("update-check"))
+}
+
+/// Whether the start-up check is due: a release build, checks on, and none in the last day.
+fn due(settings: UpdateSettings) -> bool {
+    if BUILD_COMMIT.is_none() || target().is_none() || !(settings.check || settings.auto) {
+        return false;
+    }
+    let Some(stamp) = stamp_path() else {
+        return false;
+    };
+    let last = std::fs::metadata(&stamp).and_then(|m| m.modified()).ok();
+    last.is_none_or(|t| SystemTime::now().duration_since(t).unwrap_or_default() >= CHECK_EVERY)
+}
+
+/// The start-up check, on a thread of its own: the message to show when there is a newer build
+/// (or it was installed), or `None`. Never blocks the start.
+pub fn check_in_background(settings: UpdateSettings) -> Option<std::sync::mpsc::Receiver<String>> {
+    if !due(settings) {
+        return None;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("robotou-update".into())
+        .spawn(move || {
+            if let Some(stamp) = stamp_path() {
+                if let Some(dir) = stamp.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                let _ = std::fs::write(&stamp, b"");
+            }
+            let release = match latest() {
+                Ok(release) if !release.is_current() => release,
+                Ok(_) => return,
+                Err(err) => {
+                    tracing::info!("update check: {err:#}");
+                    return;
+                }
+            };
+            let message = if settings.auto {
+                match std::env::current_exe()
+                    .map_err(anyhow::Error::from)
+                    .and_then(|exe| install(&release, &exe))
+                {
+                    Ok(()) => format!(
+                        "robotou was updated to {}; it is used from the next start",
+                        release.short()
+                    ),
+                    Err(err) => format!("update to {} failed: {err:#}", release.short()),
+                }
+            } else {
+                format!(
+                    "a newer robotou is available ({}): run robotou update",
+                    release.short()
+                )
+            };
+            let _ = tx.send(message);
+        })
+        .ok()?;
+    Some(rx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn answer() -> Value {
+        json!({
+            "target_commitish": "7248187dc0a4f7d3f675cfb92ade424bbe4f161e",
+            "assets": [
+                {
+                    "name": "robotou-x86_64-pc-windows-msvc.zip",
+                    "digest": format!("sha256:{}", "a".repeat(64)),
+                    "browser_download_url": "https://github.com/12Tall/robotou/releases/download/nightly/robotou-x86_64-pc-windows-msvc.zip"
+                },
+                {
+                    "name": "robotou-x86_64-unknown-linux-gnu.tar.gz",
+                    "digest": format!("sha256:{}", "B".repeat(64)),
+                    "browser_download_url": "https://github.com/12Tall/robotou/releases/download/nightly/robotou-x86_64-unknown-linux-gnu.tar.gz"
+                }
+            ]
+        })
+    }
+
+    #[test]
+    fn the_release_gives_this_targets_download_and_digest() {
+        let release = parse_release(&answer(), "x86_64-unknown-linux-gnu").unwrap();
+        assert_eq!(release.asset, "robotou-x86_64-unknown-linux-gnu.tar.gz");
+        assert_eq!(release.sha256, "b".repeat(64));
+        assert_eq!(release.short(), "7248187");
+        let err = parse_release(&answer(), "aarch64-apple-darwin").unwrap_err();
+        assert!(err.to_string().contains("no build for"), "{err}");
+    }
+
+    #[test]
+    fn a_release_without_a_digest_or_from_elsewhere_is_refused() {
+        let mut json = answer();
+        json["assets"][1]["digest"] = Value::Null;
+        assert!(parse_release(&json, "x86_64-unknown-linux-gnu").is_err());
+        let mut json = answer();
+        json["assets"][1]["browser_download_url"] = json!("https://example.com/robotou.tar.gz");
+        assert!(parse_release(&json, "x86_64-unknown-linux-gnu").is_err());
+        let mut json = answer();
+        json["target_commitish"] = json!("main");
+        assert!(parse_release(&json, "x86_64-unknown-linux-gnu").is_err());
+    }
+
+    #[test]
+    fn update_settings_default_to_checking_and_are_validated() {
+        assert_eq!(settings_from_toml("").unwrap(), UpdateSettings::default());
+        assert_eq!(
+            settings_from_toml("[update]\ncheck = false\nauto = true\n").unwrap(),
+            UpdateSettings {
+                check: false,
+                auto: true
+            }
+        );
+        assert!(settings_from_toml("[update]\nauto = \"yes\"\n").is_err());
+        assert!(settings_from_toml("[update]\nnightly = true\n").is_err());
+    }
+
+    #[test]
+    fn a_download_must_match_its_digest() {
+        let sha = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+        assert!(verify(b"hello", sha).is_ok());
+        let err = verify(b"hellO", sha).unwrap_err().to_string();
+        assert!(err.contains("nothing was changed"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_new_binary_takes_the_old_ones_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("robotou");
+        std::fs::write(&exe, "old").unwrap();
+        let fresh = dir.path().join("fresh");
+        std::fs::write(&fresh, "#!/bin/sh\necho robotou 9.9.9\n").unwrap();
+        replace(&exe, &fresh).unwrap();
+        assert!(std::fs::read_to_string(&exe)
+            .unwrap()
+            .contains("robotou 9.9.9"));
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&exe).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o755);
+        assert!(!exe.with_extension("new").exists());
+    }
+}

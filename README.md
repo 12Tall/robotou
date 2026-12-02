@@ -74,6 +74,34 @@ ROBOTOU_TEST_SFTP_SERVER=/usr/lib/openssh/sftp-server \
   cargo test -p robotou-remote --test remote_backend -- --ignored
 ```
 
+## Install and update
+
+Linux (x86_64) and macOS (Apple silicon), into `~/.local/bin`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/12Tall/robotou/main/install.sh | sh
+```
+
+Windows (x86_64, PowerShell), into `%LOCALAPPDATA%\Programs\robotou`, added to your PATH:
+
+```powershell
+irm https://raw.githubusercontent.com/12Tall/robotou/main/install.ps1 | iex
+```
+
+Both install the newest `nightly` build and check its SHA-256 first. `ROBOTOU_INSTALL_DIR`
+installs elsewhere. Then:
+
+```sh
+robotou update           # install the newest build over this one (used from the next start)
+robotou update --check   # only say whether there is a newer one
+robotou --version        # robotou 0.1.0 (7248187): the commit it was built from
+```
+
+An installed robotou also looks for a newer build once a day when it starts and says so on the
+status line; `[update] auto = true` in `config.toml` installs it too, and `check = false` stops
+looking. A build of your own (`cargo build`) never looks, and `robotou update` replaces it only
+with `--force`.
+
 ## Releases
 
 Each commit to `main` that passes CI is built for Linux (x86_64), Windows (x86_64) and macOS

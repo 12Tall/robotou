@@ -39,6 +39,7 @@ scraper = "0.29"
 url = "2"
 rusqlite = { version = "0.39", features = ["bundled", "extra_check", "hooks", "limits"] }
 tempfile = "3"
+sha2 = "0.10"
 
 [profile.release]
 lto = "thin"

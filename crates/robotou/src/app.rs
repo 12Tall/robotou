@@ -168,6 +168,8 @@ pub struct App {
     pub changed: bool,
     /// Whether sessions are read and written at all (off in tests).
     pub persist: bool,
+    /// The start-up update check, while it runs: its message, if any, goes on the status line.
+    pub update_check: Option<std::sync::mpsc::Receiver<String>>,
     /// When the session was last saved.
     pub last_save: Instant,
     /// The editor pane that had focus most recently; `open` and commands go there.
@@ -258,6 +260,7 @@ impl App {
             histories: HashMap::new(),
             changed: false,
             persist: false,
+            update_check: None,
             last_save: Instant::now(),
             last_editor: None,
             quit_armed: false,
@@ -572,6 +575,17 @@ impl App {
             requests.extend(ctx.take_requests());
         }
         self.process_requests(requests);
+        if let Some(check) = &self.update_check {
+            match check.try_recv() {
+                Ok(message) => {
+                    self.notify(message);
+                    self.update_check = None;
+                    dirty = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.update_check = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
         if let Mode::GotoFile(state) = &mut self.mode {
             dirty |= state.poll();
         }
