@@ -19,6 +19,7 @@ use ratatui::{
     crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind},
     layout::Rect,
 };
+use robotou_core::clipboard::{copied_note, Copied};
 use robotou_core::{CommandSpec, Ctx, Handled, MenuItem, Pane, PaneEvent, PaneKind, SqlSnapshot};
 use robotou_editor::EditorPane;
 use robotou_sql::complete::{self, Schema};
@@ -1191,22 +1192,14 @@ impl SqlPane {
             &table
         };
         let out = self.export(format, table)?;
-        let system = match &mut self.copies {
+        let copied = match &mut self.copies {
             Some(copies) => {
                 copies.push(out.text.clone());
-                true
+                Copied::System
             }
             None => self.editor.copy_to_clipboard(&out.text),
         };
-        self.message = format!(
-            "Copied {}{}",
-            out.summary(format),
-            if system {
-                ""
-            } else {
-                ". No system clipboard: it pastes only in this draft; /sql-export writes a file"
-            }
-        );
+        self.message = format!("Copied {}{}", out.summary(format), copied_note(copied));
         Ok(())
     }
 

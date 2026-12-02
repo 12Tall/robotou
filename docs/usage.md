@@ -51,6 +51,21 @@ or sends it to the agent as a prompt. `/` at the start goes back to commands. Pl
 in the tab's history and come back as plain text.
 
 Some terminals cannot distinguish every modified key; use the palette or slash commands when needed.
+
+### Copy and paste
+
+Every pane shares one clipboard: text copied in the terminal pastes in the editor and back. It is
+the system clipboard when robotou can open it. When it cannot (over SSH, without a display), copies
+are kept for pasting inside robotou and also sent to your terminal with OSC 52. Windows Terminal,
+iTerm2, kitty, WezTerm, Alacritty and foot put them on the clipboard of the machine you sit at;
+inside tmux, set `set-clipboard on`. The status line says where a copy went.
+
+In the terminal pane, drag over text to select it; releasing the button copies it. A double click
+copies the word under the pointer, and a click clears the selection. When the program in it uses
+the mouse (vim, htop, tmux with `mouse on`), the drag goes to the program; hold Shift to select
+instead. Ctrl+Shift+C copies the selection and Ctrl+Shift+V pastes the clipboard; the program sees
+neither. Pasting with your terminal's own paste also works, and the Esc menu has `y` copy
+selection and `p` paste.
 Sessions restore workspace state, not running shell processes or network connections.
 
 ## Configuration files
