@@ -22,6 +22,9 @@ tungstenite = "0.30"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 base64 = "0.22"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [features]
 # The local test server and the test agent, for the tests of other crates.
 testing = []

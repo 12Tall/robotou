@@ -621,18 +621,22 @@ typing, Enter, Tab, the arrows and Esc go to the page; Ctrl+L still opens the ad
 the address shows where the page is as it follows links. Pages are laid out at least 1024 pixels
 wide, as on a desktop, and scaled to the pane.
 
-How the image is drawn depends on the terminal, worked out from its environment (the terminal is
-never queried):
+How the image is drawn depends on the terminal: what its environment says it is, else what it
+answers when robotou starts (whether it takes Kitty graphics or sixel, and its cell size in
+pixels; this also works over SSH, where the environment does not say):
 
 | Terminal | Drawn with |
 | --- | --- |
 | Kitty, Ghostty, WezTerm | Kitty graphics |
 | iTerm2 | iTerm2 images |
 | Windows Terminal, foot, Konsole, mlterm, contour | sixel |
-| Anything else, and inside tmux | coloured half blocks (`▀`), which work everywhere |
+| Any other terminal that answers it has Kitty graphics or sixel | that |
+| Anything else | coloured half blocks (`▀`), which work everywhere |
 
 When the guess is wrong for your terminal, set `[browser] graphics`. The status line names the
-method in use.
+method in use. Half blocks are two pixels a character, enough to see the page's layout but not
+to read its text: read it in the text view. Images are made on a thread of their own, and sent a
+few times a second at most while the page moves, so keys never wait behind them.
 
 Without Chromium the browser does not execute JavaScript, and its cookies are in-memory only.
 Agent web tools do not share browser cookies. Restored POST history entries are fetched using

@@ -11,6 +11,7 @@ pub mod layout;
 pub mod pane;
 pub mod reader;
 pub mod search;
+pub mod term_probe;
 mod wrap;
 
 #[cfg(any(test, feature = "testing"))]
@@ -22,6 +23,7 @@ pub use fetch::{decode, FetchRequest, Fetcher, Method, Response};
 pub use pane::BrowserPane;
 pub use reader::{read_page, PageRead};
 pub use search::{extract_results, run_search, SearchResult};
+pub use term_probe::probe_terminal;
 
 pub use layout::{
     layout, layout_text, Doc, DocLine, Field, FieldKind, Form, FormMethod, Link, SelectOption,

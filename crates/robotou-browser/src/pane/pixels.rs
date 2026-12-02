@@ -3,18 +3,27 @@
 //! clicks, the wheel and typing sent to the page.
 
 use std::io::IsTerminal;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
 
+use image::imageops::FilterType;
+use image::DynamicImage;
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use ratatui::layout::{Rect, Size};
 use ratatui::style::{Color, Style};
 use ratatui::widgets::Widget;
 use ratatui_image::picker::{Picker, ProtocolType};
+use ratatui_image::protocol::halfblocks::Halfblocks;
+use ratatui_image::protocol::kitty::Kitty;
 use ratatui_image::protocol::Protocol;
 use ratatui_image::{Image, Resize};
 
-use crate::chromium::Page;
+use crate::chromium::{Frame, Page};
+use crate::term_probe::{probed, Probed};
 
 /// The narrowest page width, in pixels: narrower and sites switch to their phone layout.
 const MIN_WIDTH: u32 = 1024;
@@ -46,9 +55,8 @@ impl Graphics {
 }
 
 /// The image protocol the terminal has, from what it says about itself in the environment
-/// (`env` reads a variable). The terminal is never asked with escape sequences: a terminal that
-/// does not answer would leave a reader on stdin that steals the next key. Inside tmux, and for
-/// terminals not known here, `None`: half blocks.
+/// (`env` reads a variable). Inside tmux, and for terminals not known here, `None`: then what
+/// the terminal answered at start decides (see [`crate::term_probe`]).
 pub fn detect(env: impl Fn(&str) -> Option<String>) -> Option<ProtocolType> {
     let has = |name: &str| env(name).is_some_and(|v| !v.is_empty());
     let term = env("TERM").unwrap_or_default();
@@ -65,7 +73,11 @@ pub fn detect(env: impl Fn(&str) -> Option<String>) -> Option<ProtocolType> {
     {
         return Some(ProtocolType::Kitty);
     }
-    if program == "iTerm.app" || has("ITERM_SESSION_ID") {
+    // LC_TERMINAL is iTerm2's own, and crosses SSH with the locale settings.
+    if program == "iTerm.app"
+        || has("ITERM_SESSION_ID")
+        || env("LC_TERMINAL").as_deref() == Some("iTerm2")
+    {
         return Some(ProtocolType::Iterm2);
     }
     if has("WT_SESSION")
@@ -79,10 +91,13 @@ pub fn detect(env: impl Fn(&str) -> Option<String>) -> Option<ProtocolType> {
     None
 }
 
-/// The size of a character cell in pixels, from the window size the terminal reports; for
-/// Windows Terminal, which reports none, a small guess (an image a little small beats one that
-/// spills over its neighbours).
-fn cell_pixels(windows_terminal: bool) -> Option<(u16, u16)> {
+/// The size of a character cell in pixels: as the terminal answered at start, else from the
+/// window size it reports; for Windows Terminal, which reports none, a small guess (an image a
+/// little small beats one that spills over its neighbours).
+fn cell_pixels(probed: Probed, windows_terminal: bool) -> Option<(u16, u16)> {
+    if probed.cell.is_some() {
+        return probed.cell;
+    }
     if let Ok(size) = ratatui::crossterm::terminal::window_size() {
         if size.width > 0 && size.height > 0 && size.columns > 0 && size.rows > 0 {
             return Some((size.width / size.columns, size.height / size.rows));
@@ -94,15 +109,22 @@ fn cell_pixels(windows_terminal: bool) -> Option<(u16, u16)> {
 /// How to show images here: `choice` from the settings, or worked out from the environment.
 /// Falls back to half blocks when the cell size in pixels is not known.
 fn picker(choice: Graphics) -> Picker {
+    let probed = probed();
     let protocol = match choice {
-        Graphics::Auto => detect(|name| std::env::var(name).ok()),
+        Graphics::Auto => detect(|name| std::env::var(name).ok()).or(if probed.kitty {
+            Some(ProtocolType::Kitty)
+        } else if probed.sixel {
+            Some(ProtocolType::Sixel)
+        } else {
+            None
+        }),
         Graphics::Kitty => Some(ProtocolType::Kitty),
         Graphics::Sixel => Some(ProtocolType::Sixel),
         Graphics::Iterm2 => Some(ProtocolType::Iterm2),
         Graphics::Halfblocks => None,
     };
     let interactive = std::io::stdout().is_terminal();
-    let cell = cell_pixels(std::env::var_os("WT_SESSION").is_some());
+    let cell = cell_pixels(probed, std::env::var_os("WT_SESSION").is_some());
     match (protocol, cell, interactive) {
         (Some(protocol), Some(cell), true) => {
             // The only way to set the protocol without asking the terminal (see `detect`).
@@ -132,19 +154,23 @@ pub(super) struct PixelView {
     /// The pane area the frames are streamed for, and the page size in pixels for it.
     area: Rect,
     viewport: (u32, u32),
-    /// The frame shown, and its image for the terminal.
-    shown: u64,
+    /// Counts area changes, so an image made for an earlier size is not shown.
+    generation: u64,
+    /// The image on screen.
     image: Option<Protocol>,
+    encoder: Encoder,
 }
 
 impl PixelView {
     pub(super) fn new(page: Arc<Page>, graphics: Graphics) -> PixelView {
+        let picker = picker(graphics);
         PixelView {
+            encoder: Encoder::start(picker.clone()),
             page,
-            picker: picker(graphics),
+            picker,
             area: Rect::default(),
             viewport: (0, 0),
-            shown: 0,
+            generation: 0,
             image: None,
         }
     }
@@ -164,13 +190,23 @@ impl PixelView {
         self.image.is_some()
     }
 
-    /// Whether a frame came that is not on screen yet.
-    pub(super) fn has_new_frame(&self) -> bool {
-        self.page.frame_seq() != self.shown
+    /// Hands a new frame to the encoder; true when an image is ready to be drawn.
+    pub(super) fn pump(&mut self) -> bool {
+        if self.area.width > 0 && self.area.height > 0 {
+            if let Some(frame) = self.page.frame() {
+                self.encoder.submit(Job {
+                    frame,
+                    size: Size::new(self.area.width, self.area.height),
+                    generation: self.generation,
+                });
+            }
+        }
+        self.encoder.ready()
     }
 
-    /// Draws the page into `area`: the newest frame, scaled to fit. Streams frames sized for
-    /// `area` from the first draw on, and again when it changes size.
+    /// Draws the page into `area`: the newest image made from its frames, scaled to fit.
+    /// Streams frames sized for `area` from the first draw on, and again when it changes size.
+    /// Never waits: frames are made into images on the encoder's thread.
     pub(super) fn render(&mut self, area: Rect, buf: &mut Buffer) {
         if area.width == 0 || area.height == 0 {
             return;
@@ -187,16 +223,12 @@ impl PixelView {
             );
             self.page.start_frames(self.viewport.0, self.viewport.1);
             self.area = area;
+            self.generation += 1;
             self.image = None;
         }
-        if let Some(frame) = self.page.frame() {
-            if let Ok(decoded) = image::load_from_memory(&frame.data) {
-                let size = Size::new(area.width, area.height);
-                if let Ok(made) = self.picker.new_protocol(decoded, size, Resize::Fit(None)) {
-                    self.image = Some(made);
-                }
-            }
-            self.shown = frame.seq;
+        self.pump();
+        if let Some(made) = self.encoder.take(self.generation) {
+            self.image = Some(made);
         }
         match &self.image {
             Some(image) => Image::new(image).render(area, buf),
@@ -266,6 +298,129 @@ impl PixelView {
             _ => return false,
         };
         self.page.press(name, shift || key.code == KeyCode::BackTab)
+    }
+}
+
+/// A frame to make into an image of `size` cells.
+struct Job {
+    frame: Frame,
+    size: Size,
+    generation: u64,
+}
+
+/// Makes frames into images on a thread of its own, newest frame first: a frame that comes
+/// while one is being made replaces any other waiting. Paced so the terminal can take in an
+/// image before the next comes. Ends with the view.
+struct Encoder {
+    jobs: Sender<Job>,
+    done: Arc<Mutex<Option<(u64, Protocol)>>>,
+}
+
+impl Encoder {
+    fn start(picker: Picker) -> Encoder {
+        let (jobs, inbox) = mpsc::channel();
+        let done = Arc::new(Mutex::new(None));
+        let out = Arc::clone(&done);
+        let _ = thread::Builder::new()
+            .name("robotou-pixels".into())
+            .spawn(move || encode_loop(&picker, &inbox, &out));
+        Encoder { jobs, done }
+    }
+
+    fn submit(&self, job: Job) {
+        let _ = self.jobs.send(job);
+    }
+
+    fn ready(&self) -> bool {
+        self.done.lock().is_ok_and(|done| done.is_some())
+    }
+
+    /// The image made, when it was made for `generation`.
+    fn take(&self, generation: u64) -> Option<Protocol> {
+        let (made_for, image) = self.done.lock().ok()?.take()?;
+        (made_for == generation).then_some(image)
+    }
+}
+
+fn encode_loop(picker: &Picker, inbox: &Receiver<Job>, done: &Mutex<Option<(u64, Protocol)>>) {
+    let kitty_id = next_kitty_id();
+    while let Ok(mut job) = inbox.recv() {
+        while let Ok(newer) = inbox.try_recv() {
+            job = newer;
+        }
+        let started = Instant::now();
+        let Some(image) = encode(picker, kitty_id, &job) else {
+            continue;
+        };
+        if let Ok(mut slot) = done.lock() {
+            *slot = Some((job.generation, image));
+        }
+        thread::sleep(pace(picker.protocol_type()).saturating_sub(started.elapsed()));
+    }
+}
+
+/// The least time between images: a few a second for real images, which are hundreds of
+/// kilobytes each, so a terminal (and an SSH link) keeps up and keys are not stuck behind them.
+fn pace(protocol: ProtocolType) -> Duration {
+    Duration::from_millis(match protocol {
+        ProtocolType::Halfblocks => 66,
+        ProtocolType::Kitty => 150,
+        ProtocolType::Sixel | ProtocolType::Iterm2 => 250,
+    })
+}
+
+/// An image id for Kitty graphics, one per view: each frame replaces the last under it, so
+/// the terminal keeps one image, not one per frame.
+fn next_kitty_id() -> u32 {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    // Away from small ids other programs in the terminal may use.
+    0x5200_0000 | (std::process::id() & 0xffff) << 8 | (NEXT.fetch_add(1, Ordering::Relaxed) & 0xff)
+}
+
+/// Makes `job`'s frame into an image of at most its size in cells, keeping the page's shape.
+/// Scaled down here with a smooth filter (the library's own scaling picks nearest pixels,
+/// which breaks up text).
+fn encode(picker: &Picker, kitty_id: u32, job: &Job) -> Option<Protocol> {
+    let decoded = image::load_from_memory(&job.frame.data).ok()?;
+    let font = picker.font_size();
+    let (cell_w, cell_h) = (u32::from(font.width.max(1)), u32::from(font.height.max(1)));
+    let (box_w, box_h) = (
+        u32::from(job.size.width) * cell_w,
+        u32::from(job.size.height) * cell_h,
+    );
+    let scale = (f64::from(box_w) / f64::from(decoded.width()))
+        .min(f64::from(box_h) / f64::from(decoded.height()))
+        .min(1.0);
+    let width = ((f64::from(decoded.width()) * scale).floor() as u32).max(1);
+    let height = ((f64::from(decoded.height()) * scale).floor() as u32).max(1);
+    let cells = Size::new(
+        width.div_ceil(cell_w).min(u32::from(job.size.width)) as u16,
+        height.div_ceil(cell_h).min(u32::from(job.size.height)) as u16,
+    );
+    match picker.protocol_type() {
+        // Half blocks scale to two pixels a cell themselves, smoothly.
+        ProtocolType::Halfblocks => Halfblocks::new(decoded, cells)
+            .ok()
+            .map(Protocol::Halfblocks),
+        protocol => {
+            let scaled = scaled(decoded, width, height);
+            if protocol == ProtocolType::Kitty {
+                // Compressed (`o=z`): a page compresses several times over.
+                Kitty::new(scaled, cells, kitty_id, false, true)
+                    .ok()
+                    .map(Protocol::Kitty)
+            } else {
+                picker.new_protocol(scaled, cells, Resize::Fit(None)).ok()
+            }
+        }
+    }
+}
+
+fn scaled(image: DynamicImage, width: u32, height: u32) -> DynamicImage {
+    if (image.width(), image.height()) == (width, height) {
+        image
+    } else {
+        image.resize_exact(width, height, FilterType::Triangle)
     }
 }
 
