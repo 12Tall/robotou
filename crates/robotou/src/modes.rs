@@ -615,12 +615,8 @@ impl App {
         let scope = self.focused_kind().scope();
         let found = match self.registry.resolve(&words, scope) {
             Resolved::Found { spec, words: used } => (spec.id.0.clone(), spec.raw, used),
-            Resolved::Ambiguous(names) => {
-                self.notify(format!("{name}: say which — {}", names.join(", ")));
-                return;
-            }
-            Resolved::Unknown => {
-                self.notify(format!("unknown command: {name}"));
+            Resolved::Unknown(names) => {
+                self.notify(unknown_command(&name, &names));
                 return;
             }
         };
@@ -770,5 +766,18 @@ impl App {
             _ => {}
         }
         self.mode = Mode::HostPicker(st);
+    }
+}
+
+/// The message for a command line that names no command, suggesting `names`, the full names
+/// of other panes' commands with that action.
+fn unknown_command(name: &str, names: &[String]) -> String {
+    match names {
+        [] => format!("unknown command: {name}"),
+        [only] => format!("unknown command: {name} — did you mean {only}?"),
+        [rest @ .., last] => format!(
+            "unknown command: {name} — did you mean {} or {last}?",
+            rest.join(", ")
+        ),
     }
 }

@@ -887,19 +887,19 @@ impl Drop for GitFixture {
 }
 
 #[test]
-fn slash_commit_without_a_message_says_so() {
+fn git_commit_without_a_message_says_so() {
     let mut app = App::new_default();
     press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
     type_text(&mut app, "git commit");
     press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     assert_eq!(status_text(&app), Some("commit message required"));
-    // `commit` alone is git's or SQL's: from the editor, the bar asks which.
+    // `commit` alone is git's or SQL's: from the editor it is not guessed.
     press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
     type_text(&mut app, "commit");
     press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     assert_eq!(
         status_text(&app),
-        Some("commit: say which — git commit, sql commit")
+        Some("unknown command: commit — did you mean git commit or sql commit?")
     );
 }
 
@@ -1700,4 +1700,41 @@ fn the_terminal_menu_starts_with_copy_and_paste() {
     };
     let labels: Vec<&str> = menu.items.iter().map(|i| i.label.as_str()).collect();
     assert_eq!(&labels[..2], ["copy selection", "paste"]);
+}
+
+#[test]
+fn no_one_word_command_is_also_a_pane_action() {
+    use robotou_core::PaneKind;
+    let app = App::new_default();
+    let scopes: Vec<&str> = [
+        PaneKind::Editor,
+        PaneKind::Files,
+        PaneKind::Git,
+        PaneKind::Terminal,
+        PaneKind::Agent,
+        PaneKind::Problems,
+        PaneKind::Usages,
+        PaneKind::Browser,
+        PaneKind::Sql,
+        PaneKind::Settings,
+        PaneKind::Debug,
+    ]
+    .iter()
+    .filter_map(PaneKind::scope)
+    .collect();
+    assert_eq!(app.registry.clashes(&scopes), vec![]);
+}
+
+#[test]
+fn another_panes_action_is_not_guessed_and_the_full_names_are_suggested() {
+    let mut app = App::new_default();
+    app.focus = Focus::Center;
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    type_text(&mut app, "run make");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    let (message, _) = app.status.clone().expect("a status message");
+    assert_eq!(
+        message,
+        "unknown command: run — did you mean term run or sql run?"
+    );
 }
