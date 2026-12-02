@@ -92,9 +92,10 @@ pub fn detect(env: impl Fn(&str) -> Option<String>) -> Option<ProtocolType> {
 }
 
 /// The size of a character cell in pixels: as the terminal answered at start, else from the
-/// window size it reports; for Windows Terminal, which reports none, a small guess (an image a
-/// little small beats one that spills over its neighbours).
-fn cell_pixels(probed: Probed, windows_terminal: bool) -> Option<(u16, u16)> {
+/// window size it reports; else, with `guess` (Windows Terminal, which reports none, or a method
+/// named in the settings), a small guess: an image a little small beats one that spills over
+/// its neighbours.
+fn cell_pixels(probed: Probed, guess: bool) -> Option<(u16, u16)> {
     if probed.cell.is_some() {
         return probed.cell;
     }
@@ -103,7 +104,7 @@ fn cell_pixels(probed: Probed, windows_terminal: bool) -> Option<(u16, u16)> {
             return Some((size.width / size.columns, size.height / size.rows));
         }
     }
-    windows_terminal.then_some((8, 16))
+    guess.then_some((8, 16))
 }
 
 /// How to show images here: `choice` from the settings, or worked out from the environment.
@@ -124,7 +125,10 @@ fn picker(choice: Graphics) -> Picker {
         Graphics::Halfblocks => None,
     };
     let interactive = std::io::stdout().is_terminal();
-    let cell = cell_pixels(probed, std::env::var_os("WT_SESSION").is_some());
+    // A method named in the settings is used even when the cell size is not known: then with
+    // a guess, as for Windows Terminal.
+    let named = choice != Graphics::Auto;
+    let cell = cell_pixels(probed, named || std::env::var_os("WT_SESSION").is_some());
     match (protocol, cell, interactive) {
         (Some(protocol), Some(cell), true) => {
             // The only way to set the protocol without asking the terminal (see `detect`).

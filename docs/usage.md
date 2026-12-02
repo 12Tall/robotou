@@ -633,6 +633,12 @@ pixels; this also works over SSH, where the environment does not say):
 | Any other terminal that answers it has Kitty graphics or sixel | that |
 | Anything else | coloured half blocks (`▀`), which work everywhere |
 
+GNOME Terminal and other VTE terminals (Linux Mint, Ubuntu, Debian) can show sixel images, but
+it is off until turned on: Preferences → your profile → Compatibility → *Enable SIXEL images*
+(or `gsettings set "org.gnome.Terminal.Legacy.Profile:/org/gnome/terminal/legacy/profiles:/:$(gsettings get org.gnome.Terminal.ProfilesList default | tr -d "'")/" enable-sixel true`),
+then open a new window. VTE does not tell programs that it has sixel, so also set
+`[browser] graphics = "sixel"`; this works over SSH too.
+
 When the guess is wrong for your terminal, set `[browser] graphics`. The status line names the
 method in use. Half blocks are two pixels a character, enough to see the page's layout but not
 to read its text: read it in the text view. Images are made on a thread of their own, and sent a

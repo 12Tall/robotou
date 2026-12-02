@@ -27,6 +27,10 @@ use crate::fetch::{FetchRequest, Method};
 const CALL_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long a page may take to load.
 const LOAD_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// How long Chromium may take to start. Its first start on a machine builds caches (fonts
+/// among them) and can take tens of seconds.
+const START_TIMEOUT: Duration = Duration::from_secs(60);
 /// After the load event, how long scripts may keep changing the page before it is read.
 const SETTLE_MAX: Duration = Duration::from_secs(3);
 /// Events kept for waiting on, newest last.
@@ -341,6 +345,10 @@ impl Browser {
     /// Starts `binary` headless and connects to it. Its profile (cookies, logins) is kept
     /// in robotou's cache; when another robotou is using it, a profile of this run only.
     pub fn launch(binary: &Path) -> Result<Browser> {
+        // One start at a time: starts at once slow each other down (a first start builds
+        // caches each would build again), and the kept profile is checked and taken in turn.
+        static STARTING: Mutex<()> = Mutex::new(());
+        let _turn = STARTING.lock().unwrap_or_else(|e| e.into_inner());
         let kept = directories::ProjectDirs::from("", "", "robotou")
             .map(|dirs| dirs.cache_dir().join("chromium-profile"))
             .unwrap_or_else(|| std::env::temp_dir().join("robotou-chromium-profile"));
@@ -460,7 +468,7 @@ impl Browser {
                 let _ = tx.send(Err(said.join("\n")));
             }
         });
-        let ws_url = match found_rx.recv_timeout(Duration::from_secs(20)) {
+        let ws_url = match found_rx.recv_timeout(START_TIMEOUT) {
             Ok(Ok(url)) => url,
             Ok(Err(said)) => {
                 let _ = child.kill();
@@ -476,7 +484,7 @@ impl Browser {
             }
             Err(_) => {
                 let _ = child.kill();
-                bail!("it did not start within 20 s");
+                bail!("it did not start within {} s", START_TIMEOUT.as_secs());
             }
         };
         match Browser::connect(&ws_url) {
@@ -1252,6 +1260,14 @@ fn log_note(text: &str) {
     }
 }
 
+/// Held by each test that runs a real Chromium: one at a time, so a small CI machine is not
+/// slowed past the time limits by several at once.
+#[cfg(test)]
+pub(crate) fn one_chromium_test() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1282,6 +1298,7 @@ mod tests {
     /// Skipped when there is no Chromium on this machine.
     #[test]
     fn chromium_runs_the_scripts_posts_forms_and_streams_frames() {
+        let _one = one_chromium_test();
         let Some(binary) = find(None) else {
             eprintln!("no Chromium here: skipped");
             return;
@@ -1340,6 +1357,7 @@ mod tests {
     /// button's handler. Skipped when there is no Chromium on this machine.
     #[test]
     fn keys_and_clicks_reach_the_page() {
+        let _one = one_chromium_test();
         let Some(binary) = find(None) else {
             eprintln!("no Chromium here: skipped");
             return;

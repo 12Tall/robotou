@@ -29,9 +29,11 @@ pub fn probed() -> Probed {
 }
 
 /// A Kitty graphics query (a 1x1 image, `a=q`: answered, never shown), the cell size in
-/// pixels (`CSI 16 t`), then the primary device attributes (`CSI c`).
+/// pixels (`CSI 16 t`), the window size in pixels and in cells (`CSI 14 t`, `CSI 18 t`: for
+/// terminals such as VTE that do not answer the first), then the primary device attributes
+/// (`CSI c`).
 #[cfg_attr(not(unix), allow(dead_code))]
-const QUERY: &[u8] = b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[16t\x1b[c";
+const QUERY: &[u8] = b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[16t\x1b[14t\x1b[18t\x1b[c";
 
 /// How long to wait for the answers: long enough for a slow SSH link.
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -109,18 +111,17 @@ fn parse(answer: &[u8]) -> (Probed, bool) {
         kitty: text.contains("\x1b_Gi=31;OK"),
         ..Probed::default()
     };
-    // Cell size: CSI 6 ; height ; width t
-    if let Some(start) = text.find("\x1b[6;") {
-        let rest = &text[start + 4..];
-        if let Some(end) = rest.find('t') {
-            let mut numbers = rest[..end].split(';').map(|n| n.parse::<u16>().ok());
-            if let (Some(Some(height)), Some(Some(width))) = (numbers.next(), numbers.next()) {
-                if height > 0 && width > 0 {
-                    found.cell = Some((width, height));
-                }
-            }
+    // Cell size: CSI 6 ; height ; width t, else the window in pixels (CSI 4 ; height ; width t)
+    // over the window in cells (CSI 8 ; rows ; columns t).
+    let cell = window_report(&text, 6);
+    let pixels = window_report(&text, 4);
+    let cells = window_report(&text, 8);
+    found.cell = cell.or(match (pixels, cells) {
+        (Some((width, height)), Some((columns, rows))) => {
+            Some((width / columns, height / rows)).filter(|&(w, h)| w > 0 && h > 0)
         }
-    }
+        _ => None,
+    });
     // Device attributes: CSI ? n ; n ; … c
     let mut done = false;
     for (start, _) in text.match_indices("\x1b[?") {
@@ -134,6 +135,20 @@ fn parse(answer: &[u8]) -> (Probed, bool) {
         }
     }
     (found, done)
+}
+
+/// The (width, height) in a window report `CSI kind ; height ; width t`, when both are above 0.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn window_report(text: &str, kind: u8) -> Option<(u16, u16)> {
+    let prefix = format!("\x1b[{kind};");
+    let start = text.find(&prefix)?;
+    let rest = &text[start + prefix.len()..];
+    let end = rest.find('t')?;
+    let mut numbers = rest[..end].split(';').map(|n| n.parse::<u16>().ok());
+    match (numbers.next(), numbers.next()) {
+        (Some(Some(height)), Some(Some(width))) if height > 0 && width > 0 => Some((width, height)),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -162,6 +177,18 @@ mod tests {
             (
                 Probed {
                     sixel: true,
+                    ..Probed::default()
+                },
+                true
+            )
+        );
+        // VTE: no cell size, but the window in pixels and in cells; no sixel in the attributes.
+        let vte = b"\x1b[4;680;1210t\x1b[8;34;121t\x1b[?61;1;21;22;28c";
+        assert_eq!(
+            parse(vte),
+            (
+                Probed {
+                    cell: Some((10, 20)),
                     ..Probed::default()
                 },
                 true
