@@ -18,8 +18,22 @@ pub(super) const ADDRESS_TEXT_COLUMN: u16 = 7;
 const WHEEL_LINES: isize = 3;
 
 pub(super) fn handle(p: &mut BrowserPane, ev: MouseEvent, ctx: &mut Ctx) -> Handled {
-    if let (Some(view), 2..) = (p.pixels.as_ref(), ev.row) {
-        view.mouse(ev, ev.column, ev.row - 2);
+    if let (Some(view), 2..) = (p.pixels.as_mut(), ev.row) {
+        // Ctrl+wheel zooms, as in a desktop browser.
+        let zoom = match ev.kind {
+            MouseEventKind::ScrollUp => 1,
+            MouseEventKind::ScrollDown => -1,
+            _ => 0,
+        };
+        if zoom != 0
+            && ev
+                .modifiers
+                .contains(ratatui::crossterm::event::KeyModifiers::CONTROL)
+        {
+            ctx.notify(view.zoom(zoom));
+        } else {
+            view.mouse(ev, ev.column, ev.row - 2);
+        }
         return Handled::Yes;
     }
     match ev.row {

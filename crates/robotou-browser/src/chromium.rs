@@ -1006,11 +1006,16 @@ impl Page {
         Ok((url, html))
     }
 
-    /// Lays the page out for a `width` × `height` pixel window and streams it from now on.
-    pub fn start_frames(&self, width: u32, height: u32) {
+    /// Lays the page out for a `width` × `height` pixel window at `zoom` (1 is 100%: a zoomed
+    /// page has fewer CSS pixels, each drawn as `zoom` pixels, so it stays sharp) and streams it
+    /// from now on.
+    pub fn start_frames(&self, width: u32, height: u32, zoom: f64) {
+        let css = |px: u32| ((f64::from(px) / zoom).round() as u32).max(1);
+        // A screencast already running keeps its old size: start it afresh.
+        self.send("Page.stopScreencast", json!({}));
         self.send(
             "Emulation.setDeviceMetricsOverride",
-            json!({ "width": width, "height": height, "deviceScaleFactor": 1, "mobile": false }),
+            json!({ "width": css(width), "height": css(height), "deviceScaleFactor": zoom, "mobile": false }),
         );
         self.send(
             "Page.startScreencast",
@@ -1341,7 +1346,7 @@ mod tests {
 
         // Frames come at about the size asked for: scaled to fit it, so a few pixels short on
         // one side where the browser's own window differs (full Chrome on CI: 316 x 200).
-        page.start_frames(320, 200);
+        page.start_frames(320, 200, 1.0);
         let start = Instant::now();
         let mut sizes = Vec::new();
         loop {
