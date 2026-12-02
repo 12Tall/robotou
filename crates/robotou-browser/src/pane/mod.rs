@@ -242,9 +242,17 @@ impl BrowserPane {
 
     /// Switches between the text view and the pixel view, where the page shows as Chromium
     /// draws it and takes clicks and keys. Returns what to tell the user: why the pixel view
-    /// cannot open, or that the text view is back. (While it is open, the pane's status says so.)
+    /// cannot open, that the text view is back, or (entering the pixel view) how to make it
+    /// sharper, when there is a way. (While it is open, the pane's status says so.)
     pub fn toggle_pixels(&mut self) -> Option<String> {
-        self.try_toggle_pixels().err()
+        match self.try_toggle_pixels() {
+            Err(message) => Some(message),
+            Ok(()) => self
+                .pixels
+                .as_ref()
+                .and_then(|view| view.sharper())
+                .map(str::to_string),
+        }
     }
 
     fn try_toggle_pixels(&mut self) -> Result<(), String> {

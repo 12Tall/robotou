@@ -696,8 +696,9 @@ pixels; this also works over SSH, where the environment does not say):
 | Anything else | coloured half blocks (`▀`), which work everywhere |
 
 Inside tmux, robotou turns on `allow-passthrough` for its own pane and asks the terminal around
-tmux what it is, so a VTE terminal you reach tmux from (over SSH, say) still gets octants. Sixel
-is used in tmux only when tmux knows its terminal has it (`terminal-features` with `sixel`).
+tmux what it is, over SSH too: a terminal with sixel gets its images through tmux (nothing to set
+up in tmux), and a VTE without it gets octants, with a note on entering the pixel view saying
+how to turn sixel on in GNOME Terminal for full resolution.
 
 GNOME Terminal and other VTE terminals (Linux Mint, Ubuntu, Debian) can show sixel images, but
 it is off until turned on: Preferences → your profile → Compatibility → *Enable SIXEL images*
