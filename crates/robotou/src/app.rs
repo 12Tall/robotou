@@ -172,6 +172,8 @@ pub struct App {
     pub switch_to: Option<crate::workspaces::Switch>,
     /// The start-up update check, while it runs: its message, if any, goes on the status line.
     pub update_check: Option<std::sync::mpsc::Receiver<String>>,
+    /// The diff of `changes` (Alt+D), on its way from a worker.
+    pub changes_job: Option<crate::changes::ChangesJob>,
     /// When the session was last saved.
     pub last_save: Instant,
     /// The editor pane that had focus most recently; `open` and commands go there.
@@ -266,6 +268,7 @@ impl App {
             changed: false,
             persist: false,
             update_check: None,
+            changes_job: None,
             switch_to: None,
             last_save: Instant::now(),
             last_editor: None,
@@ -614,6 +617,7 @@ impl App {
             dirty = true;
         }
         dirty |= self.poll_remote();
+        dirty |= self.poll_changes();
         dirty |= self.poll_lsp();
         dirty |= self.poll_debug();
         dirty |= self.poll_agent_jobs();
@@ -1197,6 +1201,7 @@ impl App {
                     | "remote.terminal"
                     | "remote.terminal_new"
                     | "workspace.pick"
+                    | "changes.show"
                     | "workspace.open_prompt"
                     | "menu.main"
                     | "panel.hide_terminal"
@@ -1315,6 +1320,7 @@ impl App {
                 None => self.open_host_picker(true),
             },
             "workspace.pick" => self.open_workspace_picker(),
+            "changes.show" => self.show_changes(),
             "workspace.open_prompt" => self.prompt_open_folder(),
             "workspace.open" => {
                 let text = args.join(" ");
@@ -1736,6 +1742,11 @@ fn build_registry() -> CommandRegistry {
             "Workspaces: open a folder, a host, a recent workspace or a session",
         )
         .slash("workspaces"),
+        CommandSpec::new(
+            "changes.show",
+            "Changes: what you changed in this file (or everywhere) since the last commit",
+        )
+        .slash("changes"),
         CommandSpec::new("workspace.open", "Workspaces: open a local folder")
             .slash("workspace open")
             .args("<folder>"),

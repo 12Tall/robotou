@@ -218,6 +218,41 @@ impl GitRepo {
             .unwrap_or(text))
     }
 
+    /// Everything changed since the last commit, staged or not, of `path` or of the whole
+    /// repository: one diff against HEAD, then untracked files as new ones. Before the first
+    /// commit, against the empty tree. Empty when nothing changed.
+    pub fn diff_since_head(&self, path: Option<&Path>) -> Result<String> {
+        let rel = path.map(|p| self.relative(p));
+        let base = if self
+            .output(&["rev-parse", "--verify", "-q", "HEAD"])
+            .is_ok()
+        {
+            "HEAD"
+        } else {
+            // The empty tree: every staged file shows as new.
+            "4b825dc642cb6eb9a060e54bf8d69288fbe4904b"
+        };
+        let mut args = vec!["diff", "--no-ext-diff", "--no-color", base];
+        if let Some(rel) = &rel {
+            args.extend(["--", rel.as_str()]);
+        }
+        let mut text = String::from_utf8_lossy(&self.output(&args)?).into_owned();
+        let untracked: Vec<PathBuf> = match &rel {
+            Some(_) if !text.is_empty() => Vec::new(),
+            Some(_) => vec![path.expect("rel comes from path").to_path_buf()],
+            None => self
+                .status()?
+                .into_iter()
+                .filter(|c| c.unstaged == Some('?'))
+                .map(|c| self.root.join(c.path))
+                .collect(),
+        };
+        for file in untracked {
+            text.push_str(&self.diff_file(&file, false)?);
+        }
+        Ok(text)
+    }
+
     /// Message, stat and patch of one commit.
     pub fn show(&self, hash: &str) -> Result<String> {
         if hash.is_empty() || !hash.chars().all(|c| c.is_ascii_hexdigit()) {

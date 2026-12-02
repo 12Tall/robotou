@@ -539,3 +539,32 @@ fn wheel_scrolls_the_list_without_running_anything() {
     mouse_ctx(&mut pane, mouse(MouseEventKind::ScrollUp, 3, 1), false);
     assert_eq!(pane.log_top, 0);
 }
+
+#[test]
+fn changes_since_head_join_staged_unstaged_and_new_files() {
+    let Some(repo) = TempRepo::new("since-head") else {
+        return;
+    };
+    repo.write("a.txt", "one\n");
+    repo.write("b.txt", "bee\n");
+    repo.git(&["add", "-A"]);
+    repo.git(&["commit", "-q", "-m", "base"]);
+    repo.write("a.txt", "one\ntwo\n");
+    repo.git(&["add", "a.txt"]);
+    repo.write("a.txt", "one\ntwo\nthree\n");
+    repo.write("new.txt", "fresh\n");
+    let git = GitRepo::discover(repo.path()).expect("repo");
+    let all = git.diff_since_head(None).expect("diff");
+    // Staged and unstaged lines of a.txt in one diff against HEAD.
+    assert!(all.contains("+two\n+three"), "{all}");
+    assert!(all.contains("+fresh"), "{all}");
+    assert!(!all.contains("b.txt"), "{all}");
+    let one = git
+        .diff_since_head(Some(&repo.path().join("new.txt")))
+        .expect("diff");
+    assert!(one.contains("+fresh") && !one.contains("a.txt"), "{one}");
+    let clean = git
+        .diff_since_head(Some(&repo.path().join("b.txt")))
+        .expect("diff");
+    assert_eq!(clean, "");
+}

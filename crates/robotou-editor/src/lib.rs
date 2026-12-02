@@ -1138,6 +1138,14 @@ impl Pane for EditorPane {
         ((line as usize) < buf.line_count()).then(|| buf.line_text(line as usize))
     }
 
+    fn unsaved_texts(&self) -> Vec<(PathBuf, String)> {
+        self.buffers
+            .iter()
+            .filter(|b| b.dirty())
+            .filter_map(|b| Some((b.path.clone()?, b.rope.to_string())))
+            .collect()
+    }
+
     fn unsaved_files(&self) -> Vec<String> {
         self.buffers
             .iter()

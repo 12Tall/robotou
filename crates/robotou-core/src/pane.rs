@@ -458,6 +458,10 @@ pub trait Pane {
     fn unsaved_files(&self) -> Vec<String> {
         Vec::new()
     }
+    /// The files of unsaved buffers, with their text: what `changes` shows as unsaved edits.
+    fn unsaved_texts(&self) -> Vec<(PathBuf, String)> {
+        Vec::new()
+    }
     /// How many sub-tabs (open files) the pane has. The close key closes a sub-tab while there
     /// is more than one, and the pane otherwise.
     fn sub_tab_count(&self) -> usize {
