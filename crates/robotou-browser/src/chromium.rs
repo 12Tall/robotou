@@ -190,6 +190,35 @@ pub fn shared(configured: Option<&str>) -> Result<Arc<Browser>, String> {
     slot.clone().expect("just set")
 }
 
+/// Whether a browser of this process uses the kept profile.
+static KEPT_IN_USE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a Chromium of another process has `profile` open, from the lock Chrome keeps in it:
+/// on Linux a `SingletonLock` link naming the owner's process, on Windows a `lockfile` that
+/// cannot be removed while it is open. Elsewhere, unknown: false.
+fn profile_busy(profile: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    if let Ok(target) = std::fs::read_link(profile.join("SingletonLock")) {
+        let pid = target
+            .to_string_lossy()
+            .rsplit('-')
+            .next()
+            .and_then(|pid| pid.parse::<u32>().ok());
+        if let Some(pid) = pid {
+            return Path::new(&format!("/proc/{pid}")).exists();
+        }
+    }
+    #[cfg(windows)]
+    {
+        let lock = profile.join("lockfile");
+        if lock.exists() && std::fs::remove_file(&lock).is_err() {
+            return true;
+        }
+    }
+    let _ = profile;
+    false
+}
+
 /// The first argument that makes robotou the Chromium watchdog: see [`watchdog_main`].
 pub const WATCHDOG_ARG: &str = "__chromium-watchdog";
 
@@ -298,6 +327,8 @@ pub struct Browser {
     child: Mutex<Option<Child>>,
     /// A profile made for this run only, removed when the process ends.
     temporary_profile: Option<PathBuf>,
+    /// It uses the kept profile: free it for the next one when the process ends.
+    kept_profile: bool,
 }
 
 impl Drop for Browser {
@@ -313,25 +344,39 @@ impl Browser {
         let kept = directories::ProjectDirs::from("", "", "robotou")
             .map(|dirs| dirs.cache_dir().join("chromium-profile"))
             .unwrap_or_else(|| std::env::temp_dir().join("robotou-chromium-profile"));
-        match Browser::launch_with(binary, &kept) {
-            Ok(browser) => Ok(browser),
-            Err(first) => {
-                static RUN: AtomicU64 = AtomicU64::new(0);
-                let own = std::env::temp_dir().join(format!(
-                    "robotou-chromium-{}-{}",
-                    std::process::id(),
-                    RUN.fetch_add(1, Ordering::Relaxed)
-                ));
-                match Browser::launch_with(binary, &own) {
+        // A profile in use makes Chrome try to hand over to its owner, which can stall for
+        // half a minute: check first, and only fall back after a failed start otherwise.
+        let mut first = None;
+        if !KEPT_IN_USE.swap(true, Ordering::SeqCst) {
+            if profile_busy(&kept) {
+                KEPT_IN_USE.store(false, Ordering::SeqCst);
+            } else {
+                match Browser::launch_with(binary, &kept) {
                     Ok(mut browser) => {
-                        browser.temporary_profile = Some(own);
-                        Ok(browser)
+                        browser.kept_profile = true;
+                        return Ok(browser);
                     }
-                    Err(_) => {
-                        let _ = std::fs::remove_dir_all(&own);
-                        Err(first)
+                    Err(e) => {
+                        KEPT_IN_USE.store(false, Ordering::SeqCst);
+                        first = Some(e);
                     }
                 }
+            }
+        }
+        static RUN: AtomicU64 = AtomicU64::new(0);
+        let own = std::env::temp_dir().join(format!(
+            "robotou-chromium-{}-{}",
+            std::process::id(),
+            RUN.fetch_add(1, Ordering::Relaxed)
+        ));
+        match Browser::launch_with(binary, &own) {
+            Ok(mut browser) => {
+                browser.temporary_profile = Some(own);
+                Ok(browser)
+            }
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&own);
+                Err(first.unwrap_or(e))
             }
         }
     }
@@ -476,6 +521,7 @@ impl Browser {
             next_id: AtomicU64::new(1),
             child: Mutex::new(None),
             temporary_profile: None,
+            kept_profile: false,
         })
     }
 
@@ -502,6 +548,9 @@ impl Browser {
         }
         if let Some(profile) = &self.temporary_profile {
             let _ = std::fs::remove_dir_all(profile);
+        }
+        if self.kept_profile {
+            KEPT_IN_USE.store(false, Ordering::SeqCst);
         }
     }
 
@@ -1337,6 +1386,22 @@ mod tests {
             page.url().map(|u| u.path().to_string()).as_deref(),
             Some("/two")
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_profile_locked_by_a_live_process_is_busy() {
+        let dir = std::env::temp_dir().join(format!("robotou-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!profile_busy(&dir), "no lock");
+        let lock = dir.join("SingletonLock");
+        std::os::unix::fs::symlink(format!("host-{}", std::process::id()), &lock).unwrap();
+        assert!(profile_busy(&dir), "this process holds it");
+        std::fs::remove_file(&lock).unwrap();
+        std::os::unix::fs::symlink("host-999999999", &lock).unwrap();
+        assert!(!profile_busy(&dir), "a stale lock");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
