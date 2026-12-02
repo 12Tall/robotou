@@ -985,7 +985,7 @@ impl Pane for BrowserPane {
     }
 
     fn tick(&mut self) -> bool {
-        self.poll() | self.pixels.as_ref().is_some_and(|v| v.has_new_frame())
+        self.poll() | self.pixels.as_mut().is_some_and(|v| v.pump())
     }
 
     fn tick_ctx(&mut self, _ctx: &mut Ctx) -> bool {

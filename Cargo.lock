@@ -2339,6 +2339,7 @@ dependencies = [
  "directories",
  "image",
  "insta",
+ "libc",
  "ratatui",
  "ratatui-image",
  "robotou-core",

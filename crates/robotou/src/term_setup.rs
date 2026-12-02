@@ -58,6 +58,10 @@ fn setup() -> io::Result<Stdout> {
         EnableBracketedPaste,
         EnableMouseCapture
     )?;
+    // On the app's screen (a terminal that shows a query it does not know shows it where the
+    // first draw clears it), and before anything reads the keyboard, so the answers do not
+    // reach the event loop.
+    robotou_browser::probe_terminal();
     if matches!(supports_keyboard_enhancement(), Ok(true)) {
         execute!(out, PushKeyboardEnhancementFlags(FLAGS))?;
         ENHANCED.store(true, Ordering::SeqCst);
