@@ -1629,6 +1629,9 @@ fn build_registry() -> CommandRegistry {
             "Browser: pixel view (the page as Chromium draws it) / text view",
         )
         .slash("web pixels"),
+        CommandSpec::new("browser.zoom", "Browser: zoom the pixel view")
+            .slash("web scale")
+            .args("in | out | reset"),
         CommandSpec::new("browser.search", "Browser: search the web")
             .slash("web")
             .args("<query>"),

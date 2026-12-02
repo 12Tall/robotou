@@ -169,7 +169,7 @@ base_url = "http://localhost:11434/v1"
 search_url = "https://www.bing.com/search?q={}"  # the default
 engine = "auto"       # auto (Chromium when found) | chromium | text
 # chromium = "/usr/bin/chromium"   # instead of looking for one
-graphics = "auto"     # pixel view: auto | kitty | sixel | iterm2 | halfblocks
+graphics = "auto"     # pixel view: auto | kitty | sixel | iterm2 | octants | halfblocks
 
 [update]
 check = true          # look for a newer build once a day at start (release builds only)
@@ -645,6 +645,7 @@ pixels; this also works over SSH, where the environment does not say):
 | iTerm2 | iTerm2 images |
 | Windows Terminal, foot, Konsole, mlterm, contour | sixel |
 | Any other terminal that answers it has Kitty graphics or sixel | that |
+| GNOME Terminal and other VTE terminals from 0.80 (Debian 13, LMDE 7, Ubuntu 25.04…) | block octants: 2×4 dots a character, drawn by the terminal itself |
 | Anything else | coloured half blocks (`▀`), which work everywhere |
 
 GNOME Terminal and other VTE terminals (Linux Mint, Ubuntu, Debian) can show sixel images, but
@@ -653,9 +654,14 @@ it is off until turned on: Preferences → your profile → Compatibility → *E
 then open a new window. VTE does not tell programs that it has sixel, so also set
 `[browser] graphics = "sixel"`; this works over SSH too.
 
-When the guess is wrong for your terminal, set `[browser] graphics`. The status line names the
-method in use. Half blocks are two pixels a character, enough to see the page's layout but not
-to read its text: read it in the text view. Images are made on a thread of their own, and sent a
+When the guess is wrong for your terminal, set `[browser] graphics` (`octants` works in any
+terminal whose font has Unicode 16's block octants). The status line names the method in use.
+Octants are eight dots a character and half blocks two: enough to see the page's layout, but
+small text is only readable zoomed in, or in the text view (Alt+P).
+
+Alt+= and Alt+- zoom the page in the pixel view (as Ctrl+wheel does), Alt+0 goes back to 100%;
+`web scale in|out|reset` does the same from the command line. The page is laid out again at
+the zoom, so text gets bigger and stays sharp (narrow pages may switch to their phone layout). Images are made on a thread of their own, and sent a
 few times a second at most while the page moves, so keys never wait behind them.
 
 Without Chromium the browser does not execute JavaScript, and its cookies are in-memory only.

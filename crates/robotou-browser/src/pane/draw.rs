@@ -326,7 +326,7 @@ fn write_str(buf: &mut Buffer, x: u16, y: u16, end: u16, text: &str, style: Styl
 pub(super) fn status(p: &BrowserPane) -> Option<String> {
     if let (Some(view), None) = (p.pixels.as_ref(), p.address.as_ref()) {
         return Some(format!(
-            "pixel view ({}): clicks and keys go to the page · Alt+P text view",
+            "pixel view ({}): clicks and keys go to the page · Alt+= zoom · Alt+P text view",
             view.method()
         ));
     }

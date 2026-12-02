@@ -1,6 +1,6 @@
 //! The pixel view: the page as Chromium draws it, streamed into the pane as an image (Kitty,
-//! iTerm2 or sixel graphics where the terminal has them, coloured half blocks elsewhere), with
-//! clicks, the wheel and typing sent to the page.
+//! iTerm2 or sixel graphics where the terminal has them; block octants in VTE terminals without
+//! them; coloured half blocks elsewhere), with clicks, the wheel and typing sent to the page.
 
 use std::io::IsTerminal;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -22,11 +22,15 @@ use ratatui_image::protocol::kitty::Kitty;
 use ratatui_image::protocol::Protocol;
 use ratatui_image::{Image, Resize};
 
+use super::octants::Octants;
 use crate::chromium::{Frame, Page};
 use crate::term_probe::{probed, Probed};
 
 /// The narrowest page width, in pixels: narrower and sites switch to their phone layout.
 const MIN_WIDTH: u32 = 1024;
+
+/// The zoom steps, as in a desktop browser.
+const ZOOMS: [f64; 10] = [0.5, 0.67, 0.8, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0];
 
 /// How images are shown, from `[browser] graphics`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -37,6 +41,8 @@ pub enum Graphics {
     Kitty,
     Sixel,
     Iterm2,
+    /// Block octants, 2×4 dots a cell: see [`super::octants`].
+    Octants,
     Halfblocks,
 }
 
@@ -48,6 +54,7 @@ impl Graphics {
             "kitty" => Graphics::Kitty,
             "sixel" => Graphics::Sixel,
             "iterm2" => Graphics::Iterm2,
+            "octants" => Graphics::Octants,
             "halfblocks" => Graphics::Halfblocks,
             _ => return None,
         })
@@ -107,8 +114,69 @@ fn cell_pixels(probed: Probed, guess: bool) -> Option<(u16, u16)> {
     guess.then_some((8, 16))
 }
 
-/// How to show images here: `choice` from the settings, or worked out from the environment.
-/// Falls back to half blocks when the cell size in pixels is not known.
+/// Whether the terminal is VTE 0.80 or later (GNOME Terminal, Tilix, Terminator…), which draws
+/// block octants itself, whatever the font.
+fn vte_draws_octants(env: impl Fn(&str) -> Option<String>) -> bool {
+    env("VTE_VERSION")
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .is_some_and(|v| v >= 8000)
+}
+
+/// How a view draws frames: with an image protocol (or half blocks) through `Picker`, or as
+/// octants with cells of this many pixels.
+#[derive(Clone)]
+enum Method {
+    Picker(Picker),
+    Octants((u16, u16)),
+}
+
+impl Method {
+    fn name(&self) -> &'static str {
+        match self {
+            Method::Picker(picker) => protocol_name(picker.protocol_type()),
+            Method::Octants(_) => "octants",
+        }
+    }
+
+    /// A character cell in pixels.
+    fn cell(&self) -> (u16, u16) {
+        match self {
+            Method::Picker(picker) => {
+                let font = picker.font_size();
+                (font.width.max(1), font.height.max(1))
+            }
+            Method::Octants(cell) => *cell,
+        }
+    }
+
+    fn pace(&self) -> Duration {
+        match self {
+            Method::Picker(picker) => pace(picker.protocol_type()),
+            Method::Octants(_) => Duration::from_millis(100),
+        }
+    }
+}
+
+/// How to show images here: `choice` from the settings, or worked out from the environment:
+/// an image protocol, else octants in a VTE that draws them, else half blocks.
+fn method(choice: Graphics) -> Method {
+    let env = |name: &str| std::env::var(name).ok();
+    let octants = match choice {
+        Graphics::Octants => true,
+        Graphics::Auto => {
+            let probed = probed();
+            detect(env).is_none() && !probed.kitty && !probed.sixel && vte_draws_octants(env)
+        }
+        _ => false,
+    };
+    if octants {
+        return Method::Octants(cell_pixels(probed(), true).unwrap_or((10, 20)));
+    }
+    Method::Picker(picker(choice))
+}
+
+/// How to show images here with an image protocol: `choice` from the settings, or worked out
+/// from the environment. Falls back to half blocks when the cell size in pixels is not known.
 fn picker(choice: Graphics) -> Picker {
     let probed = probed();
     let protocol = match choice {
@@ -122,7 +190,7 @@ fn picker(choice: Graphics) -> Picker {
         Graphics::Kitty => Some(ProtocolType::Kitty),
         Graphics::Sixel => Some(ProtocolType::Sixel),
         Graphics::Iterm2 => Some(ProtocolType::Iterm2),
-        Graphics::Halfblocks => None,
+        Graphics::Halfblocks | Graphics::Octants => None,
     };
     let interactive = std::io::stdout().is_terminal();
     // A method named in the settings is used even when the cell size is not known: then with
@@ -154,26 +222,35 @@ fn protocol_name(protocol: ProtocolType) -> &'static str {
 /// The pixel view of a pane: the Chromium tab, and the image last made from its frames.
 pub(super) struct PixelView {
     page: Arc<Page>,
-    picker: Picker,
-    /// The pane area the frames are streamed for, and the page size in pixels for it.
+    method: Method,
+    /// The pane area the frames are streamed for, and the page size in CSS pixels for it.
     area: Rect,
     viewport: (u32, u32),
+    /// Index in [`ZOOMS`].
+    zoom: usize,
     /// Counts area changes, so an image made for an earlier size is not shown.
     generation: u64,
     /// The image on screen.
-    image: Option<Protocol>,
+    image: Option<Made>,
     encoder: Encoder,
+}
+
+/// A frame made ready to draw.
+enum Made {
+    Image(Protocol),
+    Cells(Octants),
 }
 
 impl PixelView {
     pub(super) fn new(page: Arc<Page>, graphics: Graphics) -> PixelView {
-        let picker = picker(graphics);
+        let method = method(graphics);
         PixelView {
-            encoder: Encoder::start(picker.clone()),
+            encoder: Encoder::start(method.clone()),
             page,
-            picker,
+            method,
             area: Rect::default(),
             viewport: (0, 0),
+            zoom: ZOOMS.iter().position(|z| *z == 1.0).unwrap_or(0),
             generation: 0,
             image: None,
         }
@@ -183,9 +260,33 @@ impl PixelView {
         &self.page
     }
 
-    /// How images are shown here, for the status line.
-    pub(super) fn method(&self) -> &'static str {
-        protocol_name(self.picker.protocol_type())
+    /// How images are shown here, and the zoom when it is not 100%, for the status line.
+    pub(super) fn method(&self) -> String {
+        match self.zoom_percent() {
+            100 => self.method.name().to_string(),
+            percent => format!("{} · {percent}%", self.method.name()),
+        }
+    }
+
+    fn zoom_percent(&self) -> u32 {
+        (ZOOMS[self.zoom] * 100.0).round() as u32
+    }
+
+    /// Zooms in (`step` > 0), out (< 0) or back to 100% (0); the page is laid out again at the
+    /// next draw. Returns what to tell the user.
+    pub(super) fn zoom(&mut self, step: i32) -> String {
+        let normal = ZOOMS.iter().position(|z| *z == 1.0).unwrap_or(0);
+        self.zoom = match step {
+            0 => normal,
+            _ => (self.zoom as i64 + i64::from(step.signum())).clamp(0, ZOOMS.len() as i64 - 1)
+                as usize,
+        };
+        // Streams again for the same area at the new zoom.
+        self.area = Rect::default();
+        format!(
+            "zoom {}% (Alt+= in, Alt+- out, Alt+0 100%)",
+            self.zoom_percent()
+        )
     }
 
     /// Whether a frame has been drawn yet.
@@ -216,16 +317,21 @@ impl PixelView {
             return;
         }
         if area != self.area {
-            let font = self.picker.font_size();
-            let width = u32::from(area.width) * u32::from(font.width.max(1));
-            let height = u32::from(area.height) * u32::from(font.height.max(1));
-            // Keep the pane's shape, at least desktop-wide.
+            let (cell_w, cell_h) = self.method.cell();
+            let width = u32::from(area.width) * u32::from(cell_w);
+            let height = u32::from(area.height) * u32::from(cell_h);
+            // Keep the pane's shape, at least desktop-wide at 100%.
             let scale = (f64::from(MIN_WIDTH) / f64::from(width)).max(1.0);
-            self.viewport = (
+            let device = (
                 (f64::from(width) * scale).round() as u32,
                 (f64::from(height) * scale).round() as u32,
             );
-            self.page.start_frames(self.viewport.0, self.viewport.1);
+            let zoom = ZOOMS[self.zoom];
+            self.viewport = (
+                ((f64::from(device.0) / zoom).round() as u32).max(1),
+                ((f64::from(device.1) / zoom).round() as u32).max(1),
+            );
+            self.page.start_frames(device.0, device.1, zoom);
             self.area = area;
             self.generation += 1;
             self.image = None;
@@ -235,7 +341,8 @@ impl PixelView {
             self.image = Some(made);
         }
         match &self.image {
-            Some(image) => Image::new(image).render(area, buf),
+            Some(Made::Image(image)) => Image::new(image).render(area, buf),
+            Some(Made::Cells(cells)) => cells.render(area, buf),
             None => {
                 let style = Style::default().fg(Color::DarkGray);
                 buf.set_string(area.x + 1, area.y, "loading the page in Chromium…", style);
@@ -317,17 +424,17 @@ struct Job {
 /// image before the next comes. Ends with the view.
 struct Encoder {
     jobs: Sender<Job>,
-    done: Arc<Mutex<Option<(u64, Protocol)>>>,
+    done: Arc<Mutex<Option<(u64, Made)>>>,
 }
 
 impl Encoder {
-    fn start(picker: Picker) -> Encoder {
+    fn start(method: Method) -> Encoder {
         let (jobs, inbox) = mpsc::channel();
         let done = Arc::new(Mutex::new(None));
         let out = Arc::clone(&done);
         let _ = thread::Builder::new()
             .name("robotou-pixels".into())
-            .spawn(move || encode_loop(&picker, &inbox, &out));
+            .spawn(move || encode_loop(&method, &inbox, &out));
         Encoder { jobs, done }
     }
 
@@ -340,26 +447,32 @@ impl Encoder {
     }
 
     /// The image made, when it was made for `generation`.
-    fn take(&self, generation: u64) -> Option<Protocol> {
+    fn take(&self, generation: u64) -> Option<Made> {
         let (made_for, image) = self.done.lock().ok()?.take()?;
         (made_for == generation).then_some(image)
     }
 }
 
-fn encode_loop(picker: &Picker, inbox: &Receiver<Job>, done: &Mutex<Option<(u64, Protocol)>>) {
+fn encode_loop(method: &Method, inbox: &Receiver<Job>, done: &Mutex<Option<(u64, Made)>>) {
     let kitty_id = next_kitty_id();
     while let Ok(mut job) = inbox.recv() {
         while let Ok(newer) = inbox.try_recv() {
             job = newer;
         }
         let started = Instant::now();
-        let Some(image) = encode(picker, kitty_id, &job) else {
+        let made = match method {
+            Method::Picker(picker) => encode(picker, kitty_id, &job).map(Made::Image),
+            Method::Octants(cell) => image::load_from_memory(&job.frame.data)
+                .ok()
+                .map(|image| Made::Cells(Octants::new(&image, job.size, *cell))),
+        };
+        let Some(image) = made else {
             continue;
         };
         if let Ok(mut slot) = done.lock() {
             *slot = Some((job.generation, image));
         }
-        thread::sleep(pace(picker.protocol_type()).saturating_sub(started.elapsed()));
+        thread::sleep(method.pace().saturating_sub(started.elapsed()));
     }
 }
 
@@ -478,8 +591,22 @@ mod tests {
     }
 
     #[test]
+    fn vte_from_0_80_draws_octants() {
+        let vte = |v: &str| {
+            let v = v.to_string();
+            vte_draws_octants(move |name| (name == "VTE_VERSION").then(|| v.clone()))
+        };
+        assert!(vte("8001"));
+        assert!(vte("8000"));
+        assert!(!vte("7802"), "older VTE: half blocks");
+        assert!(!vte("x"));
+        assert!(!vte_draws_octants(|_| None));
+    }
+
+    #[test]
     fn graphics_settings_parse() {
         assert_eq!(Graphics::parse("sixel"), Some(Graphics::Sixel));
+        assert_eq!(Graphics::parse("octants"), Some(Graphics::Octants));
         assert_eq!(Graphics::parse("auto"), Some(Graphics::Auto));
         assert_eq!(Graphics::parse("png"), None);
     }

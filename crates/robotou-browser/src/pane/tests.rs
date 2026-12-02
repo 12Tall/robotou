@@ -736,6 +736,24 @@ fn chromium_text_view_runs_scripts_and_the_pixel_view_takes_keys() {
         assert!(start.elapsed() < Duration::from_secs(10), "no frame drawn");
         thread::sleep(Duration::from_millis(50));
     }
+    // Alt+= zooms: the page is laid out again and frames come at the new zoom.
+    key(&mut pane, KeyCode::Char('='), KeyModifiers::ALT);
+    let method = pane.pixels.as_ref().unwrap().method();
+    assert!(method.ends_with("125%"), "{method}");
+    let start = Instant::now();
+    loop {
+        draw(&mut pane, 80, 24);
+        if pane.pixels.as_ref().is_some_and(|v| v.shown_any()) {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "no frame after zooming"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    key(&mut pane, KeyCode::Char('0'), KeyModifiers::ALT);
+    assert!(!pane.pixels.as_ref().unwrap().method().contains('%'));
     press(&mut pane, KeyCode::Tab);
     press(&mut pane, KeyCode::Enter);
     let start = Instant::now();

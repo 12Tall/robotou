@@ -22,9 +22,22 @@ pub(super) fn handle_key(p: &mut BrowserPane, key: KeyEvent, ctx: &mut Ctx) -> H
         }
         return Handled::Yes;
     }
-    // The pixel view gives the page every key it takes; the address bar still works.
+    // The pixel view gives the page every key it takes; the address bar still works. Alt+=,
+    // Alt+- and Alt+0 zoom.
     if p.address.is_none() {
-        if let Some(view) = p.pixels.as_ref() {
+        if let Some(view) = p.pixels.as_mut() {
+            if key.modifiers == KeyModifiers::ALT {
+                let step = match key.code {
+                    KeyCode::Char('=' | '+') => Some(1),
+                    KeyCode::Char('-') => Some(-1),
+                    KeyCode::Char('0') => Some(0),
+                    _ => None,
+                };
+                if let Some(step) = step {
+                    ctx.notify(view.zoom(step));
+                    return Handled::Yes;
+                }
+            }
             return if view.key(key) {
                 Handled::Yes
             } else {

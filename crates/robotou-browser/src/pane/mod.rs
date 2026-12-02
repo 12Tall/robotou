@@ -5,6 +5,7 @@
 mod draw;
 mod keys;
 mod mouse;
+mod octants;
 mod page;
 mod pixels;
 pub use pixels::Graphics;
@@ -104,7 +105,7 @@ impl Settings {
         if let Some(graphics) = file.browser.graphics {
             settings.graphics = pixels::Graphics::parse(&graphics).ok_or_else(|| {
                 format!(
-                    "[browser] graphics must be auto, kitty, sixel, iterm2 or halfblocks, \
+                    "[browser] graphics must be auto, kitty, sixel, iterm2, octants or halfblocks, \
                      not `{graphics}`"
                 )
             })?;
@@ -754,6 +755,17 @@ impl BrowserPane {
             "browser.pixels" => {
                 if let Some(message) = self.toggle_pixels() {
                     ctx.notify(message);
+                }
+            }
+            "browser.zoom" => {
+                let step = match args.first().map(String::as_str) {
+                    Some("in" | "+") => 1,
+                    Some("out" | "-") => -1,
+                    _ => 0,
+                };
+                match self.pixels.as_mut() {
+                    Some(view) => ctx.notify(view.zoom(step)),
+                    None => ctx.notify("zoom is for the pixel view: Alt+P"),
                 }
             }
             "browser.home" => {
