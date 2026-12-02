@@ -165,7 +165,9 @@ fn method(choice: Graphics) -> Method {
         Graphics::Octants => true,
         Graphics::Auto => {
             let probed = probed();
-            detect(env).is_none() && !probed.kitty && !probed.sixel && vte_draws_octants(env)
+            // A VTE draws octants: the one robotou runs in, or (inside tmux) the one around it.
+            let vte = vte_draws_octants(env) || probed.outer_vte.is_some_and(|v| v >= 8000);
+            detect(env).is_none() && !probed.kitty && !probed.sixel && vte
         }
         _ => false,
     };
