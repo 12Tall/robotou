@@ -6,7 +6,9 @@ use std::net::IpAddr;
 use url::Url;
 
 /// The default search engine: DuckDuckGo's HTML endpoint, which needs no key.
-pub const DEFAULT_SEARCH_URL: &str = "https://html.duckduckgo.com/html/?q={}";
+/// Bing, which answers text browsers with results. DuckDuckGo's HTML endpoint now answers them
+/// with a picture challenge; set `[browser] search_url` to use it, or any other engine, anyway.
+pub const DEFAULT_SEARCH_URL: &str = "https://www.bing.com/search?q={}";
 
 /// The meaning of an address bar line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -175,18 +177,18 @@ mod tests {
         assert_eq!(
             classify("rust", SEARCH),
             Ok(Target::Url(
-                Url::parse("https://html.duckduckgo.com/html/?q=rust").unwrap()
+                Url::parse("https://www.bing.com/search?q=rust").unwrap()
             ))
         );
         assert_eq!(
             classify("rust book", SEARCH),
             Ok(Target::Url(
-                Url::parse("https://html.duckduckgo.com/html/?q=rust+book").unwrap()
+                Url::parse("https://www.bing.com/search?q=rust+book").unwrap()
             ))
         );
         assert_eq!(
             search_url(SEARCH, "a&b=c/d").unwrap().as_str(),
-            "https://html.duckduckgo.com/html/?q=a%26b%3Dc%2Fd"
+            "https://www.bing.com/search?q=a%26b%3Dc%2Fd"
         );
         assert_eq!(
             search_url("http://127.0.0.1:1/s?x={}", "ok")
@@ -217,7 +219,7 @@ mod tests {
     fn search_form_follows_the_template() {
         assert_eq!(
             search_form(SEARCH),
-            ("https://html.duckduckgo.com/html/".into(), "q".into())
+            ("https://www.bing.com/search".into(), "q".into())
         );
         assert_eq!(
             search_form("https://e.test/find?term={}"),

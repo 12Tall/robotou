@@ -271,7 +271,12 @@ impl BrowserPane {
 
     /// Navigates the active tab to `req` as a new history entry. A fragment-only change of the
     /// loaded page jumps to the anchor instead of loading again.
-    fn navigate(&mut self, req: FetchRequest) {
+    fn navigate(&mut self, mut req: FetchRequest) {
+        if req.method == Method::Get {
+            if let Some(target) = crate::search::unwrap_redirect(&req.url) {
+                req = FetchRequest::get(target);
+            }
+        }
         let i = self.active;
         let post = req.method != Method::Get;
         if !post && self.jump_to_fragment(i, &req.url) {
@@ -488,6 +493,7 @@ impl BrowserPane {
 
     /// Opens `url` in a new tab. A background tab loads but does not take focus.
     fn open_tab(&mut self, url: Url, background: bool) {
+        let url = crate::search::unwrap_redirect(&url).unwrap_or(url);
         self.tabs.push(PageTab::new(url.clone()));
         let i = self.tabs.len() - 1;
         if !background {
