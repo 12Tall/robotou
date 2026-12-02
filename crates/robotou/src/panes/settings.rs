@@ -158,23 +158,23 @@ pub fn commands() -> Vec<CommandSpec> {
         (
             "settings.keymap",
             "Settings: edit keymap.toml",
-            "settings-keymap",
+            "settings keymap",
         ),
         (
             "settings.save",
             "Settings: validate and save (restart required)",
-            "settings-save",
+            "settings save",
         ),
         (
             "settings.reload",
             "Settings: reload from disk",
-            "settings-reload",
+            "settings reload",
         ),
-        ("settings.close", "Settings: close draft", "settings-close"),
+        ("settings.close", "Settings: close draft", "settings close"),
         (
             "settings.help",
             "Settings: help and defaults",
-            "settings-help",
+            "settings help",
         ),
     ]
     .into_iter()

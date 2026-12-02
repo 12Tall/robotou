@@ -13,7 +13,7 @@ Error opening database: file is not a database
                      │
                      │
                      │Results | F6: focus results
-                     │No results. /sql-tables lists tables; Ctrl+Enter runs the
+                     │No results. sql tables lists tables; Ctrl+Enter runs the
                      │statement at the cursor.
                      │
                      │

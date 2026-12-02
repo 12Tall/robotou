@@ -292,7 +292,7 @@ mod tests {
   <h2><a class="result__a" href="/l/?uddg=https%3A%2F%2Fen.wikipedia.org%2Fwiki%2FText_user_interface">Text user interface</a></h2>
 </div>
 </div>
-<a href="/settings">Settings</a>
+<a href="settings">Settings</a>
 </body></html>"#;
 
     fn base() -> Url {

@@ -1,6 +1,6 @@
 //! Language support in the app. The language manager's replies are routed from here: diagnostics
 //! go to the Problems store and to every editor, hover to the editor showing the file, and
-//! locations to a jump or the Usages list. Also the jump list and `/lsp`.
+//! locations to a jump or the Usages list. Also the jump list and `lsp`.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -321,7 +321,7 @@ impl App {
         id
     }
 
-    /// `/problems`: shows the Problems pane, opening it when it is not there.
+    /// `problems`: shows the Problems pane, opening it when it is not there.
     pub(crate) fn open_problems(&mut self) {
         let id = match self.find_center_pane(&PaneKind::Problems) {
             Some(id) => id,
@@ -387,7 +387,7 @@ impl App {
             .find_map(|pane| pane.open_text_line(path, line))
     }
 
-    /// `/lsp`: a read-only list of the language servers, or `/lsp restart` for the file in the
+    /// `lsp`: a read-only list of the language servers, or `lsp restart` for the file in the
     /// focused editor.
     pub(crate) fn lsp_command(&mut self, args: &[String]) -> anyhow::Result<()> {
         if args.first().map(String::as_str) == Some("restart") {

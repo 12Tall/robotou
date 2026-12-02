@@ -1,10 +1,11 @@
-//! The modal input layers on top of normal editing: the Esc menu, the command line with
+//! The modal input layers on top of normal editing: the shortcut menu, the command line with
 //! completion and history, the fuzzy command palette and the go-to-file popup.
 
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use robotou_core::cmdline::parse_cmdline;
+use robotou_core::command::Resolved;
 use robotou_core::{CommandSpec, MenuItem};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
@@ -66,6 +67,7 @@ impl Mode {
                 return vec![
                     ("Enter", "run"),
                     ("Tab", "complete"),
+                    ("/", "shortcuts"),
                     ("↑↓", "history"),
                     ("Esc", "cancel"),
                 ]
@@ -100,7 +102,7 @@ pub struct HostPickerState {
     /// Highlighted row among the matches.
     pub selected: usize,
     pub hosts: Vec<HostChoice>,
-    /// Whether choosing a host opens it as the workspace (`/remote open`) or only connects.
+    /// Whether choosing a host opens it as the workspace (`remote open`) or only connects.
     pub open_workspace: bool,
 }
 
@@ -207,7 +209,7 @@ pub fn goto_matches(files: &[PathBuf], query: &str) -> Vec<usize> {
 /// Text and cursor of the command line, plus completion and history browsing state.
 #[derive(Debug, Clone, Default)]
 pub struct CmdLineState {
-    /// Text after the leading slash, one entry per character. It may hold newlines.
+    /// The typed text, one entry per character. It may hold newlines.
     pub text: Vec<char>,
     /// Cursor as a character index into `text`.
     pub cursor: usize,
@@ -220,13 +222,12 @@ pub struct CmdLineState {
     /// Text typed before browsing the history, restored on Down past the newest entry.
     pub draft: Vec<char>,
     /// Plain text for the focused pane instead of a command: its prompt and the command that
-    /// gets the text ([`robotou_core::Pane::bar_input`]). Backspace at the start enters it, `/`
-    /// at the start leaves it.
+    /// gets the text ([`robotou_core::Pane::bar_input`]). Tab on an empty line switches.
     pub plain: Option<(&'static str, &'static str)>,
 }
 
 impl CmdLineState {
-    /// The current line as a string, without the leading slash.
+    /// The current line as a string.
     pub fn text(&self) -> String {
         self.text.iter().collect()
     }
@@ -277,7 +278,7 @@ pub struct PaletteState {
     pub selected: usize,
 }
 
-/// The global entries of the Esc menu as `(keys, label)`. The keys are handled in
+/// The global entries of the shortcut menu as `(keys, label)`. The keys are handled in
 /// [`App::menu_action`].
 pub const MENU_GLOBAL: &[(&str, &str)] = &[
     ("/", "command line"),
@@ -301,7 +302,7 @@ fn has_ctrl_or_alt(key: &KeyEvent) -> bool {
 }
 
 impl App {
-    /// Entries of the focused pane's context group in the Esc menu.
+    /// Entries of the focused pane's context group in the shortcut menu.
     pub fn menu_context(&self) -> Vec<MenuItem> {
         self.panes
             .get(&self.focused_id())
@@ -414,23 +415,67 @@ impl App {
             .collect()
     }
 
-    /// Slash names that start with what is typed: the active tab's first, each group sorted.
+    /// Names that complete what is typed, in groups, each sorted: the focused pane's actions
+    /// (without its name), the one-word commands, then every other full name. After a pane's
+    /// name and a space, that pane's actions.
     fn completion_candidates(&self, text: &str) -> Vec<String> {
-        let prefix = text.trim_start_matches('/');
-        if prefix.contains(char::is_whitespace) {
+        let typed = text.trim_start();
+        let words: Vec<&str> = typed.split_whitespace().collect();
+        let complete_second = words.len() == 1 && typed.ends_with(char::is_whitespace)
+            || words.len() == 2 && !typed.ends_with(char::is_whitespace);
+        if words.len() > 2 || (!words.is_empty() && !complete_second && words.len() != 1) {
             return Vec::new();
         }
-        let tab = self.tab_commands();
-        let mut names: Vec<(bool, String)> = self
+        let names: Vec<&str> = self
             .registry
             .list()
             .iter()
-            .filter_map(|spec| Some((!tab.contains(&spec.id.0), spec.slash.clone()?)))
-            .filter(|(_, name)| name.starts_with(prefix))
+            .filter_map(|spec| spec.slash.as_deref())
             .collect();
-        names.sort();
-        names.dedup_by(|a, b| a.1 == b.1);
-        names.into_iter().map(|(_, name)| name).collect()
+        if complete_second {
+            let prefix = format!("{} {}", words[0], words.get(1).copied().unwrap_or(""));
+            let mut out: Vec<String> = names
+                .iter()
+                .filter(|name| name.starts_with(&prefix))
+                .map(|name| name.to_string())
+                .collect();
+            out.sort();
+            out.dedup();
+            return out;
+        }
+        let prefix = words.first().copied().unwrap_or("");
+        let scope = self.focused_kind().scope();
+        let mut groups: [Vec<String>; 3] = Default::default();
+        for name in names {
+            match name.split_once(' ') {
+                Some((owner, action)) if Some(owner) == scope => {
+                    if action.starts_with(prefix) {
+                        groups[0].push(action.to_string());
+                    }
+                }
+                Some(_) => {
+                    if name.starts_with(prefix) {
+                        groups[2].push(name.to_string());
+                    }
+                }
+                None => {
+                    if name.starts_with(prefix) {
+                        groups[1].push(name.to_string());
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for mut group in groups {
+            group.sort();
+            group.dedup();
+            for name in group {
+                if !out.contains(&name) {
+                    out.push(name);
+                }
+            }
+        }
+        out
     }
 
     /// Keys in the command line: editing, Tab completion, history and Enter to run.
@@ -463,11 +508,19 @@ impl App {
                 }
                 return;
             }
-            // Backspace at the start drops the `/`: plain text for the pane, if it takes it.
-            KeyCode::Backspace if st.cursor == 0 && st.plain.is_none() => {
-                st.plain = self.bar_input();
+            // `/` on an empty command line opens the shortcut menu.
+            KeyCode::Char('/') if st.text.is_empty() && st.plain.is_none() => {
+                self.mode = Mode::Menu;
+                return;
             }
-            KeyCode::Char('/') if st.cursor == 0 && st.plain.is_some() => st.plain = None,
+            // Tab on an empty line switches between commands and the pane's plain text (SQL
+            // for the SQL pane, a prompt for the agent).
+            KeyCode::Tab if st.text.is_empty() => {
+                st.plain = match st.plain {
+                    Some(_) => None,
+                    None => self.bar_input(),
+                };
+            }
             KeyCode::Tab => {
                 keep_completions = true;
                 if st.completions.is_empty() {
@@ -555,35 +608,34 @@ impl App {
             return;
         }
         self.remember(line);
-        let Some((name, mut args)) = parse_cmdline(line) else {
+        let Some((name, args)) = parse_cmdline(line) else {
             return;
         };
-        // A command with a two-word name, such as `/agent log`, is looked up with its first argument.
-        if let Some(first) = args.first().cloned() {
-            let two_words = format!("{name} {first}");
-            if let Some(spec) = self.registry.find_slash(&two_words).map(|s| s.id.0.clone()) {
-                args.remove(0);
-                self.run_command(&spec, args);
+        let words: Vec<String> = std::iter::once(name.clone()).chain(args).collect();
+        let scope = self.focused_kind().scope();
+        let found = match self.registry.resolve(&words, scope) {
+            Resolved::Found { spec, words: used } => (spec.id.0.clone(), spec.raw, used),
+            Resolved::Ambiguous(names) => {
+                self.notify(format!("{name}: say which — {}", names.join(", ")));
                 return;
             }
-        }
-        match self
-            .registry
-            .find_slash(&name)
-            .map(|s| (s.id.0.clone(), s.raw))
-        {
-            Some((id, true)) => {
-                let rest = robotou_core::cmdline::rest_of_line(line);
-                let args = if rest.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![rest.to_string()]
-                };
-                self.run_command(&id, args)
+            Resolved::Unknown => {
+                self.notify(format!("unknown command: {name}"));
+                return;
             }
-            Some((id, false)) => self.run_command(&id, args),
-            None => self.notify(format!("unknown command: /{name}")),
-        }
+        };
+        let (id, raw, used) = found;
+        let args = if raw {
+            let rest = robotou_core::cmdline::rest_after(line, used);
+            if rest.is_empty() {
+                Vec::new()
+            } else {
+                vec![rest.to_string()]
+            }
+        } else {
+            words[used..].to_vec()
+        };
+        self.run_command(&id, args)
     }
 
     /// The palette list for a query: fuzzy matches, best first.

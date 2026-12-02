@@ -36,7 +36,7 @@ const AGENT_ROWS: usize = 50;
 const AGENT_MAX_ROWS: usize = 500;
 /// Rows of the last result `@sql` attaches.
 const SNAPSHOT_ROWS: usize = 50;
-/// The table `/sql-copy sql` writes INSERTs for when none is named.
+/// The table `sql copy sql` writes INSERTs for when none is named.
 const INSERT_TABLE: &str = "query_result";
 
 /// A `sql_query` call of the agent, answered when its result comes back.
@@ -51,9 +51,9 @@ enum ResultKind {
     Query,
     Tables,
     Columns,
-    /// `/sql-history`: Enter puts the statement into the draft.
+    /// `sql history`: Enter puts the statement into the draft.
     History,
-    /// `/sql-structure` of this table: Enter on a foreign key opens the other table's.
+    /// `sql structure` of this table: Enter on a foreign key opens the other table's.
     Structure(String),
     /// A page of the data view (`data`).
     Data,
@@ -78,7 +78,7 @@ struct CellEdit {
     text: String,
 }
 
-/// `/sql-save` running: the statements still to send, each with whether it must change
+/// `sql save` running: the statements still to send, each with whether it must change
 /// exactly one row; the number of the one on the worker (0 is the savepoint); the first
 /// failure, after which only the rollback to the savepoint is left.
 struct Save {
@@ -115,7 +115,7 @@ struct Conn {
 }
 
 impl Conn {
-    /// The saved name, else the file name, for the header, the tree and `/sql-use`.
+    /// The saved name, else the file name, for the header, the tree and `sql use`.
     fn name(&self) -> String {
         if let Some(label) = &self.label {
             return label.clone();
@@ -158,7 +158,7 @@ pub struct SqlPane {
     batch_total: usize,
     /// Where statements the user runs are kept (`None` keeps none: tests, no data folder).
     history_file: Option<PathBuf>,
-    /// The full statements of a shown `/sql-history`, by row.
+    /// The full statements of a shown `sql history`, by row.
     history_rows: Vec<String>,
     /// The statement on the worker: for whom, its text, when it was sent. Logged when it ends.
     running: Option<(log::Source, String, Instant)>,
@@ -170,9 +170,9 @@ pub struct SqlPane {
     /// This session's statements, oldest first; `log_open` shows the last [`log::LOG_LINES`].
     log: VecDeque<log::Entry>,
     log_open: bool,
-    /// The data view: kept while other results show, so `/sql-filter` and paging resume it.
+    /// The data view: kept while other results show, so `sql filter` and paging resume it.
     data: Option<DataView>,
-    /// `/sql-begin`, `/sql-commit` or `/sql-rollback` is on the worker: its result does not
+    /// `sql begin`, `sql commit` or `sql rollback` is on the worker: its result does not
     /// replace the shown one.
     tx_command: Option<TxCommand>,
     /// The data view's unsaved edits, once its table's key is known; else why it cannot be
@@ -180,7 +180,7 @@ pub struct SqlPane {
     edits: Option<Edits>,
     not_editable: Option<String>,
     cell_edit: Option<CellEdit>,
-    /// `/sql-save` showing the statements it would run, waiting for Enter.
+    /// `sql save` showing the statements it would run, waiting for Enter.
     confirm_save: Option<Vec<String>>,
     save: Option<Save>,
     /// Said before the data view's next status line ("Saved 3 changes"), once.
@@ -197,7 +197,7 @@ pub struct SqlPane {
     saved_error: Option<String>,
     /// The connection form, while it is open.
     wizard: Option<wizard::Wizard>,
-    /// Where `/sql-demo` makes its database (`None`: no data folder), and the answer of the
+    /// Where `sql demo` makes its database (`None`: no data folder), and the answer of the
     /// thread making it.
     demo_file: Option<PathBuf>,
     demo: Option<std::sync::mpsc::Receiver<std::result::Result<bool, String>>>,
@@ -259,9 +259,9 @@ impl SqlPane {
         let mut pane = Self {
             editor,
             message: if restored {
-                "Restored draft; disconnected. /sql-connect to open read-only."
+                "Restored draft; disconnected. sql connect to open read-only."
             } else {
-                "Use /sql-connect <path> or /sql-create <new-path>."
+                "Use sql connect <path> or sql create <new-path>."
             }
             .into(),
             conns,
@@ -365,7 +365,7 @@ impl SqlPane {
         Ok(())
     }
 
-    /// `/sql-new-connection`, `+ new connection`: the empty form.
+    /// `sql new`, `+ new connection`: the empty form.
     fn new_connection(&mut self) -> Result<()> {
         if self.busy() || self.confirm_write {
             bail!("wait for the operation to finish first");
@@ -374,7 +374,7 @@ impl SqlPane {
         Ok(())
     }
 
-    /// `/sql-edit-connection`: the form for the active database (its saved entry, if any).
+    /// `sql edit`: the form for the active database (its saved entry, if any).
     fn edit_connection(&mut self) -> Result<()> {
         let conn = &self.conns[self.active];
         let path = conn.path.clone().context("open a database first")?;
@@ -441,7 +441,7 @@ impl SqlPane {
         Ok(())
     }
 
-    /// `/sql-forget-connection [name]`: removes a saved entry (the active database's when no
+    /// `sql forget [name]`: removes a saved entry (the active database's when no
     /// name is given). The database itself is not touched.
     fn forget_connection(&mut self, name: &str) -> Result<()> {
         let key = if name.is_empty() {
@@ -462,7 +462,7 @@ impl SqlPane {
         Ok(())
     }
 
-    /// `/sql-demo`: makes the demo database in the data folder (once; it is reused after) on
+    /// `sql demo`: makes the demo database in the data folder (once; it is reused after) on
     /// another thread, then opens it.
     fn demo(&mut self) -> Result<()> {
         if self.demo.is_some() {
@@ -508,7 +508,7 @@ impl SqlPane {
         true
     }
 
-    /// `/sql-begin`, `/sql-commit`, `/sql-rollback`. Logged, not kept in history, and the
+    /// `sql begin`, `sql commit`, `sql rollback`. Logged, not kept in history, and the
     /// shown result stays.
     fn transaction(&mut self, command: TxCommand) -> Result<()> {
         if self.busy() || self.confirm_write {
@@ -522,7 +522,7 @@ impl SqlPane {
                 bail!("a transaction is already open")
             }
             TxCommand::Begin if self.conns[self.active].mode == OpenMode::ReadOnly => {
-                bail!("the database is read-only; /sql-writable allows writes")
+                bail!("the database is read-only; sql writable allows writes")
             }
             TxCommand::Commit | TxCommand::Rollback if !self.conns[self.active].tx_open => {
                 bail!("no transaction is open")
@@ -545,7 +545,7 @@ impl SqlPane {
     fn check_no_transaction(&self) -> Result<()> {
         if self.conns[self.active].tx_open {
             bail!(
-                "a transaction is open ({}); /sql-commit or /sql-rollback first",
+                "a transaction is open ({}); sql commit or sql rollback first",
                 changes(self.conns[self.active].tx_changes)
             );
         }
@@ -569,11 +569,11 @@ impl SqlPane {
         self.conns[self.active].tx_open = open;
     }
 
-    /// `/sql-data <table>`: asks how the table's rows are found again (for editing), then
+    /// `sql go <table>`: asks how the table's rows are found again (for editing), then
     /// shows its first page.
     fn open_data(&mut self, table: &str) -> Result<()> {
         if table.is_empty() {
-            bail!("usage: /sql-data <table>");
+            bail!("usage: sql go <table>");
         }
         if self.confirm_write {
             bail!("confirm or reject writable mode first");
@@ -625,7 +625,7 @@ impl SqlPane {
     fn check_no_edits(&self) -> Result<()> {
         match &self.edits {
             Some(edits) if !edits.is_empty() => bail!(
-                "{} unsaved edits to {}; /sql-save or /sql-discard first",
+                "{} unsaved edits to {}; sql save or sql discard first",
                 edits.count(),
                 edits.table
             ),
@@ -636,7 +636,7 @@ impl SqlPane {
     /// Whether the data view's rows can be edited now, and why not.
     fn check_editable(&self) -> Result<()> {
         if self.result_kind != ResultKind::Data {
-            bail!("edit a table in the data view: v on a /sql-tables row, or /sql-data <table>");
+            bail!("edit a table in the data view: v on a sql tables row, or sql go <table>");
         }
         if let Some(why) = &self.not_editable {
             bail!("this table cannot be edited: {why}");
@@ -645,7 +645,7 @@ impl SqlPane {
             bail!("wait for the operation to finish first");
         }
         if self.conns[self.active].mode == OpenMode::ReadOnly {
-            bail!("editing needs writable mode: /sql-writable");
+            bail!("editing needs writable mode: sql writable");
         }
         self.edits.as_ref().context("open the table again")?;
         Ok(())
@@ -694,7 +694,7 @@ impl SqlPane {
             text: start.clone(),
             start,
         });
-        self.message = "Editing: Enter keeps the value, Esc drops it; /sql-null sets NULL.".into();
+        self.message = "Editing: Enter keeps the value, Esc drops it; sql null sets NULL.".into();
         Ok(())
     }
 
@@ -715,7 +715,7 @@ impl SqlPane {
         self.data_message();
     }
 
-    /// `/sql-null`: the selected cell's pending value becomes NULL.
+    /// `sql null`: the selected cell's pending value becomes NULL.
     fn set_null(&mut self) -> Result<()> {
         let (row, column, original) = self.edit_target()?;
         let edits = self.edits.as_mut().expect("edit_target checked");
@@ -765,7 +765,7 @@ impl SqlPane {
         rows + new
     }
 
-    /// `/sql-save`: shows the statements; Enter runs them.
+    /// `sql save`: shows the statements; Enter runs them.
     fn preview_save(&mut self) -> Result<()> {
         let edits = self
             .edits
@@ -776,7 +776,7 @@ impl SqlPane {
             bail!("wait for the operation to finish first");
         }
         if self.conns[self.active].mode == OpenMode::ReadOnly {
-            bail!("saving needs writable mode: /sql-writable");
+            bail!("saving needs writable mode: sql writable");
         }
         self.confirm_save = Some(edits.statements());
         Ok(())
@@ -886,7 +886,7 @@ impl SqlPane {
             save.changes,
             if save.changes == 1 { "" } else { "s" },
             if self.conns[self.active].tx_open {
-                " in the open transaction; /sql-commit writes them"
+                " in the open transaction; sql commit writes them"
             } else {
                 ""
             }
@@ -921,7 +921,7 @@ impl SqlPane {
                 message.push_str(" · Enter: edit cell · +: new row · Del: delete row");
                 if !edits.is_empty() {
                     message.push_str(&format!(
-                        " · {} unsaved: /sql-save (Esc p) or /sql-discard",
+                        " · {} unsaved: sql save (Esc p) or sql discard",
                         edits.count()
                     ));
                 }
@@ -965,21 +965,21 @@ impl SqlPane {
         let mut view = self
             .data
             .clone()
-            .context("open a table with /sql-data <table> first")?;
+            .context("open a table with sql go <table> first")?;
         if !change(&mut view) {
             return Ok(());
         }
         self.load_page(view, false)
     }
 
-    /// `/sql-sort [column [asc|desc]]`; no arguments clears the sort.
+    /// `sql sort [column [asc|desc]]`; no arguments clears the sort.
     fn sort_command(&mut self, args: &[String]) -> Result<()> {
         let sort = match args {
             [] => None,
             [column] => Some((column.clone(), true)),
             [column, dir] if dir.eq_ignore_ascii_case("asc") => Some((column.clone(), true)),
             [column, dir] if dir.eq_ignore_ascii_case("desc") => Some((column.clone(), false)),
-            _ => bail!("usage: /sql-sort [column [asc|desc]]"),
+            _ => bail!("usage: sql sort [column [asc|desc]]"),
         };
         self.change_view(|view| {
             view.set_sort(sort);
@@ -1015,7 +1015,7 @@ impl SqlPane {
         }
     }
 
-    /// `/sql-history [filter]`: this database's statements, newest first, as the result.
+    /// `sql history [filter]`: this database's statements, newest first, as the result.
     fn show_history(&mut self, filter: &str) -> Result<()> {
         if self.busy() || self.confirm_write {
             bail!("wait for the operation to finish first");
@@ -1177,10 +1177,10 @@ impl SqlPane {
         export::export(result, format, table)
     }
 
-    /// `/sql-copy <format> [table]`: the last result on the clipboard. The draft's clipboard
+    /// `sql copy <format> [table]`: the last result on the clipboard. The draft's clipboard
     /// keeps it too, so Ctrl+V in the draft works without a system clipboard.
     fn copy(&mut self, args: &[String]) -> Result<()> {
-        let usage = "usage: /sql-copy <csv|json|md|sql> [table]";
+        let usage = "usage: sql copy <csv|json|md|sql> [table]";
         let format = args.first().and_then(|a| Format::parse(a)).context(usage)?;
         if args.len() > 1 && format != Format::Inserts {
             bail!("{usage}; a table is named only for sql");
@@ -1203,10 +1203,10 @@ impl SqlPane {
         Ok(())
     }
 
-    /// `/sql-export <format> <path>`: the last result written to a new file. INSERTs name the
+    /// `sql export <format> <path>`: the last result written to a new file. INSERTs name the
     /// table after the file (`users.sql` gives `users`).
     fn export_file(&mut self, args: &[String]) -> Result<()> {
-        let usage = "usage: /sql-export <csv|json|md|sql> <new-path>";
+        let usage = "usage: sql export <csv|json|md|sql> <new-path>";
         let format = args.first().and_then(|a| Format::parse(a)).context(usage)?;
         let path = args.get(1..).map(|a| a.join(" ")).unwrap_or_default();
         if path.is_empty() {
@@ -1253,7 +1253,7 @@ impl SqlPane {
             .map_or(AGENT_ROWS, |n| (n as usize).clamp(1, AGENT_MAX_ROWS));
         let sql = request["sql"].as_str().unwrap_or_default().to_string();
         let refusal = if !self.conns[self.active].connected {
-            Some("no database is open in the sql tab; the user opens one with /sql-connect <path>")
+            Some("no database is open in the sql tab; the user opens one with sql connect <path>")
         } else if self.busy() || self.confirm_write {
             Some("the sql tab is busy with the user's query; try again when it finishes")
         } else {
@@ -1339,7 +1339,7 @@ impl SqlPane {
         Ok(())
     }
 
-    /// `/sql-connect <path>`, `/sql-create <path>`: the database gets its own connection, read
+    /// `sql connect <path>`, `sql create <path>`: the database gets its own connection, read
     /// only. One already in the list is switched to (and reopened when it is closed); the active
     /// one is reopened (dropping writable mode); a new one is added beside the others, which
     /// stay open.
@@ -1399,7 +1399,7 @@ impl SqlPane {
         }
     }
 
-    /// Alt+B, `/sql-tree`: shows the tree with the focus, or hides it.
+    /// Alt+B, `sql tree`: shows the tree with the focus, or hides it.
     fn toggle_tree(&mut self) {
         self.tree.open = !self.tree.open;
         self.tree.focus = self.tree.open;
@@ -1439,7 +1439,7 @@ impl SqlPane {
             i + 1,
             self.conns.len(),
             if conn.worker.is_none() {
-                "; closed: /sql-connect opens it"
+                "; closed: sql connect opens it"
             } else if conn.tx_open {
                 "; a transaction is open"
             } else {
@@ -1449,7 +1449,7 @@ impl SqlPane {
         Ok(())
     }
 
-    /// `/sql-use [number|name]`: switches connection (opening it when it is closed); without
+    /// `sql use [number|name]`: switches connection (opening it when it is closed); without
     /// an argument, lists them.
     fn use_command(&mut self, which: &str) -> Result<()> {
         if which.is_empty() {
@@ -1467,7 +1467,7 @@ impl SqlPane {
                     )
                 })
                 .collect();
-            self.message = format!("Connections: {}. /sql-use <number|name>", list.join(", "));
+            self.message = format!("Connections: {}. sql use <number|name>", list.join(", "));
             return Ok(());
         }
         let i = which
@@ -1481,7 +1481,7 @@ impl SqlPane {
                         || c.path.as_deref() == Some(std::path::Path::new(which))
                 })
             })
-            .with_context(|| format!("no connection {which}; /sql-use lists them"))?;
+            .with_context(|| format!("no connection {which}; sql use lists them"))?;
         self.switch(i)?;
         match self.conns[i].path.clone() {
             Some(path) if self.conns[i].worker.is_none() => {
@@ -1533,7 +1533,7 @@ impl SqlPane {
         self.conns[self.active].mode = OpenMode::ReadOnly;
         self.confirm_write = false;
         self.result = None;
-        self.message = "Disconnected; draft preserved. /sql-connect to reconnect read-only.".into();
+        self.message = "Disconnected; draft preserved. sql connect to reconnect read-only.".into();
     }
 
     fn execute_sql(&mut self, sql: String, kind: ResultKind) -> Result<()> {
@@ -1584,7 +1584,7 @@ impl SqlPane {
             .unwrap_or_default()
     }
 
-    /// `/sql-tables`, which also reads the schema for autocomplete again (another connection
+    /// `sql tables`, which also reads the schema for autocomplete again (another connection
     /// may have changed it).
     fn tables(&mut self) -> Result<()> {
         self.execute_sql("SELECT name, type FROM sqlite_schema WHERE type IN ('table','view') AND name NOT GLOB 'sqlite_*' ORDER BY name".into(), ResultKind::Tables)
@@ -1592,7 +1592,7 @@ impl SqlPane {
 
     fn columns(&mut self, name: &str) -> Result<()> {
         if name.is_empty() {
-            bail!("usage: /sql-columns <table>");
+            bail!("usage: sql columns <table>");
         }
         self.execute_sql(
             format!(
@@ -1603,10 +1603,10 @@ impl SqlPane {
         )
     }
 
-    /// `/sql-structure <table>`: columns, indexes, keys both ways, triggers, checks, CREATE.
+    /// `sql structure <table>`: columns, indexes, keys both ways, triggers, checks, CREATE.
     fn structure(&mut self, name: &str) -> Result<()> {
         if name.is_empty() {
-            bail!("usage: /sql-structure <table>");
+            bail!("usage: sql structure <table>");
         }
         self.execute_sql(
             robotou_sql::structure::query(name),
@@ -1658,10 +1658,10 @@ impl SqlPane {
                     self.conns[self.active]
                         .path
                         .clone()
-                        .context("usage: /sql-connect <path>")?
+                        .context("usage: sql connect <path>")?
                 } else {
                     if args.is_empty() {
-                        bail!("usage: /sql-create <new-path>");
+                        bail!("usage: sql create <new-path>");
                     }
                     PathBuf::from(args.join(" "))
                 };
@@ -1711,7 +1711,7 @@ impl SqlPane {
                     bail!("connect a database first");
                 }
                 if self.conns[self.active].locked {
-                    bail!("saved as read only in connections.toml (/sql-edit-connection)");
+                    bail!("saved as read only in connections.toml (sql edit)");
                 }
                 self.check_no_transaction()?;
                 self.confirm_write = true;
@@ -1781,137 +1781,137 @@ pub fn commands() -> Vec<CommandSpec> {
         (
             "sql.connect",
             "SQL: connect existing file (read-only)",
-            "sql-connect",
+            "sql connect",
         ),
-        ("sql.create", "SQL: create new database", "sql-create"),
+        ("sql.create", "SQL: create new database", "sql create"),
         (
             "sql.disconnect",
             "SQL: close the active database / cancel",
-            "sql-disconnect",
+            "sql close",
         ),
         (
             "sql.new_connection",
             "SQL: add a database (a form: name, file, read only, colour)",
-            "sql-new-connection",
+            "sql new",
         ),
         (
             "sql.edit_connection",
             "SQL: edit the active database's saved connection",
-            "sql-edit-connection",
+            "sql edit",
         ),
         (
             "sql.forget_connection",
             "SQL: remove a saved connection (the file stays)",
-            "sql-forget-connection",
+            "sql forget",
         ),
         (
             "sql.demo",
             "SQL: open the demo database (made on first use)",
-            "sql-demo",
+            "sql demo",
         ),
         (
             "sql.tree",
             "SQL: show or hide the tree of databases and tables",
-            "sql-tree",
+            "sql tree",
         ),
         (
             "sql.use",
             "SQL: switch database (number or name; none lists them)",
-            "sql-use",
+            "sql use",
         ),
         (
             "sql.writable",
             "SQL: enable writes (confirmation required)",
-            "sql-writable",
+            "sql writable",
         ),
-        ("sql.readonly", "SQL: reconnect read-only", "sql-readonly"),
+        ("sql.readonly", "SQL: reconnect read-only", "sql readonly"),
         (
             "sql.execute",
             "SQL: run selection or statement at cursor",
-            "sql-run",
+            "sql run",
         ),
         (
             "sql.run_all",
             "SQL: run every statement in turn",
-            "sql-run-all",
+            "sql run-all",
         ),
-        ("sql.cancel", "SQL: cancel operation", "sql-cancel"),
+        ("sql.cancel", "SQL: cancel operation", "sql cancel"),
         (
             "sql.begin",
             "SQL: begin a transaction (writes wait for commit)",
-            "sql-begin",
+            "sql begin",
         ),
         (
             "sql.commit",
             "SQL: commit the open transaction",
-            "sql-commit",
+            "sql commit",
         ),
         (
             "sql.rollback",
             "SQL: roll back the open transaction",
-            "sql-rollback",
+            "sql rollback",
         ),
-        ("sql.tables", "SQL: refresh tables and views", "sql-tables"),
-        ("sql.columns", "SQL: inspect table columns", "sql-columns"),
+        ("sql.tables", "SQL: refresh tables and views", "sql tables"),
+        ("sql.columns", "SQL: inspect table columns", "sql columns"),
         (
             "sql.structure",
             "SQL: table structure (columns, keys, indexes, CREATE)",
-            "sql-structure",
+            "sql structure",
         ),
         (
             "sql.data",
             "SQL: browse and edit a table page by page",
-            "sql-data",
+            "sql go",
         ),
         (
             "sql.null",
             "SQL: set the data view's selected cell to NULL",
-            "sql-null",
+            "sql null",
         ),
         (
             "sql.save",
             "SQL: save the data view's edits (shows the statements first)",
-            "sql-save",
+            "sql save",
         ),
         (
             "sql.discard",
             "SQL: discard the data view's unsaved edits",
-            "sql-discard",
+            "sql discard",
         ),
         (
             "sql.filter",
             "SQL: filter the data view (WHERE expression; empty clears)",
-            "sql-filter",
+            "sql filter",
         ),
         (
             "sql.sort",
             "SQL: sort the data view by a column",
-            "sql-sort",
+            "sql sort",
         ),
         (
             "sql.copy",
             "SQL: copy result as CSV, JSON, Markdown or INSERTs",
-            "sql-copy",
+            "sql copy",
         ),
         (
             "sql.export",
             "SQL: write result to a new file",
-            "sql-export",
+            "sql export",
         ),
         (
             "sql.history",
             "SQL: statements run on this database",
-            "sql-history",
+            "sql history",
         ),
         (
             "sql.log",
             "SQL: show or hide the log of statements run",
-            "sql-log",
+            "sql log",
         ),
         (
             "sql.focus",
             "SQL: switch query / results focus",
-            "sql-focus",
+            "sql focus",
         ),
     ]
     .into_iter()
@@ -2039,9 +2039,9 @@ impl Pane for SqlPane {
             return true;
         }
         let prompt = match id {
-            "sql.prompt_connect" => Some("/sql-connect "),
-            "sql.prompt_copy" => Some("/sql-copy "),
-            "sql.prompt_export" => Some("/sql-export "),
+            "sql.prompt_connect" => Some("sql connect "),
+            "sql.prompt_copy" => Some("sql copy "),
+            "sql.prompt_export" => Some("sql export "),
             _ => None,
         };
         if let Some(prompt) = prompt {
@@ -2256,7 +2256,7 @@ impl Pane for SqlPane {
             }
             KeyCode::Char('f') if self.result_kind == ResultKind::Data => {
                 let filter = self.data.as_ref().map_or("", |v| v.filter.as_str());
-                ctx.run("cmdline.prefill", vec![format!("/sql-filter {filter}")]);
+                ctx.run("cmdline.prefill", vec![format!("sql filter {filter}")]);
             }
             KeyCode::Enter if self.result_kind == ResultKind::Tables => {
                 if let Some(name) = self.selected_text(0) {
@@ -2416,7 +2416,7 @@ impl Pane for SqlPane {
                     self.conns[self.active].connected = result.is_ok();
                     self.message = match result {
                         Ok(()) => {
-                            "Connected. Ctrl+Enter runs SQL; /sql-tables browses schema.".into()
+                            "Connected. Ctrl+Enter runs SQL; sql tables browses schema.".into()
                         }
                         Err(err) => format!("Error opening database: {err}"),
                     };
@@ -2453,7 +2453,7 @@ impl Pane for SqlPane {
                     let command = self.tx_command.take().expect("checked");
                     self.message = match (command, result) {
                         (TxCommand::Begin, Ok(_)) => {
-                            "Transaction begun: changes wait for /sql-commit (Esc o) or /sql-rollback (Esc n).".into()
+                            "Transaction begun: changes wait for sql commit (Esc o) or sql rollback (Esc n).".into()
                         }
                         (TxCommand::Commit, Ok(_)) => {
                             format!("Committed ({}).", changes(ended))
@@ -2576,7 +2576,7 @@ impl SqlPane {
                         .push_str("; SQLite rolled back the open transaction");
                 } else if number > 1 && self.conns[self.active].tx_open {
                     self.message.push_str(
-                        "; the statements before it ran in the open transaction: /sql-rollback undoes them",
+                        "; the statements before it ran in the open transaction: sql rollback undoes them",
                     );
                 } else if number > 1 {
                     self.message

@@ -268,7 +268,7 @@ fn ctrl_k_prefills_the_command_line_and_ctrl_shift_k_pushes() {
         ctx.take_requests(),
         vec![Request::Run {
             command: "cmdline.prefill".into(),
-            args: vec!["/commit ".into()],
+            args: vec!["git commit ".into()],
         }]
     );
     let mut ctx = Ctx::new();

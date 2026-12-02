@@ -35,7 +35,7 @@ impl Default for DockVisibility {
 /// One workspace tab: a name, a centre split tree and the docks it shows.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Tab {
-    /// Name shown in the tab bar and used by `/tab`.
+    /// Name shown in the tab bar and used by `tab`.
     pub name: String,
     /// Hidden tabs are skipped by tab switching and numbering.
     #[serde(default)]

@@ -632,7 +632,7 @@ impl BrowserPane {
             "browser.search" => {
                 let query = args.join(" ");
                 if query.trim().is_empty() {
-                    ctx.notify("usage: /web <query>");
+                    ctx.notify("usage: web <query>");
                 } else {
                     match search_url(&self.settings.search_url, &query) {
                         Ok(url) => self.navigate(FetchRequest::get(url)),

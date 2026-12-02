@@ -49,7 +49,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     let r = regions(area);
     let rects = app.pane_rects(area);
     let focused = app.focused_id();
-    // Pane numbers are only shown while the Esc menu is open, where 1-9 focuses a pane.
+    // Pane numbers are only shown while the shortcut menu is open, where 1-9 focuses a pane.
     let numbers = if matches!(app.mode, Mode::Menu) {
         app.numbered_panes()
     } else {
@@ -347,9 +347,13 @@ fn render_cmdline(frame: &mut Frame, hint: Rect, app: &App, state: &CmdLineState
     let label = mode_label(&app.mode);
     // The label and ` /` (or the pane's prompt, for plain text) before the first row; the rows
     // after it line up under the text.
+    // Commands show the focused pane's name, whose commands can be typed without it.
     let prompt = match state.plain {
         Some((name, _)) => format!(" {name}› "),
-        None => " /".to_string(),
+        None => match app.focused_kind().scope() {
+            Some(scope) => format!(" {scope}: "),
+            None => " : ".to_string(),
+        },
     };
     let indent = label.width() + unicode_width::UnicodeWidthStr::width(prompt.as_str());
     let columns = (hint.width as usize).saturating_sub(indent).max(1);

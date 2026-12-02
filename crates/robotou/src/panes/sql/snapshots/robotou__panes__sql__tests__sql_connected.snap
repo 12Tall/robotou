@@ -3,7 +3,7 @@ source: crates/robotou/src/panes/sql/tests.rs
 expression: screen(&mut p)
 ---
 SQL [READ ONLY] connected | no database
-Connected. Ctrl+Enter runs SQL; /sql-tables browses schema.
+Connected. Ctrl+Enter runs SQL; sql tables browses schema.
 + new connection     │ 1 SELECT NULL, '', '你 好 ';
                      │
                      │
@@ -13,7 +13,7 @@ Connected. Ctrl+Enter runs SQL; /sql-tables browses schema.
                      │
                      │
                      │Results | F6: focus results
-                     │No results. /sql-tables lists tables; Ctrl+Enter runs the
+                     │No results. sql tables lists tables; Ctrl+Enter runs the
                      │statement at the cursor.
                      │
                      │

@@ -7,8 +7,8 @@
 //! unreachable, say) the copy is marked *unsent*; when the host's file changed since it was
 //! fetched it is marked *in conflict* and the host's file is left alone. Both are kept in a journal
 //! next to the cache, so they survive closing the workspace or quitting, and a kept copy is never
-//! replaced by a fetch. `/remote push` retries unsent copies, `/remote overwrite` replaces the
-//! host's file with the open copy, and `/remote revert` takes the host's file instead.
+//! replaced by a fetch. `remote push` retries unsent copies, `remote overwrite` replaces the
+//! host's file with the open copy, and `remote revert` takes the host's file instead.
 //!
 //! SFTP has no compare-and-swap: between the last check and the rename a change on the host can
 //! still be overwritten. The window is a few milliseconds and is documented.
@@ -66,7 +66,7 @@ pub(crate) enum Purpose {
         line: u32,
         col: u32,
     },
-    /// Take the host's file, replacing the copy (`/remote revert`).
+    /// Take the host's file, replacing the copy (`remote revert`).
     Revert,
     /// An agent tool call that needs the file first; it is run again once the copy is here (or
     /// with `missing` set when the host has no such file).
@@ -121,7 +121,7 @@ pub struct Copies {
     uploading: HashMap<PathBuf, Receiver<Result<Version, StoreError>>>,
     /// Agent calls answered when their file's upload ends.
     pub(crate) agent_waits: HashMap<PathBuf, AgentWait>,
-    /// `/remote diff`: the host's text being read, without touching the copy.
+    /// `remote diff`: the host's text being read, without touching the copy.
     diffs: HashMap<PathBuf, Receiver<Result<Vec<u8>, String>>>,
     /// Copies saved again while their upload was running: uploaded once more after it.
     again: HashSet<PathBuf>,
@@ -252,11 +252,11 @@ impl App {
             self.show_remote_copy(path);
             self.notify(match entry.state {
                 CopyState::Conflict { why } => format!(
-                    "{}: not on the host ({why}); /remote overwrite or /remote revert",
+                    "{}: not on the host ({why}); remote overwrite or remote revert",
                     rel.as_str()
                 ),
                 _ => format!(
-                    "{}: your changes are not on the host yet; /remote push sends them",
+                    "{}: your changes are not on the host yet; remote push sends them",
                     rel.as_str()
                 ),
             });
@@ -376,7 +376,7 @@ impl App {
             _ if entry.new_file => Base::New,
             CopyState::Conflict { why } => {
                 self.notify(format!(
-                    "{}: saved here, not on the host ({why}); /remote overwrite or /remote revert",
+                    "{}: saved here, not on the host ({why}); remote overwrite or remote revert",
                     rel.as_str()
                 ));
                 return;
@@ -402,7 +402,7 @@ impl App {
         ws.copies.uploading.insert(path.to_path_buf(), rx);
     }
 
-    /// `/remote push`: tries again to send every unsent copy.
+    /// `remote push`: tries again to send every unsent copy.
     pub(crate) fn remote_push(&mut self) {
         let Some(copies) = self.copies() else {
             self.notify("no remote workspace is open");
@@ -435,7 +435,7 @@ impl App {
         let mut message = format!("sending {started} file(s) to the host");
         if conflicts > 0 {
             message.push_str(&format!(
-                "; {conflicts} in conflict need /remote overwrite or /remote revert"
+                "; {conflicts} in conflict need remote overwrite or remote revert"
             ));
         }
         self.notify(message);
@@ -470,7 +470,7 @@ impl App {
             .any(|text| Some(&text) != on_disk.as_ref())
     }
 
-    /// `/remote overwrite`: replaces the host's file with the open copy, whatever it is now.
+    /// `remote overwrite`: replaces the host's file with the open copy, whatever it is now.
     pub(crate) fn remote_overwrite(&mut self) {
         let Some((path, rel)) = self.active_remote_copy() else {
             return;
@@ -483,7 +483,7 @@ impl App {
         self.start_upload(&path, rel, Base::Any);
     }
 
-    /// `/remote diff`: the host's current text against the open copy, in a read-only tab, to
+    /// `remote diff`: the host's current text against the open copy, in a read-only tab, to
     /// decide a conflict (or see what a save would change). The copy is not touched.
     pub(crate) fn remote_diff(&mut self) {
         let Some((path, rel)) = self.active_remote_copy() else {
@@ -521,7 +521,7 @@ impl App {
             return self.notify(format!("{rel}: the same on the host and here"));
         }
         let text = format!(
-            "{rel}: - on the host, + yours\n/remote overwrite keeps yours, /remote revert takes \
+            "{rel}: - on the host, + yours\n/remote overwrite keeps yours, remote revert takes \
              the host's\n\n{}\n",
             lines.join("\n")
         );
@@ -531,7 +531,7 @@ impl App {
         );
     }
 
-    /// `/remote revert`: takes the host's file, replacing the open copy.
+    /// `remote revert`: takes the host's file, replacing the open copy.
     pub(crate) fn remote_revert(&mut self) {
         let Some((path, rel)) = self.active_remote_copy() else {
             return;
@@ -720,7 +720,7 @@ impl App {
                 },
                 format!(
                     "NOT saved to the host: {key}: {why}. Your text is kept here; \
-                     /remote overwrite replaces the host's file, /remote revert takes it"
+                     remote overwrite replaces the host's file, remote revert takes it"
                 ),
             ),
             Err(StoreError::Failed(err)) if connection_lost(err.kind()) => {
@@ -749,7 +749,7 @@ impl App {
                 },
                 format!(
                     "NOT saved to the host: {key}: {err}. Your text is kept here; \
-                     /remote push tries again"
+                     remote push tries again"
                 ),
             ),
         };

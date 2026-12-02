@@ -1,6 +1,6 @@
 //! Debugging in the app (M7.7): the session, the breakpoints and the commands.
 //!
-//! The adapter is gdb's own (`gdb -q -i dap`), started in the project root. `/debug <program>
+//! The adapter is gdb's own (`gdb -q -i dap`), started in the project root. `debug <program>
 //! [args…]` starts the program under it; F5 continues (or starts the last program again), F10,
 //! F11 and Shift+F11 step, Shift+F5 stops, and F9 sets or clears a breakpoint on the cursor line.
 //! Breakpoints live here, so they are kept between runs and sent to every new session. Editors
@@ -221,12 +221,12 @@ impl App {
     fn with_session(&mut self, act: impl FnOnce(&mut Session)) {
         match self.debug.session.as_mut() {
             Some(session) if !session.ended() => act(session),
-            _ => return self.notify("no program is being debugged; /debug <program> starts one"),
+            _ => return self.notify("no program is being debugged; debug <program> starts one"),
         }
         self.debug_changed();
     }
 
-    /// `/debug <program> [args…]`: starts `program` (relative to the project root) under the
+    /// `debug <program> [args…]`: starts `program` (relative to the project root) under the
     /// debugger; with no arguments, the program started last. In a remote workspace gdb runs on
     /// the host, in the workspace's root there, and paths are mapped between the cache and the
     /// host both ways; the program is only on the host, so gdb says when it is not there.
@@ -236,7 +236,7 @@ impl App {
                 match self.debug.last.clone() {
                     Some(words) => words,
                     None => return self.notify(
-                        "usage: /debug <program> [args…], e.g. /debug target/debug/app (build it \
+                        "usage: debug <program> [args…], e.g. debug target/debug/app (build it \
                          with debug info first)",
                     ),
                 }
@@ -323,7 +323,7 @@ impl App {
         self.debug_changed();
     }
 
-    /// `/debug open`: shows the debug pane, opening it when it is not there.
+    /// `debug open`: shows the debug pane, opening it when it is not there.
     fn open_debug_pane(&mut self) {
         let id = match self.find_center_pane(&PaneKind::Debug) {
             Some(id) => id,

@@ -1,5 +1,5 @@
 //! Results as text: a Markdown table for the agent (`sql_query`, `@sql`), and CSV, JSON,
-//! Markdown and SQL `INSERT` copies of the user's result (`/sql-copy`, `/sql-export`).
+//! Markdown and SQL `INSERT` copies of the user's result (`sql copy`, `sql export`).
 //!
 //! A result holds at most [`MAX_CELL_BYTES`](crate::MAX_CELL_BYTES) of each text value and only
 //! the size of a blob, so those cells cannot be exported exactly. [`export`] counts them, and

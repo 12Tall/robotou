@@ -3,7 +3,7 @@ source: crates/robotou/src/panes/sql/tests.rs
 expression: "screen(&mut SqlPane::from_state(&Value::Null))"
 ---
 SQL [READ ONLY] disconnected | no database
-Use /sql-connect <path> or /sql-create <new-path>.
+Use sql connect <path> or sql create <new-path>.
 + new connection     │ 1
                      │
                      │
@@ -13,7 +13,7 @@ Use /sql-connect <path> or /sql-create <new-path>.
                      │
                      │
                      │Results | F6: focus results
-                     │No results. /sql-tables lists tables; Ctrl+Enter runs the
+                     │No results. sql tables lists tables; Ctrl+Enter runs the
                      │statement at the cursor.
                      │
                      │

@@ -41,7 +41,7 @@ pub enum ServerState {
     Stopped,
 }
 
-/// One server, for `/lsp`.
+/// One server, for `lsp`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerStatus {
     /// Language name, e.g. `rust`.

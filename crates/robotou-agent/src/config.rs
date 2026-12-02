@@ -6,7 +6,7 @@ use crate::{
     provider::{configured, ProviderConfig},
 };
 
-/// The effort levels accepted both at startup and by the /effort command.
+/// The effort levels accepted both at startup and by the agent effort command.
 pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
 pub fn validate_effort(level: &str) -> Result<(), String> {

@@ -756,7 +756,7 @@ impl App {
                 chat_id,
                 call_id,
                 false,
-                "there is no SQL tab; the user opens a database with /sql-connect <path>".into(),
+                "there is no SQL tab; the user opens a database with sql connect <path>".into(),
             );
         }
     }

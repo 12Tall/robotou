@@ -5,36 +5,36 @@
 A new workspace shows the files tree and the editor. Git, the terminal and the agent are
 hidden until you open them: click `git`, `term` or `agent` at the right of the tab bar, or use
 Alt+F12 for the terminal. Panes are separated by a line; the focused pane's title is highlighted.
-Pane numbers show while the Esc menu is open, where 1-9 focuses a pane.
+Pane numbers show while the shortcut menu is open, where 1-9 focuses a pane.
 
 | Action | Key / command |
 | --- | --- |
-| Context menu / command line | Esc / Esc then `/` |
+| Command line / shortcut menu | Esc / Esc then `/` |
 | Right-click menu of a pane (cut, copy, paste, go to definition, …; copy and paste in the terminal) | Right click, or Shift+F10 |
 | Command palette | Ctrl+Shift+A (fallback Alt+A) |
 | Workspace tabs | Alt+PgUp / Alt+PgDn |
 | Pane sub-tabs | Alt+Left / Alt+Right |
-| Open file | `/open <path>` |
+| Open file | `open <path>` |
 | Find / replace | Ctrl+F / Ctrl+R |
 | Save file | Ctrl+S |
 | Toggle terminal | Alt+F12 |
-| Save session | `/save [session]` |
-| Quit | `/quit` (editor: Ctrl+Shift+Q or Alt+Q) |
-| Show bindings | `/keys` |
+| Save session | `session save [session]` |
+| Quit | `quit` (editor: Ctrl+Shift+Q or Alt+Q) |
+| Show bindings | `keys` |
 
 The bottom line names the current mode and lists its keys, each key in bold cyan before what it
 does. Click a hint to do what its key does. When the line is too narrow, the focused pane's later
-hints are left out; `Esc menu`, `Esc / command line` and the palette (`all actions`, which lists
+hints are left out; `Esc command`, `Esc / shortcuts` and the palette (`all actions`, which lists
 every command) always stay.
 
 | Mode | When | Keys shown |
 | --- | --- | --- |
-| `WORK` | Keys go to the focused pane: typing edits, the pane's shortcuts apply | The pane's own keys, then Esc menu, Esc / command line and all actions; with a full-screen program in the terminal (vim, htop, tmux) Esc goes to it, and the line says so |
-| `MENU` | The Esc menu is open | a letter runs an entry, Esc goes back to work |
-| `COMMAND` | The `/` command line is open | Enter run, Alt+Enter new line, Tab complete, ↑↓ lines then history, Backspace at the start: plain text for the SQL pane or agent, Esc cancel |
+| `WORK` | Keys go to the focused pane: typing edits, the pane's shortcuts apply | The pane's own keys, then Esc command, Esc / shortcuts and all actions; with a full-screen program in the terminal (vim, htop, tmux) Esc goes to it, and the line says so |
+| `MENU` | The shortcut menu is open | a letter runs an entry, Esc goes back to work |
+| `COMMAND` | The command line is open | Enter run, Alt+Enter new line, Tab complete (on an empty line: plain text for the SQL pane or agent), `/` on an empty line: shortcuts, ↑↓ lines then history, Esc cancel |
 | `ACTIONS` | The command palette is open | Enter run, ↑↓ choose, type to filter, Ctrl+U clear, Esc close |
 | `GO TO FILE` | The go-to-file popup is open | Enter open, and the same list keys |
-| `PICK HOST` | The host picker is open | Enter connect (or open its project, from `/remote open`), and the same list keys |
+| `PICK HOST` | The host picker is open | Enter connect (or open its project, from `remote open`), and the same list keys |
 
 `WORK` is shown in cyan; the modes that take keys away from the pane are yellow.
 
@@ -45,18 +45,24 @@ and, from the first or last line, through the history; Home/End go to the start 
 line, Ctrl+Home/Ctrl+End of the whole text. A message too long for the status line, or of several
 lines, shows in full just above it for as long as it lasts.
 
+Commands are named `<pane> <action>`, such as `sql filter`, `term run` or `git commit`; a few
+that belong to no pane are one word (`open`, `split`, `quit`, `keys`). The focused pane's actions also work without its name: with the SQL pane focused,
+`close` is `sql close`; elsewhere `close` closes the sub-tab. An action only one pane has works
+anywhere by itself; one that several panes have and the focused one lacks asks which you mean.
+
 The command line follows the active tab. Tab completion and the palette (Alt+A) list the
-commands of the tab's panes first (in the sql tab, the `/sql-…` commands), then the others. Each
+focused pane's actions first (without its name), then the one-word commands, then every other
+full name; after a pane's name and a space, Tab completes that pane's actions. Each
 tab keeps its own history of the lines typed there (100 lines, for the session), so ↑ in the sql
 tab brings back what you ran there, not what you typed in the code tab.
 
-Some panes take plain text from the command line. With the SQL pane or the agent focused,
-Backspace at the start of the line removes the `/`: the prompt becomes `sql›` or `ask›`, and Enter
-runs the text as SQL statements on the active database (one after another, the draft left alone)
-or sends it to the agent as a prompt. `/` at the start goes back to commands. Plain lines are kept
-in the tab's history and come back as plain text.
+Some panes take plain text from the command line. With the SQL pane or the agent focused, Tab
+on an empty line switches to it: the prompt becomes `sql›` or `ask›`, and Enter runs the text as
+SQL statements on the active database (one after another, the draft left alone) or sends it to
+the agent as a prompt. Tab on an empty line again goes back to commands. Plain lines are kept in
+the tab's history and come back as plain text.
 
-Some terminals cannot distinguish every modified key; use the palette or slash commands when needed.
+Some terminals cannot distinguish every modified key; use the palette or the command line when needed.
 
 ### Right-click menu
 
@@ -79,7 +85,7 @@ In the terminal pane, drag over text to select it; releasing the button copies i
 copies the word under the pointer, and a click clears the selection. When the program in it uses
 the mouse (vim, htop, tmux with `mouse on`), the drag goes to the program; hold Shift to select
 instead. Ctrl+Shift+C copies the selection and Ctrl+Shift+V pastes the clipboard; the program sees
-neither. Pasting with your terminal's own paste also works, and the Esc menu has `y` copy
+neither. Pasting with your terminal's own paste also works, and the shortcut menu has `y` copy
 selection and `p` paste.
 Sessions restore workspace state, not running shell processes or network connections.
 
@@ -103,13 +109,13 @@ variables, not in configuration or sessions.
 
 | Action | Command / key |
 | --- | --- |
-| Edit/create `config.toml` | `/settings`, or `c` on the overview/help page |
-| Edit/create `keymap.toml` | `/settings-keymap`, or `k` on the overview/help page |
-| Validate and save | Ctrl+S / `/settings-save` |
-| Reload the on-disk version | `/settings-reload` |
-| Close the draft | `/settings-close` |
+| Edit/create `config.toml` | `settings`, or `c` on the overview/help page |
+| Edit/create `keymap.toml` | `settings keymap`, or `k` on the overview/help page |
+| Validate and save | Ctrl+S / `settings save` |
+| Reload the on-disk version | `settings reload` |
+| Close the draft | `settings close` |
 | Switch between the two files | Alt+Left / Alt+Right |
-| Help / return to editor | F1 / `/settings-help` |
+| Help / return to editor | F1 / `settings help` |
 | Scroll help or validation errors | PgUp / PgDn |
 
 Edits remain drafts until an explicit save. Leaving, switching files, closing or quitting with a dirty
@@ -176,21 +182,21 @@ accept key or agent login without a prompt. Host key checking is never turned of
 
 | Action | Command |
 | --- | --- |
-| Open a host's project as the workspace (pick a host) | `/remote open` |
-| Open a profile's root, or a host's home directory | `/remote open <profile id or alias>` |
-| Back to the local project (the connection stays) | `/remote close` |
-| A terminal on the host, in the workspace's root | `/remote terminal` |
-| Run a build or test on the host | `/run <command>` (in a remote workspace) |
-| Send files whose save did not reach the host | `/remote push` |
-| After a conflict: replace the host's file with yours | `/remote overwrite` |
-| After a conflict: take the host's file instead of yours | `/remote revert` |
-| Compare your copy with the host's file | `/remote diff` |
-| Forward a local port to the host | `/remote forward 8080`, `8080:3000` or `15432:db:5432` |
-| Stop forwarding / list forwards | `/remote unforward <port>` / `/remote forwards` |
-| Connect only (pick a host) | `/ssh connect` |
-| Connect to a host directly | `/ssh connect <alias or user@host>` |
-| Disconnect | `/ssh disconnect` |
-| Show the connection | `/ssh status` |
+| Open a host's project as the workspace (pick a host) | `remote open` |
+| Open a profile's root, or a host's home directory | `remote open <profile id or alias>` |
+| Back to the local project (the connection stays) | `remote close` |
+| A terminal on the host, in the workspace's root | `remote terminal` |
+| Run a build or test on the host | `term run <command>` (in a remote workspace) |
+| Send files whose save did not reach the host | `remote push` |
+| After a conflict: replace the host's file with yours | `remote overwrite` |
+| After a conflict: take the host's file instead of yours | `remote revert` |
+| Compare your copy with the host's file | `remote diff` |
+| Forward a local port to the host | `remote forward 8080`, `8080:3000` or `15432:db:5432` |
+| Stop forwarding / list forwards | `remote unforward <port>` / `remote forwards` |
+| Connect only (pick a host) | `ssh connect` |
+| Connect to a host directly | `ssh connect <alias or user@host>` |
+| Disconnect | `ssh disconnect` |
+| Show the connection | `ssh status` |
 
 While connected, the status line shows the host and what it has, e.g.
 `SSH dev: connected · Linux x86_64 · tmux 3.5a · git · sftp`. An unreachable host is retried by
@@ -206,10 +212,10 @@ half written, and it keeps its permissions. The status line says `saved to the h
 
 - If the host's file **changed since you opened it** (its size, time or contents differ), nothing
   is overwritten: you get `NOT saved to the host … changed on the host`, and both versions are
-  kept. `/remote overwrite` replaces the host's file with yours; `/remote revert` takes the
+  kept. `remote overwrite` replaces the host's file with yours; `remote revert` takes the
   host's file into the editor (refused while you have unsaved changes).
 - If the save **cannot be done** (the host is unreachable, the folder is read-only, …) your text
-  stays in the local copy, marked unsent; `/remote push` sends it when it can.
+  stays in the local copy, marked unsent; `remote push` sends it when it can.
 - Unsent and conflicting files are counted on the status line (`1 not on host`) and kept in a
   journal next to the cache, so closing the workspace or quitting loses nothing. A kept copy is
   never fetched over; reopening the file shows your version.
@@ -217,9 +223,9 @@ half written, and it keeps its permissions. The status line says `saved to the h
   (the status line says `offline: …`), and saving keeps your text here. A file operation that
   fails because the connection is gone makes the connection check itself; once the host is back,
   queued saves are sent by themselves (still checked for conflicts), as they are when the
-  workspace opens. `/remote push` sends them by hand.
-- `/remote diff` shows the host's current text against yours in a read-only tab, without
-  changing either, to decide a conflict before `/remote overwrite` or `/remote revert`.
+  workspace opens. `remote push` sends them by hand.
+- `remote diff` shows the host's current text against yours in a read-only tab, without
+  changing either, to decide a conflict before `remote overwrite` or `remote revert`.
 - Not handled yet: saving through a symbolic link on the host is refused, and a replaced file
   gets your user as owner. SFTP cannot check and replace in one step, so a change on the host in
   the few milliseconds between the last check and the rename can still be overwritten.
@@ -231,23 +237,23 @@ half written, and it keeps its permissions. The status line says `saved to the h
   file not opened yet is fetched first. After an outage the servers are started again. A rename
   that would change files not fetched yet is not applied (open them first).
 
-**Port forwards** listen on `127.0.0.1` only, never on the network: `/remote forward 8080` makes
+**Port forwards** listen on `127.0.0.1` only, never on the network: `remote forward 8080` makes
 `http://127.0.0.1:8080` reach port 8080 on the host (`8080:3000` reaches its port 3000,
 `15432:db:5432` reaches `db:5432` as the host sees it). A port another program already uses is
 refused, not taken. A forward whose connection is lost comes back by itself (1 s, doubling to
 30 s); one the host refuses stops and says why. A profile's `forwards` are started when its
-workspace opens; all forwards stop on `/remote close`, `/ssh disconnect` or another host. The
+workspace opens; all forwards stop on `remote close`, `ssh disconnect` or another host. The
 status line shows `forwards up/total`.
 
 While a remote workspace is open:
 
 - sessions keep the local project, so the next start opens it as before;
-- `/remote terminal` opens a sub-tab `<profile> (remote)` in the terminal panel. With tmux on the
+- `remote terminal` opens a sub-tab `<profile> (remote)` in the terminal panel. With tmux on the
   host it is the tmux session `robotou-<profile>`: what runs in it keeps running if the connection
   drops, the sub-tab shows `(reconnecting in Ns)` and reattaches by itself (1 s, doubling to 30 s),
-  and `/remote terminal` later, even after quitting robotou, reattaches to it. Typing `exit` in it
+  and `remote terminal` later, even after quitting robotou, reattaches to it. Typing `exit` in it
   ends it for good. Without tmux it is a plain login shell, which ends with the connection.
-  `/remote close` closes the sub-tab and leaves the tmux session running on the host (end it with
+  `remote close` closes the sub-tab and leaves the tmux session running on the host (end it with
   `exit` or `tmux kill-session -t robotou-<profile>`);
 - tmux takes Esc, like any full-screen program; robotou's shortcuts still work, and the hint line
   says so: Alt+F12 leaves the terminal panel, Ctrl+Shift+A opens the actions;
@@ -255,7 +261,7 @@ While a remote workspace is open:
   all run there (`ssh <host> -- cd <dir> && git …`, never prompting), and changed files are
   coloured in the files tree. A repository whose top level is above the workspace root works
   too. The editor's change marks in the gutter are not shown for remote files yet;
-- `/run <command>` types the command into the remote terminal (opening it when needed), so it runs
+- `term run <command>` types the command into the remote terminal (opening it when needed), so it runs
   on the host in the project root under your login shell, with its PATH (`~/.cargo/bin` and the
   like). It is never run in a local shell: without a connection it is refused with the reason;
 - other terminal sessions and new panes start in the local project;
@@ -268,7 +274,7 @@ While a remote workspace is open:
   the host). `get_diagnostics` has nothing yet: language servers do not check remote files. The
   approval preview of an edit to a file the agent has not read says so, since the host's text
   is fetched only when you approve;
-- `/ssh disconnect`, or connecting to another host, closes the remote workspace.
+- `ssh disconnect`, or connecting to another host, closes the remote workspace.
 
 ## Language servers
 
@@ -284,9 +290,9 @@ Install the servers you need separately and make them available on PATH:
 | TOML | `taplo lsp stdio` |
 
 Use `[lsp.<language>] command = [...]` to override a command, or `enabled = false` to disable it.
-`/lsp` shows server status; `/lsp restart` restarts the server for the current file.
+`lsp` shows server status; `lsp restart` restarts the server for the current file.
 Ctrl+Space completes, Ctrl+Q shows documentation, Ctrl+B jumps to a definition,
-Alt+F7 finds usages, Shift+F6 renames, and `/format` formats.
+Alt+F7 finds usages, Shift+F6 renames, and `editor format` formats.
 Ctrl+click opens URLs, not definitions. A completion that is a snippet (for example
 `answer(${1:x})`) inserts its text with the first field selected: type over it, Tab goes to the
 next field and Shift+Tab back, and the last Tab (or Esc, or moving out of the field) ends it.
@@ -300,11 +306,11 @@ later on PATH. Build the program with debug info first (`cargo build` does), the
 | Key / command | Does |
 | --- | --- |
 | F9 | Sets or clears a breakpoint on the cursor line |
-| `/debug <program> [args…]` | Starts the program (path relative to the project) under gdb |
+| `debug <program> [args…]` | Starts the program (path relative to the project) under gdb |
 | F5 | Continues; with no session, starts the last program again |
 | F10 / F11 / Shift+F11 | Step over / into / out |
-| Shift+F5, `/debug stop` | Stops the program |
-| `/debug pause`, `/debug open` | Pauses it; shows the Debug pane |
+| Shift+F5, `debug stop` | Stops the program |
+| `debug pause`, `debug open` | Pauses it; shows the Debug pane |
 
 Breakpoints show in the editor's gutter: `○` until gdb finds code at the line, then `●`. The
 paused line gets `▶` and a tint, and the editor goes there when the program pauses. The Debug
@@ -324,7 +330,7 @@ workspace stops it.
 
 Preset providers are `claude`, `openai`, `ollama`, `gemini` and `openrouter`. Their usual credential
 variables are `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, none for local Ollama, `GEMINI_API_KEY` and
-`OPENROUTER_API_KEY`, respectively. Choose a model your endpoint supports with `/model <id>`.
+`OPENROUTER_API_KEY`, respectively. Choose a model your endpoint supports with `agent model <id>`.
 
 Custom OpenAI-compatible endpoint:
 
@@ -351,11 +357,11 @@ api_key_command = ["pass", "show", "robotou/anthropic"]
 # macOS Keychain: ["security", "find-generic-password", "-s", "anthropic", "-w"]
 ```
 
-Use `/new-chat [provider]`, `/provider <name>` and `/ask <text>`.
+Use `agent new [provider]`, `agent provider <name>` and `ask <text>`.
 Mentions attach `@file path`, `@selection`, `@problems`, `@terminal`, `@page` or `@sql` (the open
 database, the SQL draft and the first 50 rows of your last result).
 Read-only local tools run automatically; edits, shell commands and network tools require approval.
-Review the diff or exact command before approving. `/agent log` shows the current chat's tool log.
+Review the diff or exact command before approving. `agent log` shows the current chat's tool log.
 Chats and attached context are saved in sessions; treat session files as potentially sensitive.
 
 ## SQL (SQLite)
@@ -365,42 +371,42 @@ and switch to SQL. Paths are literal file paths; no SQLite URI parameters or rem
 
 | Action | Command / key |
 | --- | --- |
-| Open an existing database, read-only | `/sql-connect <path>` |
-| Reconnect the last path, read-only | `/sql-connect` |
-| Explicitly create a new file (refuses existing paths) | `/sql-create <new-path>` |
-| Close the active database / stop active work | `/sql-disconnect` |
-| Switch database, or list them | `/sql-use <number\|name>`, `/sql-use` |
-| Add a database with a form (name, file, create, read only, colour), saved and opened | `/sql-new-connection`, or `+ new connection` in the tree |
-| Edit the active database's saved connection / remove a saved one | `/sql-edit-connection` / `/sql-forget-connection [name]` |
-| Open the demo database (users, issues, commits; made on first use) | `/sql-demo` |
-| Show or hide the tree of databases and tables (it takes the focus) | Alt+B / `/sql-tree` |
+| Open an existing database, read-only | `sql connect <path>` |
+| Reconnect the last path, read-only | `sql connect` |
+| Explicitly create a new file (refuses existing paths) | `sql create <new-path>` |
+| Close the active database / stop active work | `sql close` |
+| Switch database, or list them | `sql use <number\|name>`, `sql use` |
+| Add a database with a form (name, file, create, read only, colour), saved and opened | `sql new`, or `+ new connection` in the tree |
+| Edit the active database's saved connection / remove a saved one | `sql edit` / `sql forget [name]` |
+| Open the demo database (users, issues, commits; made on first use) | `sql demo` |
+| Show or hide the tree of databases and tables (it takes the focus) | Alt+B / `sql tree` |
 | Move the focus: tree, draft, results | F6 |
-| Request writable mode | `/sql-writable`, then Enter to confirm or Esc to reject |
-| Reconnect read-only | `/sql-readonly` |
-| Run the selection, or the statement under the cursor | Ctrl+Enter / `/sql-run`, or Esc then `r` |
-| Run every statement (of the selection, or the draft) in turn | Ctrl+Shift+Enter / `/sql-run-all`, or Esc then `u` |
-| Cancel current operation | Esc / `/sql-cancel` |
-| Begin a transaction (writable mode) | `/sql-begin` (or `BEGIN` in the draft) |
-| Commit / roll back the open transaction | `/sql-commit` or Esc then `o` / `/sql-rollback` or Esc then `n` |
-| Refresh tables and views | `/sql-tables` |
-| Statements run on this database, newest first; Enter adds one to the draft | `/sql-history [words]`, or Esc then `i` |
-| Show or hide the log of statements run this session | Alt+L / `/sql-log`, or Esc then `m` |
-| Table structure: columns, indexes, keys, triggers, checks, CREATE | Enter on a `/sql-tables` row, or `/sql-structure <table>` |
-| Inspect columns only (`pragma table_info`) | `/sql-columns <table>` |
-| Browse a table page by page | `v` on a `/sql-tables` row, or `/sql-data <table>` |
+| Request writable mode | `sql writable`, then Enter to confirm or Esc to reject |
+| Reconnect read-only | `sql readonly` |
+| Run the selection, or the statement under the cursor | Ctrl+Enter / `sql run`, or Esc / `r` |
+| Run every statement (of the selection, or the draft) in turn | Ctrl+Shift+Enter / `sql run-all`, or Esc / `u` |
+| Cancel current operation | Esc / `sql cancel` |
+| Begin a transaction (writable mode) | `sql begin` (or `BEGIN` in the draft) |
+| Commit / roll back the open transaction | `sql commit` or Esc / `o` / `sql rollback` or Esc / `n` |
+| Refresh tables and views | `sql tables` |
+| Statements run on this database, newest first; Enter adds one to the draft | `sql history [words]`, or Esc / `i` |
+| Show or hide the log of statements run this session | Alt+L / `sql log`, or Esc / `m` |
+| Table structure: columns, indexes, keys, triggers, checks, CREATE | Enter on a `sql tables` row, or `sql structure <table>` |
+| Inspect columns only (`pragma table_info`) | `sql columns <table>` |
+| Browse a table page by page | `v` on a `sql tables` row, or `sql go <table>` |
 | Data view: next / previous page | `n` / `p` (results focused) |
 | Results: move the cell cursor | arrows (the columns shown follow it), or a click |
-| Data view: edit the selected cell (writable mode) | Enter or F2, type, Enter keeps / Esc drops; `/sql-null` sets NULL |
+| Data view: edit the selected cell (writable mode) | Enter or F2, type, Enter keeps / Esc drops; `sql null` sets NULL |
 | Data view: add a new row | `+` or Insert |
 | Data view: mark the selected row deleted (again: unmark) | Delete |
-| Data view: save the edits (shows the statements first) / drop them | `/sql-save` or Esc then `p`, Enter / `/sql-discard` |
-| Data view: filter (a WHERE expression; empty clears) | `f`, or `/sql-filter <expression>` |
-| Data view: sort (ascending, descending, off) | `s` (the selected column), a click on a header, or `/sql-sort [column [asc\|desc]]` |
+| Data view: save the edits (shows the statements first) / drop them | `sql save` or Esc / `p`, Enter / `sql discard` |
+| Data view: filter (a WHERE expression; empty clears) | `f`, or `sql filter <expression>` |
+| Data view: sort (ascending, descending, off) | `s` (the selected column), a click on a header, or `sql sort [column [asc\|desc]]` |
 | Switch query / results focus | F6 |
 | Move through result rows / columns | arrows, PgUp/PgDn, Home/End, mouse wheel |
-| Copy the result as CSV, JSON, Markdown or INSERTs | `/sql-copy <csv\|json\|md\|sql> [table]`, or Esc then `y` |
-| Write the result to a new file | `/sql-export <csv\|json\|md\|sql> <new-path>`, or Esc then `x` |
-| Save draft and connection path in the session | Ctrl+S / `/save` |
+| Copy the result as CSV, JSON, Markdown or INSERTs | `sql copy <csv\|json\|md\|sql> [table]`, or Esc / `y` |
+| Write the result to a new file | `sql export <csv\|json\|md\|sql> <new-path>`, or Esc / `x` |
+| Save draft and connection path in the session | Ctrl+S / `session save` |
 
 The draft is highlighted as SQL: keywords, strings and `x'…'` blobs, quoted names, numbers,
 comments, parameters (`?1`, `:name`), NULL / TRUE / FALSE and operators. `.sql` files in the code
@@ -412,7 +418,7 @@ SELECT, WHERE, SET, ON, … the columns of the statement's tables (then keywords
 the second letter of a word and after `.`; Ctrl+Space opens it anywhere. Tab or Enter inserts the
 selected name (quoted when it needs quotes), Esc closes it. Only the statement the cursor is in is
 read. The tables come from the open database, read after connecting, after a CREATE, ALTER, DROP or
-ROLLBACK you run, and on `/sql-tables` (for changes made elsewhere); that read is not in the log.
+ROLLBACK you run, and on `sql tables` (for changes made elsewhere); that read is not in the log.
 It keeps the first 1,000 columns (by table name), so in a larger schema later tables complete
 without their columns.
 
@@ -431,26 +437,26 @@ form and readable by hand:
 [[databases]]
 name = "shop"
 path = "/home/me/shop.db"
-read_only = true   # /sql-writable is refused for it
+read_only = true   # sql writable is refused for it
 color = "green"    # red, green, yellow, blue, magenta, cyan or #rrggbb
 ```
 
 The tree lists saved databases even when they are closed (`▸ ○ shop`, in their colour); Enter opens
-one. An open database that is saved shows under its saved name, also in `/sql-use`. In the form,
+one. An open database that is saved shows under its saved name, also in `sql use`. In the form,
 Tab or ↑/↓ move between fields, Space ticks Create or Read only and changes the colour, Enter
 checks the file (it must exist, or must not when Create is ticked), saves the entry and opens the
 database, and Esc closes the form. A `connections.toml` that cannot be read is reported and never
-overwritten. `/sql-demo` makes `robotou-demo.db` in the data folder on a background thread the first
+overwritten. `sql demo` makes `robotou-demo.db` in the data folder on a background thread the first
 time (40 users, 80 issues, 80 commits, with foreign keys, a unique index and CHECK constraints) and
 opens it; later it opens the same file, changes included.
 
-Several databases can be open at once. `/sql-connect <path>` (and `/sql-create`) opens another one
+Several databases can be open at once. `sql connect <path>` (and `sql create`) opens another one
 beside those already open and makes it the active one; a path already in the list is switched to.
 The draft, the results, the data view and every command work on the active database; the header
 says which (`SQL 2/3`) and how many of the others hold an open transaction. The others stay open as
-they are, transactions included, so `/sql-use` back finds them unchanged; switching clears the
-results and is refused while a statement runs or the data view has unsaved edits. `/sql-disconnect`
-closes the active one and moves to another (the last one keeps its path, so `/sql-connect` reopens
+they are, transactions included, so `sql use` back finds them unchanged; switching clears the
+results and is refused while a statement runs or the data view has unsaved edits. `sql close`
+closes the active one and moves to another (the last one keeps its path, so `sql connect` reopens
 it). The agent's `sql_query` and `@sql` use the active database. Sessions keep the list, reopened
 closed.
 
@@ -468,8 +474,8 @@ Ctrl+Enter runs the statement the cursor is in; on a blank line or comment it ru
 statement before the cursor (the first, above it). A selection runs exactly as selected, and must
 be one statement. Run all sends the statements one at a time and shows the last result. It stops at
 the first error or at Esc; statements that already ran are not undone unless you began a
-transaction first (`/sql-begin`), when `/sql-rollback` undoes them. Ctrl+Shift+Enter needs a terminal that reports Shift with Enter; otherwise use
-`/sql-run-all`.
+transaction first (`sql begin`), when `sql rollback` undoes them. Ctrl+Shift+Enter needs a terminal that reports Shift with Enter; otherwise use
+`sql run-all`.
 
 Results retain at most 1,000 rows and approximately 4 MiB of cell/column payload. Truncation is shown
 in the status message; strings are quoted so `NULL`, `""` and `"NULL"` remain distinct. Text payloads
@@ -477,25 +483,25 @@ are capped at 4,096 bytes per cell and blobs show their byte count. Table column
 available display width (up to 23 cells each); horizontal navigation switches visible columns, not
 characters within a value. Full-value inspection is deferred.
 
-`/sql-copy` and `/sql-export` write the rows the result holds, so a result cut at 1,000 rows or
+`sql copy` and `sql export` write the rows the result holds, so a result cut at 1,000 rows or
 4 MiB exports only those (the status line says so). CSV follows RFC 4180 (CRLF, NULL as an empty
 field); JSON is an array of objects; Markdown is a table. Cells the result could not hold exactly,
 text cut at 4,096 bytes and blobs, are written as `text…` and `<blob N bytes>`, and the status line
 counts them. SQL INSERTs refuse such results instead, since running them would store wrong data.
-INSERTs go into `query_result` unless `/sql-copy sql <table>` names a table; `/sql-export` names it
+INSERTs go into `query_result` unless `sql copy sql <table>` names a table; `sql export` names it
 after the file (`people.sql` gives `people`). Copies also stay in the draft's clipboard, so Ctrl+V in
-the draft works without a system clipboard (over SSH, for example); use `/sql-export` to get them
-elsewhere. `/sql-export` never overwrites an existing file.
+the draft works without a system clipboard (over SSH, for example); use `sql export` to get them
+elsewhere. `sql export` never overwrites an existing file.
 
 Writes require explicit confirmation and the header shows `WRITABLE!`. Cancellation is best effort,
 **not undo**: completed writes may persist. Database creation already in progress is not undone by
 cancelling.
 
-Statements commit as they run unless a transaction is open. `/sql-begin` (or `BEGIN` / `SAVEPOINT`
+Statements commit as they run unless a transaction is open. `sql begin` (or `BEGIN` / `SAVEPOINT`
 typed in the draft) opens one; the header then shows `● TRANSACTION, N rows changed` until
-`/sql-commit` or `/sql-rollback` (or `COMMIT` / `ROLLBACK` in the draft) ends it. The count is the
+`sql commit` or `sql rollback` (or `COMMIT` / `ROLLBACK` in the draft) ends it. The count is the
 rows your statements inserted, updated or deleted since it began; schema changes count none. While it
-is open, disconnecting, reconnecting and `/sql-writable` are refused (dropping the connection would
+is open, disconnecting, reconnecting and `sql writable` are refused (dropping the connection would
 roll it back), and quitting asks once more. A failed statement leaves it open; cancelling a statement
 inside it makes SQLite roll the whole transaction back, and the status line says so. The data view and
 the agent's `sql_query` use the same connection, so they see the uncommitted rows. A transaction keeps
@@ -510,8 +516,8 @@ asks) as a Markdown table.
 
 History keeps the statements you run (Ctrl+Enter, run all), per database file, in
 `<data>/sql-history.json`: the last 500 (and 256 KiB) per database, for the 20 databases used most
-recently. Statements over 16 KiB are not kept. The pane's own queries (`/sql-tables`, …) and the
-agent's are not kept. `/sql-history users select` lists only statements containing every word.
+recently. Statements over 16 KiB are not kept. The pane's own queries (`sql tables`, …) and the
+agent's are not kept. `sql history users select` lists only statements containing every word.
 Like drafts, history can hold sensitive literals; on Unix the file is readable only by you. Delete
 it to clear the history. A damaged file is reported and left as it is, never overwritten.
 
@@ -521,42 +527,42 @@ terms, and whether they back a primary key or UNIQUE constraint), `references` (
 foreign keys, by the table they point at), `referenced by` (other tables' foreign keys to this one),
 triggers, CHECK constraints, and the CREATE statement one line per row. Enter on a `references` or
 `referenced by` row opens that table's structure. It is one read-only query, so Esc cancels it,
-it shows in the log as `schema`, and `/sql-copy` copies it. Rows are not counted (that scans the
+it shows in the log as `schema`, and `sql copy` copies it. Rows are not counted (that scans the
 whole table): run `SELECT count(*) FROM t` for that. Text over 4,096 bytes per cell is cut, so a
 very long CREATE statement ends in `…` and CHECKs after the cut are not listed.
 
 The data view shows 200 rows at a time and fetches one more to know whether another page follows,
 so `rows 1–200+` means there is more. Filters and sorts start again at the first page; the sorted
 column's header shows ▲ or ▼. The filter is your own SQL, used as `WHERE (<filter>)`, and
-`/sql-filter` takes the rest of the line exactly as typed, quotes included (`/sql-filter name = 'bob'`); the page
+`sql filter` takes the rest of the line exactly as typed, quotes included (`sql filter name = 'bob'`); the page
 runs read-only even in writable mode, and as one statement only, so a filter cannot change the
-database. The data view leaves your draft alone and stays available after other queries: `/sql-filter`,
-`/sql-sort` and paging go back to it. Its pages show in the log as `view`. A table without a
+database. The data view leaves your draft alone and stays available after other queries: `sql filter`,
+`sql sort` and paging go back to it. Its pages show in the log as `view`. A table without a
 primary key shows its `rowid` first (as `_rowid_` or `oid` if a column is named `rowid`), since
 that is how an edited row is found again.
 
 In writable mode a table's cells can be edited in the data view. The arrows move a cell cursor
 (the selected cell is shown reversed) and Enter edits that cell: type, Backspace, Ctrl+U clears,
 Enter keeps the value and Esc drops it. Text is stored as typed and the column's type converts it as an INSERT
-would (`42` into an INTEGER column is the number 42); `/sql-null` sets NULL. Delete marks the
+would (`42` into an INTEGER column is the number 42); `sql null` sets NULL. Delete marks the
 whole row to be deleted. `+` (or Insert) adds a new row after the page's rows, in green, its
 cells showing `DEFAULT` until given a value; Delete drops it again. Changed cells show in yellow
 and deleted rows struck through, also after paging, filtering or sorting. Views, and cells the result holds only in part (text over 4,096
 bytes, blobs), cannot be edited; use UPDATE in the draft. A row needs its whole primary key (or
 rowid) to be edited.
 
-`/sql-save` (Esc `p`) lists the UPDATE, DELETE and INSERT statements (a new row sets only the
+`sql save` (Esc / `p`) lists the UPDATE, DELETE and INSERT statements (a new row sets only the
 cells given a value, the others take the column's default); Enter runs them inside
 `SAVEPOINT robotou_save` … `RELEASE robotou_save`. Each must change exactly one row: if one fails,
 or changes no row because someone else changed or deleted it since the page loaded, everything is
 rolled back to the savepoint, nothing is saved, and the edits stay in the grid. Saved, the page
-reloads. In an open transaction (`/sql-begin`) the save becomes part of it and waits for
-`/sql-commit`. Unsaved edits block opening another table, disconnecting and reconnecting, and
-quitting asks once more; `/sql-discard` drops them. Save statements show in the log as `edit`.
+reloads. In an open transaction (`sql begin`) the save becomes part of it and waits for
+`sql commit`. Unsaved edits block opening another table, disconnecting and reconnecting, and
+quitting asks once more; `sql discard` drops them. Save statements show in the log as `edit`.
 
 The log strip at the bottom of the SQL pane shows the last statement sent to the database; Alt+L
 opens the last 12. It lists everything run this session, with who asked for it: `you`, `schema`
-(`/sql-tables`, `/sql-columns`) or `agent` (its `sql_query`), the UTC time it finished (`09:41:07Z`),
+(`sql tables`, `sql columns`) or `agent` (its `sql_query`), the UTC time it finished (`09:41:07Z`),
 how long it took, and the rows, changes or error (in red). Rows ending in `+` were cut off. The log
 keeps 1,000 entries in memory and is not saved.
 
@@ -564,13 +570,13 @@ Everything from the earlier SQL implementation has been ported; see
 [the porting guide](milestones/m6-sql-port.md) for how the pieces fit.
 
 Session restore keeps only the path and draft, not results, credentials, writable mode or live handles.
-Restored SQL panes stay disconnected until `/sql-connect`, and never replay saved SQL. Old SQL
+Restored SQL panes stay disconnected until `sql connect`, and never replay saved SQL. Old SQL
 placeholder sessions automatically upgrade to the real pane. Drafts may contain sensitive literals;
 treat session files accordingly.
 
 ## Browser
 
-`/web <query>` searches; `/open-url <url>` opens a URL. Ctrl+L focuses the address bar.
+`web <query>` searches; `web go <url>` opens a URL. Ctrl+L focuses the address bar.
 `t` creates a page tab, `x` closes it, `[` / `]` switches tabs, `b` goes back, `B` forward,
 and `/` searches within the page. Follow numbered links with their number and Enter.
 

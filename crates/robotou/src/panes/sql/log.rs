@@ -17,13 +17,13 @@ pub const LOG_LINES: usize = 12;
 pub enum Source {
     /// Typed and run by the user.
     User,
-    /// The pane's own queries: `/sql-tables`, `/sql-columns`.
+    /// The pane's own queries: `sql tables`, `sql columns`.
     Schema,
-    /// Pages of the data view (`/sql-data`).
+    /// Pages of the data view (`sql go`).
     View,
     /// The agent's `sql_query`.
     Agent,
-    /// Saving the data view's edits (`/sql-save`).
+    /// Saving the data view's edits (`sql save`).
     Edit,
 }
 

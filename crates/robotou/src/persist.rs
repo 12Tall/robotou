@@ -39,7 +39,7 @@ pub fn start(session_name: &str, fresh: bool) -> App {
                 Ok(()) => App::from_session(file, session_name, keymap),
                 Err(err) => {
                     notice = Some(format!(
-                        "{err:#}; this local workspace is not saved over it (/save <name> keeps it)"
+                        "{err:#}; this local workspace is not saved over it (session save <name> keeps it)"
                     ));
                     keep_saved = true;
                     App::fresh(keymap, session_name)

@@ -25,45 +25,45 @@ Record each run as a row at the bottom: the terminal and version, the OS, and an
 
 ### Everywhere
 
-- [ ] Box drawing, the tab bar and the status line line up; no stray characters at the right edge.
-- [ ] Wide characters (CJK, emoji such as `🔑` and `⚡` in the SQL tree) take two cells and do not
+- [x] Box drawing, the tab bar and the status line line up; no stray characters at the right edge.
+- [x] Wide characters (CJK, emoji such as `🔑` and `⚡` in the SQL tree) take two cells and do not
       shift the rest of the line.
-- [ ] Colours are readable on both a dark and a light terminal theme.
-- [ ] Resizing the window redraws cleanly, down to about 60×20.
-- [ ] Mouse: clicks select, the wheel scrolls, Ctrl+click opens a URL.
-- [ ] Keys that terminals often swallow work or have their documented fallback: Ctrl+Enter,
-      Ctrl+Shift+Enter (else `/sql-run-all`), Alt+B, Alt+L, Alt+Left/Right, F2, F6.
-- [ ] Pasting multi-line text into the editor and the command bar keeps it as typed.
-- [ ] Quitting restores the terminal: cursor visible, no mouse reporting, no leftover screen.
+- [x] Colours are readable on both a dark and a light terminal theme.
+- [x] Resizing the window redraws cleanly, down to about 60×20.
+- [x] Mouse: clicks select, the wheel scrolls, Ctrl+click opens a URL.
+- [x] Keys that terminals often swallow work or have their documented fallback: Ctrl+Enter,
+      Ctrl+Shift+Enter (else `sql run-all`), Alt+B, Alt+L, Alt+Left/Right, F2, F6.
+- [x] Pasting multi-line text into the editor and the command bar keeps it as typed.
+- [x] Quitting restores the terminal: cursor visible, no mouse reporting, no leftover screen.
 
 ### SQL
 
-Start with `/sql-demo`.
+Start with `sql demo`.
 
-- [ ] The tree shows the demo database with its tables; folding, unfolding and clicks work.
-- [ ] The draft is highlighted; completion pops up after `FROM ` and after `u.`.
+- [x] The tree shows the demo database with its tables; folding, unfolding and clicks work.
+- [x] The draft is highlighted; completion pops up after `FROM ` and after `u.`.
 - [ ] Ctrl+Enter runs the statement under the cursor; a bad column is underlined in red and F2
       jumps to it.
-- [ ] Results: the cell cursor moves with the arrows, the columns shown follow it, long text is cut
+- [x] Results: the cell cursor moves with the arrows, the columns shown follow it, long text is cut
       with `…`, NULL and `"NULL"` look different.
-- [ ] `/sql-data issues`: paging with `n`/`p`, `f` to filter, `s` and a header click to sort (▲/▼).
-- [ ] `/sql-writable`, edit a cell (yellow), add a row with `+` (green, `DEFAULT`), delete a row
-      (struck through), `/sql-save` shows the statements, Enter saves.
-- [ ] Alt+L shows the log; `/sql-begin` shows `● TRANSACTION` in the header until `/sql-rollback`.
-- [ ] `/sql-new-connection`: the form's fields, ticks and colour change all work.
+- [x] `sql go issues`: paging with `n`/`p`, `f` to filter, `s` and a header click to sort (▲/▼).
+- [x] `sql writable`, edit a cell (yellow), add a row with `+` (green, `DEFAULT`), delete a row
+      (struck through), `sql save` shows the statements, Enter saves.
+- [x] Alt+L shows the log; `sql begin` shows `● TRANSACTION` in the header until `sql rollback`.
+- [x] `sql new`: the form's fields, ticks and colour change all work.
 
 ### Settings
 
-- [ ] The settings tab shows the resolved paths; `c` creates `config.toml`.
-- [ ] An invalid value is refused with a readable error; Esc returns to the draft.
-- [ ] Leaving with unsaved edits asks for s / d / Esc.
-- [ ] A valid save shows **RESTART REQUIRED**.
+- [x] The settings tab shows the resolved paths; `c` creates `config.toml`.
+- [x] An invalid value is refused with a readable error; Esc returns to the draft.
+- [x] Leaving with unsaved edits asks for s / d / Esc.
+- [x] A valid save shows **RESTART REQUIRED**.
 
 ### Agent (with a provider configured, see below)
 
-- [ ] Replies stream in; Markdown (lists, code blocks) renders.
-- [ ] An edit or command asks for approval and shows the diff or exact command first.
-- [ ] Esc cancels a reply in progress.
+- [x] Replies stream in; Markdown (lists, code blocks) renders.
+- [x] An edit or command asks for approval and shows the diff or exact command first.
+- [x] Esc cancels a reply in progress.
 
 ### Results
 

@@ -13,7 +13,7 @@ fn sql_commands_switch_workspace_and_paste_edits_the_draft() {
     let Mode::CmdLine(line) = &app.mode else {
         panic!("connect menu must open command line")
     };
-    assert_eq!(line.text.iter().collect::<String>(), "sql-connect ");
+    assert_eq!(line.text.iter().collect::<String>(), "connect ");
     app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     app.handle_paste("SELECT 42;");
     let pane = app.panes.get(&app.focused_id()).unwrap();
@@ -31,8 +31,8 @@ fn sql_commands_switch_workspace_and_paste_edits_the_draft() {
         app.panes.get(&app.focused_id()).unwrap().save_state()["draft"],
         "SELECT 42;"
     );
-    assert!(app.registry.find_slash("sql-connect").is_some());
-    assert!(app.registry.find_slash("sql-run").is_some());
+    assert!(app.registry.find_slash("sql connect").is_some());
+    assert!(app.registry.find_slash("sql run").is_some());
 }
 
 #[test]
@@ -229,25 +229,25 @@ fn a_typed_filter_keeps_its_quotes() {
     tick_until(&mut app, "never connected", |app| {
         sql_status(app).starts_with("Connected")
     });
-    app.run_cmdline("/sql-data people");
+    app.run_cmdline("sql go people");
     tick_until(&mut app, "no data view", |app| {
         sql_status(app).starts_with("people: rows 1–3")
     });
     for (line, shown) in [
-        ("/sql-filter name = 'bob'", "people: rows 1–1"),
+        ("sql filter name = 'bob'", "people: rows 1–1"),
         (
-            "/sql-filter name = 'o''hara' OR name = \"name\"",
+            "sql filter name = 'o''hara' OR name = \"name\"",
             "people: rows 1–3",
         ),
         (
-            "/sql-filter  name = 'a  b' ",
+            "sql filter  name = 'a  b' ",
             "people: rows 1–1 · filter: name = 'a b'",
         ),
     ] {
         app.run_cmdline(line);
         tick_until(&mut app, line, |app| sql_status(app).starts_with(shown));
     }
-    app.run_cmdline("/sql-filter");
+    app.run_cmdline("sql filter");
     tick_until(&mut app, "filter not cleared", |app| {
         sql_status(app).starts_with("people: rows 1–3 ·")
     });
@@ -279,10 +279,10 @@ fn plain_text_in_the_command_bar_runs_as_sql_and_comes_back_from_the_history() {
     let before = draft(&app);
     let open = |app: &mut App| {
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
     };
+    // Tab on the empty command line switches to SQL.
     open(&mut app);
-    app.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
     let Mode::CmdLine(state) = &app.mode else {
         panic!("command line open")
     };
@@ -294,10 +294,10 @@ fn plain_text_in_the_command_bar_runs_as_sql_and_comes_back_from_the_history() {
     });
     assert_eq!(draft(&app), before, "the draft is left alone");
 
-    // `/` at the start goes back to commands; Up brings the SQL back in plain mode.
+    // Tab again goes back to commands; Up brings the SQL back in plain mode.
     open(&mut app);
-    app.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
-    app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
     let Mode::CmdLine(state) = &app.mode else {
         panic!()
     };

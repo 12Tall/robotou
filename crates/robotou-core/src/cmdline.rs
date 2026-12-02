@@ -1,4 +1,4 @@
-//! Parsing of command-line input such as `/open "my file.rs"`.
+//! Parsing of command-line input such as `open "my file.rs"`.
 
 /// Splits a command-line string into a command name and its arguments.
 ///
@@ -6,7 +6,7 @@
 /// group words containing spaces. Returns `None` when there is no command name.
 ///
 /// ```
-/// let (name, args) = robotou_core::cmdline::parse_cmdline("/open src/main.rs").unwrap();
+/// let (name, args) = robotou_core::cmdline::parse_cmdline("open src/main.rs").unwrap();
 /// assert_eq!(name, "open");
 /// assert_eq!(args, vec!["src/main.rs"]);
 /// ```
@@ -17,18 +17,22 @@ pub fn parse_cmdline(line: &str) -> Option<(String, Vec<String>)> {
     Some((name, iter.collect()))
 }
 
-/// The text after the command name, trimmed, exactly as typed: the argument of a raw command
-/// ([`crate::CommandSpec::raw`]).
+/// The text after the first `words` words, trimmed, exactly as typed: the argument of a raw
+/// command whose name is that many words.
 ///
 /// ```
-/// let rest = robotou_core::cmdline::rest_of_line("/sql-filter name = 'it''s'  ");
-/// assert_eq!(rest, "name = 'it''s'");
+/// let rest = robotou_core::cmdline::rest_after("sql filter name = 'x'", 2);
+/// assert_eq!(rest, "name = 'x'");
 /// ```
-pub fn rest_of_line(line: &str) -> &str {
-    let line = line.trim();
-    let line = line.strip_prefix('/').unwrap_or(line);
-    line.split_once(char::is_whitespace)
-        .map_or("", |(_, rest)| rest.trim())
+pub fn rest_after(line: &str, words: usize) -> &str {
+    let mut rest = line.trim();
+    rest = rest.strip_prefix('/').unwrap_or(rest);
+    for _ in 0..words {
+        rest = rest
+            .split_once(char::is_whitespace)
+            .map_or("", |(_, after)| after.trim_start());
+    }
+    rest.trim()
 }
 
 fn split_words(text: &str) -> Vec<String> {
@@ -68,7 +72,7 @@ mod tests {
 
     #[test]
     fn parses_command_with_argument() {
-        let (name, args) = parse_cmdline("/open src/main.rs").unwrap();
+        let (name, args) = parse_cmdline("open src/main.rs").unwrap();
         assert_eq!(name, "open");
         assert_eq!(args, vec!["src/main.rs"]);
     }
@@ -85,22 +89,23 @@ mod tests {
 
     #[test]
     fn the_rest_of_the_line_is_kept_as_typed() {
-        assert_eq!(rest_of_line("/sql-filter"), "");
-        assert_eq!(rest_of_line("  sql-filter   "), "");
+        assert_eq!(rest_after("sql filter", 2), "");
+        assert_eq!(rest_after("  /sql   filter   ", 2), "");
         assert_eq!(
-            rest_of_line("/sql-filter  a = 'x  y' AND \"b\" > 1 "),
+            rest_after("sql filter  a = 'x  y' AND \"b\" > 1 ", 2),
             "a = 'x  y' AND \"b\" > 1"
         );
-        assert_eq!(rest_of_line("/f\tx"), "x");
+        assert_eq!(rest_after("/f\tx", 1), "x");
+        assert_eq!(rest_after("filter x", 3), "");
     }
 
     #[test]
     fn quotes_group_words() {
-        let (name, args) = parse_cmdline(r#"/open "my notes/a b.txt""#).unwrap();
+        let (name, args) = parse_cmdline(r#"open "my notes/a b.txt""#).unwrap();
         assert_eq!(name, "open");
         assert_eq!(args, vec!["my notes/a b.txt"]);
-        let (_, args) = parse_cmdline("/run 'echo hi' x").unwrap();
-        assert_eq!(args, vec!["echo hi", "x"]);
+        let (_, args) = parse_cmdline("term run 'echo hi' x").unwrap();
+        assert_eq!(args, vec!["run", "echo hi", "x"]);
         let (_, args) = parse_cmdline(r#"/x "" y"#).unwrap();
         assert_eq!(args, vec!["", "y"]);
     }

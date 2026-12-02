@@ -330,7 +330,7 @@ impl TerminalPane {
     fn rename_active(&mut self, name: &str) -> Result<(), String> {
         let name = name.trim();
         if name.is_empty() {
-            return Err("usage: /rename <name>".into());
+            return Err("usage: term rename <name>".into());
         }
         let session = self
             .sessions
@@ -744,7 +744,7 @@ impl Pane for TerminalPane {
     }
 
     fn context_menu(&self) -> Vec<MenuItem> {
-        // Copy and paste first; then the Esc menu's entries.
+        // Copy and paste first; then the shortcut menu's entries.
         let mut items = self.menu();
         items.sort_by_key(|item| !matches!(item.key.as_str(), "y" | "p"));
         items
@@ -829,7 +829,7 @@ impl Pane for TerminalPane {
             "term.rename" => self.rename_active(&args.join(" ")),
             "term.run" => {
                 if args.is_empty() {
-                    Err("usage: /run <command>".into())
+                    Err("usage: term run <command>".into())
                 } else {
                     self.run_text(&args.join(" "))
                 }
@@ -875,7 +875,7 @@ impl Pane for TerminalPane {
                 None => Ok(()),
             },
             "term.rename_prompt" => {
-                ctx.run("cmdline.prefill", vec!["/rename ".into()]);
+                ctx.run("cmdline.prefill", vec!["term rename ".into()]);
                 Ok(())
             }
             _ => return false,

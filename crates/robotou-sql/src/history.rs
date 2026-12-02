@@ -1,4 +1,4 @@
-//! Statements the user ran, per database file, newest first: `/sql-history` in the SQL pane.
+//! Statements the user ran, per database file, newest first: `sql history` in the SQL pane.
 //! Ported from draft PR #8 (`pane/history.rs`), which kept them per named connection; main has
 //! no named connections, so the key is the database path.
 //!
