@@ -74,7 +74,11 @@ impl App {
             MouseEventKind::Down(MouseButton::Middle) => self.mouse_middle(ev),
             MouseEventKind::Up(MouseButton::Left) => {
                 self.drag = None;
-                self.press_target = None;
+                // The pane that got the press gets the release: a terminal ends its selection
+                // there, and a program that asked for the mouse is told the button is up.
+                if let Some(id) = self.press_target.take() {
+                    self.forward(id, ev, false);
+                }
             }
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => self.mouse_scroll(ev),
             _ => {}

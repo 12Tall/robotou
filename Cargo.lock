@@ -1966,7 +1966,6 @@ name = "robotou-browser"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "arboard",
  "directories",
  "insta",
  "ratatui",
@@ -1984,6 +1983,7 @@ dependencies = [
 name = "robotou-core"
 version = "0.1.0"
 dependencies = [
+ "arboard",
  "directories",
  "ignore",
  "nucleo-matcher",
@@ -2008,7 +2008,6 @@ dependencies = [
 name = "robotou-editor"
 version = "0.1.0"
 dependencies = [
- "arboard",
  "insta",
  "nucleo-matcher",
  "ratatui",

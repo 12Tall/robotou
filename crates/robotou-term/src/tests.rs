@@ -613,3 +613,109 @@ fn a_session_that_ends_by_itself_is_not_started_again() {
     assert!(pane.tab_labels()[pane.active].0.contains("(ended)"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn with_mods(mut ev: MouseEvent, mods: KeyModifiers) -> MouseEvent {
+    ev.modifiers = mods;
+    ev
+}
+
+/// Presses at `from`, drags to `to` and releases there, in pane cells (row 0 is the strip).
+fn drag(pane: &mut TerminalPane, from: (u16, u16), to: (u16, u16), mods: KeyModifiers) {
+    let mut ctx = Ctx::new();
+    for (kind, (column, row)) in [
+        (MouseEventKind::Down(MouseButton::Left), from),
+        (MouseEventKind::Drag(MouseButton::Left), to),
+        (MouseEventKind::Up(MouseButton::Left), to),
+    ] {
+        pane.handle_mouse(with_mods(mouse(kind, column, row), mods), &mut ctx);
+    }
+}
+
+#[test]
+fn dragging_over_text_selects_it_and_the_release_copies_it() {
+    let mut pane = detached();
+    let mut ctx = Ctx::new();
+    pane.run_command("term.paste", &["hello world".into()], &mut ctx);
+    let before = pane.pending_writes();
+    drag(&mut pane, (6, 1), (10, 1), KeyModifiers::NONE);
+    assert_eq!(pane.clipboard.get().as_deref(), Some("world"));
+    assert_eq!(pane.pending_writes(), before, "the shell is not told");
+    assert!(
+        pane.selection.is_some_and(|s| s.contains(0, 8)),
+        "still shown"
+    );
+
+    // A click without a drag clears the selection and copies nothing.
+    drag(&mut pane, (2, 1), (2, 1), KeyModifiers::NONE);
+    assert_eq!(pane.selection, None);
+    assert_eq!(pane.clipboard.get().as_deref(), Some("world"));
+
+    // Typing clears it too.
+    drag(&mut pane, (0, 1), (4, 1), KeyModifiers::NONE);
+    assert_eq!(pane.clipboard.get().as_deref(), Some("hello"));
+    pane.handle_key(key(KeyCode::Char('x'), KeyModifiers::NONE), &mut ctx);
+    assert_eq!(pane.selection, None);
+}
+
+#[test]
+fn a_double_click_copies_the_word() {
+    let mut pane = detached();
+    let mut ctx = Ctx::new();
+    pane.run_command("term.paste", &["cargo test --workspace".into()], &mut ctx);
+    ctx.set_double_click(true);
+    pane.handle_mouse(
+        mouse(MouseEventKind::Down(MouseButton::Left), 14, 1),
+        &mut ctx,
+    );
+    assert_eq!(pane.clipboard.get().as_deref(), Some("--workspace"));
+}
+
+#[test]
+fn with_a_program_using_the_mouse_shift_selects_and_a_plain_drag_goes_to_it() {
+    let mut pane = detached();
+    let mut ctx = Ctx::new();
+    pane.run_command(
+        "term.paste",
+        &["\x1b[?1002h\x1b[?1006hhello".into()],
+        &mut ctx,
+    );
+    drag(&mut pane, (0, 1), (4, 1), KeyModifiers::NONE);
+    assert_eq!(pane.clipboard.get(), None);
+    let sent = pane.pending_writes();
+    assert!(
+        sent.ends_with(b"\x1b[<0;1;1M\x1b[<32;5;1M\x1b[<0;5;1m"),
+        "press, drag and release go to the program: {sent:?}"
+    );
+    drag(&mut pane, (0, 1), (4, 1), KeyModifiers::SHIFT);
+    assert_eq!(pane.clipboard.get().as_deref(), Some("hello"));
+    assert_eq!(pane.pending_writes(), sent, "nothing more for the program");
+}
+
+#[test]
+fn ctrl_shift_c_and_v_copy_and_paste_and_never_reach_the_program() {
+    let mut pane = detached();
+    let mut ctx = Ctx::new();
+    pane.run_command("term.paste", &["echo one".into()], &mut ctx);
+    let ctrl_shift = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
+    let before = pane.pending_writes();
+    assert_eq!(
+        pane.handle_key(key(KeyCode::Char('C'), ctrl_shift), &mut ctx),
+        Handled::Yes
+    );
+    assert_eq!(
+        pane.pending_writes(),
+        before,
+        "no selection: nothing, not Ctrl+C"
+    );
+
+    drag(&mut pane, (5, 1), (7, 1), KeyModifiers::NONE);
+    pane.clipboard.set("other");
+    pane.handle_key(key(KeyCode::Char('C'), ctrl_shift), &mut ctx);
+    assert_eq!(pane.clipboard.get().as_deref(), Some("one"));
+
+    pane.handle_key(key(KeyCode::Char('V'), ctrl_shift), &mut ctx);
+    assert!(pane.pending_writes().ends_with(b"echo oneone"));
+    // The menu's entries do the same.
+    pane.run_command("term.paste_clipboard", &[], &mut ctx);
+    assert!(pane.pending_writes().ends_with(b"echo oneoneone"));
+}

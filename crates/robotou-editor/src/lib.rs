@@ -2,7 +2,6 @@
 //! `editor.*` commands; the text logic lives in [`buffer`] and the drawing in `view`.
 
 pub mod buffer;
-mod clipboard;
 mod complete;
 mod find;
 pub mod highlight;
@@ -30,10 +29,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use buffer::Buffer;
-use clipboard::Clipboard;
 use complete::{Actions, Completion, Signature};
 use find::{FindState, GotoPrompt};
 use highlight::Language;
+use robotou_core::clipboard::{Clipboard, Copied};
 
 /// Saved form of the open files: their paths with cursor and scroll, and the active index.
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -385,9 +384,8 @@ impl EditorPane {
         self.with_buf(|b| b.insert_text(text));
     }
 
-    /// Puts `text` on this editor's clipboard, so it pastes here even without a system
-    /// clipboard. True when the system clipboard took it too.
-    pub fn copy_to_clipboard(&mut self, text: &str) -> bool {
+    /// Puts `text` on the clipboard, which every pane shares, and says where it went.
+    pub fn copy_to_clipboard(&mut self, text: &str) -> Copied {
         self.line_copy = None;
         self.clipboard.set(text)
     }

@@ -6,6 +6,7 @@ description = "Pane API, layout tree, commands, keymap and session model for rob
 publish = false
 
 [dependencies]
+arboard.workspace = true
 ignore.workspace = true
 ratatui.workspace = true
 serde.workspace = true

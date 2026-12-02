@@ -7,10 +7,18 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget};
 
 use crate::keys::map_color;
+use crate::selection::Selection;
 
 /// Draws the visible part of `screen` into `area`. When `focused` and the program has not hidden
 /// the cursor, the cursor cell is drawn reversed. The cursor is not shown while scrolled back.
-pub fn draw_screen(area: Rect, buf: &mut Buffer, screen: &vt100::Screen, focused: bool) {
+/// Selected cells are drawn reversed too.
+pub fn draw_screen(
+    area: Rect,
+    buf: &mut Buffer,
+    screen: &vt100::Screen,
+    focused: bool,
+    selection: Option<&Selection>,
+) {
     let cursor = (focused && !screen.hide_cursor() && screen.scrollback() == 0)
         .then(|| screen.cursor_position());
     for row in 0..area.height {
@@ -36,6 +44,9 @@ pub fn draw_screen(area: Rect, buf: &mut Buffer, screen: &vt100::Screen, focused
                 modifiers |= Modifier::REVERSED;
             }
             if cursor == Some((row, col)) {
+                modifiers ^= Modifier::REVERSED;
+            }
+            if selection.is_some_and(|s| s.contains(row, col)) {
                 modifiers ^= Modifier::REVERSED;
             }
             let style = Style::default()

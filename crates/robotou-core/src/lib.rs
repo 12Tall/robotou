@@ -2,6 +2,7 @@
 //! command-line parsing, the session model and the workspace file backend contract. This crate
 //! does no terminal I/O.
 
+pub mod clipboard;
 pub mod cmdline;
 pub mod command;
 pub mod config;

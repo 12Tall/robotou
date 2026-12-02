@@ -8,6 +8,7 @@
 mod keys;
 mod mouse;
 mod relaunch;
+mod selection;
 mod session;
 mod view;
 
@@ -22,11 +23,13 @@ use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Constraint, Layout, Rect};
+use robotou_core::clipboard::{copied_note, Clipboard};
 use robotou_core::{find_url_at, Ctx, Handled, MenuItem, Pane, PaneEvent, PaneKind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use vt100::MouseProtocolMode;
 
+use selection::Selection;
 use session::{clamp_size, Size, TermSession};
 
 pub use session::{default_shell, shell_name};
@@ -74,6 +77,11 @@ pub struct TerminalPane {
     size: Size,
     /// Why the first shell could not start, shown instead of the screen.
     start_error: Option<String>,
+    /// Text selected with the mouse on the active session's screen.
+    selection: Option<Selection>,
+    /// A left button press started `selection` and has not been released yet.
+    selecting: bool,
+    clipboard: Clipboard,
 }
 
 impl TerminalPane {
@@ -89,6 +97,9 @@ impl TerminalPane {
             started: false,
             size: (24, 80),
             start_error: None,
+            selection: None,
+            selecting: false,
+            clipboard: Clipboard::new(),
         }
     }
 
@@ -99,6 +110,7 @@ impl TerminalPane {
         let mut pane = TerminalPane::new(root);
         pane.detached = true;
         pane.started = true;
+        pane.clipboard = Clipboard::internal_only();
         pane
     }
 
@@ -296,6 +308,7 @@ impl TerminalPane {
             return;
         }
         self.active = (self.active as i64 + i64::from(delta)).rem_euclid(count) as usize;
+        self.selection = None;
         self.sessions[self.active].unread = false;
     }
 
@@ -367,8 +380,83 @@ impl TerminalPane {
         Ok(())
     }
 
+    /// Copies the selected text to the clipboard and says so.
+    fn copy_selection(&mut self, ctx: &mut Ctx) {
+        let Some(selection) = self.selection else {
+            ctx.notify("nothing selected: drag over text with the mouse (Shift+drag in programs that use the mouse)");
+            return;
+        };
+        let Some(session) = self.sessions.get(self.active) else {
+            return;
+        };
+        let text = session.screen_with(|screen| selection.text(screen));
+        if text.is_empty() {
+            return;
+        }
+        let copied = self.clipboard.set(&text);
+        let count = text.chars().count();
+        let unit = if count == 1 {
+            "character"
+        } else {
+            "characters"
+        };
+        ctx.notify(format!("copied {count} {unit}{}", copied_note(copied)));
+    }
+
+    /// Pastes the clipboard into the active session.
+    fn paste_clipboard(&mut self) -> Result<(), String> {
+        match self.clipboard.get() {
+            Some(text) => self.paste(&text),
+            None => Err("the clipboard is empty".into()),
+        }
+    }
+
+    /// A left press, drag or release in the screen when it selects text rather than going to the
+    /// program. A double click selects the word under the pointer; a drag selects from the press
+    /// to the pointer; the release copies. A click without a drag clears the selection.
+    fn select_mouse(&mut self, ev: &MouseEvent, ctx: &mut Ctx) -> Handled {
+        let (rows, cols) = self.size;
+        let cell = (
+            ev.row.min(rows.saturating_sub(1)),
+            ev.column.min(cols.saturating_sub(1)),
+        );
+        match ev.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.selection = None;
+                self.selecting = false;
+                if ctx.double_click() {
+                    let word = self.sessions.get(self.active).and_then(|session| {
+                        session.screen_with(|screen| selection::word_at(screen, cell.0, cell.1))
+                    });
+                    if word.is_some() {
+                        self.selection = word;
+                        self.copy_selection(ctx);
+                    }
+                } else {
+                    self.selection = Some(Selection::at(cell));
+                    self.selecting = true;
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if let Some(selection) = &mut self.selection {
+                    selection.head = cell;
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                self.selecting = false;
+                match self.selection {
+                    Some(selection) if !selection.is_click() => self.copy_selection(ctx),
+                    _ => self.selection = None,
+                }
+            }
+            _ => return Handled::No,
+        }
+        Handled::Yes
+    }
+
     fn paste(&mut self, text: &str) -> Result<(), String> {
         self.open_if_empty()?;
+        self.selection = None;
         if let Some(session) = self.sessions.get_mut(self.active) {
             let bytes = keys::paste_bytes(text, session.screen_with(|s| s.bracketed_paste()));
             session.set_scrollback(0);
@@ -405,6 +493,7 @@ impl TerminalPane {
 
     /// Scrolls the active view by `delta` rows (positive = further back).
     fn scroll(&mut self, delta: isize) {
+        self.selection = None;
         if let Some(session) = self.sessions.get(self.active) {
             let rows = session.scrollback().saturating_add_signed(delta);
             session.set_scrollback(rows);
@@ -454,6 +543,23 @@ impl TerminalPane {
                 ctx.run("browser.new_tab", vec![url]);
                 return Handled::Yes;
             }
+        }
+        // Text is selected with the left button, unless the program asked for the mouse; then
+        // Shift selects, as in other terminals.
+        let left = matches!(
+            ev.kind,
+            MouseEventKind::Down(MouseButton::Left)
+                | MouseEventKind::Drag(MouseButton::Left)
+                | MouseEventKind::Up(MouseButton::Left)
+        );
+        let pressed_here = ev.kind == MouseEventKind::Down(MouseButton::Left);
+        if left
+            && (self.selecting
+                || (pressed_here
+                    && (mode == MouseProtocolMode::None
+                        || ev.modifiers.contains(KeyModifiers::SHIFT))))
+        {
+            return self.select_mouse(&body, ctx);
         }
         match (ev.kind, mode) {
             (MouseEventKind::ScrollUp, MouseProtocolMode::None) => self.scroll(3),
@@ -508,16 +614,39 @@ impl Pane for TerminalPane {
         if body.is_empty() {
             return;
         }
+        let selection = self.selection;
         if let Some(session) = self.sessions.get_mut(self.active) {
             session.unread = false;
             session.resize((body.height, body.width));
-            session.screen_with(|screen| view::draw_screen(body, buf, screen, focused));
+            session.screen_with(|screen| {
+                view::draw_screen(body, buf, screen, focused, selection.as_ref())
+            });
         }
     }
 
-    fn handle_key(&mut self, key: KeyEvent, _ctx: &mut Ctx) -> Handled {
+    fn handle_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
         if key.kind == KeyEventKind::Release || self.sessions.is_empty() {
             return Handled::No;
+        }
+        // Ctrl+Shift+C and Ctrl+Shift+V copy and paste, as in other terminals; the program never
+        // sees them (it could not tell them from Ctrl+C and Ctrl+V).
+        if key
+            .modifiers
+            .contains(KeyModifiers::CONTROL | KeyModifiers::SHIFT)
+        {
+            match key.code {
+                KeyCode::Char('c' | 'C') => {
+                    self.copy_selection(ctx);
+                    return Handled::Yes;
+                }
+                KeyCode::Char('v' | 'V') => {
+                    if let Err(message) = self.paste_clipboard() {
+                        ctx.notify(message);
+                    }
+                    return Handled::Yes;
+                }
+                _ => {}
+            }
         }
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         if shift && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
@@ -539,6 +668,7 @@ impl Pane for TerminalPane {
         };
         session.set_scrollback(0);
         session.write(&bytes);
+        self.selection = None;
         Handled::Yes
     }
 
@@ -597,6 +727,8 @@ impl Pane for TerminalPane {
             ("x", "close session", "term.close"),
             ("r", "rename session", "term.rename_prompt"),
             ("u", "scroll to bottom", "term.scroll_bottom"),
+            ("y", "copy selection", "term.copy"),
+            ("p", "paste", "term.paste_clipboard"),
         ]
         .into_iter()
         .map(|(key, label, command)| MenuItem {
@@ -609,6 +741,8 @@ impl Pane for TerminalPane {
 
     fn hints(&self) -> Vec<(String, String)> {
         [
+            ("drag", "select and copy"),
+            ("Ctrl+Shift+V", "paste"),
             ("Alt+T", "new"),
             ("Alt+W", "close"),
             ("Alt+←/→", "switch"),
@@ -720,6 +854,11 @@ impl Pane for TerminalPane {
                 }
                 Ok(())
             }
+            "term.copy" => {
+                self.copy_selection(ctx);
+                Ok(())
+            }
+            "term.paste_clipboard" => self.paste_clipboard(),
             "term.paste" => match args.first() {
                 Some(text) => self.paste(text),
                 None => Ok(()),
