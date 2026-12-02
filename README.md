@@ -11,7 +11,7 @@ A terminal workspace (TUI) for coding, AI agents, SQL and office work, written i
 - Multi-file editor with syntax highlighting, find/replace, system clipboard and LSP integration.
 - Shell terminal tabs and a Git panel with log, diffs, stage/unstage, commit and push.
 - Multi-provider AI chats, context mentions and approval-gated editing, command and network tools.
-- Text-mode browser with page tabs, history, forms and Agent web tools (no JavaScript).
+- Browser with page tabs, history, forms and Agent web tools; with a Chromium installed, pages run their JavaScript, and a pixel view shows them as Chromium draws them (Kitty, iTerm2, sixel or half blocks).
 - SQLite workspace with read-only-by-default connections, SQL editing, schema browsing and capped results.
 - Validated configuration editor with save/discard prompts and external-change detection; restart to apply.
 

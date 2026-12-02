@@ -429,6 +429,10 @@ pub trait Pane {
     fn wants_esc(&self) -> bool {
         false
     }
+    /// What Esc does while [`Pane::wants_esc`], for the hint line: `Esc <this>`.
+    fn esc_hint(&self) -> String {
+        "cancels".into()
+    }
     /// Text for the status line while this pane has focus, e.g. the cursor position.
     fn status(&self) -> Option<String> {
         None

@@ -7,6 +7,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
 use robotou_core::keymap::Chord;
+use robotou_core::PaneKind;
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::App;
@@ -110,25 +111,32 @@ pub fn hints(app: &App) -> (Vec<Hint>, usize) {
         .keymap
         .chord_for("palette.open")
         .unwrap_or_else(|| "Ctrl+Shift+A".to_string());
-    let program_has_esc = app
+    let esc_hint = app
         .panes
         .get(&app.focused_id())
-        .is_some_and(|p| p.wants_esc());
-    let global = if program_has_esc {
-        // A full-screen program (vim, htop, tmux) gets Esc; robotou's shortcuts still work.
-        let leave = app
-            .keymap
-            .chord_for("panel.toggle_terminal")
-            .unwrap_or_else(|| "Alt+F12".to_string());
-        vec![
-            Hint {
-                key: "Esc".into(),
-                label: "goes to the program".into(),
-                action: HintAction::None,
-            },
-            Hint::command(leave, "terminal panel", "panel.toggle_terminal"),
-            Hint::command(palette, "all actions", "palette.open"),
-        ]
+        .filter(|p| p.wants_esc())
+        .map(|p| p.esc_hint());
+    let global = if let Some(label) = esc_hint {
+        // The pane takes Esc (a full-screen program, the page in the pixel view, something to
+        // cancel); robotou's shortcuts still work.
+        let mut global = vec![Hint {
+            key: "Esc".into(),
+            label,
+            action: HintAction::None,
+        }];
+        if app.focused_kind() == PaneKind::Terminal {
+            let leave = app
+                .keymap
+                .chord_for("panel.toggle_terminal")
+                .unwrap_or_else(|| "Alt+F12".to_string());
+            global.push(Hint::command(
+                leave,
+                "terminal panel",
+                "panel.toggle_terminal",
+            ));
+        }
+        global.push(Hint::command(palette, "all actions", "palette.open"));
+        global
     } else {
         vec![
             Hint::command("Esc", "command", "cmdline.open"),

@@ -6,6 +6,8 @@ mod draw;
 mod keys;
 mod mouse;
 mod page;
+mod pixels;
+pub use pixels::Graphics;
 #[cfg(test)]
 mod tests;
 
@@ -45,6 +47,12 @@ pub struct Settings {
     pub search_url: String,
     /// The page a new tab opens.
     pub home: String,
+    /// What loads pages: Chromium (scripts run) or the built-in text engine.
+    pub engine: crate::chromium::Engine,
+    /// The Chromium to use instead of looking for one.
+    pub chromium: Option<String>,
+    /// How the pixel view shows images.
+    pub graphics: pixels::Graphics,
 }
 
 impl Default for Settings {
@@ -52,6 +60,9 @@ impl Default for Settings {
         Settings {
             search_url: DEFAULT_SEARCH_URL.to_string(),
             home: "about:home".to_string(),
+            engine: crate::chromium::Engine::Auto,
+            chromium: None,
+            graphics: pixels::Graphics::Auto,
         }
     }
 }
@@ -63,6 +74,9 @@ impl Settings {
         struct Browser {
             search_url: Option<String>,
             home: Option<String>,
+            engine: Option<String>,
+            chromium: Option<String>,
+            graphics: Option<String>,
         }
         #[derive(Deserialize)]
         struct File {
@@ -81,6 +95,22 @@ impl Settings {
                 return Err("[browser] home must use http, https or about".into());
             }
             settings.home = home;
+        }
+        if let Some(engine) = file.browser.engine {
+            settings.engine = crate::chromium::Engine::parse(&engine).ok_or_else(|| {
+                format!("[browser] engine must be auto, chromium or text, not `{engine}`")
+            })?;
+        }
+        if let Some(graphics) = file.browser.graphics {
+            settings.graphics = pixels::Graphics::parse(&graphics).ok_or_else(|| {
+                format!(
+                    "[browser] graphics must be auto, kitty, sixel, iterm2 or halfblocks, \
+                     not `{graphics}`"
+                )
+            })?;
+        }
+        if let Some(path) = file.browser.chromium {
+            settings.chromium = Some(path).filter(|p| !p.trim().is_empty());
         }
         Ok(settings)
     }
@@ -148,6 +178,10 @@ pub struct BrowserPane {
     page_height: usize,
     /// Columns of the pane at the last render.
     page_width: u16,
+    /// The engine and Chromium tab the fetcher uses.
+    chromium: crate::chromium::Link,
+    /// The page as Chromium draws it, instead of the text layout.
+    pixels: Option<pixels::PixelView>,
 }
 
 fn about_url(name: &str) -> Url {
@@ -176,11 +210,14 @@ impl BrowserPane {
             tabs.push(tab);
         }
         let active = saved.active.min(tabs.len() - 1);
+        let fetcher = Fetcher::new();
         BrowserPane {
             tabs,
             active,
             global_history: saved.history,
-            fetcher: Arc::new(Mutex::new(Fetcher::new())),
+            chromium: fetcher.chromium(),
+            fetcher: Arc::new(Mutex::new(fetcher)),
+            pixels: None,
             settings: Settings::default(),
             address: None,
             hints: None,
@@ -197,7 +234,64 @@ impl BrowserPane {
     /// settings stay as they were.
     pub fn configure(&mut self, config_toml: &str) -> Result<(), String> {
         self.settings = self.settings.with_config(config_toml)?;
+        self.chromium
+            .configure(self.settings.engine, self.settings.chromium.clone());
         Ok(())
+    }
+
+    /// Switches between the text view and the pixel view, where the page shows as Chromium
+    /// draws it and takes clicks and keys. Returns what to tell the user: why the pixel view
+    /// cannot open, or that the text view is back. (While it is open, the pane's status says so.)
+    pub fn toggle_pixels(&mut self) -> Option<String> {
+        self.try_toggle_pixels().err()
+    }
+
+    fn try_toggle_pixels(&mut self) -> Result<(), String> {
+        if self.pixels.is_some() {
+            self.leave_pixels();
+            return Err("text view".into());
+        }
+        let url = self.active_tab().current().url.clone();
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err("the pixel view shows web pages: open one first".into());
+        }
+        let page = match self.chromium.page() {
+            Ok(Some(page)) => page,
+            Ok(None) => {
+                return Err(match self.chromium.unavailable() {
+                    Some(why) => format!("the pixel view needs Chromium: {why}"),
+                    None => "the pixel view needs Chromium: [browser] engine is text".into(),
+                })
+            }
+            Err(why) => return Err(format!("the pixel view needs Chromium: {why}")),
+        };
+        // The tab may show a page loaded before Chromium was used: show it there too.
+        if page.url().as_ref() != Some(&url) {
+            let page = Arc::clone(&page);
+            std::thread::spawn(move || {
+                let _ = page.load(&FetchRequest::get(url));
+            });
+        }
+        self.pixels = Some(pixels::PixelView::new(page, self.settings.graphics));
+        Ok(())
+    }
+
+    /// Back to the text view, at the page the pixel view ended on.
+    fn leave_pixels(&mut self) {
+        let Some(view) = self.pixels.take() else {
+            return;
+        };
+        let current = self.active_tab().current().url.clone();
+        match view.page().url() {
+            Some(url) if url != current => self.navigate(FetchRequest::get(url)),
+            // Scripts may have changed the page without navigating: read it again.
+            _ => self.reload(),
+        }
+    }
+
+    /// Whether the pixel view is on.
+    pub fn pixel_view(&self) -> bool {
+        self.pixels.is_some()
     }
 
     /// The settings in use.
@@ -657,6 +751,11 @@ impl BrowserPane {
             "browser.back" => self.go(-1, ctx),
             "browser.forward" => self.go(1, ctx),
             "browser.reload" => self.reload(),
+            "browser.pixels" => {
+                if let Some(message) = self.toggle_pixels() {
+                    ctx.notify(message);
+                }
+            }
             "browser.home" => {
                 let home = self.home_url();
                 self.navigate(FetchRequest::get(home));
@@ -819,6 +918,7 @@ impl Pane for BrowserPane {
             ("y", "copy URL", "browser.copy_url"),
             ("u", "home", "browser.home"),
             ("i", "send page to agent", "browser.send_page"),
+            ("p", "pixel view / text view", "browser.pixels"),
         ]
         .into_iter()
         .map(|(key, label, command)| MenuItem {
@@ -830,6 +930,12 @@ impl Pane for BrowserPane {
     }
 
     fn hints(&self) -> Vec<(String, String)> {
+        if self.pixels.is_some() {
+            return [("Alt+P", "text view"), ("Ctrl+L", "address")]
+                .into_iter()
+                .map(|(key, label)| (key.to_string(), label.to_string()))
+                .collect();
+        }
         [
             ("Ctrl+L", "address"),
             ("f", "hints"),
@@ -838,6 +944,7 @@ impl Pane for BrowserPane {
             ("b", "back"),
             ("/", "find"),
             ("t", "new tab"),
+            ("Alt+P", "pixels"),
         ]
         .into_iter()
         .map(|(key, label)| (key.to_string(), label.to_string()))
@@ -878,15 +985,25 @@ impl Pane for BrowserPane {
     }
 
     fn tick(&mut self) -> bool {
-        self.poll()
+        self.poll() | self.pixels.as_ref().is_some_and(|v| v.has_new_frame())
     }
 
     fn tick_ctx(&mut self, _ctx: &mut Ctx) -> bool {
-        self.poll()
+        self.tick()
+    }
+
+    fn esc_hint(&self) -> String {
+        if self.pixels.is_some() && self.address.is_none() {
+            "goes to the page".into()
+        } else {
+            "cancels".into()
+        }
     }
 
     fn wants_esc(&self) -> bool {
-        self.address.is_some()
+        // In the pixel view, Esc is the page's (closing its dialogs and menus).
+        self.pixels.is_some()
+            || self.address.is_some()
             || self.hints.is_some()
             || !self.pending.is_empty()
             || self.active_tab().field_edit.is_some()

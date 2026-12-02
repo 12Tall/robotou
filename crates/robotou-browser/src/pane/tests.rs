@@ -586,7 +586,7 @@ fn menu_keys_are_context_keys_that_do_not_shadow_globals() {
     let pane = BrowserPane::new();
     for item in pane.menu() {
         assert!(!global.contains(&item.key.as_str()), "{} shadows", item.key);
-        assert!("bcdimruxy".contains(&item.key), "{}", item.key);
+        assert!("bcdimpruxy".contains(&item.key), "{}", item.key);
     }
 }
 
@@ -679,4 +679,94 @@ fn hint_codes_are_letters_then_pairs() {
     assert_eq!(many[0], "aa");
     assert_eq!(many[1], "as");
     assert_eq!(many[9], "sa");
+}
+
+/// With Chromium: the page's scripts run in the text view; the pixel view draws frames and
+/// sends keys to the page, and the text view comes back at the page it ended on. Skipped when
+/// there is no Chromium on this machine.
+#[test]
+fn chromium_text_view_runs_scripts_and_the_pixel_view_takes_keys() {
+    if crate::chromium::find(None).is_none() {
+        eprintln!("no Chromium here: skipped");
+        return;
+    }
+    install_test_agent();
+    // The app-wide Chromium this test starts is stopped when it ends, passed or not.
+    struct Stop;
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            crate::chromium::shutdown();
+        }
+    }
+    let _stop = Stop;
+    let base = serve(|req: &Req| {
+        if req.target.starts_with("/two") {
+            Reply::text(200, "<title>Two</title><h1>page two</h1>")
+        } else {
+            Reply::text(
+                200,
+                "<title>One</title><div id=app></div><script>document.getElementById('app')\
+                 .innerHTML = '<p>made by script</p><a href=\"/two\">next</a>'</script>",
+            )
+        }
+    });
+    let mut pane = BrowserPane::new();
+    pane.configure("[browser]\nengine = \"chromium\"\n")
+        .unwrap();
+    open(&mut pane, &format!("{base}/one"));
+    settle_long(&mut pane);
+    assert!(
+        screen(&mut pane).contains("made by script"),
+        "{}",
+        screen(&mut pane)
+    );
+
+    key(&mut pane, KeyCode::Char('p'), KeyModifiers::ALT);
+    assert!(pane.pixel_view());
+    // Frames come once the view is drawn.
+    let start = Instant::now();
+    loop {
+        draw(&mut pane, 80, 24);
+        if pane.pixels.as_ref().is_some_and(|v| v.shown_any()) {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "no frame drawn");
+        thread::sleep(Duration::from_millis(50));
+    }
+    press(&mut pane, KeyCode::Tab);
+    press(&mut pane, KeyCode::Enter);
+    let start = Instant::now();
+    while pane
+        .pixels
+        .as_ref()
+        .and_then(|v| v.page().url())
+        .is_none_or(|u| !u.path().starts_with("/two"))
+    {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "the link was not followed"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    key(&mut pane, KeyCode::Char('p'), KeyModifiers::ALT);
+    assert!(!pane.pixel_view());
+    settle_long(&mut pane);
+    assert_eq!(url_of(&pane), format!("{base}/two"));
+    assert!(screen(&mut pane).contains("page two"));
+}
+
+/// Like `settle`, with time for Chromium.
+fn settle_long(pane: &mut BrowserPane) {
+    let start = Instant::now();
+    loop {
+        pane.tick();
+        if !pane.tabs().iter().any(PageTab::is_loading) {
+            return;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "page did not load"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
 }

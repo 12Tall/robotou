@@ -1599,6 +1599,11 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("browser.open", "Browser: open URL")
             .slash("web go")
             .args("<url>"),
+        CommandSpec::new(
+            "browser.pixels",
+            "Browser: pixel view (the page as Chromium draws it) / text view",
+        )
+        .slash("web pixels"),
         CommandSpec::new("browser.search", "Browser: search the web")
             .slash("web")
             .args("<query>"),
