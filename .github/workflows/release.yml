@@ -1,11 +1,23 @@
 name: Release
 
+# Two kinds of release, both built from a commit that passed CI:
+# - `nightly`: each time CI passes on a push to main, binaries of that commit replace the
+#   previous ones in a rolling pre-release, at fixed download links.
+# - `v*` tags: a versioned release.
 on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
   push:
     tags: ["v*"]
 
 permissions:
   contents: write
+
+concurrency:
+  group: release-${{ github.event_name == 'push' && github.ref || 'nightly' }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -13,6 +25,12 @@ env:
 jobs:
   build:
     name: Build ${{ matrix.target }}
+    # For CI runs: only a push to main of this repository that passed.
+    if: >-
+      github.event_name == 'push' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -27,8 +45,15 @@ jobs:
           - os: macos-latest
             target: aarch64-apple-darwin
             archive: tar.gz
+    env:
+      # The commit CI checked, or the tag's.
+      SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+      # Versioned names for tags; fixed names for nightly, so its links do not change.
+      NAME: ${{ github.event_name == 'push' && format('robotou-{0}-{1}', github.ref_name, matrix.target) || format('robotou-{0}', matrix.target) }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SHA }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -37,22 +62,20 @@ jobs:
         if: matrix.archive == 'tar.gz'
         shell: bash
         run: |
-          name=robotou-${{ github.ref_name }}-${{ matrix.target }}
-          mkdir "$name"
-          cp target/${{ matrix.target }}/release/robotou "$name/"
-          cp README.md "$name/"
-          tar czf "$name.tar.gz" "$name"
-          echo "ASSET=$name.tar.gz" >> "$GITHUB_ENV"
+          mkdir "$NAME"
+          cp target/${{ matrix.target }}/release/robotou "$NAME/"
+          cp README.md "$NAME/"
+          tar czf "$NAME.tar.gz" "$NAME"
+          echo "ASSET=$NAME.tar.gz" >> "$GITHUB_ENV"
       - name: Package (windows)
         if: matrix.archive == 'zip'
         shell: pwsh
         run: |
-          $name = "robotou-${{ github.ref_name }}-${{ matrix.target }}"
-          New-Item -ItemType Directory $name | Out-Null
-          Copy-Item target/${{ matrix.target }}/release/robotou.exe $name/
-          Copy-Item README.md $name/
-          Compress-Archive -Path $name -DestinationPath "$name.zip"
-          "ASSET=$name.zip" | Out-File -FilePath $env:GITHUB_ENV -Append
+          New-Item -ItemType Directory $env:NAME | Out-Null
+          Copy-Item target/${{ matrix.target }}/release/robotou.exe $env:NAME/
+          Copy-Item README.md $env:NAME/
+          Compress-Archive -Path $env:NAME -DestinationPath "$env:NAME.zip"
+          "ASSET=$env:NAME.zip" | Out-File -FilePath $env:GITHUB_ENV -Append
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.target }}
@@ -62,12 +85,27 @@ jobs:
     name: Publish GitHub release
     needs: build
     runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
-      - uses: softprops/action-gh-release@v2
+      - name: Publish the version
+        if: github.event_name == 'push'
+        uses: softprops/action-gh-release@v2
         with:
           files: dist/*
           generate_release_notes: true
+      - name: Replace nightly
+        if: github.event_name == 'workflow_run'
+        run: |
+          gh release delete nightly --cleanup-tag --yes || true
+          gh release create nightly dist/* \
+            --target "$SHA" \
+            --prerelease \
+            --title "Nightly (${SHA::7})" \
+            --notes "Built from $SHA, which passed CI on main. Replaced by each newer commit that passes; for a fixed version, use a versioned release."
