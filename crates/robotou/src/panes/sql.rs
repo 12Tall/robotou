@@ -139,6 +139,12 @@ impl Conn {
 
 pub struct SqlPane {
     editor: EditorPane,
+    /// A command for the app to run on the next tick: a database the form named that is not a
+    /// file here, which the app opens (from the remote workspace's host, say).
+    handoff: Option<(&'static str, String)>,
+    /// A remote workspace is open (`sql.remote_mode`): the form hands a path that is not a
+    /// file here to the app.
+    remote: bool,
     /// The databases, in the order they were opened; never empty. `active` is the one the
     /// draft, the results and the commands work on.
     conns: Vec<Conn>,
@@ -321,6 +327,8 @@ impl SqlPane {
                 robotou_core::config::data_dir().map(|d| d.join(robotou_sql::demo::FILE_NAME))
             },
             demo: None,
+            handoff: None,
+            remote: false,
         };
         if !cfg!(test) {
             pane.connections_file = robotou_core::config::config_dir()
@@ -400,11 +408,24 @@ impl SqlPane {
     /// Enter in the form: checks it, saves the entry and opens the database.
     fn submit_wizard(&mut self) -> Result<()> {
         let form = self.wizard.clone().context("no form")?;
-        let path = form.path.trim();
-        if path.is_empty() {
+        let typed = form.path.trim();
+        if typed.is_empty() {
             bail!("enter the database file");
         }
-        let path = PathBuf::from(path);
+        let path = PathBuf::from(typed);
+        // Not a file here: the app opens it, from the remote workspace's host when it is one
+        // there (or says it is not found).
+        let local = if path.is_absolute() {
+            path.clone()
+        } else {
+            std::env::current_dir()?.join(&path)
+        };
+        if self.remote && !form.create && !local.is_file() {
+            self.wizard = None;
+            self.handoff = Some(("sql.connect", typed.to_string()));
+            self.message = format!("Opening {typed}...");
+            return Ok(());
+        }
         let path = if path.is_absolute() {
             path
         } else {
@@ -2092,6 +2113,10 @@ impl Pane for SqlPane {
             self.report(result, ctx);
             return true;
         }
+        if id == "sql.remote_mode" {
+            self.remote = args.first().is_some_and(|a| a == "on");
+            return true;
+        }
         if id == "sql.agent_query" {
             self.agent_query(args.first().map_or("", String::as_str), ctx);
             return true;
@@ -2444,6 +2469,10 @@ impl Pane for SqlPane {
 
     fn tick_ctx(&mut self, ctx: &mut Ctx) -> bool {
         let mut changed = self.editor.tick();
+        if let Some((command, arg)) = self.handoff.take() {
+            ctx.run(command, vec![arg]);
+            changed = true;
+        }
         changed |= self.demo_ready();
         let edited = self
             .editor

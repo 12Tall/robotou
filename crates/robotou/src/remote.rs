@@ -559,6 +559,7 @@ impl App {
         });
         // New terminals are on the host from now on.
         self.run_on_terminal("term.remote_mode", &["on".into()]);
+        self.tell_sql_panes(true);
         self.remote.workspace = Some(RemoteWorkspace {
             destination: destination.to_string(),
             key: key.to_string(),
@@ -857,10 +858,24 @@ impl App {
         }
     }
 
+    /// Tells the SQL panes whether a remote workspace is open: then a database their form names
+    /// that is not a file here is opened from the host.
+    pub(crate) fn tell_sql_panes(&mut self, remote: bool) {
+        let arg = [if remote { "on" } else { "off" }.to_string()];
+        for pane in self
+            .panes
+            .values_mut()
+            .filter(|p| p.kind() == robotou_core::PaneKind::Sql)
+        {
+            pane.run_command("sql.remote_mode", &arg, &mut robotou_core::Ctx::new());
+        }
+    }
+
     /// `remote close`: back to the local files tree. The connection stays.
     pub(crate) fn remote_close(&mut self) {
         match self.remote.workspace.take() {
             Some(ws) => {
+                self.tell_sql_panes(false);
                 self.close_remote_terminals(&ws.terminals);
                 self.lsp.clear_remote();
                 self.stop_host_debugging();
