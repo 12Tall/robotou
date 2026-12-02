@@ -48,6 +48,8 @@ jobs:
     env:
       # The commit CI checked, or the tag's.
       SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+      # Built into the binary: `robotou --version` shows it and `robotou update` compares it.
+      ROBOTOU_COMMIT: ${{ github.event.workflow_run.head_sha || github.sha }}
       # Versioned names for tags; fixed names for nightly, so its links do not change.
       NAME: ${{ github.event_name == 'push' && format('robotou-{0}-{1}', github.ref_name, matrix.target) || format('robotou-{0}', matrix.target) }}
     steps:

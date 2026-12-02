@@ -74,12 +74,24 @@ pub fn start(session_name: &str, fresh: bool) -> App {
         }
         Err(err) => Some(err),
     };
+    let update_notice = match crate::update::settings_from_toml(&config_text) {
+        Ok(settings) => {
+            app.update_check = crate::update::check_in_background(settings);
+            None
+        }
+        Err(err) => Some(err),
+    };
     app.run_command("browser.configure", vec![config_text.clone()]);
     app.run_command(
         "agent.configure",
         vec![root.to_string_lossy().into_owned(), config_text],
     );
-    if let Some(message) = notice.or(lsp_notice).or(remote_notice).or(files_notice) {
+    if let Some(message) = notice
+        .or(lsp_notice)
+        .or(remote_notice)
+        .or(files_notice)
+        .or(update_notice)
+    {
         app.notify(message);
     }
     app
