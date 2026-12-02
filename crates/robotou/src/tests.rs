@@ -937,6 +937,29 @@ fn diff_from_the_changes_list_opens_a_read_only_buffer() {
     assert!(screen(&mut app).contains("+two"), "the diff text is shown");
 }
 
+#[test]
+fn alt_d_shows_the_files_unsaved_edits_and_changes_since_the_last_commit() {
+    let Some(repo) = GitFixture::new("changes") else {
+        return;
+    };
+    std::fs::write(repo.dir.join("notes.txt"), "one\ntwo\n").expect("edit");
+    std::fs::write(repo.dir.join("other.txt"), "other\n").expect("new file");
+    let mut app = App::new_with_root(&repo.dir);
+    app.open_file(repo.dir.join("notes.txt"));
+    app.execute("editor.insert_text", vec!["zero\n".into()])
+        .unwrap();
+    press(&mut app, KeyCode::Char('d'), KeyModifiers::ALT);
+    wait_for(&mut app, |app| screen(app).contains("changes: notes.txt"));
+    let shown = screen(&mut app);
+    assert!(shown.contains("+zero"), "the unsaved edit: {shown}");
+    assert!(shown.contains("+two"), "the saved change: {shown}");
+    assert!(!shown.contains("+other"), "only this file: {shown}");
+
+    // Again, on the diff tab (no file): everything.
+    press(&mut app, KeyCode::Char('d'), KeyModifiers::ALT);
+    wait_for(&mut app, |app| screen(app).contains("+other"));
+}
+
 /// Ticks the app until `done` holds, for up to ten seconds.
 fn wait_for(app: &mut App, done: impl Fn(&mut App) -> bool) {
     for _ in 0..1000 {

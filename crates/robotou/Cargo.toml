@@ -10,6 +10,7 @@ name = "robotou"
 path = "src/main.rs"
 
 [dependencies]
+similar = "2"
 serde.workspace = true
 robotou-agent = { path = "../robotou-agent" }
 robotou-browser = { path = "../robotou-browser" }

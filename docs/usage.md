@@ -20,6 +20,7 @@ Pane numbers show while the shortcut menu is open, where 1-9 focuses a pane.
 | Toggle terminal | Alt+F12 |
 | Open a folder, a host, a recent workspace or a session | Alt+O (`workspaces`), or the `≡` menu |
 | Open a folder | `workspace open <folder>` (Tab completes folders) |
+| What you changed: this file (unsaved edits, then since the last commit), or everything | Alt+D (`changes`); again on the diff for every file |
 | Save session | `session save [session]` |
 | Quit | `quit` (editor: Ctrl+Shift+Q or Alt+Q) |
 | Show bindings | `keys` |

@@ -29,7 +29,7 @@ use crate::app::App;
 use crate::remote_files::{AgentWait, CopyState, Purpose};
 
 /// What a tool needs to reach the host, taken from the workspace for a worker thread.
-struct HostAccess {
+pub(crate) struct HostAccess {
     transport: Arc<dyn Transport>,
     destination: String,
     root: String,
@@ -51,7 +51,7 @@ impl HostAccess {
         Ok((out.status, text))
     }
 
-    fn git(&self) -> Option<robotou_git::GitRepo> {
+    pub(crate) fn git(&self) -> Option<robotou_git::GitRepo> {
         let host = Arc::new(robotou_remote::git::SshGit::new(
             Arc::clone(&self.transport),
             &self.destination,
@@ -63,7 +63,7 @@ impl HostAccess {
 }
 
 impl App {
-    fn host_access(&self) -> Option<HostAccess> {
+    pub(crate) fn host_access(&self) -> Option<HostAccess> {
         let ws = self.remote.workspace.as_ref()?;
         Some(HostAccess {
             transport: Arc::clone(&self.remote.transport),
