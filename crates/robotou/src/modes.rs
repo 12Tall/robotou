@@ -620,6 +620,11 @@ impl App {
         } else {
             text.trim_end()[..text.trim_end().len() - rest.len()].to_string()
         };
+        if id == "remote.open" {
+            let spaced = text.ends_with(char::is_whitespace);
+            st.suggestions = self.remote_open_completions(&head, rest, spaced);
+            return;
+        }
         let query = rest.trim_matches('"');
         let values: Vec<String> = match id.as_str() {
             "editor.open" => {
@@ -1021,5 +1026,74 @@ fn unknown_command(name: &str, names: &[String]) -> String {
             "unknown command: {name} — did you mean {} or {last}?",
             rest.join(", ")
         ),
+    }
+}
+
+impl App {
+    /// Completions of `remote open <host> <folder>` after `head`: the host, from the profiles
+    /// and SSH aliases, then the folder there, listed over SFTP as it is typed. `spaced`: the
+    /// line ends in a space, so the host is typed in full.
+    fn remote_open_completions(&mut self, head: &str, rest: &str, spaced: bool) -> Vec<Suggestion> {
+        let split = match rest.split_once(char::is_whitespace) {
+            None if spaced => Some((rest, "")),
+            other => other,
+        };
+        let Some((target, typed)) = split else {
+            let mut names: Vec<String> = self
+                .remote
+                .choices()
+                .into_iter()
+                .map(|h| h.profile.unwrap_or(h.destination))
+                .filter(|name| name.starts_with(rest) && name != rest)
+                .collect();
+            names.dedup();
+            return names
+                .into_iter()
+                .take(MAX_SUGGESTIONS)
+                .map(|name| Suggestion {
+                    line: format!("{head}{name} "),
+                    label: name,
+                    detail: String::new(),
+                })
+                .collect();
+        };
+        let typed = typed.trim_start();
+        let destination = self
+            .remote
+            .hosts
+            .iter()
+            .find(|h| h.id == target)
+            .map_or_else(|| target.to_string(), |h| h.destination.clone());
+        if robotou_remote::ssh::check_destination(&destination).is_err() {
+            return Vec::new();
+        }
+        if self
+            .cmdline_remote_dirs
+            .as_ref()
+            .is_none_or(|d| d.destination() != destination)
+        {
+            let lister = (self.remote.open_dir_lister)(&self.remote.ssh, &destination);
+            self.cmdline_remote_dirs =
+                Some(crate::remote_dirs::RemoteDirs::start(&destination, lister));
+        }
+        let dirs = self.cmdline_remote_dirs.as_mut().expect("just set");
+        let folders =
+            crate::remote_dirs::complete(dirs, typed, MAX_SUGGESTIONS).unwrap_or_default();
+        folders
+            .into_iter()
+            .filter(|f| f != typed.trim_matches('"'))
+            .map(|folder| {
+                let quoted = if folder.contains(char::is_whitespace) {
+                    format!("\"{folder}\"")
+                } else {
+                    folder.clone()
+                };
+                Suggestion {
+                    line: format!("{head}{target} {quoted}"),
+                    label: folder,
+                    detail: String::new(),
+                }
+            })
+            .collect()
     }
 }
