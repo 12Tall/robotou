@@ -1297,7 +1297,10 @@ impl App {
                 self.notify(format!("session saved: {}", self.session_name));
             }
             "remote.open" => match args.first() {
-                Some(target) => self.remote_open_at(target, args.get(1).cloned()),
+                Some(target) => {
+                    let root = args[1..].join(" ");
+                    self.remote_open_at(target, Some(root).filter(|r| !r.trim().is_empty()));
+                }
                 None => self.open_host_picker(true),
             },
             "workspace.pick" => self.open_workspace_picker(),

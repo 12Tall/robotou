@@ -266,7 +266,12 @@ impl Choice {
                         path.file_name()
                             .map_or_else(|| tilde(path), |n| n.to_string_lossy().into_owned()),
                     ),
-                    Place::Remote { target, .. } => ("⇄", target.clone()),
+                    Place::Remote { target, root } => (
+                        "⇄",
+                        root.rsplit('/')
+                            .find(|n| !n.is_empty())
+                            .map_or_else(|| target.clone(), str::to_string),
+                    ),
                 };
                 let now = if *current { " (open)" } else { "" };
                 format!("{icon} {name}{now}  {}", place.label())
@@ -406,11 +411,20 @@ impl App {
         state.selected = state.selected.min(state.matches().len().saturating_sub(1));
     }
 
-    /// Open folder…: the command line, ready for a folder, with folders completed as typed.
+    /// Open folder…: the command line, ready for a folder, with folders completed as typed. In
+    /// a remote workspace, a folder on the same host.
     pub(crate) fn prompt_open_folder(&mut self) {
         let start = match self.workspace_place() {
             Place::Local(root) => root.parent().map(Path::to_path_buf).unwrap_or(root),
-            Place::Remote { .. } => home().unwrap_or_default(),
+            Place::Remote { target, root } => {
+                let parent = match root.trim_end_matches('/').rsplit_once('/') {
+                    Some(("", _)) | None => "/",
+                    Some((parent, _)) => parent,
+                };
+                let parent = parent.trim_end_matches('/');
+                let line = format!("remote open {target} {parent}/");
+                return self.run_command("cmdline.prefill", vec![line]);
+            }
         };
         let mut text = tilde(&start);
         if !text.ends_with('/') {

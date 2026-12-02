@@ -348,9 +348,9 @@ impl App {
                 }
             }
             Mode::HostPicker(state) => {
-                let matches = state.matches();
-                let row = ui::popup_row_at(area, state.selected, matches.len(), ev.column, ev.row);
-                if let Some(host) = row.map(|i| state.hosts[matches[i]].clone()) {
+                let rows = state.rows();
+                let row = ui::popup_row_at(area, state.selected, rows.len(), ev.column, ev.row);
+                if let Some(host) = row.map(|i| rows[i].clone()) {
                     let open_workspace = state.open_workspace;
                     self.pick_host(&host, open_workspace);
                 }

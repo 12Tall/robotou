@@ -333,6 +333,22 @@ fn private_dir(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The absolute folder on the host that `typed` names: `~`, `~/…` and relative folders are in
+/// `home`; a trailing `/` is dropped, so one folder is remembered once.
+pub(crate) fn host_folder(typed: &str, home: &str) -> String {
+    let typed = typed.trim().trim_matches('"');
+    let home = home.trim_end_matches('/');
+    let full = match typed {
+        "" | "~" => home.to_string(),
+        _ if typed.starts_with('/') => typed.to_string(),
+        _ => format!("{home}/{}", typed.strip_prefix("~/").unwrap_or(typed)),
+    };
+    match full.trim_end_matches('/') {
+        "" => "/".into(),
+        folder => folder.into(),
+    }
+}
+
 fn cache_dir(base: &Path, key: &str, root: &str) -> PathBuf {
     let mut dir = base.join(safe_name(key));
     let parts: Vec<&str> = root
@@ -349,18 +365,11 @@ fn cache_dir(base: &Path, key: &str, root: &str) -> PathBuf {
 }
 
 impl App {
-    /// Opens the host picker, or explains how to add hosts when there are none. With
-    /// `open_workspace`, the chosen host's root opens as the workspace once connected.
+    /// Opens the host picker: the configured hosts, and any `user@host` typed into it. With
+    /// `open_workspace`, the chosen host's folder is asked for next and opens as the workspace
+    /// once connected.
     pub(crate) fn open_host_picker(&mut self, open_workspace: bool) {
-        let hosts = self.remote.choices();
-        if hosts.is_empty() {
-            self.notify(
-                "no remote hosts: add [[remote.hosts]] to config.toml or a Host to ~/.ssh/config, \
-                 or use ssh connect <user@host>",
-            );
-            return;
-        }
-        let mut picker = HostPickerState::new(hosts);
+        let mut picker = HostPickerState::new(self.remote.choices());
         picker.open_workspace = open_workspace;
         self.mode = Mode::HostPicker(picker);
     }
@@ -368,24 +377,27 @@ impl App {
     /// What choosing `host` in the picker does.
     pub(crate) fn pick_host(&mut self, host: &HostChoice, open_workspace: bool) {
         if open_workspace {
-            let target = host
-                .profile
-                .clone()
-                .unwrap_or_else(|| host.destination.clone());
-            self.remote_open(&target);
+            let (target, root) = match &host.profile {
+                Some(id) => {
+                    let root = self.remote.hosts.iter().find(|h| &h.id == id);
+                    (id.clone(), root.map_or("~/".into(), |h| h.root.clone()))
+                }
+                None => (host.destination.clone(), "~/".into()),
+            };
+            // The folder on the host next: the profile's root or the home folder, to keep or
+            // change before Enter.
+            self.run_command(
+                "cmdline.prefill",
+                vec![format!("remote open {target} {root}")],
+            );
         } else {
             self.ssh_connect(&host.destination);
         }
     }
 
-    /// `remote open <profile id or destination>`: connects and opens the profile's root, or the
-    /// home directory of a destination that no profile names.
-    pub(crate) fn remote_open(&mut self, target: &str) {
-        self.remote_open_at(target, None);
-    }
-
-    /// `remote open <profile id or destination> [root]`: like [`App::remote_open`], at `root`
-    /// when it is given.
+    /// `remote open <profile id or destination> [root]`: connects and opens `root` (`~/…` and
+    /// relative folders are in the home folder), else the profile's root, or the home folder of
+    /// a destination that no profile names.
     pub(crate) fn remote_open_at(&mut self, target: &str, root: Option<String>) {
         let (destination, mut pending) = match self.remote.hosts.iter().find(|h| h.id == target) {
             Some(profile) => (
@@ -463,7 +475,7 @@ impl App {
             return;
         };
         let destination = conn.destination().to_string();
-        let root = pending.root.unwrap_or_else(|| caps.home.clone());
+        let root = host_folder(pending.root.as_deref().unwrap_or(""), &caps.home);
         if let Err(err) = self.open_workspace(&destination, &pending.key, &root) {
             self.notify(format!("remote workspace not opened: {err}"));
         }
@@ -475,10 +487,14 @@ impl App {
             .cache_base()
             .ok_or("no data directory for the remote cache")?;
         private_dir(&base).map_err(|e| format!("cannot create {}: {e}", base.display()))?;
+        let files = (self.remote.open_files)(&self.remote.ssh, destination, root)?;
+        // A mistyped folder is said so, not opened as an empty tree.
+        files
+            .list_dir(&robotou_core::workspace_fs::RelPath::root())
+            .map_err(|e| format!("cannot open {destination}:{root}: {e}"))?;
         let cache_root = cache_dir(&base, key, root);
         std::fs::create_dir_all(&cache_root)
             .map_err(|e| format!("cannot create {}: {e}", cache_root.display()))?;
-        let files = (self.remote.open_files)(&self.remote.ssh, destination, root)?;
         let tree = robotou_files::FilesPane::with_backend(&cache_root, files.clone());
         let git_host = Arc::new(robotou_remote::git::SshGit::new(
             Arc::clone(&self.remote.transport),
