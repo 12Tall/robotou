@@ -163,6 +163,12 @@ impl RemoteState {
         let mut text = format!("SSH {}: {}", conn.destination(), conn.state().label());
         if let Some(wait) = conn.retry_in(now) {
             text.push_str(&format!(" · retry in {}s", wait.as_secs() + 1));
+        } else if conn.gave_up() {
+            text.push_str(&format!(
+                " · gave up after {} tries: ssh connect {} tries again",
+                robotou_core::RECONNECT_TRIES,
+                conn.destination()
+            ));
         }
         if !self.forwards.is_empty() {
             let up = self

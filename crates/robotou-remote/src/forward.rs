@@ -246,8 +246,7 @@ impl Forward {
         let due = matches!(self.state, ForwardState::Waiting(at) if now >= at);
         if due && self.respawn().is_err() {
             self.failures += 1;
-            let delay = self.backoff.delay(self.failures, 0.5);
-            self.state = ForwardState::Waiting(now + delay);
+            self.wait_or_give_up(now);
         }
         self.state != before
     }
@@ -292,6 +291,19 @@ impl Forward {
             self.failures = 0;
         }
         self.failures += 1;
+        self.wait_or_give_up(now);
+    }
+
+    /// Waits before the next try, or after [`robotou_core::RECONNECT_TRIES`] failed tries in a
+    /// row, stops.
+    fn wait_or_give_up(&mut self, now: Instant) {
+        if self.failures > robotou_core::RECONNECT_TRIES {
+            self.state = ForwardState::Stopped(format!(
+                "connection lost; gave up after {} tries (`remote forward` starts it again)",
+                robotou_core::RECONNECT_TRIES
+            ));
+            return;
+        }
         let delay = self.backoff.delay(self.failures, 0.5);
         self.state = ForwardState::Waiting(now + delay);
     }
@@ -445,6 +457,34 @@ mod tests {
         let runs = std::fs::read_to_string(&marker).unwrap().lines().count();
         assert_eq!(runs, 2, "one restart after the loss, never two at once");
         forward.stop();
+        let _ = std::fs::remove_file(&marker);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_forward_that_keeps_losing_its_connection_stops_after_three_tries() {
+        let _serial = serial();
+        let marker =
+            std::env::temp_dir().join(format!("robotou-forward-gone-{}", std::process::id()));
+        let _ = std::fs::remove_file(&marker);
+        let ssh = fake_ssh(&format!(
+            "echo run >> '{m}'; echo 'Connection reset by peer' >&2; exit 255",
+            m = marker.display()
+        ));
+        let rule = ForwardRule::parse(&free_port().to_string()).unwrap();
+        let fast = Backoff {
+            initial: Duration::from_millis(20),
+            max: Duration::from_millis(50),
+            ..Backoff::default()
+        };
+        let mut forward = Forward::start(ssh, "dev", rule).unwrap().with_backoff(fast);
+        poll_until(
+            &mut forward,
+            "never gave up",
+            |s| matches!(s, ForwardState::Stopped(why) if why.contains("gave up after 3 tries")),
+        );
+        let runs = std::fs::read_to_string(&marker).unwrap().lines().count();
+        assert_eq!(runs, 1 + robotou_core::RECONNECT_TRIES as usize);
         let _ = std::fs::remove_file(&marker);
     }
 
