@@ -15,7 +15,8 @@ fn key(p: &mut SettingsPane, code: KeyCode) {
     p.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &mut Ctx::new());
 }
 fn screen(p: &mut SettingsPane) -> String {
-    let area = Rect::new(0, 0, 90, 24);
+    // Wide enough for a long temporary folder (Windows), which is then replaced.
+    let area = Rect::new(0, 0, 140, 24);
     let mut buf = Buffer::empty(area);
     p.render(area, &mut buf, true);
     let text = (0..area.height)
