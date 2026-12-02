@@ -1260,6 +1260,14 @@ fn log_note(text: &str) {
     }
 }
 
+/// Held by each test that runs a real Chromium: one at a time, so a small CI machine is not
+/// slowed past the time limits by several at once.
+#[cfg(test)]
+pub(crate) fn one_chromium_test() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1290,6 +1298,7 @@ mod tests {
     /// Skipped when there is no Chromium on this machine.
     #[test]
     fn chromium_runs_the_scripts_posts_forms_and_streams_frames() {
+        let _one = one_chromium_test();
         let Some(binary) = find(None) else {
             eprintln!("no Chromium here: skipped");
             return;
@@ -1348,6 +1357,7 @@ mod tests {
     /// button's handler. Skipped when there is no Chromium on this machine.
     #[test]
     fn keys_and_clicks_reach_the_page() {
+        let _one = one_chromium_test();
         let Some(binary) = find(None) else {
             eprintln!("no Chromium here: skipped");
             return;

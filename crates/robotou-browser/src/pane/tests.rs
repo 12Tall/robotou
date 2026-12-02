@@ -686,6 +686,7 @@ fn hint_codes_are_letters_then_pairs() {
 /// there is no Chromium on this machine.
 #[test]
 fn chromium_text_view_runs_scripts_and_the_pixel_view_takes_keys() {
+    let _one = crate::chromium::one_chromium_test();
     if crate::chromium::find(None).is_none() {
         eprintln!("no Chromium here: skipped");
         return;
