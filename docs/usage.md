@@ -86,7 +86,8 @@ lines are clickable), or Alt+O, which lists:
   you type (`~` is your home folder);
 - **Connect to host…**: the host picker (see Remote hosts), or type `user@host` in it; the
   command line then asks for the folder there (the profile's root, else `~/`), which opens as
-  the workspace. `~/…` and relative folders are in the home folder; a folder that is not there
+  the workspace; Tab completes the host and then the folders there (listed over SFTP as you
+  type). `~/…` and relative folders are in the home folder; a folder that is not there
   is reported, not opened. In a remote workspace **Open folder…** offers a folder on the same
   host;
 - the recent workspaces, local and remote, newest first; Del takes one off the list;

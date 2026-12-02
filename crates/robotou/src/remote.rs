@@ -78,6 +78,8 @@ pub struct RemoteState {
     pub transport: Arc<dyn Transport>,
     /// How a workspace's files are reached; a fake in tests.
     pub open_files: OpenFiles,
+    /// How a host's folders are listed for completion; a fake in tests.
+    pub open_dir_lister: crate::remote_dirs::OpenDirLister,
     /// Where remote files are cached; `<data>/remote` unless a test sets it.
     pub cache_base: Option<PathBuf>,
     /// The connection, once one was asked for.
@@ -110,6 +112,11 @@ impl RemoteState {
                 |_, _, _| Err("this test did not set RemoteState::open_files".into())
             } else {
                 open_over_ssh
+            },
+            open_dir_lister: if cfg!(test) {
+                |_, _| Box::new(|_| Err("this test did not set open_dir_lister".into()))
+            } else {
+                crate::remote_dirs::open_over_sftp
             },
             cache_base: cfg!(test).then(|| {
                 std::env::temp_dir().join(format!("robotou-test-cache-{}", std::process::id()))

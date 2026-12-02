@@ -2506,3 +2506,77 @@ fn local_editor_performance_on_a_large_file() {
         "a key took {per_key:?}"
     );
 }
+
+/// A host whose home has `src` (with `app` and `lib`), `docs` and `.config`.
+fn fake_dir_lister(
+    _ssh: &robotou_remote::OpenSsh,
+    _destination: &str,
+) -> crate::remote_dirs::DirLister {
+    Box::new(|dir: &str| {
+        let names: &[&str] = match dir {
+            "" | "~/" => &["src", "docs", ".config"],
+            "src/" | "~/src/" => &["lib", "app"],
+            _ => return Err("no such folder".into()),
+        };
+        Ok(names.iter().map(|n| n.to_string()).collect())
+    })
+}
+
+/// The suggestions on the command line, once `wanted` of them have arrived.
+fn suggestions_when(app: &mut App, wanted: usize) -> Vec<(String, String)> {
+    let start = Instant::now();
+    loop {
+        let Mode::CmdLine(st) = &app.mode else {
+            panic!("no command line: {:?}", app.mode);
+        };
+        if st.suggestions.len() >= wanted || start.elapsed() > Duration::from_secs(5) {
+            return st
+                .suggestions
+                .iter()
+                .map(|s| (s.label.clone(), s.line.clone()))
+                .collect();
+        }
+        app.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn remote_open_completes_hosts_then_folders_on_the_host() {
+    let (mut app, _) = app_with(probe_ok());
+    app.remote.open_dir_lister = fake_dir_lister;
+    app.execute("cmdline.prefill", vec!["remote open ".into()])
+        .unwrap();
+    type_text(&mut app, "d");
+    assert_eq!(
+        suggestions_when(&mut app, 1),
+        [("dev".to_string(), "remote open dev ".to_string())]
+    );
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(cmdline_text(&app), "remote open dev ");
+    // The home folder's folders, hidden ones left out until a `.` is typed.
+    let all = suggestions_when(&mut app, 2);
+    let labels: Vec<&str> = all.iter().map(|(l, _)| l.as_str()).collect();
+    assert_eq!(labels, ["docs/", "src/"]);
+    type_text(&mut app, "src/");
+    let inner = suggestions_when(&mut app, 2);
+    assert_eq!(
+        inner,
+        [
+            (
+                "src/app/".to_string(),
+                "remote open dev src/app/".to_string()
+            ),
+            (
+                "src/lib/".to_string(),
+                "remote open dev src/lib/".to_string()
+            ),
+        ]
+    );
+    press(&mut app, KeyCode::Esc);
+    app.tick();
+    assert!(
+        app.cmdline_remote_dirs.is_none(),
+        "the session ends with the line"
+    );
+}

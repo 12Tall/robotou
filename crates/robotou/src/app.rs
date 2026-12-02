@@ -181,6 +181,9 @@ pub struct App {
     /// Project files for completing `open` on the command line, listed the first time they are
     /// needed and dropped when the command line closes.
     pub cmdline_files: Option<GotoState>,
+    /// A host's folders for completing `remote open <host> <folder>`, listed as they are
+    /// typed and dropped when the command line closes.
+    pub cmdline_remote_dirs: Option<crate::remote_dirs::RemoteDirs>,
     /// Rectangles of the last render, for mouse hit testing.
     pub hitmap: HitMap,
     /// The clickable hints of the hint line, as last drawn.
@@ -268,6 +271,7 @@ impl App {
             last_editor: None,
             quit_armed: false,
             cmdline_files: None,
+            cmdline_remote_dirs: None,
             hitmap: HitMap::new(),
             hint_targets: Vec::new(),
             drag: None,
@@ -594,8 +598,15 @@ impl App {
         }
         if !matches!(self.mode, Mode::CmdLine(_)) {
             self.cmdline_files = None;
-        } else if self.cmdline_files.as_mut().is_some_and(GotoState::poll) {
-            // The files for `open` arrived: suggest them.
+            self.cmdline_remote_dirs = None;
+        // `|`, not `||`: both are polled.
+        } else if self.cmdline_files.as_mut().is_some_and(GotoState::poll)
+            | self
+                .cmdline_remote_dirs
+                .as_mut()
+                .is_some_and(crate::remote_dirs::RemoteDirs::poll)
+        {
+            // The files for `open`, or a host's folders, arrived: suggest them.
             if let Mode::CmdLine(mut state) = std::mem::take(&mut self.mode) {
                 self.suggest(&mut state);
                 self.mode = Mode::CmdLine(state);
