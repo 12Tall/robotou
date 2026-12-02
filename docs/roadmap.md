@@ -66,7 +66,10 @@ are listed in the M7 tracking document. M7 is complete apart from the deferred M
 ### Deferred product areas
 
 - [ ] Office workspace: define supported document types and operations before implementation.
-- [ ] Chromium browser mode: define process lifecycle, dependencies and security boundaries.
+- [x] Chromium browser mode: an installed Chrome/Chromium/Edge (or a Playwright download) runs
+      pages headless, with the text engine as fallback; a watchdog process stops it whenever robotou
+      ends; it keeps its sandbox unless `ROBOTOU_CHROMIUM_NO_SANDBOX` is set
+      ([usage](usage.md#chromium-javascript-and-the-pixel-view), #76).
 - [ ] Plugin system: define extension API and permissions before implementation.
 
 ### Current limits to revisit only if needed
