@@ -246,9 +246,18 @@ impl TerminalPane {
     ) -> Result<(), String> {
         self.ensure_started();
         if let Some(index) = self.sessions.iter().position(|s| s.name == name) {
-            self.active = index;
-            self.sessions[index].unread = false;
-            return Ok(());
+            let ended = self.sessions[index]
+                .relaunch
+                .as_ref()
+                .is_some_and(|r| matches!(r.state, relaunch::RelaunchState::Ended(_)));
+            if !ended {
+                self.active = index;
+                self.sessions[index].unread = false;
+                return Ok(());
+            }
+            // An ended one (it gave up reconnecting, say) is started afresh in its place, which
+            // with tmux on the host reattaches to the session still running there.
+            self.sessions.remove(index);
         }
         let mut session = if self.detached {
             TermSession::detached(name, &self.root, self.size)

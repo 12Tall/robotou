@@ -2,6 +2,11 @@
 //! command-line parsing, the session model and the workspace file backend contract. This crate
 //! does no terminal I/O.
 
+/// How many times a lost or unreachable connection to a host (the connection itself, a remote
+/// terminal, a port forward) is tried again by itself before robotou gives up and says how to
+/// reconnect by hand.
+pub const RECONNECT_TRIES: u32 = 3;
+
 pub mod clipboard;
 pub mod cmdline;
 pub mod command;

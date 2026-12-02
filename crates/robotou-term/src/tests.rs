@@ -616,6 +616,43 @@ fn a_lost_connection_starts_the_command_again_one_at_a_time() {
 
 #[cfg(unix)]
 #[test]
+fn a_session_that_gave_up_reconnecting_starts_again_when_opened() {
+    let dir = std::env::temp_dir().join(format!("robotou-relaunch-gave-up-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let count = dir.join("starts");
+    let _ = std::fs::remove_file(&count);
+    let mut pane = TerminalPane::new(dir.clone());
+    // Always lost at once (ssh's 255).
+    let script = format!("echo start >> '{}'; exit 255", count.display());
+    let args = vec!["-c".to_string(), script];
+    pane.open_command("dev (remote)", "sh", &args, true, Duration::from_millis(10))
+        .unwrap();
+    let ended = |p: &mut TerminalPane| {
+        p.recent_output(5)
+            .unwrap_or_default()
+            .contains("gave up after 3 tries")
+    };
+    tick_until(&mut pane, "never gave up", ended);
+    let tries = 1 + robotou_core::RECONNECT_TRIES as usize;
+    assert_eq!(launch_count(&count), tries);
+    // `remote terminal` again: a fresh start in its place, not the dead sub-tab.
+    pane.open_command("dev (remote)", "sh", &args, true, Duration::from_millis(10))
+        .unwrap();
+    tick_until(&mut pane, "never started again", |_| {
+        launch_count(&count) > tries
+    });
+    assert_eq!(
+        pane.session_names()
+            .iter()
+            .filter(|n| *n == "dev (remote)")
+            .count(),
+        1
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
 fn a_session_that_ends_by_itself_is_not_started_again() {
     let dir = std::env::temp_dir().join(format!("robotou-relaunch-end-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

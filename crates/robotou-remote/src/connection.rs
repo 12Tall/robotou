@@ -150,6 +150,13 @@ impl Connection {
         }
     }
 
+    /// Whether it stopped trying by itself: [`robotou_core::RECONNECT_TRIES`] tries in a row
+    /// failed. [`Connection::connect`] starts over.
+    pub fn gave_up(&self) -> bool {
+        matches!(self.state, ConnectionState::Unreachable(_))
+            && self.failures > robotou_core::RECONNECT_TRIES
+    }
+
     /// How long until the next automatic attempt, measured from `now`; `None` when none is due.
     pub fn retry_in(&self, now: Instant) -> Option<Duration> {
         self.retry_at.map(|at| at.saturating_duration_since(now))
@@ -165,12 +172,18 @@ impl Connection {
         &self.state
     }
 
-    /// Starts logging in and probing now. Does nothing while an attempt is running; any earlier
-    /// result, and a pending retry, is replaced.
+    /// Starts logging in and probing now, with the tries counted afresh. Does nothing while an
+    /// attempt is running; any earlier result, and a pending retry, is replaced.
     pub fn connect(&mut self) {
         if self.state == ConnectionState::Connecting {
             return;
         }
+        self.failures = 0;
+        self.attempt_now();
+    }
+
+    /// One attempt, counted with the tries before it.
+    fn attempt_now(&mut self) {
         self.retry_at = None;
         if let Err(err) = check_destination(&self.destination) {
             self.state = ConnectionState::Failed(err);
@@ -229,6 +242,10 @@ impl Connection {
                 ConnectionState::Connected(_) => self.failures = 0,
                 ConnectionState::Unreachable(_) if self.auto_reconnect => {
                     self.failures += 1;
+                    if self.gave_up() {
+                        changed = true;
+                        continue;
+                    }
                     let delay = self
                         .backoff
                         .delay(self.failures, next_noise(&mut self.noise));
@@ -240,7 +257,7 @@ impl Connection {
         }
         if self.retry_at.is_some_and(|at| now >= at) {
             self.retry_at = None;
-            self.connect();
+            self.attempt_now();
             changed = true;
         }
         changed
@@ -496,6 +513,30 @@ mod tests {
         settle(&mut conn);
         assert!(conn.retry_in(Instant::now()).unwrap() <= Duration::from_secs(1));
         assert_eq!(fake.runs.lock().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn after_three_failed_retries_it_gives_up_until_connect() {
+        let fake = Fake::new(vec![unreachable(); 6]);
+        let mut conn = Connection::new("dev", fake.clone());
+        conn.connect();
+        settle(&mut conn);
+        for _ in 0..robotou_core::RECONNECT_TRIES {
+            assert!(!conn.gave_up());
+            conn.poll_at(Instant::now() + Duration::from_secs(60));
+            settle(&mut conn);
+        }
+        // The first attempt and three retries; then no more.
+        assert_eq!(fake.runs.lock().unwrap().len(), 4);
+        assert!(conn.gave_up());
+        assert_eq!(conn.retry_in(Instant::now()), None);
+        conn.poll_at(Instant::now() + Duration::from_secs(600));
+        assert_eq!(fake.runs.lock().unwrap().len(), 4);
+        // By hand: tried again, with the count afresh.
+        conn.connect();
+        settle(&mut conn);
+        assert!(!conn.gave_up());
+        assert!(conn.retry_in(Instant::now()).is_some());
     }
 
     #[test]

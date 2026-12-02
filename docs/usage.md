@@ -250,8 +250,9 @@ accept key or agent login without a prompt. Host key checking is never turned of
 | Show the connection | `ssh status` |
 
 While connected, the status line shows the host and what it has, e.g.
-`SSH dev: connected · Linux x86_64 · tmux 3.5a · git · sftp`. An unreachable host is retried by
-itself with a countdown (1 s doubling to 30 s); an unknown or changed host key, or a login that
+`SSH dev: connected · Linux x86_64 · tmux 3.5a · git · sftp`. An unreachable host, or one whose
+connection is lost, is tried again by itself up to 3 times with a countdown (1 s, 2 s, 4 s); then
+it gives up, says so, and `ssh connect <host>` tries again. An unknown or changed host key, or a login that
 needs a password, shows `action needed` and is never retried.
 
 In a remote workspace the files tree and go-to-file list the project on the host over SFTP, with
@@ -291,8 +292,8 @@ half written, and it keeps its permissions. The status line says `saved to the h
 **Port forwards** listen on `127.0.0.1` only, never on the network: `remote forward 8080` makes
 `http://127.0.0.1:8080` reach port 8080 on the host (`8080:3000` reaches its port 3000,
 `15432:db:5432` reaches `db:5432` as the host sees it). A port another program already uses is
-refused, not taken. A forward whose connection is lost comes back by itself (1 s, doubling to
-30 s); one the host refuses stops and says why. A profile's `forwards` are started when its
+refused, not taken. A forward whose connection is lost comes back by itself (up to 3 tries, 1 s
+doubling; then `remote forward` starts it again); one the host refuses stops and says why. A profile's `forwards` are started when its
 workspace opens; all forwards stop on `remote close`, `ssh disconnect` or another host. The
 status line shows `forwards up/total`.
 
@@ -304,7 +305,8 @@ While a remote workspace is open:
   sessions restored from the last run stay until closed; no new local shell starts;
 - `remote terminal` opens a sub-tab `<profile> (remote)` in the terminal panel. With tmux on the
   host it is the tmux session `robotou-<profile>`: what runs in it keeps running if the connection
-  drops, the sub-tab shows `(reconnecting in Ns)` and reattaches by itself (1 s, doubling to 30 s),
+  drops, the sub-tab shows `(reconnecting in Ns)` and reattaches by itself (up to 3 tries, 1 s doubling;
+  then it shows `(ended)` and the session keeps running on the host),
   and `remote terminal` later, even after quitting robotou, reattaches to it. Typing `exit` in it
   ends it for good. Without tmux it is a plain login shell, which ends with the connection.
   `remote close` closes the sub-tab and leaves the tmux session running on the host (end it with

@@ -6,7 +6,8 @@
 //! process (and never a second reconnect) per session. It is started again only when the
 //! connection was lost (`ssh` exits with 255, or the process was killed); any other exit (the user
 //! typed `exit`, the tmux session was closed) ends it for good. Attempts wait 1 s, then twice as
-//! long each time up to 30 s, and the wait resets once a run lasts long enough.
+//! long each time up to 30 s, and the wait resets once a run lasts long enough. After
+//! [`robotou_core::RECONNECT_TRIES`] failed tries in a row it gives up.
 
 use std::time::{Duration, Instant};
 
@@ -84,6 +85,9 @@ impl Relaunch {
             self.failures = 0;
         }
         self.failures += 1;
+        if let Some(note) = self.give_up() {
+            return note;
+        }
         let delay = self.delay();
         self.state = RelaunchState::Waiting(now + delay);
         format!(
@@ -113,7 +117,24 @@ impl Relaunch {
     /// The command could not be started at `now`: wait longer and try again.
     pub fn launch_failed(&mut self, now: Instant) {
         self.failures += 1;
-        self.state = RelaunchState::Waiting(now + self.delay());
+        if self.give_up().is_none() {
+            self.state = RelaunchState::Waiting(now + self.delay());
+        }
+    }
+
+    /// After [`robotou_core::RECONNECT_TRIES`] failed tries in a row it stops, so a host that is
+    /// gone is not dialled forever. Returns the note to show when it did.
+    fn give_up(&mut self) -> Option<String> {
+        if self.failures <= robotou_core::RECONNECT_TRIES {
+            return None;
+        }
+        let how = format!(
+            "the connection was lost; gave up after {} tries (the session on the host keeps \
+             running: `remote terminal` reattaches)",
+            robotou_core::RECONNECT_TRIES
+        );
+        self.state = RelaunchState::Ended(how.clone());
+        Some(format!("\r\n[robotou: {how}]\r\n"))
     }
 
     /// The sub-tab's suffix: `(reconnecting in 3s)` or `(ended)`.
@@ -175,9 +196,30 @@ mod tests {
     fn the_wait_is_capped() {
         let now = Instant::now();
         let mut r = Relaunch::new("ssh", &[], Duration::from_secs(1));
-        for _ in 0..10 {
-            r.launch_failed(now);
-        }
+        r.failures = 10;
         assert_eq!(r.delay(), MAX_DELAY);
+        let _ = now;
+    }
+
+    #[test]
+    fn after_three_failed_tries_in_a_row_it_gives_up() {
+        let mut now = Instant::now();
+        let mut r = Relaunch::new("ssh", &[], Duration::from_secs(1));
+        for _ in 0..robotou_core::RECONNECT_TRIES {
+            assert!(r.ended(255, None, now).contains("reconnecting"));
+            now += Duration::from_secs(60);
+            assert!(r.due(now));
+            r.relaunched(now);
+        }
+        // Each run failed at once; the next loss is one too many.
+        assert!(r.ended(255, None, now).contains("gave up after 3 tries"));
+        assert!(!r.due(now + Duration::from_secs(600)));
+        assert_eq!(r.label(now), Some("(ended)".into()));
+        // A start that fails counts the same way.
+        let mut s = Relaunch::new("ssh", &[], Duration::from_secs(1));
+        for _ in 0..=robotou_core::RECONNECT_TRIES {
+            s.launch_failed(now);
+        }
+        assert!(matches!(s.state, RelaunchState::Ended(_)));
     }
 }
