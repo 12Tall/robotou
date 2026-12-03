@@ -1,0 +1,116 @@
+//! Mail for robotou's mail tab: accounts and their secrets in a sealed vault, IMAP to read,
+//! SMTP to send, OAuth2 sign-in for Microsoft and Google, and messages read and written as text.
+//! Like the OTP tab, mail belongs to the user, not to a workspace: the same on every host.
+//!
+//! The network work runs on a [`worker::Worker`] thread per account, so the screen never waits.
+
+pub mod account;
+pub mod compose;
+pub mod imap;
+pub mod message;
+pub mod net;
+pub mod oauth;
+pub mod smtp;
+pub mod vault;
+pub mod worker;
+
+use zeroize::Zeroizing;
+
+pub use account::{Account, Auth};
+pub use compose::Draft;
+pub use message::{Message, Summary};
+pub use vault::{Vault, VaultError};
+pub use worker::{Reply, Request, Worker};
+
+#[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
+pub enum MailError {
+    /// Could not reach the server, or the connection broke.
+    #[error("{0}")]
+    Io(String),
+    /// The server refused the password or token.
+    #[error("sign-in refused: {0}")]
+    SignIn(String),
+    #[error("IMAP: {0}")]
+    Imap(String),
+    #[error("SMTP: {0}")]
+    Smtp(String),
+    #[error("{0}")]
+    OAuth(String),
+    #[error("{0}")]
+    Compose(String),
+}
+
+impl MailError {
+    /// Whether a new connection may help: the old one broke or timed out.
+    pub fn is_connection(&self) -> bool {
+        match self {
+            MailError::Io(_) => true,
+            MailError::Imap(text) => {
+                let lower = text.to_ascii_lowercase();
+                ["connection", "broken pipe", "timed out", "eof", "bye"]
+                    .iter()
+                    .any(|w| lower.contains(w))
+            }
+            _ => false,
+        }
+    }
+}
+
+/// What a server is signed in with.
+pub enum Credentials {
+    Password {
+        user: String,
+        password: Zeroizing<String>,
+    },
+    Token {
+        user: String,
+        token: Zeroizing<String>,
+    },
+}
+
+/// The credentials of `account`, refreshing its OAuth2 access token when it has run out.
+/// Returns whether `account` changed (a new token to keep in the vault).
+pub fn credentials(account: &mut Account) -> Result<(Credentials, bool), MailError> {
+    let user = account.login.clone();
+    match &mut account.auth {
+        Auth::Password { password } => Ok((
+            Credentials::Password {
+                user,
+                password: password.clone(),
+            },
+            false,
+        )),
+        Auth::OAuth2 {
+            provider,
+            client_id,
+            client_secret,
+            refresh_token,
+            access_token,
+            expires_at,
+        } => {
+            let mut changed = false;
+            if access_token.is_empty() || *expires_at <= oauth::now() {
+                let client = oauth::Client::new(
+                    *provider,
+                    client_id,
+                    client_secret.as_deref().map(String::as_str),
+                );
+                let tokens = oauth::refresh(&client, refresh_token)
+                    .map_err(|e| MailError::OAuth(e.to_string()))?;
+                *access_token = tokens.access;
+                *expires_at = tokens.expires_at;
+                if let Some(new) = tokens.refresh {
+                    *refresh_token = new;
+                }
+                changed = true;
+            }
+            Ok((
+                Credentials::Token {
+                    user,
+                    token: access_token.clone(),
+                },
+                changed,
+            ))
+        }
+    }
+}
