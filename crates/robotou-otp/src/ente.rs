@@ -63,6 +63,9 @@ pub enum Error {
     WrongPassword,
     #[error("the decrypted data is not text")]
     NotText,
+    /// Sealed with another passphrase or salt than the key given.
+    #[error("sealed with another key")]
+    OtherKey,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -84,6 +87,7 @@ struct Backup {
 
 /// A password-derived key with what made it, so data can be encrypted again without the
 /// password (and without the second of Argon2 that deriving costs).
+#[derive(Clone)]
 pub struct SealKey {
     key: Zeroizing<[u8; 32]>,
     salt: [u8; 16],
@@ -141,6 +145,24 @@ pub fn is_encrypted(text: &str) -> bool {
 
 /// Opens an encrypted export: the URIs inside, and the key to seal it again.
 pub fn open(text: &str, password: &str) -> Result<(Zeroizing<String>, SealKey), Error> {
+    let (salt, cost, header, data) = parts(text)?;
+    let seal = SealKey::derive(password, salt, cost)?;
+    let text = unseal(header, data, &seal)?;
+    Ok((text, seal))
+}
+
+/// Opens a file sealed with `seal` (the same passphrase, salt and cost), without deriving a key
+/// again. [`Error::OtherKey`] when it was sealed with another salt or cost.
+pub fn open_with_key(text: &str, seal: &SealKey) -> Result<Zeroizing<String>, Error> {
+    let (salt, cost, header, data) = parts(text)?;
+    if salt != seal.salt || cost != seal.cost {
+        return Err(Error::OtherKey);
+    }
+    unseal(header, data, seal)
+}
+
+#[allow(clippy::type_complexity)]
+fn parts(text: &str) -> Result<([u8; 16], Cost, Header, Vec<u8>), Error> {
     let backup: Backup =
         serde_json::from_str(text).map_err(|_| Error::Format("not the expected JSON"))?;
     if backup.version != 1 {
@@ -152,7 +174,7 @@ pub fn open(text: &str, password: &str) -> Result<(Zeroizing<String>, SealKey), 
         .map_err(|_| Error::Format("salt is not 16 bytes"))?;
     let header = Header::try_from(b64(&backup.encryption_nonce, "nonce is not base64")?.as_slice())
         .map_err(|_| Error::Format("nonce is not 24 bytes"))?;
-    let mut data = b64(&backup.encrypted_data, "data is not base64")?;
+    let data = b64(&backup.encrypted_data, "data is not base64")?;
     if data.len() < Stream::ABYTES {
         return Err(Error::Format("data too short"));
     }
@@ -160,7 +182,10 @@ pub fn open(text: &str, password: &str) -> Result<(Zeroizing<String>, SealKey), 
         mem_limit: backup.kdf_params.mem_limit,
         ops_limit: backup.kdf_params.ops_limit,
     };
-    let seal = SealKey::derive(password, salt, cost)?;
+    Ok((salt, cost, header, data))
+}
+
+fn unseal(header: Header, mut data: Vec<u8>, seal: &SealKey) -> Result<Zeroizing<String>, Error> {
     let key = Key::from(*seal.key);
     // Exports from before November 2025 may lack the final tag, so any tag is accepted.
     PullStream::init(header, &key)
@@ -168,7 +193,7 @@ pub fn open(text: &str, password: &str) -> Result<(Zeroizing<String>, SealKey), 
         .map_err(|_| Error::WrongPassword)?;
     let plain = Zeroizing::new(data);
     let text = std::str::from_utf8(&plain).map_err(|_| Error::NotText)?;
-    Ok((Zeroizing::new(text.to_string()), seal))
+    Ok(Zeroizing::new(text.to_string()))
 }
 
 #[cfg(test)]

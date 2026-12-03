@@ -10,6 +10,7 @@
 
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ratatui::buffer::Buffer;
@@ -22,7 +23,7 @@ use robotou_core::clipboard::Clipboard;
 use robotou_core::i18n::tr;
 use robotou_core::t;
 use robotou_core::{Ctx, Handled, Pane, PaneKind};
-use robotou_otp::{Cost, Entry, ImportFile, Kind, UriError, Vault, VaultError};
+use robotou_otp::{Cost, Entry, ImportFile, Keyring, Kind, Unlocked, UriError, Vault, VaultError};
 use zeroize::Zeroizing;
 
 use super::list::{render_rows, ListCursor};
@@ -118,7 +119,8 @@ enum State {
     /// Type the passphrase.
     Locked(Input),
     /// Deriving the key.
-    Unlocking(Receiver<Opened>),
+    /// Deriving the key; with the passphrase typed, kept for the other vault.
+    Unlocking(Receiver<Opened>, Option<Zeroizing<String>>),
     Open(Box<Open>),
     /// No data dir: nowhere to keep a vault.
     NoPlace,
@@ -133,6 +135,11 @@ pub struct OtpPane {
     /// The last thing that happened, and whether it was a problem.
     message: Option<(String, bool)>,
     last_key: Instant,
+    /// The passphrase shared with the mail tab, and the generation of it last followed.
+    keyring: Arc<Keyring>,
+    seen: u64,
+    /// The mail vault: when it exists, its passphrase is this vault's too.
+    sibling: Option<PathBuf>,
     /// The second last drawn, so the tick redraws once a second.
     drawn_second: u64,
     now: fn() -> u64,
@@ -148,27 +155,42 @@ fn unix_now() -> u64 {
 impl OtpPane {
     pub fn new() -> Self {
         Self::with(vault_path(), Cost::MODERATE, Clipboard::new())
+            .sharing(Keyring::shared(), super::mail::vault_path())
+    }
+
+    /// Shares the passphrase through `keyring` with the vault at `sibling`.
+    pub fn sharing(mut self, keyring: Arc<Keyring>, sibling: Option<PathBuf>) -> Self {
+        self.keyring = keyring;
+        self.sibling = sibling;
+        self.state = self.start();
+        self
     }
 
     /// A pane on the vault at `path`, deriving keys at `cost`.
     pub fn with(path: Option<PathBuf>, cost: Cost, clipboard: Clipboard) -> Self {
-        let state = Self::start(path.as_ref());
-        Self {
+        let mut pane = Self {
             path,
             cost,
-            state,
+            state: State::NoPlace,
             clipboard,
             message: None,
             last_key: Instant::now(),
+            keyring: Keyring::new(),
+            seen: 0,
+            sibling: None,
             drawn_second: 0,
             now: unix_now,
-        }
+        };
+        pane.state = pane.start();
+        pane
     }
 
-    fn start(path: Option<&PathBuf>) -> State {
-        match path {
+    /// Locked, or a new vault to make when neither vault exists yet.
+    fn start(&self) -> State {
+        let sibling = self.sibling.as_ref().is_some_and(|p| p.exists());
+        match &self.path {
             None => State::NoPlace,
-            Some(p) if p.exists() => State::Locked(Input::secret()),
+            Some(p) if p.exists() || sibling => State::Locked(Input::secret()),
             Some(_) => State::Create {
                 first: Input::secret(),
                 again: None,
@@ -223,12 +245,51 @@ impl OtpPane {
         self.message = Some((text.into(), true));
     }
 
-    /// Forgets the vault and its key.
+    /// Forgets the vault and its key, the mail tab's too.
     pub fn lock(&mut self) {
-        if matches!(self.state, State::Open(_) | State::Unlocking(_)) {
-            self.state = Self::start(self.path.as_ref());
-            self.say("locked");
+        self.seen = self.keyring.lock();
+        self.lock_here();
+    }
+
+    fn lock_here(&mut self) {
+        if matches!(self.state, State::Open(_) | State::Unlocking(..)) {
+            self.state = self.start();
+            self.say(t!("locked"));
         }
+    }
+
+    /// Follows the other tab: locks when it locked, opens when it unlocked.
+    fn follow_keyring(&mut self) -> bool {
+        let (unlocked, generation) = self.keyring.get();
+        if generation == self.seen {
+            return false;
+        }
+        self.seen = generation;
+        match unlocked {
+            None => self.lock_here(),
+            Some(u) if matches!(self.state, State::Locked(_) | State::Create { .. }) => {
+                self.open_by_key(u)
+            }
+            Some(_) => return false,
+        }
+        true
+    }
+
+    /// Opens with the key the other tab unlocked: no passphrase asked.
+    fn open_by_key(&mut self, unlocked: Unlocked) {
+        let Some(path) = self.path.clone() else {
+            return;
+        };
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let result = if path.exists() {
+                Vault::open_unlocked(&path, &unlocked)
+            } else {
+                Vault::create_with_key(&path, unlocked.key).map(|v| (v, Vec::new()))
+            };
+            let _ = tx.send(result);
+        });
+        self.state = State::Unlocking(rx, None);
     }
 
     fn open_mut(&mut self) -> Option<&mut Open> {
@@ -297,16 +358,22 @@ impl OtpPane {
             return;
         };
         let cost = self.cost;
+        let sibling = self.sibling.clone();
         let (tx, rx) = channel();
+        let typed = passphrase.clone();
         std::thread::spawn(move || {
-            let result = if create {
-                Vault::create(&path, &passphrase, cost).map(|v| (v, Vec::new()))
-            } else {
-                Vault::open(&path, &passphrase)
+            let result = match sibling {
+                _ if create => Vault::create(&path, &passphrase, cost).map(|v| (v, Vec::new())),
+                _ if path.exists() => Vault::open(&path, &passphrase),
+                // Only the mail vault so far: this one takes its passphrase.
+                Some(sibling) => robotou_otp::vault::key_of(&sibling, &passphrase)
+                    .and_then(|key| Vault::create_with_key(&path, key))
+                    .map(|v| (v, Vec::new())),
+                None => Vault::open(&path, &passphrase),
             };
             let _ = tx.send(result);
         });
-        self.state = State::Unlocking(rx);
+        self.state = State::Unlocking(rx, Some(typed));
         self.message = None;
     }
 
@@ -320,21 +387,36 @@ impl OtpPane {
         self.say(t!("importing…"));
     }
 
+    /// Adds what one line holds: an `otpauth://` URI, a Google Authenticator export, or a setup
+    /// key typed by hand, alone or after a name (`GitHub:me JBSW Y3DP EHPK 3PXP`).
     fn add_line(&mut self, text: &str) {
-        match Entry::parse(text) {
-            Ok(entry) => {
-                let label = entry.label();
-                let Some(open) = self.open_mut() else { return };
-                if open.vault.merge(vec![entry]) == 0 {
-                    self.warn(t!("{label} is already here", label));
-                    return;
-                }
-                open.filter.clear();
-                open.cursor.selected = open.vault.entries.len() - 1;
-                self.save();
-                self.say(t!("added {label}", label));
-            }
-            Err(e) => self.warn(t!("not added: {e}", e)),
+        let text = text.trim();
+        let setup_key = Entry::from_setup_key(text, "").or_else(|| {
+            let (name, key) = text.split_once(char::is_whitespace)?;
+            Entry::from_setup_key(key, name)
+        });
+        let entries = match setup_key {
+            Some(entry) => vec![entry],
+            None => match robotou_otp::parse_any(text) {
+                Ok(entries) => entries,
+                Err(e) => return self.warn(t!("not added: {e}", e)),
+            },
+        };
+        let total = entries.len();
+        let label = entries[0].label();
+        let Some(open) = self.open_mut() else { return };
+        let new = open.vault.merge(entries);
+        if new == 0 {
+            self.warn(t!("{label} is already here", label));
+            return;
+        }
+        open.filter.clear();
+        open.cursor.selected = open.vault.entries.len() - 1;
+        self.save();
+        if total == 1 {
+            self.say(t!("added {label}", label));
+        } else {
+            self.say(t!("imported {new} new of {total} codes", new, total));
         }
     }
 
@@ -512,6 +594,10 @@ impl OtpPane {
                     tr("The vault is an Ente Auth encrypted export: Ente imports it with the same passphrase."),
                     dim,
                 ));
+                lines.push(Line::styled(
+                    tr("One passphrase for the 2FA and mail vaults: unlocking either unlocks both."),
+                    dim,
+                ));
                 lines.push(Line::raw(""));
                 match again {
                     None => ask(&mut lines, tr("Choose a passphrase:"), first),
@@ -526,7 +612,7 @@ impl OtpPane {
                 lines.push(Line::raw(""));
                 ask(&mut lines, tr("Passphrase:"), input);
             }
-            State::Unlocking(_) => lines.push(Line::styled(tr("Unlocking…"), bold)),
+            State::Unlocking(..) => lines.push(Line::styled(tr("Unlocking…"), bold)),
             State::Open(open) => {
                 let now = (self.now)();
                 match &open.prompt {
@@ -541,7 +627,7 @@ impl OtpPane {
                         ]));
                     }
                     Some(Prompt::Add(input)) => {
-                        ask(&mut lines, tr("Add otpauth:// URI:"), input);
+                        ask(&mut lines, tr("Add (otpauth:// URI or setup key):"), input);
                     }
                     Some(Prompt::ImportPath(input)) => {
                         ask(
@@ -619,7 +705,7 @@ impl OtpPane {
         for _ in 0..500 {
             self.tick();
             let busy = match &self.state {
-                State::Unlocking(_) => true,
+                State::Unlocking(..) => true,
                 State::Open(open) => open.importing.is_some(),
                 _ => false,
             };
@@ -711,6 +797,7 @@ impl Pane for OtpPane {
 
     fn handle_key(&mut self, key: KeyEvent, _ctx: &mut Ctx) -> Handled {
         self.last_key = Instant::now();
+        self.keyring.touch();
         // Ctrl+V or Ctrl+Shift+V that the terminal sends as a key, not as pasted text.
         if matches!(key.code, KeyCode::Char('v' | 'V'))
             && key.modifiers.contains(KeyModifiers::CONTROL)
@@ -726,7 +813,7 @@ impl Pane for OtpPane {
         match &mut self.state {
             State::NoPlace => Handled::No,
             // Typing ahead while the key is derived must not reach the app's shortcuts.
-            State::Unlocking(_) => Handled::Yes,
+            State::Unlocking(..) => Handled::Yes,
             State::Open(_) => self.open_key(&key),
             State::Locked(input) => {
                 if enter && !input.text.is_empty() {
@@ -771,10 +858,22 @@ impl Pane for OtpPane {
     }
 
     fn tick(&mut self) -> bool {
-        let mut dirty = false;
-        if let State::Unlocking(rx) = &self.state {
+        let mut dirty = self.follow_keyring();
+        if let State::Unlocking(rx, typed) = &self.state {
             match rx.try_recv() {
-                Ok(Ok((vault, errors))) => {
+                Ok(Ok((mut vault, errors))) => {
+                    if let Some(typed) = typed.clone() {
+                        // The mail tab unlocked meanwhile, or this vault had a passphrase of
+                        // its own: from now on it is sealed with the shared key.
+                        let (shared, generation) = self.keyring.join(vault.key(), typed);
+                        self.seen = generation;
+                        if let Some(key) = shared {
+                            if let Err(e) = vault.rekey(key) {
+                                self.warn(e.to_string());
+                            }
+                        }
+                    }
+                    self.keyring.touch();
                     let count = vault.entries.len();
                     self.state = State::Open(Box::new(Open {
                         vault,
@@ -790,12 +889,19 @@ impl Pane for OtpPane {
                     }
                 }
                 Ok(Err(e)) => {
-                    self.state = Self::start(self.path.as_ref());
-                    self.warn(e.to_string());
+                    let by_key = typed.is_none();
+                    self.state = self.start();
+                    if by_key
+                        && matches!(e, VaultError::Ente(robotou_otp::ente::Error::WrongPassword))
+                    {
+                        self.warn(t!("this vault has a passphrase of its own: type it once, and from then on the mail tab's opens it"));
+                    } else {
+                        self.warn(e.to_string());
+                    }
                 }
-                Err(TryRecvError::Empty) => return false,
+                Err(TryRecvError::Empty) => return dirty,
                 Err(TryRecvError::Disconnected) => {
-                    self.state = Self::start(self.path.as_ref());
+                    self.state = self.start();
                     self.warn(t!("unlocking stopped unexpectedly"));
                 }
             }
@@ -819,7 +925,7 @@ impl Pane for OtpPane {
             }
         }
         if matches!(self.state, State::Open(_)) {
-            if self.last_key.elapsed() >= AUTO_LOCK {
+            if self.keyring.idle() >= AUTO_LOCK {
                 self.lock();
                 return true;
             }
@@ -864,7 +970,7 @@ impl Pane for OtpPane {
     fn status(&self) -> Option<String> {
         match &self.state {
             State::Open(open) => Some(t!("{n} codes", n = open.vault.entries.len())),
-            State::Unlocking(_) => Some(t!("unlocking")),
+            State::Unlocking(..) => Some(t!("unlocking")),
             _ => Some(t!("locked")),
         }
     }
@@ -1092,5 +1198,55 @@ mod tests {
             shown.contains("Steam (carol)") && shown.contains("2KM2P"),
             "{shown}"
         );
+    }
+
+    /// Ticks `pane` until it is no longer unlocking.
+    fn settled(pane: &mut dyn Pane) -> String {
+        for _ in 0..500 {
+            pane.tick();
+            let status = pane.status().unwrap_or_default();
+            if status != "unlocking" {
+                return status;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("still unlocking");
+    }
+
+    #[test]
+    fn one_passphrase_unlocks_and_locks_both_tabs() {
+        let dir = tempfile::tempdir().unwrap();
+        let (codes, accounts) = (
+            dir.path().join("otp/codes.json"),
+            dir.path().join("mail/vault"),
+        );
+        let keyring = Keyring::new();
+        let mut otp = pane(dir.path()).sharing(keyring.clone(), Some(accounts.clone()));
+        let mut mail = super::super::mail::MailPane::with(
+            Some(accounts.clone()),
+            Cost::MIN,
+            Clipboard::internal_only(),
+        )
+        .sharing(keyring.clone(), Some(codes.clone()));
+        // A new 2FA vault: the mail tab opens with its key, and makes its vault with it.
+        typed(&mut otp, "long passphrase");
+        enter(&mut otp);
+        typed(&mut otp, "long passphrase");
+        enter(&mut otp);
+        assert_eq!(settled(&mut otp), "0 codes");
+        assert_eq!(settled(&mut mail), "0 accounts");
+        assert!(accounts.exists());
+        // Locking one locks both.
+        otp.lock();
+        mail.tick();
+        assert_eq!(mail.status().as_deref(), Some("locked"));
+        // Unlocking the mail tab with the same passphrase opens the 2FA tab too.
+        for c in "long passphrase".chars() {
+            mail.handle_key(key(KeyCode::Char(c)), &mut Ctx::new());
+        }
+        mail.handle_key(key(KeyCode::Enter), &mut Ctx::new());
+        assert_eq!(settled(&mut mail), "0 accounts");
+        otp.tick();
+        assert_eq!(settled(&mut otp), "0 codes");
     }
 }
