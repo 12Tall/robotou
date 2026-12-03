@@ -20,8 +20,13 @@ mail-builder = "2"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1"
 base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 getrandom = "0.2"
 zeroize = { version = "1", features = ["serde"] }
+
+[features]
+# Scripted servers for the tests of crates that use this one.
+testing = []
 
 [dev-dependencies]
 tempfile.workspace = true

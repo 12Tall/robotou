@@ -164,6 +164,27 @@ pub fn summary(uid: u32, header: &[u8], flags: &[&str], size: u32) -> Summary {
     }
 }
 
+/// A message's date for a list, in local time: the time for today, month and day with the time
+/// this year, the whole date before. Empty for no date (0).
+pub fn short_date(date: i64, now: i64) -> String {
+    use chrono::{Datelike, Local, TimeZone};
+    let (Some(when), Some(today)) = (
+        Local.timestamp_opt(date, 0).single(),
+        Local.timestamp_opt(now, 0).single(),
+    ) else {
+        return String::new();
+    };
+    if date == 0 {
+        String::new()
+    } else if when.date_naive() == today.date_naive() {
+        when.format("%H:%M").to_string()
+    } else if when.year() == today.year() {
+        when.format("%m-%d %H:%M").to_string()
+    } else {
+        when.format("%Y-%m-%d").to_string()
+    }
+}
+
 /// Text of an HTML body: tags dropped, blocks and breaks as new lines, common entities decoded,
 /// scripts and styles left out.
 pub fn html_text(html: &str) -> String {
@@ -281,6 +302,19 @@ mod tests {
         assert_eq!(s.subject, "Café plans");
         assert!(s.seen && s.answered && !s.flagged);
         assert_eq!(s.date, 1_796_292_000);
+    }
+
+    #[test]
+    fn list_dates_are_short_for_recent_mail() {
+        let now = 1_796_292_000; // 2026-12-03 10:00 UTC
+        assert_eq!(short_date(0, now), "");
+        assert_eq!(short_date(now, now).len(), 5, "today: the time");
+        assert_eq!(short_date(now - 30 * 86_400, now).len(), 11, "this year");
+        assert_eq!(
+            short_date(now - 400 * 86_400, now).len(),
+            10,
+            "before: the date"
+        );
     }
 
     #[test]

@@ -399,70 +399,9 @@ pub fn utf7_decode(name: &str) -> String {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
-    use crate::net::Security;
-    use std::io::{BufRead, BufReader};
-    use std::net::TcpListener;
-    use std::sync::{Arc, Mutex};
-
-    /// A scripted IMAP server: each command line it is sent is passed to `answer`, which gives
-    /// the untagged lines; then the tagged OK (or the NO/BAD `answer` put first, as `!NO ...`).
-    pub fn fake_server(
-        answer: impl Fn(&str) -> Vec<String> + Send + 'static,
-    ) -> (Server, Arc<Mutex<Vec<String>>>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let log = Arc::new(Mutex::new(Vec::new()));
-        let seen = log.clone();
-        std::thread::spawn(move || {
-            let (s, _) = listener.accept().unwrap();
-            let mut w = s.try_clone().unwrap();
-            let mut r = BufReader::new(s);
-            w.write_all(b"* OK fake IMAP ready\r\n").unwrap();
-            loop {
-                let mut line = String::new();
-                if r.read_line(&mut line).unwrap_or(0) == 0 {
-                    return;
-                }
-                let line = line.trim_end().to_string();
-                let (tag, command) = line.split_once(' ').unwrap_or((&line, ""));
-                let (tag, command) = (tag.to_string(), command.to_string());
-                // APPEND sends a literal: take it.
-                if let Some(n) = command
-                    .strip_suffix('}')
-                    .and_then(|c| c.rsplit_once('{'))
-                    .and_then(|(_, n)| n.parse::<usize>().ok())
-                {
-                    w.write_all(b"+ go ahead\r\n").unwrap();
-                    let mut body = vec![0; n + 2];
-                    r.read_exact(&mut body).unwrap();
-                }
-                seen.lock().unwrap().push(command.clone());
-                let mut status = "OK done".to_string();
-                for out in answer(&command) {
-                    if out.starts_with('+') {
-                        // A continuation: the client's next line is logged as an answer.
-                        w.write_all(format!("{out}\r\n").as_bytes()).unwrap();
-                        let mut more = String::new();
-                        r.read_line(&mut more).unwrap();
-                        seen.lock().unwrap().push(more.trim_end().to_string());
-                    } else if let Some(s) = out.strip_prefix('!') {
-                        status = s.to_string();
-                    } else {
-                        w.write_all(out.as_bytes()).unwrap();
-                        w.write_all(b"\r\n").unwrap();
-                    }
-                }
-                w.write_all(format!("{tag} {status}\r\n").as_bytes())
-                    .unwrap();
-                if command.starts_with("LOGOUT") {
-                    return;
-                }
-            }
-        });
-        (Server::new("127.0.0.1", port, Security::Plain), log)
-    }
+    use crate::testing::fake_imap as fake_server;
 
     fn password() -> Credentials {
         Credentials::Password {

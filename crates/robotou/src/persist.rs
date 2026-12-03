@@ -287,6 +287,10 @@ fn restore_parts(file: SessionFile) -> (Workspace, HashMap<PaneId, Box<dyn Pane>
     if let Some(id) = ws.ensure_default_tab("otp") {
         panes.insert(id, make_pane(&PaneKind::Otp, &serde_json::Value::Null));
     }
+    // And before the mail tab existed.
+    if let Some(id) = ws.ensure_default_tab("mail") {
+        panes.insert(id, make_pane(&PaneKind::Mail, &serde_json::Value::Null));
+    }
 
     let docks = DockPanes {
         files: dock_id(&records, DockKind::Files, &mut ws, &mut panes),

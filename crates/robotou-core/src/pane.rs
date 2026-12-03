@@ -46,6 +46,8 @@ pub enum PaneKind {
     Sessions,
     /// 2FA codes from the encrypted vault.
     Otp,
+    /// Mail accounts from the encrypted mail vault.
+    Mail,
     /// Stand-in pane with a label.
     Placeholder(String),
 }
@@ -67,6 +69,7 @@ impl PaneKind {
             PaneKind::Debug => "debug",
             PaneKind::Sessions => "sessions",
             PaneKind::Otp => "otp",
+            PaneKind::Mail => "mail",
             PaneKind::Placeholder(name) => name,
         }
     }
@@ -87,6 +90,7 @@ impl PaneKind {
             PaneKind::Debug => "debug",
             PaneKind::Sessions => "sessions",
             PaneKind::Otp => "otp",
+            PaneKind::Mail => "mail",
             PaneKind::Usages | PaneKind::Placeholder(_) => return None,
         })
     }

@@ -243,76 +243,7 @@ pub fn send(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::TcpListener;
-    use std::sync::{Arc, Mutex};
-
-    /// A scripted SMTP server offering `auth` (e.g. `PLAIN LOGIN`); logs what it is sent.
-    fn fake_server(auth: &'static str, accept: bool) -> (Server, Arc<Mutex<Vec<String>>>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let log = Arc::new(Mutex::new(Vec::new()));
-        let seen = log.clone();
-        std::thread::spawn(move || {
-            let (s, _) = listener.accept().unwrap();
-            let mut w = s.try_clone().unwrap();
-            let mut r = BufReader::new(s);
-            let mut say = |text: &str| w.write_all(format!("{text}\r\n").as_bytes()).unwrap();
-            say("220 fake ESMTP");
-            let mut in_data = false;
-            let mut login_step = 0;
-            loop {
-                let mut line = String::new();
-                if r.read_line(&mut line).unwrap_or(0) == 0 {
-                    return;
-                }
-                let line = line.trim_end_matches(['\r', '\n']).to_string();
-                seen.lock().unwrap().push(line.clone());
-                if in_data {
-                    if line == "." {
-                        in_data = false;
-                        say("250 queued");
-                    }
-                    continue;
-                }
-                if login_step > 0 {
-                    login_step += 1;
-                    say(if login_step == 2 {
-                        "334 UGFzc3dvcmQ6"
-                    } else {
-                        "235 ok"
-                    });
-                    if login_step == 3 {
-                        login_step = 0;
-                    }
-                    continue;
-                }
-                let upper = line.to_ascii_uppercase();
-                if upper.starts_with("EHLO") {
-                    say("250-fake");
-                    say("250-SIZE 1000000");
-                    say(&format!("250 AUTH {auth}"));
-                } else if upper.starts_with("AUTH LOGIN") {
-                    login_step = 1;
-                    say("334 VXNlcm5hbWU6");
-                } else if upper.starts_with("AUTH") {
-                    say(if accept {
-                        "235 ok"
-                    } else {
-                        "535 5.7.8 bad credentials"
-                    });
-                } else if upper.starts_with("DATA") {
-                    in_data = true;
-                    say("354 go");
-                } else if upper.starts_with("QUIT") {
-                    say("221 bye");
-                    return;
-                } else {
-                    say("250 ok");
-                }
-            }
-        });
-        (Server::new("127.0.0.1", port, Security::Plain), log)
-    }
+    use crate::testing::fake_smtp as fake_server;
 
     fn password() -> Credentials {
         Credentials::Password {

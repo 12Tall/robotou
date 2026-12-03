@@ -22,6 +22,7 @@ robotou-git = { path = "../robotou-git" }
 robotou-lsp = { path = "../robotou-lsp" }
 robotou-term = { path = "../robotou-term" }
 robotou-otp = { path = "../robotou-otp" }
+robotou-mail = { path = "../robotou-mail" }
 robotou-sql = { path = "../robotou-sql" }
 zeroize = "1"
 robotou-remote = { path = "../robotou-remote" }
@@ -48,6 +49,7 @@ insta.workspace = true
 portable-pty.workspace = true
 vt100.workspace = true
 robotou-agent = { path = "../robotou-agent", features = ["testing"] }
+robotou-mail = { path = "../robotou-mail", features = ["testing"] }
 robotou-browser = { path = "../robotou-browser", features = ["testing"] }
 robotou-lsp = { path = "../robotou-lsp", features = ["testing"] }
 robotou-dap = { path = "../robotou-dap", features = ["testing"] }

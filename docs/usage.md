@@ -273,7 +273,7 @@ The following are translated:
 - the welcome page
 - the Settings page and the provider wizard
 - messages in the status bar, errors, and the command line's own output (`robotou update`, say)
-- the SQL, Sessions, 2FA codes, Problems, Usages and Debug panes
+- the SQL, Sessions, 2FA codes, Mail, Problems, Usages and Debug panes
 
 Still English for now: the inside of the files, git, terminal, editor, agent and web panes.
 Never translated: what you type (commands, SQL), file names, what programs print, and what the
@@ -756,6 +756,74 @@ asks for its export password, the plain text one is a list of `otpauth://` URIs,
 other authenticator apps export too. Codes already in the vault are skipped, and lines that
 are not codes are counted and named. Delete a plain export once imported: it holds every
 secret unencrypted.
+
+## Mail
+
+The `mail` tab (or `mail` on the command line) reads and sends mail over IMAP and SMTP. Like the
+`otp` tab, it belongs to you, not to a workspace: it is the same in a local and a remote
+workspace, and it connects from the machine robotou runs on.
+
+Accounts and their passwords or tokens are kept in one encrypted file,
+`<data dir>/mail/accounts.json`, readable only by you, in the same format as the 2FA vault but
+with a passphrase of its own (use a different one). The first visit asks for it (at least 8
+characters, typed twice); it cannot be recovered. Each run asks for it once, and the tab locks
+again after 10 minutes without a key press here (not while you are writing), or with `L`.
+
+### Adding an account
+
+`A` opens the account form. Type the address: for Gmail, Outlook.com/Hotmail, iCloud, Yahoo,
+Fastmail, QQ, 163/126/yeah.net and Aliyun the servers are filled in, and the form says what to
+sign in with; for other domains it guesses `imap.<domain>` (TLS, 993) and `smtp.<domain>`
+(TLS, 465), which you can change. Tab and Shift+Tab move between fields, ←→ change a choice,
+`Ctrl+S` adds the account.
+
+- **Password**: your password, or the app password or authorization code most providers want
+  for IMAP (Gmail, iCloud, Yahoo, QQ, 163 and others: see their security settings).
+- **Microsoft** (Outlook.com, Hotmail, Microsoft 365): Microsoft no longer accepts passwords
+  for IMAP and SMTP, so robotou signs in through your browser (OAuth2). It needs the client ID
+  of an app you register: in the Azure portal, *App registrations*, new registration, accounts
+  in any organizational directory and personal Microsoft accounts; add a *Mobile and desktop
+  applications* platform with the redirect URI `http://localhost`; under *API permissions* add
+  `IMAP.AccessAsUser.All` and `SMTP.Send` (Office 365 Exchange Online) and `offline_access`.
+- **Google**: a *Desktop app* OAuth client from the Google Cloud console, with the Gmail API
+  scope `https://mail.google.com/`; give its client ID and client secret (a desktop app's
+  secret is not secret). An app password works too, without any of this.
+
+The browser sign-in comes back to a port on this machine, so it works where robotou runs on
+your own computer. Over SSH, open the shown address (`c` copies it) in a browser on the host,
+or forward the port the address names. The refresh token is kept in the vault; access tokens
+are renewed as needed.
+
+TLS uses the same certificate roots as robotou's web requests and always checks the server's
+certificate. An unencrypted connection is only allowed to this machine (a local bridge).
+
+### Reading and writing
+
+| Key | Action |
+| --- | --- |
+| ↑↓, PgUp/PgDn | Choose |
+| Enter | Read (marks it read) |
+| `c` | Write a new message |
+| `r`, `R` | Reply, reply to all (without your own address) |
+| `f` | Forward |
+| `d` | Delete, after `y`: to the trash, or for good when already there |
+| `u` | Read / unread |
+| `s` | Star |
+| `g` | Refresh |
+| `M` | Show 50 more |
+| `F` | Folders |
+| Tab, Shift+Tab | Next or previous account |
+| `A`, `X` | Add an account, remove this one (after `y`) |
+| `L` | Lock |
+
+A message is shown as text; mail with only HTML is shown as its text. Its attachments are listed
+with numbers: `1` to `9` save one (the path is asked, `~/Downloads` by default; existing files
+are not overwritten). While reading, `r`, `R`, `f` and `d` work as in the list and Esc goes back.
+
+While writing, Tab moves between To, Cc, Bcc, Subject and the message; addresses are separated
+with commas. `Ctrl+S` (or `Ctrl+Enter`) sends, Esc asks before discarding. A sent message is
+kept in the Sent folder, except with Gmail and Outlook, whose servers keep it themselves. Bcc
+addresses are not written into the message.
 
 ## Browser
 

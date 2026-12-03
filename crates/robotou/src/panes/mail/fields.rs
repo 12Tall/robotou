@@ -1,0 +1,465 @@
+//! Typed fields for the mail tab's forms: the account form and the message being written. A
+//! field is one line, or several (the body), with a cursor; a secret field is drawn as dots and
+//! wiped when dropped.
+
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use unicode_width::UnicodeWidthStr;
+use zeroize::Zeroizing;
+
+use robotou_core::i18n::{pad, tr};
+
+/// Text being typed, with a cursor (a char index).
+#[derive(Default)]
+pub struct Field {
+    pub text: Zeroizing<String>,
+    cursor: usize,
+    pub multiline: bool,
+    pub secret: bool,
+}
+
+impl Field {
+    pub fn line(text: &str) -> Self {
+        Self {
+            text: Zeroizing::new(text.to_string()),
+            cursor: text.chars().count(),
+            ..Self::default()
+        }
+    }
+
+    pub fn secret() -> Self {
+        Self {
+            secret: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn lines(text: &str) -> Self {
+        Self {
+            multiline: true,
+            ..Self::line(text)
+        }
+    }
+
+    pub fn set(&mut self, text: &str) {
+        self.text = Zeroizing::new(text.to_string());
+        self.cursor = text.chars().count();
+    }
+
+    /// Puts the cursor at the start (a reply's body is written above the quote).
+    pub fn home(&mut self) {
+        self.cursor = 0;
+    }
+
+    fn byte(&self, at: usize) -> usize {
+        self.text
+            .char_indices()
+            .nth(at)
+            .map_or(self.text.len(), |(i, _)| i)
+    }
+
+    fn len(&self) -> usize {
+        self.text.chars().count()
+    }
+
+    fn insert(&mut self, s: &str) {
+        let at = self.byte(self.cursor);
+        self.text.insert_str(at, s);
+        self.cursor += s.chars().count();
+    }
+
+    /// The cursor's line and column (chars).
+    fn row_col(&self) -> (usize, usize) {
+        let before: String = self.text.chars().take(self.cursor).collect();
+        let row = before.matches('\n').count();
+        let col = before.rsplit('\n').next().unwrap_or("").chars().count();
+        (row, col)
+    }
+
+    /// The char index of `col` on line `row` (clamped to the line).
+    fn index_of(&self, row: usize, col: usize) -> usize {
+        let mut index = 0;
+        for (r, line) in self.text.split('\n').enumerate() {
+            let n = line.chars().count();
+            if r == row {
+                return index + col.min(n);
+            }
+            index += n + 1;
+        }
+        self.len()
+    }
+
+    /// Pastes `text`: one line in a one-line field (a pasted address often ends in a newline).
+    pub fn paste(&mut self, text: &str) {
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        if self.multiline {
+            self.insert(&text);
+        } else {
+            let line = text.trim_end_matches('\n').replace('\n', " ");
+            self.insert(&line);
+        }
+    }
+
+    /// Edits for a key; false for keys it does not take (Enter in a one-line field, Tab, …).
+    pub fn key(&mut self, key: &KeyEvent) -> bool {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Char('u') if ctrl => {
+                // The text before the cursor, on this line.
+                let (row, _) = self.row_col();
+                let start = self.index_of(row, 0);
+                let (a, b) = (self.byte(start), self.byte(self.cursor));
+                self.text.replace_range(a..b, "");
+                self.cursor = start;
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.insert(&c.to_string());
+            }
+            KeyCode::Enter if self.multiline && !ctrl => self.insert("\n"),
+            KeyCode::Backspace if self.cursor > 0 => {
+                let (a, b) = (self.byte(self.cursor - 1), self.byte(self.cursor));
+                self.text.replace_range(a..b, "");
+                self.cursor -= 1;
+            }
+            KeyCode::Backspace => {}
+            KeyCode::Delete if self.cursor < self.len() => {
+                let (a, b) = (self.byte(self.cursor), self.byte(self.cursor + 1));
+                self.text.replace_range(a..b, "");
+            }
+            KeyCode::Delete => {}
+            KeyCode::Left => self.cursor = self.cursor.saturating_sub(1),
+            KeyCode::Right => self.cursor = (self.cursor + 1).min(self.len()),
+            KeyCode::Home => {
+                let (row, _) = self.row_col();
+                self.cursor = self.index_of(row, 0);
+            }
+            KeyCode::End => {
+                let (row, _) = self.row_col();
+                self.cursor = self.index_of(row, usize::MAX);
+            }
+            KeyCode::Up if self.multiline => {
+                let (row, col) = self.row_col();
+                if row == 0 {
+                    return false;
+                }
+                self.cursor = self.index_of(row - 1, col);
+            }
+            KeyCode::Down if self.multiline => {
+                let (row, col) = self.row_col();
+                if row + 1 >= self.text.split('\n').count() {
+                    return false;
+                }
+                self.cursor = self.index_of(row + 1, col);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// The text as shown: dots for a secret.
+    fn shown(&self) -> String {
+        if self.secret {
+            "•".repeat(self.len())
+        } else {
+            self.text.to_string()
+        }
+    }
+
+    /// The field's lines, with the cursor drawn when `focused`.
+    pub fn draw(&self, focused: bool) -> Vec<Line<'static>> {
+        let shown = self.shown();
+        let cursor_style = Style::default().add_modifier(Modifier::REVERSED);
+        let (row, col) = self.row_col();
+        shown
+            .split('\n')
+            .enumerate()
+            .map(|(r, line)| {
+                if !focused || r != row {
+                    return Line::raw(line.to_string());
+                }
+                let before: String = line.chars().take(col).collect();
+                let at: String = line.chars().nth(col).map_or(" ".into(), String::from);
+                let after: String = line.chars().skip(col + 1).collect();
+                Line::from(vec![
+                    Span::raw(before),
+                    Span::styled(at, cursor_style),
+                    Span::raw(after),
+                ])
+            })
+            .collect()
+    }
+}
+
+/// A field of a form: its label and what is typed, or a choice among options.
+pub struct FormField {
+    pub label: &'static str,
+    pub value: Value,
+    /// Shown dim after the value: what the field is for.
+    pub note: String,
+    pub hidden: bool,
+}
+
+pub enum Value {
+    Text(Field),
+    Choice {
+        options: Vec<&'static str>,
+        at: usize,
+    },
+}
+
+impl FormField {
+    pub fn text(label: &'static str, field: Field) -> Self {
+        Self {
+            label,
+            value: Value::Text(field),
+            note: String::new(),
+            hidden: false,
+        }
+    }
+
+    pub fn choice(label: &'static str, options: Vec<&'static str>, at: usize) -> Self {
+        Self {
+            label,
+            value: Value::Choice { options, at },
+            note: String::new(),
+            hidden: false,
+        }
+    }
+
+    pub fn as_text(&self) -> &str {
+        match &self.value {
+            Value::Text(f) => f.text.as_str(),
+            Value::Choice { options, at } => options[*at],
+        }
+    }
+}
+
+/// Fields one under another; Tab and Shift+Tab (or ↑↓ outside a multi-line field) move between
+/// them, ←→ change a choice.
+#[derive(Default)]
+pub struct Form {
+    pub fields: Vec<FormField>,
+    pub focus: usize,
+}
+
+impl Form {
+    pub fn get(&self, label: &str) -> &str {
+        self.fields
+            .iter()
+            .find(|f| f.label == label)
+            .map_or("", FormField::as_text)
+    }
+
+    pub fn field_mut(&mut self, label: &str) -> Option<&mut FormField> {
+        self.fields.iter_mut().find(|f| f.label == label)
+    }
+
+    pub fn set(&mut self, label: &str, text: &str) {
+        if let Some(FormField {
+            value: Value::Text(f),
+            ..
+        }) = self.field_mut(label)
+        {
+            f.set(text);
+        }
+    }
+
+    pub fn choose(&mut self, label: &str, option: &str) {
+        if let Some(FormField {
+            value: Value::Choice { options, at },
+            ..
+        }) = self.field_mut(label)
+        {
+            if let Some(i) = options.iter().position(|o| *o == option) {
+                *at = i;
+            }
+        }
+    }
+
+    pub fn focused_label(&self) -> &'static str {
+        self.fields.get(self.focus).map_or("", |f| f.label)
+    }
+
+    fn step(&mut self, forward: bool) {
+        let n = self.fields.len();
+        for _ in 0..n {
+            self.focus = if forward {
+                (self.focus + 1) % n
+            } else {
+                (self.focus + n - 1) % n
+            };
+            if !self.fields[self.focus].hidden {
+                return;
+            }
+        }
+    }
+
+    pub fn paste(&mut self, text: &str) {
+        if let Some(FormField {
+            value: Value::Text(f),
+            ..
+        }) = self.fields.get_mut(self.focus)
+        {
+            f.paste(text);
+        }
+    }
+
+    /// Edits for a key; false for keys the form does not take (Enter on a one-line field, Esc).
+    pub fn key(&mut self, key: &KeyEvent) -> bool {
+        let Some(field) = self.fields.get_mut(self.focus) else {
+            return false;
+        };
+        match key.code {
+            KeyCode::Tab => {
+                self.step(true);
+                return true;
+            }
+            KeyCode::BackTab => {
+                self.step(false);
+                return true;
+            }
+            _ => {}
+        }
+        match &mut field.value {
+            Value::Text(f) => {
+                if f.key(key) {
+                    return true;
+                }
+                match key.code {
+                    KeyCode::Up => self.step(false),
+                    KeyCode::Down => self.step(true),
+                    _ => return false,
+                }
+                true
+            }
+            Value::Choice { options, at } => {
+                match key.code {
+                    KeyCode::Left => *at = (*at + options.len() - 1) % options.len(),
+                    KeyCode::Right | KeyCode::Char(' ') => *at = (*at + 1) % options.len(),
+                    KeyCode::Up => self.step(false),
+                    KeyCode::Down => self.step(true),
+                    _ => return false,
+                }
+                true
+            }
+        }
+    }
+
+    /// The form's lines: labels in a column, the focused one bold.
+    pub fn draw(&self) -> Vec<Line<'static>> {
+        let width = self
+            .fields
+            .iter()
+            .filter(|f| !f.hidden)
+            .map(|f| tr(f.label).width())
+            .max()
+            .unwrap_or(0);
+        let bold = Style::default().add_modifier(Modifier::BOLD);
+        let dim = Style::default().fg(Color::DarkGray);
+        let mut out = Vec::new();
+        for (i, f) in self.fields.iter().enumerate() {
+            if f.hidden {
+                continue;
+            }
+            let focused = i == self.focus;
+            let label = Span::styled(
+                format!("{} ", pad(tr(f.label), width)),
+                if focused { bold } else { dim },
+            );
+            let note = (!f.note.is_empty()).then(|| Span::styled(format!("  {}", f.note), dim));
+            match &f.value {
+                Value::Choice { options, at } => {
+                    let mut spans = vec![label];
+                    for (j, o) in options.iter().enumerate() {
+                        let text = format!(" {} ", tr(o));
+                        spans.push(if j == *at {
+                            Span::styled(text, Style::default().add_modifier(Modifier::REVERSED))
+                        } else {
+                            Span::raw(text)
+                        });
+                    }
+                    spans.extend(note);
+                    out.push(Line::from(spans));
+                }
+                Value::Text(field) if field.multiline => {
+                    let mut head = vec![label];
+                    head.extend(note);
+                    out.push(Line::from(head));
+                    out.extend(field.draw(focused));
+                }
+                Value::Text(field) => {
+                    let mut lines = field.draw(focused);
+                    let mut spans = vec![label];
+                    spans.extend(lines.remove(0).spans);
+                    spans.extend(note);
+                    out.push(Line::from(spans));
+                }
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn press(f: &mut Field, code: KeyCode) {
+        f.key(&KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    #[test]
+    fn a_field_edits_at_its_cursor_across_lines() {
+        let mut f = Field::lines("ab\ncd");
+        press(&mut f, KeyCode::Up);
+        press(&mut f, KeyCode::Left);
+        press(&mut f, KeyCode::Char('X'));
+        assert_eq!(f.text.as_str(), "aXb\ncd");
+        press(&mut f, KeyCode::End);
+        press(&mut f, KeyCode::Enter);
+        press(&mut f, KeyCode::Char('é'));
+        assert_eq!(f.text.as_str(), "aXb\né\ncd");
+        press(&mut f, KeyCode::Backspace);
+        press(&mut f, KeyCode::Backspace);
+        press(&mut f, KeyCode::Down);
+        // Down keeps the column, within the shorter line: at the end of "cd".
+        press(&mut f, KeyCode::Delete);
+        assert_eq!(f.text.as_str(), "aXb\ncd");
+        press(&mut f, KeyCode::Left);
+        press(&mut f, KeyCode::Delete);
+        assert_eq!(f.text.as_str(), "aXb\nc");
+        let mut line = Field::line("x");
+        assert!(!line.key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
+        line.paste("a@b.c\n");
+        assert_eq!(line.text.as_str(), "xa@b.c");
+    }
+
+    #[test]
+    fn a_form_moves_between_visible_fields_and_cycles_choices() {
+        let mut form = Form {
+            fields: vec![
+                FormField::text("Address", Field::line("")),
+                FormField {
+                    hidden: true,
+                    ..FormField::text("Password", Field::secret())
+                },
+                FormField::choice("Sign in with", vec!["password", "Microsoft"], 0),
+            ],
+            focus: 0,
+        };
+        form.key(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(form.focused_label(), "Sign in with");
+        form.key(&KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        assert_eq!(form.get("Sign in with"), "Microsoft");
+        form.choose("Sign in with", "password");
+        assert_eq!(form.get("Sign in with"), "password");
+        form.key(&KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE));
+        form.paste("me@example.com");
+        assert_eq!(form.get("Address"), "me@example.com");
+    }
+}

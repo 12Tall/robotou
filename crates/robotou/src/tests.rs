@@ -361,7 +361,7 @@ fn command_line_after_tab_completion_screen() {
 #[test]
 fn alt_page_down_skips_hidden_office_when_wrapping() {
     let mut app = App::new_default();
-    for _ in 0..4 {
+    for _ in 0..5 {
         press(&mut app, KeyCode::PageDown, KeyModifiers::ALT);
     }
     assert_eq!(active_name(&app), "settings");
@@ -1146,7 +1146,7 @@ fn clicking_a_tab_label_switches_tab() {
     click(&mut app, sql.x + 1, sql.y);
     assert_eq!(active_name(&app), "sql");
     // Hidden tabs have no label, so they cannot be clicked.
-    assert!(!app.hitmap.entries.iter().any(|(_, h)| *h == Hit::Tab(5)));
+    assert!(!app.hitmap.entries.iter().any(|(_, h)| *h == Hit::Tab(6)));
 }
 
 #[test]
@@ -2142,6 +2142,16 @@ fn workspace_open_completes_folders_on_the_command_line() {
         "{:?}",
         line.suggestions
     );
+}
+
+#[test]
+fn mail_is_a_top_tab_and_mail_lock_works_from_any_tab() {
+    let mut app = App::new_default();
+    app.execute("mail.open", Vec::new()).unwrap();
+    assert_eq!(active_name(&app), "mail");
+    assert_eq!(app.panes[&app.focused_id()].kind(), PaneKind::Mail);
+    app.execute("tab.goto", vec!["code".into()]).unwrap();
+    app.execute("mail.lock", Vec::new()).unwrap();
 }
 
 #[test]
