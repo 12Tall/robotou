@@ -30,5 +30,5 @@ expression: screen(&mut app)
 "                           │                               │                                        "
 "                           │                               │                                        "
 "                           │                               │ › Message the agent…                   "
-" code · agent                                                                                       "
-" WORK   Enter send  Shift+Enter newline  Esc command  Esc / shortcuts  Ctrl+Shift+A all actions     "
+"  Enter send  Shift+Enter newline  Esc command  Esc / shortcuts  Ctrl+Shift+A all actions           "
+" WORK  code › agent                                                                                 "

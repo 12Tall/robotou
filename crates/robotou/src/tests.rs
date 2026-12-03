@@ -555,19 +555,120 @@ fn panel_visibility_is_per_tab() {
     assert!(app.ws.active_tab().docks.files);
 }
 
+fn drawer(app: &App) -> &crate::modes::CmdLineState {
+    match &app.mode {
+        Mode::CmdLine(state) => state,
+        other => panic!("no command drawer: {other:?}"),
+    }
+}
+
 #[test]
-fn palette_opens_with_ctrl_shift_a_and_runs_a_command() {
+fn the_drawer_lists_commands_by_category_and_a_pick_runs_on_the_second_enter() {
     let mut app = App::new_default();
     press(
         &mut app,
         KeyCode::Char('a'),
         KeyModifiers::CONTROL | KeyModifiers::SHIFT,
     );
-    assert!(matches!(app.mode, Mode::Palette(_)));
-    type_text(&mut app, "split_right");
+    let all = drawer(&app).suggestions.len();
+    assert_eq!(drawer(&app).category, 0);
+    assert!(all > 50, "every action is listed: {all}");
+
+    // PgDn moves through the categories; Session holds the split commands.
+    let session = crate::drawer::names()
+        .iter()
+        .position(|n| *n == "Session")
+        .unwrap();
+    for _ in 0..session {
+        press(&mut app, KeyCode::PageDown, KeyModifiers::NONE);
+    }
+    let st = drawer(&app);
+    assert_eq!(st.category, session);
+    assert!(st.suggestions.len() < all);
+    assert!(st
+        .suggestions
+        .iter()
+        .all(|s| crate::drawer::of(&s.id) == session));
+    let at = st
+        .suggestions
+        .iter()
+        .position(|s| s.id == "pane.split_right")
+        .expect("split right is in Session");
+    for _ in 0..at {
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    }
+
+    // The first Enter only picks it; Esc drops the pick; Enter, Enter runs it.
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(drawer(&app).armed.as_ref().unwrap().id, "pane.split_right");
+    assert_eq!(
+        app.ws.active_tab().layout.pane_ids().len(),
+        1,
+        "not run yet"
+    );
+    draw(&mut app);
+    assert!(screen(&mut app).contains("Enter runs:"));
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(
+        drawer(&app).armed.is_none(),
+        "Esc drops the pick, the drawer stays"
+    );
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     assert!(matches!(app.mode, Mode::Normal));
     assert_eq!(app.ws.active_tab().layout.pane_ids().len(), 2);
+}
+
+#[test]
+fn a_part_of_a_name_is_picked_and_a_whole_one_runs_at_once() {
+    let mut app = App::new_default();
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    type_text(&mut app, "sessions");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(matches!(app.mode, Mode::Normal), "typed in full: runs");
+    assert!(app.find_center_pane(&PaneKind::Sessions).is_some());
+
+    app.execute("cmdline.open", Vec::new()).unwrap();
+    type_text(&mut app, "spli");
+    // Not a command yet: Enter takes the suggestion and waits.
+    let panes = app.ws.active_tab().layout.pane_ids().len();
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    let st = drawer(&app);
+    assert_eq!(st.text(), "split");
+    assert!(st.armed.is_some());
+    assert_eq!(
+        app.ws.active_tab().layout.pane_ids().len(),
+        panes,
+        "not run yet"
+    );
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(app.ws.active_tab().layout.pane_ids().len(), panes + 1);
+
+    // A category with no match says so; a click on a category shows it.
+    app.execute("cmdline.open", Vec::new()).unwrap();
+    press(&mut app, KeyCode::PageDown, KeyModifiers::NONE); // Editor
+    type_text(&mut app, "qui");
+    assert!(drawer(&app).suggestions.is_empty());
+    draw(&mut app);
+    assert!(screen(&mut app).contains("no Editor command matches"));
+    press(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+    draw(&mut app);
+    let sql = crate::drawer::names()
+        .iter()
+        .position(|n| *n == "SQL")
+        .unwrap();
+    let rect = app
+        .drawer_targets
+        .iter()
+        .find(|(_, t)| *t == crate::drawer::Target::Category(sql))
+        .map(|(r, _)| *r)
+        .unwrap();
+    click(&mut app, rect.x + 1, rect.y);
+    assert_eq!(drawer(&app).category, sql);
+    assert!(drawer(&app)
+        .suggestions
+        .iter()
+        .all(|s| s.id.starts_with("sql.")));
 }
 
 #[test]
@@ -1488,14 +1589,15 @@ fn the_command_bar_takes_several_lines_and_grows_upward() {
     };
     assert_eq!(state.text(), "sql filter name = 'a'\nOR name = 'b'\nOR x");
     let (rows, cursor) = screen_rows(&mut app);
+    // The input row is 28, above the status bar.
     assert!(
-        rows[27].ends_with("sql filter name = 'a'"),
+        rows[26].ends_with("sql filter name = 'a'"),
         "{:?}",
-        &rows[26..]
+        &rows[25..]
     );
-    assert_eq!(rows[28].trim(), "OR name = 'b'");
-    assert!(rows[29].trim_start().starts_with("OR x"), "{}", rows[29]);
-    assert_eq!(cursor.1, 29);
+    assert_eq!(rows[27].trim(), "OR name = 'b'");
+    assert!(rows[28].trim_start().starts_with("OR x"), "{}", rows[28]);
+    assert_eq!(cursor.1, 28);
 
     // Up moves within the lines, then browses the history from the first.
     press(&mut app, KeyCode::Up, KeyModifiers::NONE);
@@ -1505,19 +1607,19 @@ fn the_command_bar_takes_several_lines_and_grows_upward() {
     };
     assert_eq!(state.cursor, 22, "start of the second line");
     let (_, cursor) = screen_rows(&mut app);
-    assert_eq!(cursor.1, 28);
+    assert_eq!(cursor.1, 27);
     press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
 
     // A long line wraps; the bar never takes more than a third of the screen.
     press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
     type_text(&mut app, &"word ".repeat(400));
     let (rows, cursor) = screen_rows(&mut app);
-    assert_eq!(cursor.1, 29);
-    assert!(rows[20].contains("word"), "{}", rows[20]);
+    assert_eq!(cursor.1, 28);
+    assert!(rows[19].contains("word"), "{}", rows[19]);
     assert!(
-        !rows[19].contains("word word"),
+        !rows[18].contains("word word"),
         "ten rows at most: {}",
-        rows[19]
+        rows[18]
     );
     press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
 
@@ -1539,18 +1641,19 @@ fn a_message_too_long_for_the_status_line_shows_in_full_above_it() {
     let mut app = App::new_default();
     app.notify("first line of the answer\nsecond line\nthird");
     let (rows, _) = screen_rows(&mut app);
+    // Above the input row (28); the status bar (29) has it on one line.
     assert_eq!(rows[25].trim(), "first line of the answer");
     assert_eq!(rows[26].trim(), "second line");
     assert_eq!(rows[27].trim(), "third");
     assert!(
-        rows[28].contains("first line of the answer ⏎ second line"),
+        rows[29].contains("first line of the answer ⏎ second line"),
         "{}",
-        rows[28]
+        rows[29]
     );
-    // A short message stays on the status line alone.
+    // A short message stays on the status bar alone.
     app.notify("saved");
     let (rows, _) = screen_rows(&mut app);
-    assert!(!rows[27].contains("saved") && rows[28].contains("saved"));
+    assert!(!rows[27].contains("saved") && rows[29].contains("saved"));
 }
 
 #[test]
@@ -1685,7 +1788,7 @@ fn clicking_a_hint_does_what_its_key_does() {
     draw(&mut app);
     let palette = target(&app, &HintAction::Command("palette.open"));
     click(&mut app, palette.x + palette.width - 1, palette.y);
-    assert!(matches!(app.mode, Mode::Palette(_)));
+    assert!(matches!(app.mode, Mode::CmdLine(_)));
 }
 
 fn right_click(app: &mut App, column: u16, row: u16) {
@@ -1741,7 +1844,7 @@ fn the_last_entry_opens_the_palette_and_shift_f10_opens_the_menu() {
     let area = menu.area(app.screen);
     // The palette entry is the last row inside the border.
     click(&mut app, area.x + 2, area.bottom() - 2);
-    assert!(matches!(app.mode, Mode::Palette(_)));
+    assert!(matches!(app.mode, Mode::CmdLine(_)));
 }
 
 #[test]

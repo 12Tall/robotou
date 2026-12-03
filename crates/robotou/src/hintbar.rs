@@ -11,7 +11,6 @@ use robotou_core::PaneKind;
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::App;
-use crate::modes::Mode;
 
 /// What a click on a hint does.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -199,11 +198,6 @@ pub fn spans(app: &App, area: Rect, start: usize) -> (Vec<Span<'static>>, Vec<(R
         x += hint.width();
     }
     (spans, targets)
-}
-
-/// The label of a mode, for the start of the line.
-pub fn mode_width(mode: &Mode) -> usize {
-    mode.label().width() + 2
 }
 
 #[cfg(test)]

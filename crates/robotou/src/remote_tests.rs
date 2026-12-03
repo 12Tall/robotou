@@ -78,7 +78,8 @@ fn status_line(app: &mut App) -> String {
     let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
     terminal.draw(|frame| ui::render(frame, app)).unwrap();
     let buffer = terminal.backend().buffer().clone();
-    let y = buffer.area.height - 2;
+    // The status bar is the last row.
+    let y = buffer.area.height - 1;
     (0..buffer.area.width)
         .map(|x| buffer[(x, y)].symbol().to_string())
         .collect()
@@ -939,53 +940,61 @@ impl robotou_core::Pane for Recorder {
     }
 }
 
-/// The hint line (the last row) as text, and the background of its first label cell.
-fn hint_line(app: &mut App) -> (String, ratatui::style::Color) {
+/// The status bar (the last row), the input row above it with the key hints, and the
+/// background of the mode badge's first cell.
+fn bottom_rows(app: &mut App) -> (String, String, ratatui::style::Color) {
     let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
     terminal.draw(|frame| ui::render(frame, app)).unwrap();
     let buffer = terminal.backend().buffer().clone();
-    let y = buffer.area.height - 1;
-    let text = (0..buffer.area.width)
-        .map(|x| buffer[(x, y)].symbol().to_string())
-        .collect();
-    (text, buffer[(1, y)].bg)
+    let row = |y: u16| -> String {
+        (0..buffer.area.width)
+            .map(|x| buffer[(x, y)].symbol().to_string())
+            .collect()
+    };
+    let status = buffer.area.height - 1;
+    (row(status), row(status - 1), buffer[(1, status)].bg)
 }
 
 #[test]
-fn the_hint_line_names_the_mode_and_shows_its_keys() {
+fn the_status_bar_names_the_mode_and_the_input_row_shows_its_keys() {
     use ratatui::style::Color;
     let (mut app, _) = app_with(probe_ok());
-    let (line, bg) = hint_line(&mut app);
-    assert!(line.starts_with(" WORK "), "{line}");
-    assert!(line.contains("Esc command  Esc / shortcuts"), "{line}");
+    let (status, hints, bg) = bottom_rows(&mut app);
+    assert!(status.starts_with(" WORK "), "{status}");
+    assert!(hints.contains("Esc command  Esc / shortcuts"), "{hints}");
     assert_eq!(bg, Color::Cyan);
 
     app.execute("remote.open", Vec::new()).unwrap();
-    let (line, bg) = hint_line(&mut app);
+    let (status, hints, bg) = bottom_rows(&mut app);
+    assert!(status.starts_with(" PICK HOST "), "{status}");
     assert!(
-        line.starts_with(" PICK HOST   Enter choose its folder  ↑↓ choose  type filter"),
-        "{line}"
+        hints
+            .trim_start()
+            .starts_with("Enter choose its folder  ↑↓ choose  type filter"),
+        "{hints}"
     );
-    assert!(line.contains("Esc close"), "{line}");
+    assert!(hints.contains("Esc close"), "{hints}");
     assert_eq!(bg, Color::Yellow);
     press(&mut app, KeyCode::Esc);
 
     app.execute("ssh.connect", Vec::new()).unwrap();
-    assert!(hint_line(&mut app)
-        .0
-        .starts_with(" PICK HOST   Enter connect"));
+    let (status, hints, _) = bottom_rows(&mut app);
+    assert!(status.starts_with(" PICK HOST ") && hints.trim_start().starts_with("Enter connect"));
     press(&mut app, KeyCode::Esc);
 
     app.execute("goto.file", Vec::new()).unwrap();
-    assert!(hint_line(&mut app)
-        .0
-        .starts_with(" GO TO FILE   Enter open"));
+    let (status, hints, _) = bottom_rows(&mut app);
+    assert!(status.starts_with(" GO TO FILE ") && hints.trim_start().starts_with("Enter open"));
     press(&mut app, KeyCode::Esc);
 
     app.execute("palette.open", Vec::new()).unwrap();
-    assert!(hint_line(&mut app).0.starts_with(" ACTIONS   Enter run"));
+    let (status, _, _) = bottom_rows(&mut app);
+    assert!(status.starts_with(" COMMAND "), "{status}");
     press(&mut app, KeyCode::Esc);
-    assert!(hint_line(&mut app).0.starts_with(" WORK "), "back to work");
+    assert!(
+        bottom_rows(&mut app).0.starts_with(" WORK "),
+        "back to work"
+    );
 }
 
 #[test]
@@ -1062,10 +1071,10 @@ fn remote_terminal_needs_a_remote_workspace() {
 fn with_a_full_screen_program_the_hint_line_says_esc_goes_to_it() {
     let (mut app, _) = app_with(probe_ok());
     app.execute("panel.toggle_terminal", Vec::new()).unwrap();
-    assert!(hint_line(&mut app).0.contains("Esc command"));
+    assert!(bottom_rows(&mut app).1.contains("Esc command"));
     // The program switches to the alternate screen, as vim, htop and tmux do.
     app.execute("term.run", vec!["\x1b[?1049h".into()]).unwrap();
-    let (line, _) = hint_line(&mut app);
+    let (_, line, _) = bottom_rows(&mut app);
     assert!(line.contains("Esc goes to the program"), "{line}");
     assert!(line.contains("Alt+F12 terminal panel"), "{line}");
 }
@@ -1982,7 +1991,8 @@ fn forwards_start_list_and_stop_and_a_taken_port_is_refused() {
     let taken = held.local_addr().unwrap().port();
     app.execute("remote.forward", vec![taken.to_string()])
         .unwrap();
-    assert!(status_line(&mut app).contains("already in use"));
+    let line = status_line(&mut app);
+    assert!(line.contains("already in use"), "{line}");
     assert_eq!(app.remote.forwards.len(), 1);
 
     app.execute("remote.forwards", Vec::new()).unwrap();

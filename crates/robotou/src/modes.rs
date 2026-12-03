@@ -1,5 +1,5 @@
 //! The modal input layers on top of normal editing: the shortcut menu, the command line with
-//! completion and history, the fuzzy command palette and the go-to-file popup.
+//! completion, history and the command drawer (commands by category), and the go-to-file popup.
 
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
@@ -23,8 +23,6 @@ pub enum Mode {
     Menu,
     /// The command line is open.
     CmdLine(CmdLineState),
-    /// The command palette is open.
-    Palette(PaletteState),
     /// The go-to-file popup is open.
     GotoFile(GotoState),
     /// The remote host picker is open.
@@ -45,7 +43,6 @@ impl Mode {
             Mode::Normal => "WORK",
             Mode::Menu => "MENU",
             Mode::CmdLine(_) => "COMMAND",
-            Mode::Palette(_) => "ACTIONS",
             Mode::GotoFile(_) => "GO TO FILE",
             Mode::HostPicker(_) => "PICK HOST",
             Mode::Ports(_) => "PORTS",
@@ -71,14 +68,13 @@ impl Mode {
             }
             Mode::CmdLine(_) => {
                 return vec![
-                    ("Enter", "run"),
+                    ("Enter", "pick, again to run"),
+                    ("PgUp/PgDn", "category"),
+                    ("↑↓", "choose"),
                     ("Tab", "complete"),
-                    ("/", "shortcuts"),
-                    ("↑↓", "choose/history"),
-                    ("Esc", "cancel"),
+                    ("Esc", "close"),
                 ]
             }
-            Mode::Palette(_) => vec![("Enter", "run")],
             Mode::GotoFile(_) => vec![("Enter", "open")],
             Mode::HostPicker(st) if st.open_workspace => vec![("Enter", "choose its folder")],
             Mode::HostPicker(_) => vec![("Enter", "connect")],
@@ -262,6 +258,10 @@ pub struct CmdLineState {
     /// Plain text for the focused pane instead of a command: its prompt and the command that
     /// gets the text ([`robotou_core::Pane::bar_input`]). Tab on an empty line switches.
     pub plain: Option<(&'static str, &'static str)>,
+    /// The drawer's category: an index into [`crate::drawer::names`], 0 for all.
+    pub category: usize,
+    /// A picked command waiting for the second Enter, which runs it. Any edit drops it.
+    pub armed: Option<Suggestion>,
 }
 
 impl CmdLineState {
@@ -284,8 +284,8 @@ impl CmdLineState {
     }
 }
 
-/// The most suggestions shown at once.
-pub const MAX_SUGGESTIONS: usize = 8;
+/// The most argument values (files, folders) offered at once.
+pub const MAX_SUGGESTIONS: usize = 50;
 
 /// One suggestion of the command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -296,13 +296,17 @@ pub struct Suggestion {
     pub label: String,
     /// Shown dimmed after the label: a command's arguments and title.
     pub detail: String,
+    /// The command's id; empty for an argument value. A command without a name to type has an
+    /// empty `line` and runs by its id.
+    pub id: String,
 }
 
 impl CmdLineState {
     /// The rest of the highlighted suggestion after what is typed, shown dimmed after the
     /// cursor and taken by Right or End.
     pub fn ghost(&self) -> Option<String> {
-        if self.cursor != self.text.len() {
+        // On an empty line the drawer shows the choice; a ghost would read as typed text.
+        if self.cursor != self.text.len() || self.text.is_empty() {
             return None;
         }
         let line = &self.suggestions.get(self.selected)?.line;
@@ -334,15 +338,6 @@ impl CmdLineState {
             }
         }
     }
-}
-
-/// State of the command palette.
-#[derive(Debug, Clone, Default)]
-pub struct PaletteState {
-    /// What has been typed to filter the commands.
-    pub query: String,
-    /// Highlighted row.
-    pub selected: usize,
 }
 
 /// The global entries of the shortcut menu as `(keys, label)`. The keys are handled in
@@ -545,6 +540,78 @@ impl App {
         out
     }
 
+    /// Whether Enter picks the highlighted suggestion rather than running the line: it was
+    /// chosen with the arrows, nothing is typed, or what is typed is no command yet.
+    fn picks(&self, st: &CmdLineState) -> bool {
+        if st.suggestions.get(st.selected).is_none() {
+            return false;
+        }
+        let text = st.text();
+        if st.arrowed || text.trim().is_empty() {
+            return true;
+        }
+        let words: Vec<String> = text.split_whitespace().map(str::to_string).collect();
+        let scope = self.focused_kind().scope();
+        !matches!(self.registry.resolve(&words, scope), Resolved::Found { .. })
+    }
+
+    /// Picks suggestion `index`: fills it in and arms it, so the next Enter runs it. A command
+    /// that wants arguments is filled in and waits for them instead.
+    pub(crate) fn pick(&mut self, st: &mut CmdLineState, index: usize) {
+        let Some(chosen) = st.suggestions.get(index).cloned() else {
+            return;
+        };
+        if chosen.line.is_empty() {
+            // No name to type: it runs by its id.
+            st.armed = Some(chosen);
+            return;
+        }
+        self.take_suggestion(st, index);
+        if !st.text().ends_with(' ') {
+            st.armed = Some(Suggestion {
+                line: st.text(),
+                ..chosen
+            });
+        }
+    }
+
+    /// The drawer's list for an empty line: the commands of `category`, with their names and
+    /// what they do. For all of them, the focused pane's category comes first, then the others
+    /// in the drawer's order; the tab's own commands lead within each.
+    pub(crate) fn browse(&self, category: usize) -> Vec<Suggestion> {
+        let scope = self.focused_kind().scope();
+        let mut items: Vec<Suggestion> = self
+            .palette_items("")
+            .into_iter()
+            .filter(|spec| crate::drawer::shows(category, &spec.id.0))
+            .map(|spec| match &spec.slash {
+                Some(name) => Suggestion {
+                    line: name.clone(),
+                    label: name.clone(),
+                    detail: match &spec.args {
+                        Some(args) => format!("{args}  {}", spec.title),
+                        None => spec.title.clone(),
+                    },
+                    id: spec.id.0.clone(),
+                },
+                None => Suggestion {
+                    line: String::new(),
+                    label: spec.title.clone(),
+                    detail: self.keymap.chord_for(&spec.id.0).unwrap_or_default(),
+                    id: spec.id.0.clone(),
+                },
+            })
+            .collect();
+        if category == 0 {
+            let first = crate::drawer::of_scope(scope);
+            items.sort_by_key(|s| {
+                let c = crate::drawer::of(&s.id);
+                (c != first, c)
+            });
+        }
+        items
+    }
+
     /// Puts suggestion `index` in the line, with a space after a command that takes
     /// arguments, and suggests again from there.
     fn take_suggestion(&mut self, st: &mut CmdLineState, index: usize) {
@@ -571,12 +638,14 @@ impl App {
         st.arrowed = false;
         st.cycling = false;
         st.signature = None;
+        st.armed = None;
         let text = st.text();
-        if st.plain.is_some()
-            || text.contains('\n')
-            || st.cursor != st.text.len()
-            || text.trim().is_empty()
-        {
+        if st.plain.is_some() || text.contains('\n') || st.cursor != st.text.len() {
+            return;
+        }
+        // Nothing typed: the drawer lists the category's commands.
+        if text.trim().is_empty() {
+            st.suggestions = self.browse(st.category);
             return;
         }
         let scope = self.focused_kind().scope();
@@ -588,21 +657,26 @@ impl App {
         // Only what is typed, exactly: past the name, on to its arguments.
         let done = names.len() == 1 && names[0] == text.trim();
         if !names.is_empty() && !done {
-            st.suggestions = names
+            let all: Vec<Suggestion> = names
                 .into_iter()
-                .take(MAX_SUGGESTIONS)
                 .map(|name| {
                     let words: Vec<String> = name.split_whitespace().map(str::to_string).collect();
-                    let detail = match self.registry.resolve(&words, scope) {
-                        Resolved::Found { spec, .. } => detail(spec),
-                        Resolved::Unknown(_) => String::new(),
+                    let (detail, id) = match self.registry.resolve(&words, scope) {
+                        Resolved::Found { spec, .. } => (detail(spec), spec.id.0.clone()),
+                        Resolved::Unknown(_) => (String::new(), String::new()),
                     };
                     Suggestion {
                         line: name.clone(),
                         label: name,
                         detail,
+                        id,
                     }
                 })
+                .collect();
+            // Within the chosen category (the drawer says when none there matches).
+            st.suggestions = all
+                .into_iter()
+                .filter(|s| crate::drawer::shows(st.category, &s.id))
                 .collect();
             return;
         }
@@ -669,6 +743,7 @@ impl App {
                     line: format!("{head}{quoted}"),
                     label: value,
                     detail: String::new(),
+                    id: String::new(),
                 }
             })
             .collect();
@@ -687,6 +762,11 @@ impl App {
         let len = st.text.len();
         let mut keep_suggestions = false;
         match key.code {
+            // Esc first drops a picked command, then closes.
+            KeyCode::Esc if st.armed.is_some() => {
+                st.armed = None;
+                keep_suggestions = true;
+            }
             KeyCode::Esc => return,
             // Alt+Enter (and Shift+Enter, where the terminal tells it apart) starts a new line.
             KeyCode::Enter
@@ -697,17 +777,23 @@ impl App {
                 st.text.insert(st.cursor, '\n');
                 st.cursor += 1;
             }
-            // After choosing with the arrows, Enter takes the suggestion (as Tab does); the next
-            // Enter runs the line.
-            KeyCode::Enter
-                if st.arrowed
-                    && st
-                        .suggestions
-                        .get(st.selected)
-                        .is_some_and(|s| s.line != st.text()) =>
-            {
+            // The second Enter runs what the first picked.
+            KeyCode::Enter if st.armed.is_some() => {
+                let armed = st.armed.take().expect("checked");
+                self.mode = Mode::Normal;
+                if armed.line.is_empty() {
+                    self.run_command(&armed.id, Vec::new());
+                } else {
+                    self.run_cmdline(&armed.line);
+                }
+                return;
+            }
+            // Enter on a command chosen in the list (or on a name not typed out in full) picks
+            // it: fills it in and says what it does; the next Enter runs it. A command typed
+            // out in full runs at once.
+            KeyCode::Enter if st.plain.is_none() && self.picks(&st) => {
                 let selected = st.selected;
-                self.take_suggestion(&mut st, selected);
+                self.pick(&mut st, selected);
                 keep_suggestions = true;
             }
             KeyCode::Enter => {
@@ -716,6 +802,13 @@ impl App {
                     None => self.run_cmdline(&st.text()),
                 }
                 return;
+            }
+            // Another category of the drawer.
+            KeyCode::PageUp | KeyCode::PageDown if st.plain.is_none() => {
+                st.category = next_category(st.category, key.code == KeyCode::PageDown);
+            }
+            KeyCode::Left | KeyCode::Right if st.text.is_empty() && st.plain.is_none() => {
+                st.category = next_category(st.category, key.code == KeyCode::Right);
             }
             // `/` on an empty command line opens the shortcut menu.
             KeyCode::Char('/') if st.text.is_empty() && st.plain.is_none() => {
@@ -756,8 +849,11 @@ impl App {
             // Within several lines, Up and Down move between them; from the first or last
             // line they browse the history.
             // With suggestions shown (and not browsing the history), the arrows choose one.
+            // On an empty line the first Up still recalls the history; Down goes into the list.
             KeyCode::Up | KeyCode::Down
-                if !st.suggestions.is_empty() && st.history_pos.is_none() =>
+                if !st.suggestions.is_empty()
+                    && st.history_pos.is_none()
+                    && !(key.code == KeyCode::Up && st.text.is_empty() && !st.arrowed) =>
             {
                 let count = st.suggestions.len();
                 st.selected = if key.code == KeyCode::Down {
@@ -881,47 +977,6 @@ impl App {
             .partition(|spec| tab.contains(&spec.id.0));
         ours.extend(others);
         ours
-    }
-
-    /// Keys in the palette: type to filter, Up/Down to select, Enter to run, Esc to close.
-    pub fn handle_palette_key(&mut self, key: KeyEvent) {
-        let mut st = match std::mem::take(&mut self.mode) {
-            Mode::Palette(state) => state,
-            other => {
-                self.mode = other;
-                return;
-            }
-        };
-        let count = self.palette_items(&st.query).len();
-        match key.code {
-            KeyCode::Esc => return,
-            KeyCode::Enter => {
-                let chosen = self
-                    .palette_items(&st.query)
-                    .get(st.selected)
-                    .map(|spec| spec.id.0.clone());
-                if let Some(id) = chosen {
-                    self.run_command(&id, Vec::new());
-                }
-                return;
-            }
-            KeyCode::Up => st.selected = st.selected.saturating_sub(1),
-            KeyCode::Down => st.selected = (st.selected + 1).min(count.saturating_sub(1)),
-            KeyCode::Backspace => {
-                st.query.pop();
-                st.selected = 0;
-            }
-            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                st.query.clear();
-                st.selected = 0;
-            }
-            KeyCode::Char(c) if !has_ctrl_or_alt(&key) => {
-                st.query.push(c);
-                st.selected = 0;
-            }
-            _ => {}
-        }
-        self.mode = Mode::Palette(st);
     }
 
     /// Keys in the go-to-file popup: type to filter, Up/Down to select, Enter to open the
@@ -1088,6 +1143,7 @@ impl App {
                     line: format!("{head}{name} "),
                     label: name,
                     detail: String::new(),
+                    id: String::new(),
                 })
                 .collect();
         };
@@ -1126,8 +1182,19 @@ impl App {
                     line: format!("{head}{target} {quoted}"),
                     label: folder,
                     detail: String::new(),
+                    id: String::new(),
                 }
             })
             .collect()
+    }
+}
+
+/// The drawer category after (or before) `current`, wrapping around.
+fn next_category(current: usize, forward: bool) -> usize {
+    let count = crate::drawer::names().len();
+    if forward {
+        (current + 1) % count
+    } else {
+        (current + count - 1) % count
     }
 }

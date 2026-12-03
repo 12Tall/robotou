@@ -11,7 +11,7 @@ Pane numbers show while the shortcut menu is open, where 1-9 focuses a pane.
 | --- | --- |
 | Command line / shortcut menu | Esc / Esc then `/` |
 | Right-click menu of a pane (cut, copy, paste, go to definition, …; copy and paste in the terminal) | Right click, or Shift+F10 |
-| Command palette | Ctrl+Shift+A (fallback Alt+A) |
+| Command drawer, every action by category | Ctrl+Shift+A (fallback Alt+A) |
 | Workspace tabs | Alt+PgUp / Alt+PgDn |
 | Pane sub-tabs | Alt+Left / Alt+Right |
 | Open file | `open <path>` |
@@ -26,17 +26,20 @@ Pane numbers show while the shortcut menu is open, where 1-9 focuses a pane.
 | Quit, leaving its terminals running (`robotou` resumes) | `detach` (Ctrl+Alt+D) |
 | Show bindings | `keys` |
 
-The bottom line names the current mode and lists its keys, each key in bold cyan before what it
-does. Click a hint to do what its key does. When the line is too narrow, the focused pane's later
-hints are left out; `Esc command`, `Esc / shortcuts` and the palette (`all actions`, which lists
-every command) always stay.
+The bottom of the screen has two rows. The last row is the **status bar**: the current mode on
+the left, then where you are (`code › hello.rs · Ln 2, Col 20`); on the right, the last message
+(on yellow, so it is not mistaken for the place) and the connection (`│ SSH deb@dev: connected …`;
+while a message shows, only its first part). The row above it is the **input row**: the keys of the
+current mode, each key in bold cyan before what it does, or the command line while it is open.
+Click a hint to do what its key does. When the row is too narrow, the focused pane's later hints
+are left out; `Esc command`, `Esc / shortcuts` and `all actions` (the command drawer on All) always
+stay.
 
 | Mode | When | Keys shown |
 | --- | --- | --- |
 | `WORK` | Keys go to the focused pane: typing edits, the pane's shortcuts apply | The pane's own keys, then Esc command, Esc / shortcuts and all actions; with a full-screen program in the terminal (vim, htop, tmux) Esc goes to it, and the line says so |
 | `MENU` | The shortcut menu is open | a letter runs an entry, Esc goes back to work |
-| `COMMAND` | The command line is open | Enter run, Alt+Enter new line, Tab take the suggestion (again: the next one; Shift+Tab the previous; on an empty line: plain text for the SQL pane or agent), Right/End take the dimmed rest, `/` on an empty line: shortcuts, ↑↓ choose a suggestion (Enter then takes it, as Tab does), else lines then history, Esc cancel |
-| `ACTIONS` | The command palette is open | Enter run, ↑↓ choose, type to filter, Ctrl+U clear, Esc close |
+| `COMMAND` | The command line and its drawer are open | Enter pick (again: run), PgUp/PgDn category, ↑↓ choose, Tab complete, Esc close; see below |
 | `GO TO FILE` | The go-to-file popup is open | Enter open, and the same list keys |
 | `PICK HOST` | The host picker is open | Enter connect (or choose its folder, from `remote open`); a typed `user@host` is a row too; the same list keys |
 
@@ -46,8 +49,8 @@ The command line can hold several lines: Alt+Enter (or Shift+Enter, where the te
 it) starts a new one, and a paste keeps its line breaks. It grows upward over the bottom of the
 panes as its text wraps or gains lines, up to a third of the screen. ↑/↓ move between its lines
 and, from the first or last line, through the history; Home/End go to the start or end of the
-line, Ctrl+Home/Ctrl+End of the whole text. A message too long for the status line, or of several
-lines, shows in full just above it for as long as it lasts.
+line, Ctrl+Home/Ctrl+End of the whole text. A message too long for the status bar, or of several
+lines, shows in full above the input row for as long as it lasts.
 
 Commands are named `<pane> <action>`, such as `sql filter`, `term run` or `git commit`. A few
 that belong to no pane are one word (`open`, `split`, `quit`, `keys`); none of them is also a
@@ -58,14 +61,26 @@ unknown with the full names that have it (`run` from the editor: did you mean `t
 `sql run`?). Sub-tabs of the focused pane are `subtab new`, `subtab close`, `subtab next` and
 `subtab prev`.
 
-Suggestions show above the command line as you type: matching commands with their arguments and
-titles, the focused pane's actions first (without its name), then the one-word commands, then
-every other full name. The highlighted one's rest shows dimmed after the cursor; Right or End
-takes it, Tab takes the highlighted suggestion and further Tabs move through the others
-(Shift+Tab back). Taking a command that has arguments adds a space, and once the command is
-known its arguments and title stay shown (`session load <session>  Load session`). `open`
-suggests project files (fuzzy, like go to file) and `tab` the tab names. The palette (Alt+A)
-lists the focused pane's commands first too.
+**The command drawer.** Above the open command line, across the whole width, the drawer lists
+commands by category: a column on the left (All, Editor, SQL, Agent, Terminal, Git, Web, Debug,
+Remote, Session, Settings, Other), the chosen category's commands on the right with their
+arguments and titles, and at the bottom what the highlighted one does. PgUp/PgDn (or ←/→ on an
+empty line, or a click) switch the category; ↑↓ choose a row. With nothing typed it lists every
+command of the category (on All, the focused pane's category first); as you type it lists the
+matching ones in that category, the focused pane's actions first (without its name), then the
+one-word commands, then every other full name. When nothing in the category matches, it says so.
+
+Enter on a command **picked** from the list does not run it at once: the first Enter fills it in
+and the drawer's bottom line says `⏎ Enter runs: split — Split down`; the second Enter runs it,
+Esc drops the pick. A command that takes arguments is filled in with a space and waits for them.
+A part of a name (`spli`) is picked the same way. A command typed out in full runs on the first
+Enter. A click on a row picks it; a click on the picked row runs it.
+
+The highlighted suggestion's rest shows dimmed after the cursor; Right or End takes it, Tab
+takes the highlighted suggestion and further Tabs move through the others (Shift+Tab back). Once
+the command is known its arguments and title stay shown (`session load <session>  Load session`).
+`open` suggests project files (fuzzy, like go to file) and `tab` the tab names. On an empty line
+↑ recalls the history; ↓ goes into the list. Alt+Enter starts a new line.
 
 The command line follows the active tab. Each tab keeps its own history of the lines typed there (100 lines, for the session), so ↑ in the sql
 tab brings back what you ran there, not what you typed in the code tab.
@@ -76,7 +91,7 @@ SQL statements on the active database (one after another, the draft left alone) 
 the agent as a prompt. Tab on an empty line again goes back to commands. Plain lines are kept in
 the tab's history and come back as plain text.
 
-Some terminals cannot distinguish every modified key; use the palette or the command line when needed.
+Some terminals cannot distinguish every modified key; use the command drawer (Ctrl+Shift+A or Esc) when needed.
 
 ### Workspaces
 
@@ -107,7 +122,7 @@ A right click on a pane opens its menu at the pointer: in the editor cut, copy, 
 go to definition, usages, rename, quick fix, format, comment, undo and redo (a right click outside
 the selection moves the cursor there first); in the terminal copy selection and paste, then its
 session entries; elsewhere the pane's Esc-menu entries. Every menu ends with `all actions…`, the
-command palette. ↑↓ and Enter, an entry's letter, or a click run an entry; Esc or a click elsewhere
+command drawer. ↑↓ and Enter, an entry's letter, or a click run an entry; Esc or a click elsewhere
 closes it. Shift+F10 opens it from the keyboard.
 
 ### Copy and paste
