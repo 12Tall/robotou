@@ -1,0 +1,27 @@
+[package]
+name = "robotou-mail"
+description = "Mail for robotou's mail tab: accounts in a sealed vault, IMAP, SMTP, OAuth2 sign-in, reading and composing messages"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+robotou-otp = { path = "../robotou-otp" }
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+url.workspace = true
+sha2.workspace = true
+ureq.workspace = true
+imap = { version = "3.0.0-alpha.15", default-features = false }
+imap-proto = "0.16"
+mail-parser = "1"
+mail-builder = "2"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
+base64 = "0.22"
+getrandom = "0.2"
+zeroize = { version = "1", features = ["serde"] }
+
+[dev-dependencies]
+tempfile.workspace = true
