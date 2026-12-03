@@ -146,6 +146,7 @@ impl App {
                 "remote.ports",
             ));
         }
+        items.push(item("m", "Terminal sessions…", "sessions.open"));
         if self.remote.workspace.is_some() {
             items.push(item("t", "Terminal on the host", "remote.terminal"));
             items.push(item("c", "Close remote workspace", "remote.close"));

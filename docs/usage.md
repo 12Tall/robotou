@@ -137,7 +137,19 @@ outlive robotou:
 - `robotou` again resumes: the last workspace opens with its shells reattached, and a remote
   workspace that was open opens again, connects and reattaches its terminals on the host;
 - `quit` ends them, here and on the host; closing a sub-tab (Alt+W) ends its shell;
-- switching to another workspace keeps the one you leave running, for when you come back.
+- switching to another workspace keeps the one you leave running, for when you come back;
+- a second robotou in the same folder gets shells of its own: a shell another robotou shows is
+  never reattached under it.
+
+**Sessions** (`sessions`, or ≡ → Terminal sessions) is a tab listing the workspace's terminal
+sessions kept in tmux, here and, in a remote workspace, on its host. Each row shows whether a
+terminal shows it (green `here`; yellow `elsewhere`, another robotou or terminal; grey
+`detached`), how long it has been idle, the program in front, its name and its folder. It lists
+them again every 3 seconds while open (`r` at once). Enter shows the session in the terminal
+panel; `x` asks `End this session?` with its name and folder, and only `y` ends it (closing its
+sub-tab here too). On the host it also lists sessions left under the names robotou used before
+each folder had its own (`robotou-<profile>`, `robotou-<profile>-2`), marked `old name`, so they
+can be ended.
 
 Scrollback is tmux's then (its copy mode), not the pane's. `[terminal] keep_running = false` in
 `config.toml` turns this off; without tmux (Windows, say) shells end with robotou, as do debug
@@ -257,6 +269,7 @@ accept key or agent login without a prompt. Host key checking is never turned of
 | After a conflict: take the host's file instead of yours | `remote revert` |
 | Compare your copy with the host's file | `remote diff` |
 | Pick a port the host listens on and forward it here (Enter again stops it) | `ports` (Ctrl+Alt+P, or ≡ → Ports) |
+| See and end the workspace's terminal sessions, here and on the host | `sessions` (or ≡ → Terminal sessions) |
 | Forward a local port to the host | `remote forward 8080`, `8080:3000` or `15432:db:5432` |
 | Stop forwarding / list forwards | `remote unforward <port>` / `remote forwards` |
 | Connect only (pick a host) | `ssh connect` |
@@ -324,7 +337,8 @@ While a remote workspace is open:
   `term new [name]` opens another (`<profile> (remote) 2`, … each its own tmux session). Local
   sessions restored from the last run stay until closed; no new local shell starts;
 - `remote terminal` opens a sub-tab `<profile> (remote)` in the terminal panel. With tmux on the
-  host it is the tmux session `robotou-<profile>`: what runs in it keeps running if the connection
+  host it is the workspace's own tmux session, `robotou-<profile>-<folder>-<hash of the root>`
+  (two folders on one host never share one): what runs in it keeps running if the connection
   drops, the sub-tab shows `(reconnecting in Ns)` and reattaches by itself (up to 3 tries, 1 s doubling;
   then it shows `(ended)` and the session keeps running on the host),
   and `remote terminal` later, even after `detach`, reattaches to it; `quit` ends it. Typing `exit`

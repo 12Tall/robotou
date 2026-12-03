@@ -17,7 +17,7 @@ mod view;
 mod tests;
 
 use std::mem;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use ratatui::buffer::Buffer;
@@ -237,11 +237,7 @@ impl TerminalPane {
             let tmux_name = kept
                 .filter(|name| !kept::attached(name))
                 .unwrap_or_else(|| self.fresh_kept_name());
-            let args = kept::attach_args(&tmux_name, &cwd, &default_shell());
-            let mut session = TermSession::spawn_argv(&name, &cwd, self.size, "tmux", &args)
-                .map_err(|err| format!("cannot start a shell in tmux: {err:#}"))?;
-            session.kept = Some(tmux_name);
-            session
+            self.spawn_kept(&name, &cwd, tmux_name)?
         } else {
             TermSession::spawn(&name, &cwd, self.size, &default_shell())
                 .map_err(|err| format!("cannot start a shell: {err:#}"))?
@@ -249,6 +245,53 @@ impl TerminalPane {
         self.sessions.push(session);
         self.active = self.sessions.len() - 1;
         self.start_error = None;
+        self.hide = false;
+        Ok(())
+    }
+
+    /// A sub-tab `name` showing the kept tmux session `tmux_name` (made in `cwd` if not there).
+    fn spawn_kept(&self, name: &str, cwd: &Path, tmux_name: String) -> Result<TermSession, String> {
+        let args = kept::attach_args(&tmux_name, cwd, &default_shell());
+        let mut session = TermSession::spawn_argv(name, cwd, self.size, "tmux", &args)
+            .map_err(|err| format!("cannot start a shell in tmux: {err:#}"))?;
+        session.kept = Some(tmux_name);
+        Ok(session)
+    }
+
+    /// `term.attach_kept <tmux session>` (the Sessions tab): shows a kept shell of this
+    /// workspace, switching to its sub-tab when one shows it, else in a new sub-tab, even when
+    /// another robotou shows it too (asked for by name).
+    fn attach_kept(&mut self, tmux_name: &str) -> Result<(), String> {
+        self.ensure_started();
+        if let Some(index) = self
+            .sessions
+            .iter()
+            .position(|s| s.kept.as_deref() == Some(tmux_name))
+        {
+            self.active = index;
+            self.sessions[index].unread = false;
+            return Ok(());
+        }
+        if self.detached || !kept::available() {
+            return Err("no tmux here to show it in".into());
+        }
+        let name = self.fresh_name();
+        let session = self.spawn_kept(&name, &self.root.clone(), tmux_name.to_string())?;
+        self.sessions.push(session);
+        self.active = self.sessions.len() - 1;
+        self.hide = false;
+        Ok(())
+    }
+
+    /// `term.show_named <sub-tab>`: makes that sub-tab the active one.
+    fn show_named(&mut self, name: &str) -> Result<(), String> {
+        let index = self
+            .sessions
+            .iter()
+            .position(|s| s.name == name)
+            .ok_or_else(|| format!("no terminal called {name}"))?;
+        self.active = index;
+        self.sessions[index].unread = false;
         self.hide = false;
         Ok(())
     }
@@ -880,6 +923,17 @@ impl Pane for TerminalPane {
         Some(session.recent_lines(lines).join("\n"))
     }
 
+    fn kept_prefix(&self) -> Option<String> {
+        Some(kept::workspace_prefix(&self.root))
+    }
+
+    fn kept_sessions(&self) -> Vec<(String, String)> {
+        self.sessions
+            .iter()
+            .filter_map(|s| Some((s.name.clone(), s.kept.clone()?)))
+            .collect()
+    }
+
     fn interrupt_session(&mut self, name: &str) {
         if let Some(session) = self.sessions.iter_mut().find(|s| s.name == name) {
             session.write(&[0x03]);
@@ -901,7 +955,8 @@ impl Pane for TerminalPane {
             | PaneEvent::AgentToolResult { .. }
             | PaneEvent::AgentPreview { .. }
             | PaneEvent::DebugMarks(_)
-            | PaneEvent::Debug(_) => Ok(()),
+            | PaneEvent::Debug(_)
+            | PaneEvent::Sessions(_) => Ok(()),
         };
         if let Err(message) = result {
             ctx.notify(message);
@@ -1071,6 +1126,11 @@ impl Pane for TerminalPane {
                 self.end_kept();
                 Ok(())
             }
+            "term.attach_kept" => match args.first() {
+                Some(name) => self.attach_kept(name),
+                None => Err("usage: term.attach_kept <tmux session>".into()),
+            },
+            "term.show_named" => self.show_named(&args.join(" ")),
             "term.close_named" => {
                 self.close_named(&args.join(" "));
                 Ok(())

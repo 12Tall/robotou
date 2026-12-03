@@ -894,6 +894,23 @@ fn two_robotous_in_one_folder_never_share_a_kept_shell() {
     let third = second.sessions[1].kept.clone().expect("kept in tmux");
     assert!(third != name && third != other, "{third}");
 
+    // Asked for by name (the Sessions tab), it is shown here too, in a sub-tab of its own.
+    second.run_command("term.attach_kept", std::slice::from_ref(&name), &mut ctx);
+    assert_eq!(second.sessions.len(), 3);
+    assert_eq!(second.sessions[2].kept.as_deref(), Some(name.as_str()));
+    assert_eq!(second.active, 2);
+    let shown: Vec<String> = second.kept_sessions().into_iter().map(|(_, k)| k).collect();
+    assert_eq!(shown, [other.clone(), third.clone(), name.clone()]);
+    // Asked again, it switches to that sub-tab rather than opening another.
+    second.run_command(
+        "term.show_named",
+        &[second.sessions[0].name.clone()],
+        &mut ctx,
+    );
+    assert_eq!(second.active, 0);
+    second.run_command("term.attach_kept", std::slice::from_ref(&name), &mut ctx);
+    assert_eq!((second.sessions.len(), second.active), (3, 2));
+
     first.run_command("term.end_kept", &[], &mut ctx);
     second.run_command("term.end_kept", &[], &mut ctx);
     tick_until(&mut second, "the tmux sessions did not end", |_| {
