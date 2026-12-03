@@ -18,6 +18,8 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::Arc;
 
+use robotou_core::i18n::tr;
+use robotou_core::t;
 use robotou_core::workspace_fs::RelPath;
 use robotou_core::PaneKind;
 use robotou_remote::{Base, RemoteFiles, StoreError, Version};
@@ -151,9 +153,10 @@ impl Copies {
                 Err(err) => {
                     let aside = journal.with_extension("json.unreadable");
                     let _ = std::fs::rename(&journal, &aside);
-                    problem = Some(format!(
-                        "the remote journal was unreadable ({err}); kept as {}",
-                        aside.display()
+                    problem = Some(t!(
+                        "the remote journal was unreadable ({err}); kept as {aside}",
+                        err,
+                        aside = aside.display()
                     ));
                     HashMap::new()
                 }
@@ -182,8 +185,13 @@ impl Copies {
             files: self.entries.clone(),
         };
         let text = serde_json::to_string_pretty(&file).map_err(|e| e.to_string())?;
-        write_atomically(&self.journal, text.as_bytes())
-            .map_err(|e| format!("cannot write {}: {e}", self.journal.display()))
+        write_atomically(&self.journal, text.as_bytes()).map_err(|e| {
+            t!(
+                "cannot write {journal}: {e}",
+                journal = self.journal.display(),
+                e
+            )
+        })
     }
 
     /// The workspace path of the cache path `path`, when it is one.
@@ -280,13 +288,14 @@ impl App {
         if let Some(entry) = kept {
             self.show_remote_copy(path);
             self.notify(match entry.state {
-                CopyState::Conflict { why } => format!(
-                    "{}: not on the host ({why}); remote overwrite or remote revert",
-                    rel.as_str()
+                CopyState::Conflict { why } => t!(
+                    "{rel}: not on the host ({why}); remote overwrite or remote revert",
+                    rel = rel.as_str(),
+                    why
                 ),
-                _ => format!(
-                    "{}: your changes are not on the host yet; remote push sends them",
-                    rel.as_str()
+                _ => t!(
+                    "{rel}: your changes are not on the host yet; remote push sends them",
+                    rel = rel.as_str()
                 ),
             });
             return true;
@@ -385,14 +394,14 @@ impl App {
             && local.is_file();
         if copies.databases.contains(&local) || unsent {
             if unsent {
-                self.notify(format!(
-                    "{}: your changes are not on the host yet; remote push sends them",
-                    rel.as_str()
+                self.notify(t!(
+                    "{rel}: your changes are not on the host yet; remote push sends them",
+                    rel = rel.as_str()
                 ));
             }
             return self.open_database_copy("sql.connect", arg);
         }
-        self.notify(format!("{}: fetching from the host…", rel.as_str()));
+        self.notify(t!("{rel}: fetching from the host…", rel = rel.as_str()));
         self.start_fetch(&local, rel, Purpose::Database);
         true
     }
@@ -424,12 +433,12 @@ impl App {
             let result = files
                 .fetch(&rel, limit)
                 .map_err(|e| FetchError {
-                    message: format!("cannot open {}: {e}", rel.as_str()),
+                    message: t!("cannot open {rel}: {e}", rel = rel.as_str(), e),
                     kind: e.kind(),
                 })
                 .and_then(|fetched| {
                     write_atomically(&local, &fetched.data).map_err(|e| FetchError {
-                        message: format!("cannot cache {}: {e}", local.display()),
+                        message: t!("cannot cache {local}: {e}", local = local.display(), e),
                         kind: e.kind(),
                     })?;
                     Ok(fetched.version)
@@ -448,9 +457,9 @@ impl App {
             return;
         };
         let Some(entry) = copies.entries.get(rel.as_str()).cloned() else {
-            self.notify(format!(
-                "{}: saved here only; it was not opened from the host",
-                rel.as_str()
+            self.notify(t!(
+                "{rel}: saved here only; it was not opened from the host",
+                rel = rel.as_str()
             ));
             return;
         };
@@ -461,9 +470,10 @@ impl App {
         let base = match entry.state {
             _ if entry.new_file => Base::New,
             CopyState::Conflict { why } => {
-                self.notify(format!(
-                    "{}: saved here, not on the host ({why}); remote overwrite or remote revert",
-                    rel.as_str()
+                self.notify(t!(
+                    "{rel}: saved here, not on the host ({why}); remote overwrite or remote revert",
+                    rel = rel.as_str(),
+                    why
                 ));
                 return;
             }
@@ -491,7 +501,7 @@ impl App {
     /// `remote push`: tries again to send every unsent copy.
     pub(crate) fn remote_push(&mut self) {
         let Some(copies) = self.copies() else {
-            self.notify("no remote workspace is open");
+            self.notify(t!("no remote workspace is open"));
             return;
         };
         let unsent: Vec<(PathBuf, RelPath, Base)> = copies
@@ -518,10 +528,11 @@ impl App {
         for (path, rel, base) in unsent {
             self.start_upload(&path, rel, base);
         }
-        let mut message = format!("sending {started} file(s) to the host");
+        let mut message = t!("sending {started} file(s) to the host", started);
         if conflicts > 0 {
-            message.push_str(&format!(
-                "; {conflicts} in conflict need remote overwrite or remote revert"
+            message.push_str(&t!(
+                "; {conflicts} in conflict need remote overwrite or remote revert",
+                conflicts
             ));
         }
         self.notify(message);
@@ -535,13 +546,13 @@ impl App {
             .and_then(|pane| pane.location())
             .map(|(path, _)| path);
         let Some(path) = path else {
-            self.notify("open a file of the remote workspace first");
+            self.notify(t!("open a file of the remote workspace first"));
             return None;
         };
         match self.copies().and_then(|c| c.rel(&path)) {
             Some(rel) => Some((path, rel)),
             None => {
-                self.notify(format!("{} is not a remote file", path.display()));
+                self.notify(t!("{path} is not a remote file", path = path.display()));
                 None
             }
         }
@@ -562,10 +573,10 @@ impl App {
             return;
         };
         if self.has_unsaved_text(&path) {
-            self.notify(format!("{}: save it first", rel.as_str()));
+            self.notify(t!("{rel}: save it first", rel = rel.as_str()));
             return;
         }
-        self.notify(format!("{}: replacing the host's file", rel.as_str()));
+        self.notify(t!("{rel}: replacing the host's file", rel = rel.as_str()));
         self.start_upload(&path, rel, Base::Any);
     }
 
@@ -584,7 +595,11 @@ impl App {
             let result = match files.fetch(&rel, FETCH_LIMIT) {
                 Ok(fetched) => Ok(fetched.data),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-                Err(e) => Err(format!("cannot read {} from the host: {e}", rel.as_str())),
+                Err(e) => Err(t!(
+                    "cannot read {rel} from the host: {e}",
+                    rel = rel.as_str(),
+                    e
+                )),
             };
             let _ = tx.send(result);
         });
@@ -604,7 +619,7 @@ impl App {
         let mine = self.current_text(path).unwrap_or_default();
         let lines = robotou_agent::diff::preview(&host, &mine);
         if lines.is_empty() {
-            return self.notify(format!("{rel}: the same on the host and here"));
+            return self.notify(t!("{rel}: the same on the host and here", rel));
         }
         let text = format!(
             "{rel}: - on the host, + yours\n/remote overwrite keeps yours, remote revert takes \
@@ -623,9 +638,9 @@ impl App {
             return;
         };
         if self.has_unsaved_text(&path) {
-            self.notify(format!(
-                "{}: has unsaved changes; save or undo them first",
-                rel.as_str()
+            self.notify(t!(
+                "{rel}: has unsaved changes; save or undo them first",
+                rel = rel.as_str()
             ));
             return;
         }
@@ -725,7 +740,7 @@ impl App {
                     }
                     self.process_requests(ctx.take_requests());
                 }
-                self.notify(format!("{}: took the host's file", rel.as_str()));
+                self.notify(t!("{rel}: took the host's file", rel = rel.as_str()));
             }
             Purpose::Agent { .. } => unreachable!("handled above"),
         }
@@ -802,7 +817,7 @@ impl App {
                     new_file: false,
                     state: CopyState::OnHost,
                 },
-                format!("saved to the host: {key}"),
+                t!("saved to the host: {key}", key),
             ),
             Err(StoreError::Conflict(why)) => (
                 CopyEntry {
@@ -810,9 +825,11 @@ impl App {
                     new_file,
                     state: CopyState::Conflict { why: why.clone() },
                 },
-                format!(
+                t!(
                     "NOT saved to the host: {key}: {why}. Your text is kept here; \
-                     remote overwrite replaces the host's file, remote revert takes it"
+                     remote overwrite replaces the host's file, remote revert takes it",
+                    key,
+                    why
                 ),
             ),
             Err(StoreError::Failed(err)) if connection_lost(err.kind()) => {
@@ -825,9 +842,11 @@ impl App {
                             why: err.to_string(),
                         },
                     },
-                    format!(
+                    t!(
                         "NOT saved to the host: {key}: the connection is lost ({err}). Your text \
-                         is kept here and is sent once the host is back"
+                         is kept here and is sent once the host is back",
+                        key,
+                        err
                     ),
                 )
             }
@@ -839,9 +858,11 @@ impl App {
                         why: err.to_string(),
                     },
                 },
-                format!(
+                t!(
                     "NOT saved to the host: {key}: {err}. Your text is kept here; \
-                     remote push tries again"
+                     remote push tries again",
+                    key,
+                    err
                 ),
             ),
         };
@@ -850,7 +871,7 @@ impl App {
         if let Some(wait) = waiting {
             // The agent hears what happened on the host, not just that the copy was written.
             let answer = if on_host {
-                format!("{} (saved on the host)", wait.done)
+                format!("{} ({})", wait.done, tr("saved on the host"))
             } else {
                 message.clone()
             };
@@ -882,7 +903,7 @@ fn finished_fetches(
                 path.clone(),
                 purpose.clone(),
                 Err(FetchError {
-                    message: "the fetch stopped".into(),
+                    message: t!("the fetch stopped"),
                     kind: std::io::ErrorKind::Other,
                 }),
             ));
@@ -904,7 +925,7 @@ fn finished_uploads(
         }
         Err(TryRecvError::Empty) => true,
         Err(TryRecvError::Disconnected) => {
-            let stopped = std::io::Error::other("the upload stopped");
+            let stopped = std::io::Error::other(t!("the upload stopped"));
             done.push((path.clone(), Err(StoreError::Failed(stopped))));
             false
         }

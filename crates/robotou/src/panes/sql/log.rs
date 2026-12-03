@@ -5,6 +5,7 @@
 use std::collections::VecDeque;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use robotou_core::t;
 use robotou_sql::QueryResult;
 
 /// Entries kept; the oldest are dropped.
@@ -60,17 +61,17 @@ impl Entry {
         result: &Result<QueryResult, String>,
     ) -> Self {
         let (detail, error) = match result {
-            Ok(r) if r.columns.is_empty() => (format!("{} changes", r.affected_rows), false),
+            Ok(r) if r.columns.is_empty() => (t!("{n} changes", n = r.affected_rows), false),
             Ok(r) => (
                 format!(
-                    "{} rows{}",
-                    r.rows.len(),
+                    "{}{}",
+                    t!("{n} rows", n = r.rows.len()),
                     if r.truncated { "+" } else { "" }
                 ),
                 false,
             ),
             Err(err) => (
-                format!("error: {}", err.lines().next().unwrap_or_default()),
+                t!("error: {err}", err = err.lines().next().unwrap_or_default()),
                 true,
             ),
         };

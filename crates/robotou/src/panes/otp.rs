@@ -19,6 +19,8 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget};
 use robotou_core::clipboard::Clipboard;
+use robotou_core::i18n::tr;
+use robotou_core::t;
 use robotou_core::{Ctx, Handled, Pane, PaneKind};
 use robotou_otp::{Cost, Entry, ImportFile, Kind, UriError, Vault, VaultError};
 use zeroize::Zeroizing;
@@ -216,7 +218,7 @@ impl OtpPane {
     fn save(&mut self) {
         let Some(open) = self.open_mut() else { return };
         if let Err(e) = open.vault.save() {
-            self.warn(format!("not saved: {e}"));
+            self.warn(t!("not saved: {e}", e));
         }
     }
 
@@ -230,7 +232,7 @@ impl OtpPane {
         let code = Zeroizing::new(entry.params.code(now));
         let label = entry.label();
         self.clipboard.set(&code);
-        self.say(format!("copied the code of {label}"));
+        self.say(t!("copied the code of {label}", label));
     }
 
     fn next_counter(&mut self) {
@@ -240,13 +242,15 @@ impl OtpPane {
         };
         let entry = &mut open.vault.entries[i];
         if entry.params.kind != Kind::Hotp {
-            self.warn("n is for counter (HOTP) codes; this one changes with time");
+            self.warn(t!(
+                "n is for counter (HOTP) codes; this one changes with time"
+            ));
             return;
         }
         entry.params.counter += 1;
         let counter = entry.params.counter;
         self.save();
-        self.say(format!("counter now {counter}"));
+        self.say(t!("counter now {counter}", counter));
     }
 
     fn unlock(&mut self, passphrase: Zeroizing<String>, create: bool) {
@@ -274,7 +278,7 @@ impl OtpPane {
             let _ = tx.send(file.entries(&password));
         });
         open.importing = Some(rx);
-        self.say("importing…");
+        self.say(t!("importing…"));
     }
 
     fn add_line(&mut self, text: &str) {
@@ -283,15 +287,15 @@ impl OtpPane {
                 let label = entry.label();
                 let Some(open) = self.open_mut() else { return };
                 if open.vault.merge(vec![entry]) == 0 {
-                    self.warn(format!("{label} is already here"));
+                    self.warn(t!("{label} is already here", label));
                     return;
                 }
                 open.filter.clear();
                 open.cursor.selected = open.vault.entries.len() - 1;
                 self.save();
-                self.say(format!("added {label}"));
+                self.say(t!("added {label}", label));
             }
-            Err(e) => self.warn(format!("not added: {e}")),
+            Err(e) => self.warn(t!("not added: {e}", e)),
         }
     }
 
@@ -304,21 +308,23 @@ impl OtpPane {
                 if new > 0 {
                     self.save();
                 }
-                let mut text = format!("imported {new} new of {total} codes");
+                let mut text = t!("imported {new} new of {total} codes", new, total);
                 if total > new {
-                    text.push_str(&format!(" ({} already here)", total - new));
+                    text.push_str(&format!(" ({})", t!("{n} already here", n = total - new)));
                 }
                 if let Some((line, e)) = errors.first() {
-                    text.push_str(&format!(
-                        "; skipped {} lines (line {line}: {e})",
-                        errors.len()
+                    text.push_str(&t!(
+                        "; skipped {count} lines (line {line}: {e})",
+                        count = errors.len(),
+                        line,
+                        e
                     ));
                     self.warn(text);
                 } else {
                     self.say(text);
                 }
             }
-            Err(e) => self.warn(format!("import failed: {e}")),
+            Err(e) => self.warn(t!("import failed: {e}", e)),
         }
     }
 
@@ -391,9 +397,9 @@ impl OtpPane {
                     let gone = open.vault.entries.remove(i);
                     open.cursor.clamp(Self::visible(open).len());
                     self.save();
-                    self.say(format!("deleted {}", gone.label()));
+                    self.say(t!("deleted {label}", label = gone.label()));
                 } else {
-                    self.say("kept");
+                    self.say(t!("kept"));
                 }
             }
         }
@@ -453,35 +459,35 @@ impl OtpPane {
         };
         match &self.state {
             State::NoPlace => {
-                lines.push(Line::raw(
+                lines.push(Line::raw(tr(
                     "No data folder (set HOME or ROBOTOU_HOME), so there is nowhere to keep codes.",
-                ));
+                )));
             }
             State::Create { first, again } => {
-                lines.push(Line::styled("New 2FA vault", bold));
+                lines.push(Line::styled(tr("New 2FA vault"), bold));
                 lines.push(Line::styled(
-                    "Codes are kept encrypted with this passphrase (Argon2id + XChaCha20). It cannot be recovered.",
+                    tr("Codes are kept encrypted with this passphrase (Argon2id + XChaCha20). It cannot be recovered."),
                     dim,
                 ));
                 lines.push(Line::styled(
-                    "The vault is an Ente Auth encrypted export: Ente imports it with the same passphrase.",
+                    tr("The vault is an Ente Auth encrypted export: Ente imports it with the same passphrase."),
                     dim,
                 ));
                 lines.push(Line::raw(""));
                 match again {
-                    None => ask(&mut lines, "Choose a passphrase:", first),
-                    Some(again) => ask(&mut lines, "Type it again:", again),
+                    None => ask(&mut lines, tr("Choose a passphrase:"), first),
+                    Some(again) => ask(&mut lines, tr("Type it again:"), again),
                 }
             }
             State::Locked(input) => {
-                lines.push(Line::styled("2FA vault — locked", bold));
+                lines.push(Line::styled(tr("2FA vault — locked"), bold));
                 if let Some(path) = &self.path {
                     lines.push(Line::styled(path.display().to_string(), dim));
                 }
                 lines.push(Line::raw(""));
-                ask(&mut lines, "Passphrase:", input);
+                ask(&mut lines, tr("Passphrase:"), input);
             }
-            State::Unlocking(_) => lines.push(Line::styled("Unlocking…", bold)),
+            State::Unlocking(_) => lines.push(Line::styled(tr("Unlocking…"), bold)),
             State::Open(open) => {
                 let now = (self.now)();
                 match &open.prompt {
@@ -489,28 +495,31 @@ impl OtpPane {
                         lines.push(Line::from(vec![
                             Span::styled("/", bold),
                             Span::raw(open.filter.clone()),
-                            Span::styled("▏  Enter keeps it, Esc clears it", dim),
+                            Span::styled(
+                                format!("▏  {}", tr("Enter keeps it, Esc clears it")),
+                                dim,
+                            ),
                         ]));
                     }
                     Some(Prompt::Add(input)) => {
-                        ask(&mut lines, "Add otpauth:// URI:", input);
+                        ask(&mut lines, tr("Add otpauth:// URI:"), input);
                     }
                     Some(Prompt::ImportPath(input)) => {
                         ask(
                             &mut lines,
-                            "Import file (Ente export, plain or encrypted; otpauth:// list):",
+                            tr("Import file (Ente export, plain or encrypted; otpauth:// list):"),
                             input,
                         );
                     }
                     Some(Prompt::ImportPassword(_, input)) => {
-                        ask(&mut lines, "Password of the encrypted export:", input);
+                        ask(&mut lines, tr("Password of the encrypted export:"), input);
                     }
                     Some(Prompt::Delete(i)) => {
                         let ask = Style::default()
                             .fg(Color::Yellow)
                             .add_modifier(Modifier::BOLD);
                         lines.push(Line::styled(
-                            "Delete this code? y deletes it, other keys keep it",
+                            tr("Delete this code? y deletes it, other keys keep it"),
                             ask,
                         ));
                         if let Some(e) = open.vault.entries.get(*i) {
@@ -518,18 +527,21 @@ impl OtpPane {
                         }
                     }
                     None if !open.filter.is_empty() => {
-                        lines.push(Line::styled(format!("filter: {}", open.filter), dim));
+                        lines.push(Line::styled(
+                            t!("filter: {filter}", filter = open.filter),
+                            dim,
+                        ));
                     }
                     None => {}
                 }
                 let visible = Self::visible(open);
                 if open.vault.entries.is_empty() {
                     lines.push(Line::styled(
-                        "No codes yet: i imports an Ente export or otpauth:// list, a adds one URI.",
+                        tr("No codes yet: i imports an Ente export or otpauth:// list, a adds one URI."),
                         dim,
                     ));
                 } else if visible.is_empty() {
-                    lines.push(Line::styled("No code matches the filter.", dim));
+                    lines.push(Line::styled(tr("No code matches the filter."), dim));
                 }
                 let width = visible
                     .iter()
@@ -644,8 +656,8 @@ impl Pane for OtpPane {
 
     fn title(&self) -> String {
         match &self.state {
-            State::Open(open) => format!("2FA codes ({})", open.vault.entries.len()),
-            _ => "2FA codes (locked)".into(),
+            State::Open(open) => t!("2FA codes ({n})", n = open.vault.entries.len()),
+            _ => t!("2FA codes (locked)"),
         }
     }
 
@@ -690,13 +702,13 @@ impl Pane for OtpPane {
                 }
                 match again {
                     None if first.text.chars().count() < MIN_PASSPHRASE => {
-                        self.warn(format!("use at least {MIN_PASSPHRASE} characters"));
+                        self.warn(t!("use at least {n} characters", n = MIN_PASSPHRASE));
                     }
                     None => *again = Some(Input::secret()),
                     Some(a) if a.text != first.text => {
                         *again = None;
                         first.text.clear();
-                        self.warn("they differ; choose it again");
+                        self.warn(t!("they differ; choose it again"));
                     }
                     Some(_) => {
                         let pass = first.text.clone();
@@ -723,11 +735,8 @@ impl Pane for OtpPane {
                     }));
                     self.last_key = Instant::now();
                     match errors.first() {
-                        Some((line, e)) => self.warn(format!(
-                            "{count} codes; {} unreadable lines dropped at the next save (line {line}: {e})",
-                            errors.len()
-                        )),
-                        None => self.say(format!("unlocked: {count} codes")),
+                        Some((line, e)) => self.warn(t!("{count} codes; {errors} unreadable lines dropped at the next save (line {line}: {e})", count, errors = errors.len(), line, e)),
+                        None => self.say(t!("unlocked: {count} codes", count)),
                     }
                 }
                 Ok(Err(e)) => {
@@ -737,7 +746,7 @@ impl Pane for OtpPane {
                 Err(TryRecvError::Empty) => return false,
                 Err(TryRecvError::Disconnected) => {
                     self.state = Self::start(self.path.as_ref());
-                    self.warn("unlocking stopped unexpectedly");
+                    self.warn(t!("unlocking stopped unexpectedly"));
                 }
             }
             return true;
@@ -753,7 +762,7 @@ impl Pane for OtpPane {
                     Err(TryRecvError::Empty) => {}
                     Err(TryRecvError::Disconnected) => {
                         open.importing = None;
-                        self.warn("import stopped unexpectedly");
+                        self.warn(t!("import stopped unexpectedly"));
                         dirty = true;
                     }
                 }
@@ -804,9 +813,9 @@ impl Pane for OtpPane {
 
     fn status(&self) -> Option<String> {
         match &self.state {
-            State::Open(open) => Some(format!("{} codes", open.vault.entries.len())),
-            State::Unlocking(_) => Some("unlocking".into()),
-            _ => Some("locked".into()),
+            State::Open(open) => Some(t!("{n} codes", n = open.vault.entries.len())),
+            State::Unlocking(_) => Some(t!("unlocking")),
+            _ => Some(t!("locked")),
         }
     }
 

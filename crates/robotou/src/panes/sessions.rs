@@ -11,6 +11,8 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget};
+use robotou_core::i18n::{pad, tr};
+use robotou_core::t;
 use robotou_core::tmux::{short_duration, SessionPlace, SessionRow, SessionsView};
 use robotou_core::{Ctx, Handled, Pane, PaneEvent, PaneKind};
 
@@ -57,14 +59,20 @@ impl SessionsPane {
                 .fg(Color::Yellow)
                 .add_modifier(Modifier::BOLD);
             lines.push(Line::styled(
-                "End this session? y ends it, other keys keep it",
+                tr("End this session? y ends it, other keys keep it"),
                 ask,
             ));
             lines.push(Line::styled(format!("  {}", row.session.name), ask));
-            let mut detail = format!("  running {}", row.session.command);
-            if !row.session.dir.is_empty() {
-                detail.push_str(&format!(" in {}", row.session.dir));
-            }
+            let detail = if row.session.dir.is_empty() {
+                t!("running {command}", command = row.session.command)
+            } else {
+                t!(
+                    "running {command} in {dir}",
+                    command = row.session.command,
+                    dir = row.session.dir
+                )
+            };
+            let detail = format!("  {detail}");
             lines.push(Line::styled(detail, Style::default().fg(Color::Yellow)));
             lines.push(Line::raw(""));
         }
@@ -93,7 +101,7 @@ impl SessionsPane {
             if let Some(note) = note {
                 lines.push(Line::styled(format!("  {note}"), dim));
             } else if rows.is_empty() {
-                lines.push(Line::styled("  no sessions", dim));
+                lines.push(Line::styled(format!("  {}", tr("no sessions")), dim));
             }
             let width = rows
                 .iter()
@@ -120,14 +128,14 @@ fn session_line(row: &SessionRow, width: usize) -> Line<'static> {
         _ => ("○", Color::DarkGray),
     };
     let shown = match (&row.shown_here, row.elsewhere()) {
-        (Some(_), 0) => "here".to_string(),
-        (Some(_), n) => format!("here + {n} more"),
-        (None, 0) => "detached".to_string(),
-        (None, _) => "elsewhere".to_string(),
+        (Some(_), 0) => t!("here"),
+        (Some(_), n) => t!("here + {n} more", n),
+        (None, 0) => t!("detached"),
+        (None, _) => t!("elsewhere"),
     };
     let mut spans = vec![
         Span::styled(format!("  {dot} "), Style::default().fg(color)),
-        Span::raw(format!("{shown:<13} ")),
+        Span::raw(format!("{} ", pad(&shown, 13))),
         Span::styled(format!("{:>4}  ", short_duration(row.idle)), dim),
         Span::styled(
             format!("{:<8} ", row.session.command),
@@ -138,7 +146,7 @@ fn session_line(row: &SessionRow, width: usize) -> Line<'static> {
     ];
     if row.old {
         spans.push(Span::styled(
-            "  old name: nothing reattaches it",
+            format!("  {}", tr("old name: nothing reattaches it")),
             Style::default().fg(Color::Yellow),
         ));
     }
@@ -151,7 +159,7 @@ impl Pane for SessionsPane {
     }
 
     fn title(&self) -> String {
-        "Sessions".into()
+        t!("Sessions")
     }
 
     fn save_state(&self) -> serde_json::Value {
@@ -182,7 +190,7 @@ impl Pane for SessionsPane {
                     vec![row.place.word().into(), row.session.name.clone()],
                 );
             } else {
-                ctx.notify(format!("{} keeps running", row.session.name));
+                ctx.notify(t!("{name} keeps running", name = row.session.name));
             }
             return Handled::Yes;
         }

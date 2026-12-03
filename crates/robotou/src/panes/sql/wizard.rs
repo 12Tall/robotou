@@ -12,6 +12,8 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Paragraph, Widget},
 };
+use robotou_core::i18n::{pad, tr};
+use unicode_width::UnicodeWidthStr;
 
 /// The colours an entry can have in the tree, in the order Space cycles them.
 pub(super) const COLORS: [&str; 7] = ["", "red", "green", "yellow", "blue", "magenta", "cyan"];
@@ -163,34 +165,44 @@ impl Wizard {
         let check = |on: bool| if on { "[x]" } else { "[ ]" };
         let color = COLORS[self.color];
         let rows = [
-            (Field::Name, "Name     ", self.name.clone()),
-            (Field::Path, "File     ", self.path.clone()),
+            (Field::Name, tr("Name"), self.name.clone()),
+            (Field::Path, tr("File"), self.path.clone()),
             (
                 Field::Create,
-                "Create   ",
-                format!("{} make a new, empty file", check(self.create)),
+                tr("Create"),
+                format!("{} {}", check(self.create), tr("make a new, empty file")),
             ),
             (
                 Field::ReadOnly,
-                "Read only",
-                format!("{} never offer writable mode", check(self.read_only)),
+                tr("Read only"),
+                format!(
+                    "{} {}",
+                    check(self.read_only),
+                    tr("never offer writable mode")
+                ),
             ),
             (
                 Field::Color,
-                "Colour   ",
+                tr("Colour"),
                 if color.is_empty() {
-                    "none".into()
+                    tr("none").into()
                 } else {
                     color.into()
                 },
             ),
         ];
+        // Labels line up however wide their translation is.
+        let width = rows
+            .iter()
+            .map(|(_, label, _)| label.width())
+            .max()
+            .unwrap_or(0);
         let mut lines = vec![
             Line::styled(
                 if self.editing.is_some() {
-                    "Edit connection"
+                    tr("Edit connection")
                 } else {
-                    "New connection"
+                    tr("New connection")
                 },
                 Style::default().add_modifier(Modifier::BOLD),
             ),
@@ -214,13 +226,13 @@ impl Wizard {
             }
             lines.push(Line::from(vec![
                 Span::raw(if focused { "▸ " } else { "  " }),
-                Span::raw(format!("{label}  ")),
+                Span::raw(format!("{}  ", pad(label, width))),
                 Span::styled(format!("{value}{cursor}"), value_style),
             ]));
         }
         lines.push(Line::raw(""));
         lines.push(Line::styled(
-            "Tab/↑↓ field · Space toggles · Enter saves and opens · Esc cancels",
+            tr("Tab/↑↓ field · Space toggles · Enter saves and opens · Esc cancels"),
             Style::default().fg(Color::DarkGray),
         ));
         if let Some(error) = &self.error {

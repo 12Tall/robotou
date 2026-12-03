@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context as _};
+use robotou_core::t;
 use robotou_core::tmux::{
     parse_list, SessionPlace, SessionRow, SessionsView, TmuxSession, LIST_FORMAT,
 };
@@ -63,10 +64,12 @@ fn host_line(end: &[String]) -> String {
 /// Reads the host's answer to [`host_line`]: its clock, then its sessions.
 fn parse_host(text: &str) -> Result<(u64, Vec<TmuxSession>), String> {
     let (first, rest) = text.split_once('\n').unwrap_or((text, ""));
-    let now = first
-        .trim()
-        .parse()
-        .map_err(|_| format!("unexpected answer from the host: {}", first.trim()))?;
+    let now = first.trim().parse().map_err(|_| {
+        t!(
+            "unexpected answer from the host: {first}",
+            first = first.trim()
+        )
+    })?;
     Ok((now, parse_list(rest)))
 }
 
@@ -94,9 +97,9 @@ impl App {
             let place = match args.first().map(String::as_str) {
                 Some("local") => SessionPlace::Local,
                 Some("host") => SessionPlace::Host,
-                _ => bail!("usage: {id} local|host <session>"),
+                _ => bail!(t!("usage: {id} local|host <session>", id)),
             };
-            let name = args.get(1).context("which session?")?;
+            let name = args.get(1).context(t!("which session?"))?;
             Ok((place, name.clone()))
         };
         match id {
@@ -110,7 +113,7 @@ impl App {
                 let (place, name) = target()?;
                 self.end_session(place, &name);
             }
-            other => bail!("unknown command: {other}"),
+            other => bail!(t!("unknown command: {other}", other)),
         }
         Ok(())
     }
@@ -172,7 +175,7 @@ impl App {
         let (tx, rx) = channel();
         std::thread::spawn(move || {
             let local = if !kept::available() {
-                Err("no tmux here: terminals end with robotou".to_string())
+                Err(t!("no tmux here: terminals end with robotou"))
             } else {
                 let prefix = prefix.unwrap_or_default();
                 Ok(kept::list()
@@ -182,7 +185,7 @@ impl App {
             };
             let host = host.map(|destination| {
                 if !connected {
-                    return Err("not connected to the host".to_string());
+                    return Err(t!("not connected to the host"));
                 }
                 let cancel = AtomicBool::new(false);
                 let out = transport
@@ -241,9 +244,9 @@ impl App {
         let local_shown = self.local_sessions_shown();
         let host_shown = self.host_sessions_shown();
         let mut view = SessionsView {
-            local_heading: format!(
-                "This machine · {}",
-                crate::workspaces::tilde(&self.local_root())
+            local_heading: t!(
+                "This machine · {folder}",
+                folder = crate::workspaces::tilde(&self.local_root())
             ),
             ..SessionsView::default()
         };
@@ -258,7 +261,11 @@ impl App {
             Err(why) => view.local_note = Some(why),
         }
         if let Some(ws) = self.remote.workspace.as_ref() {
-            view.host_heading = Some(format!("On the host · {}:{}", ws.key, ws.root));
+            view.host_heading = Some(t!(
+                "On the host · {key}:{root}",
+                key = ws.key,
+                root = ws.root
+            ));
             match listing.host {
                 Some(Ok((now, list))) => {
                     for session in list {
@@ -306,7 +313,7 @@ impl App {
                     .remote
                     .workspace
                     .as_ref()
-                    .context("no remote workspace is open")?;
+                    .context(t!("no remote workspace is open"))?;
                 let (key, root) = (ws.key.clone(), ws.root.clone());
                 if let Some(tab) = self.host_sessions_shown().remove(name) {
                     self.run_on_terminal("term.show_named", &[tab]);
@@ -358,12 +365,12 @@ impl App {
                     }
                 }
                 self.sessions.end_on_host.push(name.to_string());
-                self.notify(format!("ending {name} on the host"));
+                self.notify(t!("ending {name} on the host", name));
                 self.refresh_sessions();
                 return;
             }
         }
-        self.notify(format!("ended {name}"));
+        self.notify(t!("ended {name}", name));
         self.refresh_sessions();
     }
 }

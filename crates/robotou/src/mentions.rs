@@ -2,6 +2,7 @@
 //! attach text to the message: the user sees each one as a chip, and the model gets the text as an
 //! extra block. The app supplies the data through [`Sources`]; this module only finds and formats it.
 
+use robotou_core::t;
 use robotou_core::{PageSnapshot, SqlSnapshot};
 
 /// Largest file `@file` attaches.
@@ -53,7 +54,7 @@ pub fn expand(text: &str, sources: &dyn Sources) -> Result<Attachments, String> 
             "@selection" => {
                 let body = sources
                     .selection()
-                    .ok_or_else(|| "no selection: select text in an editor first".to_string())?;
+                    .ok_or_else(|| t!("no selection: select text in an editor first"))?;
                 (
                     format!("@selection · {}", lines_label(count_lines(&body))),
                     body,
@@ -76,7 +77,7 @@ pub fn expand(text: &str, sources: &dyn Sources) -> Result<Attachments, String> 
             "@terminal" => {
                 let body = sources
                     .terminal()
-                    .ok_or_else(|| "no terminal session to read".to_string())?;
+                    .ok_or_else(|| t!("no terminal session to read"))?;
                 (
                     format!("@terminal · {}", lines_label(count_lines(&body))),
                     body,
@@ -84,15 +85,15 @@ pub fn expand(text: &str, sources: &dyn Sources) -> Result<Attachments, String> 
             }
             "@sql" => {
                 let sql = sources.sql().ok_or_else(|| {
-                    "no database to attach: open one in the sql tab with sql connect".to_string()
+                    t!("no database to attach: open one in the sql tab with sql connect")
                 })?;
                 let label = format!("@sql {} · {} rows", sql.database, sql.rows);
                 (label, sql_body(&sql))
             }
             "@page" => {
-                let page = sources.page().ok_or_else(|| {
-                    "no page to attach: open a page in the web tab first".to_string()
-                })?;
+                let page = sources
+                    .page()
+                    .ok_or_else(|| t!("no page to attach: open a page in the web tab first"))?;
                 let label = format!(
                     "@page {} · {}",
                     cut_title(&page.title),
@@ -161,11 +162,11 @@ fn lines_label(n: usize) -> String {
 
 /// Reads a file of the project for `@file`: refused when it is larger than [`MAX_FILE_BYTES`].
 pub fn read_limited(path: &std::path::Path, label: &str) -> Result<String, String> {
-    let meta = std::fs::metadata(path).map_err(|e| format!("cannot read {label}: {e}"))?;
+    let meta = std::fs::metadata(path).map_err(|e| t!("cannot read {label}: {e}", label, e))?;
     if meta.len() > MAX_FILE_BYTES {
-        return Err(format!("{label} is larger than 200 KB"));
+        return Err(t!("{label} is larger than 200 KB", label));
     }
-    std::fs::read_to_string(path).map_err(|e| format!("cannot read {label}: {e}"))
+    std::fs::read_to_string(path).map_err(|e| t!("cannot read {label}: {e}", label, e))
 }
 
 #[cfg(test)]

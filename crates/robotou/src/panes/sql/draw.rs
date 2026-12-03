@@ -5,6 +5,8 @@ use ratatui::{
     text::Line,
     widgets::{Paragraph, Widget, Wrap},
 };
+use robotou_core::i18n::tr;
+use robotou_core::t;
 use robotou_core::Pane;
 use robotou_sql::{Cell, OpenMode};
 
@@ -23,29 +25,29 @@ fn display_cell(cell: &Cell) -> String {
                 .collect();
             format!("\"{text}\"{}", if *truncated { "…" } else { "" })
         }
-        Cell::Blob { bytes } => format!("[BLOB: {bytes} bytes]"),
+        Cell::Blob { bytes } => format!("[BLOB: {}]", t!("{bytes} bytes", bytes)),
     }
 }
 
 impl SqlPane {
     pub(super) fn draw(&mut self, area: Rect, buf: &mut Buffer, focused: bool) {
         let mode = if self.conns[self.active].mode == OpenMode::ReadOnly {
-            "READ ONLY"
+            tr("READ ONLY")
         } else {
-            "WRITABLE!"
+            tr("WRITABLE!")
         };
         let state = if self.conns[self.active].opening {
-            "opening"
+            tr("opening")
         } else if self.conns[self.active].connected {
-            "connected"
+            tr("connected")
         } else {
-            "disconnected"
+            tr("disconnected")
         };
         let path = self.conns[self.active]
             .path
             .as_ref()
             .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "no database".into());
+            .unwrap_or_else(|| t!("no database"));
         let header = Style::default().fg(if self.conns[self.active].mode == OpenMode::ReadOnly {
             Color::Cyan
         } else {
@@ -53,8 +55,11 @@ impl SqlPane {
         });
         let transaction = if self.conns[self.active].tx_open {
             format!(
-                " | ● TRANSACTION, {} (Esc o commit, n roll back)",
-                super::changes(self.conns[self.active].tx_changes)
+                " | ● {}",
+                t!(
+                    "TRANSACTION, {changes} (Esc o commit, n roll back)",
+                    changes = super::changes(self.conns[self.active].tx_changes)
+                )
             )
         } else {
             String::new()
@@ -72,7 +77,7 @@ impl SqlPane {
                 self.active + 1,
                 self.conns.len(),
                 if others > 0 {
-                    format!(" (+{others} open transaction)")
+                    format!(" (+{})", t!("{others} open transaction", others))
                 } else {
                     String::new()
                 }
@@ -88,9 +93,11 @@ impl SqlPane {
             );
         if self.confirm_write {
             Paragraph::new(vec![
-                Line::raw("Enable writable mode?"),
-                Line::raw("SQL may permanently change or delete data. Cancellation is not undo."),
-                Line::raw("Enter: reconnect writable    Esc: reject"),
+                Line::raw(tr("Enable writable mode?")),
+                Line::raw(tr(
+                    "SQL may permanently change or delete data. Cancellation is not undo.",
+                )),
+                Line::raw(tr("Enter: reconnect writable    Esc: reject")),
             ])
             .style(Style::default().fg(Color::Yellow))
             .wrap(Wrap { trim: false })
@@ -123,12 +130,15 @@ impl SqlPane {
             return;
         }
         if let Some(statements) = &self.confirm_save {
-            let mut lines = vec![Line::raw(format!(
-                "Save {} change{}? They run in a savepoint; the first failure undoes them all.",
-                statements.len(),
-                if statements.len() == 1 { "" } else { "s" }
-            ))];
-            lines.push(Line::raw("Enter: save    Esc: back to the grid"));
+            let mut lines = vec![Line::raw(if statements.len() == 1 {
+                t!("Save 1 change? It runs in a savepoint; a failure undoes it.")
+            } else {
+                t!(
+                    "Save {n} changes? They run in a savepoint; the first failure undoes them all.",
+                    n = statements.len()
+                )
+            })];
+            lines.push(Line::raw(tr("Enter: save    Esc: back to the grid")));
             lines.extend(
                 statements
                     .iter()
@@ -219,17 +229,17 @@ impl SqlPane {
             return;
         }
         let label = if self.results_focus {
-            "Results [focused] | F6: query | arrows: rows/columns | Enter: inspect table"
+            tr("Results [focused] | F6: query | arrows: rows/columns | Enter: inspect table")
         } else {
-            "Results | F6: focus results"
+            tr("Results | F6: focus results")
         };
         Paragraph::new(label)
             .style(Style::default().fg(Color::Cyan))
             .render(Rect::new(results.x, results.y, results.width, 1), buf);
         let Some(result) = &self.result else {
-            Paragraph::new(
+            Paragraph::new(tr(
                 "No results. sql tables lists tables; Ctrl+Enter runs the statement at the cursor.",
-            )
+            ))
             .wrap(Wrap { trim: false })
             .render(
                 Rect::new(
@@ -376,7 +386,10 @@ impl SqlPane {
         if !self.log_open {
             let (text, error) = match self.log.back() {
                 Some(entry) => (format!("log ▸ {}", entry.line()), entry.error),
-                None => ("log ▸ nothing run yet (Alt+L opens)".into(), false),
+                None => (
+                    format!("log ▸ {}", tr("nothing run yet (Alt+L opens)")),
+                    false,
+                ),
             };
             Paragraph::new(text).style(style(error)).render(area, buf);
             return;
@@ -384,7 +397,7 @@ impl SqlPane {
         let shown = usize::from(area.height);
         let start = self.log.len().saturating_sub(shown);
         if self.log.is_empty() {
-            Paragraph::new("log ▾ nothing run yet (Alt+L closes)")
+            Paragraph::new(format!("log ▾ {}", tr("nothing run yet (Alt+L closes)")))
                 .style(style(false))
                 .render(area, buf);
         }

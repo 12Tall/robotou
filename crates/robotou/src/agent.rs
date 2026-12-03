@@ -2,6 +2,7 @@
 //! that run on the dock whether or not it has focus.
 
 use anyhow::bail;
+use robotou_core::t;
 use robotou_core::{Ctx, LspPos, PageSnapshot, PaneEvent, Severity, SqlSnapshot};
 
 use crate::app::{App, DockKind, Focus};
@@ -96,7 +97,7 @@ impl App {
     /// does `agent.prefill` (the web tab's "send page" key).
     pub(crate) fn run_agent_command(&mut self, id: &str, args: Vec<String>) -> anyhow::Result<()> {
         if id == "agent.ask" && args.is_empty() {
-            bail!("usage: ask <text>");
+            bail!(t!("usage: ask <text>"));
         }
         if id == "agent.ask" || id == "agent.prefill" {
             DockKind::Agent.set_visible(self.ws.active_tab_mut(), true);
@@ -114,7 +115,7 @@ impl App {
             .is_some_and(|pane| pane.run_command(id, &args, &mut ctx));
         self.process_requests(ctx.take_requests());
         if !handled {
-            bail!("unknown command: {id}");
+            bail!(t!("unknown command: {id}", id));
         }
         Ok(())
     }

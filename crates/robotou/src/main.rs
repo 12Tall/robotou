@@ -45,6 +45,7 @@ mod tests;
 
 use anyhow::{bail, Result};
 use robotou_core::session::session_path;
+use robotou_core::t;
 
 const USAGE: &str = "usage: robotou [<folder>] [--session <name>] [--fresh] [--version]
        robotou update [--check] [--force]
@@ -101,7 +102,12 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String>
                 "--check" => check = true,
                 "--force" => force = true,
                 "-h" | "--help" => return Ok(Parsed::Print(USAGE.to_string())),
-                other => return Err(format!("unknown argument: {other}\n{USAGE}")),
+                other => {
+                    return Err(format!(
+                        "{}\n{USAGE}",
+                        t!("unknown argument: {other}", other)
+                    ))
+                }
             }
         }
         return Ok(Parsed::Update { check, force });
@@ -112,15 +118,17 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String>
             "-h" | "--help" => return Ok(Parsed::Print(USAGE.to_string())),
             "--fresh" => opts.fresh = true,
             "--session" => {
-                opts.session = Some(
-                    iter.next()
-                        .ok_or_else(|| "--session needs a name".to_string())?,
-                );
+                opts.session = Some(iter.next().ok_or_else(|| t!("--session needs a name"))?);
             }
             other if !other.starts_with('-') && opts.folder.is_none() => {
                 opts.folder = Some(other.to_string());
             }
-            other => return Err(format!("unknown argument: {other}\n{USAGE}")),
+            other => {
+                return Err(format!(
+                    "{}\n{USAGE}",
+                    t!("unknown argument: {other}", other)
+                ))
+            }
         }
     }
     Ok(Parsed::Run(opts))
@@ -136,6 +144,8 @@ fn main() -> Result<()> {
         robotou_browser::chromium::watchdog_main(raw.collect());
     }
     robotou_browser::chromium::use_watchdog();
+    // Messages of the command line are in robotou's language too.
+    persist::set_language(&persist::user_config_text());
     let opts = match parse_args(std::env::args().skip(1)) {
         Ok(Parsed::Run(opts)) => opts,
         Ok(Parsed::Print(text)) => {
@@ -152,12 +162,12 @@ fn main() -> Result<()> {
     };
     // The workspace to start with: the folder given, the session named, or the last one.
     let mut next = match (&opts.folder, &opts.session) {
-        (Some(_), Some(_)) => bail!("give a folder or --session, not both"),
+        (Some(_), Some(_)) => bail!(t!("give a folder or --session, not both")),
         (Some(folder), None) => {
             let folder = std::fs::canonicalize(workspaces::expand(folder))
-                .map_err(|e| anyhow::anyhow!("cannot open {folder}: {e}"))?;
+                .map_err(|e| anyhow::anyhow!(t!("cannot open {folder}: {e}", folder, e)))?;
             if !folder.is_dir() {
-                bail!("{} is not a folder", folder.display());
+                bail!(t!("{folder} is not a folder", folder = folder.display()));
             }
             workspaces::Switch {
                 session: workspaces::session_for_folder(&folder),
@@ -174,7 +184,7 @@ fn main() -> Result<()> {
         },
     };
     if session_path(&next.session).is_none() {
-        bail!("invalid session name: {}", next.session);
+        bail!(t!("invalid session name: {name}", name = next.session));
     }
 
     let _log = logging::init();
@@ -215,7 +225,10 @@ fn main() -> Result<()> {
     // The screen is the shell's again before saying anything.
     drop(guard);
     if detached && result.is_ok() {
-        println!("robotou detached: its terminals keep running; run robotou to resume");
+        println!(
+            "{}",
+            t!("robotou detached: its terminals keep running; run robotou to resume")
+        );
     }
     result
 }

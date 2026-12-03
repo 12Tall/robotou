@@ -11,8 +11,8 @@ use ratatui::{
     style::{Color, Modifier, Style},
     widgets::{Paragraph, Widget},
 };
+use robotou_core::i18n::tr;
 use robotou_core::{Ctx, Pane};
-
 use robotou_sql::connections::Connections;
 
 use super::{wizard, Conn, SqlPane};
@@ -100,16 +100,16 @@ impl Tree {
                 continue;
             }
             if conn.opening {
-                out.push(Node::Note(ci, "opening…"));
+                out.push(Node::Note(ci, tr("opening…")));
             } else if !conn.connected {
-                out.push(Node::Note(ci, "closed: Enter opens it"));
+                out.push(Node::Note(ci, tr("closed: Enter opens it")));
             } else if conn.schema.tables.is_empty() {
                 out.push(Node::Note(
                     ci,
                     if conn.schema_read {
-                        "no tables"
+                        tr("no tables")
                     } else {
-                        "reading schema…"
+                        tr("reading schema…")
                     },
                 ));
             }
@@ -182,7 +182,11 @@ fn row_text(
             } else {
                 "▸"
             };
-            let kind = if table.view { " (view)" } else { "" };
+            let kind = if table.view {
+                format!(" ({})", tr("view"))
+            } else {
+                String::new()
+            };
             (format!("  {mark} {}{kind}", table.name), plain)
         }
         Node::Column(c, t, k) => {
@@ -208,7 +212,10 @@ fn row_text(
             let style = wizard::color(entry.color.as_deref()).map_or(plain, |c| plain.fg(c));
             (format!("▸ ○ {}", entry.name), style)
         }
-        Node::Add => ("+ new connection".into(), plain.fg(Color::DarkGray)),
+        Node::Add => (
+            format!("+ {}", tr("new connection")),
+            plain.fg(Color::DarkGray),
+        ),
     }
 }
 

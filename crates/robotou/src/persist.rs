@@ -7,6 +7,7 @@ use std::path::Path;
 use anyhow::Context;
 use robotou_core::keymap::{user_keymap_path, Keymap};
 use robotou_core::session::{load_session, save_session, session_path, PaneRecord, SessionFile};
+use robotou_core::t;
 use robotou_core::{Pane, PaneId, PaneKind, Workspace};
 use robotou_lsp::{LspConfig, LspManager};
 
@@ -14,9 +15,27 @@ use crate::app::{App, DockKind, DockPanes};
 use crate::modes::Mode;
 use crate::panes::make_pane;
 
+/// Shows robotou's text in the language `[ui] language` of `config_text` picks (the system's
+/// when it is not set or not valid). The error of an invalid setting, if any.
+pub fn set_language(config_text: &str) -> Option<String> {
+    match robotou_core::i18n::setting_from_toml(config_text) {
+        Ok(setting) => {
+            let lang = robotou_core::i18n::resolve(setting.as_deref()).unwrap_or_default();
+            robotou_core::i18n::set(lang);
+            None
+        }
+        Err(err) => {
+            robotou_core::i18n::set(robotou_core::i18n::system());
+            Some(err)
+        }
+    }
+}
+
 /// Starts the app for real: keys from defaults plus the user keymap, then the saved session
 /// unless `fresh`. A session that cannot be read starts fresh with a message.
 pub fn start(session_name: &str, fresh: bool) -> App {
+    // First, so that every message from here on is in it.
+    let language_notice = set_language(&user_config_text());
     let mut notice: Option<String> = None;
     let mut keymap = Keymap::defaults();
     if let Some(path) = user_keymap_path().filter(|p| p.exists()) {
@@ -25,7 +44,7 @@ pub fn start(session_name: &str, fresh: bool) -> App {
             .and_then(|text| keymap.merge_toml(&text).map_err(|e| e.to_string()));
         if let Err(err) = merged {
             tracing::warn!("keymap.toml ignored: {err}");
-            notice = Some(format!("keymap.toml ignored: {err}"));
+            notice = Some(t!("keymap.toml ignored: {err}", err));
         }
     }
 
@@ -43,9 +62,7 @@ pub fn start(session_name: &str, fresh: bool) -> App {
                     App::from_session(file, session_name, keymap)
                 }
                 Err(err) => {
-                    notice = Some(format!(
-                        "{err:#}; this local workspace is not saved over it (session save <name> keeps it)"
-                    ));
+                    notice = Some(t!("{err}; this local workspace is not saved over it (session save <name> keeps it)", err = format!("{err:#}")));
                     keep_saved = true;
                     App::fresh(keymap, session_name)
                 }
@@ -53,7 +70,7 @@ pub fn start(session_name: &str, fresh: bool) -> App {
             Ok(None) => App::fresh(keymap, session_name),
             Err(err) => {
                 tracing::warn!("saved session {session_name} not loaded: {err:#}");
-                notice = Some("saved session was invalid; started fresh".into());
+                notice = Some(t!("saved session was invalid; started fresh"));
                 App::fresh(keymap, session_name)
             }
         }
@@ -69,20 +86,9 @@ pub fn start(session_name: &str, fresh: bool) -> App {
         Ok(hosts) => app.remote.hosts = hosts,
         Err(err) => {
             tracing::warn!("remote hosts ignored: {err}");
-            remote_notice = Some(format!("remote hosts ignored: {err}"));
+            remote_notice = Some(t!("remote hosts ignored: {err}", err));
         }
     }
-    let language_notice = match robotou_core::i18n::setting_from_toml(&config_text) {
-        Ok(setting) => {
-            let lang = robotou_core::i18n::resolve(setting.as_deref()).unwrap_or_default();
-            robotou_core::i18n::set(lang);
-            None
-        }
-        Err(err) => {
-            robotou_core::i18n::set(robotou_core::i18n::system());
-            Some(err)
-        }
-    };
     let files_notice = match files_icons(&config_text) {
         Ok(icons) => {
             robotou_files::icons::set_shown(icons.unwrap_or(true));
@@ -136,7 +142,7 @@ pub fn terminal_keep_running(text: &str) -> Result<Option<bool>, String> {
     match value.get("terminal").and_then(|t| t.get("keep_running")) {
         None => Ok(None),
         Some(toml::Value::Boolean(on)) => Ok(Some(*on)),
-        Some(_) => Err("[terminal] keep_running must be true or false".into()),
+        Some(_) => Err(t!("[terminal] keep_running must be true or false")),
     }
 }
 
@@ -147,12 +153,12 @@ pub fn files_icons(text: &str) -> Result<Option<bool>, String> {
     match value.get("files").and_then(|files| files.get("icons")) {
         None => Ok(None),
         Some(toml::Value::Boolean(on)) => Ok(Some(*on)),
-        Some(_) => Err("[files] icons must be true or false".into()),
+        Some(_) => Err(t!("[files] icons must be true or false")),
     }
 }
 
 /// The text of `config.toml` in the config directory, or an empty text when there is none.
-fn user_config_text() -> String {
+pub fn user_config_text() -> String {
     robotou_core::config::config_path()
         .filter(|path| path.exists())
         .and_then(|path| fs::read_to_string(path).ok())
@@ -175,7 +181,7 @@ fn user_lsp_config() -> (LspConfig, Option<String>) {
             tracing::warn!("config.toml ignored: {err}");
             (
                 LspConfig::defaults(),
-                Some(format!("config.toml ignored: {err}")),
+                Some(t!("config.toml ignored: {err}", err)),
             )
         }
     }
@@ -183,7 +189,7 @@ fn user_lsp_config() -> (LspConfig, Option<String>) {
 
 /// Reads the session file of `name`. `Ok(None)` when there is no such file yet.
 fn load_named_file(name: &str) -> anyhow::Result<Option<SessionFile>> {
-    let path = session_path(name).context("no home directory for sessions")?;
+    let path = session_path(name).context(t!("no home directory for sessions"))?;
     if !path.exists() {
         return Ok(None);
     }
@@ -239,14 +245,15 @@ impl App {
         if !self.persist {
             return Ok(());
         }
-        let path = session_path(&self.session_name).context("no home directory for sessions")?;
+        let path =
+            session_path(&self.session_name).context(t!("no home directory for sessions"))?;
         self.save_to(&path)
     }
 
     /// Loads the session `name` and makes it the current one.
     pub fn load_named(&mut self, name: &str) -> anyhow::Result<()> {
-        let path = session_path(name).context("invalid session name")?;
-        let file = load_session(&path).with_context(|| format!("cannot load session {name}"))?;
+        let path = session_path(name).context(t!("invalid session name"))?;
+        let file = load_session(&path).with_context(|| t!("cannot load session {name}", name))?;
         check_openable(&file, name)?;
         self.apply_session(file);
         self.session_name = name.to_string();
@@ -259,10 +266,11 @@ impl App {
 /// its panes would show and change local files while claiming to be on another host.
 pub fn check_openable(file: &SessionFile, name: &str) -> anyhow::Result<()> {
     if !file.target.is_local() {
-        anyhow::bail!(
-            "session {name} is a remote workspace ({}), which this build cannot open yet",
-            file.target.label()
-        );
+        anyhow::bail!(t!(
+            "session {name} is a remote workspace ({target}), which this build cannot open yet",
+            name,
+            target = file.target.label()
+        ));
     }
     Ok(())
 }

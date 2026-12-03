@@ -20,6 +20,7 @@ use storage::{Document, FileKind};
 
 /// The examples at the foot of the overview.
 use robotou_core::i18n::{pad, tr};
+use robotou_core::t;
 
 const EXAMPLES: &str = "# config.toml: the language of robotou's text
 [ui]
@@ -85,7 +86,7 @@ impl SettingsPane {
             help: true,
             info_scroll: 0,
             restart_required: false,
-            message: "c or k opens a file to edit; p sets up an agent provider.".into(),
+            message: t!("c or k opens a file to edit; p sets up an agent provider."),
             editor_area: Rect::default(),
             wizard: None,
         }
@@ -179,15 +180,14 @@ impl SettingsPane {
         let dir = self
             .dir
             .as_deref()
-            .context("user configuration directory is unavailable")?;
+            .context(t!("user configuration directory is unavailable"))?;
         let (document, text) = Document::load(dir, kind)?;
         self.editor = EditorPane::draft(kind.name(), &text);
         self.message = if document.missing() {
-            "New file: Ctrl+S validates and creates it."
+            t!("New file: Ctrl+S validates and creates it.")
         } else {
-            "Editing a draft. Ctrl+S validates and saves; restart to apply."
-        }
-        .into();
+            t!("Editing a draft. Ctrl+S validates and saves; restart to apply.")
+        };
         self.document = Some(document);
         self.help = false;
         self.error = None;
@@ -198,10 +198,10 @@ impl SettingsPane {
         let text = self.text();
         self.document
             .as_mut()
-            .context("open config.toml or keymap.toml first")?
+            .context(t!("open config.toml or keymap.toml first"))?
             .save(&text)?;
         self.restart_required = true;
-        self.message = "Saved. Restart required; active runtime configuration is unchanged.".into();
+        self.message = t!("Saved. Restart required; active runtime configuration is unchanged.");
         self.error = None;
         Ok(())
     }
@@ -211,7 +211,7 @@ impl SettingsPane {
             Pending::Reload => self.open(
                 self.document
                     .as_ref()
-                    .context("no configuration file is open")?
+                    .context(t!("no configuration file is open"))?
                     .kind,
             ),
             Pending::Close => {
@@ -222,7 +222,7 @@ impl SettingsPane {
             }
             Pending::Leave => {
                 self.message =
-                    "Draft resolved. Repeat the navigation/close/quit command to continue.".into();
+                    t!("Draft resolved. Repeat the navigation/close/quit command to continue.");
                 Ok(())
             }
         }
@@ -250,15 +250,17 @@ impl SettingsPane {
     /// Opens the provider wizard on config.toml as it is on disk.
     fn open_wizard(&mut self) -> Result<()> {
         if self.dirty() {
-            bail!("save or discard the config draft first (Ctrl+S, or r to reload)");
+            bail!(t!(
+                "save or discard the config draft first (Ctrl+S, or r to reload)"
+            ));
         }
         let dir = self
             .dir
             .as_deref()
-            .context("user configuration directory is unavailable")?;
+            .context(t!("user configuration directory is unavailable"))?;
         let (_, text) = Document::load(dir, FileKind::Config)?;
         self.wizard = Some(wizard::Wizard::new(&text));
-        self.message = "Provider wizard: Enter next, Esc back.".into();
+        self.message = t!("Provider wizard: Enter next, Esc back.");
         Ok(())
     }
 
@@ -268,7 +270,7 @@ impl SettingsPane {
         let dir = self
             .dir
             .clone()
-            .context("user configuration directory is unavailable")?;
+            .context(t!("user configuration directory is unavailable"))?;
         let key_file = matches!(plan.key, wizard::KeyPlan::File(_))
             .then(|| wizard::keys_dir(&dir).join(format!("{}.key", plan.name)));
         let (mut document, text) = Document::load(&dir, FileKind::Config)?;
@@ -276,7 +278,7 @@ impl SettingsPane {
         FileKind::Config.validate(&updated)?;
         if let (wizard::KeyPlan::File(key), Some(path)) = (&plan.key, &key_file) {
             robotou_agent::credential::write_key_file(path, key)
-                .with_context(|| format!("writing {}", path.display()))?;
+                .with_context(|| t!("writing {path}", path = path.display()))?;
         }
         document.save(&updated)?;
         if self
@@ -290,11 +292,12 @@ impl SettingsPane {
         self.help = true;
         self.restart_required = true;
         let key = key_file
-            .map(|p| format!(", key in {}", home_short(&p)))
+            .map(|p| t!(", key in {path}", path = home_short(&p)))
             .unwrap_or_default();
-        self.message = format!(
-            "Saved {} to config.toml{key}. Restart robotou to use it.",
-            plan.name
+        self.message = t!(
+            "Saved {name} to config.toml{key}. Restart robotou to use it.",
+            name = plan.name,
+            key
         );
         Ok(())
     }
@@ -305,7 +308,7 @@ impl SettingsPane {
             self.pending = None;
             self.info_scroll = 0;
             self.message =
-                "Settings operation failed. Review the details; Esc returns to editing.".into();
+                t!("Settings operation failed. Review the details; Esc returns to editing.");
             ctx.notify(self.message.clone());
         }
     }
@@ -346,7 +349,7 @@ fn config_summary(path: &std::path::Path) -> Vec<Line<'static>> {
                 })
                 .collect::<Vec<_>>()
                 .join("  "),
-            toml::Value::Array(items) => format!("{} entries", items.len()),
+            toml::Value::Array(items) => t!("{n} entries", n = items.len()),
             other => other.to_string(),
         };
         lines.push(Line::from(vec![
@@ -451,9 +454,9 @@ impl Pane for SettingsPane {
         }
         self.pending = Some(Pending::Leave);
         self.error = None;
-        ctx.notify(
-            "Unsaved settings: save or discard the draft, then repeat navigation. Esc cancels.",
-        );
+        ctx.notify(t!(
+            "Unsaved settings: save or discard the draft, then repeat navigation. Esc cancels."
+        ));
         false
     }
     // Deliberately use Pane's null save_state: drafts (possibly secret-bearing) never enter sessions.
@@ -613,7 +616,7 @@ impl Pane for SettingsPane {
                 wizard::Outcome::Stay => {}
                 wizard::Outcome::Cancel => {
                     self.wizard = None;
-                    self.message = "Provider wizard closed; nothing saved.".into();
+                    self.message = t!("Provider wizard closed; nothing saved.");
                 }
                 wizard::Outcome::Save(plan) => {
                     let result = self.save_provider(plan);
@@ -670,7 +673,9 @@ impl Pane for SettingsPane {
         if matches!(key.code, KeyCode::Char('/' | '_'))
             && key.modifiers.contains(KeyModifiers::CONTROL)
         {
-            ctx.notify("TOML comments use #; generic // comment toggling is disabled here");
+            ctx.notify(t!(
+                "TOML comments use #; generic // comment toggling is disabled here"
+            ));
             return Handled::Yes;
         }
         self.editor.handle_key(key, ctx)

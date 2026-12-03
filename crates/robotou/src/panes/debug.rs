@@ -11,6 +11,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget};
+use robotou_core::i18n::tr;
 use robotou_core::{Ctx, DebugView, Handled, Pane, PaneEvent, PaneKind};
 
 use super::list::{display_path, render_rows, ListCursor};
@@ -59,14 +60,14 @@ impl DebugPane {
         if !view.active && view.frames.is_empty() {
             rows.push((
                 Line::styled(
-                    "F9 sets a breakpoint on the cursor line; debug <program> [args] starts.",
+                    tr("F9 sets a breakpoint on the cursor line; debug <program> [args] starts."),
                     dim,
                 ),
                 None,
             ));
         }
         if view.paused {
-            rows.push((Line::styled("Stack", bold), None));
+            rows.push((Line::styled(tr("Stack"), bold), None));
             for (i, frame) in view.frames.iter().enumerate() {
                 let mark = if i == view.selected_frame {
                     "▸ "
@@ -77,7 +78,7 @@ impl DebugPane {
                     .place
                     .as_ref()
                     .map(|(p, l)| self.place(p, *l))
-                    .unwrap_or_else(|| "(no source)".into());
+                    .unwrap_or_else(|| format!("({})", tr("no source")));
                 let line = Line::from(vec![
                     Span::raw(format!("{mark}{} ", frame.name)),
                     Span::styled(place, dim),
@@ -88,9 +89,12 @@ impl DebugPane {
                 rows.push((Line::styled(scope.name.clone(), bold), None));
                 if scope.rows.is_empty() {
                     let (text, action) = if scope.expensive {
-                        ("  (Enter to load)", Some(Action::Toggle(s, 0)))
+                        (
+                            format!("  ({})", tr("Enter to load")),
+                            Some(Action::Toggle(s, 0)),
+                        )
                     } else {
-                        ("  (none)", None)
+                        (format!("  ({})", tr("none")), None)
                     };
                     rows.push((Line::styled(text, dim), action));
                 }
@@ -112,7 +116,7 @@ impl DebugPane {
             }
         }
         if !view.breakpoints.is_empty() {
-            rows.push((Line::styled("Breakpoints", bold), None));
+            rows.push((Line::styled(tr("Breakpoints"), bold), None));
             for (path, line, verified) in &view.breakpoints {
                 let glyph = if *verified { "● " } else { "○ " };
                 let text = Line::from(vec![
@@ -123,7 +127,7 @@ impl DebugPane {
             }
         }
         if !view.output.is_empty() {
-            rows.push((Line::styled("Output", bold), None));
+            rows.push((Line::styled(tr("Output"), bold), None));
             let skip = view.output.len().saturating_sub(OUTPUT_SHOWN);
             for line in &view.output[skip..] {
                 rows.push((Line::raw(format!("  {line}")), None));

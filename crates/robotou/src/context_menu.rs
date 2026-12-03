@@ -143,14 +143,14 @@ impl App {
         if self.remote.connection.is_some() {
             items.push(item(
                 "p",
-                "Ports: forward one here…  Ctrl+Alt+P",
+                tr("Ports: forward one here…  Ctrl+Alt+P"),
                 "remote.ports",
             ));
         }
         items.push(item("m", "Terminal sessions…", "sessions.open"));
         if self.remote.workspace.is_some() {
-            items.push(item("t", "Terminal on the host", "remote.terminal"));
-            items.push(item("c", "Close remote workspace", "remote.close"));
+            items.push(item("t", tr("Terminal on the host"), "remote.terminal"));
+            items.push(item("c", tr("Close remote workspace"), "remote.close"));
         }
         items.push(item(",", "Settings", "app.settings"));
         items.push(item(

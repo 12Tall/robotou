@@ -7,6 +7,8 @@
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use robotou_core::i18n::tr;
+use robotou_core::t;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -256,8 +258,8 @@ pub enum Choice {
 impl Choice {
     pub fn label(&self) -> String {
         match self {
-            Choice::OpenFolder => "🗀 Open folder…".into(),
-            Choice::ConnectHost => "⇄ Connect to host…".into(),
+            Choice::OpenFolder => format!("🗀 {}", tr("Open folder…")),
+            Choice::ConnectHost => format!("⇄ {}", tr("Connect to host…")),
             Choice::Recent { place, current } => {
                 // The name first: a long path is cut at the popup's edge.
                 let (icon, name) = match place {
@@ -353,7 +355,7 @@ impl App {
         match choice {
             Choice::OpenFolder => self.prompt_open_folder(),
             Choice::ConnectHost => self.open_host_picker(true),
-            Choice::Recent { current: true, .. } => self.notify("that workspace is open"),
+            Choice::Recent { current: true, .. } => self.notify(t!("that workspace is open")),
             Choice::Recent {
                 place: Place::Local(folder),
                 ..
@@ -364,7 +366,7 @@ impl App {
             } => self.remote_open_at(&target, Some(root)),
             Choice::Session { name, root } => {
                 if name == self.session_name {
-                    return self.notify(format!("session {name} is open"));
+                    return self.notify(t!("session {name} is open", name));
                 }
                 self.switch_workspace(Switch {
                     session: name,
@@ -381,27 +383,30 @@ impl App {
             return;
         };
         match choice {
-            Choice::Recent { current: true, .. } => self.notify("that workspace is open"),
+            Choice::Recent { current: true, .. } => self.notify(t!("that workspace is open")),
             Choice::Recent { place, .. } => {
                 forget(&place);
                 state.choices.remove(index);
-                self.notify(format!("{} taken off the recent list", place.label()));
+                self.notify(t!(
+                    "{place} taken off the recent list",
+                    place = place.label()
+                ));
             }
             Choice::Session { name, .. } if name == self.session_name => {
-                self.notify(format!("session {name} is open; it cannot be deleted"));
+                self.notify(t!("session {name} is open; it cannot be deleted", name));
             }
             Choice::Session { name, .. } if state.deleting != Some(index) => {
                 state.deleting = Some(index);
-                self.notify(format!("press Delete again to delete session {name}"));
+                self.notify(t!("press Delete again to delete session {name}", name));
                 return;
             }
             Choice::Session { name, .. } => {
                 match robotou_core::session::session_path(&name).map(std::fs::remove_file) {
                     Some(Ok(())) => {
                         state.choices.remove(index);
-                        self.notify(format!("session {name} deleted"));
+                        self.notify(t!("session {name} deleted", name));
                     }
-                    Some(Err(e)) => self.notify(format!("session {name} not deleted: {e}")),
+                    Some(Err(e)) => self.notify(t!("session {name} not deleted: {e}", name, e)),
                     None => {}
                 }
             }
@@ -438,12 +443,18 @@ impl App {
     pub(crate) fn workspace_open(&mut self, folder: &Path) {
         let folder = match std::fs::canonicalize(folder) {
             Ok(path) if path.is_dir() => path,
-            Ok(path) => return self.notify(format!("{} is not a folder", path.display())),
-            Err(e) => return self.notify(format!("cannot open {}: {e}", folder.display())),
+            Ok(path) => return self.notify(t!("{path} is not a folder", path = path.display())),
+            Err(e) => {
+                return self.notify(t!(
+                    "cannot open {folder}: {e}",
+                    folder = folder.display(),
+                    e
+                ))
+            }
         };
         let folder = strip_verbatim(folder);
         if self.remote.workspace.is_none() && same_folder(&self.files_root(), &folder) {
-            return self.notify(format!("{} is open", tilde(&folder)));
+            return self.notify(t!("{folder} is open", folder = tilde(&folder)));
         }
         self.switch_workspace(Switch {
             session: session_for_folder(&folder),
@@ -457,13 +468,13 @@ impl App {
         let unsaved = self.unsaved_files();
         if !unsaved.is_empty() && !self.quit_armed {
             self.quit_armed = true;
-            return self.notify(format!(
-                "unsaved files: {} — choose it again to leave them",
-                unsaved.join(", ")
+            return self.notify(t!(
+                "unsaved files: {files} — choose it again to leave them",
+                files = unsaved.join(", ")
             ));
         }
         if let Err(err) = self.save_now() {
-            self.notify(format!("session not saved: {err}"));
+            self.notify(t!("session not saved: {err}", err));
         }
         self.lsp.shutdown_all();
         self.switch_to = Some(to);

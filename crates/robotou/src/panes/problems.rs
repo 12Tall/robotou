@@ -11,6 +11,8 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget};
+use robotou_core::i18n::tr;
+use robotou_core::t;
 use robotou_core::{Ctx, Diagnostic, Handled, LspReply, Pane, PaneEvent, PaneKind, Severity};
 
 use super::list::{render_rows, ListCursor};
@@ -91,16 +93,12 @@ impl ProblemsPane {
     }
 }
 
-fn plural(count: usize, one: &str, many: &str) -> String {
-    format!("{count} {}", if count == 1 { one } else { many })
-}
-
 fn severity_word(severity: Severity) -> (&'static str, Color) {
     match severity {
-        Severity::Error => ("error", Color::Red),
-        Severity::Warning => ("warning", Color::Yellow),
-        Severity::Information => ("info", Color::Blue),
-        Severity::Hint => ("hint", Color::Blue),
+        Severity::Error => (tr("error"), Color::Red),
+        Severity::Warning => (tr("warning"), Color::Yellow),
+        Severity::Information => (tr("info"), Color::Blue),
+        Severity::Hint => (tr("hint"), Color::Blue),
     }
 }
 
@@ -115,16 +113,22 @@ impl Pane for ProblemsPane {
 
     fn title(&self) -> String {
         let (errors, warnings) = self.counts();
-        format!(
-            "Problems ({}, {})",
-            plural(errors, "error", "errors"),
-            plural(warnings, "warning", "warnings")
-        )
+        let errors = if errors == 1 {
+            t!("1 error")
+        } else {
+            t!("{n} errors", n = errors)
+        };
+        let warnings = if warnings == 1 {
+            t!("1 warning")
+        } else {
+            t!("{n} warnings", n = warnings)
+        };
+        t!("Problems ({errors}, {warnings})", errors, warnings)
     }
 
     fn render(&mut self, area: Rect, screen: &mut Buffer, _focused: bool) {
         if self.files.is_empty() {
-            Paragraph::new("No problems.").render(area, screen);
+            Paragraph::new(tr("No problems.")).render(area, screen);
             return;
         }
         let (rows, selected_row) = self.rows();

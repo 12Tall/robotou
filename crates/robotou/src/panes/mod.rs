@@ -22,6 +22,7 @@ use serde_json::Value;
 
 pub use placeholder::PlaceholderPane;
 pub use problems::ProblemsPane;
+use robotou_core::t;
 pub use usages::UsagesPane;
 
 /// Creates the pane for `kind`. `state` is the pane's saved state (`Value::Null` when new).
@@ -49,11 +50,14 @@ pub fn make_pane(kind: &PaneKind, state: &Value) -> Box<dyn robotou_core::Pane> 
         PaneKind::Usages => return Box::new(UsagesPane::from_state(state)),
         PaneKind::Placeholder(name) if name == "keys" => ("keys".into(), saved_lines(state)),
         PaneKind::Placeholder(name) if name == "empty" => {
-            ("empty".into(), vec!["Nothing here yet.".into()])
+            ("empty".into(), vec![t!("Nothing here yet.")])
         }
         PaneKind::Placeholder(name) => (
             name.clone(),
-            vec![format!("{} — coming in a later milestone", label(name))],
+            vec![t!(
+                "{name} — coming in a later milestone",
+                name = label(name)
+            )],
         ),
     };
     Box::new(PlaceholderPane::new(kind.clone(), title, lines))

@@ -7,6 +7,8 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget};
+use robotou_core::i18n::tr;
+use robotou_core::t;
 use robotou_core::{Ctx, Handled, Location, Pane, PaneEvent, PaneKind};
 
 use super::list::{render_rows, ListCursor};
@@ -24,7 +26,7 @@ impl UsagesPane {
     /// An empty list headed `Usages`.
     pub fn new() -> Self {
         UsagesPane {
-            heading: "Usages".into(),
+            heading: t!("Usages"),
             ..UsagesPane::default()
         }
     }
@@ -53,7 +55,7 @@ impl Pane for UsagesPane {
 
     fn render(&mut self, area: Rect, screen: &mut Buffer, _focused: bool) {
         if self.items.is_empty() {
-            Paragraph::new("Nothing here.").render(area, screen);
+            Paragraph::new(tr("Nothing here.")).render(area, screen);
             return;
         }
         let selected = self.cursor.selected;
