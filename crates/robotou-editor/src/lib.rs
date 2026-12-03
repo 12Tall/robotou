@@ -968,7 +968,8 @@ impl Pane for EditorPane {
             | PaneEvent::AgentSendExpanded { .. }
             | PaneEvent::AgentToolResult { .. }
             | PaneEvent::AgentPreview { .. }
-            | PaneEvent::Debug(_) => {}
+            | PaneEvent::Debug(_)
+            | PaneEvent::Sessions(_) => {}
             PaneEvent::DebugMarks(marks) => self.debug_marks = Arc::clone(marks),
         }
     }

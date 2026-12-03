@@ -7,6 +7,8 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
+use robotou_core::tmux::{parse_list, TmuxSession, LIST_FORMAT};
+
 /// The socket name of robotou's tmux server.
 pub const SOCKET: &str = "robotou";
 
@@ -27,13 +29,18 @@ pub fn available() -> bool {
 /// A tmux session name for the `n`th kept shell of the workspace at `root`: workspaces get
 /// names of their own, so two of them never share a shell.
 pub fn session_name(root: &Path, n: usize) -> String {
+    format!("{}{n}", workspace_prefix(root))
+}
+
+/// What the names of the workspace at `root`'s kept shells start with: `robotou-<hash>-`.
+pub fn workspace_prefix(root: &Path) -> String {
     // FNV-1a: stable across builds, unlike the standard hasher, so names stay meaningful.
     let mut hash: u32 = 0x811c_9dc5;
     for byte in root.to_string_lossy().bytes() {
         hash ^= u32::from(byte);
         hash = hash.wrapping_mul(0x0100_0193);
     }
-    format!("robotou-{hash:08x}-{n}")
+    format!("robotou-{hash:08x}-")
 }
 
 /// The arguments of `tmux` that attach to the session `name`, made first (running `shell` in
@@ -70,7 +77,7 @@ pub fn attach_args(name: &str, cwd: &Path, shell: &str) -> Vec<String> {
 /// Whether the session `name` is shown in a terminal now: another robotou in the same folder
 /// has it, so attaching to it as well would mirror one shell in both.
 pub fn attached(name: &str) -> bool {
-    session(name).is_some_and(|s| s.attached > 0)
+    session(name).is_some_and(|s| s.clients > 0)
 }
 
 /// Ends the session `name` (and what runs in it). Nothing when it is gone already.
@@ -83,28 +90,17 @@ pub fn current_dir(name: &str) -> Option<String> {
     session(name).map(|s| s.dir).filter(|dir| !dir.is_empty())
 }
 
-/// What tmux says about one session.
-struct Session {
-    attached: u32,
-    dir: String,
+/// The kept sessions running here (every workspace's); none when tmux is not running.
+pub fn list() -> Vec<TmuxSession> {
+    tmux(&["list-sessions", "-F", LIST_FORMAT])
+        .map(|out| parse_list(&out))
+        .unwrap_or_default()
 }
 
 /// The session called exactly `name`, from the list of them: asking tmux for a target instead
 /// answers with another session on some versions when `name` is not there (yet).
-fn session(name: &str) -> Option<Session> {
-    let out = tmux(&[
-        "list-sessions",
-        "-F",
-        "#{session_attached}\t#{session_name}\t#{pane_current_path}",
-    ])?;
-    out.lines().find_map(|line| {
-        let mut parts = line.splitn(3, '\t');
-        let (attached, found, dir) = (parts.next()?, parts.next()?, parts.next()?);
-        (found == name).then(|| Session {
-            attached: attached.parse().unwrap_or(0),
-            dir: dir.to_string(),
-        })
-    })
+fn session(name: &str) -> Option<TmuxSession> {
+    list().into_iter().find(|s| s.name == name)
 }
 
 /// Runs `tmux -L robotou args`; its output when it succeeded.

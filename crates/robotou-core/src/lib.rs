@@ -21,6 +21,7 @@ pub mod pane;
 pub mod session;
 pub mod tabstrip;
 pub mod theme;
+pub mod tmux;
 pub mod workspace;
 pub mod workspace_fs;
 

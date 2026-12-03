@@ -42,6 +42,8 @@ pub enum PaneKind {
     Settings,
     /// The debug session: stack, variables and output.
     Debug,
+    /// The workspace's terminal sessions here and on its host (tmux).
+    Sessions,
     /// Stand-in pane with a label.
     Placeholder(String),
 }
@@ -61,6 +63,7 @@ impl PaneKind {
             PaneKind::Sql => "sql",
             PaneKind::Settings => "settings",
             PaneKind::Debug => "debug",
+            PaneKind::Sessions => "sessions",
             PaneKind::Placeholder(name) => name,
         }
     }
@@ -79,6 +82,7 @@ impl PaneKind {
             PaneKind::Sql => "sql",
             PaneKind::Settings => "settings",
             PaneKind::Debug => "debug",
+            PaneKind::Sessions => "sessions",
             PaneKind::Usages | PaneKind::Placeholder(_) => return None,
         })
     }
@@ -140,6 +144,8 @@ pub enum PaneEvent {
         call_id: String,
         lines: Vec<String>,
     },
+    /// The workspace's terminal sessions, for the Sessions tab.
+    Sessions(Arc<crate::tmux::SessionsView>),
 }
 
 /// One entry of a context menu (the Esc which-key menu).
@@ -526,6 +532,14 @@ pub trait Pane {
     }
     /// Sends Ctrl+C to the terminal session called `name`.
     fn interrupt_session(&mut self, _name: &str) {}
+    /// The terminal's sub-tabs kept in tmux here: `(sub-tab name, tmux session)`.
+    fn kept_sessions(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+    /// What the names of this workspace's kept shells start with; `None` for other panes.
+    fn kept_prefix(&self) -> Option<String> {
+        None
+    }
 }
 
 #[cfg(test)]

@@ -566,3 +566,84 @@ fn two_workspaces_on_one_host_have_terminals_of_their_own() {
     assert_eq!(sessions.lines().count(), 2, "two tmux sessions: {sessions}");
     assert!(left.trim().is_empty(), "quit ends them: {left}");
 }
+
+/// The Sessions tab on a real host: a terminal opened on the host is listed as shown here, and
+/// `x` then `y` ends it there. The folder is `~/robotou-remote-test/sessions-tab`, made and
+/// removed here.
+#[test]
+#[ignore = "needs ROBOTOU_TEST_SSH_HOST and a real host with tmux"]
+fn the_sessions_tab_shows_and_ends_a_terminal_on_the_host() {
+    let host =
+        std::env::var("ROBOTOU_TEST_SSH_HOST").expect("set ROBOTOU_TEST_SSH_HOST to run this test");
+    let home_on_host = on_host(&host, "printf %s \"$HOME\"");
+    let base = format!("{home_on_host}/robotou-remote-test");
+    let root = format!("{base}/sessions-tab");
+    on_host(
+        &host,
+        &format!("rm -rf '{root}' && mkdir -p '{root}' && touch '{root}/tab.txt'"),
+    );
+    let project = scratch_dir("ssh-sessions-tab-project");
+    let home = scratch_dir("ssh-sessions-tab-home");
+    fs::write(project.join("local.txt"), "").unwrap();
+    fs::create_dir_all(home.join("config")).unwrap();
+    fs::write(
+        home.join("config").join("config.toml"),
+        format!(
+            "[[remote.hosts]]\nid = \"sesstab\"\ndestination = \"{host}\"\nroot = \"{base}\"\n"
+        ),
+    )
+    .unwrap();
+    let command = |app: &mut App, line: &str| {
+        app.send(b"\x1b");
+        app.send(line.as_bytes());
+        app.send(b"\r");
+    };
+    let ours = || {
+        on_host(
+            &host,
+            "tmux list-sessions -F '#{session_name}' 2>/dev/null | grep '^robotou-sesstab' || true",
+        )
+    };
+    let name = format!("pty-ssh-sessions-tab-{}", std::process::id());
+    let mut app = App::start(&project, &home, &name, true);
+    app.wait_for("local.txt");
+    command(&mut app, &format!("remote open sesstab {root}"));
+    app.wait_for("tab.txt");
+    command(&mut app, "remote terminal");
+    let start = std::time::Instant::now();
+    while ours().trim().is_empty() {
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(20),
+            "the terminal never started on the host:\n{}",
+            app.contents()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+    let session = ours().trim().to_string();
+    app.send(b"\x1b[24;3~");
+    command(&mut app, "sessions");
+    app.wait_for("● here");
+    let listed = app.contents();
+    app.send(b"x");
+    app.wait_for("y ends it");
+    let asked = app.contents();
+    app.send(b"y");
+    let start = std::time::Instant::now();
+    while !ours().trim().is_empty() && start.elapsed() < std::time::Duration::from_secs(20) {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+    let left = ours();
+    app.send(b"\x1bq");
+    let succeeded = app.wait_exit();
+    let screen = app.contents();
+    drop(app);
+    on_host(&host, &format!("rm -rf '{root}'"));
+    let _ = fs::remove_dir_all(&project);
+    let _ = fs::remove_dir_all(&home);
+    assert!(listed.contains("● here"), "listed as shown here:\n{listed}");
+    // The tab is narrow here: the question names the session on a line of its own.
+    let cut = &session[..session.len().min(30)];
+    assert!(asked.contains(cut), "{session} asked about:\n{asked}");
+    assert!(left.trim().is_empty(), "x, y ends it on the host: {left}");
+    assert!(succeeded, "robotou exited with an error:\n{screen}");
+}

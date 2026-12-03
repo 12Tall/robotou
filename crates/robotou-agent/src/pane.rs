@@ -988,7 +988,8 @@ impl Pane for AgentPane {
             | PaneEvent::Lsp(_)
             | PaneEvent::Locations { .. }
             | PaneEvent::DebugMarks(_)
-            | PaneEvent::Debug(_) => {}
+            | PaneEvent::Debug(_)
+            | PaneEvent::Sessions(_) => {}
         }
     }
 

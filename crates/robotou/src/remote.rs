@@ -252,8 +252,35 @@ pub(crate) fn host_tmux_name(key: &str, root: &str, extra: Option<&str>) -> Stri
     name.replace(['.', ':'], "_")
 }
 
+/// Whether `name` is one of the workspace's terminals on the host (`key`, `root`): the first or
+/// another one (see [`host_tmux_name`]). Its extra part, `""` for the first.
+pub(crate) fn host_tmux_extra<'a>(key: &str, root: &str, name: &'a str) -> Option<&'a str> {
+    let base = host_tmux_name(key, root, None);
+    let rest = name.strip_prefix(&base)?;
+    match rest {
+        "" => Some(""),
+        _ => rest.strip_prefix('-'),
+    }
+}
+
+/// Whether `name` is a terminal of `key`'s host under the names robotou gave before each folder
+/// had its own (`robotou-<key>`, `robotou-<key>-<extra>`): one for no folder, which nothing
+/// reattaches now. Another folder's session (`…-<folder>-<8 hex>`) is not one.
+pub(crate) fn old_host_tmux_name(key: &str, name: &str) -> bool {
+    let base = format!("robotou-{}", safe_name(key)).replace(['.', ':'], "_");
+    let Some(rest) = name.strip_prefix(&base) else {
+        return false;
+    };
+    let hex8 = |part: &str| part.len() == 8 && part.bytes().all(|b| b.is_ascii_hexdigit());
+    match rest.strip_prefix('-') {
+        _ if rest.is_empty() => true,
+        Some(extra) => !extra.split('-').any(hex8),
+        None => false,
+    }
+}
+
 /// The extra part of a terminal sub-tab's name (`dev (remote) 2` → `2`; empty for the first).
-fn terminal_extra(key: &str, name: &str) -> Option<String> {
+pub(crate) fn terminal_extra(key: &str, name: &str) -> Option<String> {
     let rest = name.strip_prefix(&format!("{key} (remote)"))?;
     Some(rest.trim().to_string())
 }
@@ -664,7 +691,7 @@ impl App {
     }
 
     /// Whether the terminal panel has a session called `name`.
-    fn terminal_has(&self, name: &str) -> bool {
+    pub(crate) fn terminal_has(&self, name: &str) -> bool {
         self.panes
             .get(&self.docks.terminal)
             .is_some_and(|pane| pane.recent_output_in(name, 0).is_some())
@@ -681,7 +708,7 @@ impl App {
 
     /// Opens a terminal on the host (see [`terminal_command`] for `extra`), or switches to it
     /// when it is open; with `focus`, shows and focuses the terminal panel.
-    fn open_remote_terminal_named(
+    pub(crate) fn open_remote_terminal_named(
         &mut self,
         extra: Option<&str>,
         focus: bool,

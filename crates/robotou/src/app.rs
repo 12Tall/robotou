@@ -202,6 +202,8 @@ pub struct App {
     pub lsp: LspManager,
     /// The debug session and the breakpoints.
     pub debug: crate::debug::DebugState,
+    /// The Sessions tab's listing.
+    pub sessions: crate::term_sessions::SessionsState,
     /// Diagnostics of every file, as the servers last published them.
     pub problems: BTreeMap<PathBuf, Vec<Diagnostic>>,
     /// Places to go back to with Ctrl+Alt+Left, most recent last.
@@ -295,6 +297,7 @@ impl App {
             show_pages: true,
             remote: crate::remote::RemoteState::new(),
             debug: crate::debug::DebugState::new(),
+            sessions: crate::term_sessions::SessionsState::default(),
         }
     }
 
@@ -627,6 +630,7 @@ impl App {
         dirty |= self.poll_changes();
         dirty |= self.poll_lsp();
         dirty |= self.poll_debug();
+        dirty |= self.poll_sessions();
         dirty |= self.poll_agent_jobs();
         if self
             .status
@@ -1203,6 +1207,7 @@ impl App {
     pub fn execute(&mut self, id: &str, args: Vec<String>) -> anyhow::Result<()> {
         let in_place = id.starts_with("settings.")
             || id.starts_with("debug.")
+            || id.starts_with("sessions.")
             || (id.starts_with("editor.") && id != "editor.open")
             || matches!(
                 id,
@@ -1431,6 +1436,7 @@ impl App {
             "lsp.status" => self.lsp_command(&args)?,
             "problems.open" => self.open_problems(),
             id if id.starts_with("debug.") => self.debug_command(id, &args),
+            id if id.starts_with("sessions.") => self.sessions_command(id, &args)?,
             "nav.back" => self.nav_back(),
             "nav.forward" => self.nav_forward(),
             other => {
@@ -1820,6 +1826,11 @@ fn build_registry() -> CommandRegistry {
             "Remote: ports on the host — forward one here, or stop a forward",
         )
         .slash("ports"),
+        CommandSpec::new(
+            "sessions.open",
+            "Sessions: the workspace's terminal sessions here and on the host",
+        )
+        .slash("sessions"),
         CommandSpec::new("app.quit", "Quit, ending its terminals").slash("quit"),
         CommandSpec::new(
             "app.detach",

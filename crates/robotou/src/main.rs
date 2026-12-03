@@ -21,6 +21,7 @@ mod remote;
 mod remote_dirs;
 mod remote_files;
 mod run;
+mod term_sessions;
 mod term_setup;
 mod ui;
 mod update;
