@@ -252,6 +252,31 @@ command = ["rust-analyzer"]
 enabled = false
 ```
 
+### Language
+
+robotou's own text can be shown in English, Simplified Chinese (简体中文) or Japanese (日本語):
+
+```toml
+[ui]
+language = "auto"   # auto (default): the system's; or "en", "zh-CN", "ja"
+```
+
+`auto` takes the language from `LC_ALL`, `LC_MESSAGES` or `LANG` (the first that is set), else
+from the system's own setting (Windows, macOS). Any other language falls back to English. The
+setting is read at startup, so it takes effect after you restart robotou.
+
+The following are translated:
+- the status bar's mode name
+- the key hints
+- the command drawer: categories, command titles and what Enter does
+- the menus
+- the welcome page
+- the Settings page and the provider wizard
+
+Messages and the inside of panes (SQL results, git, agent, debug) are still English for now.
+What you type stays the same in every language: command words (`sql connect`, `split`), tab
+names and file names are never translated.
+
 ## Remote hosts (in progress)
 
 Remote workspaces are being built (M7). You can connect to a host, browse a project on it, and

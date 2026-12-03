@@ -20,9 +20,9 @@ Keys
   PgUp/Dn scroll this page
 
 Examples
+  # config.toml: the language of robotou's text
+  [ui]
+  language = "auto"          # auto (the system's), en, zh-CN, ja
+
   # config.toml: a local Ollama model (install the model separately)
-  [agent]
-  provider = "ollama"        # default: claude
-  effort = "medium"          # low, medium, high, xhigh, max
-  [providers.ollama]
 c or k opens a file to edit; p sets up an agent provider.

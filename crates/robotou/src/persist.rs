@@ -72,6 +72,17 @@ pub fn start(session_name: &str, fresh: bool) -> App {
             remote_notice = Some(format!("remote hosts ignored: {err}"));
         }
     }
+    let language_notice = match robotou_core::i18n::setting_from_toml(&config_text) {
+        Ok(setting) => {
+            let lang = robotou_core::i18n::resolve(setting.as_deref()).unwrap_or_default();
+            robotou_core::i18n::set(lang);
+            None
+        }
+        Err(err) => {
+            robotou_core::i18n::set(robotou_core::i18n::system());
+            Some(err)
+        }
+    };
     let files_notice = match files_icons(&config_text) {
         Ok(icons) => {
             robotou_files::icons::set_shown(icons.unwrap_or(true));
@@ -103,6 +114,7 @@ pub fn start(session_name: &str, fresh: bool) -> App {
     if let Some(message) = notice
         .or(lsp_notice)
         .or(remote_notice)
+        .or(language_notice)
         .or(files_notice)
         .or(terminal_notice)
         .or(update_notice)

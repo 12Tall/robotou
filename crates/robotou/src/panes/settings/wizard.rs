@@ -82,6 +82,8 @@ enum Source {
     NoKey,
 }
 
+use robotou_core::i18n::{pad, tr, trf};
+
 const SOURCES: [(Source, &str); 4] = [
     (
         Source::Paste,
@@ -513,7 +515,7 @@ impl Wizard {
         let dim = Style::default().fg(Color::DarkGray);
         let heading = |t: &str| {
             Line::styled(
-                t.to_string(),
+                tr(t).to_string(),
                 Style::default()
                     .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD),
@@ -522,12 +524,12 @@ impl Wizard {
         let mut lines = vec![heading("Set up an agent provider"), Line::raw("")];
         let ask = |lines: &mut Vec<Line<'static>>, q: &str, input: &Input, note: &str| {
             lines.push(Line::from(vec![
-                Span::styled(format!("{q} "), bold),
+                Span::styled(format!("{} ", tr(q)), bold),
                 Span::raw(input.shown()),
                 Span::styled("▏", dim),
             ]));
             if !note.is_empty() {
-                lines.push(Line::styled(note.to_string(), dim));
+                lines.push(Line::styled(tr(note).to_string(), dim));
             }
         };
         let choice = |lines: &mut Vec<Line<'static>>, on: bool, text: String| {
@@ -543,7 +545,7 @@ impl Wizard {
         };
         match self.step {
             Step::Provider => {
-                lines.push(Line::styled("Which provider?", bold));
+                lines.push(Line::styled(tr("Which provider?"), bold));
                 for (i, p) in self.providers.iter().enumerate() {
                     choice(
                         &mut lines,
@@ -554,7 +556,10 @@ impl Wizard {
                 choice(
                     &mut lines,
                     self.cursor == self.providers.len(),
-                    "custom      another OpenAI-compatible server (LM Studio, vLLM, …)".into(),
+                    format!(
+                        "custom      {}",
+                        tr("another OpenAI-compatible server (LM Studio, vLLM, …)")
+                    ),
                 );
             }
             Step::Name => ask(
@@ -572,20 +577,29 @@ impl Wizard {
             Step::Model => ask(&mut lines, "Model:", &self.model, "Enter keeps the default"),
             Step::Source => {
                 lines.push(Line::styled(
-                    format!("Where does {}'s key come from?", self.name()),
+                    trf(
+                        "Where does {name}'s key come from?",
+                        &[("name", &self.name())],
+                    ),
                     bold,
                 ));
                 for (i, (_, text)) in self.sources().iter().enumerate() {
-                    choice(&mut lines, i == self.source, text.to_string());
+                    choice(&mut lines, i == self.source, tr(text).to_string());
                 }
             }
             Step::Key => ask(
                 &mut lines,
                 "Paste the key:",
                 &self.key,
-                &format!(
-                    "saved to {} (readable by you only); config.toml names the file",
-                    keys_dir.join(format!("{}.key", self.name())).display()
+                &trf(
+                    "saved to {path} (readable by you only); config.toml names the file",
+                    &[(
+                        "path",
+                        &keys_dir
+                            .join(format!("{}.key", self.name()))
+                            .display()
+                            .to_string(),
+                    )],
                 ),
             ),
             Step::Env => ask(
@@ -603,16 +617,22 @@ impl Wizard {
             Step::Review => {
                 let name = self.name();
                 let key = match self.source() {
-                    Source::Paste => format!(
-                        "key file {}",
-                        keys_dir.join(format!("{name}.key")).display()
+                    Source::Paste => trf(
+                        "key file {path}",
+                        &[(
+                            "path",
+                            &keys_dir.join(format!("{name}.key")).display().to_string(),
+                        )],
                     ),
                     Source::Env => format!("${}", self.env.text.trim()),
                     Source::Command => format!("`{}`", self.command.text.trim()),
-                    Source::NoKey => "none".into(),
+                    Source::NoKey => tr("none").into(),
                 };
                 let row = |k: &str, v: String| {
-                    Line::from(vec![Span::styled(format!("  {k:<10}"), dim), Span::raw(v)])
+                    Line::from(vec![
+                        Span::styled(format!("  {}", pad(tr(k), 10)), dim),
+                        Span::raw(v),
+                    ])
                 };
                 lines.push(row("provider", name.clone()));
                 if self.custom {
@@ -623,22 +643,34 @@ impl Wizard {
                 lines.push(row(
                     "default",
                     if self.make_default {
-                        format!("yes: new chats use {name}")
+                        trf("yes: new chats use {name}", &[("name", &name)])
                     } else {
-                        "no".into()
+                        tr("no").into()
                     },
                 ));
                 if let Some(var) = self.shadowing() {
                     lines.push(Line::styled(
-                        format!("  note: ${var} is set here and is used before this key"),
+                        format!(
+                            "  {}",
+                            trf(
+                                "note: ${var} is set here and is used before this key",
+                                &[("var", &var)]
+                            )
+                        ),
                         Style::default().fg(Color::Yellow),
                     ));
                 }
                 lines.push(Line::raw(""));
                 match (&self.testing, &self.tested) {
-                    (Some(_), _) => lines.push(Line::styled("testing…", dim)),
+                    (Some(_), _) => lines.push(Line::styled(tr("testing…"), dim)),
                     (None, Some(Ok((reply, model)))) => lines.push(Line::styled(
-                        format!("✓ {model} answered: {}", short(reply)),
+                        format!(
+                            "✓ {}",
+                            trf(
+                                "{model} answered: {reply}",
+                                &[("model", model), ("reply", &short(reply))]
+                            )
+                        ),
                         Style::default().fg(Color::Green),
                     )),
                     (None, Some(Err(e))) => lines.push(Line::styled(
@@ -648,7 +680,7 @@ impl Wizard {
                     (None, None) => {}
                 }
                 lines.push(Line::styled(
-                    "t test (one short request)   d default yes/no   Enter save   Esc back",
+                    tr("t test (one short request)   d default yes/no   Enter save   Esc back"),
                     bold,
                 ));
             }
@@ -662,7 +694,7 @@ impl Wizard {
         if self.step != Step::Review {
             lines.push(Line::raw(""));
             lines.push(Line::styled(
-                "Enter next · Esc back (on the first step: leave)",
+                tr("Enter next · Esc back (on the first step: leave)"),
                 dim,
             ));
         }

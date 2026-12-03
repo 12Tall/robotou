@@ -6,6 +6,7 @@ use nucleo_matcher::{Config, Matcher, Utf32Str};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use robotou_core::cmdline::parse_cmdline;
 use robotou_core::command::Resolved;
+use robotou_core::i18n::tr;
 use robotou_core::{CommandSpec, MenuItem};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
@@ -589,14 +590,14 @@ impl App {
                     line: name.clone(),
                     label: name.clone(),
                     detail: match &spec.args {
-                        Some(args) => format!("{args}  {}", spec.title),
-                        None => spec.title.clone(),
+                        Some(args) => format!("{args}  {}", tr(&spec.title)),
+                        None => tr(&spec.title).to_string(),
                     },
                     id: spec.id.0.clone(),
                 },
                 None => Suggestion {
                     line: String::new(),
-                    label: spec.title.clone(),
+                    label: tr(&spec.title).to_string(),
                     detail: self.keymap.chord_for(&spec.id.0).unwrap_or_default(),
                     id: spec.id.0.clone(),
                 },
@@ -650,8 +651,8 @@ impl App {
         }
         let scope = self.focused_kind().scope();
         let detail = |spec: &CommandSpec| match &spec.args {
-            Some(args) => format!("{args}  {}", spec.title),
-            None => spec.title.clone(),
+            Some(args) => format!("{args}  {}", tr(&spec.title)),
+            None => tr(&spec.title).to_string(),
         };
         let names = self.completion_candidates(&text);
         // Only what is typed, exactly: past the name, on to its arguments.
@@ -686,8 +687,8 @@ impl App {
         };
         let name = words[..used].join(" ");
         st.signature = Some(match &spec.args {
-            Some(args) => format!("{name} {args}  {}", spec.title),
-            None => format!("{name}  {}", spec.title),
+            Some(args) => format!("{name} {args}  {}", tr(&spec.title)),
+            None => format!("{name}  {}", tr(&spec.title)),
         });
         let id = spec.id.0.clone();
         // The argument being typed, and the line before it.

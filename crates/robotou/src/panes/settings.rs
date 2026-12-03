@@ -19,7 +19,13 @@ use std::path::PathBuf;
 use storage::{Document, FileKind};
 
 /// The examples at the foot of the overview.
-const EXAMPLES: &str = "# config.toml: a local Ollama model (install the model separately)
+use robotou_core::i18n::{pad, tr};
+
+const EXAMPLES: &str = "# config.toml: the language of robotou's text
+[ui]
+language = \"auto\"          # auto (the system's), en, zh-CN, ja
+
+# config.toml: a local Ollama model (install the model separately)
 [agent]
 provider = \"ollama\"        # default: claude
 effort = \"medium\"          # low, medium, high, xhigh, max
@@ -95,7 +101,7 @@ impl SettingsPane {
     fn overview(&self) -> Vec<Line<'static>> {
         let heading = |text: &str| {
             Line::from(Span::styled(
-                text.to_string(),
+                tr(text).to_string(),
                 Style::default()
                     .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD),
@@ -105,9 +111,10 @@ impl SettingsPane {
         let dim = Style::default().fg(Color::DarkGray);
         let mut lines = vec![heading("Files")];
         let Some(dir) = &self.dir else {
-            lines.push(Line::from(
-                "  no configuration folder here (HOME is not set)",
-            ));
+            lines.push(Line::from(format!(
+                "  {}",
+                tr("no configuration folder here (HOME is not set)")
+            )));
             return lines;
         };
         for (k, kind, name) in [
@@ -117,11 +124,11 @@ impl SettingsPane {
             let path = dir.join(name);
             let open = self.document.as_ref().is_some_and(|d| d.kind == kind);
             let state = if open {
-                Span::styled(format!("{:<14}", "open"), Style::default().fg(Color::Green))
+                Span::styled(pad(tr("open"), 14), Style::default().fg(Color::Green))
             } else if path.is_file() {
                 Span::raw(format!("{:<14}", ""))
             } else {
-                Span::styled(format!("{:<14}", "not made yet"), dim)
+                Span::styled(pad(tr("not made yet"), 14), dim)
             };
             lines.push(Line::from(vec![
                 Span::raw("  "),
@@ -150,7 +157,7 @@ impl SettingsPane {
             lines.push(Line::from(vec![
                 Span::raw("  "),
                 key(k),
-                Span::raw(format!(" {what}")),
+                Span::raw(format!(" {}", tr(what))),
             ]));
         }
         lines.push(Line::default());
@@ -319,14 +326,14 @@ fn config_summary(path: &std::path::Path) -> Vec<Line<'static>> {
     let dim = Style::default().fg(Color::DarkGray);
     let note = |text: &str| vec![Line::from(Span::styled(format!("  {text}"), dim))];
     let Ok(text) = std::fs::read_to_string(path) else {
-        return note("nothing yet: every setting has its default");
+        return note(tr("nothing yet: every setting has its default"));
     };
     let table = match text.parse::<toml::Table>() {
         Ok(table) => table,
-        Err(_) => return note("not valid TOML: open it (c) to see where"),
+        Err(_) => return note(tr("not valid TOML: open it (c) to see where")),
     };
     if table.is_empty() {
-        return note("nothing set: every setting has its default");
+        return note(tr("nothing set: every setting has its default"));
     }
     let mut lines = Vec::new();
     for (name, value) in &table {
@@ -460,25 +467,28 @@ impl Pane for SettingsPane {
             .fg(Color::Cyan)
             .add_modifier(Modifier::BOLD);
         let dim = Style::default().fg(Color::DarkGray);
-        let mut header = vec![Span::styled("Settings", accent)];
+        let mut header = vec![Span::styled(tr("Settings"), accent)];
         if self.document.is_some() {
-            header.push(Span::raw(format!(" › {name}")));
+            header.push(Span::raw(format!(" › {}", tr(name))));
         }
         if self.dirty() {
             header.push(Span::styled(
-                " ● unsaved",
+                format!(" ● {}", tr("unsaved")),
                 Style::default().fg(Color::Yellow),
             ));
         }
         header.push(if self.restart_required {
             Span::styled(
-                "   RESTART REQUIRED — active settings unchanged",
+                format!("   {}", tr("RESTART REQUIRED — active settings unchanged")),
                 Style::default()
                     .fg(Color::Yellow)
                     .add_modifier(Modifier::BOLD),
             )
         } else {
-            Span::styled("   changes apply after restarting robotou", dim)
+            Span::styled(
+                format!("   {}", tr("changes apply after restarting robotou")),
+                dim,
+            )
         });
         Paragraph::new(Line::from(header)).render(
             Rect::new(area.x, area.y, area.width, area.height.min(1)),
@@ -508,12 +518,15 @@ impl Pane for SettingsPane {
                 .wrap(Wrap { trim: false })
                 .render(body, buf);
         } else if let Some(error) = &self.error {
-            Paragraph::new(format!("Operation failed — Esc: return\n\n{error}"))
-                .wrap(Wrap { trim: false })
-                .scroll((self.info_scroll, 0))
-                .render(body, buf);
+            Paragraph::new(format!(
+                "{}\n\n{error}",
+                tr("Operation failed — Esc: return")
+            ))
+            .wrap(Wrap { trim: false })
+            .scroll((self.info_scroll, 0))
+            .render(body, buf);
         } else if self.pending.is_some() {
-            Paragraph::new("Unsaved settings draft\n\ns: validate and save\nd: discard draft changes\nEsc: cancel\n\nFor workspace navigation/quit, repeat the command after resolving this prompt.").wrap(Wrap{trim:false}).render(body,buf);
+            Paragraph::new(tr("Unsaved settings draft\n\ns: validate and save\nd: discard draft changes\nEsc: cancel\n\nFor workspace navigation/quit, repeat the command after resolving this prompt.")).wrap(Wrap{trim:false}).render(body,buf);
         } else if self.help || self.document.is_none() {
             Paragraph::new(self.overview())
                 .scroll((self.info_scroll, 0))
@@ -522,7 +535,7 @@ impl Pane for SettingsPane {
             self.editor.render(body, buf, focused);
         }
         if area.height > 2 {
-            Paragraph::new(Span::styled(self.message.as_str(), dim))
+            Paragraph::new(Span::styled(tr(self.message.as_str()), dim))
                 .render(Rect::new(area.x, area.bottom() - 1, area.width, 1), buf);
         }
     }

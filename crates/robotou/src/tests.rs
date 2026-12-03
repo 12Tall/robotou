@@ -102,7 +102,7 @@ fn wait_for_goto_files(app: &mut App) {
 }
 
 /// Renders the app into a 100x30 test buffer and returns its text.
-fn screen(app: &mut App) -> String {
+pub(crate) fn screen(app: &mut App) -> String {
     let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("test backend");
     terminal.draw(|frame| ui::render(frame, app)).expect("draw");
     format!("{}", terminal.backend())
