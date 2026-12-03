@@ -2640,10 +2640,22 @@ fn detach_leaves_the_hosts_terminals_running_and_remembers_them() {
 
 #[test]
 fn host_tmux_names_are_as_tmux_stores_them() {
-    assert_eq!(
-        crate::remote::host_tmux_name("me@10.0.0.2", Some("v1.2")),
-        "robotou-me_10_0_0_2-v1_2"
-    );
+    let name = crate::remote::host_tmux_name("me@10.0.0.2", "/srv/my.app", Some("v1.2"));
+    assert!(name.starts_with("robotou-me_10_0_0_2-my_app-"), "{name}");
+    assert!(name.ends_with("-v1_2"), "{name}");
+    assert!(!name.contains(['.', ':']), "{name}");
+}
+
+#[test]
+fn two_workspaces_on_one_host_never_share_a_terminal() {
+    use crate::remote::host_tmux_name;
+    let a = host_tmux_name("dev", "/home/deb/a", None);
+    assert_eq!(a, host_tmux_name("dev", "/home/deb/a", None), "found again");
+    assert_ne!(a, host_tmux_name("dev", "/home/deb/b", None));
+    assert_ne!(a, host_tmux_name("dev", "/srv/a", None), "same folder name");
+    assert_ne!(a, host_tmux_name("dev", "/home/deb/a", Some("2")));
+    assert_ne!(a, host_tmux_name("prod", "/home/deb/a", None));
+    assert!(host_tmux_name("dev", "/", None).starts_with("robotou-dev-root-"));
 }
 
 #[test]
@@ -2653,9 +2665,13 @@ fn quit_ends_the_hosts_terminals() {
     assert!(app.quit && !app.detached);
     let kills = kills(&ssh);
     assert_eq!(kills.len(), 1, "{kills:?}");
+    let (first, second) = (
+        crate::remote::host_tmux_name("dev", "/home/deb/p", None),
+        crate::remote::host_tmux_name("dev", "/home/deb/p", Some("2")),
+    );
     assert_eq!(
         kills[0],
-        "tmux kill-session -t =robotou-dev; tmux kill-session -t =robotou-dev-2"
+        format!("tmux kill-session -t ={first}; tmux kill-session -t ={second}")
     );
     let reopen = app
         .capture()

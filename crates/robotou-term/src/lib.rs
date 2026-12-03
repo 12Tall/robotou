@@ -233,7 +233,10 @@ impl TerminalPane {
         let session = if self.detached {
             TermSession::detached(&name, &cwd, self.size)
         } else if self.keep && kept::available() {
-            let tmux_name = kept.unwrap_or_else(|| self.fresh_kept_name());
+            // A kept shell that another robotou shows now is left to it: this one gets its own.
+            let tmux_name = kept
+                .filter(|name| !kept::attached(name))
+                .unwrap_or_else(|| self.fresh_kept_name());
             let args = kept::attach_args(&tmux_name, &cwd, &default_shell());
             let mut session = TermSession::spawn_argv(&name, &cwd, self.size, "tmux", &args)
                 .map_err(|err| format!("cannot start a shell in tmux: {err:#}"))?;
@@ -368,7 +371,8 @@ impl TerminalPane {
         changed
     }
 
-    /// The first kept tmux session name of this workspace that no sub-tab uses.
+    /// The first kept tmux session name of this workspace that no sub-tab uses and no other
+    /// robotou shows.
     fn fresh_kept_name(&self) -> String {
         let used: Vec<&str> = self
             .sessions
@@ -378,7 +382,7 @@ impl TerminalPane {
             .collect();
         (1..)
             .map(|n| kept::session_name(&self.root, n))
-            .find(|name| !used.contains(&name.as_str()))
+            .find(|name| !used.contains(&name.as_str()) && !kept::attached(name))
             .unwrap_or_default()
     }
 

@@ -67,6 +67,21 @@ pub fn attach_args(name: &str, cwd: &Path, shell: &str) -> Vec<String> {
     .collect()
 }
 
+/// Whether the session `name` is shown in a terminal now: another robotou in the same folder
+/// has it, so attaching to it as well would mirror one shell in both. (`display-message` needs
+/// `=name:`, the session's current pane: with a bare `=name` it prints nothing.)
+pub fn attached(name: &str) -> bool {
+    tmux(&[
+        "display-message",
+        "-p",
+        "-t",
+        &format!("={name}:"),
+        "#{session_attached}",
+    ])
+    .and_then(|out| out.trim().parse::<u32>().ok())
+    .is_some_and(|clients| clients > 0)
+}
+
 /// Ends the session `name` (and what runs in it). Nothing when it is gone already.
 pub fn end(name: &str) {
     let _ = tmux(&["kill-session", "-t", &format!("={name}")]);
@@ -78,7 +93,7 @@ pub fn current_dir(name: &str) -> Option<String> {
         "display-message",
         "-p",
         "-t",
-        &format!("={name}"),
+        &format!("={name}:"),
         "#{pane_current_path}",
     ])?;
     let dir = out.trim();
