@@ -19,7 +19,7 @@ use serde_json::Value;
 
 use crate::agent_tools::AgentJob;
 use crate::lsp::Place;
-use crate::modes::{CmdLineState, GotoState, Mode, PaletteState};
+use crate::modes::{CmdLineState, GotoState, Mode};
 use crate::mouse::Drag;
 use crate::panes::make_pane;
 use crate::ui;
@@ -192,6 +192,8 @@ pub struct App {
     pub hitmap: HitMap,
     /// The clickable hints of the hint line, as last drawn.
     pub hint_targets: Vec<(Rect, crate::hintbar::HintAction)>,
+    /// Where the command drawer's categories and rows were drawn, for clicks.
+    pub drawer_targets: Vec<(Rect, crate::drawer::Target)>,
     /// A divider is being dragged.
     pub drag: Option<Drag>,
     /// The pane that received the last left press, which keeps getting its drags.
@@ -282,6 +284,7 @@ impl App {
             cmdline_remote_dirs: None,
             hitmap: HitMap::new(),
             hint_targets: Vec::new(),
+            drawer_targets: Vec::new(),
             drag: None,
             press_target: None,
             last_click: None,
@@ -667,7 +670,6 @@ impl App {
             Mode::Normal => self.handle_normal_key(key),
             Mode::Menu => self.handle_menu_key(key),
             Mode::CmdLine(_) => self.handle_cmdline_key(key),
-            Mode::Palette(_) => self.handle_palette_key(key),
             Mode::GotoFile(_) => self.handle_goto_key(key),
             Mode::HostPicker(_) => self.handle_host_picker_key(key),
             Mode::Ports(_) => self.handle_ports_key(key),
@@ -733,6 +735,13 @@ impl App {
         self.process_requests(ctx.take_requests());
     }
 
+    /// Opens the command line with its drawer: every command, by category.
+    pub(crate) fn open_cmdline(&mut self) {
+        let mut state = CmdLineState::default();
+        self.suggest(&mut state);
+        self.mode = Mode::CmdLine(state);
+    }
+
     pub fn handle_normal_key(&mut self, key: KeyEvent) {
         if key.code == KeyCode::Esc {
             // Esc opens the command line, unless the pane has something to close or cancel
@@ -740,7 +749,7 @@ impl App {
             if self.focused_wants_esc() {
                 self.dispatch_to_pane(key);
             } else {
-                self.mode = Mode::CmdLine(CmdLineState::default());
+                self.open_cmdline();
             }
             return;
         }
@@ -1315,8 +1324,7 @@ impl App {
             id if id.starts_with("sql.") => self.run_sql_command(id, args)?,
             id if id.starts_with("settings.") => self.run_settings_command(id, args)?,
             "goto.file" => self.open_goto(),
-            "palette.open" => self.mode = Mode::Palette(PaletteState::default()),
-            "cmdline.open" => self.mode = Mode::CmdLine(CmdLineState::default()),
+            "palette.open" | "cmdline.open" => self.open_cmdline(),
             "menu.open" => self.mode = Mode::Menu,
             "context.open" => self.open_context_menu_by_key(),
             "session.save" => {
@@ -1786,7 +1794,7 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("editor.find_prev", "Find previous"),
         CommandSpec::new("editor.goto_line", "Go to line").slash("editor go"),
         CommandSpec::new("files.refresh", "Refresh file tree"),
-        CommandSpec::new("palette.open", "Command palette"),
+        CommandSpec::new("palette.open", "All actions: the command drawer"),
         CommandSpec::new("cmdline.open", "Command line"),
         CommandSpec::new("menu.open", "Menu"),
         CommandSpec::new("context.open", "Right-click menu of the focused pane"),

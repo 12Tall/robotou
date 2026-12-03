@@ -4,7 +4,9 @@
 
 use std::time::{Duration, Instant};
 
-use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::layout::Rect;
 use robotou_core::hitmap::contains;
 use robotou_core::layout::{MAX_RATIO, MIN_RATIO};
@@ -319,17 +321,41 @@ impl App {
         true
     }
 
-    /// A click while the menu, command line, palette or go-to-file popup is open closes it.
-    /// A click on a palette or go-to-file row also runs or opens that row.
+    /// A click while the menu, command line or go-to-file popup is open closes it. A click on
+    /// a go-to-file row opens it; one in the command drawer picks a category or a command.
     fn click_in_overlay(&mut self, ev: MouseEvent) {
         let area = ui::popup_area(self.screen);
         match std::mem::take(&mut self.mode) {
-            Mode::Palette(state) => {
-                let items = self.palette_items(&state.query);
-                let row = ui::popup_row_at(area, state.selected, items.len(), ev.column, ev.row);
-                if let Some(spec) = row.and_then(|i| items.get(i)) {
-                    let id = spec.id.0.clone();
-                    self.run_command(&id, Vec::new());
+            // In the command drawer: a category shows it; a row is picked (as Enter does), and
+            // a click on the picked row runs it. Elsewhere, the command line closes.
+            Mode::CmdLine(mut state) => {
+                let hit = self
+                    .drawer_targets
+                    .iter()
+                    .find(|(rect, _)| contains(*rect, ev.column, ev.row))
+                    .map(|(_, target)| *target);
+                match hit {
+                    Some(crate::drawer::Target::Category(i)) => {
+                        state.category = i;
+                        self.suggest(&mut state);
+                        self.mode = Mode::CmdLine(state);
+                    }
+                    Some(crate::drawer::Target::Row(i)) => {
+                        let again = state.armed.is_some() && state.selected == i;
+                        state.selected = i;
+                        state.arrowed = true;
+                        self.mode = Mode::CmdLine(state);
+                        if again {
+                            self.handle_cmdline_key(KeyEvent::new(
+                                KeyCode::Enter,
+                                KeyModifiers::NONE,
+                            ));
+                        } else if let Mode::CmdLine(mut state) = std::mem::take(&mut self.mode) {
+                            self.pick(&mut state, i);
+                            self.mode = Mode::CmdLine(state);
+                        }
+                    }
+                    None => {}
                 }
             }
             Mode::GotoFile(state) => {

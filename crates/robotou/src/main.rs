@@ -8,6 +8,7 @@ mod changes;
 mod cmdbar;
 mod context_menu;
 mod debug;
+mod drawer;
 mod hintbar;
 mod logging;
 mod lsp;
