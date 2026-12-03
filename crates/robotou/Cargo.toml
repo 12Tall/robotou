@@ -31,6 +31,7 @@ nucleo-matcher.workspace = true
 ratatui.workspace = true
 unicode-width.workspace = true
 serde_json.workspace = true
+url.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 tracing-appender.workspace = true
@@ -40,6 +41,7 @@ tempfile.workspace = true
 ureq.workspace = true
 directories.workspace = true
 sha2.workspace = true
+toml_edit = "0.25.21"
 
 [dev-dependencies]
 insta.workspace = true

@@ -2,8 +2,9 @@
 mod storage;
 #[cfg(test)]
 mod tests;
+pub(crate) mod wizard;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use ratatui::{
     buffer::Buffer,
     crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent},
@@ -60,6 +61,8 @@ pub struct SettingsPane {
     restart_required: bool,
     message: String,
     editor_area: Rect,
+    /// The provider wizard, while it is open.
+    wizard: Option<wizard::Wizard>,
 }
 
 impl SettingsPane {
@@ -76,8 +79,9 @@ impl SettingsPane {
             help: true,
             info_scroll: 0,
             restart_required: false,
-            message: "c or k opens a file to edit.".into(),
+            message: "c or k opens a file to edit; p sets up an agent provider.".into(),
             editor_area: Rect::default(),
+            wizard: None,
         }
     }
     fn text(&self) -> String {
@@ -136,6 +140,7 @@ impl SettingsPane {
         lines.push(Line::default());
         lines.push(heading("Keys"));
         for (k, what) in [
+            ("p", "set up an agent provider: model, key, test"),
             ("c / k", "open config.toml / keymap.toml to edit"),
             ("Ctrl+S", "check the file and save it"),
             ("F1", "this page, or back to the file"),
@@ -235,6 +240,58 @@ impl SettingsPane {
         }
         Ok(())
     }
+    /// Opens the provider wizard on config.toml as it is on disk.
+    fn open_wizard(&mut self) -> Result<()> {
+        if self.dirty() {
+            bail!("save or discard the config draft first (Ctrl+S, or r to reload)");
+        }
+        let dir = self
+            .dir
+            .as_deref()
+            .context("user configuration directory is unavailable")?;
+        let (_, text) = Document::load(dir, FileKind::Config)?;
+        self.wizard = Some(wizard::Wizard::new(&text));
+        self.message = "Provider wizard: Enter next, Esc back.".into();
+        Ok(())
+    }
+
+    /// Saves what the wizard set up: checks the new config.toml first, then writes a pasted
+    /// key to its file, then config.toml (which fails if the file changed meanwhile).
+    fn save_provider(&mut self, plan: wizard::Plan) -> Result<()> {
+        let dir = self
+            .dir
+            .clone()
+            .context("user configuration directory is unavailable")?;
+        let key_file = matches!(plan.key, wizard::KeyPlan::File(_))
+            .then(|| wizard::keys_dir(&dir).join(format!("{}.key", plan.name)));
+        let (mut document, text) = Document::load(&dir, FileKind::Config)?;
+        let updated = wizard::apply(&text, &plan, key_file.as_deref())?;
+        FileKind::Config.validate(&updated)?;
+        if let (wizard::KeyPlan::File(key), Some(path)) = (&plan.key, &key_file) {
+            robotou_agent::credential::write_key_file(path, key)
+                .with_context(|| format!("writing {}", path.display()))?;
+        }
+        document.save(&updated)?;
+        if self
+            .document
+            .as_ref()
+            .is_some_and(|d| d.kind == FileKind::Config)
+        {
+            self.open(FileKind::Config)?;
+        }
+        self.wizard = None;
+        self.help = true;
+        self.restart_required = true;
+        let key = key_file
+            .map(|p| format!(", key in {}", home_short(&p)))
+            .unwrap_or_default();
+        self.message = format!(
+            "Saved {} to config.toml{key}. Restart robotou to use it.",
+            plan.name
+        );
+        Ok(())
+    }
+
     fn report(&mut self, result: Result<()>, ctx: &mut Ctx) {
         if let Err(error) = result {
             self.error = Some(format!("{error:#}"));
@@ -317,6 +374,11 @@ pub fn commands() -> Vec<CommandSpec> {
         ),
         ("settings.close", "Settings: close draft", "settings close"),
         (
+            "settings.providers",
+            "Settings: set up an agent provider (model, key, test)",
+            "settings providers",
+        ),
+        (
             "settings.help",
             "Settings: help and defaults",
             "settings help",
@@ -356,6 +418,7 @@ impl Pane for SettingsPane {
             ("k", "keymap.toml", "settings.keymap"),
             ("b", "save", "settings.save"),
             ("r", "reload", "settings.reload"),
+            ("p", "provider wizard", "settings.providers"),
         ]
         .into_iter()
         .map(|(key, label, command)| MenuItem {
@@ -440,7 +503,11 @@ impl Pane for SettingsPane {
             area.height.saturating_sub(3),
         );
         self.editor_area = Rect::new(0, 2, body.width, body.height);
-        if let Some(error) = &self.error {
+        if let (Some(wizard), Some(dir), None) = (&self.wizard, &self.dir, &self.error) {
+            Paragraph::new(wizard.lines(&wizard::keys_dir(dir)))
+                .wrap(Wrap { trim: false })
+                .render(body, buf);
+        } else if let Some(error) = &self.error {
             Paragraph::new(format!("Operation failed — Esc: return\n\n{error}"))
                 .wrap(Wrap { trim: false })
                 .scroll((self.info_scroll, 0))
@@ -470,6 +537,7 @@ impl Pane for SettingsPane {
             }),
             "settings.reload" => Some(self.request(Pending::Reload)),
             "settings.close" => Some(self.request(Pending::Close)),
+            "settings.providers" => Some(self.open_wizard()),
             "settings.help" => {
                 self.help = !self.help;
                 self.info_scroll = 0;
@@ -479,6 +547,10 @@ impl Pane for SettingsPane {
         };
         if let Some(result) = result {
             self.report(result, ctx);
+            return true;
+        }
+        if let (Some(wizard), "editor.insert_text") = (&mut self.wizard, id) {
+            wizard.paste(args.first().map(String::as_str).unwrap_or_default());
             return true;
         }
         if id.starts_with("editor.") {
@@ -508,7 +580,8 @@ impl Pane for SettingsPane {
         false
     }
     fn wants_esc(&self) -> bool {
-        self.error.is_some()
+        self.wizard.is_some()
+            || self.error.is_some()
             || self.pending.is_some()
             || (self.document.is_some() && (self.help || self.editor.wants_esc()))
     }
@@ -519,6 +592,20 @@ impl Pane for SettingsPane {
                 KeyCode::PageDown => self.info_scroll = self.info_scroll.saturating_add(8),
                 KeyCode::PageUp => self.info_scroll = self.info_scroll.saturating_sub(8),
                 _ => {}
+            }
+            return Handled::Yes;
+        }
+        if let Some(wizard) = &mut self.wizard {
+            match wizard.handle_key(&key) {
+                wizard::Outcome::Stay => {}
+                wizard::Outcome::Cancel => {
+                    self.wizard = None;
+                    self.message = "Provider wizard closed; nothing saved.".into();
+                }
+                wizard::Outcome::Save(plan) => {
+                    let result = self.save_provider(plan);
+                    self.report(result, ctx);
+                }
             }
             return Handled::Yes;
         }
@@ -549,6 +636,7 @@ impl Pane for SettingsPane {
             let result = match key.code {
                 KeyCode::Char('c') => self.request(Pending::Open(FileKind::Config)),
                 KeyCode::Char('k') => self.request(Pending::Open(FileKind::Keymap)),
+                KeyCode::Char('p') => self.open_wizard(),
                 KeyCode::Esc => {
                     self.help = false;
                     Ok(())
@@ -573,6 +661,9 @@ impl Pane for SettingsPane {
             return Handled::Yes;
         }
         self.editor.handle_key(key, ctx)
+    }
+    fn tick(&mut self) -> bool {
+        self.wizard.as_mut().is_some_and(|w| w.poll())
     }
     fn handle_event(&mut self, ev: &PaneEvent, ctx: &mut Ctx) {
         let result = match ev {

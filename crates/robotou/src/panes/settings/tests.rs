@@ -394,3 +394,81 @@ fn app_navigation_mouse_and_quit_cannot_bypass_the_prompt() {
         serde_json::Value::Null
     );
 }
+
+#[test]
+fn the_provider_wizard_saves_a_pasted_key_to_a_private_file_and_names_it_in_config() {
+    let dir = TempDir::new().unwrap();
+    fs::write(
+        dir.path().join("config.toml"),
+        "# my settings\n[agent]\neffort = 'high'\n",
+    )
+    .unwrap();
+    let mut p = SettingsPane::with_dir(Some(dir.path().to_path_buf()));
+    key(&mut p, KeyCode::Char('p'));
+    assert!(screen(&mut p).contains("Which provider?"));
+    key(&mut p, KeyCode::Down); // openai
+    key(&mut p, KeyCode::Enter);
+    key(&mut p, KeyCode::Enter); // model
+    key(&mut p, KeyCode::Enter); // paste the key
+    p.run_command(
+        "editor.insert_text",
+        &["sk-wizard-key\n".into()],
+        &mut Ctx::new(),
+    );
+    key(&mut p, KeyCode::Enter);
+    let review = screen(&mut p);
+    assert!(
+        review.contains("<CONFIG>/keys/openai.key") && !review.contains("sk-wizard"),
+        "{review}"
+    );
+    key(&mut p, KeyCode::Char('d'));
+    key(&mut p, KeyCode::Enter);
+    assert!(p.wizard.is_none(), "{:?}", p.error);
+    assert!(
+        p.message.contains("Saved openai to config.toml"),
+        "{}",
+        p.message
+    );
+
+    let config = fs::read_to_string(dir.path().join("config.toml")).unwrap();
+    assert!(config.starts_with("# my settings\n") && config.contains("effort = 'high'"));
+    assert!(
+        config.contains("provider = \"openai\"") && !config.contains("sk-wizard"),
+        "{config}"
+    );
+    let key_file = dir.path().join("keys/openai.key");
+    assert_eq!(fs::read_to_string(&key_file).unwrap(), "sk-wizard-key\n");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            fs::metadata(&key_file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    let providers = robotou_agent::provider::configured(&config).unwrap();
+    let openai = providers.iter().find(|c| c.name == "openai").unwrap();
+    assert_eq!(openai.api_key_file.as_deref(), Some(key_file.as_path()));
+}
+
+#[test]
+fn the_provider_wizard_waits_for_a_dirty_draft_and_esc_leaves_it() {
+    let dir = TempDir::new().unwrap();
+    let mut p = SettingsPane::with_dir(Some(dir.path().to_path_buf()));
+    key(&mut p, KeyCode::Char('c'));
+    draft(&mut p, "[agent]\n");
+    p.run_command("settings.providers", &[], &mut Ctx::new());
+    assert!(p.wizard.is_none());
+    assert!(p
+        .error
+        .as_deref()
+        .unwrap_or_default()
+        .contains("save or discard"));
+    key(&mut p, KeyCode::Esc);
+    draft(&mut p, "");
+    p.run_command("settings.providers", &[], &mut Ctx::new());
+    assert!(p.wizard.is_some() && p.wants_esc());
+    key(&mut p, KeyCode::Esc);
+    assert!(p.wizard.is_none());
+    assert!(!dir.path().join("keys").exists());
+}

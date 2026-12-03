@@ -43,7 +43,11 @@ pub struct ProviderConfig {
     pub model: String,
     /// Environment variable holding the key. `None` for keyless servers such as Ollama.
     pub api_key_env: Option<String>,
-    /// A command that prints the key, used when the variable is not set (ADR 0002).
+    /// A file holding the key on its first line, used when the variable is not set. On Unix it
+    /// must be readable by its owner only (`chmod 600`), as ssh asks of private keys.
+    pub api_key_file: Option<std::path::PathBuf>,
+    /// A command that prints the key, used when neither the variable nor a file gives one
+    /// (ADR 0002).
     pub api_key_command: Option<Vec<String>>,
     /// Claude only: opt into server-side fallbacks.
     pub fallbacks: bool,
@@ -56,6 +60,8 @@ pub enum ProviderError {
     MissingKey { provider: String, vars: String },
     #[error("the api_key_command of {provider} failed: {message}")]
     KeyCommand { provider: String, message: String },
+    #[error("the api_key_file of {provider}: {message}")]
+    KeyFile { provider: String, message: String },
     #[error("HTTP {status}: {message}")]
     Api { status: u16, message: String },
 }
@@ -84,6 +90,7 @@ pub fn presets() -> Vec<ProviderConfig> {
             base_url: base.to_string(),
             model: model.to_string(),
             api_key_env: key.map(str::to_string),
+            api_key_file: None,
             api_key_command: None,
             fallbacks,
         };
@@ -145,6 +152,8 @@ struct OverrideEntry {
     model: Option<String>,
     /// Empty string means "no key".
     api_key_env: Option<String>,
+    /// Empty string means "no file". `~/` is the home folder.
+    api_key_file: Option<String>,
     /// An empty list means "no command".
     api_key_command: Option<Vec<String>>,
     fallbacks: Option<bool>,
@@ -174,6 +183,7 @@ pub fn configured(config_toml: &str) -> Result<Vec<ProviderConfig>> {
                     base_url,
                     model,
                     api_key_env: None,
+                    api_key_file: None,
                     api_key_command: None,
                     fallbacks: false,
                 });
@@ -191,6 +201,10 @@ pub fn configured(config_toml: &str) -> Result<Vec<ProviderConfig>> {
         }
         if let Some(key) = entry.api_key_env {
             cfg.api_key_env = if key.is_empty() { None } else { Some(key) };
+        }
+        if let Some(file) = entry.api_key_file {
+            let file = file.trim();
+            cfg.api_key_file = (!file.is_empty()).then(|| crate::credential::expand_home(file));
         }
         if let Some(command) = entry.api_key_command {
             if command.iter().any(|word| word.trim().is_empty()) {
@@ -222,14 +236,63 @@ pub fn configured(config_toml: &str) -> Result<Vec<ProviderConfig>> {
     Ok(list)
 }
 
-/// The provider's key command, when one is configured. It is not run here.
+/// Where the provider's key comes from at request time, when that is configured: its key file,
+/// else its key command. Neither is read or run here.
 pub(crate) fn key_command(cfg: &ProviderConfig) -> Option<crate::credential::KeyCommand> {
-    cfg.api_key_command
-        .clone()
-        .map(|argv| crate::credential::KeyCommand {
-            provider: cfg.name.clone(),
-            argv,
+    use crate::credential::{KeyCommand, KeySource};
+    let source = match (&cfg.api_key_file, &cfg.api_key_command) {
+        (Some(file), _) => KeySource::File(file.clone()),
+        (None, Some(argv)) => KeySource::Command(argv.clone()),
+        (None, None) => return None,
+    };
+    Some(KeyCommand {
+        provider: cfg.name.clone(),
+        source,
+    })
+}
+
+/// Builds the provider for a config with `key` instead of the key its config names: how the
+/// provider wizard tries a key before it is saved anywhere.
+pub fn build_with_key(cfg: &ProviderConfig, key: &crate::credential::Secret) -> Box<dyn Provider> {
+    match cfg.kind {
+        ProviderKind::Claude => {
+            let claude = ClaudeProvider::from_lookup(cfg, |var| {
+                (var == "ANTHROPIC_API_KEY").then(|| key.expose().to_string())
+            })
+            .expect("a key was given");
+            Box::new(claude)
+        }
+        ProviderKind::OpenAi => Box::new(OpenAiProvider::new(
+            cfg.name.clone(),
+            cfg.base_url.clone(),
+            Some(key.expose().to_string()),
+        )),
+    }
+}
+
+/// Sends `model` one short request, as a check that the endpoint, model and key work. Returns
+/// the reply's text and the model that answered.
+pub fn check(provider: &dyn Provider, model: &str) -> Result<(String, String)> {
+    let request = crate::ChatRequest {
+        model: model.to_string(),
+        system: "You are being tested. Reply with the single word OK.".into(),
+        messages: vec![crate::Message::user_text("Reply with OK.")],
+        tools: Vec::new(),
+        effort: None,
+        max_tokens: 256,
+    };
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let turn = provider.stream(&request, &cancel, &mut |_| {})?;
+    let text: String = turn
+        .message
+        .blocks
+        .iter()
+        .filter_map(|b| match b {
+            crate::Block::Text(t) => Some(t.as_str()),
+            _ => None,
         })
+        .collect();
+    Ok((text.trim().to_string(), turn.served_by))
 }
 
 /// Builds the provider for a config, reading keys from the environment. A key command is only
@@ -251,7 +314,7 @@ pub fn build(cfg: &ProviderConfig) -> Result<Box<dyn Provider>> {
                     (Some(var), None) => {
                         return Err(ProviderError::MissingKey {
                             provider: cfg.name.clone(),
-                            vars: format!("{var} (or api_key_command)"),
+                            vars: format!("{var} (or api_key_file, or api_key_command)"),
                         }
                         .into())
                     }
@@ -472,7 +535,7 @@ mod tests {
         let err = build(&cfg).err().expect("missing key is an error");
         assert_eq!(
             err.to_string(),
-            "set ROBOTOU_TEST_NO_SUCH_KEY_VAR (or api_key_command) to use the openai provider"
+            "set ROBOTOU_TEST_NO_SUCH_KEY_VAR (or api_key_file, or api_key_command) to use the openai provider"
         );
     }
 
@@ -559,8 +622,26 @@ mod key_command_tests {
         let err = build(&none).err().unwrap().to_string();
         assert_eq!(
             err,
-            "set ROBOTOU_TEST_NO_SUCH_VARIABLE (or api_key_command) to use the openai provider"
+            "set ROBOTOU_TEST_NO_SUCH_VARIABLE (or api_key_file, or api_key_command) to use the openai provider"
         );
+    }
+
+    #[test]
+    fn a_key_file_comes_before_the_command_and_expands_home() {
+        let list = configured(
+            "[providers.openai]\napi_key_file = '~/keys/openai'\napi_key_command = ['pass', 'x']\n",
+        )
+        .unwrap();
+        let openai = list.iter().find(|c| c.name == "openai").unwrap();
+        let file = openai.api_key_file.clone().unwrap();
+        assert!(
+            file.ends_with("keys/openai") && !file.starts_with("~"),
+            "{file:?}"
+        );
+        let command = key_command(openai).unwrap();
+        assert_eq!(command.source, crate::credential::KeySource::File(file));
+        let cleared = configured("[providers.openai]\napi_key_file = ''\n").unwrap();
+        assert!(cleared.iter().all(|c| c.api_key_file.is_none()));
     }
 }
 

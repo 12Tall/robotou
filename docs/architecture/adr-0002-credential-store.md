@@ -67,6 +67,12 @@ Credential sources per provider, tried in this order; the first that gives a key
      runs there; a provider only carries it (`Auth::Command` for Claude, `key_command` for the
      OpenAI-compatible ones) and runs it on the request's worker thread when the key is
      needed.
+2b. **`api_key_file`**, added later (provider wizard): a file whose first line is the key,
+   tried before `api_key_command`. On Unix it is refused unless only its owner can read it
+   (`0600`, as ssh treats private keys). The wizard writes a pasted key to
+   `<config dir>/keys/<provider>.key` (folder `0700`) and names the file in config.toml, which
+   still never holds a key. It is read on the request's thread, cached like a command's key, and
+   read again after a 401/403.
 3. **`api_key_keyring`**, later and optional: a service name read from the OS keyring through
    the `keyring` crate, behind a cargo feature (`keyring`) that release builds for macOS and
    Windows turn on. `/agent key set <provider>` would read the key with masked input and store
