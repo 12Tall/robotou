@@ -15,6 +15,7 @@ mod fields;
 
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ratatui::buffer::Buffer;
@@ -33,7 +34,7 @@ use robotou_mail::message::{self, Message, Summary};
 use robotou_mail::net::{Security, Server};
 use robotou_mail::oauth::{self, OAuthError, Provider, SignIn, Tokens};
 use robotou_mail::{Draft, MailError, Reply, Request, Vault, VaultError, Worker};
-use robotou_otp::Cost;
+use robotou_otp::{Cost, Keyring, Unlocked};
 use unicode_width::UnicodeWidthStr;
 use zeroize::Zeroizing;
 
@@ -312,7 +313,11 @@ enum State {
         again: Option<Field>,
     },
     Locked(Field),
-    Unlocking(Receiver<Result<Vault, VaultError>>),
+    /// Deriving the key; with the passphrase typed, kept for the other vault.
+    Unlocking(
+        Receiver<Result<Vault, VaultError>>,
+        Option<Zeroizing<String>>,
+    ),
     Open(Box<Open>),
     /// No data dir: nowhere to keep a vault.
     NoPlace,
@@ -326,6 +331,11 @@ pub struct MailPane {
     clipboard: Clipboard,
     message: Option<(String, bool)>,
     last_key: Instant,
+    /// The passphrase shared with the 2FA tab, and the generation of it last followed.
+    keyring: Arc<Keyring>,
+    seen: u64,
+    /// The 2FA vault: when it exists, its passphrase is this vault's too.
+    sibling: Option<PathBuf>,
     open_url: fn(&str) -> bool,
     /// The token endpoints of sign-ins (replaced in tests).
     endpoints: fn(Provider) -> oauth::Endpoints,
@@ -371,25 +381,41 @@ fn safe_file_name(name: &str) -> String {
 impl MailPane {
     pub fn new() -> Self {
         Self::with(vault_path(), Cost::MODERATE, Clipboard::new())
+            .sharing(Keyring::shared(), super::otp::vault_path())
     }
 
     pub fn with(path: Option<PathBuf>, cost: Cost, clipboard: Clipboard) -> Self {
-        Self {
-            state: Self::start(path.as_ref()),
+        let mut pane = Self {
+            state: State::NoPlace,
             path,
             cost,
             clipboard,
             message: None,
             last_key: Instant::now(),
+            keyring: Keyring::new(),
+            seen: 0,
+            sibling: None,
             open_url: open_in_system_browser,
             endpoints: Provider::endpoints,
-        }
+        };
+        pane.state = pane.start();
+        pane
     }
 
-    fn start(path: Option<&PathBuf>) -> State {
-        match path {
+    /// Shares the passphrase through `keyring` with the vault at `sibling`.
+    pub fn sharing(mut self, keyring: Arc<Keyring>, sibling: Option<PathBuf>) -> Self {
+        self.keyring = keyring;
+        self.sibling = sibling;
+        self.state = self.start();
+        self
+    }
+
+    /// Locked, or a new vault to make when neither vault exists yet.
+    fn start(&self) -> State {
+        let sibling = self.sibling.as_ref().is_some_and(|p| p.exists());
+        match &self.path {
             None => State::NoPlace,
-            Some(p) if p.exists() => State::Locked(Field::secret()),
+            Some(p) if p.exists() || sibling => State::Locked(Field::secret()),
             Some(_) => State::Create {
                 first: Field::secret(),
                 again: None,
@@ -412,12 +438,52 @@ impl MailPane {
         }
     }
 
+    /// Forgets the vault and its key, the 2FA tab's too.
     fn lock(&mut self) {
-        if matches!(self.state, State::Open(_)) {
+        self.seen = self.keyring.lock();
+        self.lock_here();
+    }
+
+    fn lock_here(&mut self) {
+        if matches!(self.state, State::Open(_) | State::Unlocking(..)) {
             // Dropping the workers ends their threads (and signs out).
-            self.state = Self::start(self.path.as_ref());
+            self.state = self.start();
             self.say(t!("locked"));
         }
+    }
+
+    /// Follows the other tab: locks when it locked, opens when it unlocked.
+    fn follow_keyring(&mut self) -> bool {
+        let (unlocked, generation) = self.keyring.get();
+        if generation == self.seen {
+            return false;
+        }
+        self.seen = generation;
+        match unlocked {
+            None => self.lock_here(),
+            Some(u) if matches!(self.state, State::Locked(_) | State::Create { .. }) => {
+                self.open_by_key(u)
+            }
+            Some(_) => return false,
+        }
+        true
+    }
+
+    /// Opens with the key the other tab unlocked: no passphrase asked.
+    fn open_by_key(&mut self, unlocked: Unlocked) {
+        let Some(path) = self.path.clone() else {
+            return;
+        };
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let result = if path.exists() {
+                Vault::open_unlocked(&path, &unlocked)
+            } else {
+                Vault::create_with_key(&path, unlocked.key)
+            };
+            let _ = tx.send(result);
+        });
+        self.state = State::Unlocking(rx, None);
     }
 
     fn unlock(&mut self, passphrase: Zeroizing<String>, create: bool) {
@@ -425,16 +491,28 @@ impl MailPane {
             return;
         };
         let cost = self.cost;
+        let sibling = self.sibling.clone();
+        let typed = passphrase.clone();
         let (tx, rx) = channel();
         std::thread::spawn(move || {
-            let result = if create {
-                Vault::create(&path, &passphrase, cost)
-            } else {
-                Vault::open(&path, &passphrase)
+            let result = match sibling {
+                _ if create => Vault::create(&path, &passphrase, cost),
+                _ if path.exists() => Vault::open(&path, &passphrase),
+                // Only the 2FA vault so far: this one takes its passphrase.
+                Some(sibling) => robotou_otp::vault::key_of(&sibling, &passphrase)
+                    .map_err(|e| match e {
+                        robotou_otp::VaultError::Ente(e) => VaultError::Seal(e),
+                        robotou_otp::VaultError::Io { path, source } => {
+                            VaultError::Io { path, source }
+                        }
+                        other => VaultError::Content(other.to_string()),
+                    })
+                    .and_then(|key| Vault::create_with_key(&path, key)),
+                None => Vault::open(&path, &passphrase),
             };
             let _ = tx.send(result);
         });
-        self.state = State::Unlocking(rx);
+        self.state = State::Unlocking(rx, Some(typed));
         self.message = None;
     }
 
@@ -1407,7 +1485,7 @@ impl MailPane {
                     dim,
                 ));
                 lines.push(Line::styled(
-                    tr("It is separate from the 2FA vault: use a different passphrase."),
+                    tr("One passphrase for the 2FA and mail vaults: unlocking either unlocks both."),
                     dim,
                 ));
                 lines.push(Line::raw(""));
@@ -1424,7 +1502,7 @@ impl MailPane {
                 lines.push(Line::raw(""));
                 ask(&mut lines, tr("Passphrase:"), f);
             }
-            State::Unlocking(_) => lines.push(Line::styled(tr("Unlocking…"), bold)),
+            State::Unlocking(..) => lines.push(Line::styled(tr("Unlocking…"), bold)),
             State::Open(open) => selected = self.open_lines(open, width, &mut lines),
         }
         if let Some((text, problem)) = &self.message {
@@ -1626,7 +1704,7 @@ impl MailPane {
     fn settle(&mut self) {
         for _ in 0..500 {
             self.tick();
-            if !matches!(self.state, State::Unlocking(_)) {
+            if !matches!(self.state, State::Unlocking(..)) {
                 return;
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -1737,6 +1815,7 @@ impl Pane for MailPane {
 
     fn handle_key(&mut self, key: KeyEvent, _ctx: &mut Ctx) -> Handled {
         self.last_key = Instant::now();
+        self.keyring.touch();
         if matches!(key.code, KeyCode::Char('v' | 'V'))
             && key.modifiers.contains(KeyModifiers::CONTROL)
             && self.takes_text()
@@ -1750,7 +1829,7 @@ impl Pane for MailPane {
         let enter = key.code == KeyCode::Enter;
         match &mut self.state {
             State::NoPlace => Handled::No,
-            State::Unlocking(_) => Handled::Yes,
+            State::Unlocking(..) => Handled::Yes,
             State::Open(_) => self.open_key(&key),
             State::Locked(f) => {
                 if enter && !f.text.is_empty() {
@@ -1795,9 +1874,22 @@ impl Pane for MailPane {
     }
 
     fn tick(&mut self) -> bool {
-        if let State::Unlocking(rx) = &self.state {
+        let followed = self.follow_keyring();
+        if let State::Unlocking(rx, typed) = &self.state {
             match rx.try_recv() {
-                Ok(Ok(vault)) => {
+                Ok(Ok(mut vault)) => {
+                    if let Some(typed) = typed.clone() {
+                        // The 2FA tab unlocked meanwhile, or this vault had a passphrase of
+                        // its own: from now on it is sealed with the shared key.
+                        let (shared, generation) = self.keyring.join(vault.key(), typed);
+                        self.seen = generation;
+                        if let Some(key) = shared {
+                            if let Err(e) = vault.rekey(key) {
+                                self.warn(e.to_string());
+                            }
+                        }
+                    }
+                    self.keyring.touch();
                     let boxes = vault.accounts.iter().cloned().map(Mailbox::start).collect();
                     let n = vault.accounts.len();
                     self.state = State::Open(Box::new(Open {
@@ -1811,12 +1903,19 @@ impl Pane for MailPane {
                     self.say(t!("unlocked: {n} accounts", n));
                 }
                 Ok(Err(e)) => {
-                    self.state = Self::start(self.path.as_ref());
-                    self.warn(e.to_string());
+                    let by_key = typed.is_none();
+                    self.state = self.start();
+                    if by_key
+                        && matches!(e, VaultError::Seal(robotou_otp::ente::Error::WrongPassword))
+                    {
+                        self.warn(t!("this vault has a passphrase of its own: type it once, and from then on the 2FA tab's opens it"));
+                    } else {
+                        self.warn(e.to_string());
+                    }
                 }
-                Err(TryRecvError::Empty) => return false,
+                Err(TryRecvError::Empty) => return followed,
                 Err(TryRecvError::Disconnected) => {
-                    self.state = Self::start(self.path.as_ref());
+                    self.state = self.start();
                     self.warn(t!("unlocking stopped unexpectedly"));
                 }
             }
@@ -1824,7 +1923,7 @@ impl Pane for MailPane {
         }
         let mut dirty = false;
         let Some(open) = self.open_mut() else {
-            return false;
+            return followed;
         };
         let mut replies = Vec::new();
         for (i, b) in open.boxes.iter().enumerate() {
@@ -1849,7 +1948,10 @@ impl Pane for MailPane {
             }
             dirty = true;
         }
-        if !composing && self.last_key.elapsed() >= AUTO_LOCK {
+        if composing {
+            // A draft keeps both vaults open: locking would lose it.
+            self.keyring.touch();
+        } else if self.keyring.idle() >= AUTO_LOCK {
             self.lock();
             return true;
         }
@@ -1916,7 +2018,7 @@ impl Pane for MailPane {
     fn status(&self) -> Option<String> {
         match &self.state {
             State::Open(open) => Some(t!("{n} accounts", n = open.boxes.len())),
-            State::Unlocking(_) => Some(t!("unlocking")),
+            State::Unlocking(..) => Some(t!("unlocking")),
             _ => Some(t!("locked")),
         }
     }

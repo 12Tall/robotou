@@ -36,6 +36,8 @@ pub enum UriError {
     Algorithm(String),
     #[error("bad {0}")]
     Number(&'static str),
+    #[error("not a Google Authenticator export: {0}")]
+    Migration(&'static str),
 }
 
 impl Entry {
@@ -103,9 +105,19 @@ impl Entry {
             Some(a) => Algorithm::parse(&a).ok_or(UriError::Algorithm(a))?,
             None => Algorithm::Sha1,
         };
-        let number = |v: Option<String>, default: u64, what| match v {
-            Some(v) => v.trim().parse::<u64>().map_err(|_| UriError::Number(what)),
-            None => Ok(default),
+        // An empty value is the default; `30.0` is 30.
+        let number = |v: Option<String>, default: u64, what| match v.as_deref().map(str::trim) {
+            None | Some("") => Ok(default),
+            Some(v) => v
+                .parse::<u64>()
+                .ok()
+                .or_else(|| {
+                    v.parse::<f64>()
+                        .ok()
+                        .filter(|f| f.fract() == 0.0 && *f >= 0.0)
+                        .map(|f| f as u64)
+                })
+                .ok_or(UriError::Number(what)),
         };
         let digits = number(digits, 6, "digits")?;
         if kind != Kind::Steam && !(1..=10).contains(&digits) {
@@ -170,8 +182,61 @@ impl Entry {
     }
 }
 
+/// The entries of one pasted line: an `otpauth://` URI, or a Google Authenticator export
+/// (`otpauth-migration://`), which may hold several.
+pub fn parse_any(text: &str) -> Result<Vec<Entry>, UriError> {
+    if text
+        .trim_start()
+        .to_ascii_lowercase()
+        .starts_with("otpauth-migration:")
+    {
+        crate::migration::parse(text)
+    } else {
+        Entry::parse(text).map(|e| vec![e])
+    }
+}
+
+impl Entry {
+    /// A time-based (TOTP, SHA1, 6 digits, 30 s) entry from a setup key as sites show it to type
+    /// in by hand (`JBSW Y3DP EHPK 3PXP`), named `name` (`Issuer:account`, or just a name).
+    /// `None` when the text is not a base32 key of at least 80 bits.
+    pub fn from_setup_key(key: &str, name: &str) -> Option<Self> {
+        let key = key.trim();
+        if key.contains("://")
+            || key
+                .chars()
+                .any(|c| !(c.is_ascii_alphanumeric() || " -=".contains(c)))
+        {
+            return None;
+        }
+        let secret = decode_secret(key).ok().filter(|s| s.len() >= 10)?;
+        let (issuer, account) = match name.split_once(':') {
+            Some((i, a)) => (i.trim().to_string(), a.trim().to_string()),
+            None => (name.trim().to_string(), String::new()),
+        };
+        Some(Self {
+            issuer,
+            account,
+            params: Params {
+                kind: Kind::Totp,
+                secret,
+                algorithm: Algorithm::Sha1,
+                digits: 6,
+                period: 30,
+                counter: 0,
+            },
+            extra: Vec::new(),
+        })
+    }
+
+    /// Whether `text` looks like a setup key rather than a URI.
+    pub fn is_setup_key(text: &str) -> bool {
+        Self::from_setup_key(text, "").is_some()
+    }
+}
+
 /// Base32 as people and apps write it: any case, spaces and dashes allowed, padding optional.
-fn decode_secret(text: &str) -> Result<Zeroizing<Vec<u8>>, UriError> {
+pub(crate) fn decode_secret(text: &str) -> Result<Zeroizing<Vec<u8>>, UriError> {
     let clean: Zeroizing<String> = Zeroizing::new(
         text.chars()
             .filter(|c| !matches!(c, ' ' | '-' | '='))
@@ -208,8 +273,8 @@ pub fn parse_lines(text: &str) -> (Vec<Entry>, Vec<(usize, UriError)>) {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        match Entry::parse(line) {
-            Ok(e) => entries.push(e),
+        match parse_any(line) {
+            Ok(mut e) => entries.append(&mut e),
             Err(e) => errors.push((i + 1, e)),
         }
     }
@@ -219,6 +284,34 @@ pub fn parse_lines(text: &str) -> (Vec<Entry>, Vec<(usize, UriError)>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lenient_with_how_other_apps_write_numbers_and_algorithms() {
+        let e = Entry::parse(
+            "otpauth://totp/A:b?secret=JBSWY3DPEHPK3PXP&algorithm=SHA-256&digits=&period=30.0",
+        )
+        .unwrap();
+        assert_eq!(e.params.algorithm, Algorithm::Sha256);
+        assert_eq!((e.params.digits, e.params.period), (6, 30));
+        assert_eq!(
+            Entry::parse("otpauth://totp/A:b?secret=JBSWY3DPEHPK3PXP&period=1.5"),
+            Err(UriError::Number("period"))
+        );
+    }
+
+    #[test]
+    fn a_setup_key_typed_by_hand_makes_a_time_code() {
+        let e = Entry::from_setup_key(" jbsw y3dp ehpk 3pxp ", "GitHub:me").unwrap();
+        assert_eq!((e.issuer.as_str(), e.account.as_str()), ("GitHub", "me"));
+        assert_eq!(&*e.secret_base32(), "JBSWY3DPEHPK3PXP");
+        assert_eq!(e.params.kind, Kind::Totp);
+        assert!(Entry::is_setup_key("JBSW-Y3DP-EHPK-3PXP"));
+        assert!(!Entry::is_setup_key("JBSW"), "too short");
+        assert!(!Entry::is_setup_key(
+            "otpauth://totp/x?secret=JBSWY3DPEHPK3PXP"
+        ));
+        assert!(!Entry::is_setup_key("hello world, not a key!"));
+    }
 
     #[test]
     fn reads_a_google_style_uri() {

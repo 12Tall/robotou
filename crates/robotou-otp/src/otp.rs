@@ -15,7 +15,8 @@ pub enum Algorithm {
 impl Algorithm {
     /// Reads `SHA1`, `sha256`, and the `Algorithm.sha512` form older Ente exports carry.
     pub fn parse(text: &str) -> Option<Self> {
-        let lower = text.trim().to_ascii_lowercase();
+        // `SHA256`, `sha-256`, `SHA_256` and Ente's `Algorithm.sha256` are the same.
+        let lower = text.trim().to_ascii_lowercase().replace(['-', '_'], "");
         let name = lower.strip_prefix("algorithm.").unwrap_or(&lower);
         match name {
             "sha1" => Some(Self::Sha1),

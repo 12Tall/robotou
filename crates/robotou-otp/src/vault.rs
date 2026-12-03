@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
 use crate::ente::{self, Cost, SealKey};
+use crate::keyring::Unlocked;
 use crate::uri::{parse_lines, Entry, UriError};
 
 #[derive(Debug, thiserror::Error)]
@@ -72,6 +73,57 @@ impl Vault {
         ))
     }
 
+    /// Makes a new, empty vault at `path` sealed with `seal` (the shared passphrase's key).
+    pub fn create_with_key(path: &Path, seal: SealKey) -> Result<Self, VaultError> {
+        if path.exists() {
+            return Err(VaultError::Exists(path.to_path_buf()));
+        }
+        let vault = Self {
+            path: path.to_path_buf(),
+            seal,
+            entries: Vec::new(),
+        };
+        vault.save()?;
+        Ok(vault)
+    }
+
+    /// Opens the vault at `path` with an unlocked key: at once when it was sealed with that
+    /// key; otherwise with its passphrase, then sealed again with the key so it opens at once
+    /// next time.
+    pub fn open_unlocked(path: &Path, unlocked: &Unlocked) -> Result<Opened, VaultError> {
+        let text = Zeroizing::new(std::fs::read_to_string(path).map_err(io(path))?);
+        match ente::open_with_key(&text, &unlocked.key) {
+            Ok(plain) => {
+                let (entries, errors) = parse_lines(&plain);
+                Ok((
+                    Self {
+                        path: path.to_path_buf(),
+                        seal: unlocked.key.clone(),
+                        entries,
+                    },
+                    errors,
+                ))
+            }
+            Err(ente::Error::OtherKey) => {
+                let (mut vault, errors) = Self::open(path, &unlocked.passphrase)?;
+                vault.rekey(unlocked.key.clone())?;
+                Ok((vault, errors))
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// The key it is sealed with.
+    pub fn key(&self) -> &SealKey {
+        &self.seal
+    }
+
+    /// Seals the vault with `seal` from now on, and saves it so.
+    pub fn rekey(&mut self, seal: SealKey) -> Result<(), VaultError> {
+        self.seal = seal;
+        self.save()
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -122,6 +174,16 @@ impl Vault {
         self.entries.len() - before
     }
 }
+
+/// The key of the sealed file at `path` (either vault), from its passphrase: what a vault not
+/// made yet is sealed with, so one passphrase opens both.
+pub fn key_of(path: &Path, passphrase: &str) -> Result<SealKey, VaultError> {
+    let text = Zeroizing::new(std::fs::read_to_string(path).map_err(io(path))?);
+    Ok(ente::open(&text, passphrase)?.1)
+}
+
+/// An opened vault, and the lines that were not codes (with line numbers).
+pub type Opened = (Vault, Vec<(usize, UriError)>);
 
 /// The codes read from a file, and the lines that were not codes (with line numbers).
 pub type Decoded = (Vec<Entry>, Vec<(usize, UriError)>);
