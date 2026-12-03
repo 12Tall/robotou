@@ -780,19 +780,24 @@ sign in with; for other domains it guesses `imap.<domain>` (TLS, 993) and `smtp.
 - **Password**: your password, or the app password or authorization code most providers want
   for IMAP (Gmail, iCloud, Yahoo, QQ, 163 and others: see their security settings).
 - **Microsoft** (Outlook.com, Hotmail, Microsoft 365): Microsoft no longer accepts passwords
-  for IMAP and SMTP, so robotou signs in through your browser (OAuth2). It needs the client ID
-  of an app you register: in the Azure portal, *App registrations*, new registration, accounts
-  in any organizational directory and personal Microsoft accounts; add a *Mobile and desktop
-  applications* platform with the redirect URI `http://localhost`; under *API permissions* add
-  `IMAP.AccessAsUser.All` and `SMTP.Send` (Office 365 Exchange Online) and `offline_access`.
+  for IMAP and SMTP, so robotou signs in through your browser (OAuth2). Leave *Client ID* empty
+  to use Thunderbird's public client ID: Microsoft's sign-in page then names Mozilla
+  Thunderbird, and a Microsoft 365 organisation may need its admin to allow Thunderbird.
+  Mozilla can change or restrict that ID, so for your own you can register an app: in the
+  Azure portal, *App registrations*, new registration, accounts in any organizational
+  directory and personal Microsoft accounts; add a *Mobile and desktop applications* platform
+  with the redirect URI `http://localhost`; under *API permissions* add `IMAP.AccessAsUser.All`
+  and `SMTP.Send` (Office 365 Exchange Online) and `offline_access`.
 - **Google**: a *Desktop app* OAuth client from the Google Cloud console, with the Gmail API
   scope `https://mail.google.com/`; give its client ID and client secret (a desktop app's
   secret is not secret). An app password works too, without any of this.
 
 The browser sign-in comes back to a port on this machine, so it works where robotou runs on
-your own computer. Over SSH, open the shown address (`c` copies it) in a browser on the host,
-or forward the port the address names. The refresh token is kept in the vault; access tokens
-are renewed as needed.
+your own computer. When it cannot come back (robotou over SSH, or the browser ends on a page
+that does not load), copy that page's address from the browser, paste it into the tab and
+press Enter: the code in it finishes the sign-in. `Tab` copies the sign-in address, to open
+it in a browser yourself. The refresh token is kept in the vault; access tokens are renewed
+as needed.
 
 TLS uses the same certificate roots as robotou's web requests and always checks the server's
 certificate. An unencrypted connection is only allowed to this machine (a local bridge).

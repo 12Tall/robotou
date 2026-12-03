@@ -216,8 +216,19 @@ fn the_form_fills_known_servers_and_asks_for_what_is_missing() {
     // Outlook takes no passwords: Microsoft sign-in is chosen, and it needs a client ID.
     assert_eq!(f.get(SIGN_IN), MICROSOFT);
     assert!(f.fields.iter().any(|x| x.label == PASSWORD && x.hidden));
+    // Without one, Thunderbird's public ID signs in.
     ctrl(&mut p, 's');
-    assert!(text(&p).contains("client ID"), "{}", text(&p));
+    let shown = text(&p);
+    assert!(shown.contains("Signing in with Microsoft"), "{shown}");
+    assert!(
+        shown.contains(&format!("client_id={}", oauth::THUNDERBIRD_MICROSOFT)),
+        "{shown}"
+    );
+    // A pasted address from another sign-in is refused, back in the form.
+    typed(&mut p, "https://localhost/?code=c&state=forged");
+    press(&mut p, KeyCode::Enter);
+    wait(&mut p, "the refusal", |p| text(p).contains("did not match"));
+    assert!(text(&p).contains("Add a mail account"));
     // Esc leaves the form; nothing was added.
     press(&mut p, KeyCode::Esc);
     assert!(text(&p).contains("No accounts yet"));
@@ -353,4 +364,45 @@ fn a_message_that_fails_to_send_is_kept_to_try_again() {
         "{}",
         text(&p)
     );
+}
+
+#[test]
+fn without_a_client_id_microsoft_uses_thunderbirds_and_a_pasted_address_finishes() {
+    TOKEN_URL.get_or_init(|| {
+        fake_token_server(r#"{"access_token":"at","refresh_token":"rt-kept","expires_in":3600}"#)
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let (imap, _) = fake_imap(imap_answers);
+    let mut p = opened(dir.path());
+    p.endpoints = fake_endpoints;
+    press(&mut p, KeyCode::Char('A'));
+    typed(&mut p, "me@outlook.com");
+    press(&mut p, KeyCode::Tab);
+    let f = form(&mut p);
+    f.set(IMAP_HOST, "127.0.0.1");
+    f.set(IMAP_PORT, &imap.port.to_string());
+    f.choose(IMAP_SECURITY, PLAIN);
+    ctrl(&mut p, 's');
+    // No browser here: the address the browser would end on is pasted instead.
+    let url = match &p.open_mut().unwrap().view {
+        View::SigningIn(s) => Url::parse(&s.url).unwrap(),
+        _ => panic!("not signing in"),
+    };
+    let state = url
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .unwrap()
+        .1
+        .into_owned();
+    p.run_command(
+        "mail.paste",
+        &[format!("https://localhost/?code=c0de&state={state}")],
+        &mut Ctx::new(),
+    );
+    press(&mut p, KeyCode::Enter);
+    wait(&mut p, "the inbox", |p| text(p).contains("Lunch"));
+    match &p.open_mut().unwrap().vault.accounts[0].auth {
+        Auth::OAuth2 { client_id, .. } => assert_eq!(client_id, oauth::THUNDERBIRD_MICROSOFT),
+        other => panic!("{other:?}"),
+    }
 }
