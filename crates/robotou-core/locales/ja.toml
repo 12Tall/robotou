@@ -717,6 +717,7 @@
 "that workspace is open" = "そのワークスペースは開いています"
 "the active database is not saved; name one" = "現在のデータベースは保存されていません。名前を付けてください"
 "the binary has no folder" = "実行ファイルのフォルダーがありません"
+"the clipboard is empty" = "クリップボードは空です"
 "the database is read-only; sql writable allows writes" = "データベースは読み取り専用です。sql writable で書き込めるようになります"
 "the demo database is being made" = "デモデータベースを作成中です"
 "the demo thread stopped" = "デモ用のスレッドが止まりました"

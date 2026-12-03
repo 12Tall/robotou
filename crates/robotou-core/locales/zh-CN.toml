@@ -717,6 +717,7 @@
 "that workspace is open" = "该工作区已打开"
 "the active database is not saved; name one" = "当前数据库未保存；请为其命名"
 "the binary has no folder" = "该程序没有所在文件夹"
+"the clipboard is empty" = "剪贴板是空的"
 "the database is read-only; sql writable allows writes" = "数据库为只读；sql writable 允许写入"
 "the demo database is being made" = "正在创建演示数据库"
 "the demo thread stopped" = "演示线程已停止"

@@ -176,6 +176,45 @@ impl OtpPane {
         }
     }
 
+    /// Whether a field or the filter is being typed: pasted text goes there.
+    fn takes_text(&self) -> bool {
+        match &self.state {
+            State::Locked(_) | State::Create { .. } => true,
+            State::Open(open) => matches!(
+                open.prompt,
+                Some(
+                    Prompt::Add(_)
+                        | Prompt::ImportPath(_)
+                        | Prompt::ImportPassword(..)
+                        | Prompt::Filter
+                )
+            ),
+            _ => false,
+        }
+    }
+
+    /// Pastes `text` into the field or the filter being typed; nothing otherwise.
+    fn paste(&mut self, text: &str) {
+        let input = match &mut self.state {
+            State::Locked(input) => Some(input),
+            State::Create { first, again } => Some(again.as_mut().unwrap_or(first)),
+            State::Open(open) => match &mut open.prompt {
+                Some(Prompt::Add(i))
+                | Some(Prompt::ImportPath(i))
+                | Some(Prompt::ImportPassword(_, i)) => Some(i),
+                Some(Prompt::Filter) => {
+                    open.filter.push_str(text.trim());
+                    None
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(input) = input {
+            input.paste(text);
+        }
+    }
+
     fn say(&mut self, text: impl Into<String>) {
         self.message = Some((text.into(), false));
     }
@@ -672,6 +711,17 @@ impl Pane for OtpPane {
 
     fn handle_key(&mut self, key: KeyEvent, _ctx: &mut Ctx) -> Handled {
         self.last_key = Instant::now();
+        // Ctrl+V or Ctrl+Shift+V that the terminal sends as a key, not as pasted text.
+        if matches!(key.code, KeyCode::Char('v' | 'V'))
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+            && self.takes_text()
+        {
+            match self.clipboard.get() {
+                Some(text) => self.paste(&text),
+                None => self.warn(t!("the clipboard is empty")),
+            }
+            return Handled::Yes;
+        }
         let enter = key.code == KeyCode::Enter;
         match &mut self.state {
             State::NoPlace => Handled::No,
@@ -822,25 +872,7 @@ impl Pane for OtpPane {
     fn run_command(&mut self, id: &str, args: &[String], _ctx: &mut Ctx) -> bool {
         match id {
             "otp.paste" => {
-                let text = args.first().map(String::as_str).unwrap_or_default();
-                let input = match &mut self.state {
-                    State::Locked(input) => Some(input),
-                    State::Create { first, again } => Some(again.as_mut().unwrap_or(first)),
-                    State::Open(open) => match &mut open.prompt {
-                        Some(Prompt::Add(i))
-                        | Some(Prompt::ImportPath(i))
-                        | Some(Prompt::ImportPassword(_, i)) => Some(i),
-                        Some(Prompt::Filter) => {
-                            open.filter.push_str(text.trim());
-                            None
-                        }
-                        _ => None,
-                    },
-                    _ => None,
-                };
-                if let Some(input) = input {
-                    input.paste(text);
-                }
+                self.paste(args.first().map(String::as_str).unwrap_or_default());
                 true
             }
             "otp.lock" => {
@@ -928,6 +960,33 @@ mod tests {
         enter(&mut p);
         assert!(text(&p).contains("they differ"));
         assert!(!dir.path().join("otp/codes.json").exists());
+    }
+
+    #[test]
+    fn ctrl_v_pastes_the_clipboard_into_the_field_being_typed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = pane(dir.path());
+        let ctrl_v = KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL);
+        let ctrl_shift_v = KeyEvent::new(
+            KeyCode::Char('V'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        );
+        // The passphrase, typed twice: both times from the clipboard.
+        p.clipboard.set("long passphrase\n");
+        assert_eq!(p.handle_key(ctrl_v, &mut Ctx::new()), Handled::Yes);
+        enter(&mut p);
+        p.handle_key(ctrl_shift_v, &mut Ctx::new());
+        enter(&mut p);
+        p.settle();
+        // A URI to add, from the clipboard.
+        typed(&mut p, "a");
+        p.clipboard
+            .set("otpauth://totp/Pasted:me?secret=JBSWY3DPEHPK3PXP&issuer=Pasted");
+        p.handle_key(ctrl_v, &mut Ctx::new());
+        enter(&mut p);
+        assert!(text(&p).contains("Pasted"), "{}", text(&p));
+        // With nothing being typed, Ctrl+V is left to the app.
+        assert_eq!(p.handle_key(ctrl_v, &mut Ctx::new()), Handled::No);
     }
 
     #[test]
