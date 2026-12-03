@@ -6,6 +6,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 
+use robotou_core::t;
+
 use crate::app::App;
 
 /// A diff on its way from a worker: the tab's title, and the text or why there is none.
@@ -82,13 +84,13 @@ impl App {
                 Some(git) => git
                     .diff_since_head(file.as_deref())
                     .map_err(|e| format!("{e:#}")),
-                None if text.is_empty() => Err("the workspace is not a git repository".into()),
+                None if text.is_empty() => Err(t!("the workspace is not a git repository")),
                 None => Ok(String::new()),
             };
             let result = committed.map(|since_head| {
                 let mut all = text;
                 if !all.is_empty() && !since_head.is_empty() {
-                    all.push_str("\n# since the last commit (as saved)\n");
+                    all.push_str(&format!("\n# {}\n", t!("since the last commit (as saved)")));
                 }
                 all.push_str(&since_head);
                 all
@@ -96,7 +98,7 @@ impl App {
             let _ = tx.send((title, result));
         });
         self.changes_job = Some(rx);
-        self.notify("changes: comparing…");
+        self.notify(t!("changes: comparing…"));
     }
 
     /// Opens the diff once it has arrived. Returns true when something changed on screen.
@@ -115,13 +117,16 @@ impl App {
         self.changes_job = None;
         match result {
             Ok(text) if text.trim().is_empty() => {
-                let what = title.strip_prefix("changes: ").unwrap_or("the workspace");
-                self.notify(format!("no changes in {what}"));
+                let what = match title.strip_prefix("changes: ") {
+                    Some(file) => file.to_string(),
+                    None => t!("the workspace"),
+                };
+                self.notify(t!("no changes in {what}", what));
             }
             Ok(text) => {
                 self.show_in_editor("editor.open_scratch", vec![title, "diff".into(), text]);
             }
-            Err(e) => self.notify(format!("changes: {e}")),
+            Err(e) => self.notify(t!("changes: {e}", e)),
         }
         true
     }

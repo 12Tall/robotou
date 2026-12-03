@@ -16,6 +16,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use robotou_agent::credential::{self, Secret};
 use robotou_agent::{ProviderConfig, ProviderKind};
+use robotou_core::t;
 use toml_edit::{value, Array, DocumentMut, Item, Table};
 
 /// A line of typed text; `secret` ones are drawn as dots.
@@ -267,10 +268,10 @@ impl Wizard {
                         .chars()
                         .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
                 {
-                    bail!("use letters, digits, - and _ only");
+                    bail!(t!("use letters, digits, - and _ only"));
                 }
                 if is_preset(name) {
-                    bail!("{name} is a preset: pick it from the list");
+                    bail!(t!("{name} is a preset: pick it from the list", name));
                 }
                 Step::Url
             }
@@ -279,13 +280,15 @@ impl Wizard {
                     .ok()
                     .filter(|u| matches!(u.scheme(), "http" | "https") && u.host().is_some());
                 if url.is_none() {
-                    bail!("give an http:// or https:// URL, such as http://localhost:8080/v1");
+                    bail!(t!(
+                        "give an http:// or https:// URL, such as http://localhost:8080/v1"
+                    ));
                 }
                 Step::Model
             }
             Step::Model => {
                 if self.model.text.trim().is_empty() {
-                    bail!("the model must not be empty");
+                    bail!(t!("the model must not be empty"));
                 }
                 Step::Source
             }
@@ -297,20 +300,22 @@ impl Wizard {
             },
             Step::Key => {
                 if self.key.text.trim().is_empty() {
-                    bail!("paste the key (Ctrl+Shift+V or your terminal's paste)");
+                    bail!(t!("paste the key (Ctrl+Shift+V or your terminal's paste)"));
                 }
                 Step::Review
             }
             Step::Env => {
                 let var = self.env.text.trim();
                 if var.is_empty() || var.contains(['=', ' ']) {
-                    bail!("give the variable's name, such as OPENAI_API_KEY (not the key)");
+                    bail!(t!(
+                        "give the variable's name, such as OPENAI_API_KEY (not the key)"
+                    ));
                 }
                 Step::Review
             }
             Step::Command => {
                 if self.command_words().is_empty() {
-                    bail!("give the command, such as: pass show robotou/openai");
+                    bail!(t!("give the command, such as: pass show robotou/openai"));
                 }
                 Step::Review
             }
@@ -355,7 +360,7 @@ impl Wizard {
                     let var = cfg.api_key_env.clone().unwrap_or_default();
                     match std::env::var(&var).ok().filter(|v| !v.trim().is_empty()) {
                         Some(key) => Ok(robotou_agent::build_with_key(&cfg, &Secret::from(key))),
-                        None => Err(format!("{var} is not set where robotou runs")),
+                        None => Err(t!("{var} is not set where robotou runs", var)),
                     }
                 }
                 Source::Command => credential::run(
@@ -382,7 +387,7 @@ impl Wizard {
         match rx.try_recv() {
             Ok(result) => self.tested = Some(result),
             Err(TryRecvError::Empty) => return false,
-            Err(TryRecvError::Disconnected) => self.tested = Some(Err("the test stopped".into())),
+            Err(TryRecvError::Disconnected) => self.tested = Some(Err(t!("the test stopped"))),
         }
         self.testing = None;
         true
@@ -477,20 +482,20 @@ impl Wizard {
     fn key_summary(p: &ProviderConfig) -> String {
         let set = |var: &str| std::env::var(var).is_ok_and(|v| !v.trim().is_empty());
         if let Some(var) = p.api_key_env.as_deref().filter(|v| set(v)) {
-            return format!("key in ${var}");
+            return t!("key in ${var}", var);
         }
         if p.kind == ProviderKind::Claude && set("ANTHROPIC_API_KEY") {
-            return "key in $ANTHROPIC_API_KEY".into();
+            return t!("key in ${var}", var = "ANTHROPIC_API_KEY");
         }
         if let Some(file) = &p.api_key_file {
-            return format!("key file {}", file.display());
+            return t!("key file {file}", file = file.display());
         }
         if let Some(cmd) = &p.api_key_command {
-            return format!("key from `{}`", cmd.join(" "));
+            return t!("key from `{command}`", command = cmd.join(" "));
         }
         match &p.api_key_env {
-            Some(var) => format!("no key yet (${var} not set)"),
-            None => "no key needed".into(),
+            Some(var) => t!("no key yet (${var} not set)", var),
+            None => t!("no key needed"),
         }
     }
 
@@ -720,7 +725,7 @@ pub fn keys_dir(config_dir: &Path) -> PathBuf {
 /// key comes from (other ways of getting a key there are removed), `[agent] provider` when it
 /// becomes the default. Everything else, comments included, stays as it was.
 pub fn apply(text: &str, plan: &Plan, key_file: Option<&Path>) -> Result<String> {
-    let mut doc: DocumentMut = text.parse().context("config.toml is not valid TOML")?;
+    let mut doc: DocumentMut = text.parse().context(t!("config.toml is not valid TOML"))?;
     let providers = doc
         .entry("providers")
         .or_insert_with(|| {
@@ -729,12 +734,17 @@ pub fn apply(text: &str, plan: &Plan, key_file: Option<&Path>) -> Result<String>
             Item::Table(t)
         })
         .as_table_mut()
-        .context("providers in config.toml is not a table")?;
+        .context(t!("providers in config.toml is not a table"))?;
     let entry = providers
         .entry(&plan.name)
         .or_insert_with(|| Item::Table(Table::new()))
         .as_table_mut()
-        .with_context(|| format!("providers.{} in config.toml is not a table", plan.name))?;
+        .with_context(|| {
+            t!(
+                "providers.{name} in config.toml is not a table",
+                name = plan.name
+            )
+        })?;
     if let Some(url) = &plan.custom_url {
         entry["kind"] = value("openai");
         entry["base_url"] = value(url.as_str());
@@ -742,7 +752,7 @@ pub fn apply(text: &str, plan: &Plan, key_file: Option<&Path>) -> Result<String>
     entry["model"] = value(plan.model.as_str());
     match &plan.key {
         KeyPlan::File(_) => {
-            let file = key_file.context("no key file")?;
+            let file = key_file.context(t!("no key file"))?;
             entry["api_key_file"] = value(file.display().to_string());
             entry.remove("api_key_command");
         }
@@ -766,7 +776,7 @@ pub fn apply(text: &str, plan: &Plan, key_file: Option<&Path>) -> Result<String>
             .entry("agent")
             .or_insert_with(|| Item::Table(Table::new()))
             .as_table_mut()
-            .context("agent in config.toml is not a table")?;
+            .context(t!("agent in config.toml is not a table"))?;
         agent["provider"] = value(plan.name.as_str());
     }
     Ok(doc.to_string())

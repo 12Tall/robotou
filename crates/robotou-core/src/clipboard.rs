@@ -156,12 +156,15 @@ impl Inner {
 }
 
 /// What to add to a "copied" message when the copy did not reach the system clipboard.
-pub fn copied_note(copied: Copied) -> &'static str {
-    match copied {
-        Copied::System => "",
-        Copied::Terminal => " (sent to your terminal's clipboard; robotou keeps a copy to paste)",
-        Copied::Internal => " (no system clipboard: it pastes only inside robotou)",
-    }
+pub fn copied_note(copied: Copied) -> String {
+    let note = match copied {
+        Copied::System => return String::new(),
+        Copied::Terminal => {
+            crate::i18n::tr("sent to your terminal's clipboard; robotou keeps a copy to paste")
+        }
+        Copied::Internal => crate::i18n::tr("no system clipboard: it pastes only inside robotou"),
+    };
+    format!(" ({note})")
 }
 
 /// The OSC 52 sequence that asks the terminal to put `text` on its clipboard.

@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{bail, Context};
+use robotou_core::i18n::tr;
+use robotou_core::t;
 use robotou_core::{
     Ctx, Location, LocationKind, LspCallKind, LspPos, LspReply, PaneEvent, PaneId, PaneKind,
 };
@@ -130,9 +132,9 @@ impl App {
         let event = PaneEvent::Lsp(Arc::new(LspReply::WorkspaceEdit { edits }));
         self.broadcast(&event);
         if renamed {
-            self.notify(format!("renamed in {count} files — Ctrl+S to save each"));
+            self.notify(t!("renamed in {count} files — Ctrl+S to save each", count));
         } else {
-            self.notify(format!("edited {count} files — Ctrl+S to save each"));
+            self.notify(t!("edited {count} files — Ctrl+S to save each", count));
         }
     }
 
@@ -140,18 +142,18 @@ impl App {
     fn on_locations(&mut self, kind: LocationKind, items: Vec<Location>) {
         match kind {
             LocationKind::Definition => match items.len() {
-                0 => self.notify("no definition found"),
+                0 => self.notify(t!("no definition found")),
                 1 => {
                     let start = items[0].range.start;
                     self.jump_to(items[0].path.clone(), start);
                 }
-                _ => self.show_locations("Definitions", items),
+                _ => self.show_locations(tr("Definitions"), items),
             },
             LocationKind::References => {
                 if items.is_empty() {
-                    self.notify("no usages found");
+                    self.notify(t!("no usages found"));
                 } else {
-                    self.show_locations("Usages", items);
+                    self.show_locations(tr("Usages"), items);
                 }
             }
         }
@@ -168,7 +170,7 @@ impl App {
         let Some((language, root)) = self.lsp.key_for_path(&call.path) else {
             // Completion and signature help are asked for while typing: no server, no message.
             if !auto {
-                self.notify("no language server for this file");
+                self.notify(t!("no language server for this file"));
             }
             return;
         };
@@ -180,7 +182,7 @@ impl App {
         if live {
             self.lsp.call(call);
         } else {
-            self.notify(format!("no {language} language server running"));
+            self.notify(t!("no {language} language server running", language));
         }
     }
 
@@ -273,7 +275,7 @@ impl App {
     /// Ctrl+Alt+Left: back to the place before the last jump.
     pub(crate) fn nav_back(&mut self) {
         let Some(target) = self.jumps_back.pop() else {
-            self.notify("no earlier position");
+            self.notify(t!("no earlier position"));
             return;
         };
         if let Some(here) = self.current_place() {
@@ -285,7 +287,7 @@ impl App {
     /// Ctrl+Alt+Right: forward again after going back.
     pub(crate) fn nav_forward(&mut self) {
         let Some(target) = self.jumps_forward.pop() else {
-            self.notify("no later position");
+            self.notify(t!("no later position"));
             return;
         };
         if let Some(here) = self.current_place() {
@@ -393,12 +395,12 @@ impl App {
         if args.first().map(String::as_str) == Some("restart") {
             let (path, _) = self
                 .current_place()
-                .context("no file in an editor to restart its server for")?;
+                .context(t!("no file in an editor to restart its server for"))?;
             let Some((language, root)) = self.lsp.key_for_path(&path) else {
-                bail!("no language server for {}", path.display());
+                bail!(t!("no language server for {path}", path = path.display()));
             };
             self.lsp.restart(&language, &root);
-            self.notify(format!("restarting the {language} server"));
+            self.notify(t!("restarting the {language} server", language));
             return Ok(());
         }
         let text = self.lsp_status_text();
@@ -412,17 +414,16 @@ impl App {
     fn lsp_status_text(&self) -> String {
         let servers = self.lsp.status();
         if servers.is_empty() {
-            return "No language server has been started in this session.\n\
-                    A server starts when a file of its language is opened, if it is installed.\n"
-                .to_string();
+            return t!("No language server has been started in this session.\n\
+                    A server starts when a file of its language is opened, if it is installed.\n");
         }
-        let mut out = String::from("language  root  state\n");
+        let mut out = format!("{}\n", t!("language  root  state"));
         for server in servers {
             let state = match &server.state {
-                ServerState::Starting => "starting".to_string(),
-                ServerState::Running => "running".to_string(),
-                ServerState::Failed(reason) => format!("failed: {reason}"),
-                ServerState::Stopped => "stopped".to_string(),
+                ServerState::Starting => t!("starting"),
+                ServerState::Running => t!("running"),
+                ServerState::Failed(reason) => t!("failed: {reason}", reason),
+                ServerState::Stopped => t!("stopped"),
             };
             out.push_str(&format!(
                 "{}  {}  {state}\n",
@@ -430,7 +431,7 @@ impl App {
                 server.root.display()
             ));
             if let Some(error) = &server.last_error {
-                out.push_str(&format!("  last error: {error}\n"));
+                out.push_str(&format!("  {}\n", t!("last error: {error}", error)));
             }
         }
         out

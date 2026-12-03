@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
+use robotou_core::t;
 use robotou_core::Pane;
 use robotou_remote::{Connection, ConnectionState, HostProfile, RemoteFiles, Transport};
 use serde_json::Value;
@@ -166,12 +167,18 @@ impl RemoteState {
         }
         let mut text = format!("SSH {}: {}", conn.destination(), conn.state().label());
         if let Some(wait) = conn.retry_in(now) {
-            text.push_str(&format!(" · retry in {}s", wait.as_secs() + 1));
+            text.push_str(&format!(
+                " · {}",
+                t!("retry in {n}s", n = wait.as_secs() + 1)
+            ));
         } else if conn.gave_up() {
             text.push_str(&format!(
-                " · gave up after {} tries: ssh connect {} tries again",
-                robotou_core::RECONNECT_TRIES,
-                conn.destination()
+                " · {}",
+                t!(
+                    "gave up after {tries} tries: ssh connect {destination} tries again",
+                    tries = robotou_core::RECONNECT_TRIES,
+                    destination = conn.destination()
+                )
             ));
         }
         if !self.forwards.is_empty() {
@@ -180,7 +187,10 @@ impl RemoteState {
                 .iter()
                 .filter(|f| *f.state() == robotou_remote::forward::ForwardState::Up)
                 .count();
-            text.push_str(&format!(" · forwards {up}/{}", self.forwards.len()));
+            text.push_str(&format!(
+                " · {}",
+                t!("forwards {up}/{all}", up, all = self.forwards.len())
+            ));
         }
         Some(text)
     }
@@ -194,13 +204,13 @@ impl RemoteState {
         let mut parts = Vec::new();
         let kept = ws.copies.not_on_host();
         if kept > 0 {
-            parts.push(format!("{kept} not on host"));
+            parts.push(t!("{kept} not on host", kept));
         }
         if uploading > 0 {
-            parts.push(format!("saving {uploading}…"));
+            parts.push(t!("saving {uploading}…", uploading));
         }
         if fetching > 0 {
-            parts.push(format!("opening {fetching}…"));
+            parts.push(t!("opening {fetching}…", fetching));
         }
         (!parts.is_empty()).then(|| parts.join(" · "))
     }
@@ -528,7 +538,7 @@ impl App {
                 conn.disconnect();
                 self.notify(format!("SSH {}: disconnected", conn.destination()));
             }
-            None => self.notify("SSH: not connected"),
+            None => self.notify(t!("SSH: not connected")),
         }
     }
 
@@ -546,7 +556,7 @@ impl App {
         let destination = conn.destination().to_string();
         let root = host_folder(pending.root.as_deref().unwrap_or(""), &caps.home);
         if let Err(err) = self.open_workspace(&destination, &pending.key, &root) {
-            self.notify(format!("remote workspace not opened: {err}"));
+            self.notify(t!("remote workspace not opened: {err}", err));
         }
     }
 
@@ -554,16 +564,29 @@ impl App {
         let base = self
             .remote
             .cache_base()
-            .ok_or("no data directory for the remote cache")?;
-        private_dir(&base).map_err(|e| format!("cannot create {}: {e}", base.display()))?;
+            .ok_or_else(|| t!("no data directory for the remote cache"))?;
+        private_dir(&base)
+            .map_err(|e| t!("cannot create {base}: {e}", base = base.display(), e))?;
         let files = (self.remote.open_files)(&self.remote.ssh, destination, root)?;
         // A mistyped folder is said so, not opened as an empty tree.
         files
             .list_dir(&robotou_core::workspace_fs::RelPath::root())
-            .map_err(|e| format!("cannot open {destination}:{root}: {e}"))?;
+            .map_err(|e| {
+                t!(
+                    "cannot open {destination}:{root}: {e}",
+                    destination,
+                    root,
+                    e
+                )
+            })?;
         let cache_root = cache_dir(&base, key, root);
-        std::fs::create_dir_all(&cache_root)
-            .map_err(|e| format!("cannot create {}: {e}", cache_root.display()))?;
+        std::fs::create_dir_all(&cache_root).map_err(|e| {
+            t!(
+                "cannot create {cache_root}: {e}",
+                cache_root = cache_root.display(),
+                e
+            )
+        })?;
         let tree = robotou_files::FilesPane::with_backend(&cache_root, files.clone());
         let git_host = Arc::new(robotou_remote::git::SshGit::new(
             Arc::clone(&self.remote.transport),
@@ -609,10 +632,17 @@ impl App {
             copies,
         });
         let message = if kept > 0 {
-            format!("remote workspace {destination}:{root} · {kept} not on host: remote push")
+            t!(
+                "remote workspace {destination}:{root} · {kept} not on host: remote push",
+                destination,
+                root,
+                kept
+            )
         } else {
-            format!(
-                "remote workspace {destination}:{root} · remote close returns to the local project"
+            t!(
+                "remote workspace {destination}:{root} · remote close returns to the local project",
+                destination,
+                root
             )
         };
         self.notify(problem.unwrap_or(message));
@@ -674,7 +704,7 @@ impl App {
     /// not open, else another one, called `name` or numbered.
     pub(crate) fn remote_terminal_new(&mut self, name: Option<&str>) {
         let Some(ws) = self.remote.workspace.as_ref() else {
-            return self.notify("no remote workspace is open");
+            return self.notify(t!("no remote workspace is open"));
         };
         let first = format!("{} (remote)", ws.key);
         let extra = match name {
@@ -714,11 +744,11 @@ impl App {
         focus: bool,
     ) -> Result<String, String> {
         let Some(ws) = self.remote.workspace.as_ref() else {
-            return Err("open a remote workspace first: remote open".into());
+            return Err(t!("open a remote workspace first: remote open"));
         };
         let caps = match self.remote.connection.as_ref().map(|c| c.state()) {
             Some(ConnectionState::Connected(caps)) => caps.clone(),
-            _ => return Err("not connected to the host; ssh status says why".into()),
+            _ => return Err(t!("not connected to the host; ssh status says why")),
         };
         let (command, args) = terminal_command(ws, &caps, &self.remote.ssh, extra);
         let name = args[0].clone();
@@ -746,14 +776,14 @@ impl App {
     pub(crate) fn remote_run(&mut self, line: &str) -> anyhow::Result<()> {
         let name = self
             .open_remote_terminal()
-            .map_err(|why| anyhow::anyhow!("not run on the host: {why}"))?;
+            .map_err(|why| anyhow::anyhow!(t!("not run on the host: {why}", why)))?;
         let result = self
             .panes
             .get_mut(&self.docks.terminal)
             .and_then(|pane| pane.run_in_named_session(&name, line));
         match result {
             Some(Ok(())) | None => Ok(()),
-            Some(Err(why)) => Err(anyhow::anyhow!("not run on the host: {why}")),
+            Some(Err(why)) => Err(anyhow::anyhow!(t!("not run on the host: {why}", why))),
         }
     }
 
@@ -777,7 +807,11 @@ impl App {
             Some(conn) if matches!(conn.state(), ConnectionState::Connected(_)) => {
                 conn.destination().to_string()
             }
-            _ => return self.notify("not connected to a host; ssh connect or remote open first"),
+            _ => {
+                return self.notify(t!(
+                    "not connected to a host; ssh connect or remote open first"
+                ))
+            }
         };
         if self
             .remote
@@ -785,36 +819,36 @@ impl App {
             .iter()
             .any(|f| f.rule.local == rule.local)
         {
-            return self.notify(format!("port {} is already forwarded", rule.local));
+            return self.notify(t!("port {local} is already forwarded", local = rule.local));
         }
         let label = rule.label();
         match robotou_remote::forward::Forward::start(self.remote.ssh.clone(), &destination, rule) {
             Ok(forward) => {
                 self.remote.forwards.push(forward);
-                self.notify(format!("forwarding {label}"));
+                self.notify(t!("forwarding {label}", label));
             }
-            Err(why) => self.notify(format!("not forwarded: {why}")),
+            Err(why) => self.notify(t!("not forwarded: {why}", why)),
         }
     }
 
     /// `remote unforward <local port>`.
     pub(crate) fn remote_unforward(&mut self, port: &str) {
         let Ok(port) = port.trim().parse::<u16>() else {
-            return self.notify("usage: remote unforward <local port>");
+            return self.notify(t!("usage: remote unforward <local port>"));
         };
         let before = self.remote.forwards.len();
         self.remote.forwards.retain(|f| f.rule.local != port);
         if self.remote.forwards.len() == before {
-            self.notify(format!("port {port} is not forwarded"));
+            self.notify(t!("port {port} is not forwarded", port));
         } else {
-            self.notify(format!("stopped forwarding port {port}"));
+            self.notify(t!("stopped forwarding port {port}", port));
         }
     }
 
     /// `remote forwards`: each forward and its state.
     pub(crate) fn remote_list_forwards(&mut self) {
         if self.remote.forwards.is_empty() {
-            return self.notify("no port forwards; remote forward <port> adds one");
+            return self.notify(t!("no port forwards; remote forward <port> adds one"));
         }
         let now = Instant::now();
         let list: Vec<String> = self
@@ -929,15 +963,20 @@ impl App {
                     self.panes.insert(id, pane);
                 }
                 let kept = ws.copies.not_on_host();
-                let mut message = format!("remote workspace {}:{} closed", ws.destination, ws.root);
+                let mut message = t!(
+                    "remote workspace {destination}:{root} closed",
+                    destination = ws.destination,
+                    root = ws.root
+                );
                 if kept > 0 {
-                    message.push_str(&format!(
-                        "; {kept} file(s) not on the host are kept for when it opens again"
+                    message.push_str(&t!(
+                        "; {kept} file(s) not on the host are kept for when it opens again",
+                        kept
                     ));
                 }
                 self.notify(message);
             }
-            None => self.notify("no remote workspace is open"),
+            None => self.notify(t!("no remote workspace is open")),
         }
     }
 

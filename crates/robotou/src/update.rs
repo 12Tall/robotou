@@ -12,6 +12,7 @@ use std::process::Command;
 use std::time::{Duration, SystemTime};
 
 use anyhow::{bail, Context, Result};
+use robotou_core::t;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -65,23 +66,23 @@ pub fn parse_release(json: &Value, target: &str) -> Result<Release> {
     let commit = json["target_commitish"]
         .as_str()
         .filter(|c| c.len() == 40 && c.chars().all(|c| c.is_ascii_hexdigit()))
-        .context("the release names no commit")?;
+        .context(t!("the release names no commit"))?;
     let prefix = format!("robotou-{target}.");
     let asset = json["assets"]
         .as_array()
         .into_iter()
         .flatten()
         .find(|a| a["name"].as_str().is_some_and(|n| n.starts_with(&prefix)))
-        .with_context(|| format!("the release has no build for {target}"))?;
+        .with_context(|| t!("the release has no build for {target}", target))?;
     let sha256 = asset["digest"]
         .as_str()
         .and_then(|d| d.strip_prefix("sha256:"))
         .filter(|d| d.len() == 64 && d.chars().all(|c| c.is_ascii_hexdigit()))
-        .context("the release lists no SHA-256 for its download")?;
+        .context(t!("the release lists no SHA-256 for its download"))?;
     let url = asset["browser_download_url"]
         .as_str()
         .filter(|u| u.starts_with("https://github.com/"))
-        .context("the release lists no download link")?;
+        .context(t!("the release lists no download link"))?;
     Ok(Release {
         commit: commit.to_ascii_lowercase(),
         asset: asset["name"].as_str().unwrap_or_default().to_string(),
@@ -102,16 +103,16 @@ fn agent() -> ureq::Agent {
 
 /// Asks GitHub for the newest nightly build of this platform.
 pub fn latest() -> Result<Release> {
-    let target = target().context("no robotou build is published for this platform")?;
+    let target = target().context(t!("no robotou build is published for this platform"))?;
     let url = format!("https://api.github.com/repos/{REPO}/releases/tags/nightly");
     let json: Value = agent()
         .get(&url)
         .header("Accept", "application/vnd.github+json")
         .call()
-        .with_context(|| format!("cannot reach {url}"))?
+        .with_context(|| t!("cannot reach {url}", url))?
         .body_mut()
         .read_json()
-        .context("unreadable answer from GitHub")?;
+        .context(t!("unreadable answer from GitHub"))?;
     parse_release(&json, target)
 }
 
@@ -125,7 +126,10 @@ pub fn run(check: bool, force: bool, say: Say) -> Result<()> {
     let current = BUILD_COMMIT.map(|c| &c[..c.len().min(7)]);
     match current {
         Some(_) if release.is_current() && !force => {
-            say(&format!("robotou is up to date ({})", release.short()));
+            say(&t!(
+                "robotou is up to date ({release})",
+                release = release.short()
+            ));
             if let Ok(exe) = std::env::current_exe() {
                 ensure_on_path(&exe, say);
             }
@@ -142,24 +146,28 @@ pub fn run(check: bool, force: bool, say: Say) -> Result<()> {
         _ => {}
     }
     if check {
-        say(&format!(
-            "a newer robotou is available: {} (this is {}); robotou update installs it",
-            release.short(),
-            current.unwrap_or("a local build")
+        let this = match current {
+            Some(version) => version.to_string(),
+            None => t!("a local build"),
+        };
+        say(&t!(
+            "a newer robotou is available: {release} (this is {this}); robotou update installs it",
+            release = release.short(),
+            this
         ));
         return Ok(());
     }
-    let exe = std::env::current_exe().context("cannot tell where this robotou is")?;
+    let exe = std::env::current_exe().context(t!("cannot tell where this robotou is"))?;
     say(&format!(
         "downloading {} ({})…",
         release.asset,
         release.short()
     ));
     install(&release, &exe)?;
-    say(&format!(
-        "updated {} to {}; it is used from the next start",
-        exe.display(),
-        release.short()
+    say(&t!(
+        "updated {exe} to {release}; it is used from the next start",
+        exe = exe.display(),
+        release = release.short()
     ));
     ensure_on_path(&exe, say);
     Ok(())
@@ -181,21 +189,23 @@ fn ensure_on_path(exe: &Path, say: Say) {
         return;
     }
     if std::env::var("ROBOTOU_NO_MODIFY_PATH").is_ok_and(|v| v == "1") {
-        say(&format!(
-            "note: {} is not on your PATH (ROBOTOU_NO_MODIFY_PATH=1)",
-            dir.display()
+        say(&t!(
+            "note: {dir} is not on your PATH (ROBOTOU_NO_MODIFY_PATH=1)",
+            dir = dir.display()
         ));
         return;
     }
     match add_to_path(dir) {
-        Ok(Some(place)) => say(&format!(
-            "added {} to PATH in {place}; open a new terminal to use it",
-            dir.display()
+        Ok(Some(place)) => say(&t!(
+            "added {dir} to PATH in {place}; open a new terminal to use it",
+            dir = dir.display(),
+            place
         )),
         Ok(None) => {}
-        Err(e) => say(&format!(
-            "note: {} is not on your PATH and could not be added: {e:#}",
-            dir.display()
+        Err(e) => say(&t!(
+            "note: {dir} is not on your PATH and could not be added: {e}",
+            dir = dir.display(),
+            e = format!("{e:#}")
         )),
     }
 }
@@ -211,17 +221,17 @@ fn add_to_path(dir: &Path) -> Result<Option<String>> {
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .env("ROBOTOU_DIR", dir)
         .output()
-        .context("cannot run powershell")?;
+        .context(t!("cannot run powershell"))?;
     if !out.status.success() {
         bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
     }
     let added = String::from_utf8_lossy(&out.stdout).contains("added");
-    Ok(added.then(|| "your user PATH".to_string()))
+    Ok(added.then(|| t!("your user PATH")))
 }
 
 #[cfg(not(windows))]
 fn add_to_path(dir: &Path) -> Result<Option<String>> {
-    let home = std::env::var_os("HOME").context("HOME is not set")?;
+    let home = std::env::var_os("HOME").context(t!("HOME is not set"))?;
     let shell = std::env::var("SHELL").unwrap_or_default();
     let (rc, line) = path_line(Path::new(&home), &shell, dir);
     if add_line_once(&rc, &line, dir)? {
@@ -262,15 +272,15 @@ fn add_line_once(rc: &Path, line: &str, dir: &Path) -> Result<bool> {
     }
     if let Some(parent) = rc.parent() {
         std::fs::create_dir_all(parent)
-            .with_context(|| format!("cannot create {}", parent.display()))?;
+            .with_context(|| t!("cannot create {parent}", parent = parent.display()))?;
     }
     use std::io::Write;
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(rc)
-        .with_context(|| format!("cannot write {}", rc.display()))?;
-    writeln!(file, "\n{line}").with_context(|| format!("cannot write {}", rc.display()))?;
+        .with_context(|| t!("cannot write {rc}", rc = rc.display()))?;
+    writeln!(file, "\n{line}").with_context(|| t!("cannot write {rc}", rc = rc.display()))?;
     Ok(true)
 }
 
@@ -279,19 +289,19 @@ pub fn install(release: &Release, exe: &Path) -> Result<()> {
     let bytes = agent()
         .get(&release.url)
         .call()
-        .with_context(|| format!("cannot download {}", release.url))?
+        .with_context(|| t!("cannot download {url}", url = release.url))?
         .body_mut()
         .with_config()
         .limit(200 * 1024 * 1024)
         .read_to_vec()
-        .context("the download broke off")?;
+        .context(t!("the download broke off"))?;
     verify(&bytes, &release.sha256)?;
-    let dir = exe.parent().context("the binary has no folder")?;
+    let dir = exe.parent().context(t!("the binary has no folder"))?;
     // Unpacked next to the binary, so the final rename stays on one file system.
     let work = tempfile::Builder::new()
         .prefix(".robotou-update-")
         .tempdir_in(dir)
-        .with_context(|| format!("cannot write in {} (is it yours?)", dir.display()))?;
+        .with_context(|| t!("cannot write in {dir} (is it yours?)", dir = dir.display()))?;
     let archive = work.path().join(&release.asset);
     std::fs::write(&archive, &bytes)?;
     // tar unpacks both: GNU/BSD tar the .tar.gz, and Windows' own tar (bsdtar) the .zip.
@@ -301,18 +311,20 @@ pub fn install(release: &Release, exe: &Path) -> Result<()> {
         .arg("-C")
         .arg(work.path())
         .status()
-        .context("cannot run tar to unpack the download")?;
+        .context(t!("cannot run tar to unpack the download"))?;
     if !status.success() {
-        bail!("tar could not unpack {}", release.asset);
+        bail!(t!("tar could not unpack {asset}", asset = release.asset));
     }
     let name = exe_name();
-    let fresh = find(work.path(), name).with_context(|| format!("no {name} in the download"))?;
+    let fresh = find(work.path(), name).with_context(|| t!("no {name} in the download", name))?;
     let output = Command::new(&fresh)
         .arg("--version")
         .output()
-        .context("the downloaded robotou does not run here")?;
+        .context(t!("the downloaded robotou does not run here"))?;
     if !output.status.success() || !output.stdout.starts_with(b"robotou ") {
-        bail!("the downloaded robotou does not run here; nothing was changed");
+        bail!(t!(
+            "the downloaded robotou does not run here; nothing was changed"
+        ));
     }
     replace(exe, &fresh)
 }
@@ -344,7 +356,8 @@ fn find(dir: &Path, name: &str) -> Option<PathBuf> {
 /// start.
 fn replace(exe: &Path, fresh: &Path) -> Result<()> {
     let staged = exe.with_extension("new");
-    std::fs::copy(fresh, &staged).with_context(|| format!("cannot write {}", staged.display()))?;
+    std::fs::copy(fresh, &staged)
+        .with_context(|| t!("cannot write {staged}", staged = staged.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -355,13 +368,13 @@ fn replace(exe: &Path, fresh: &Path) -> Result<()> {
         let old = old_path(exe);
         let _ = std::fs::remove_file(&old);
         std::fs::rename(exe, &old)
-            .with_context(|| format!("cannot move {} aside", exe.display()))?;
+            .with_context(|| t!("cannot move {exe} aside", exe = exe.display()))?;
     }
     if let Err(err) = std::fs::rename(&staged, exe) {
         #[cfg(windows)]
         let _ = std::fs::rename(old_path(exe), exe);
         let _ = std::fs::remove_file(&staged);
-        return Err(err).with_context(|| format!("cannot replace {}", exe.display()));
+        return Err(err).with_context(|| t!("cannot replace {exe}", exe = exe.display()));
     }
     Ok(())
 }
@@ -383,7 +396,7 @@ pub fn clean_up() {
 fn verify(bytes: &[u8], expected: &str) -> Result<()> {
     let got = hex(&Sha256::digest(bytes));
     if got != expected {
-        bail!("the download does not match its SHA-256 (got {got}, expected {expected}); nothing was changed");
+        bail!(t!("the download does not match its SHA-256 (got {got}, expected {expected}); nothing was changed", got, expected));
     }
     Ok(())
 }
@@ -415,15 +428,17 @@ pub fn settings_from_toml(text: &str) -> Result<UpdateSettings, String> {
     let Some(update) = table.get("update") else {
         return Ok(settings);
     };
-    let update = update.as_table().ok_or("[update] must be a table")?;
+    let update = update
+        .as_table()
+        .ok_or_else(|| t!("[update] must be a table"))?;
     for (key, value) in update {
         let on = value
             .as_bool()
-            .ok_or_else(|| format!("[update] {key} must be true or false"))?;
+            .ok_or_else(|| t!("[update] {key} must be true or false", key))?;
         match key.as_str() {
             "check" => settings.check = on,
             "auto" => settings.auto = on,
-            _ => return Err(format!("[update] has no setting {key} (check, auto)")),
+            _ => return Err(t!("[update] has no setting {key} (check, auto)", key)),
         }
     }
     Ok(settings)
@@ -475,16 +490,20 @@ pub fn check_in_background(settings: UpdateSettings) -> Option<std::sync::mpsc::
                     .map_err(anyhow::Error::from)
                     .and_then(|exe| install(&release, &exe))
                 {
-                    Ok(()) => format!(
-                        "robotou was updated to {}; it is used from the next start",
-                        release.short()
+                    Ok(()) => t!(
+                        "robotou was updated to {release}; it is used from the next start",
+                        release = release.short()
                     ),
-                    Err(err) => format!("update to {} failed: {err:#}", release.short()),
+                    Err(err) => t!(
+                        "update to {release} failed: {err}",
+                        release = release.short(),
+                        err = format!("{err:#}")
+                    ),
                 }
             } else {
-                format!(
-                    "a newer robotou is available ({}): run robotou update",
-                    release.short()
+                t!(
+                    "a newer robotou is available ({release}): run robotou update",
+                    release = release.short()
                 )
             };
             let _ = tx.send(message);

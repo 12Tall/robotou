@@ -7,6 +7,7 @@ use std::{
 
 use anyhow::{bail, Context, Result};
 use robotou_core::keymap::Keymap;
+use robotou_core::t;
 
 pub const MAX_CONFIG_BYTES: usize = 1024 * 1024;
 
@@ -24,7 +25,7 @@ impl FileKind {
     }
     pub fn validate(self, text: &str) -> Result<()> {
         if text.len() > MAX_CONFIG_BYTES {
-            bail!("configuration exceeds the 1 MiB limit");
+            bail!(t!("configuration exceeds the 1 MiB limit"));
         }
         match self {
             Self::Config => {
@@ -53,17 +54,17 @@ fn read_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
         Err(e) => return Err(e.into()),
     };
     if !metadata.is_file() || metadata.file_type().is_symlink() {
-        bail!(
-            "{} is not a regular file (symlinks are not edited here)",
-            path.display()
-        );
+        bail!(t!(
+            "{path} is not a regular file (symlinks are not edited here)",
+            path = path.display()
+        ));
     }
     let mut bytes = Vec::new();
     fs::File::open(path)?
         .take((MAX_CONFIG_BYTES + 1) as u64)
         .read_to_end(&mut bytes)?;
     if bytes.len() > MAX_CONFIG_BYTES {
-        bail!("configuration exceeds the 1 MiB limit");
+        bail!(t!("configuration exceeds the 1 MiB limit"));
     }
     Ok(Some(bytes))
 }
@@ -78,7 +79,7 @@ impl Document {
         let path = dir.join(kind.name());
         let baseline = read_bytes(&path)?;
         let text = String::from_utf8(baseline.clone().unwrap_or_default())
-            .context("configuration is not UTF-8")?;
+            .context(t!("configuration is not UTF-8"))?;
         Ok((
             Self {
                 path,
@@ -108,7 +109,7 @@ impl Document {
         let permissions = match fs::metadata(&self.path) {
             Ok(metadata) => {
                 if metadata.permissions().readonly() {
-                    bail!("configuration file is read-only");
+                    bail!(t!("configuration file is read-only"));
                 }
                 Some(metadata.permissions())
             }
@@ -118,7 +119,7 @@ impl Document {
         let parent = self
             .path
             .parent()
-            .context("configuration has no parent directory")?;
+            .context(t!("configuration has no parent directory"))?;
         fs::create_dir_all(parent)?;
         let mut temp = tempfile::NamedTempFile::new_in(parent)?;
         temp.write_all(text.as_bytes())?;
@@ -137,7 +138,7 @@ impl Document {
     }
     fn check_conflict(&self) -> Result<()> {
         if read_bytes(&self.path)? != self.baseline {
-            bail!("file changed externally; reload to review the current file before saving (no overwrite performed)");
+            bail!(t!("file changed externally; reload to review the current file before saving (no overwrite performed)"));
         }
         Ok(())
     }

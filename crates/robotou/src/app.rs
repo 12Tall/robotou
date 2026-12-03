@@ -9,6 +9,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout as RLayout, Rect};
 use robotou_core::keymap::Keymap;
 use robotou_core::layout::split_rect;
+use robotou_core::t;
 use robotou_core::{
     neighbor_in, CommandRegistry, CommandSpec, Ctx, Diagnostic, Direction, DividerId,
     DockVisibility, HitMap, LspPos, Pane, PaneEvent, PaneId, PaneKind, Request, SplitDir, Tab,
@@ -650,7 +651,7 @@ impl App {
             self.last_save = Instant::now();
             if let Err(err) = self.save_now() {
                 tracing::warn!("autosave failed: {err:#}");
-                self.notify(format!("autosave failed: {err}"));
+                self.notify(t!("autosave failed: {err}", err));
             }
             dirty = true;
         }
@@ -882,7 +883,7 @@ impl App {
             return;
         }
         if !self.ws.select_tab_named("code") {
-            self.notify("no code tab to open the file in");
+            self.notify(t!("no code tab to open the file in"));
             return;
         }
         self.after_tab_change();
@@ -999,7 +1000,7 @@ impl App {
 
     fn run_settings_command(&mut self, id: &str, args: Vec<String>) -> anyhow::Result<()> {
         if !self.ws.select_tab_named("settings") {
-            bail!("there is no settings tab");
+            bail!(t!("there is no settings tab"));
         }
         self.after_tab_change();
         let ids = self.ws.active_tab().layout.pane_ids();
@@ -1028,7 +1029,7 @@ impl App {
             .is_some_and(|p| p.run_command(id, &args, &mut ctx));
         self.process_requests(ctx.take_requests());
         if !handled {
-            bail!("unknown command: {id}");
+            bail!(t!("unknown command: {id}", id));
         }
         Ok(())
     }
@@ -1036,7 +1037,7 @@ impl App {
     /// SQL commands always target a SQL pane in the SQL workspace, even from another tab.
     pub(crate) fn run_sql_command(&mut self, id: &str, args: Vec<String>) -> anyhow::Result<()> {
         if !self.ws.select_tab_named("sql") {
-            bail!("there is no SQL tab");
+            bail!(t!("there is no SQL tab"));
         }
         self.after_tab_change();
         let ids = self.ws.active_tab().layout.pane_ids();
@@ -1069,7 +1070,7 @@ impl App {
             .is_some_and(|p| p.run_command(id, &args, &mut ctx));
         self.process_requests(ctx.take_requests());
         if !handled {
-            bail!("unknown command: {id}");
+            bail!(t!("unknown command: {id}", id));
         }
         Ok(())
     }
@@ -1111,7 +1112,7 @@ impl App {
         let pane_id = self.browser_pane_id();
         if id != "browser.configure" {
             if !self.ws.select_tab_named("web") {
-                bail!("there is no web tab");
+                bail!(t!("there is no web tab"));
             }
             self.after_tab_change();
             self.focus_pane(pane_id);
@@ -1123,7 +1124,7 @@ impl App {
             .is_some_and(|pane| pane.run_command(id, &args, &mut ctx));
         self.process_requests(ctx.take_requests());
         if !handled {
-            bail!("unknown command: {id}");
+            bail!(t!("unknown command: {id}", id));
         }
         Ok(())
     }
@@ -1133,7 +1134,7 @@ impl App {
     fn run_terminal_command(&mut self, id: &str, args: Vec<String>) -> anyhow::Result<()> {
         if id == "term.run" {
             if args.is_empty() {
-                bail!("usage: term run <command>");
+                bail!(t!("usage: term run <command>"));
             }
             if self.remote.workspace.is_some() {
                 return self.remote_run(&args.join(" "));
@@ -1149,7 +1150,7 @@ impl App {
             .is_some_and(|pane| pane.run_command(id, &args, &mut ctx));
         self.process_requests(ctx.take_requests());
         if !handled {
-            bail!("unknown command: {id}");
+            bail!(t!("unknown command: {id}", id));
         }
         Ok(())
     }
@@ -1164,7 +1165,7 @@ impl App {
             .is_some_and(|pane| pane.run_command(id, &args, &mut ctx));
         self.process_requests(ctx.take_requests());
         if !handled {
-            bail!("unknown command: {id}");
+            bail!(t!("unknown command: {id}", id));
         }
         Ok(())
     }
@@ -1263,19 +1264,19 @@ impl App {
             "tab.next" => self.switch_tab(|ws| ws.next_tab()),
             "tab.prev" => self.switch_tab(|ws| ws.prev_tab()),
             "tab.goto" => {
-                let name = args.first().context("usage: tab <name>")?;
+                let name = args.first().context(t!("usage: tab <name>"))?;
                 if !self.ws.select_tab_named(name) {
-                    bail!("no tab named {name}");
+                    bail!(t!("no tab named {name}", name));
                 }
                 self.after_tab_change();
             }
             "pane.focus" => {
-                let text = args.first().context("usage: pane.focus <number>")?;
-                let number: usize = text.parse().context("pane number must be a number")?;
+                let text = args.first().context(t!("usage: pane.focus <number>"))?;
+                let number: usize = text.parse().context(t!("pane number must be a number"))?;
                 let id = *self
                     .numbered_panes()
                     .get(number.wrapping_sub(1))
-                    .context("no pane with that number")?;
+                    .context(t!("no pane with that number"))?;
                 self.focus_pane(id);
             }
             "focus.left" => self.move_focus(Direction::Left),
@@ -1311,7 +1312,7 @@ impl App {
             }
             "editor.open" => {
                 if args.is_empty() {
-                    bail!("usage: open <path>");
+                    bail!(t!("usage: open <path>"));
                 }
                 self.open_file(PathBuf::from(args.join(" ")));
             }
@@ -1329,24 +1330,25 @@ impl App {
             "context.open" => self.open_context_menu_by_key(),
             "session.save" => {
                 if let Some(name) = args.first() {
-                    robotou_core::session::session_path(name).context("invalid session name")?;
+                    robotou_core::session::session_path(name)
+                        .context(t!("invalid session name"))?;
                 }
                 if !self.persist {
                     // Saving is off, e.g. the saved session is a remote workspace this build
                     // cannot open: only an explicit new name turns it on.
                     match args.first() {
                         Some(name) if *name != self.session_name => self.persist = true,
-                        _ => bail!(
-                            "not saving over session {}: use session save <new name>",
-                            self.session_name
-                        ),
+                        _ => bail!(t!(
+                            "not saving over session {name}: use session save <new name>",
+                            name = self.session_name
+                        )),
                     }
                 }
                 if let Some(name) = args.first() {
                     self.session_name = name.clone();
                 }
                 self.save_now()?;
-                self.notify(format!("session saved: {}", self.session_name));
+                self.notify(t!("session saved: {name}", name = self.session_name));
             }
             "remote.open" => match args.first() {
                 Some(target) => {
@@ -1388,13 +1390,13 @@ impl App {
             }
             "otp.open" => {
                 if !self.ws.select_tab_named("otp") {
-                    bail!("there is no otp tab");
+                    bail!(t!("there is no otp tab"));
                 }
                 self.after_tab_change();
             }
             "app.settings" => {
                 if !self.ws.select_tab_named("settings") {
-                    bail!("there is no settings tab");
+                    bail!(t!("there is no settings tab"));
                 }
                 self.after_tab_change();
             }
@@ -1407,9 +1409,9 @@ impl App {
             "remote.diff" => self.remote_diff(),
             "remote.forward" => match args.first() {
                 Some(spec) => self.remote_forward(spec),
-                None => self.notify(
-                    "usage: remote forward <port>, <local>:<remote> or <local>:<host>:<remote>",
-                ),
+                None => self.notify(t!(
+                    "usage: remote forward <port>, <local>:<remote> or <local>:<host>:<remote>"
+                )),
             },
             "remote.unforward" => self.remote_unforward(&args.join(" ")),
             "remote.forwards" => self.remote_list_forwards(),
@@ -1423,26 +1425,27 @@ impl App {
                 let text = self
                     .remote
                     .status(Instant::now())
-                    .unwrap_or_else(|| "SSH: not connected".to_string());
+                    .unwrap_or_else(|| t!("SSH: not connected"));
                 self.notify(text);
             }
             "session.load" => {
                 let name = args
                     .first()
-                    .context("usage: session load <session>")?
+                    .context(t!("usage: session load <session>"))?
                     .clone();
                 self.load_named(&name)?;
-                self.notify(format!("loaded session {name}"));
+                self.notify(t!("loaded session {name}", name));
             }
             "app.quit" | "app.detach" => {
                 let unsaved = self.unsaved_files();
                 if !unsaved.is_empty() && !self.quit_armed {
                     self.quit_armed = true;
-                    self.notify(format!(
-                        "unsaved files: {} — {} again to confirm",
-                        unsaved.join(", "),
-                        if id == "app.quit" { "quit" } else { "detach" }
-                    ));
+                    let files = unsaved.join(", ");
+                    self.notify(if id == "app.quit" {
+                        t!("unsaved files: {files} — quit again to confirm", files)
+                    } else {
+                        t!("unsaved files: {files} — detach again to confirm", files)
+                    });
                     return Ok(());
                 }
                 if id == "app.quit" {
@@ -1453,7 +1456,7 @@ impl App {
                     self.detached = true;
                 }
                 if let Err(err) = self.save_now() {
-                    self.notify(format!("save failed: {err}"));
+                    self.notify(t!("save failed: {err}", err));
                 }
                 self.lsp.shutdown_all();
                 self.quit = true;
@@ -1462,7 +1465,7 @@ impl App {
             "lsp.jump" => {
                 let path = args
                     .first()
-                    .context("usage: lsp.jump <path> <line> <col>")?;
+                    .context(t!("usage: lsp.jump <path> <line> <col>"))?;
                 let number = |i: usize| args.get(i).and_then(|s| s.parse::<u32>().ok());
                 let pos = LspPos::new(number(1).unwrap_or(0), number(2).unwrap_or(0));
                 self.jump_to(PathBuf::from(path), pos);
@@ -1475,7 +1478,7 @@ impl App {
             "nav.forward" => self.nav_forward(),
             other => {
                 if !self.offer_to_panes(other, &args) {
-                    bail!("unknown command: {other}");
+                    bail!(t!("unknown command: {other}", other));
                 }
             }
         }
@@ -1540,13 +1543,13 @@ impl App {
 
     pub(crate) fn split_focused(&mut self, dir: SplitDir) -> anyhow::Result<()> {
         if self.focus != Focus::Center {
-            bail!("focus a centre pane to split it");
+            bail!(t!("focus a centre pane to split it"));
         }
         let new = self.ws.alloc_pane_id();
         let tab = self.ws.active_tab_mut();
         let target = tab.focus;
         if !tab.layout.split(target, dir, new) {
-            bail!("cannot split here");
+            bail!(t!("cannot split here"));
         }
         tab.focus = new;
         self.panes
@@ -1567,7 +1570,7 @@ impl App {
                 let id = tab.focus;
                 let ids = tab.layout.pane_ids();
                 if ids.len() <= 1 {
-                    bail!("cannot close the last pane");
+                    bail!(t!("cannot close the last pane"));
                 }
                 let index = ids.iter().position(|p| *p == id).unwrap_or(0);
                 tab.layout.remove(id);
@@ -1585,7 +1588,7 @@ impl App {
                 let tab = self.ws.active_tab_mut();
                 let id = tab.focus;
                 if !tab.layout.resize(id, dir, RESIZE_STEP) {
-                    bail!("no split to resize that way");
+                    bail!(t!("no split to resize that way"));
                 }
             }
             Focus::Dock(kind) => {
@@ -1609,7 +1612,7 @@ impl App {
                     (DockKind::Terminal, Direction::Down) => {
                         sizes.bottom_height = grow(sizes.bottom_height, -DOCK_STEP, 3, 60)
                     }
-                    _ => bail!("nothing to resize in that direction"),
+                    _ => bail!(t!("nothing to resize in that direction")),
                 }
             }
         }
@@ -1651,10 +1654,9 @@ impl App {
             })
             .collect();
         lines.push(String::new());
-        lines.push(
+        lines.push(t!(
             "Mouse: click, wheel and drag work. Shift+drag selects text in most terminals."
-                .to_string(),
-        );
+        ));
         let new = self.ws.alloc_pane_id();
         let kind = PaneKind::Placeholder("keys".into());
         self.panes.insert(
@@ -1691,7 +1693,7 @@ fn parse_direction(text: Option<&str>) -> anyhow::Result<Direction> {
         Some("right") => Ok(Direction::Right),
         Some("up") => Ok(Direction::Up),
         Some("down") => Ok(Direction::Down),
-        _ => bail!("usage: pane.resize left|right|up|down"),
+        _ => bail!(t!("usage: pane.resize left|right|up|down")),
     }
 }
 

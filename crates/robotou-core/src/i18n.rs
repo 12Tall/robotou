@@ -196,6 +196,28 @@ pub fn trf(text: &str, args: &[(&str, &str)]) -> String {
     out
 }
 
+/// `text` (an English literal) translated, with its `{name}` places filled like `format!`'s:
+/// `t!("no tab named {name}", name)` takes `name` from scope, `t!("{n} left", n = count)`
+/// gives it. Without places it is [`tr`].
+#[macro_export]
+macro_rules! t {
+    ($text:literal $(,)?) => {
+        $crate::i18n::tr($text).to_string()
+    };
+    ($text:literal, $($name:ident $(= $value:expr)?),+ $(,)?) => {
+        $crate::i18n::trf(
+            $text,
+            &[$((stringify!($name), &$crate::t!(@value $name $(= $value)?) as &str)),+],
+        )
+    };
+    (@value $name:ident) => {
+        $name.to_string()
+    };
+    (@value $name:ident = $value:expr) => {
+        ($value).to_string()
+    };
+}
+
 /// `text` padded with spaces to `width` cells: translated text is often wider than it has
 /// characters (CJK characters take two cells each), so `{:<n}` would not line it up.
 pub fn pad(text: &str, width: usize) -> String {
@@ -246,6 +268,22 @@ mod tests {
             );
         });
         with_lang(Lang::Ja, || assert_eq!(tr("close"), "閉じる"));
+        let name = "claude";
+        with_lang(Lang::ZhCn, || {
+            assert_eq!(crate::t!("close"), "关闭");
+            assert_eq!(
+                crate::t!("yes: new chats use {name}", name),
+                "是：新对话使用 claude"
+            );
+            assert_eq!(
+                crate::t!("yes: new chats use {name}", name = 3),
+                "是：新对话使用 3"
+            );
+        });
+        assert_eq!(
+            crate::t!("missing {n} of {m}", n = 1, m = 2),
+            "missing 1 of 2"
+        );
         assert_eq!(pad("関閉", 6), "関閉  ");
         assert_eq!(tr("close"), "close");
     }

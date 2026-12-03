@@ -8,6 +8,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
+use robotou_core::i18n::tr;
+use robotou_core::t;
 use robotou_remote::forward::ForwardRule;
 use robotou_remote::ConnectionState;
 
@@ -56,17 +58,17 @@ impl PortsState {
         let result = match rx.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return false,
-            Err(TryRecvError::Disconnected) => Err("the listing stopped".into()),
+            Err(TryRecvError::Disconnected) => Err(t!("the listing stopped")),
         };
         self.pending = None;
         match result {
             Ok(ports) => {
                 self.note = ports.is_empty().then(|| {
-                    "the host listens on no TCP port (or ss/netstat/lsof are missing)".into()
+                    t!("the host listens on no TCP port (or ss/netstat/lsof are missing)")
                 });
                 self.listening = ports;
             }
-            Err(why) => self.note = Some(format!("cannot list the host's ports: {why}")),
+            Err(why) => self.note = Some(t!("cannot list the host's ports: {why}", why)),
         }
         true
     }
@@ -85,7 +87,11 @@ pub fn rows(state: &PortsState, forwards: &[(ForwardRule, String)]) -> Vec<(Stri
             .map(|l| format!("  {}", l.program))
             .unwrap_or_default();
         rows.push((
-            format!("⇄ {}  {status}{program}  · Enter stops", rule.label()),
+            format!(
+                "⇄ {}  {status}{program}  · {}",
+                rule.label(),
+                tr("Enter stops")
+            ),
             PortAction::Stop(rule.local),
         ));
     }
@@ -110,8 +116,9 @@ pub fn rows(state: &PortsState, forwards: &[(ForwardRule, String)]) -> Vec<(Stri
         };
         rows.push((
             format!(
-                "  {:<6}{program}  · Enter forwards to localhost:{local}",
-                l.port
+                "  {:<6}{program}  · {}",
+                l.port,
+                t!("Enter forwards to localhost:{local}", local)
             ),
             PortAction::Forward(spec),
         ));
@@ -125,7 +132,11 @@ pub fn rows(state: &PortsState, forwards: &[(ForwardRule, String)]) -> Vec<(Stri
         let taken = forwards.iter().any(|(r, _)| r.local == rule.local);
         if !taken {
             rows.push((
-                format!("+ forward {}  (as typed)", rule.label()),
+                format!(
+                    "+ {}  ({})",
+                    t!("forward {rule}", rule = rule.label()),
+                    tr("as typed")
+                ),
                 PortAction::Forward(typed.to_string()),
             ));
         }
@@ -197,7 +208,9 @@ impl App {
                 conn.destination().to_string()
             }
             _ => {
-                return self.notify("not connected to a host: ssh connect or remote open first");
+                return self.notify(t!(
+                    "not connected to a host: ssh connect or remote open first"
+                ));
             }
         };
         let (tx, rx) = channel();
@@ -211,7 +224,7 @@ impl App {
             let _ = tx.send(result);
         });
         self.mode = Mode::Ports(PortsState {
-            note: Some("asking the host which ports it listens on…".into()),
+            note: Some(t!("asking the host which ports it listens on…")),
             pending: Some(rx),
             ..PortsState::default()
         });

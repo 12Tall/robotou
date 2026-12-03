@@ -1,5 +1,5 @@
 //! Every piece of robotou's chrome has a Chinese and a Japanese translation: command titles,
-//! hints, menus, mode names and keys, and every literal the code passes to `tr`/`trf`.
+//! hints, menus, mode names and keys, and every literal the code passes to `tr`/`trf`/`t!`.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -111,7 +111,7 @@ fn chrome() -> BTreeSet<String> {
     out
 }
 
-/// The text literals passed to `tr(` and `trf(` in robotou's sources.
+/// The text literals passed to `tr(`, `trf(` and `t!(` in robotou's sources.
 fn literals() -> Vec<String> {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let mut files = Vec::new();
@@ -145,12 +145,18 @@ fn literals() -> Vec<String> {
             .split("#[cfg(test)]\nmod tests {")
             .next()
             .unwrap_or_default();
-        for call in ["tr(", "trf("] {
-            let mut rest = text;
+        // Examples in comments are not shown.
+        let text: String = text
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        for call in ["tr(", "trf(", "t!("] {
+            let mut rest = text.as_str();
             while let Some(at) = rest.find(call) {
                 let before = rest[..at].chars().last();
                 rest = &rest[at + call.len()..];
-                // `tr(` inside another name (`attr(`) is not ours.
+                // `tr(` inside another name (`attr(`, `print!(`) is not ours.
                 if before.is_some_and(|c| c.is_alphanumeric() || c == '_') {
                     continue;
                 }
@@ -229,4 +235,32 @@ fn the_screen_is_shown_in_the_chosen_language() {
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(app.ws.active_tab().layout.pane_ids().len(), 2);
     });
+}
+
+#[test]
+fn messages_and_pane_text_are_shown_in_the_chosen_language() {
+    let mut app = App::new_default();
+    with_lang(Lang::ZhCn, || {
+        let err = app.execute("tab.goto", vec!["nope".into()]).unwrap_err();
+        assert_eq!(err.to_string(), "没有名为 nope 的标签页");
+        // A message from a command line that names no command.
+        app.execute("cmdline.open", Vec::new()).unwrap();
+        for c in "frobnicate".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let screen = crate::tests::screen(&mut app);
+        assert!(screen.contains("未知的命令：frobnicate"), "{screen}");
+    });
+    with_lang(Lang::Ja, || {
+        let problems = crate::panes::make_pane(&PaneKind::Problems, &Value::Null);
+        assert_eq!(problems.title(), "問題（エラー 0 件、警告 0 件）");
+    });
+    // English stays as the code writes it.
+    assert_eq!(
+        app.execute("tab.goto", vec!["nope".into()])
+            .unwrap_err()
+            .to_string(),
+        "no tab named nope"
+    );
 }

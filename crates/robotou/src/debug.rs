@@ -12,6 +12,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use robotou_core::t;
 use robotou_core::{
     DebugFrame, DebugMarks, DebugScope, DebugVar, DebugView, LspPos, PaneEvent, PaneKind,
 };
@@ -115,7 +116,7 @@ impl DebugState {
             .collect();
         let Some(session) = &self.session else {
             return DebugView {
-                status: "No debug session.".into(),
+                status: t!("No debug session."),
                 breakpoints,
                 ..DebugView::default()
             };
@@ -186,7 +187,7 @@ impl App {
                 if paused {
                     self.with_session(Session::resume);
                 } else if self.debug.active() {
-                    self.notify("the program is running; Shift+F5 stops it");
+                    self.notify(t!("the program is running; Shift+F5 stops it"));
                 } else {
                     self.debug_start(&[]);
                 }
@@ -199,7 +200,7 @@ impl App {
                 if self.debug.active() {
                     self.with_session(Session::stop);
                 } else {
-                    self.notify("no program is being debugged");
+                    self.notify(t!("no program is being debugged"));
                 }
             }
             "debug.toggle_breakpoint" => self.toggle_breakpoint(),
@@ -214,14 +215,18 @@ impl App {
                 self.with_session(|s| s.toggle(scope, row));
             }
             "debug.open" => self.open_debug_pane(),
-            _ => self.notify(format!("unknown debug command {id}")),
+            _ => self.notify(t!("unknown debug command {id}", id)),
         }
     }
 
     fn with_session(&mut self, act: impl FnOnce(&mut Session)) {
         match self.debug.session.as_mut() {
             Some(session) if !session.ended() => act(session),
-            _ => return self.notify("no program is being debugged; debug <program> starts one"),
+            _ => {
+                return self.notify(t!(
+                    "no program is being debugged; debug <program> starts one"
+                ))
+            }
         }
         self.debug_changed();
     }
@@ -263,9 +268,9 @@ impl App {
         // editor's (the adapter and the gutter compare paths as text).
         let program = root.join(words[0].replace('/', std::path::MAIN_SEPARATOR_STR));
         if host.is_none() && !program.is_file() {
-            return self.notify(format!(
-                "no program at {}; build it first (e.g. cargo build)",
-                program.display()
+            return self.notify(t!(
+                "no program at {program}; build it first (e.g. cargo build)",
+                program = program.display()
             ));
         }
         if let Some(mut old) = self.debug.session.take() {
@@ -279,9 +284,10 @@ impl App {
         let client = match (self.debug.spawn)(&argv, &root, map) {
             Ok(client) => client,
             Err(err) => {
-                return self.notify(format!(
-                    "cannot start the debugger ({}): {err}",
-                    self.debug.adapter.join(" ")
+                return self.notify(t!(
+                    "cannot start the debugger ({adapter}): {err}",
+                    adapter = self.debug.adapter.join(" "),
+                    err
                 ))
             }
         };
@@ -306,7 +312,7 @@ impl App {
             .and_then(|id| self.panes.get(&id))
             .and_then(|pane| pane.location());
         let Some((path, pos)) = place else {
-            return self.notify("open a file in the editor first");
+            return self.notify(t!("open a file in the editor first"));
         };
         let line = pos.line + 1;
         let lines = self.debug.breakpoints.entry(path.clone()).or_default();

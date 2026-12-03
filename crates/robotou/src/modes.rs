@@ -7,6 +7,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use robotou_core::cmdline::parse_cmdline;
 use robotou_core::command::Resolved;
 use robotou_core::i18n::tr;
+use robotou_core::t;
 use robotou_core::{CommandSpec, MenuItem};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
@@ -142,7 +143,7 @@ impl HostPickerState {
             .any(|h| h.destination == typed || h.profile.as_deref() == Some(typed));
         if !typed.is_empty() && !typed.contains(char::is_whitespace) && !listed {
             rows.push(HostChoice {
-                label: format!("⇄ {typed}  (as typed)"),
+                label: format!("⇄ {typed}  ({})", tr("as typed")),
                 destination: typed.to_string(),
                 profile: None,
             });
@@ -1110,11 +1111,13 @@ impl App {
 /// of other panes' commands with that action.
 fn unknown_command(name: &str, names: &[String]) -> String {
     match names {
-        [] => format!("unknown command: {name}"),
-        [only] => format!("unknown command: {name} — did you mean {only}?"),
-        [rest @ .., last] => format!(
-            "unknown command: {name} — did you mean {} or {last}?",
-            rest.join(", ")
+        [] => t!("unknown command: {name}", name),
+        [only] => t!("unknown command: {name} — did you mean {only}?", name, only),
+        [rest @ .., last] => t!(
+            "unknown command: {name} — did you mean {some} or {last}?",
+            name,
+            some = rest.join(", "),
+            last
         ),
     }
 }

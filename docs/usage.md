@@ -272,8 +272,12 @@ The following are translated:
 - the menus
 - the welcome page
 - the Settings page and the provider wizard
+- messages in the status bar, errors, and the command line's own output (`robotou update`, say)
+- the SQL, Sessions, 2FA codes, Problems, Usages and Debug panes
 
-Messages and the inside of panes (SQL results, git, agent, debug) are still English for now.
+Still English for now: the inside of the files, git, terminal, editor, agent and web panes.
+Never translated: what you type (commands, SQL), file names, what programs print, and what the
+agent's tools tell the model.
 What you type stays the same in every language: command words (`sql connect`, `split`), tab
 names and file names are never translated.
 
