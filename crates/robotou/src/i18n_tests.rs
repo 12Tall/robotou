@@ -136,7 +136,10 @@ fn literals() -> Vec<String> {
         {
             continue;
         }
-        let text = std::fs::read_to_string(&file).unwrap();
+        // Windows checkouts may have CRLF line endings.
+        let text = std::fs::read_to_string(&file)
+            .unwrap()
+            .replace("\r\n", "\n");
         // Tests pass text of their own.
         let text = text
             .split("#[cfg(test)]\nmod tests {")
