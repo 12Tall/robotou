@@ -12,7 +12,7 @@ use serde_json::Value;
 use crate::app::App;
 use crate::modes::{CmdLineState, GotoState, HostPickerState, Mode, MENU_GLOBAL};
 
-const KINDS: [PaneKind; 13] = [
+const KINDS: [PaneKind; 14] = [
     PaneKind::Editor,
     PaneKind::Files,
     PaneKind::Git,
@@ -26,6 +26,7 @@ const KINDS: [PaneKind; 13] = [
     PaneKind::Debug,
     PaneKind::Sessions,
     PaneKind::Otp,
+    PaneKind::Mail,
 ];
 
 /// Whether `text` is a word to translate rather than a key, a name or a symbol.
@@ -106,6 +107,10 @@ fn chrome() -> BTreeSet<String> {
     }
     for literal in literals() {
         add(&literal);
+    }
+    // The mail tab's form labels, drawn through `tr` from constants.
+    for text in crate::panes::mail::texts() {
+        add(text);
     }
     out.extend(labels);
     out

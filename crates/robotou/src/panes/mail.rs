@@ -1,0 +1,1903 @@
+//! The mail tab: IMAP and SMTP accounts, read and written as text. Like the OTP tab it belongs to
+//! the user, not to a workspace, so it is the same on every host.
+//!
+//! The accounts and their passwords or tokens are kept in a sealed vault
+//! (`<data dir>/mail/accounts.json`, see `robotou_mail::vault`) with a passphrase of its own,
+//! asked once per run; the tab locks again after [`AUTO_LOCK`] without a key press here (not
+//! while a message is being written), or with `L`. Each account's network work runs on its own
+//! thread (`robotou_mail::Worker`).
+//!
+//! Keys in the list: ↑↓ choose, Enter read, c write, r reply, R reply to all, f forward,
+//! d delete, u read/unread, s star, g refresh, M more, F folders, Tab next account,
+//! A add an account, X remove it, L lock.
+
+mod fields;
+
+use std::path::PathBuf;
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::time::{Duration, Instant};
+
+use ratatui::buffer::Buffer;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Paragraph, Widget};
+use robotou_core::clipboard::Clipboard;
+use robotou_core::i18n::{pad, tr};
+use robotou_core::t;
+use robotou_core::{Ctx, Handled, Pane, PaneKind};
+use robotou_mail::account::{self, Account, Auth};
+use robotou_mail::imap::{Folder, Role};
+use robotou_mail::message::{self, Message, Summary};
+use robotou_mail::net::{Security, Server};
+use robotou_mail::oauth::{self, OAuthError, Provider, SignIn, Tokens};
+use robotou_mail::{Draft, MailError, Reply, Request, Vault, VaultError, Worker};
+use robotou_otp::Cost;
+use unicode_width::UnicodeWidthStr;
+use zeroize::Zeroizing;
+
+use self::fields::{Field, Form, FormField};
+use super::list::{render_rows, ListCursor};
+
+/// How long the tab stays open without a key press in it.
+pub const AUTO_LOCK: Duration = Duration::from_secs(10 * 60);
+
+/// Passphrases shorter than this are refused for a new vault.
+const MIN_PASSPHRASE: usize = 8;
+
+/// Messages fetched at first, and added by M.
+const PAGE: u32 = 50;
+
+/// How long a browser sign-in may take.
+const SIGN_IN_WAIT: Duration = Duration::from_secs(5 * 60);
+
+/// The vault file under the data dir.
+pub fn vault_path() -> Option<PathBuf> {
+    robotou_core::config::data_dir().map(|d| d.join("mail").join("accounts.json"))
+}
+
+/// Opens `url` in the system's browser; false when there is no way to.
+fn open_in_system_browser(url: &str) -> bool {
+    use std::process::{Command, Stdio};
+    let mut command = if cfg!(target_os = "windows") {
+        let mut c = Command::new("rundll32");
+        c.args(["url.dll,FileProtocolHandler", url]);
+        c
+    } else if cfg!(target_os = "macos") {
+        let mut c = Command::new("open");
+        c.arg(url);
+        c
+    } else {
+        let mut c = Command::new("xdg-open");
+        c.arg(url);
+        c
+    };
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .is_ok()
+}
+
+// Form labels and choices: English, translated where drawn (see `texts`).
+const ADDRESS: &str = "Address";
+const NAME: &str = "Your name";
+const SIGN_IN: &str = "Sign in with";
+const PASSWORD: &str = "Password";
+const CLIENT_ID: &str = "Client ID";
+const CLIENT_SECRET: &str = "Client secret";
+const LOGIN: &str = "User name";
+const IMAP_HOST: &str = "IMAP server";
+const IMAP_PORT: &str = "IMAP port";
+const IMAP_SECURITY: &str = "IMAP security";
+const SMTP_HOST: &str = "SMTP server";
+const SMTP_PORT: &str = "SMTP port";
+const SMTP_SECURITY: &str = "SMTP security";
+const TO: &str = "To";
+const CC: &str = "Cc";
+const BCC: &str = "Bcc";
+const SUBJECT: &str = "Subject";
+const BODY: &str = "Message";
+const BY_PASSWORD: &str = "password";
+const MICROSOFT: &str = "Microsoft";
+const GOOGLE: &str = "Google";
+const TLS: &str = "TLS";
+const STARTTLS: &str = "STARTTLS";
+const PLAIN: &str = "plain (this machine only)";
+
+/// Text the tab draws through `tr` without a literal at the call: form labels and choices.
+#[cfg(test)]
+pub fn texts() -> Vec<&'static str> {
+    vec![
+        ADDRESS,
+        NAME,
+        SIGN_IN,
+        PASSWORD,
+        CLIENT_ID,
+        CLIENT_SECRET,
+        LOGIN,
+        IMAP_HOST,
+        IMAP_PORT,
+        IMAP_SECURITY,
+        SMTP_HOST,
+        SMTP_PORT,
+        SMTP_SECURITY,
+        TO,
+        CC,
+        BCC,
+        SUBJECT,
+        BODY,
+        BY_PASSWORD,
+        PLAIN,
+        // The headers of a message read.
+        "From",
+        "Date",
+        // What each provider signs in with (`account::Preset::note`).
+        "app password or Google sign-in",
+        "Microsoft sign-in only: passwords are refused",
+        "app-specific password",
+        "app password",
+        "authorization code from QQ Mail settings",
+        "authorization code from the mailbox settings",
+        // Hints of the views past the first.
+        "read",
+        "write",
+        "reply",
+        "reply all",
+        "forward",
+        "read/unread",
+        "star",
+        "folders",
+        "next account",
+        "add account",
+        "save attachment",
+        "next field",
+        "copy address",
+        "yes",
+    ]
+}
+
+fn security_name(s: Security) -> &'static str {
+    match s {
+        Security::Tls => TLS,
+        Security::StartTls => STARTTLS,
+        Security::Plain => PLAIN,
+    }
+}
+
+fn security_of(name: &str) -> Security {
+    match name {
+        STARTTLS => Security::StartTls,
+        PLAIN => Security::Plain,
+        _ => Security::Tls,
+    }
+}
+
+/// What to do once a message being fetched arrives.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Then {
+    Read,
+    Reply,
+    ReplyAll,
+    Forward,
+}
+
+/// One account, its thread and what the tab shows of it.
+struct Mailbox {
+    worker: Worker,
+    folders: Vec<Folder>,
+    /// The folder shown (its server name).
+    folder: String,
+    messages: Vec<Summary>,
+    total: u32,
+    /// How many of the newest messages are asked for.
+    count: u32,
+    cursor: ListCursor,
+    loading: bool,
+    /// The message being fetched, and what then.
+    opening: Option<(u32, Then)>,
+}
+
+impl Mailbox {
+    fn start(account: Account) -> Self {
+        let worker = Worker::spawn(account);
+        let mut b = Self {
+            worker,
+            folders: Vec::new(),
+            folder: "INBOX".into(),
+            messages: Vec::new(),
+            total: 0,
+            count: PAGE,
+            cursor: ListCursor::default(),
+            loading: false,
+            opening: None,
+        };
+        b.worker.send(Request::Folders);
+        b.refresh();
+        b
+    }
+
+    fn refresh(&mut self) {
+        self.loading = true;
+        self.worker.send(Request::List {
+            folder: self.folder.clone(),
+            count: self.count,
+        });
+    }
+
+    fn folder_with(&self, role: Role) -> Option<String> {
+        self.folders
+            .iter()
+            .find(|f| f.role == Some(role))
+            .map(|f| f.name.clone())
+    }
+
+    fn shown_folder(&self) -> String {
+        self.folders
+            .iter()
+            .find(|f| f.name == self.folder)
+            .map_or_else(|| self.folder.clone(), |f| f.shown.clone())
+    }
+
+    fn selected(&self) -> Option<&Summary> {
+        self.messages.get(self.cursor.selected)
+    }
+}
+
+/// A message read.
+struct Reading {
+    account: usize,
+    folder: String,
+    uid: u32,
+    raw: Vec<u8>,
+    message: Box<Message>,
+    scroll: usize,
+    /// Saving an attachment: its number and the path being typed.
+    save: Option<(usize, Field)>,
+}
+
+/// A message being written.
+struct Compose {
+    account: usize,
+    form: Form,
+    sending: bool,
+    /// The message answered: In-Reply-To and References.
+    in_reply_to: Option<String>,
+    references: Vec<String>,
+    /// The message read before, to go back to.
+    back: Option<Box<Reading>>,
+}
+
+/// A browser sign-in under way for a new account.
+struct SigningIn {
+    form: Form,
+    url: String,
+    done: Receiver<Result<Tokens, OAuthError>>,
+}
+
+enum View {
+    List,
+    Folders(ListCursor),
+    Read(Box<Reading>),
+    Compose(Box<Compose>),
+    AddAccount(Box<Form>),
+    SigningIn(Box<SigningIn>),
+}
+
+/// A question a key answers: y does it.
+enum Confirm {
+    DeleteMessage { folder: String, uid: u32 },
+    RemoveAccount(usize),
+    Discard,
+}
+
+struct Open {
+    vault: Vault,
+    boxes: Vec<Mailbox>,
+    current: usize,
+    view: View,
+    confirm: Option<Confirm>,
+}
+
+enum State {
+    /// No vault file yet: choose a passphrase, then type it again.
+    Create {
+        first: Field,
+        again: Option<Field>,
+    },
+    Locked(Field),
+    Unlocking(Receiver<Result<Vault, VaultError>>),
+    Open(Box<Open>),
+    /// No data dir: nowhere to keep a vault.
+    NoPlace,
+}
+
+/// The mail tab.
+pub struct MailPane {
+    path: Option<PathBuf>,
+    cost: Cost,
+    state: State,
+    clipboard: Clipboard,
+    message: Option<(String, bool)>,
+    last_key: Instant,
+    open_url: fn(&str) -> bool,
+    /// The token endpoints of sign-ins (replaced in tests).
+    endpoints: fn(Provider) -> oauth::Endpoints,
+}
+
+impl Default for MailPane {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// `~/x` is the home folder's `x`.
+fn expand_home(text: &str) -> PathBuf {
+    match text.strip_prefix("~/") {
+        Some(rest) => std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join(rest))
+            .unwrap_or_else(|| PathBuf::from(text)),
+        None => PathBuf::from(text),
+    }
+}
+
+/// A file name that is safe to write: no folders, no leading dot.
+fn safe_file_name(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let clean: String = base
+        .chars()
+        .map(|c| {
+            if c.is_control() || ":*?\"<>|".contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let clean = clean.trim_start_matches('.').trim();
+    if clean.is_empty() {
+        "attachment".into()
+    } else {
+        clean.to_string()
+    }
+}
+
+impl MailPane {
+    pub fn new() -> Self {
+        Self::with(vault_path(), Cost::MODERATE, Clipboard::new())
+    }
+
+    pub fn with(path: Option<PathBuf>, cost: Cost, clipboard: Clipboard) -> Self {
+        Self {
+            state: Self::start(path.as_ref()),
+            path,
+            cost,
+            clipboard,
+            message: None,
+            last_key: Instant::now(),
+            open_url: open_in_system_browser,
+            endpoints: Provider::endpoints,
+        }
+    }
+
+    fn start(path: Option<&PathBuf>) -> State {
+        match path {
+            None => State::NoPlace,
+            Some(p) if p.exists() => State::Locked(Field::secret()),
+            Some(_) => State::Create {
+                first: Field::secret(),
+                again: None,
+            },
+        }
+    }
+
+    fn say(&mut self, text: impl Into<String>) {
+        self.message = Some((text.into(), false));
+    }
+
+    fn warn(&mut self, text: impl Into<String>) {
+        self.message = Some((text.into(), true));
+    }
+
+    fn open_mut(&mut self) -> Option<&mut Open> {
+        match &mut self.state {
+            State::Open(open) => Some(open),
+            _ => None,
+        }
+    }
+
+    fn lock(&mut self) {
+        if matches!(self.state, State::Open(_)) {
+            // Dropping the workers ends their threads (and signs out).
+            self.state = Self::start(self.path.as_ref());
+            self.say(t!("locked"));
+        }
+    }
+
+    fn unlock(&mut self, passphrase: Zeroizing<String>, create: bool) {
+        let Some(path) = self.path.clone() else {
+            return;
+        };
+        let cost = self.cost;
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let result = if create {
+                Vault::create(&path, &passphrase, cost)
+            } else {
+                Vault::open(&path, &passphrase)
+            };
+            let _ = tx.send(result);
+        });
+        self.state = State::Unlocking(rx);
+        self.message = None;
+    }
+
+    fn save_vault(&mut self) {
+        let Some(open) = self.open_mut() else { return };
+        if let Err(e) = open.vault.save() {
+            self.warn(t!("not saved: {e}", e));
+        }
+    }
+
+    /// Whether a field is being typed: pasted text goes there.
+    fn takes_text(&self) -> bool {
+        match &self.state {
+            State::Locked(_) | State::Create { .. } => true,
+            State::Open(open) => match &open.view {
+                View::Compose(_) | View::AddAccount(_) => true,
+                View::Read(r) => r.save.is_some(),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn paste(&mut self, text: &str) {
+        match &mut self.state {
+            State::Locked(f) => f.paste(text),
+            State::Create { first, again } => again.as_mut().unwrap_or(first).paste(text),
+            State::Open(open) => match &mut open.view {
+                View::Compose(c) => c.form.paste(text),
+                View::AddAccount(form) => form.paste(text),
+                View::Read(r) => {
+                    if let Some((_, f)) = &mut r.save {
+                        f.paste(text);
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    // ---- the account form ----
+
+    fn account_form() -> Form {
+        let mut form = Form {
+            fields: vec![
+                FormField::text(ADDRESS, Field::line("")),
+                FormField::text(NAME, Field::line("")),
+                FormField::choice(SIGN_IN, vec![BY_PASSWORD, MICROSOFT, GOOGLE], 0),
+                FormField::text(PASSWORD, Field::secret()),
+                FormField::text(CLIENT_ID, Field::line("")),
+                FormField::text(CLIENT_SECRET, Field::secret()),
+                FormField::text(LOGIN, Field::line("")),
+                FormField::text(IMAP_HOST, Field::line("")),
+                FormField::text(IMAP_PORT, Field::line("993")),
+                FormField::choice(IMAP_SECURITY, vec![TLS, STARTTLS, PLAIN], 0),
+                FormField::text(SMTP_HOST, Field::line("")),
+                FormField::text(SMTP_PORT, Field::line("465")),
+                FormField::choice(SMTP_SECURITY, vec![TLS, STARTTLS, PLAIN], 0),
+            ],
+            focus: 0,
+        };
+        Self::form_shows(&mut form);
+        form
+    }
+
+    /// Shows the fields the chosen sign-in needs.
+    fn form_shows(form: &mut Form) {
+        let how = form.get(SIGN_IN).to_string();
+        for f in &mut form.fields {
+            f.hidden = match f.label {
+                PASSWORD => how != BY_PASSWORD,
+                CLIENT_ID => how == BY_PASSWORD,
+                CLIENT_SECRET => how != GOOGLE,
+                _ => false,
+            };
+            if f.label == CLIENT_ID {
+                f.note = tr("your app registration's ID (see docs/usage.md)").to_string();
+            }
+        }
+    }
+
+    /// Fills the servers in from the address, unless they were typed.
+    fn fill_from_address(form: &mut Form) {
+        let address = form.get(ADDRESS).trim().to_string();
+        if !address.contains('@') {
+            return;
+        }
+        if form.get(LOGIN).is_empty() {
+            form.set(LOGIN, &address);
+        }
+        if !form.get(IMAP_HOST).is_empty() {
+            return;
+        }
+        let (imap, smtp, oauth, note) = match account::preset(&address) {
+            Some(p) => (p.imap, p.smtp, p.oauth, Some(p.note)),
+            None => match account::guess(&address) {
+                Some((i, s)) => (i, s, None, None),
+                None => return,
+            },
+        };
+        form.set(IMAP_HOST, &imap.host);
+        form.set(IMAP_PORT, &imap.port.to_string());
+        form.choose(IMAP_SECURITY, security_name(imap.security));
+        form.set(SMTP_HOST, &smtp.host);
+        form.set(SMTP_PORT, &smtp.port.to_string());
+        form.choose(SMTP_SECURITY, security_name(smtp.security));
+        if let Some(p) = oauth {
+            if form.get(SIGN_IN) == BY_PASSWORD && p == Provider::Microsoft {
+                form.choose(SIGN_IN, MICROSOFT);
+            }
+        }
+        if let Some(f) = form.field_mut(SIGN_IN) {
+            f.note = note.map(|n| tr(n).to_string()).unwrap_or_default();
+        }
+        Self::form_shows(form);
+    }
+
+    /// The servers of the form, or what is wrong with them.
+    fn form_servers(form: &Form) -> Result<(Server, Server), String> {
+        let server = |host: &str, port: &str, security: &str, what: &str| {
+            let host = form.get(host).trim();
+            if host.is_empty() {
+                return Err(t!("fill in the {what} server", what));
+            }
+            let port: u16 = form
+                .get(port)
+                .trim()
+                .parse()
+                .map_err(|_| t!("the {what} port is not a number", what))?;
+            Ok(Server::new(host, port, security_of(form.get(security))))
+        };
+        Ok((
+            server(IMAP_HOST, IMAP_PORT, IMAP_SECURITY, "IMAP")?,
+            server(SMTP_HOST, SMTP_PORT, SMTP_SECURITY, "SMTP")?,
+        ))
+    }
+
+    fn form_account(form: &Form, auth: Auth) -> Result<Account, String> {
+        let address = form.get(ADDRESS).trim().to_string();
+        if !address.contains('@') {
+            return Err(t!("fill in the address"));
+        }
+        let (imap, smtp) = Self::form_servers(form)?;
+        let login = match form.get(LOGIN).trim() {
+            "" => address.clone(),
+            login => login.to_string(),
+        };
+        Ok(Account {
+            address,
+            display_name: form.get(NAME).trim().to_string(),
+            login,
+            imap,
+            smtp,
+            auth,
+        })
+    }
+
+    fn provider_of(form: &Form) -> Option<Provider> {
+        match form.get(SIGN_IN) {
+            MICROSOFT => Some(Provider::Microsoft),
+            GOOGLE => Some(Provider::Google),
+            _ => None,
+        }
+    }
+
+    /// Ctrl+S on the account form: adds a password account, or starts the browser sign-in.
+    fn submit_account(&mut self, form: Box<Form>) {
+        let mut form = form;
+        Self::fill_from_address(&mut form);
+        let back = |pane: &mut Self, form: Box<Form>, problem: String| {
+            pane.warn(problem);
+            if let Some(open) = pane.open_mut() {
+                open.view = View::AddAccount(form);
+            }
+        };
+        let Some(provider) = Self::provider_of(&form) else {
+            let password = form.get(PASSWORD).to_string();
+            if password.is_empty() {
+                return back(self, form, t!("fill in the password"));
+            }
+            let auth = Auth::Password {
+                password: Zeroizing::new(password),
+            };
+            match Self::form_account(&form, auth) {
+                Ok(account) => self.add_account(account),
+                Err(problem) => back(self, form, problem),
+            }
+            return;
+        };
+        if let Err(problem) = Self::form_account(
+            &form,
+            Auth::Password {
+                password: Zeroizing::new(String::new()),
+            },
+        ) {
+            return back(self, form, problem);
+        }
+        let id = form.get(CLIENT_ID).trim().to_string();
+        if id.is_empty() {
+            return back(
+                self,
+                form,
+                t!(
+                    "fill in the client ID of your {provider} app registration",
+                    provider = provider.name()
+                ),
+            );
+        }
+        let secret = form.get(CLIENT_SECRET).to_string();
+        let mut client = oauth::Client::new(provider, &id, Some(&secret));
+        client.endpoints.token = (self.endpoints)(provider).token;
+        client.endpoints.authorize = (self.endpoints)(provider).authorize;
+        let login = match form.get(LOGIN).trim() {
+            "" => form.get(ADDRESS).trim().to_string(),
+            l => l.to_string(),
+        };
+        let sign_in = match SignIn::start(client, &login) {
+            Ok(s) => s,
+            Err(e) => return back(self, form, e.to_string()),
+        };
+        let url = sign_in.url().to_string();
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(sign_in.finish(SIGN_IN_WAIT));
+        });
+        if (self.open_url)(&url) {
+            self.say(t!("finish signing in in your browser"));
+        } else {
+            self.warn(t!(
+                "no browser could be opened: open the address below (c copies it)"
+            ));
+        }
+        if let Some(open) = self.open_mut() {
+            open.view = View::SigningIn(Box::new(SigningIn {
+                form: *form,
+                url,
+                done: rx,
+            }));
+        }
+    }
+
+    fn signed_in(&mut self, form: Form, result: Result<Tokens, OAuthError>) {
+        let tokens = match result {
+            Ok(t) => t,
+            Err(e) => {
+                self.warn(e.to_string());
+                if let Some(open) = self.open_mut() {
+                    open.view = View::AddAccount(Box::new(form));
+                }
+                return;
+            }
+        };
+        let Some(refresh) = tokens.refresh else {
+            self.warn(t!("the provider sent no refresh token; sign in again"));
+            if let Some(open) = self.open_mut() {
+                open.view = View::AddAccount(Box::new(form));
+            }
+            return;
+        };
+        let secret = form.get(CLIENT_SECRET).trim().to_string();
+        let auth = Auth::OAuth2 {
+            provider: Self::provider_of(&form).unwrap_or(Provider::Microsoft),
+            client_id: form.get(CLIENT_ID).trim().to_string(),
+            client_secret: (!secret.is_empty()).then(|| Zeroizing::new(secret)),
+            refresh_token: refresh,
+            access_token: tokens.access,
+            expires_at: tokens.expires_at,
+        };
+        match Self::form_account(&form, auth) {
+            Ok(account) => self.add_account(account),
+            Err(problem) => self.warn(problem),
+        }
+    }
+
+    fn add_account(&mut self, account: Account) {
+        let Some(open) = self.open_mut() else { return };
+        let address = account.address.clone();
+        if let Some(i) = open
+            .vault
+            .accounts
+            .iter()
+            .position(|a| a.address.eq_ignore_ascii_case(&address))
+        {
+            // The same address again: its settings are replaced.
+            open.vault.accounts[i] = account.clone();
+            open.boxes[i] = Mailbox::start(account);
+            open.current = i;
+        } else {
+            open.vault.accounts.push(account.clone());
+            open.boxes.push(Mailbox::start(account));
+            open.current = open.boxes.len() - 1;
+        }
+        open.view = View::List;
+        self.save_vault();
+        if !matches!(&self.message, Some((_, true))) {
+            self.say(t!("added {address}; connecting…", address));
+        }
+    }
+
+    // ---- the list, reading and writing ----
+
+    fn current(&mut self) -> Option<&mut Mailbox> {
+        let open = self.open_mut()?;
+        open.boxes.get_mut(open.current)
+    }
+
+    /// Fetches the selected message, then reads it or answers it.
+    fn open_selected(&mut self, then: Then) {
+        let Some(b) = self.current() else { return };
+        let Some(uid) = b.selected().map(|m| m.uid) else {
+            return;
+        };
+        b.opening = Some((uid, then));
+        b.worker.send(Request::Read {
+            folder: b.folder.clone(),
+            uid,
+        });
+        self.say(t!("opening…"));
+    }
+
+    fn compose(&mut self, account: usize, draft: Draft, back: Option<Box<Reading>>) {
+        let reply = draft.in_reply_to.is_some();
+        let mut form = Form {
+            fields: vec![
+                FormField::text(TO, Field::line(&draft.to)),
+                FormField::text(CC, Field::line(&draft.cc)),
+                FormField::text(BCC, Field::line(&draft.bcc)),
+                FormField::text(SUBJECT, Field::line(&draft.subject)),
+                FormField::text(BODY, Field::lines(&draft.body)),
+            ],
+            focus: 0,
+        };
+        // A reply starts in the body, above the quote; a forward in To.
+        if reply {
+            form.focus = 4;
+            if let Some(fields::FormField {
+                value: fields::Value::Text(f),
+                ..
+            }) = form.field_mut(BODY)
+            {
+                f.home();
+            }
+        }
+        if let Some(open) = self.open_mut() {
+            open.view = View::Compose(Box::new(Compose {
+                account,
+                form,
+                sending: false,
+                in_reply_to: draft.in_reply_to,
+                references: draft.references,
+                back,
+            }));
+        }
+    }
+
+    fn send(&mut self) {
+        let Some(open) = self.open_mut() else { return };
+        let View::Compose(c) = &mut open.view else {
+            return;
+        };
+        if c.sending {
+            return;
+        }
+        let draft = Draft {
+            to: c.form.get(TO).to_string(),
+            cc: c.form.get(CC).to_string(),
+            bcc: c.form.get(BCC).to_string(),
+            subject: c.form.get(SUBJECT).to_string(),
+            body: c.form.get(BODY).to_string(),
+            in_reply_to: c.in_reply_to.clone(),
+            references: c.references.clone(),
+        };
+        if let Err(e) = draft.recipients() {
+            let e = e.to_string();
+            self.warn(t!("not sent: {e}", e));
+            return;
+        }
+        let account = c.account;
+        c.sending = true;
+        let Some(b) = open.boxes.get(account) else {
+            return;
+        };
+        let sent = b.folder_with(Role::Sent);
+        b.worker.send(Request::Send { draft, sent });
+        self.say(t!("sending…"));
+    }
+
+    fn delete_selected(&mut self, folder: String, uid: u32) {
+        let Some(b) = self.current() else { return };
+        let trash = b.folder_with(Role::Trash);
+        b.worker.send(Request::Delete { folder, uid, trash });
+    }
+
+    fn toggle_flag(&mut self, flag: &str) {
+        let Some(b) = self.current() else { return };
+        let folder = b.folder.clone();
+        let Some(m) = b.messages.get_mut(b.cursor.selected) else {
+            return;
+        };
+        let on = match flag {
+            "\\Seen" => {
+                m.seen = !m.seen;
+                m.seen
+            }
+            _ => {
+                m.flagged = !m.flagged;
+                m.flagged
+            }
+        };
+        let uid = m.uid;
+        b.worker.send(Request::SetFlag {
+            folder,
+            uid,
+            flag: flag.to_string(),
+            on,
+        });
+    }
+
+    fn save_attachment(&mut self, reading: &mut Reading) {
+        let Some((n, field)) = reading.save.take() else {
+            return;
+        };
+        let path = expand_home(field.text.trim());
+        let Some(bytes) = message::attachment(&reading.raw, n) else {
+            self.warn(t!("no attachment {n}", n = n + 1));
+            return;
+        };
+        let path = if path.is_dir() {
+            let name = reading
+                .message
+                .attachments
+                .get(n)
+                .map_or("attachment".into(), |a| safe_file_name(&a.name));
+            path.join(name)
+        } else {
+            path
+        };
+        if path.exists() {
+            let p = path.display().to_string();
+            self.warn(t!("{p} exists; choose another name", p));
+            reading.save = Some((n, Field::line(&p)));
+            return;
+        }
+        let p = path.display().to_string();
+        match std::fs::write(&path, bytes) {
+            Ok(()) => self.say(t!("saved {p}", p)),
+            Err(e) => self.warn(t!("not saved: {e}", e)),
+        }
+    }
+
+    // ---- keys ----
+
+    fn confirm_key(&mut self, confirm: Confirm, key: &KeyEvent) {
+        let yes = key.code == KeyCode::Char('y');
+        match confirm {
+            Confirm::DeleteMessage { folder, uid } if yes => {
+                self.delete_selected(folder, uid);
+                if let Some(open) = self.open_mut() {
+                    if matches!(open.view, View::Read(_)) {
+                        open.view = View::List;
+                    }
+                }
+                self.say(t!("deleting…"));
+            }
+            Confirm::RemoveAccount(i) if yes => {
+                let Some(open) = self.open_mut() else { return };
+                if i < open.boxes.len() {
+                    let gone = open.vault.accounts.remove(i);
+                    open.boxes.remove(i);
+                    open.current = open.current.min(open.boxes.len().saturating_sub(1));
+                    self.save_vault();
+                    self.say(t!("removed {address}", address = gone.address));
+                }
+            }
+            Confirm::Discard if yes => {
+                let Some(open) = self.open_mut() else { return };
+                if let View::Compose(c) = std::mem::replace(&mut open.view, View::List) {
+                    if let Some(r) = c.back {
+                        open.view = View::Read(r);
+                    }
+                }
+                self.say(t!("discarded"));
+            }
+            _ => self.say(t!("kept")),
+        }
+    }
+
+    fn list_key(&mut self, key: &KeyEvent) -> Handled {
+        let Some(open) = self.open_mut() else {
+            return Handled::No;
+        };
+        if open.boxes.is_empty() {
+            return match key.code {
+                KeyCode::Char('A') | KeyCode::Char('a') | KeyCode::Enter => {
+                    open.view = View::AddAccount(Box::new(Self::account_form()));
+                    Handled::Yes
+                }
+                KeyCode::Char('L') => {
+                    self.lock();
+                    Handled::Yes
+                }
+                _ => Handled::No,
+            };
+        }
+        let current = open.current;
+        let count = open.boxes[current].messages.len();
+        if open.boxes[current].cursor.handle_key(key, count) {
+            return Handled::Yes;
+        }
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return Handled::No;
+        }
+        match key.code {
+            KeyCode::Enter => self.open_selected(Then::Read),
+            KeyCode::Char('r') => self.open_selected(Then::Reply),
+            KeyCode::Char('R') => self.open_selected(Then::ReplyAll),
+            KeyCode::Char('f') => self.open_selected(Then::Forward),
+            KeyCode::Char('c') => self.compose(current, Draft::default(), None),
+            KeyCode::Char('d') => {
+                let b = &open.boxes[current];
+                if let Some(m) = b.selected() {
+                    open.confirm = Some(Confirm::DeleteMessage {
+                        folder: b.folder.clone(),
+                        uid: m.uid,
+                    });
+                }
+            }
+            KeyCode::Char('u') => self.toggle_flag("\\Seen"),
+            KeyCode::Char('s') => self.toggle_flag("\\Flagged"),
+            KeyCode::Char('g') => {
+                let b = &mut open.boxes[current];
+                b.worker.send(Request::Folders);
+                b.refresh();
+            }
+            KeyCode::Char('M') => {
+                let b = &mut open.boxes[current];
+                if b.count < b.total {
+                    b.count += PAGE;
+                    b.refresh();
+                } else {
+                    self.say(t!("all messages are shown"));
+                }
+            }
+            KeyCode::Char('F') => {
+                let b = &open.boxes[current];
+                let cursor = ListCursor {
+                    selected: b
+                        .folders
+                        .iter()
+                        .position(|f| f.name == b.folder)
+                        .unwrap_or(0),
+                    ..ListCursor::default()
+                };
+                open.view = View::Folders(cursor);
+            }
+            KeyCode::Tab => {
+                open.current = (current + 1) % open.boxes.len();
+            }
+            KeyCode::BackTab => {
+                open.current = (current + open.boxes.len() - 1) % open.boxes.len();
+            }
+            KeyCode::Char('A') => open.view = View::AddAccount(Box::new(Self::account_form())),
+            KeyCode::Char('X') => open.confirm = Some(Confirm::RemoveAccount(current)),
+            KeyCode::Char('L') => self.lock(),
+            _ => return Handled::No,
+        }
+        Handled::Yes
+    }
+
+    fn read_key(&mut self, mut reading: Box<Reading>, key: &KeyEvent) -> Handled {
+        if reading.save.is_some() {
+            match key.code {
+                KeyCode::Enter => self.save_attachment(&mut reading),
+                KeyCode::Esc => reading.save = None,
+                _ => {
+                    if let Some((_, f)) = &mut reading.save {
+                        f.key(key);
+                    }
+                }
+            }
+            if let Some(open) = self.open_mut() {
+                open.view = View::Read(reading);
+            }
+            return Handled::Yes;
+        }
+        let me = self
+            .open_mut()
+            .and_then(|o| o.vault.accounts.get(reading.account))
+            .map(|a| a.address.clone())
+            .unwrap_or_default();
+        let account = reading.account;
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => {
+                if let Some(open) = self.open_mut() {
+                    open.view = View::List;
+                }
+                return Handled::Yes;
+            }
+            KeyCode::Up => reading.scroll = reading.scroll.saturating_sub(1),
+            KeyCode::Down => reading.scroll += 1,
+            KeyCode::PageUp => reading.scroll = reading.scroll.saturating_sub(20),
+            KeyCode::PageDown | KeyCode::Char(' ') => reading.scroll += 20,
+            KeyCode::Home => reading.scroll = 0,
+            KeyCode::Char('r') if !ctrl => {
+                let draft = Draft::reply(&reading.message, &me, false);
+                self.compose(account, draft, Some(reading));
+                return Handled::Yes;
+            }
+            KeyCode::Char('R') => {
+                let draft = Draft::reply(&reading.message, &me, true);
+                self.compose(account, draft, Some(reading));
+                return Handled::Yes;
+            }
+            KeyCode::Char('f') => {
+                let draft = Draft::forward(&reading.message);
+                self.compose(account, draft, Some(reading));
+                return Handled::Yes;
+            }
+            KeyCode::Char('d') => {
+                if let Some(open) = self.open_mut() {
+                    open.confirm = Some(Confirm::DeleteMessage {
+                        folder: reading.folder.clone(),
+                        uid: reading.uid,
+                    });
+                }
+            }
+            KeyCode::Char('S') => {
+                if reading.message.attachments.is_empty() {
+                    self.warn(t!("this message has no attachments"));
+                } else {
+                    let dir = std::env::var_os("HOME")
+                        .map(|h| PathBuf::from(h).join("Downloads"))
+                        .filter(|d| d.is_dir())
+                        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+                        .unwrap_or_default();
+                    let name = safe_file_name(&reading.message.attachments[0].name);
+                    reading.save = Some((0, Field::line(&dir.join(name).display().to_string())));
+                }
+            }
+            KeyCode::Char(c @ '1'..='9') if reading.save.is_none() => {
+                let n = c as usize - '1' as usize;
+                match reading.message.attachments.get(n) {
+                    Some(a) => {
+                        let dir = std::env::var_os("HOME")
+                            .map(|h| PathBuf::from(h).join("Downloads"))
+                            .filter(|d| d.is_dir())
+                            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+                            .unwrap_or_default();
+                        let path = dir.join(safe_file_name(&a.name));
+                        reading.save = Some((n, Field::line(&path.display().to_string())));
+                    }
+                    None => self.warn(t!("no attachment {n}", n = n + 1)),
+                }
+            }
+            _ => {
+                if let Some(open) = self.open_mut() {
+                    open.view = View::Read(reading);
+                }
+                return Handled::No;
+            }
+        }
+        if let Some(open) = self.open_mut() {
+            if matches!(open.view, View::List) {
+                open.view = View::Read(reading);
+            }
+        }
+        Handled::Yes
+    }
+
+    fn open_key(&mut self, key: &KeyEvent) -> Handled {
+        let Some(open) = self.open_mut() else {
+            return Handled::No;
+        };
+        if let Some(confirm) = open.confirm.take() {
+            self.confirm_key(confirm, key);
+            return Handled::Yes;
+        }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let submit = ctrl && matches!(key.code, KeyCode::Char('s') | KeyCode::Enter);
+        match std::mem::replace(&mut open.view, View::List) {
+            View::List => self.list_key(key),
+            View::Folders(mut cursor) => {
+                let current = open.current;
+                let Some(b) = open.boxes.get_mut(current) else {
+                    return Handled::Yes;
+                };
+                if cursor.handle_key(key, b.folders.len()) && key.code != KeyCode::Enter {
+                    open.view = View::Folders(cursor);
+                    return Handled::Yes;
+                }
+                match key.code {
+                    KeyCode::Enter => {
+                        if let Some(f) = b.folders.get(cursor.selected) {
+                            b.folder = f.name.clone();
+                            b.messages.clear();
+                            b.count = PAGE;
+                            b.cursor = ListCursor::default();
+                            b.refresh();
+                        }
+                    }
+                    KeyCode::Esc => {}
+                    _ => open.view = View::Folders(cursor),
+                }
+                Handled::Yes
+            }
+            View::Read(reading) => self.read_key(reading, key),
+            View::Compose(mut c) => {
+                if submit {
+                    open.view = View::Compose(c);
+                    self.send();
+                } else if key.code == KeyCode::Esc && c.sending {
+                    // Stay until the server answers: a failed message is kept to try again.
+                    open.view = View::Compose(c);
+                } else if key.code == KeyCode::Esc {
+                    let empty = c.form.get(BODY).trim().is_empty();
+                    open.view = View::Compose(c);
+                    if empty {
+                        open.confirm = None;
+                        if let View::Compose(c) = std::mem::replace(&mut open.view, View::List) {
+                            if let Some(r) = c.back {
+                                open.view = View::Read(r);
+                            }
+                        }
+                    } else {
+                        open.confirm = Some(Confirm::Discard);
+                    }
+                } else {
+                    if !c.sending {
+                        c.form.key(key);
+                    }
+                    open.view = View::Compose(c);
+                }
+                Handled::Yes
+            }
+            View::AddAccount(mut form) => {
+                if submit {
+                    self.submit_account(form);
+                    return Handled::Yes;
+                }
+                if key.code == KeyCode::Esc {
+                    return Handled::Yes;
+                }
+                let was = form.focused_label();
+                let taken = form.key(key);
+                if was == ADDRESS && form.focused_label() != ADDRESS {
+                    Self::fill_from_address(&mut form);
+                }
+                if form.focused_label() == SIGN_IN || was == SIGN_IN {
+                    Self::form_shows(&mut form);
+                }
+                if !taken && key.code == KeyCode::Enter {
+                    // Enter moves on; on the last field it adds the account.
+                    let last = form.fields.iter().rposition(|f| !f.hidden).unwrap_or(0);
+                    if form.focus >= last {
+                        self.submit_account(form);
+                        return Handled::Yes;
+                    }
+                    form.key(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+                    if was == ADDRESS {
+                        Self::fill_from_address(&mut form);
+                    }
+                }
+                open.view = View::AddAccount(form);
+                Handled::Yes
+            }
+            View::SigningIn(s) => {
+                match key.code {
+                    KeyCode::Esc => {
+                        // The waiting thread ends on its own when the time is up.
+                        open.view = View::AddAccount(Box::new(s.form));
+                        self.say(t!("sign-in cancelled"));
+                    }
+                    KeyCode::Char('c') => {
+                        let url = s.url.clone();
+                        open.view = View::SigningIn(s);
+                        self.clipboard.set(&url);
+                        self.say(t!("copied the sign-in address"));
+                    }
+                    _ => open.view = View::SigningIn(s),
+                }
+                Handled::Yes
+            }
+        }
+    }
+
+    // ---- replies from the accounts' threads ----
+
+    fn take_reply(&mut self, index: usize, reply: Reply) {
+        let Some(open) = self.open_mut() else { return };
+        let Some(b) = open.boxes.get_mut(index) else {
+            return;
+        };
+        match reply {
+            Reply::Folders(folders) => {
+                if !folders.iter().any(|f| f.name == b.folder) {
+                    if let Some(first) = folders.first() {
+                        b.folder = first.name.clone();
+                        b.refresh();
+                    }
+                }
+                b.folders = folders;
+            }
+            Reply::List {
+                folder,
+                messages,
+                total,
+            } => {
+                if folder == b.folder {
+                    b.messages = messages;
+                    b.total = total;
+                    b.loading = false;
+                    b.cursor.clamp(b.messages.len());
+                }
+            }
+            Reply::Read {
+                folder,
+                uid,
+                raw,
+                message,
+            } => {
+                if let Some(m) = b.messages.iter_mut().find(|m| m.uid == uid) {
+                    m.seen = true;
+                }
+                let Some((want, then)) = b.opening else {
+                    return;
+                };
+                if want != uid {
+                    return;
+                }
+                b.opening = None;
+                // Only from the list: a message that comes late does not take over another view.
+                if !matches!(open.view, View::List) {
+                    return;
+                }
+                let me = open
+                    .vault
+                    .accounts
+                    .get(index)
+                    .map(|a| a.address.clone())
+                    .unwrap_or_default();
+                let reading = Box::new(Reading {
+                    account: index,
+                    folder,
+                    uid,
+                    raw,
+                    message,
+                    scroll: 0,
+                    save: None,
+                });
+                self.message = None;
+                match then {
+                    Then::Read => {
+                        if let Some(open) = self.open_mut() {
+                            if matches!(open.view, View::List) {
+                                open.view = View::Read(reading);
+                            }
+                        }
+                    }
+                    Then::Reply | Then::ReplyAll => {
+                        let draft = Draft::reply(&reading.message, &me, then == Then::ReplyAll);
+                        self.compose(index, draft, None);
+                    }
+                    Then::Forward => {
+                        let draft = Draft::forward(&reading.message);
+                        self.compose(index, draft, None);
+                    }
+                }
+            }
+            Reply::Done(Request::Delete { uid, trash, folder }) => {
+                b.messages.retain(|m| m.uid != uid);
+                b.total = b.total.saturating_sub(1);
+                b.cursor.clamp(b.messages.len());
+                let moved = trash.is_some_and(|t| t != folder);
+                self.say(if moved {
+                    t!("moved to the trash")
+                } else {
+                    t!("deleted")
+                });
+            }
+            Reply::Done(_) => {}
+            Reply::Sent { not_kept } => {
+                if matches!(open.view, View::Compose(_)) {
+                    if let View::Compose(c) = std::mem::replace(&mut open.view, View::List) {
+                        if let Some(r) = c.back {
+                            open.view = View::Read(r);
+                        }
+                    }
+                }
+                match not_kept {
+                    None => self.say(t!("sent")),
+                    Some(e) => self.warn(t!("sent, but no copy was kept in Sent: {e}", e)),
+                }
+            }
+            Reply::Account(account) => {
+                if let Some(slot) = open.vault.accounts.get_mut(index) {
+                    *slot = *account;
+                    self.save_vault();
+                }
+            }
+            Reply::Failed { request, error } => {
+                b.loading = false;
+                if matches!(request, Request::Read { .. }) {
+                    b.opening = None;
+                }
+                if let Request::Send { .. } = request {
+                    if let View::Compose(c) = &mut open.view {
+                        c.sending = false;
+                    }
+                    self.warn(t!("not sent: {e}", e = error));
+                    return;
+                }
+                let e = error.to_string();
+                if matches!(error, MailError::SignIn(_)) {
+                    self.warn(t!("{e} (A adds the account again with a new password)", e));
+                } else {
+                    self.warn(e);
+                }
+            }
+        }
+    }
+
+    // ---- drawing ----
+
+    fn lines(&self, width: u16) -> (Vec<Line<'static>>, Option<usize>) {
+        let dim = Style::default().fg(Color::DarkGray);
+        let bold = Style::default().add_modifier(Modifier::BOLD);
+        let mut lines = Vec::new();
+        let mut selected = None;
+        let ask = |lines: &mut Vec<Line<'static>>, q: &str, f: &Field| {
+            let mut spans = vec![Span::styled(format!("{q} "), bold)];
+            spans.extend(f.draw(true).remove(0).spans);
+            lines.push(Line::from(spans));
+        };
+        match &self.state {
+            State::NoPlace => lines.push(Line::raw(tr(
+                "No data folder (set HOME or ROBOTOU_HOME), so there is nowhere to keep accounts.",
+            ))),
+            State::Create { first, again } => {
+                lines.push(Line::styled(tr("New mail vault"), bold));
+                lines.push(Line::styled(
+                    tr("Accounts and their passwords or tokens are kept encrypted with this passphrase. It cannot be recovered."),
+                    dim,
+                ));
+                lines.push(Line::styled(
+                    tr("It is separate from the 2FA vault: use a different passphrase."),
+                    dim,
+                ));
+                lines.push(Line::raw(""));
+                match again {
+                    None => ask(&mut lines, tr("Choose a passphrase:"), first),
+                    Some(again) => ask(&mut lines, tr("Type it again:"), again),
+                }
+            }
+            State::Locked(f) => {
+                lines.push(Line::styled(tr("Mail — locked"), bold));
+                if let Some(path) = &self.path {
+                    lines.push(Line::styled(path.display().to_string(), dim));
+                }
+                lines.push(Line::raw(""));
+                ask(&mut lines, tr("Passphrase:"), f);
+            }
+            State::Unlocking(_) => lines.push(Line::styled(tr("Unlocking…"), bold)),
+            State::Open(open) => selected = self.open_lines(open, width, &mut lines),
+        }
+        if let Some((text, problem)) = &self.message {
+            let color = if *problem { Color::Red } else { Color::Green };
+            lines.insert(0, Line::styled(text.clone(), Style::default().fg(color)));
+            selected = selected.map(|l| l + 1);
+        }
+        (lines, selected)
+    }
+
+    fn open_lines(&self, open: &Open, width: u16, lines: &mut Vec<Line<'static>>) -> Option<usize> {
+        let dim = Style::default().fg(Color::DarkGray);
+        let bold = Style::default().add_modifier(Modifier::BOLD);
+        let warn = Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD);
+        if let Some(confirm) = &open.confirm {
+            let q = match confirm {
+                Confirm::DeleteMessage { .. } => {
+                    tr("Delete this message? y deletes it, other keys keep it")
+                }
+                Confirm::RemoveAccount(_) => {
+                    tr("Remove this account and its password from the vault? y removes it")
+                }
+                Confirm::Discard => tr("Discard this message? y discards it"),
+            };
+            lines.push(Line::styled(q.to_string(), warn));
+        }
+        let b = open.boxes.get(open.current);
+        match &open.view {
+            View::AddAccount(form) => {
+                lines.push(Line::styled(tr("Add a mail account"), bold));
+                lines.push(Line::styled(
+                    tr("Known providers fill the servers in from the address. Ctrl+S adds it."),
+                    dim,
+                ));
+                lines.push(Line::raw(""));
+                lines.extend(form.draw());
+                None
+            }
+            View::SigningIn(s) => {
+                lines.push(Line::styled(
+                    t!(
+                        "Signing in with {provider}…",
+                        provider = s.form.get(SIGN_IN)
+                    ),
+                    bold,
+                ));
+                lines.push(Line::styled(
+                    tr("Finish in the browser on this machine. If it did not open, open this address (c copies it):"),
+                    dim,
+                ));
+                lines.push(Line::raw(s.url.clone()));
+                None
+            }
+            View::Compose(c) => {
+                let from = open
+                    .vault
+                    .accounts
+                    .get(c.account)
+                    .map(|a| a.address.clone())
+                    .unwrap_or_default();
+                let title = if c.sending {
+                    t!("Sending from {from}…", from)
+                } else {
+                    t!("New message from {from}", from)
+                };
+                lines.push(Line::styled(title, bold));
+                lines.extend(c.form.draw());
+                None
+            }
+            View::Read(r) => {
+                let m = &r.message;
+                let head = |label: &str, value: String| {
+                    Line::from(vec![
+                        Span::styled(format!("{} ", pad(tr(label), 8)), dim),
+                        Span::raw(value),
+                    ])
+                };
+                let list = |l: &[message::Mailbox]| {
+                    l.iter().map(|m| m.shown()).collect::<Vec<_>>().join(", ")
+                };
+                lines.push(Line::styled(m.subject.clone(), bold));
+                lines.push(head("From", list(&m.from)));
+                lines.push(head("To", list(&m.to)));
+                if !m.cc.is_empty() {
+                    lines.push(head("Cc", list(&m.cc)));
+                }
+                lines.push(head("Date", m.date.clone()));
+                for (i, a) in m.attachments.iter().enumerate() {
+                    lines.push(Line::styled(
+                        format!(
+                            "  [{}] {} ({}, {})",
+                            i + 1,
+                            a.name,
+                            a.mime,
+                            size_text(a.size)
+                        ),
+                        Style::default().fg(Color::Cyan),
+                    ));
+                }
+                if let Some((n, f)) = &r.save {
+                    let mut spans = vec![Span::styled(
+                        format!("{} ", t!("Save attachment {n} to:", n = n + 1)),
+                        bold,
+                    )];
+                    spans.extend(f.draw(true).remove(0).spans);
+                    lines.push(Line::from(spans));
+                }
+                lines.push(Line::raw(""));
+                lines.extend(
+                    m.text
+                        .lines()
+                        .skip(r.scroll)
+                        .map(|l| Line::raw(l.to_string())),
+                );
+                None
+            }
+            View::Folders(cursor) => {
+                let b = b?;
+                lines.push(Line::styled(tr("Folders (Enter opens one)"), bold));
+                let first = lines.len();
+                for f in &b.folders {
+                    let mark = if f.name == b.folder { "▸ " } else { "  " };
+                    lines.push(Line::raw(format!("{mark}{}", f.shown)));
+                }
+                (!b.folders.is_empty()).then_some(first + cursor.selected)
+            }
+            View::List => {
+                let Some(b) = b else {
+                    lines.push(Line::styled(tr("No accounts yet: A adds one."), dim));
+                    return None;
+                };
+                let me = open
+                    .vault
+                    .accounts
+                    .get(open.current)
+                    .map(|a| a.address.clone())
+                    .unwrap_or_default();
+                let mut head = vec![
+                    Span::styled(me, bold),
+                    Span::styled(" ▸ ", dim),
+                    Span::styled(b.shown_folder(), bold),
+                    Span::styled(
+                        format!(
+                            "  {}",
+                            if b.loading {
+                                tr("loading…").to_string()
+                            } else {
+                                t!(
+                                    "{shown} of {total}",
+                                    shown = b.messages.len(),
+                                    total = b.total
+                                )
+                            }
+                        ),
+                        dim,
+                    ),
+                ];
+                if open.boxes.len() > 1 {
+                    head.push(Span::styled(
+                        format!(
+                            "  {}",
+                            t!(
+                                "account {n} of {count}",
+                                n = open.current + 1,
+                                count = open.boxes.len()
+                            )
+                        ),
+                        dim,
+                    ));
+                }
+                lines.push(Line::from(head));
+                if b.messages.is_empty() && !b.loading {
+                    lines.push(Line::styled(tr("No messages here."), dim));
+                }
+                let now = oauth::now() as i64;
+                let first = lines.len();
+                for m in &b.messages {
+                    lines.push(summary_line(
+                        m,
+                        now,
+                        width,
+                        b.opening.map(|o| o.0) == Some(m.uid),
+                    ));
+                }
+                (!b.messages.is_empty()).then_some(first + b.cursor.selected)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn settle(&mut self) {
+        for _ in 0..500 {
+            self.tick();
+            if !matches!(self.state, State::Unlocking(_)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the mail pane did not settle");
+    }
+}
+
+fn size_text(bytes: usize) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / 1_048_576.0)
+    } else if bytes >= 1024 {
+        format!("{} KB", bytes / 1024)
+    } else {
+        t!("{bytes} bytes", bytes)
+    }
+}
+
+/// `text` cut to `width` cells, with … when cut.
+fn fit(text: &str, width: usize) -> String {
+    if text.width() <= width {
+        return pad(text, width);
+    }
+    let mut out = String::new();
+    for c in text.chars() {
+        if out.width() + unicode_width::UnicodeWidthChar::width(c).unwrap_or(0) + 1 > width {
+            break;
+        }
+        out.push(c);
+    }
+    out.push('…');
+    pad(&out, width)
+}
+
+/// One message in the list: unread dot, star, date, sender, subject.
+fn summary_line(m: &Summary, now: i64, width: u16, opening: bool) -> Line<'static> {
+    let style = if m.seen {
+        Style::default()
+    } else {
+        Style::default().add_modifier(Modifier::BOLD)
+    };
+    let dim = Style::default().fg(Color::DarkGray);
+    let mark = match (m.seen, opening) {
+        (_, true) => Span::styled("… ", dim),
+        (false, _) => Span::styled("● ", Style::default().fg(Color::Cyan)),
+        (true, _) => Span::raw("  "),
+    };
+    let star = if m.flagged {
+        Span::styled("★ ", Style::default().fg(Color::Yellow))
+    } else {
+        Span::raw("  ")
+    };
+    let date = message::short_date(m.date, now);
+    let from_width = 22usize;
+    let used = 4 + 12 + from_width + 2;
+    let subject_width = (width as usize).saturating_sub(used).max(10);
+    Line::from(vec![
+        mark,
+        star,
+        Span::styled(format!("{} ", pad(&date, 11)), dim),
+        Span::styled(fit(&m.from, from_width), style),
+        Span::raw("  "),
+        Span::styled(fit(&m.subject, subject_width), style),
+    ])
+}
+
+impl Pane for MailPane {
+    fn kind(&self) -> PaneKind {
+        PaneKind::Mail
+    }
+
+    fn title(&self) -> String {
+        match &self.state {
+            State::Open(open) => {
+                let unread: usize = open
+                    .boxes
+                    .iter()
+                    .map(|b| b.messages.iter().filter(|m| !m.seen).count())
+                    .sum();
+                if unread > 0 {
+                    t!("Mail ({n} unread)", n = unread)
+                } else {
+                    t!("Mail")
+                }
+            }
+            _ => t!("Mail (locked)"),
+        }
+    }
+
+    fn render(&mut self, area: Rect, buf: &mut Buffer, _focused: bool) {
+        let (lines, selected) = self.lines(area.width);
+        let cursor = match &mut self.state {
+            State::Open(open) => {
+                let current = open.current;
+                match &mut open.view {
+                    View::Folders(c) => Some(c),
+                    View::List => open.boxes.get_mut(current).map(|b| &mut b.cursor),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        match (selected, cursor) {
+            (Some(row), Some(cursor)) => render_rows(area, buf, lines, row, cursor),
+            _ => Paragraph::new(lines).render(area, buf),
+        }
+    }
+
+    fn handle_key(&mut self, key: KeyEvent, _ctx: &mut Ctx) -> Handled {
+        self.last_key = Instant::now();
+        if matches!(key.code, KeyCode::Char('v' | 'V'))
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+            && self.takes_text()
+        {
+            match self.clipboard.get() {
+                Some(text) => self.paste(&text),
+                None => self.warn(t!("the clipboard is empty")),
+            }
+            return Handled::Yes;
+        }
+        let enter = key.code == KeyCode::Enter;
+        match &mut self.state {
+            State::NoPlace => Handled::No,
+            State::Unlocking(_) => Handled::Yes,
+            State::Open(_) => self.open_key(&key),
+            State::Locked(f) => {
+                if enter && !f.text.is_empty() {
+                    let pass = f.text.clone();
+                    self.unlock(pass, false);
+                } else if !f.key(&key) {
+                    return Handled::No;
+                }
+                Handled::Yes
+            }
+            State::Create { first, again } => {
+                if !enter {
+                    let target = again.as_mut().unwrap_or(first);
+                    return if target.key(&key) {
+                        Handled::Yes
+                    } else if key.code == KeyCode::Esc && again.is_some() {
+                        *again = None;
+                        first.set("");
+                        Handled::Yes
+                    } else {
+                        Handled::No
+                    };
+                }
+                match again {
+                    None if first.text.chars().count() < MIN_PASSPHRASE => {
+                        self.warn(t!("use at least {n} characters", n = MIN_PASSPHRASE));
+                    }
+                    None => *again = Some(Field::secret()),
+                    Some(a) if a.text != first.text => {
+                        *again = None;
+                        first.set("");
+                        self.warn(t!("they differ; choose it again"));
+                    }
+                    Some(_) => {
+                        let pass = first.text.clone();
+                        self.unlock(pass, true);
+                    }
+                }
+                Handled::Yes
+            }
+        }
+    }
+
+    fn tick(&mut self) -> bool {
+        if let State::Unlocking(rx) = &self.state {
+            match rx.try_recv() {
+                Ok(Ok(vault)) => {
+                    let boxes = vault.accounts.iter().cloned().map(Mailbox::start).collect();
+                    let n = vault.accounts.len();
+                    self.state = State::Open(Box::new(Open {
+                        vault,
+                        boxes,
+                        current: 0,
+                        view: View::List,
+                        confirm: None,
+                    }));
+                    self.last_key = Instant::now();
+                    self.say(t!("unlocked: {n} accounts", n));
+                }
+                Ok(Err(e)) => {
+                    self.state = Self::start(self.path.as_ref());
+                    self.warn(e.to_string());
+                }
+                Err(TryRecvError::Empty) => return false,
+                Err(TryRecvError::Disconnected) => {
+                    self.state = Self::start(self.path.as_ref());
+                    self.warn(t!("unlocking stopped unexpectedly"));
+                }
+            }
+            return true;
+        }
+        let mut dirty = false;
+        let Some(open) = self.open_mut() else {
+            return false;
+        };
+        let mut replies = Vec::new();
+        for (i, b) in open.boxes.iter().enumerate() {
+            while let Some(r) = b.worker.try_recv() {
+                replies.push((i, r));
+            }
+        }
+        let signed_in = match &open.view {
+            View::SigningIn(s) => s.done.try_recv().ok(),
+            _ => None,
+        };
+        let composing = matches!(open.view, View::Compose(_));
+        for (i, r) in replies {
+            self.take_reply(i, r);
+            dirty = true;
+        }
+        if let Some(result) = signed_in {
+            if let Some(open) = self.open_mut() {
+                if let View::SigningIn(s) = std::mem::replace(&mut open.view, View::List) {
+                    self.signed_in(s.form, result);
+                }
+            }
+            dirty = true;
+        }
+        if !composing && self.last_key.elapsed() >= AUTO_LOCK {
+            self.lock();
+            return true;
+        }
+        dirty
+    }
+
+    fn wants_esc(&self) -> bool {
+        match &self.state {
+            State::Open(open) => open.confirm.is_some() || !matches!(open.view, View::List),
+            State::Create { again, .. } => again.is_some(),
+            _ => false,
+        }
+    }
+
+    fn hints(&self) -> Vec<(String, String)> {
+        let pairs: &[(&str, &str)] = match &self.state {
+            State::Open(open) if open.confirm.is_some() => &[("y", "yes"), ("other", "no")],
+            State::Open(open) => match &open.view {
+                View::List if open.boxes.is_empty() => &[("A", "add account"), ("L", "lock")],
+                View::List => &[
+                    ("Enter", "read"),
+                    ("c", "write"),
+                    ("r", "reply"),
+                    ("R", "reply all"),
+                    ("f", "forward"),
+                    ("d", "delete"),
+                    ("u", "read/unread"),
+                    ("s", "star"),
+                    ("g", "refresh"),
+                    ("F", "folders"),
+                    ("Tab", "next account"),
+                    ("A", "add account"),
+                    ("L", "lock"),
+                ],
+                View::Read(r) if r.save.is_some() => &[("Enter", "save"), ("Esc", "cancel")],
+                View::Read(_) => &[
+                    ("r", "reply"),
+                    ("R", "reply all"),
+                    ("f", "forward"),
+                    ("d", "delete"),
+                    ("1-9", "save attachment"),
+                    ("Esc", "back"),
+                ],
+                View::Folders(_) => &[("Enter", "open"), ("Esc", "back")],
+                View::Compose(_) => &[("Tab", "next field"), ("Ctrl+S", "send"), ("Esc", "cancel")],
+                View::AddAccount(_) => {
+                    &[("Tab", "next field"), ("Ctrl+S", "add"), ("Esc", "cancel")]
+                }
+                View::SigningIn(_) => &[("c", "copy address"), ("Esc", "cancel")],
+            },
+            State::Locked(_) | State::Create { .. } => &[("Enter", "ok")],
+            _ => &[],
+        };
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    fn status(&self) -> Option<String> {
+        match &self.state {
+            State::Open(open) => Some(t!("{n} accounts", n = open.boxes.len())),
+            State::Unlocking(_) => Some(t!("unlocking")),
+            _ => Some(t!("locked")),
+        }
+    }
+
+    fn run_command(&mut self, id: &str, args: &[String], _ctx: &mut Ctx) -> bool {
+        match id {
+            "mail.paste" => {
+                self.paste(args.first().map(String::as_str).unwrap_or_default());
+                true
+            }
+            "mail.lock" => {
+                self.lock();
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

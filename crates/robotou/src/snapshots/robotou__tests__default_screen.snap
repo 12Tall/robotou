@@ -2,7 +2,7 @@
 source: crates/robotou/src/tests.rs
 expression: screen(&mut app)
 ---
-" ≡   1 code   2 sql   3 web   4 otp   5 settings                        files   git   term   agent  "
+" ≡   1 code   2 sql   3 web   4 otp   5 mail   6 settings               files   git   term   agent  "
 " files ────────────────────┐ editor ────────────────────────────────────────────────────────────────"
 " ▾ 🗁 project               │ Welcome to robotou.                                                    "
 " │ ▸ 🗀 src                 │                                                                        "

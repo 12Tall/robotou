@@ -346,6 +346,8 @@ impl App {
                     PaneKind::Settings
                 } else if tab.name == "otp" {
                     PaneKind::Otp
+                } else if tab.name == "mail" {
+                    PaneKind::Mail
                 } else {
                     PaneKind::Placeholder(tab.name.clone())
                 };
@@ -729,6 +731,7 @@ impl App {
                 PaneKind::Terminal => "term.paste",
                 PaneKind::Agent => "agent.paste",
                 PaneKind::Otp => "otp.paste",
+                PaneKind::Mail => "mail.paste",
                 _ => return,
             };
             pane.run_command(command, &[text.to_string()], &mut ctx);
@@ -1222,6 +1225,7 @@ impl App {
             || id.starts_with("debug.")
             || id.starts_with("sessions.")
             || id == "otp.lock"
+            || id == "mail.lock"
             || (id.starts_with("editor.") && id != "editor.open")
             || matches!(
                 id,
@@ -1391,6 +1395,28 @@ impl App {
             "otp.open" => {
                 if !self.ws.select_tab_named("otp") {
                     bail!(t!("there is no otp tab"));
+                }
+                self.after_tab_change();
+            }
+            "mail.lock" => {
+                // Wherever focus is: locking must not depend on looking at the tab.
+                let ids: Vec<PaneId> = self
+                    .panes
+                    .iter()
+                    .filter(|(_, p)| p.kind() == PaneKind::Mail)
+                    .map(|(id, _)| *id)
+                    .collect();
+                for id in ids {
+                    let mut ctx = Ctx::new();
+                    if let Some(pane) = self.panes.get_mut(&id) {
+                        pane.run_command("mail.lock", &[], &mut ctx);
+                    }
+                    self.process_requests(ctx.take_requests());
+                }
+            }
+            "mail.open" => {
+                if !self.ws.select_tab_named("mail") {
+                    bail!(t!("there is no mail tab"));
                 }
                 self.after_tab_change();
             }
@@ -1869,6 +1895,8 @@ fn build_registry() -> CommandRegistry {
         .slash("sessions"),
         CommandSpec::new("otp.open", "2FA codes: the OTP tab (Ente-compatible vault)").slash("otp"),
         CommandSpec::new("otp.lock", "2FA codes: lock the vault"),
+        CommandSpec::new("mail.open", "Mail: the mail tab (IMAP/SMTP accounts)").slash("mail"),
+        CommandSpec::new("mail.lock", "Mail: lock the account vault"),
         CommandSpec::new("app.quit", "Quit, ending its terminals").slash("quit"),
         CommandSpec::new(
             "app.detach",

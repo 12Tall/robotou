@@ -233,8 +233,8 @@ fn run(account: Account, requests: Receiver<Request>, replies: Sender<Reply>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::imap::tests::fake_server;
     use crate::net::{Security, Server};
+    use crate::testing::fake_imap as fake_server;
     use crate::Auth;
     use zeroize::Zeroizing;
 

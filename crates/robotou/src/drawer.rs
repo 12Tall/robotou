@@ -43,7 +43,7 @@ const GROUPS: &[(&str, &[&str])] = &[
             "keys",
         ],
     ),
-    ("Settings", &["settings", "otp"]),
+    ("Settings", &["settings", "otp", "mail"]),
 ];
 
 /// The names shown in the category column: "All", the groups, then "Other".

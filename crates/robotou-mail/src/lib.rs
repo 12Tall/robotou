@@ -11,6 +11,8 @@ pub mod message;
 pub mod net;
 pub mod oauth;
 pub mod smtp;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 pub mod vault;
 pub mod worker;
 

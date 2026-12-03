@@ -1,0 +1,356 @@
+use std::io::Write as _;
+use std::net::TcpStream;
+use std::sync::OnceLock;
+
+use robotou_mail::testing::{fake_imap, fake_smtp, fake_token_server};
+use url::Url;
+
+use super::*;
+
+fn key(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
+}
+
+fn press(p: &mut MailPane, code: KeyCode) -> Handled {
+    p.handle_key(key(code), &mut Ctx::new())
+}
+
+fn ctrl(p: &mut MailPane, c: char) {
+    p.handle_key(
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL),
+        &mut Ctx::new(),
+    );
+}
+
+fn typed(p: &mut MailPane, text: &str) {
+    for c in text.chars() {
+        press(p, KeyCode::Char(c));
+    }
+}
+
+fn text(p: &MailPane) -> String {
+    let (lines, _) = p.lines(100);
+    lines
+        .iter()
+        .map(|l| l.to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Ticks until `done` holds (the accounts' threads answer), for up to ten seconds.
+fn wait(p: &mut MailPane, what: &str, done: impl Fn(&MailPane) -> bool) {
+    for _ in 0..1000 {
+        p.tick();
+        if done(p) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("waited for {what}:\n{}", text(p));
+}
+
+fn no_browser(_: &str) -> bool {
+    false
+}
+
+/// A pane with a new, open vault in `dir`.
+fn opened(dir: &std::path::Path) -> MailPane {
+    let mut p = MailPane::with(
+        Some(dir.join("mail/accounts.json")),
+        Cost::MIN,
+        Clipboard::internal_only(),
+    );
+    p.open_url = no_browser;
+    assert!(text(&p).contains("New mail vault"));
+    typed(&mut p, "long passphrase");
+    press(&mut p, KeyCode::Enter);
+    typed(&mut p, "long passphrase");
+    press(&mut p, KeyCode::Enter);
+    p.settle();
+    assert!(text(&p).contains("No accounts yet"), "{}", text(&p));
+    p
+}
+
+fn form(p: &mut MailPane) -> &mut Form {
+    match &mut p.open_mut().unwrap().view {
+        View::AddAccount(f) => f,
+        _ => panic!("not the account form"),
+    }
+}
+
+const MAIL: &str = "From: Ann <ann@example.com>\r\nTo: me@example.com\r\n\
+    Subject: Lunch\r\nDate: Thu, 03 Dec 2026 10:00:00 +0000\r\n\
+    Message-ID: <m1@example.com>\r\n\r\nNoon?\r\n";
+
+fn imap_answers(c: &str) -> Vec<String> {
+    let header = MAIL.split("\r\n\r\n").next().unwrap().to_string() + "\r\n\r\n";
+    if c.starts_with("LIST") {
+        vec![
+            r#"* LIST () "/" "INBOX""#.into(),
+            r#"* LIST (\Sent) "/" "Sent""#.into(),
+            r#"* LIST (\Trash) "/" "Trash""#.into(),
+        ]
+    } else if c.starts_with("SELECT") {
+        vec!["* 1 EXISTS".into()]
+    } else if c.starts_with("FETCH") {
+        vec![format!(
+            "* 1 FETCH (UID 7 FLAGS () RFC822.SIZE 200 BODY[HEADER] {{{}}}\r\n{header})",
+            header.len()
+        )]
+    } else if c.starts_with("UID FETCH") {
+        vec![format!(
+            "* 1 FETCH (UID 7 BODY[] {{{}}}\r\n{MAIL})",
+            MAIL.len()
+        )]
+    } else if c.starts_with("CAPABILITY") {
+        vec!["* CAPABILITY IMAP4rev1 MOVE".into()]
+    } else if c.starts_with("AUTHENTICATE") {
+        vec!["+ ".into()]
+    } else {
+        vec![]
+    }
+}
+
+#[test]
+fn an_account_is_added_then_mail_is_read_answered_and_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let (imap, imap_log) = fake_imap(imap_answers);
+    let (smtp, smtp_log) = fake_smtp("PLAIN", true);
+    let mut p = opened(dir.path());
+
+    press(&mut p, KeyCode::Char('A'));
+    typed(&mut p, "me@example.com");
+    press(&mut p, KeyCode::Tab);
+    // The servers are guessed from the domain; here they are the fakes.
+    assert_eq!(form(&mut p).get(IMAP_HOST), "imap.example.com");
+    assert_eq!(form(&mut p).get(LOGIN), "me@example.com");
+    let f = form(&mut p);
+    f.set(IMAP_HOST, "127.0.0.1");
+    f.set(IMAP_PORT, &imap.port.to_string());
+    f.choose(IMAP_SECURITY, PLAIN);
+    f.set(SMTP_HOST, "127.0.0.1");
+    f.set(SMTP_PORT, &smtp.port.to_string());
+    f.choose(SMTP_SECURITY, PLAIN);
+    // Ctrl+S without a password says so and keeps the form.
+    ctrl(&mut p, 's');
+    assert!(text(&p).contains("fill in the password"), "{}", text(&p));
+    form(&mut p).set(PASSWORD, "pw-secret");
+    ctrl(&mut p, 's');
+
+    wait(&mut p, "the inbox", |p| text(p).contains("Lunch"));
+    let shown = text(&p);
+    assert!(shown.contains("me@example.com ▸ INBOX"), "{shown}");
+    assert!(shown.contains("● ") && shown.contains("Ann"), "{shown}");
+    assert_eq!(p.title(), "Mail (1 unread)");
+    let disk = std::fs::read_to_string(dir.path().join("mail/accounts.json")).unwrap();
+    assert!(!disk.contains("pw-secret") && !disk.contains("me@example.com"));
+
+    // Enter reads it, and it is then read.
+    press(&mut p, KeyCode::Enter);
+    wait(&mut p, "the message", |p| text(p).contains("Noon?"));
+    assert!(text(&p).contains("Ann <ann@example.com>"));
+    assert_eq!(p.title(), "Mail");
+
+    // r answers it; Ctrl+S sends it, and a copy is kept in Sent.
+    press(&mut p, KeyCode::Char('r'));
+    let shown = text(&p);
+    assert!(shown.contains("New message from me@example.com"), "{shown}");
+    assert!(
+        shown.contains("Re: Lunch") && shown.contains("> Noon?"),
+        "{shown}"
+    );
+    typed(&mut p, "Yes.");
+    ctrl(&mut p, 's');
+    wait(&mut p, "sending", |p| text(p).contains("sent"));
+    // Back to the message read before.
+    assert!(text(&p).contains("Noon?"));
+    let smtp_log = smtp_log.lock().unwrap().join("\n");
+    assert!(smtp_log.contains("RCPT TO:<ann@example.com>"), "{smtp_log}");
+    assert!(
+        smtp_log.contains("In-Reply-To: <m1@example.com>"),
+        "{smtp_log}"
+    );
+    assert!(smtp_log.contains("Yes."), "{smtp_log}");
+    wait(&mut p, "the copy in Sent", |_| {
+        imap_log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.starts_with("APPEND \"Sent\""))
+    });
+
+    // d asks first; y moves it to the trash.
+    press(&mut p, KeyCode::Char('d'));
+    assert!(text(&p).contains("Delete this message?"));
+    press(&mut p, KeyCode::Char('n'));
+    assert!(text(&p).contains("kept"));
+    press(&mut p, KeyCode::Char('d'));
+    press(&mut p, KeyCode::Char('y'));
+    wait(&mut p, "the move", |p| {
+        text(p).contains("moved to the trash")
+    });
+    assert!(!text(&p).contains("Lunch"));
+    let log = imap_log.lock().unwrap().join("\n");
+    assert!(log.contains("UID STORE 7 +FLAGS.SILENT (\\Seen)"), "{log}");
+    assert!(log.contains("UID MOVE 7 \"Trash\""), "{log}");
+
+    // L locks; the passphrase brings the account back.
+    press(&mut p, KeyCode::Char('L'));
+    assert_eq!(p.title(), "Mail (locked)");
+    typed(&mut p, "long passphrase");
+    press(&mut p, KeyCode::Enter);
+    p.settle();
+    assert!(text(&p).contains("unlocked: 1 accounts"), "{}", text(&p));
+}
+
+#[test]
+fn the_form_fills_known_servers_and_asks_for_what_is_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut p = opened(dir.path());
+    press(&mut p, KeyCode::Char('A'));
+    typed(&mut p, "someone@outlook.com");
+    press(&mut p, KeyCode::Enter);
+    let f = form(&mut p);
+    assert_eq!(f.get(IMAP_HOST), "outlook.office365.com");
+    assert_eq!(f.get(SMTP_SECURITY), STARTTLS);
+    // Outlook takes no passwords: Microsoft sign-in is chosen, and it needs a client ID.
+    assert_eq!(f.get(SIGN_IN), MICROSOFT);
+    assert!(f.fields.iter().any(|x| x.label == PASSWORD && x.hidden));
+    ctrl(&mut p, 's');
+    assert!(text(&p).contains("client ID"), "{}", text(&p));
+    // Esc leaves the form; nothing was added.
+    press(&mut p, KeyCode::Esc);
+    assert!(text(&p).contains("No accounts yet"));
+    // A paste goes to the field being typed.
+    press(&mut p, KeyCode::Char('A'));
+    p.run_command("mail.paste", &["me@gmail.com\n".into()], &mut Ctx::new());
+    press(&mut p, KeyCode::Tab);
+    assert_eq!(form(&mut p).get(IMAP_HOST), "imap.gmail.com");
+}
+
+static TOKEN_URL: OnceLock<String> = OnceLock::new();
+
+fn fake_endpoints(_: Provider) -> oauth::Endpoints {
+    oauth::Endpoints {
+        authorize: "https://login.example/authorize".into(),
+        token: TOKEN_URL.get().unwrap().clone(),
+    }
+}
+
+/// A browser that signs in at once: back to the loopback address with a code.
+fn fake_browser(url: &str) -> bool {
+    let url = Url::parse(url).unwrap();
+    let get = |k: &str| {
+        url.query_pairs()
+            .find(|(n, _)| n == k)
+            .map(|(_, v)| v.into_owned())
+            .unwrap()
+    };
+    let port = get("redirect_uri").rsplit(':').next().unwrap().to_string();
+    let state = get("state");
+    std::thread::spawn(move || {
+        let mut s = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+        write!(s, "GET /?code=c0de&state={state} HTTP/1.1\r\n\r\n").unwrap();
+    });
+    true
+}
+
+#[test]
+fn microsoft_sign_in_goes_through_the_browser_and_keeps_the_refresh_token() {
+    TOKEN_URL.get_or_init(|| {
+        fake_token_server(r#"{"access_token":"at","refresh_token":"rt-kept","expires_in":3600}"#)
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let (imap, imap_log) = fake_imap(imap_answers);
+    let mut p = opened(dir.path());
+    p.open_url = fake_browser;
+    p.endpoints = fake_endpoints;
+    press(&mut p, KeyCode::Char('A'));
+    typed(&mut p, "me@outlook.com");
+    press(&mut p, KeyCode::Tab);
+    let f = form(&mut p);
+    f.set(CLIENT_ID, "my-app");
+    f.set(IMAP_HOST, "127.0.0.1");
+    f.set(IMAP_PORT, &imap.port.to_string());
+    f.choose(IMAP_SECURITY, PLAIN);
+    ctrl(&mut p, 's');
+    wait(&mut p, "the inbox", |p| text(p).contains("Lunch"));
+    let log = imap_log.lock().unwrap().join("\n");
+    assert!(log.contains("AUTHENTICATE XOAUTH2"), "{log}");
+    let open = p.open_mut().unwrap();
+    match &open.vault.accounts[0].auth {
+        Auth::OAuth2 {
+            provider,
+            client_id,
+            refresh_token,
+            ..
+        } => {
+            assert_eq!(*provider, Provider::Microsoft);
+            assert_eq!(client_id, "my-app");
+            assert_eq!(refresh_token.as_str(), "rt-kept");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn file_names_from_mail_cannot_leave_the_folder() {
+    assert_eq!(safe_file_name("../../.bashrc"), "bashrc");
+    assert_eq!(safe_file_name("a\\b:c.pdf"), "b_c.pdf");
+    assert_eq!(safe_file_name(".."), "attachment");
+    assert_eq!(fit("abcdef", 4), "abc…");
+    assert_eq!(fit("张三李四", 5), "张三…");
+}
+
+#[test]
+fn a_message_that_fails_to_send_is_kept_to_try_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (imap, _) = fake_imap(imap_answers);
+    let mut p = opened(dir.path());
+    press(&mut p, KeyCode::Char('A'));
+    typed(&mut p, "me@example.com");
+    press(&mut p, KeyCode::Tab);
+    let f = form(&mut p);
+    f.set(IMAP_HOST, "127.0.0.1");
+    f.set(IMAP_PORT, &imap.port.to_string());
+    f.choose(IMAP_SECURITY, PLAIN);
+    // Nothing listens on the SMTP port.
+    f.set(SMTP_HOST, "127.0.0.1");
+    f.set(SMTP_PORT, "9");
+    f.choose(SMTP_SECURITY, PLAIN);
+    f.set(PASSWORD, "pw");
+    ctrl(&mut p, 's');
+    wait(&mut p, "the inbox", |p| text(p).contains("Lunch"));
+
+    press(&mut p, KeyCode::Char('c'));
+    typed(&mut p, "ann@example.com");
+    for _ in 0..4 {
+        press(&mut p, KeyCode::Tab);
+    }
+    typed(&mut p, "Draft text");
+    ctrl(&mut p, 's');
+    // Esc while it is sent does not leave it.
+    press(&mut p, KeyCode::Esc);
+    assert!(
+        text(&p).contains("Sending from me@example.com"),
+        "{}",
+        text(&p)
+    );
+    wait(&mut p, "the failure", |p| text(p).contains("not sent"));
+    let shown = text(&p);
+    assert!(
+        shown.contains("New message from") && shown.contains("Draft text"),
+        "{shown}"
+    );
+    // A recipient that is not an address is caught before anything is sent.
+    match &mut p.open_mut().unwrap().view {
+        View::Compose(c) => c.form.set(TO, "ann"),
+        _ => unreachable!(),
+    }
+    ctrl(&mut p, 's');
+    assert!(
+        text(&p).contains("not sent: not an address: ann"),
+        "{}",
+        text(&p)
+    );
+}
