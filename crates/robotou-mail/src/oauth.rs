@@ -11,6 +11,7 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -70,6 +71,11 @@ impl Provider {
         }
     }
 }
+
+/// Thunderbird's client ID for Microsoft: public, in Thunderbird's own source, and used when no
+/// app registration of the user's own is given. Microsoft's sign-in page then names Thunderbird;
+/// a Microsoft 365 organisation may need its admin to allow Thunderbird.
+pub const THUNDERBIRD_MICROSOFT: &str = "9e5f94bc-e8a4-4e73-b8be-63364c29d753";
 
 /// Where a provider signs in and hands out tokens (replaced in tests).
 #[derive(Debug, Clone)]
@@ -195,7 +201,19 @@ impl SignIn {
 
     /// Waits up to `timeout` for the browser to come back, then trades its code for tokens.
     pub fn finish(self, timeout: Duration) -> Result<Tokens, OAuthError> {
-        let code = self.wait_for_code(timeout)?;
+        let (_keep, none) = std::sync::mpsc::channel();
+        self.finish_or_pasted(timeout, none)
+    }
+
+    /// [`SignIn::finish`], or with the address the browser ended on, sent on `pasted`: when the
+    /// redirect cannot reach this machine (robotou runs over SSH, or the provider sends the
+    /// browser elsewhere), its address bar still holds the code.
+    pub fn finish_or_pasted(
+        self,
+        timeout: Duration,
+        pasted: Receiver<String>,
+    ) -> Result<Tokens, OAuthError> {
+        let code = self.wait_for_code(timeout, &pasted)?;
         let mut form = vec![
             ("grant_type", "authorization_code".to_string()),
             ("code", code.to_string()),
@@ -208,10 +226,24 @@ impl SignIn {
         token_request(&self.client, form)
     }
 
-    fn wait_for_code(&self, timeout: Duration) -> Result<Zeroizing<String>, OAuthError> {
+    fn wait_for_code(
+        &self,
+        timeout: Duration,
+        pasted: &Receiver<String>,
+    ) -> Result<Zeroizing<String>, OAuthError> {
         let end = Instant::now() + timeout;
         self.listener.set_nonblocking(true)?;
         loop {
+            if let Ok(text) = pasted.try_recv() {
+                match self.code_in(&pasted_url(&text)?) {
+                    Some(answer) => return answer,
+                    None => {
+                        return Err(OAuthError::Refused(
+                            "the pasted address holds no code".into(),
+                        ))
+                    }
+                }
+            }
             match self.listener.accept() {
                 Ok((stream, _)) => {
                     stream.set_nonblocking(false)?;
@@ -247,23 +279,7 @@ impl SignIn {
         let target = line.split_whitespace().nth(1).unwrap_or("/");
         let url = Url::parse(&format!("http://localhost{target}"))
             .map_err(|e| OAuthError::Refused(e.to_string()))?;
-        let get = |name: &str| {
-            url.query_pairs()
-                .find(|(k, _)| k == name)
-                .map(|(_, v)| v.into_owned())
-        };
-        let result = if let Some(error) = get("error") {
-            let detail = get("error_description").unwrap_or_default();
-            Err(OAuthError::Refused(
-                format!("{error} {detail}").trim().to_string(),
-            ))
-        } else if let Some(code) = get("code") {
-            if get("state").as_deref() == Some(self.state.as_str()) {
-                Ok(Zeroizing::new(code))
-            } else {
-                Err(OAuthError::State)
-            }
-        } else {
+        let Some(result) = self.code_in(&url) else {
             let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
             return Ok(None);
         };
@@ -279,6 +295,42 @@ impl SignIn {
         );
         Ok(Some(result))
     }
+
+    /// The code in a redirect address, the provider's refusal, or `None` when it holds neither.
+    fn code_in(&self, url: &Url) -> Option<Result<Zeroizing<String>, OAuthError>> {
+        let get = |name: &str| {
+            url.query_pairs()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.into_owned())
+        };
+        if let Some(error) = get("error") {
+            let detail = get("error_description").unwrap_or_default();
+            Some(Err(OAuthError::Refused(
+                format!("{error} {detail}").trim().to_string(),
+            )))
+        } else {
+            get("code").map(|code| {
+                if get("state").as_deref() == Some(self.state.as_str()) {
+                    Ok(Zeroizing::new(code))
+                } else {
+                    Err(OAuthError::State)
+                }
+            })
+        }
+    }
+}
+
+/// An address pasted from the browser: whole (`https://localhost/?code=…`), or only its query.
+fn pasted_url(text: &str) -> Result<Url, OAuthError> {
+    let text = text.trim();
+    Url::parse(text)
+        .or_else(|_| {
+            Url::parse(&format!(
+                "http://localhost/?{}",
+                text.trim_start_matches('?')
+            ))
+        })
+        .map_err(|e| OAuthError::Refused(format!("not an address: {e}")))
 }
 
 /// A new access token from a refresh token.
@@ -459,6 +511,33 @@ mod tests {
             sign_in.finish(Duration::from_millis(100)),
             Err(OAuthError::Timeout)
         ));
+    }
+
+    #[test]
+    fn the_address_the_browser_ended_on_can_be_pasted_instead() {
+        let (token_url, server) = token_server(200, r#"{"access_token":"at-2","expires_in":60}"#);
+        let sign_in = SignIn::start(client(&token_url), "").unwrap();
+        let state = Url::parse(sign_in.url())
+            .unwrap()
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .unwrap()
+            .1
+            .into_owned();
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(format!(
+            "  https://localhost/?code=pasted-code&state={state}\n"
+        ))
+        .unwrap();
+        let tokens = sign_in
+            .finish_or_pasted(Duration::from_secs(10), rx)
+            .unwrap();
+        assert_eq!(tokens.access.as_str(), "at-2");
+        assert!(server.join().unwrap().contains("code=pasted-code"));
+        assert_eq!(
+            pasted_url("code=c&state=s").unwrap().query(),
+            Some("code=c&state=s")
+        );
     }
 
     #[test]

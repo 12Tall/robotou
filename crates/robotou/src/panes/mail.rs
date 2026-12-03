@@ -155,6 +155,7 @@ pub fn texts() -> Vec<&'static str> {
         "save attachment",
         "next field",
         "copy address",
+        "use the pasted address",
         "yes",
     ]
 }
@@ -275,6 +276,9 @@ struct SigningIn {
     form: Form,
     url: String,
     done: Receiver<Result<Tokens, OAuthError>>,
+    /// The address the browser ended on, pasted when its redirect did not come back here.
+    pasted: Field,
+    send_pasted: std::sync::mpsc::Sender<String>,
 }
 
 enum View {
@@ -446,7 +450,7 @@ impl MailPane {
         match &self.state {
             State::Locked(_) | State::Create { .. } => true,
             State::Open(open) => match &open.view {
-                View::Compose(_) | View::AddAccount(_) => true,
+                View::Compose(_) | View::AddAccount(_) | View::SigningIn(_) => true,
                 View::Read(r) => r.save.is_some(),
                 _ => false,
             },
@@ -461,6 +465,7 @@ impl MailPane {
             State::Open(open) => match &mut open.view {
                 View::Compose(c) => c.form.paste(text),
                 View::AddAccount(form) => form.paste(text),
+                View::SigningIn(s) => s.pasted.paste(text),
                 View::Read(r) => {
                     if let Some((_, f)) = &mut r.save {
                         f.paste(text);
@@ -508,7 +513,12 @@ impl MailPane {
                 _ => false,
             };
             if f.label == CLIENT_ID {
-                f.note = tr("your app registration's ID (see docs/usage.md)").to_string();
+                f.note = if how == MICROSOFT {
+                    tr("empty: Thunderbird's public ID; or your own app's (see docs/usage.md)")
+                } else {
+                    tr("your app registration's ID (see docs/usage.md)")
+                }
+                .to_string();
             }
         }
     }
@@ -629,7 +639,10 @@ impl MailPane {
         ) {
             return back(self, form, problem);
         }
-        let id = form.get(CLIENT_ID).trim().to_string();
+        let id = match (form.get(CLIENT_ID).trim(), provider) {
+            ("", Provider::Microsoft) => oauth::THUNDERBIRD_MICROSOFT.to_string(),
+            (id, _) => id.to_string(),
+        };
         if id.is_empty() {
             return back(
                 self,
@@ -654,14 +667,17 @@ impl MailPane {
         };
         let url = sign_in.url().to_string();
         let (tx, rx) = channel();
+        let (send_pasted, pasted) = channel();
         std::thread::spawn(move || {
-            let _ = tx.send(sign_in.finish(SIGN_IN_WAIT));
+            let _ = tx.send(sign_in.finish_or_pasted(SIGN_IN_WAIT, pasted));
         });
+        // The ID used is kept with the account, for refreshing its tokens.
+        form.set(CLIENT_ID, &id);
         if (self.open_url)(&url) {
             self.say(t!("finish signing in in your browser"));
         } else {
             self.warn(t!(
-                "no browser could be opened: open the address below (c copies it)"
+                "no browser could be opened: open the address below (Tab copies it)"
             ));
         }
         if let Some(open) = self.open_mut() {
@@ -669,6 +685,8 @@ impl MailPane {
                 form: *form,
                 url,
                 done: rx,
+                pasted: Field::line(""),
+                send_pasted,
             }));
         }
     }
@@ -1201,20 +1219,29 @@ impl MailPane {
                 open.view = View::AddAccount(form);
                 Handled::Yes
             }
-            View::SigningIn(s) => {
+            View::SigningIn(mut s) => {
                 match key.code {
                     KeyCode::Esc => {
                         // The waiting thread ends on its own when the time is up.
                         open.view = View::AddAccount(Box::new(s.form));
                         self.say(t!("sign-in cancelled"));
                     }
-                    KeyCode::Char('c') => {
+                    KeyCode::Tab => {
                         let url = s.url.clone();
                         open.view = View::SigningIn(s);
                         self.clipboard.set(&url);
                         self.say(t!("copied the sign-in address"));
                     }
-                    _ => open.view = View::SigningIn(s),
+                    KeyCode::Enter if !s.pasted.text.trim().is_empty() => {
+                        let _ = s.send_pasted.send(s.pasted.text.to_string());
+                        s.pasted.set("");
+                        open.view = View::SigningIn(s);
+                        self.say(t!("signing in with the pasted address…"));
+                    }
+                    _ => {
+                        s.pasted.key(key);
+                        open.view = View::SigningIn(s);
+                    }
                 }
                 Handled::Yes
             }
@@ -1447,10 +1474,16 @@ impl MailPane {
                     bold,
                 ));
                 lines.push(Line::styled(
-                    tr("Finish in the browser on this machine. If it did not open, open this address (c copies it):"),
+                    tr("Finish in the browser. If it did not open, open this address (Tab copies it):"),
                     dim,
                 ));
                 lines.push(Line::raw(s.url.clone()));
+                lines.push(Line::raw(""));
+                lines.push(Line::styled(
+                    tr("If the browser ends on a page that does not load (robotou over SSH, say), paste that page's address here and press Enter:"),
+                    dim,
+                ));
+                lines.extend(s.pasted.draw(true));
                 None
             }
             View::Compose(c) => {
@@ -1865,7 +1898,11 @@ impl Pane for MailPane {
                 View::AddAccount(_) => {
                     &[("Tab", "next field"), ("Ctrl+S", "add"), ("Esc", "cancel")]
                 }
-                View::SigningIn(_) => &[("c", "copy address"), ("Esc", "cancel")],
+                View::SigningIn(_) => &[
+                    ("Tab", "copy address"),
+                    ("Enter", "use the pasted address"),
+                    ("Esc", "cancel"),
+                ],
             },
             State::Locked(_) | State::Create { .. } => &[("Enter", "ok")],
             _ => &[],
