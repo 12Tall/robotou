@@ -1,0 +1,1028 @@
+//! The OTP tab: 2FA codes from an encrypted vault (`<data dir>/otp/codes.json`).
+//!
+//! The vault is an Ente Auth encrypted export (see `robotou_otp::ente`), so Ente can import it
+//! with the same passphrase, and robotou imports Ente's exports, plain or encrypted. The
+//! passphrase is asked once per run; the vault locks again after [`AUTO_LOCK`] without a key
+//! press here, or with `L`. Deriving the key takes about a second, so it runs on a thread.
+//!
+//! Keys: ↑↓ choose, Enter/c copy the code, / filter, a add (an otpauth:// URI), i import a file,
+//! d delete (asks), n next code of a counter (HOTP) entry, L lock.
+
+use std::path::PathBuf;
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use ratatui::buffer::Buffer;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Paragraph, Widget};
+use robotou_core::clipboard::Clipboard;
+use robotou_core::{Ctx, Handled, Pane, PaneKind};
+use robotou_otp::{Cost, Entry, ImportFile, Kind, UriError, Vault, VaultError};
+use zeroize::Zeroizing;
+
+use super::list::{render_rows, ListCursor};
+
+/// How long the vault stays open without a key press in this tab.
+pub const AUTO_LOCK: Duration = Duration::from_secs(10 * 60);
+
+/// Passphrases shorter than this are refused for a new vault.
+const MIN_PASSPHRASE: usize = 8;
+
+/// The vault file under the data dir.
+pub fn vault_path() -> Option<PathBuf> {
+    robotou_core::config::data_dir().map(|d| d.join("otp").join("codes.json"))
+}
+
+type Opened = Result<(Vault, Vec<(usize, UriError)>), VaultError>;
+type Imported = Result<robotou_otp::vault::Decoded, VaultError>;
+
+/// A line of typed text; `secret` ones are drawn as dots and wiped when dropped.
+#[derive(Default)]
+struct Input {
+    text: Zeroizing<String>,
+    secret: bool,
+}
+
+impl Input {
+    fn secret() -> Self {
+        Self {
+            text: Zeroizing::new(String::new()),
+            secret: true,
+        }
+    }
+
+    /// Edits for a printable key, Backspace and Ctrl+U. False for other keys.
+    fn key(&mut self, key: &KeyEvent) -> bool {
+        match key.code {
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.text.clear();
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.text.push(c);
+            }
+            KeyCode::Backspace => {
+                self.text.pop();
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn paste(&mut self, text: &str) {
+        // One line: a pasted URI often ends in a newline.
+        self.text.push_str(text.trim_end_matches(['\r', '\n']));
+    }
+
+    fn shown(&self) -> String {
+        if self.secret {
+            "•".repeat(self.text.chars().count())
+        } else {
+            self.text.to_string()
+        }
+    }
+}
+
+/// What the open vault is asking for.
+enum Prompt {
+    Filter,
+    Add(Input),
+    ImportPath(Input),
+    ImportPassword(ImportFile, Input),
+    /// Delete the entry at this vault index? `y` deletes.
+    Delete(usize),
+}
+
+struct Open {
+    vault: Vault,
+    cursor: ListCursor,
+    filter: String,
+    prompt: Option<Prompt>,
+    importing: Option<Receiver<Imported>>,
+}
+
+enum State {
+    /// No vault file yet: choose a passphrase, then type it again.
+    Create {
+        first: Input,
+        again: Option<Input>,
+    },
+    /// Type the passphrase.
+    Locked(Input),
+    /// Deriving the key.
+    Unlocking(Receiver<Opened>),
+    Open(Box<Open>),
+    /// No data dir: nowhere to keep a vault.
+    NoPlace,
+}
+
+/// The OTP tab.
+pub struct OtpPane {
+    path: Option<PathBuf>,
+    cost: Cost,
+    state: State,
+    clipboard: Clipboard,
+    /// The last thing that happened, and whether it was a problem.
+    message: Option<(String, bool)>,
+    last_key: Instant,
+    /// The second last drawn, so the tick redraws once a second.
+    drawn_second: u64,
+    now: fn() -> u64,
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+impl OtpPane {
+    pub fn new() -> Self {
+        Self::with(vault_path(), Cost::MODERATE, Clipboard::new())
+    }
+
+    /// A pane on the vault at `path`, deriving keys at `cost`.
+    pub fn with(path: Option<PathBuf>, cost: Cost, clipboard: Clipboard) -> Self {
+        let state = Self::start(path.as_ref());
+        Self {
+            path,
+            cost,
+            state,
+            clipboard,
+            message: None,
+            last_key: Instant::now(),
+            drawn_second: 0,
+            now: unix_now,
+        }
+    }
+
+    fn start(path: Option<&PathBuf>) -> State {
+        match path {
+            None => State::NoPlace,
+            Some(p) if p.exists() => State::Locked(Input::secret()),
+            Some(_) => State::Create {
+                first: Input::secret(),
+                again: None,
+            },
+        }
+    }
+
+    fn say(&mut self, text: impl Into<String>) {
+        self.message = Some((text.into(), false));
+    }
+
+    fn warn(&mut self, text: impl Into<String>) {
+        self.message = Some((text.into(), true));
+    }
+
+    /// Forgets the vault and its key.
+    pub fn lock(&mut self) {
+        if matches!(self.state, State::Open(_) | State::Unlocking(_)) {
+            self.state = Self::start(self.path.as_ref());
+            self.say("locked");
+        }
+    }
+
+    fn open_mut(&mut self) -> Option<&mut Open> {
+        match &mut self.state {
+            State::Open(open) => Some(open),
+            _ => None,
+        }
+    }
+
+    /// Indices into the vault's entries that the filter lets through, in vault order.
+    fn visible(open: &Open) -> Vec<usize> {
+        let needle = open.filter.to_lowercase();
+        open.vault
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| needle.is_empty() || e.label().to_lowercase().contains(&needle))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    fn selected(open: &Open) -> Option<usize> {
+        Self::visible(open).get(open.cursor.selected).copied()
+    }
+
+    fn save(&mut self) {
+        let Some(open) = self.open_mut() else { return };
+        if let Err(e) = open.vault.save() {
+            self.warn(format!("not saved: {e}"));
+        }
+    }
+
+    fn copy_selected(&mut self) {
+        let now = (self.now)();
+        let Some(open) = self.open_mut() else { return };
+        let Some(i) = Self::selected(open) else {
+            return;
+        };
+        let entry = &open.vault.entries[i];
+        let code = Zeroizing::new(entry.params.code(now));
+        let label = entry.label();
+        self.clipboard.set(&code);
+        self.say(format!("copied the code of {label}"));
+    }
+
+    fn next_counter(&mut self) {
+        let Some(open) = self.open_mut() else { return };
+        let Some(i) = Self::selected(open) else {
+            return;
+        };
+        let entry = &mut open.vault.entries[i];
+        if entry.params.kind != Kind::Hotp {
+            self.warn("n is for counter (HOTP) codes; this one changes with time");
+            return;
+        }
+        entry.params.counter += 1;
+        let counter = entry.params.counter;
+        self.save();
+        self.say(format!("counter now {counter}"));
+    }
+
+    fn unlock(&mut self, passphrase: Zeroizing<String>, create: bool) {
+        let Some(path) = self.path.clone() else {
+            return;
+        };
+        let cost = self.cost;
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let result = if create {
+                Vault::create(&path, &passphrase, cost).map(|v| (v, Vec::new()))
+            } else {
+                Vault::open(&path, &passphrase)
+            };
+            let _ = tx.send(result);
+        });
+        self.state = State::Unlocking(rx);
+        self.message = None;
+    }
+
+    fn start_import(&mut self, file: ImportFile, password: Zeroizing<String>) {
+        let Some(open) = self.open_mut() else { return };
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(file.entries(&password));
+        });
+        open.importing = Some(rx);
+        self.say("importing…");
+    }
+
+    fn add_line(&mut self, text: &str) {
+        match Entry::parse(text) {
+            Ok(entry) => {
+                let label = entry.label();
+                let Some(open) = self.open_mut() else { return };
+                if open.vault.merge(vec![entry]) == 0 {
+                    self.warn(format!("{label} is already here"));
+                    return;
+                }
+                open.filter.clear();
+                open.cursor.selected = open.vault.entries.len() - 1;
+                self.save();
+                self.say(format!("added {label}"));
+            }
+            Err(e) => self.warn(format!("not added: {e}")),
+        }
+    }
+
+    fn imported(&mut self, result: Imported) {
+        match result {
+            Ok((entries, errors)) => {
+                let total = entries.len();
+                let Some(open) = self.open_mut() else { return };
+                let new = open.vault.merge(entries);
+                if new > 0 {
+                    self.save();
+                }
+                let mut text = format!("imported {new} new of {total} codes");
+                if total > new {
+                    text.push_str(&format!(" ({} already here)", total - new));
+                }
+                if let Some((line, e)) = errors.first() {
+                    text.push_str(&format!(
+                        "; skipped {} lines (line {line}: {e})",
+                        errors.len()
+                    ));
+                    self.warn(text);
+                } else {
+                    self.say(text);
+                }
+            }
+            Err(e) => self.warn(format!("import failed: {e}")),
+        }
+    }
+
+    /// Keys while a prompt of the open vault is up.
+    fn prompt_key(&mut self, key: &KeyEvent) {
+        let Some(open) = self.open_mut() else { return };
+        let Some(prompt) = open.prompt.take() else {
+            return;
+        };
+        let enter = key.code == KeyCode::Enter;
+        let esc = key.code == KeyCode::Esc;
+        match prompt {
+            Prompt::Filter => {
+                match key.code {
+                    KeyCode::Esc => open.filter.clear(),
+                    KeyCode::Enter | KeyCode::Up | KeyCode::Down => {
+                        open.cursor.handle_key(key, Self::visible(open).len());
+                    }
+                    KeyCode::Backspace => {
+                        open.filter.pop();
+                        open.cursor.selected = 0;
+                        open.prompt = Some(Prompt::Filter);
+                    }
+                    KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        open.filter.push(c);
+                        open.cursor.selected = 0;
+                        open.prompt = Some(Prompt::Filter);
+                    }
+                    _ => open.prompt = Some(Prompt::Filter),
+                }
+                if matches!(key.code, KeyCode::Up | KeyCode::Down) {
+                    open.prompt = Some(Prompt::Filter);
+                }
+            }
+            Prompt::Add(mut input) => {
+                if enter {
+                    let text = input.text.clone();
+                    self.add_line(&text);
+                } else if !esc {
+                    input.key(key);
+                    open.prompt = Some(Prompt::Add(input));
+                }
+            }
+            Prompt::ImportPath(mut input) => {
+                if enter {
+                    let path = expand_home(input.text.trim());
+                    match ImportFile::read(&path) {
+                        Ok(file @ ImportFile::Encrypted(_)) => {
+                            open.prompt = Some(Prompt::ImportPassword(file, Input::secret()));
+                        }
+                        Ok(file) => self.start_import(file, Zeroizing::new(String::new())),
+                        Err(e) => self.warn(format!("{e}")),
+                    }
+                } else if !esc {
+                    input.key(key);
+                    open.prompt = Some(Prompt::ImportPath(input));
+                }
+            }
+            Prompt::ImportPassword(file, mut input) => {
+                if enter {
+                    let password = input.text.clone();
+                    self.start_import(file, password);
+                } else if !esc {
+                    input.key(key);
+                    open.prompt = Some(Prompt::ImportPassword(file, input));
+                }
+            }
+            Prompt::Delete(i) => {
+                if key.code == KeyCode::Char('y') && i < open.vault.entries.len() {
+                    let gone = open.vault.entries.remove(i);
+                    open.cursor.clamp(Self::visible(open).len());
+                    self.save();
+                    self.say(format!("deleted {}", gone.label()));
+                } else {
+                    self.say("kept");
+                }
+            }
+        }
+    }
+
+    fn open_key(&mut self, key: &KeyEvent) -> Handled {
+        let Some(open) = self.open_mut() else {
+            return Handled::No;
+        };
+        if open.prompt.is_some() {
+            self.prompt_key(key);
+            return Handled::Yes;
+        }
+        let count = Self::visible(open).len();
+        if open.cursor.handle_key(key, count) {
+            return Handled::Yes;
+        }
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return Handled::No;
+        }
+        match key.code {
+            KeyCode::Enter | KeyCode::Char('c') => self.copy_selected(),
+            KeyCode::Char('/') => open.prompt = Some(Prompt::Filter),
+            KeyCode::Char('a') => open.prompt = Some(Prompt::Add(Input::default())),
+            KeyCode::Char('i') => open.prompt = Some(Prompt::ImportPath(Input::default())),
+            KeyCode::Char('d') => {
+                if let Some(i) = Self::selected(open) {
+                    open.prompt = Some(Prompt::Delete(i));
+                }
+            }
+            KeyCode::Char('n') => self.next_counter(),
+            KeyCode::Char('L') => self.lock(),
+            KeyCode::Esc if !open.filter.is_empty() => {
+                open.filter.clear();
+                open.cursor.selected = 0;
+            }
+            _ => return Handled::No,
+        }
+        Handled::Yes
+    }
+
+    /// The lines of the tab and the line of the selected entry.
+    fn lines(&self) -> (Vec<Line<'static>>, Option<usize>) {
+        let dim = Style::default().fg(Color::DarkGray);
+        let bold = Style::default().add_modifier(Modifier::BOLD);
+        let mut lines = Vec::new();
+        let mut selected_line = None;
+        let ask = |lines: &mut Vec<Line<'static>>, q: &str, input: &Input| {
+            lines.push(Line::from(vec![
+                Span::styled(format!("{q} "), bold),
+                Span::raw(input.shown()),
+                Span::styled("▏", dim),
+            ]));
+        };
+        match &self.state {
+            State::NoPlace => {
+                lines.push(Line::raw(
+                    "No data folder (set HOME or ROBOTOU_HOME), so there is nowhere to keep codes.",
+                ));
+            }
+            State::Create { first, again } => {
+                lines.push(Line::styled("New 2FA vault", bold));
+                lines.push(Line::styled(
+                    "Codes are kept encrypted with this passphrase (Argon2id + XChaCha20). It cannot be recovered.",
+                    dim,
+                ));
+                lines.push(Line::styled(
+                    "The vault is an Ente Auth encrypted export: Ente imports it with the same passphrase.",
+                    dim,
+                ));
+                lines.push(Line::raw(""));
+                match again {
+                    None => ask(&mut lines, "Choose a passphrase:", first),
+                    Some(again) => ask(&mut lines, "Type it again:", again),
+                }
+            }
+            State::Locked(input) => {
+                lines.push(Line::styled("2FA vault — locked", bold));
+                if let Some(path) = &self.path {
+                    lines.push(Line::styled(path.display().to_string(), dim));
+                }
+                lines.push(Line::raw(""));
+                ask(&mut lines, "Passphrase:", input);
+            }
+            State::Unlocking(_) => lines.push(Line::styled("Unlocking…", bold)),
+            State::Open(open) => {
+                let now = (self.now)();
+                match &open.prompt {
+                    Some(Prompt::Filter) => {
+                        lines.push(Line::from(vec![
+                            Span::styled("/", bold),
+                            Span::raw(open.filter.clone()),
+                            Span::styled("▏  Enter keeps it, Esc clears it", dim),
+                        ]));
+                    }
+                    Some(Prompt::Add(input)) => {
+                        ask(&mut lines, "Add otpauth:// URI:", input);
+                    }
+                    Some(Prompt::ImportPath(input)) => {
+                        ask(
+                            &mut lines,
+                            "Import file (Ente export, plain or encrypted; otpauth:// list):",
+                            input,
+                        );
+                    }
+                    Some(Prompt::ImportPassword(_, input)) => {
+                        ask(&mut lines, "Password of the encrypted export:", input);
+                    }
+                    Some(Prompt::Delete(i)) => {
+                        let ask = Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD);
+                        lines.push(Line::styled(
+                            "Delete this code? y deletes it, other keys keep it",
+                            ask,
+                        ));
+                        if let Some(e) = open.vault.entries.get(*i) {
+                            lines.push(Line::styled(format!("  {}", e.label()), ask));
+                        }
+                    }
+                    None if !open.filter.is_empty() => {
+                        lines.push(Line::styled(format!("filter: {}", open.filter), dim));
+                    }
+                    None => {}
+                }
+                let visible = Self::visible(open);
+                if open.vault.entries.is_empty() {
+                    lines.push(Line::styled(
+                        "No codes yet: i imports an Ente export or otpauth:// list, a adds one URI.",
+                        dim,
+                    ));
+                } else if visible.is_empty() {
+                    lines.push(Line::styled("No code matches the filter.", dim));
+                }
+                let width = visible
+                    .iter()
+                    .map(|&i| open.vault.entries[i].label().chars().count())
+                    .max()
+                    .unwrap_or(0)
+                    .min(40);
+                for (row, &i) in visible.iter().enumerate() {
+                    if row == open.cursor.selected {
+                        selected_line = Some(lines.len());
+                    }
+                    lines.push(entry_line(&open.vault.entries[i], now, width));
+                }
+            }
+        }
+        if let Some((text, problem)) = &self.message {
+            let style = if *problem {
+                Style::default().fg(Color::Red)
+            } else {
+                Style::default().fg(Color::Green)
+            };
+            lines.insert(0, Line::styled(text.clone(), style));
+            selected_line = selected_line.map(|l| l + 1);
+        }
+        (lines, selected_line)
+    }
+
+    #[cfg(test)]
+    fn set_clock(&mut self, now: fn() -> u64) {
+        self.now = now;
+    }
+
+    /// Waits for the key derivation or an import to finish (tests).
+    #[cfg(test)]
+    fn settle(&mut self) {
+        for _ in 0..500 {
+            self.tick();
+            let busy = match &self.state {
+                State::Unlocking(_) => true,
+                State::Open(open) => open.importing.is_some(),
+                _ => false,
+            };
+            if !busy {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the OTP pane did not settle");
+    }
+}
+
+impl Default for OtpPane {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// `~/x` is the home folder's `x`.
+fn expand_home(text: &str) -> PathBuf {
+    match text.strip_prefix("~/") {
+        Some(rest) => std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join(rest))
+            .unwrap_or_else(|| PathBuf::from(text)),
+        None => PathBuf::from(text),
+    }
+}
+
+/// The code split in two halves, as authenticator apps show it: `123 456`.
+fn grouped(code: &str) -> String {
+    if code.len() < 6 {
+        return code.to_string();
+    }
+    let (a, b) = code.split_at(code.len() / 2);
+    format!("{a} {b}")
+}
+
+/// One entry: the code, the seconds left (red near the end), then the name.
+fn entry_line(entry: &Entry, now: u64, width: usize) -> Line<'static> {
+    let dim = Style::default().fg(Color::DarkGray);
+    let code = Zeroizing::new(entry.params.code(now));
+    let left = match entry.params.remaining(now) {
+        Some(s) if s <= 5 => Span::styled(format!("{s:>3}s"), Style::default().fg(Color::Red)),
+        Some(s) => Span::styled(format!("{s:>3}s"), dim),
+        None => Span::styled(format!(" #{}", entry.params.counter), dim),
+    };
+    let mut label = entry.label();
+    if label.chars().count() > width {
+        label = label
+            .chars()
+            .take(width.saturating_sub(1))
+            .collect::<String>()
+            + "…";
+    }
+    Line::from(vec![
+        Span::raw("  "),
+        Span::styled(
+            format!("{:<11}", grouped(&code)),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        left,
+        Span::raw("  "),
+        Span::raw(label),
+    ])
+}
+
+impl Pane for OtpPane {
+    fn kind(&self) -> PaneKind {
+        PaneKind::Otp
+    }
+
+    fn title(&self) -> String {
+        match &self.state {
+            State::Open(open) => format!("2FA codes ({})", open.vault.entries.len()),
+            _ => "2FA codes (locked)".into(),
+        }
+    }
+
+    fn render(&mut self, area: Rect, buf: &mut Buffer, _focused: bool) {
+        self.drawn_second = (self.now)();
+        let (lines, selected) = self.lines();
+        match (selected, self.open_mut()) {
+            (Some(row), Some(open)) => render_rows(area, buf, lines, row, &mut open.cursor),
+            _ => Paragraph::new(lines).render(area, buf),
+        }
+    }
+
+    fn handle_key(&mut self, key: KeyEvent, _ctx: &mut Ctx) -> Handled {
+        self.last_key = Instant::now();
+        let enter = key.code == KeyCode::Enter;
+        match &mut self.state {
+            State::NoPlace => Handled::No,
+            // Typing ahead while the key is derived must not reach the app's shortcuts.
+            State::Unlocking(_) => Handled::Yes,
+            State::Open(_) => self.open_key(&key),
+            State::Locked(input) => {
+                if enter && !input.text.is_empty() {
+                    let pass = input.text.clone();
+                    self.unlock(pass, false);
+                } else if !input.key(&key) {
+                    return Handled::No;
+                }
+                Handled::Yes
+            }
+            State::Create { first, again } => {
+                if !enter {
+                    let target = again.as_mut().unwrap_or(first);
+                    return if target.key(&key) {
+                        Handled::Yes
+                    } else if key.code == KeyCode::Esc && again.is_some() {
+                        *again = None;
+                        first.text.clear();
+                        Handled::Yes
+                    } else {
+                        Handled::No
+                    };
+                }
+                match again {
+                    None if first.text.chars().count() < MIN_PASSPHRASE => {
+                        self.warn(format!("use at least {MIN_PASSPHRASE} characters"));
+                    }
+                    None => *again = Some(Input::secret()),
+                    Some(a) if a.text != first.text => {
+                        *again = None;
+                        first.text.clear();
+                        self.warn("they differ; choose it again");
+                    }
+                    Some(_) => {
+                        let pass = first.text.clone();
+                        self.unlock(pass, true);
+                    }
+                }
+                Handled::Yes
+            }
+        }
+    }
+
+    fn tick(&mut self) -> bool {
+        let mut dirty = false;
+        if let State::Unlocking(rx) = &self.state {
+            match rx.try_recv() {
+                Ok(Ok((vault, errors))) => {
+                    let count = vault.entries.len();
+                    self.state = State::Open(Box::new(Open {
+                        vault,
+                        cursor: ListCursor::default(),
+                        filter: String::new(),
+                        prompt: None,
+                        importing: None,
+                    }));
+                    self.last_key = Instant::now();
+                    match errors.first() {
+                        Some((line, e)) => self.warn(format!(
+                            "{count} codes; {} unreadable lines dropped at the next save (line {line}: {e})",
+                            errors.len()
+                        )),
+                        None => self.say(format!("unlocked: {count} codes")),
+                    }
+                }
+                Ok(Err(e)) => {
+                    self.state = Self::start(self.path.as_ref());
+                    self.warn(e.to_string());
+                }
+                Err(TryRecvError::Empty) => return false,
+                Err(TryRecvError::Disconnected) => {
+                    self.state = Self::start(self.path.as_ref());
+                    self.warn("unlocking stopped unexpectedly");
+                }
+            }
+            return true;
+        }
+        if let Some(open) = self.open_mut() {
+            if let Some(rx) = &open.importing {
+                match rx.try_recv() {
+                    Ok(result) => {
+                        open.importing = None;
+                        self.imported(result);
+                        dirty = true;
+                    }
+                    Err(TryRecvError::Empty) => {}
+                    Err(TryRecvError::Disconnected) => {
+                        open.importing = None;
+                        self.warn("import stopped unexpectedly");
+                        dirty = true;
+                    }
+                }
+            }
+        }
+        if matches!(self.state, State::Open(_)) {
+            if self.last_key.elapsed() >= AUTO_LOCK {
+                self.lock();
+                return true;
+            }
+            // Codes and their seconds change every second.
+            dirty |= (self.now)() != self.drawn_second;
+        }
+        dirty
+    }
+
+    fn wants_esc(&self) -> bool {
+        match &self.state {
+            State::Open(open) => open.prompt.is_some() || !open.filter.is_empty(),
+            State::Create { again, .. } => again.is_some(),
+            _ => false,
+        }
+    }
+
+    fn hints(&self) -> Vec<(String, String)> {
+        let pairs: &[(&str, &str)] = match &self.state {
+            State::Open(open) => match open.prompt {
+                Some(Prompt::Delete(_)) => &[("y", "delete"), ("other", "keep")],
+                Some(_) => &[("Enter", "ok"), ("Esc", "cancel")],
+                None => &[
+                    ("Enter", "copy"),
+                    ("/", "filter"),
+                    ("a", "add"),
+                    ("i", "import"),
+                    ("d", "delete"),
+                    ("n", "next (HOTP)"),
+                    ("L", "lock"),
+                ],
+            },
+            State::Locked(_) | State::Create { .. } => &[("Enter", "ok")],
+            _ => &[],
+        };
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    fn status(&self) -> Option<String> {
+        match &self.state {
+            State::Open(open) => Some(format!("{} codes", open.vault.entries.len())),
+            State::Unlocking(_) => Some("unlocking".into()),
+            _ => Some("locked".into()),
+        }
+    }
+
+    fn run_command(&mut self, id: &str, args: &[String], _ctx: &mut Ctx) -> bool {
+        match id {
+            "otp.paste" => {
+                let text = args.first().map(String::as_str).unwrap_or_default();
+                let input = match &mut self.state {
+                    State::Locked(input) => Some(input),
+                    State::Create { first, again } => Some(again.as_mut().unwrap_or(first)),
+                    State::Open(open) => match &mut open.prompt {
+                        Some(Prompt::Add(i))
+                        | Some(Prompt::ImportPath(i))
+                        | Some(Prompt::ImportPassword(_, i)) => Some(i),
+                        Some(Prompt::Filter) => {
+                            open.filter.push_str(text.trim());
+                            None
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(input) = input {
+                    input.paste(text);
+                }
+                true
+            }
+            "otp.lock" => {
+                self.lock();
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PLAIN: &str = concat!(
+        "otpauth://totp/Example:alice@example.com?secret=JBSWY3DPEHPK3PXP&issuer=Example\n",
+        "otpauth://hotp/Bank:dave?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&issuer=Bank&counter=5\n",
+    );
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn typed(pane: &mut OtpPane, text: &str) {
+        for c in text.chars() {
+            pane.handle_key(key(KeyCode::Char(c)), &mut Ctx::new());
+        }
+    }
+
+    fn enter(pane: &mut OtpPane) {
+        pane.handle_key(key(KeyCode::Enter), &mut Ctx::new());
+    }
+
+    fn text(pane: &OtpPane) -> String {
+        let (lines, _) = pane.lines();
+        lines
+            .iter()
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn pane(dir: &std::path::Path) -> OtpPane {
+        let mut p = OtpPane::with(
+            Some(dir.join("otp/codes.json")),
+            Cost::MIN,
+            Clipboard::internal_only(),
+        );
+        p.set_clock(|| 1_700_000_000);
+        p
+    }
+
+    /// A pane with a new vault holding `PLAIN`.
+    fn unlocked(dir: &std::path::Path) -> OtpPane {
+        let mut p = pane(dir);
+        typed(&mut p, "long passphrase");
+        enter(&mut p);
+        typed(&mut p, "long passphrase");
+        enter(&mut p);
+        p.settle();
+        let file = dir.join("plain.txt");
+        std::fs::write(&file, PLAIN).unwrap();
+        typed(&mut p, "i");
+        p.run_command("otp.paste", &[file.display().to_string()], &mut Ctx::new());
+        enter(&mut p);
+        p.settle();
+        p
+    }
+
+    #[test]
+    fn create_needs_a_long_passphrase_typed_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = pane(dir.path());
+        typed(&mut p, "short");
+        assert!(
+            !text(&p).contains("short"),
+            "the passphrase is drawn as dots"
+        );
+        enter(&mut p);
+        assert!(text(&p).contains("at least 8"));
+        typed(&mut p, " but now long");
+        enter(&mut p);
+        typed(&mut p, "different");
+        enter(&mut p);
+        assert!(text(&p).contains("they differ"));
+        assert!(!dir.path().join("otp/codes.json").exists());
+    }
+
+    #[test]
+    fn import_shows_codes_and_copy_puts_the_code_on_the_clipboard() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = unlocked(dir.path());
+        let shown = text(&p);
+        assert!(shown.contains("imported 2 new of 2 codes"), "{shown}");
+        assert!(
+            shown.contains("324 550") && shown.contains("Example (alice@example.com)"),
+            "{shown}"
+        );
+        assert!(shown.contains("254 676") && shown.contains("#5"), "{shown}");
+        enter(&mut p);
+        assert_eq!(p.clipboard.get().as_deref(), Some("324550"));
+
+        // n moves a counter code on and saves it.
+        p.handle_key(key(KeyCode::Down), &mut Ctx::new());
+        typed(&mut p, "n");
+        assert!(text(&p).contains("#6"));
+
+        // Locking forgets the codes; the passphrase brings them back, counter included.
+        typed(&mut p, "L");
+        assert!(text(&p).contains("locked") && !text(&p).contains("324 550"));
+        typed(&mut p, "wrong");
+        enter(&mut p);
+        p.settle();
+        assert!(text(&p).contains("wrong password"), "{}", text(&p));
+        typed(&mut p, "long passphrase");
+        enter(&mut p);
+        p.settle();
+        assert!(text(&p).contains("#6"), "{}", text(&p));
+        let disk = std::fs::read_to_string(dir.path().join("otp/codes.json")).unwrap();
+        assert!(!disk.contains("JBSWY3DP"));
+    }
+
+    #[test]
+    fn importing_the_same_file_again_adds_nothing_and_filter_and_delete_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = unlocked(dir.path());
+        typed(&mut p, "i");
+        p.run_command(
+            "otp.paste",
+            &[dir.path().join("plain.txt").display().to_string()],
+            &mut Ctx::new(),
+        );
+        enter(&mut p);
+        p.settle();
+        assert!(text(&p).contains("imported 0 new of 2 codes (2 already here)"));
+
+        typed(&mut p, "/bank");
+        enter(&mut p);
+        assert!(!text(&p).contains("Example") && text(&p).contains("Bank (dave)"));
+        typed(&mut p, "d");
+        assert!(text(&p).contains("y deletes it"));
+        typed(&mut p, "y");
+        assert!(text(&p).contains("deleted Bank (dave)"));
+        p.handle_key(key(KeyCode::Esc), &mut Ctx::new());
+        assert!(text(&p).contains("324 550") && !text(&p).contains("254 676"));
+    }
+
+    #[test]
+    fn add_one_uri_and_refuse_nonsense() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = unlocked(dir.path());
+        typed(&mut p, "a");
+        typed(&mut p, "not a uri");
+        enter(&mut p);
+        assert!(text(&p).contains("not added: not an otpauth:// URI"));
+        typed(&mut p, "a");
+        p.run_command(
+            "otp.paste",
+            &["otpauth://totp/Ex:me?secret=GEZDGNBVGY3TQOJQ\n".into()],
+            &mut Ctx::new(),
+        );
+        enter(&mut p);
+        assert!(text(&p).contains("added Ex (me)"), "{}", text(&p));
+    }
+
+    #[test]
+    fn encrypted_ente_export_asks_for_its_password() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = unlocked(dir.path());
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../robotou-otp/tests/fixtures/ente-encrypted.json");
+        typed(&mut p, "i");
+        p.run_command(
+            "otp.paste",
+            &[fixture.display().to_string()],
+            &mut Ctx::new(),
+        );
+        enter(&mut p);
+        assert!(text(&p).contains("Password of the encrypted export"));
+        typed(&mut p, "correct horse");
+        enter(&mut p);
+        p.settle();
+        let shown = text(&p);
+        assert!(
+            shown.contains("imported 2 new of 4 codes (2 already here)"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("Steam (carol)") && shown.contains("2KM2P"),
+            "{shown}"
+        );
+    }
+}

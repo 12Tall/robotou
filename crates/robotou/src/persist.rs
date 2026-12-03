@@ -263,6 +263,10 @@ fn restore_parts(file: SessionFile) -> (Workspace, HashMap<PaneId, Box<dyn Pane>
     for record in &records {
         panes.insert(record.id, make_pane(&record.kind, &record.state));
     }
+    // Sessions saved before the OTP tab existed get it.
+    if let Some(id) = ws.ensure_default_tab("otp") {
+        panes.insert(id, make_pane(&PaneKind::Otp, &serde_json::Value::Null));
+    }
 
     let docks = DockPanes {
         files: dock_id(&records, DockKind::Files, &mut ws, &mut panes),

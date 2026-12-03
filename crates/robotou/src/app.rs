@@ -340,6 +340,8 @@ impl App {
                     PaneKind::Sql
                 } else if tab.name == "settings" {
                     PaneKind::Settings
+                } else if tab.name == "otp" {
+                    PaneKind::Otp
                 } else {
                     PaneKind::Placeholder(tab.name.clone())
                 };
@@ -723,6 +725,7 @@ impl App {
                 PaneKind::Editor | PaneKind::Sql | PaneKind::Settings => "editor.insert_text",
                 PaneKind::Terminal => "term.paste",
                 PaneKind::Agent => "agent.paste",
+                PaneKind::Otp => "otp.paste",
                 _ => return,
             };
             pane.run_command(command, &[text.to_string()], &mut ctx);
@@ -1208,6 +1211,7 @@ impl App {
         let in_place = id.starts_with("settings.")
             || id.starts_with("debug.")
             || id.starts_with("sessions.")
+            || id == "otp.lock"
             || (id.starts_with("editor.") && id != "editor.open")
             || matches!(
                 id,
@@ -1358,6 +1362,28 @@ impl App {
                 self.run_command("cmdline.prefill", vec!["session save ".into()]);
             }
             "menu.main" => self.open_main_menu((0, 1)),
+            "otp.lock" => {
+                // Wherever focus is: locking must not depend on looking at the tab.
+                let ids: Vec<PaneId> = self
+                    .panes
+                    .iter()
+                    .filter(|(_, p)| p.kind() == PaneKind::Otp)
+                    .map(|(id, _)| *id)
+                    .collect();
+                for id in ids {
+                    let mut ctx = Ctx::new();
+                    if let Some(pane) = self.panes.get_mut(&id) {
+                        pane.run_command("otp.lock", &[], &mut ctx);
+                    }
+                    self.process_requests(ctx.take_requests());
+                }
+            }
+            "otp.open" => {
+                if !self.ws.select_tab_named("otp") {
+                    bail!("there is no otp tab");
+                }
+                self.after_tab_change();
+            }
             "app.settings" => {
                 if !self.ws.select_tab_named("settings") {
                     bail!("there is no settings tab");
@@ -1831,6 +1857,8 @@ fn build_registry() -> CommandRegistry {
             "Sessions: the workspace's terminal sessions here and on the host",
         )
         .slash("sessions"),
+        CommandSpec::new("otp.open", "2FA codes: the OTP tab (Ente-compatible vault)").slash("otp"),
+        CommandSpec::new("otp.lock", "2FA codes: lock the vault"),
         CommandSpec::new("app.quit", "Quit, ending its terminals").slash("quit"),
         CommandSpec::new(
             "app.detach",

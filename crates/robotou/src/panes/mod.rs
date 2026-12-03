@@ -3,6 +3,7 @@
 
 pub(crate) mod debug;
 mod list;
+pub mod otp;
 pub mod placeholder;
 mod problems;
 pub(crate) mod sessions;
@@ -44,6 +45,7 @@ pub fn make_pane(kind: &PaneKind, state: &Value) -> Box<dyn robotou_core::Pane> 
         PaneKind::Problems => return Box::new(ProblemsPane::from_state(state)),
         PaneKind::Debug => return Box::new(debug::DebugPane::from_state(state)),
         PaneKind::Sessions => return Box::new(sessions::SessionsPane::new()),
+        PaneKind::Otp => return Box::new(otp::OtpPane::new()),
         PaneKind::Usages => return Box::new(UsagesPane::from_state(state)),
         PaneKind::Placeholder(name) if name == "keys" => ("keys".into(), saved_lines(state)),
         PaneKind::Placeholder(name) if name == "empty" => {

@@ -1,0 +1,4 @@
+otpauth://totp/Example:alice@example.com?secret=JBSWY3DPEHPK3PXP&issuer=Example&algorithm=SHA1&digits=6&period=30
+otpauth://totp/GitHub:bob?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&issuer=GitHub&algorithm=Algorithm.sha256&digits=8&period=60&codeDisplay=%7B%22pinned%22%3Afalse%2C%22trashed%22%3Afalse%7D
+otpauth://steam/Steam:carol?secret=JBSWY3DPEHPK3PXP&issuer=Steam
+otpauth://hotp/Bank:dave?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&issuer=Bank&counter=5

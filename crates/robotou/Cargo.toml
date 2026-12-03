@@ -21,7 +21,9 @@ robotou-files = { path = "../robotou-files" }
 robotou-git = { path = "../robotou-git" }
 robotou-lsp = { path = "../robotou-lsp" }
 robotou-term = { path = "../robotou-term" }
+robotou-otp = { path = "../robotou-otp" }
 robotou-sql = { path = "../robotou-sql" }
+zeroize = "1"
 robotou-remote = { path = "../robotou-remote" }
 ignore.workspace = true
 regex.workspace = true

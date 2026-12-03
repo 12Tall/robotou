@@ -670,6 +670,36 @@ Restored SQL panes stay disconnected until `sql connect`, and never replay saved
 placeholder sessions automatically upgrade to the real pane. Drafts may contain sensitive literals;
 treat session files accordingly.
 
+## 2FA codes (OTP tab)
+
+The `otp` tab (or `otp` on the command line) shows two-factor codes: TOTP (SHA1, SHA256 or
+SHA512, 6 to 10 digits, any period), counter-based HOTP and Steam Guard codes.
+
+They are kept in one encrypted file, `<data dir>/otp/codes.json`, readable only by you. The
+first visit asks for a passphrase (at least 8 characters, typed twice); it cannot be recovered.
+Each run asks for it once, and the tab locks again after 10 minutes without a key press here,
+or with `L`. Unlocking takes about a second: the key is derived with Argon2id (256 MiB).
+
+The file is an Ente Auth encrypted export (Argon2id and XChaCha20-Poly1305), so Ente Auth
+imports it with the same passphrase (import, choosing an Ente Auth encrypted export).
+
+| Key | Action |
+| --- | --- |
+| ↑↓, PgUp/PgDn | Choose |
+| Enter or `c` | Copy the code |
+| `/` | Filter by name (Esc clears) |
+| `a` | Add one `otpauth://` URI (paste it) |
+| `i` | Import a file |
+| `d` | Delete, after `y` |
+| `n` | Next code of a counter (HOTP) entry |
+| `L` | Lock |
+
+`i` imports either of Ente Auth's exports (its data export, encrypted or plain): the encrypted one
+asks for its export password, the plain text one is a list of `otpauth://` URIs, which most
+other authenticator apps export too. Codes already in the vault are skipped, and lines that
+are not codes are counted and named. Delete a plain export once imported: it holds every
+secret unencrypted.
+
 ## Browser
 
 `web <query>` searches; `web go <url>` opens a URL. Ctrl+L focuses the address bar.
