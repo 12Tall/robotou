@@ -33,6 +33,8 @@ mod agent_tests;
 #[cfg(test)]
 mod debug_tests;
 #[cfg(test)]
+mod i18n_tests;
+#[cfg(test)]
 mod lsp_tests;
 #[cfg(test)]
 mod remote_tests;

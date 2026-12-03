@@ -1,0 +1,232 @@
+//! Every piece of robotou's chrome has a Chinese and a Japanese translation: command titles,
+//! hints, menus, mode names and keys, and every literal the code passes to `tr`/`trf`.
+
+use std::collections::BTreeSet;
+use std::path::Path;
+
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use robotou_core::i18n::{catalog, with_lang, Lang};
+use robotou_core::PaneKind;
+use serde_json::Value;
+
+use crate::app::App;
+use crate::modes::{CmdLineState, GotoState, HostPickerState, Mode, MENU_GLOBAL};
+
+const KINDS: [PaneKind; 13] = [
+    PaneKind::Editor,
+    PaneKind::Files,
+    PaneKind::Git,
+    PaneKind::Terminal,
+    PaneKind::Agent,
+    PaneKind::Problems,
+    PaneKind::Usages,
+    PaneKind::Browser,
+    PaneKind::Sql,
+    PaneKind::Settings,
+    PaneKind::Debug,
+    PaneKind::Sessions,
+    PaneKind::Otp,
+];
+
+/// Whether `text` is a word to translate rather than a key, a name or a symbol.
+fn is_text(text: &str) -> bool {
+    text.chars().any(|c| c.is_ascii_lowercase())
+}
+
+/// The chrome text robotou shows, as the code writes it.
+fn chrome() -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    // Mode names are capitals ("WORK"), which `is_text` would leave out.
+    let mut labels = Vec::new();
+    let mut add = |text: &str| {
+        if is_text(text) {
+            out.insert(text.to_string());
+        }
+    };
+    let mut app = App::new_default();
+    for spec in app.palette_items("") {
+        add(&spec.title);
+    }
+    for kind in &KINDS {
+        let pane = crate::panes::make_pane(kind, &Value::Null);
+        for spec in pane.commands() {
+            add(&spec.title);
+        }
+        for (key, label) in pane.hints() {
+            add(&label);
+            if crate::hintbar::is_key_word(&key) {
+                add(&key);
+            }
+        }
+        for item in pane.menu().into_iter().chain(pane.context_menu()) {
+            add(&item.label);
+        }
+        add(&pane.esc_hint());
+    }
+    for (_, label) in MENU_GLOBAL {
+        add(label);
+    }
+    for name in crate::drawer::names() {
+        add(name);
+    }
+    let mut modes = vec![
+        Mode::Normal,
+        Mode::Menu,
+        Mode::CmdLine(CmdLineState::default()),
+        Mode::GotoFile(GotoState::default()),
+        Mode::HostPicker(HostPickerState::default()),
+        Mode::HostPicker(HostPickerState {
+            open_workspace: true,
+            ..HostPickerState::default()
+        }),
+        Mode::Ports(crate::ports::PortsState::default()),
+    ];
+    app.open_main_menu((0, 0));
+    modes.push(std::mem::take(&mut app.mode));
+    app.execute("workspace.pick", Vec::new()).unwrap();
+    modes.push(std::mem::take(&mut app.mode));
+    for mode in &modes {
+        labels.push(mode.label().to_string());
+        for (key, label) in mode.keys() {
+            add(label);
+            if crate::hintbar::is_key_word(key) {
+                add(key);
+            }
+        }
+        if let Mode::Context(menu) = mode {
+            for item in &menu.items {
+                add(&item.label);
+            }
+        }
+    }
+    // The hints of the work mode, which the app adds.
+    app.mode = Mode::Normal;
+    for hint in crate::hintbar::english(&app).0 {
+        add(&hint.label);
+    }
+    for literal in literals() {
+        add(&literal);
+    }
+    out.extend(labels);
+    out
+}
+
+/// The text literals passed to `tr(` and `trf(` in robotou's sources.
+fn literals() -> Vec<String> {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut files = Vec::new();
+    let mut stack = vec![crates];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if !path.ends_with("target") {
+                    stack.push(path);
+                }
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                files.push(path);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for file in files {
+        if file
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().ends_with("tests.rs"))
+        {
+            continue;
+        }
+        // Windows checkouts may have CRLF line endings.
+        let text = std::fs::read_to_string(&file)
+            .unwrap()
+            .replace("\r\n", "\n");
+        // Tests pass text of their own.
+        let text = text
+            .split("#[cfg(test)]\nmod tests {")
+            .next()
+            .unwrap_or_default();
+        for call in ["tr(", "trf("] {
+            let mut rest = text;
+            while let Some(at) = rest.find(call) {
+                let before = rest[..at].chars().last();
+                rest = &rest[at + call.len()..];
+                // `tr(` inside another name (`attr(`) is not ours.
+                if before.is_some_and(|c| c.is_alphanumeric() || c == '_') {
+                    continue;
+                }
+                if let Some(literal) = string_literal(rest.trim_start()) {
+                    out.push(literal);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The Rust string literal `text` starts with, unescaped.
+fn string_literal(text: &str) -> Option<String> {
+    let mut chars = text.strip_prefix('"')?.chars();
+    let mut out = String::new();
+    loop {
+        match chars.next()? {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                '\n' => {
+                    // A line continuation: the next line's leading spaces are skipped.
+                    let rest: String = chars.collect();
+                    return string_literal(&format!("\"{}", rest.trim_start()))
+                        .map(|tail| out + &tail);
+                }
+                other => out.push(other),
+            },
+            c => out.push(c),
+        }
+    }
+}
+
+#[test]
+fn every_piece_of_chrome_is_translated_into_chinese_and_japanese() {
+    let chrome = chrome();
+    assert!(chrome.len() > 200, "the chrome was found: {}", chrome.len());
+    let mut missing = Vec::new();
+    for lang in [Lang::ZhCn, Lang::Ja] {
+        for text in &chrome {
+            if !catalog(lang).contains_key(text.as_str()) {
+                missing.push(format!("{}\t{text:?}", lang.code()));
+            }
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "{} missing:\n{}",
+        missing.len(),
+        missing.join("\n")
+    );
+}
+
+#[test]
+fn the_screen_is_shown_in_the_chosen_language() {
+    let mut app = App::new_default();
+    with_lang(Lang::ZhCn, || {
+        let screen = crate::tests::screen(&mut app);
+        assert!(screen.contains("欢迎使用 robotou"), "{screen}");
+        assert!(screen.contains("工作"), "the mode badge: {screen}");
+    });
+    with_lang(Lang::Ja, || {
+        app.execute("cmdline.open", Vec::new()).unwrap();
+        let screen = crate::tests::screen(&mut app);
+        assert!(screen.contains("コマンド"), "{screen}");
+    });
+    // Typed command words stay English in every language.
+    with_lang(Lang::ZhCn, || {
+        app.mode = Mode::Normal;
+        app.execute("cmdline.open", Vec::new()).unwrap();
+        for c in "split".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.ws.active_tab().layout.pane_ids().len(), 2);
+    });
+}

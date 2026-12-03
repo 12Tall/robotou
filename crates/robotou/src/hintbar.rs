@@ -6,6 +6,7 @@ use ratatui::crossterm::event::{KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
+use robotou_core::i18n::tr;
 use robotou_core::keymap::Chord;
 use robotou_core::PaneKind;
 use unicode_width::UnicodeWidthStr;
@@ -88,8 +89,26 @@ fn parse_keys(text: &str) -> Option<Vec<KeyEvent>> {
 }
 
 /// The hints for the current mode and focused pane, the focused pane's first, and the ones that
-/// must stay visible (`keep`, the last ones) counted from the end.
+/// must stay visible (`keep`, the last ones) counted from the end; in the current language.
 pub fn hints(app: &App) -> (Vec<Hint>, usize) {
+    let (mut hints, keep) = english(app);
+    for hint in &mut hints {
+        hint.label = tr(&hint.label).to_string();
+        if is_key_word(&hint.key) {
+            hint.key = tr(&hint.key).to_string();
+        }
+    }
+    (hints, keep)
+}
+
+/// Whether a hint's key is a word for a kind of key ("type", "drag", "top right"), translated
+/// like a label, rather than keys ("Ctrl+S", "Alt+←/→"), which stay as they are.
+pub fn is_key_word(key: &str) -> bool {
+    key.len() > 2 && key.chars().all(|c| c.is_ascii_lowercase() || c == ' ')
+}
+
+/// [`hints`] as the code writes them, in English.
+pub fn english(app: &App) -> (Vec<Hint>, usize) {
     let keys = app.mode.keys();
     if !keys.is_empty() {
         let hints: Vec<Hint> = keys.iter().map(|(k, l)| Hint::keys(*k, *l)).collect();

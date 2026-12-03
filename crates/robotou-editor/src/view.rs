@@ -81,9 +81,22 @@ fn marks_by_line(marks: &[LineMark]) -> HashMap<usize, MarkKind> {
 
 /// The welcome page's clickable rows: (row, label, command).
 pub const WELCOME_ACTIONS: [(u16, &str, &str); 3] = [
-    (3, "  Open folder…", "workspace.open_prompt"),
-    (4, "  Connect to host…", "remote.open"),
-    (5, "  Recent workspaces…      Alt+O", "workspace.pick"),
+    (3, "Open folder…", "workspace.open_prompt"),
+    (4, "Connect to host…", "remote.open"),
+    (5, "Recent workspaces…", "workspace.pick"),
+];
+
+/// The keys after the actions on the welcome page: `(key, what it does)`.
+const WELCOME_KEYS: [(&str, &str); 9] = [
+    ("Esc", "command (open, split, quit, …)"),
+    ("Esc /", "shortcuts"),
+    ("Ctrl+Shift+A", "all actions"),
+    ("Right click", "pane menu"),
+    ("Alt+PgUp/PgDn", "tabs"),
+    ("Alt+F12", "terminal"),
+    ("top right", "show files, git, term, agent"),
+    ("Ctrl+Q", "quit"),
+    ("", "(Ctrl+Shift+Q / Alt+Q in the editor)"),
 ];
 
 /// The command of the welcome page's row `row`, when it is one to click.
@@ -94,34 +107,32 @@ pub fn welcome_action(row: u16) -> Option<&'static str> {
         .map(|(_, _, command)| *command)
 }
 
-/// Key list shown when no file is open, after the clickable start actions.
+/// Key list shown when no file is open, after the clickable start actions; in the current
+/// language.
 pub fn welcome(area: Rect, screen: &mut Screen) {
+    use robotou_core::i18n::tr;
+    use unicode_width::UnicodeWidthStr;
     let action = Style::default().fg(Color::Cyan);
     let mut start = vec![
-        Line::raw("Welcome to robotou."),
+        Line::raw(tr("Welcome to robotou.")),
         Line::raw(""),
-        Line::styled("Start", Style::default().add_modifier(Modifier::BOLD)),
+        Line::styled(tr("Start"), Style::default().add_modifier(Modifier::BOLD)),
     ];
-    start.extend(
-        WELCOME_ACTIONS
-            .iter()
-            .map(|(_, label, _)| Line::styled(*label, action)),
-    );
+    start.extend(WELCOME_ACTIONS.iter().map(|(_, label, command)| {
+        let mut text = format!("  {}", tr(label));
+        if *command == "workspace.pick" {
+            let pad = 26usize.saturating_sub(text.width());
+            text.push_str(&" ".repeat(pad));
+            text.push_str("Alt+O");
+        }
+        Line::styled(text, action)
+    }));
     start.push(Line::raw(""));
-    let lines = [
-        "Esc            command (open, split, quit, …)",
-        "Esc /          shortcuts",
-        "Ctrl+Shift+A   all actions",
-        "Right click    pane menu",
-        "Alt+PgUp/PgDn  tabs",
-        "Alt+F12        terminal",
-        "top right      show files, git, term, agent",
-        "Ctrl+Q         quit",
-        "               (Ctrl+Shift+Q / Alt+Q in the editor)",
-    ]
-    .iter()
-    .map(|s| Line::raw(*s));
-    start.extend(lines);
+    start.extend(WELCOME_KEYS.iter().map(|(key, what)| {
+        let key = tr(key);
+        let pad = 15usize.saturating_sub(key.width());
+        Line::raw(format!("{key}{}{}", " ".repeat(pad), tr(what)))
+    }));
     Paragraph::new(start).render(area, screen);
 }
 

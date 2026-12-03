@@ -9,6 +9,7 @@ use ratatui::text::Line;
 use ratatui::widgets::{Block, Clear, Paragraph};
 use ratatui::Frame;
 use robotou_core::hitmap::contains;
+use robotou_core::i18n::tr;
 use robotou_core::MenuItem;
 use unicode_width::UnicodeWidthStr;
 
@@ -32,8 +33,8 @@ impl ContextMenu {
     fn rows(&self) -> Vec<(String, String)> {
         self.items
             .iter()
-            .map(|item| (item.key.clone(), item.label.clone()))
-            .chain([(String::new(), ALL_ACTIONS.to_string())])
+            .map(|item| (item.key.clone(), tr(&item.label).to_string()))
+            .chain([(String::new(), tr(ALL_ACTIONS).to_string())])
             .collect()
     }
 

@@ -13,6 +13,7 @@ pub mod command;
 pub mod config;
 pub mod debug;
 pub mod hitmap;
+pub mod i18n;
 pub mod keymap;
 pub mod layout;
 pub mod links;

@@ -12,6 +12,7 @@ use robotou_core::{Hit, HitMap, Pane};
 use crate::app::{App, DockKind};
 use crate::hintbar::{self, HintAction};
 use crate::modes::{CmdLineState, GotoState, HostPickerState, Mode, MENU_GLOBAL};
+use robotou_core::i18n::{pad, tr, trf};
 
 /// The rows of the screen: tab bar, body, the input row and the status bar.
 pub struct Regions {
@@ -299,7 +300,7 @@ fn render_status(frame: &mut Frame, area: Rect, app: &App) -> bool {
     let mut place = format!(" {tab} › {title}");
     if let Some(status) = app.panes.get(&app.focused_id()).and_then(|p| p.status()) {
         place.push_str(" · ");
-        place.push_str(&status);
+        place.push_str(tr(&status));
     }
     let badge = mode_label(&app.mode);
     let remote = app.remote.status(std::time::Instant::now());
@@ -376,7 +377,7 @@ fn mode_label(mode: &Mode) -> Span<'static> {
         _ => Color::Yellow,
     };
     Span::styled(
-        format!(" {} ", mode.label()),
+        format!(" {} ", tr(mode.label())),
         Style::default()
             .fg(Color::Black)
             .bg(bg)
@@ -498,11 +499,12 @@ fn render_drawer(
     let keys: Vec<String> = mode
         .keys()
         .iter()
-        .map(|(k, l)| format!("{k} {l}"))
+        .map(|(k, l)| format!("{k} {}", tr(l)))
         .collect();
     let keys = format!(" {} ", keys.join(" · "));
     let keys = keys.as_str();
-    let title = " Commands ";
+    let title = format!(" {} ", tr("Commands"));
+    let title = title.as_str();
     let fill = (area.width as usize).saturating_sub(width(title) + width(keys) + 1);
     let rule = if fill > 0 {
         Line::from(vec![
@@ -517,7 +519,7 @@ fn render_drawer(
     frame.render_widget(Paragraph::new(rule), Rect { height: 1, ..area });
 
     let rows = (height - 2) as usize;
-    let column = names.iter().map(|n| width(n)).max().unwrap_or(0) as u16 + 3;
+    let column = names.iter().map(|n| width(tr(n))).max().unwrap_or(0) as u16 + 3;
     let body_y = area.y + 1;
     // Categories, scrolled so the chosen one shows.
     let first = state.category.saturating_sub(rows.saturating_sub(1));
@@ -533,7 +535,7 @@ fn render_drawer(
         };
         frame.render_widget(
             Paragraph::new(Span::styled(
-                format!(" {name:<w$} ", w = column as usize - 3),
+                pad(&format!(" {}", tr(name)), column as usize - 1),
                 style,
             )),
             rect,
@@ -552,11 +554,11 @@ fn render_drawer(
     let list_width = area.width.saturating_sub(column + 2);
     if state.suggestions.is_empty() && state.signature.is_none() {
         let note = if state.text.is_empty() {
-            "nothing in this category".to_string()
+            tr("nothing in this category").to_string()
         } else {
-            format!(
-                "no {} command matches; PgUp/PgDn for another category",
-                names[state.category]
+            trf(
+                "no {category} command matches; PgUp/PgDn for another category",
+                &[("category", tr(names[state.category]))],
             )
         };
         frame.render_widget(
@@ -604,7 +606,7 @@ fn render_drawer(
         }
         if state.category == 0 && !s.id.is_empty() {
             spans.push(Span::styled(
-                format!("  · {}", names[crate::drawer::of(&s.id)]),
+                format!("  · {}", tr(names[crate::drawer::of(&s.id)])),
                 dim,
             ));
         }
@@ -627,19 +629,19 @@ fn render_drawer(
         };
         Line::from(vec![
             Span::styled(
-                " ⏎ Enter runs: ",
+                format!(" ⏎ {} ", tr("Enter runs:")),
                 Style::default()
                     .fg(Color::Green)
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(what, Style::default().add_modifier(Modifier::BOLD)),
-            Span::styled(format!("{about}   (Esc: not now)"), dim),
+            Span::styled(format!("{about}   ({})", tr("Esc: not now")), dim),
         ])
     } else if let Some(signature) = &state.signature {
         Line::from(vec![
             Span::styled(" ", dim),
             Span::styled(signature.clone(), Style::default().fg(Color::Cyan)),
-            Span::styled("   Enter runs it as typed", dim),
+            Span::styled(format!("   {}", tr("Enter runs it as typed")), dim),
         ])
     } else if let Some(s) = state.suggestions.get(state.selected) {
         Line::from(vec![
@@ -747,7 +749,7 @@ fn render_menu(frame: &mut Frame, body: Rect, app: &App) {
     let mut lines: Vec<String> = app
         .menu_context()
         .iter()
-        .map(|item| format!(" {:<8}{}", item.key, item.label))
+        .map(|item| format!(" {:<8}{}", item.key, tr(&item.label)))
         .collect();
     if !lines.is_empty() {
         lines.push(String::new());
@@ -755,10 +757,14 @@ fn render_menu(frame: &mut Frame, body: Rect, app: &App) {
     lines.extend(
         MENU_GLOBAL
             .iter()
-            .map(|(keys, label)| format!(" {keys:<8}{label}")),
+            .map(|(keys, label)| format!(" {keys:<8}{}", tr(label))),
     );
 
-    let widest = lines.iter().map(|l| l.chars().count()).max().unwrap_or(0);
+    let widest = lines
+        .iter()
+        .map(|l| unicode_width::UnicodeWidthStr::width(l.as_str()))
+        .max()
+        .unwrap_or(0);
     let width = ((widest + 4) as u16).min(body.width);
     let height = ((lines.len() + 2) as u16).min(body.height);
     let area = Rect {
@@ -768,7 +774,7 @@ fn render_menu(frame: &mut Frame, body: Rect, app: &App) {
         height,
     };
     frame.render_widget(Clear, area);
-    let block = Block::bordered().title(" menu ");
+    let block = Block::bordered().title(format!(" {} ", tr("menu")));
     let rows: Vec<Line> = lines.into_iter().map(Line::from).collect();
     frame.render_widget(Paragraph::new(rows).block(block), area);
 }
@@ -830,7 +836,7 @@ fn render_host_picker(frame: &mut Frame, screen: Rect, state: &HostPickerState) 
     let mut rows: Vec<String> = state.rows().into_iter().map(|h| h.label).collect();
     if rows.is_empty() {
         // Nothing to choose yet: a hint, which Enter and clicks ignore (there is no row).
-        rows.push("type user@host, or add a Host to ~/.ssh/config".into());
+        rows.push(tr("type user@host, or add a Host to ~/.ssh/config").into());
     }
     render_popup(
         frame,
@@ -888,7 +894,7 @@ fn render_popup(
 ) {
     let area = popup_area(screen);
     frame.render_widget(Clear, area);
-    let block = Block::bordered().title(title);
+    let block = Block::bordered().title(format!(" {} ", tr(title.trim())));
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
