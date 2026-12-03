@@ -32,6 +32,9 @@ impl Default for DockVisibility {
     }
 }
 
+/// The default tabs, in order. `office` starts hidden.
+pub const DEFAULT_TABS: [&str; 6] = ["code", "sql", "web", "otp", "settings", "office"];
+
 /// One workspace tab: a name, a centre split tree and the docks it shows.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Tab {
@@ -158,7 +161,7 @@ impl Workspace {
         }
     }
 
-    /// The default tabs: code, sql, web, settings, and office (hidden). Each holds one pane
+    /// The default tabs: code, sql, web, otp, settings, and office (hidden). Each holds one pane
     /// with a fresh id; the caller maps ids to pane kinds.
     pub fn default_tabs() -> Self {
         let mut ws = Workspace {
@@ -168,13 +171,46 @@ impl Workspace {
             next_pane: 1,
             target: WorkspaceTarget::Local,
         };
-        for name in ["code", "sql", "web", "settings", "office"] {
+        for name in DEFAULT_TABS {
             let pane = ws.alloc_pane_id();
             let mut tab = Tab::new(name, pane);
             tab.hidden = name == "office";
             ws.tabs.push(tab);
         }
         ws
+    }
+
+    /// Adds the default tab `name` when an older session lacks it, in its default place
+    /// (before the first default tab that follows it and is here), keeping the active tab.
+    /// Returns the new tab's pane id, for the caller to give a pane.
+    pub fn ensure_default_tab(&mut self, name: &str) -> Option<PaneId> {
+        if self.tabs.iter().any(|t| t.name.eq_ignore_ascii_case(name)) {
+            return None;
+        }
+        let order = DEFAULT_TABS.iter().position(|n| *n == name)?;
+        let at = self
+            .tabs
+            .iter()
+            .position(|t| {
+                DEFAULT_TABS
+                    .iter()
+                    .position(|n| t.name.eq_ignore_ascii_case(n))
+                    .is_some_and(|p| p > order)
+            })
+            .unwrap_or(self.tabs.len());
+        let pane = self.alloc_pane_id();
+        let mut tab = Tab::new(name, pane);
+        tab.docks = DockVisibility {
+            files: false,
+            git: false,
+            terminal: false,
+            agent: false,
+        };
+        self.tabs.insert(at, tab);
+        if self.active >= at {
+            self.active += 1;
+        }
+        Some(pane)
     }
 
     /// Returns a fresh pane id.
@@ -277,10 +313,10 @@ mod tests {
     fn default_tabs_have_spec_names_and_hidden_office() {
         let ws = Workspace::default_tabs();
         let names: Vec<&str> = ws.tabs.iter().map(|t| t.name.as_str()).collect();
-        assert_eq!(names, ["code", "sql", "web", "settings", "office"]);
-        assert!(ws.tabs[4].hidden);
+        assert_eq!(names, ["code", "sql", "web", "otp", "settings", "office"]);
+        assert!(ws.tabs[5].hidden);
         assert_eq!(ws.active, 0);
-        assert_eq!(ws.pane_ids().len(), 5);
+        assert_eq!(ws.pane_ids().len(), 6);
     }
 
     #[test]
@@ -289,6 +325,7 @@ mod tests {
         assert_eq!(ws.active_tab().name, "code");
         assert!(ws.next_tab());
         assert_eq!(ws.active_tab().name, "sql");
+        assert!(ws.next_tab());
         assert!(ws.next_tab());
         assert!(ws.next_tab());
         assert_eq!(ws.active_tab().name, "settings");
@@ -304,10 +341,25 @@ mod tests {
     fn numbering_skips_hidden_tabs() {
         let mut ws = Workspace::default_tabs();
         assert_eq!(ws.tab_number(0), Some(1));
-        assert_eq!(ws.tab_number(3), Some(4));
-        assert_eq!(ws.tab_number(4), None);
-        ws.tabs[4].hidden = false;
         assert_eq!(ws.tab_number(4), Some(5));
+        assert_eq!(ws.tab_number(5), None);
+        ws.tabs[5].hidden = false;
+        assert_eq!(ws.tab_number(5), Some(6));
+    }
+
+    #[test]
+    fn an_older_session_gets_the_otp_tab_in_its_place() {
+        let mut ws = Workspace::default_tabs();
+        assert_eq!(ws.ensure_default_tab("otp"), None, "already there");
+        ws.tabs.retain(|t| t.name != "otp");
+        ws.active = 3; // settings
+        let id = ws.ensure_default_tab("otp").unwrap();
+        let names: Vec<&str> = ws.tabs.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["code", "sql", "web", "otp", "settings", "office"]);
+        assert_eq!(ws.active_tab().name, "settings", "the active tab stays");
+        assert_eq!(ws.tabs[3].layout.pane_ids(), [id]);
+        assert!(!ws.tabs[3].docks.files);
+        assert_eq!(ws.ensure_default_tab("nope"), None);
     }
 
     #[test]

@@ -44,6 +44,8 @@ pub enum PaneKind {
     Debug,
     /// The workspace's terminal sessions here and on its host (tmux).
     Sessions,
+    /// 2FA codes from the encrypted vault.
+    Otp,
     /// Stand-in pane with a label.
     Placeholder(String),
 }
@@ -64,6 +66,7 @@ impl PaneKind {
             PaneKind::Settings => "settings",
             PaneKind::Debug => "debug",
             PaneKind::Sessions => "sessions",
+            PaneKind::Otp => "otp",
             PaneKind::Placeholder(name) => name,
         }
     }
@@ -83,6 +86,7 @@ impl PaneKind {
             PaneKind::Settings => "settings",
             PaneKind::Debug => "debug",
             PaneKind::Sessions => "sessions",
+            PaneKind::Otp => "otp",
             PaneKind::Usages | PaneKind::Placeholder(_) => return None,
         })
     }

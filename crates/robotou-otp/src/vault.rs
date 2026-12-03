@@ -1,0 +1,193 @@
+//! The code vault: one file in Ente's encrypted export format (see [`crate::ente`]), so it can
+//! also be imported into Ente Auth with the same passphrase. It is decrypted once with the
+//! passphrase; the key stays in memory to write changes back; the codes never touch the disk
+//! unencrypted.
+
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+
+use zeroize::Zeroizing;
+
+use crate::ente::{self, Cost, SealKey};
+use crate::uri::{parse_lines, Entry, UriError};
+
+#[derive(Debug, thiserror::Error)]
+pub enum VaultError {
+    #[error(transparent)]
+    Ente(#[from] ente::Error),
+    #[error("{path}: {source}")]
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("a vault already exists at {0}")]
+    Exists(PathBuf),
+}
+
+fn io(path: &Path) -> impl FnOnce(std::io::Error) -> VaultError + '_ {
+    move |source| VaultError::Io {
+        path: path.to_path_buf(),
+        source,
+    }
+}
+
+/// An unlocked vault.
+pub struct Vault {
+    path: PathBuf,
+    seal: SealKey,
+    pub entries: Vec<Entry>,
+}
+
+impl Vault {
+    /// Makes a new, empty vault at `path` and writes it.
+    pub fn create(path: &Path, passphrase: &str, cost: Cost) -> Result<Self, VaultError> {
+        if path.exists() {
+            return Err(VaultError::Exists(path.to_path_buf()));
+        }
+        let vault = Self {
+            path: path.to_path_buf(),
+            seal: SealKey::new(passphrase, cost)?,
+            entries: Vec::new(),
+        };
+        vault.save()?;
+        Ok(vault)
+    }
+
+    /// Opens the vault at `path`. Lines that are not valid codes are returned with their line
+    /// numbers and are dropped at the next save.
+    pub fn open(
+        path: &Path,
+        passphrase: &str,
+    ) -> Result<(Self, Vec<(usize, UriError)>), VaultError> {
+        let text = Zeroizing::new(std::fs::read_to_string(path).map_err(io(path))?);
+        let (plain, seal) = ente::open(&text, passphrase)?;
+        let (entries, errors) = parse_lines(&plain);
+        Ok((
+            Self {
+                path: path.to_path_buf(),
+                seal,
+                entries,
+            },
+            errors,
+        ))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Encrypts the entries and replaces the file: written beside it, readable by the owner
+    /// only, then renamed over it so a crash leaves the old or the new vault, never half.
+    pub fn save(&self) -> Result<(), VaultError> {
+        let mut plain = Zeroizing::new(String::new());
+        for e in &self.entries {
+            plain.push_str(&e.to_uri());
+            plain.push('\n');
+        }
+        let file = self.seal.seal(plain.as_bytes());
+        let dir = self.path.parent().unwrap_or(Path::new("."));
+        std::fs::create_dir_all(dir).map_err(io(dir))?;
+        let tmp = self.path.with_extension("tmp");
+        {
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                options.mode(0o600);
+            }
+            let mut f = options.open(&tmp).map_err(io(&tmp))?;
+            f.write_all(file.as_bytes()).map_err(io(&tmp))?;
+            f.sync_all().map_err(io(&tmp))?;
+        }
+        std::fs::rename(&tmp, &self.path).map_err(io(&self.path))?;
+        Ok(())
+    }
+
+    /// Adds entries that are not there yet (same secret, kind, issuer and account) and returns
+    /// how many were new.
+    pub fn merge(&mut self, entries: Vec<Entry>) -> usize {
+        let before = self.entries.len();
+        for e in entries {
+            let same = |o: &Entry| {
+                o.params.secret == e.params.secret
+                    && o.params.kind == e.params.kind
+                    && o.issuer == e.issuer
+                    && o.account == e.account
+            };
+            if !self.entries.iter().any(same) {
+                self.entries.push(e);
+            }
+        }
+        self.entries.len() - before
+    }
+}
+
+/// The codes read from a file, and the lines that were not codes (with line numbers).
+pub type Decoded = (Vec<Entry>, Vec<(usize, UriError)>);
+
+/// What an import file holds, before any password.
+pub enum ImportFile {
+    /// A list of otpauth URIs (Ente's plain export, and most other apps').
+    Plain(Zeroizing<String>),
+    /// An Ente encrypted export: needs its export password.
+    Encrypted(Zeroizing<String>),
+}
+
+impl ImportFile {
+    pub fn read(path: &Path) -> Result<Self, VaultError> {
+        let text = Zeroizing::new(std::fs::read_to_string(path).map_err(io(path))?);
+        Ok(if ente::is_encrypted(&text) {
+            Self::Encrypted(text)
+        } else {
+            Self::Plain(text)
+        })
+    }
+
+    /// The codes in the file; `password` is used only for an encrypted export.
+    pub fn entries(&self, password: &str) -> Result<Decoded, VaultError> {
+        Ok(match self {
+            Self::Plain(text) => parse_lines(text),
+            Self::Encrypted(text) => parse_lines(&ente::open(text, password)?.0),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_save_open_merge() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("codes.json");
+        let mut v = Vault::create(&path, "pass", Cost::MIN).unwrap();
+        assert!(matches!(
+            Vault::create(&path, "pass", Cost::MIN),
+            Err(VaultError::Exists(_))
+        ));
+        let (entries, _) =
+            parse_lines("otpauth://totp/A:x?secret=JBSWY3DP\notpauth://totp/B:y?secret=GEZDGNBV\n");
+        assert_eq!(v.merge(entries.clone()), 2);
+        assert_eq!(v.merge(entries), 0);
+        v.save().unwrap();
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !on_disk.contains("JBSWY3DP"),
+            "secrets are not on disk in clear"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let (again, errors) = Vault::open(&path, "pass").unwrap();
+        assert!(errors.is_empty());
+        assert_eq!(again.entries, v.entries);
+        assert!(matches!(
+            Vault::open(&path, "wrong"),
+            Err(VaultError::Ente(ente::Error::WrongPassword))
+        ));
+    }
+}

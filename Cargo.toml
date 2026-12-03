@@ -44,3 +44,9 @@ sha2 = "0.10"
 [profile.release]
 lto = "thin"
 strip = true
+
+# Argon2 unoptimised takes seconds to unlock the 2FA vault in debug builds and tests.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
