@@ -416,7 +416,8 @@ fn the_provider_wizard_saves_a_pasted_key_to_a_private_file_and_names_it_in_conf
         &mut Ctx::new(),
     );
     key(&mut p, KeyCode::Enter);
-    let review = screen(&mut p);
+    // Paths shown with / on every system, for the comparison.
+    let review = screen(&mut p).replace('\\', "/");
     assert!(
         review.contains("<CONFIG>/keys/openai.key") && !review.contains("sk-wizard"),
         "{review}"

@@ -760,6 +760,8 @@ mod tests {
             .map(|l| l.to_string())
             .collect::<Vec<_>>()
             .join("\n")
+            // Windows joins paths with \; compare them with /.
+            .replace('\\', "/")
     }
 
     #[test]
