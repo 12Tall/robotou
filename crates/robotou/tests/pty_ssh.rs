@@ -477,3 +477,92 @@ fn run_builds_and_tests_on_the_host() {
     );
     assert!(succeeded, "robotou exited with an error:\n{screen}");
 }
+
+/// Two robotous open one host at two folders: each one's terminal is its own, in its own folder,
+/// never the other's (they used to share the tmux session `robotou-<profile>`). The folders are
+/// `~/robotou-remote-test/two-terms-{a,b}`, made and removed here.
+#[test]
+#[ignore = "needs ROBOTOU_TEST_SSH_HOST and a real host with tmux"]
+fn two_workspaces_on_one_host_have_terminals_of_their_own() {
+    let host =
+        std::env::var("ROBOTOU_TEST_SSH_HOST").expect("set ROBOTOU_TEST_SSH_HOST to run this test");
+    let home_on_host = on_host(&host, "printf %s \"$HOME\"");
+    let base = format!("{home_on_host}/robotou-remote-test");
+    let roots = [format!("{base}/two-terms-a"), format!("{base}/two-terms-b")];
+    on_host(
+        &host,
+        &format!(
+            "rm -rf '{0}' '{1}' && mkdir -p '{0}' '{1}' && touch '{0}/a.txt' '{1}/b.txt'",
+            roots[0], roots[1]
+        ),
+    );
+    let home = scratch_dir("ssh-two-terms-home");
+    fs::create_dir_all(home.join("config")).unwrap();
+    fs::write(
+        home.join("config").join("config.toml"),
+        format!(
+            "[[remote.hosts]]\nid = \"twoterms\"\ndestination = \"{host}\"\nroot = \"{base}\"\n"
+        ),
+    )
+    .unwrap();
+    let command = |app: &mut App, line: &str| {
+        app.send(b"\x1b");
+        app.send(line.as_bytes());
+        app.send(b"\r");
+    };
+    let mut apps = Vec::new();
+    let mut projects = Vec::new();
+    for (i, (root, file)) in roots.iter().zip(["a.txt", "b.txt"]).enumerate() {
+        let project = scratch_dir(&format!("ssh-two-terms-project-{i}"));
+        fs::write(project.join("local.txt"), "").unwrap();
+        let name = format!("pty-ssh-two-terms-{i}-{}", std::process::id());
+        let mut app = App::start(&project, &home, &name, true);
+        app.wait_for("local.txt");
+        command(&mut app, &format!("remote open twoterms {root}"));
+        app.wait_for(file);
+        apps.push(app);
+        projects.push(project);
+    }
+    // Both are open at once; each writes where its own shell is.
+    for app in &mut apps {
+        command(app, "term run pwd > here.txt");
+    }
+    let start = std::time::Instant::now();
+    let read = |root: &str| on_host(&host, &format!("cat '{root}/here.txt' 2>/dev/null || true"));
+    while roots.iter().any(|root| read(root).trim().is_empty()) {
+        if start.elapsed() > std::time::Duration::from_secs(30) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+    let here: Vec<String> = roots.iter().map(|root| read(root)).collect();
+    let sessions = on_host(
+        &host,
+        "tmux list-sessions -F '#{session_name}' 2>/dev/null | grep '^robotou-twoterms' || true",
+    );
+    let mut screens = Vec::new();
+    for mut app in apps {
+        app.send(b"\x1b[24;3~");
+        app.send(b"\x1bq");
+        app.wait_exit();
+        screens.push(app.contents());
+    }
+    let left = on_host(
+        &host,
+        "tmux list-sessions -F '#{session_name}' 2>/dev/null | grep '^robotou-twoterms' || true",
+    );
+    on_host(&host, &format!("rm -rf '{}' '{}'", roots[0], roots[1]));
+    for project in projects {
+        let _ = fs::remove_dir_all(project);
+    }
+    let _ = fs::remove_dir_all(&home);
+    for (root, here) in roots.iter().zip(&here) {
+        assert_eq!(
+            here.trim(),
+            root,
+            "each shell is in its own folder\n{screens:#?}"
+        );
+    }
+    assert_eq!(sessions.lines().count(), 2, "two tmux sessions: {sessions}");
+    assert!(left.trim().is_empty(), "quit ends them: {left}");
+}

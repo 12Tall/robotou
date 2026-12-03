@@ -228,16 +228,24 @@ impl Default for RemoteState {
     }
 }
 
-/// The terminal pane command that opens one of `ws`'s remote terminals, and its arguments
-/// (`[sub-tab name, program, args…]`): tmux's `new-session -A` when the host has tmux, so the
-/// same command reattaches; a login shell otherwise. `extra` names any but the first terminal
-/// (`2`, `3`, or a name of the user's): its sub-tab and its own tmux session.
-/// The tmux session on the host of a workspace's terminal: `robotou-<key>`, or with the extra
-/// part of its name (`robotou-<key>-<extra>`).
-pub(crate) fn host_tmux_name(key: &str, extra: Option<&str>) -> String {
+/// The tmux session on the host of a workspace's terminal: `robotou-<key>-<folder>-<hash>`, or
+/// with the extra part of its name (`…-<hash>-<extra>`). The folder and a hash of the whole root
+/// are in it, so two workspaces on one host (in one robotou or two) never share a shell.
+pub(crate) fn host_tmux_name(key: &str, root: &str, extra: Option<&str>) -> String {
+    // FNV-1a: stable across builds, unlike the standard hasher, so a session is found again.
+    let mut hash: u32 = 0x811c_9dc5;
+    for byte in root.bytes() {
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    let folder = match root.trim_end_matches('/').rsplit('/').next() {
+        Some(folder) if !folder.is_empty() => safe_name(folder),
+        _ => "root".into(),
+    };
+    let base = format!("robotou-{}-{folder}-{hash:08x}", safe_name(key));
     let name = match extra {
-        None => format!("robotou-{}", safe_name(key)),
-        Some(extra) => format!("robotou-{}-{}", safe_name(key), safe_name(extra)),
+        None => base,
+        Some(extra) => format!("{base}-{}", safe_name(extra)),
     };
     // As tmux stores it: it turns `.` and `:` into `_` (they separate window and pane in a
     // target), so a host such as `100.96.0.2` is found again by this name.
@@ -250,6 +258,10 @@ fn terminal_extra(key: &str, name: &str) -> Option<String> {
     Some(rest.trim().to_string())
 }
 
+/// The terminal pane command that opens one of `ws`'s remote terminals, and its arguments
+/// (`[sub-tab name, program, args…]`): tmux's `new-session -A` when the host has tmux, so the
+/// same command reattaches; a login shell otherwise. `extra` names any but the first terminal
+/// (`2`, `3`, or a name of the user's): its sub-tab and its own tmux session.
 fn terminal_command(
     ws: &RemoteWorkspace,
     caps: &robotou_remote::Capabilities,
@@ -261,7 +273,7 @@ fn terminal_command(
         None => format!("{} (remote)", ws.key),
         Some(extra) => format!("{} (remote) {extra}", ws.key),
     };
-    let tmux_session = host_tmux_name(&ws.key, extra);
+    let tmux_session = host_tmux_name(&ws.key, &ws.root, extra);
     let (command, remote_command) = match &caps.tmux {
         Some(_) => (
             "term.open_relaunch",
@@ -615,9 +627,9 @@ impl App {
     }
 
     /// `remote terminal`: a terminal on the host in the workspace's root. With tmux there it is
-    /// the tmux session `robotou-<profile>`, made or reattached (`new-session -A`): what runs in it
-    /// keeps running when the connection drops, and the terminal reattaches by itself once the
-    /// host is back. Without tmux it is a plain login shell, which ends with the connection.
+    /// the workspace's own tmux session (see [`host_tmux_name`]), made or reattached
+    /// (`new-session -A`): what runs in it keeps running when the connection drops, and the
+    /// terminal reattaches by itself once the host is back. Without tmux it is a plain login shell, which ends with the connection.
     pub(crate) fn remote_terminal(&mut self) {
         if let Err(why) = self.open_remote_terminal() {
             self.notify(why);
@@ -826,7 +838,13 @@ impl App {
             .terminals
             .drain(..)
             .filter_map(|name| terminal_extra(&ws.key, &name))
-            .map(|extra| host_tmux_name(&ws.key, (!extra.is_empty()).then_some(extra.as_str())))
+            .map(|extra| {
+                host_tmux_name(
+                    &ws.key,
+                    &ws.root,
+                    (!extra.is_empty()).then_some(extra.as_str()),
+                )
+            })
             .collect();
         let tmux = self.remote.connection.as_ref().is_some_and(
             |c| matches!(c.state(), ConnectionState::Connected(caps) if caps.tmux.is_some()),
@@ -1028,7 +1046,10 @@ mod tests {
             [
                 "--",
                 "deb@dev",
-                "tmux new-session -A -s robotou-dev -c '/home/deb/my project'"
+                &format!(
+                    "tmux new-session -A -s {} -c '/home/deb/my project'",
+                    host_tmux_name("dev", "/home/deb/my project", None)
+                )
             ]
         );
     }

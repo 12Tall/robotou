@@ -67,6 +67,12 @@ pub fn attach_args(name: &str, cwd: &Path, shell: &str) -> Vec<String> {
     .collect()
 }
 
+/// Whether the session `name` is shown in a terminal now: another robotou in the same folder
+/// has it, so attaching to it as well would mirror one shell in both.
+pub fn attached(name: &str) -> bool {
+    session(name).is_some_and(|s| s.attached > 0)
+}
+
 /// Ends the session `name` (and what runs in it). Nothing when it is gone already.
 pub fn end(name: &str) {
     let _ = tmux(&["kill-session", "-t", &format!("={name}")]);
@@ -74,15 +80,31 @@ pub fn end(name: &str) {
 
 /// The directory the shell of session `name` is in now.
 pub fn current_dir(name: &str) -> Option<String> {
+    session(name).map(|s| s.dir).filter(|dir| !dir.is_empty())
+}
+
+/// What tmux says about one session.
+struct Session {
+    attached: u32,
+    dir: String,
+}
+
+/// The session called exactly `name`, from the list of them: asking tmux for a target instead
+/// answers with another session on some versions when `name` is not there (yet).
+fn session(name: &str) -> Option<Session> {
     let out = tmux(&[
-        "display-message",
-        "-p",
-        "-t",
-        &format!("={name}"),
-        "#{pane_current_path}",
+        "list-sessions",
+        "-F",
+        "#{session_attached}\t#{session_name}\t#{pane_current_path}",
     ])?;
-    let dir = out.trim();
-    (!dir.is_empty()).then(|| dir.to_string())
+    out.lines().find_map(|line| {
+        let mut parts = line.splitn(3, '\t');
+        let (attached, found, dir) = (parts.next()?, parts.next()?, parts.next()?);
+        (found == name).then(|| Session {
+            attached: attached.parse().unwrap_or(0),
+            dir: dir.to_string(),
+        })
+    })
 }
 
 /// Runs `tmux -L robotou args`; its output when it succeeded.

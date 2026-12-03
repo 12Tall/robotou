@@ -858,3 +858,46 @@ fn a_kept_shell_outlives_the_pane_and_is_reattached_then_ended() {
     });
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn two_robotous_in_one_folder_never_share_a_kept_shell() {
+    if !crate::kept::available() {
+        eprintln!("skipped: no tmux");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("robotou-kept-two-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut ctx = Ctx::new();
+    let mut first = TerminalPane::new(dir.clone());
+    first.run_command("term.keep_running", &["on".into()], &mut ctx);
+    first.ensure_started();
+    let name = first.sessions[0].kept.clone().expect("kept in tmux");
+    tick_until(&mut first, "the first shell is not shown", |_| {
+        crate::kept::attached(&name)
+    });
+    let here = crate::kept::current_dir(&name).expect("the shell's folder is read");
+    assert!(
+        here.ends_with(&*dir.file_name().unwrap().to_string_lossy()),
+        "{here}"
+    );
+    let state = first.save_state();
+
+    // A second robotou in the same folder, resuming the same session, while the first runs.
+    let mut second = TerminalPane::from_state(&state);
+    second.run_command("term.keep_running", &["on".into()], &mut ctx);
+    second.ensure_started();
+    let other = second.sessions[0].kept.clone().expect("kept in tmux");
+    assert_ne!(other, name, "the shell the first one shows is left to it");
+    // A new shell in either is not the other's either.
+    second.run_command("term.new", &[], &mut ctx);
+    let third = second.sessions[1].kept.clone().expect("kept in tmux");
+    assert!(third != name && third != other, "{third}");
+
+    first.run_command("term.end_kept", &[], &mut ctx);
+    second.run_command("term.end_kept", &[], &mut ctx);
+    tick_until(&mut second, "the tmux sessions did not end", |_| {
+        !kept_alive(&name) && !kept_alive(&other) && !kept_alive(&third)
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
