@@ -19,6 +19,7 @@ unicode-width.workspace = true
 
 [dev-dependencies]
 insta.workspace = true
+tempfile.workspace = true
 
 [features]
 # Scripted fake provider for tests of this crate and of the app.

@@ -428,6 +428,14 @@ Preset providers are `claude`, `openai`, `ollama`, `gemini` and `openrouter`. Th
 variables are `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, none for local Ollama, `GEMINI_API_KEY` and
 `OPENROUTER_API_KEY`, respectively. Choose a model your endpoint supports with `agent model <id>`.
 
+The provider wizard sets one up without editing TOML: `settings providers`, or `p` in the
+Settings tab. Pick a provider (a preset, or any OpenAI-compatible server), its model and where
+its key comes from: pasted (saved to `<config dir>/keys/<provider>.key`, readable by you only),
+an environment variable, or a command. `t` sends one short request to check the endpoint, the
+model and the key before anything is saved; `d` also makes it the default provider. Enter writes
+`[providers.<name>]` into config.toml, keeping your comments and other settings. config.toml
+never holds the key itself. Like other settings, it applies after a restart.
+
 Custom OpenAI-compatible endpoint:
 
 ```toml
@@ -442,8 +450,13 @@ Instead of keeping a key in an environment variable, a provider can get it from 
 manager with `api_key_command`, a command that prints the key on its first line. It runs without
 a shell and must not ask for input (it gives up after 15 s). It runs the first time a request
 needs the key, and the key then stays in memory only; robotou never writes or logs it. A rejected
-key (HTTP 401/403) makes it run again once, for rotated keys. The environment variable, when set,
-still wins.
+key (HTTP 401/403) makes it run again once, for rotated keys.
+
+A key file works the same way: `api_key_file = "~/.config/robotou/keys/openai.key"` (what the
+wizard writes for a pasted key). Its first line is the key. On Unix it must be readable by you
+only (`chmod 600`), or robotou refuses it. A 401/403 reads it again.
+
+The order is: the environment variable, when set, then `api_key_file`, then `api_key_command`.
 
 ```toml
 [providers.claude]

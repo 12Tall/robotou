@@ -584,6 +584,18 @@ data: [DONE]
     }
 
     #[test]
+    fn check_sends_one_short_request_and_returns_the_reply() {
+        let (base, requests) = serve(vec![Canned::sse(
+            "data: {\"model\":\"m-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" OK \"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".into(),
+        )]);
+        let p = provider(&base, Some("sk-wizard"));
+        let (reply, model) = crate::provider::check(&p, "m").unwrap();
+        assert_eq!((reply.as_str(), model.as_str()), ("OK", "m-1"));
+        let raw = requests.recv().unwrap().to_lowercase();
+        assert!(raw.contains("authorization: bearer sk-wizard"), "{raw}");
+    }
+
+    #[test]
     fn finish_reasons_map() {
         let chunk = |reason: &str| {
             format!(
@@ -708,14 +720,14 @@ data: [DONE]
         let counter = dir.join("n");
         crate::credential::KeyCommand {
             provider: "openai".into(),
-            argv: vec![
+            source: crate::credential::KeySource::Command(vec![
                 "sh".into(),
                 "-c".into(),
                 format!(
                     "n=$(cat '{c}' 2>/dev/null || echo 0); n=$((n+1)); echo $n > '{c}'; echo key$n",
                     c = counter.display()
                 ),
-            ],
+            ]),
         }
     }
 

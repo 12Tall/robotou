@@ -1,6 +1,7 @@
 //! Provider keys ([ADR 0002](../../../docs/architecture/adr-0002-credential-store.md)).
 //!
 //! A key comes from the environment variable a provider names (`api_key_env`), or else from a
+//! file (`api_key_file`, its first line; on Unix only its owner may read it), or else from a
 //! command (`api_key_command`, like git's credential helper): `["pass", "show",
 //! "robotou/anthropic"]`, `["op", "read", …]`, `["secret-tool", "lookup", …]`. The command runs
 //! without a shell, with stdin closed and a timeout; the key is the first line it prints. It
@@ -16,6 +17,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -80,45 +82,128 @@ impl Drop for Secret {
     }
 }
 
-/// A provider's `api_key_command`.
+/// Where a key is fetched from when a request needs it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum KeySource {
+    /// `api_key_command`: the program and its arguments.
+    Command(Vec<String>),
+    /// `api_key_file`.
+    File(PathBuf),
+}
+
+/// A provider's key fetched at request time: its `api_key_file` or `api_key_command`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyCommand {
     /// The provider it belongs to, for messages.
     pub provider: String,
-    /// The program and its arguments.
-    pub argv: Vec<String>,
+    pub source: KeySource,
 }
 
-/// Keys from commands, by argv, for the life of the process.
-fn cache() -> &'static Mutex<HashMap<Vec<String>, Secret>> {
-    static CACHE: OnceLock<Mutex<HashMap<Vec<String>, Secret>>> = OnceLock::new();
+/// Keys from commands and files, by source, for the life of the process.
+fn cache() -> &'static Mutex<HashMap<KeySource, Secret>> {
+    static CACHE: OnceLock<Mutex<HashMap<KeySource, Secret>>> = OnceLock::new();
     CACHE.get_or_init(Mutex::default)
 }
 
 impl KeyCommand {
-    /// The key: from memory, or by running the command (always, when `refresh`).
+    /// The key: from memory, or by running the command or reading the file (always, when
+    /// `refresh`).
     pub fn key(&self, refresh: bool) -> Result<Secret> {
         if !refresh {
             let cached = cache()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .get(&self.argv)
+                .get(&self.source)
                 .cloned();
             if let Some(key) = cached {
                 return Ok(key);
             }
         }
-        let key =
-            run(&self.argv, COMMAND_TIMEOUT).map_err(|message| ProviderError::KeyCommand {
-                provider: self.provider.clone(),
-                message,
-            })?;
+        let provider = self.provider.clone();
+        let key = match &self.source {
+            KeySource::Command(argv) => run(argv, COMMAND_TIMEOUT)
+                .map_err(|message| ProviderError::KeyCommand { provider, message })?,
+            KeySource::File(path) => read_key_file(path)
+                .map_err(|message| ProviderError::KeyFile { provider, message })?,
+        };
         cache()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(self.argv.clone(), key.clone());
+            .insert(self.source.clone(), key.clone());
         Ok(key)
     }
+}
+
+/// `~/x` is the home folder's `x`; other paths are kept as they are.
+pub fn expand_home(text: &str) -> PathBuf {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    match (text.strip_prefix("~/"), home) {
+        (Some(rest), Some(home)) => PathBuf::from(home).join(rest),
+        _ => PathBuf::from(text),
+    }
+}
+
+/// Reads a key file: its first line, trimmed. On Unix the file must be readable by its owner
+/// only, so a key left readable by others is refused rather than used. Errors never contain
+/// the file's text.
+pub fn read_key_file(path: &Path) -> std::result::Result<Secret, String> {
+    let shown = path.display();
+    let meta = std::fs::metadata(path).map_err(|e| format!("{shown}: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("{shown} is not a file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err(format!(
+                "{shown} can be read by others; run chmod 600 on it"
+            ));
+        }
+    }
+    if meta.len() > 64 * 1024 {
+        return Err(format!("{shown} is too big for a key"));
+    }
+    let text = Secret(std::fs::read_to_string(path).map_err(|e| format!("{shown}: {e}"))?);
+    let first = text.expose().lines().next().unwrap_or_default().trim();
+    if first.is_empty() {
+        return Err(format!("{shown} has no key on its first line"));
+    }
+    Ok(Secret(first.to_string()))
+}
+
+/// Writes `key` to `path` (and its folder), readable by its owner only, replacing what was
+/// there. For keys typed into the provider wizard.
+pub fn write_key_file(path: &Path, key: &Secret) -> std::io::Result<()> {
+    use std::io::Write as _;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    let tmp = path.with_extension("tmp");
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&tmp)?;
+    file.write_all(key.expose().trim().as_bytes())?;
+    file.write_all(b"\n")?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp, path)?;
+    // A key just written replaces any read before.
+    cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&KeySource::File(path.to_path_buf()));
+    Ok(())
 }
 
 /// Runs `send` with the key `command` gives (`None` without a command). When the answer is a
@@ -290,10 +375,10 @@ mod tests {
         let counter = dir.join("n");
         let command = KeyCommand {
             provider: "test".into(),
-            argv: sh(&format!(
+            source: KeySource::Command(sh(&format!(
                 "n=$(cat '{c}' 2>/dev/null || echo 0); n=$((n+1)); echo $n > '{c}'; echo key$n",
                 c = counter.display()
-            )),
+            ))),
         };
         assert_eq!(command.key(false).unwrap().expose(), "key1");
         assert_eq!(command.key(false).unwrap().expose(), "key1", "from memory");
@@ -302,7 +387,7 @@ mod tests {
 
         let failing = KeyCommand {
             provider: "openai".into(),
-            argv: sh("exit 1"),
+            source: KeySource::Command(sh("exit 1")),
         };
         let err = failing.key(false).unwrap_err().to_string();
         assert_eq!(
@@ -310,5 +395,43 @@ mod tests {
             "the api_key_command of openai failed: sh failed with code 1"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_key_file_is_written_private_and_read_back_fresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keys/openai");
+        write_key_file(&path, &Secret::from("  sk-one \n")).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "sk-one\n");
+        let command = KeyCommand {
+            provider: "openai".into(),
+            source: KeySource::File(path.clone()),
+        };
+        assert_eq!(command.key(false).unwrap().expose(), "sk-one");
+        // Writing again replaces the remembered key.
+        write_key_file(&path, &Secret::from("sk-two")).unwrap();
+        assert_eq!(command.key(false).unwrap().expose(), "sk-two");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&path), 0o600);
+            assert_eq!(mode(path.parent().unwrap()), 0o700);
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let err = read_key_file(&path).unwrap_err();
+            assert!(
+                err.ends_with("can be read by others; run chmod 600 on it"),
+                "{err}"
+            );
+            let err = command.key(true).unwrap_err().to_string();
+            assert!(err.starts_with("the api_key_file of openai: "), "{err}");
+            assert!(!err.contains("sk-two"));
+        }
+        let empty = dir.path().join("empty");
+        write_key_file(&empty, &Secret::from("")).unwrap();
+        assert!(read_key_file(&empty)
+            .unwrap_err()
+            .ends_with("has no key on its first line"));
     }
 }

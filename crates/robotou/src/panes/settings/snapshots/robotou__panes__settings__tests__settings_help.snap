@@ -12,6 +12,7 @@ In config.toml
   nothing yet: every setting has its default
 
 Keys
+  p       set up an agent provider: model, key, test
   c / k   open config.toml / keymap.toml to edit
   Ctrl+S  check the file and save it
   F1      this page, or back to the file
@@ -24,5 +25,4 @@ Examples
   provider = "ollama"        # default: claude
   effort = "medium"          # low, medium, high, xhigh, max
   [providers.ollama]
-  model = "llama3.1"
-c or k opens a file to edit.
+c or k opens a file to edit; p sets up an agent provider.

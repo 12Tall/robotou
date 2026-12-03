@@ -39,7 +39,7 @@ impl fmt::Debug for Auth {
         match self {
             Auth::ApiKey(_) => f.write_str("ApiKey(<redacted>)"),
             Auth::Bearer(_) => f.write_str("Bearer(<redacted>)"),
-            Auth::Command(c) => write!(f, "Command({:?})", c.argv),
+            Auth::Command(c) => write!(f, "Command({:?})", c.source),
         }
     }
 }
@@ -75,7 +75,9 @@ impl ClaudeProvider {
         } else {
             return Err(ProviderError::MissingKey {
                 provider: cfg.name.clone(),
-                vars: "ANTHROPIC_API_KEY (or ANTHROPIC_AUTH_TOKEN, or api_key_command)".to_string(),
+                vars:
+                    "ANTHROPIC_API_KEY (or ANTHROPIC_AUTH_TOKEN, api_key_file or api_key_command)"
+                        .to_string(),
             }
             .into());
         };
@@ -828,7 +830,7 @@ data: {\"type\":\"message_stop\"}
         let err = ClaudeProvider::from_lookup(&cfg(), |_| None).err().unwrap();
         assert_eq!(
             err.to_string(),
-            "set ANTHROPIC_API_KEY (or ANTHROPIC_AUTH_TOKEN, or api_key_command) to use the claude \
+            "set ANTHROPIC_API_KEY (or ANTHROPIC_AUTH_TOKEN, api_key_file or api_key_command) to use the claude \
              provider"
         );
     }

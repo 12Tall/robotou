@@ -19,7 +19,7 @@ pub mod tools;
 pub mod types;
 
 pub use pane::AgentPane;
-pub use provider::{build, presets, Provider, ProviderConfig, ProviderKind};
+pub use provider::{build, build_with_key, check, presets, Provider, ProviderConfig, ProviderKind};
 pub use types::{
     Block, ChatRequest, Message, Risk, Role, StopReason, StreamEvent, ToolDef, Turn,
     DEFAULT_MAX_TOKENS,

@@ -202,7 +202,9 @@ impl AgentPane {
         for cfg in &self.providers {
             if let Err(err) = (self.factory)(cfg) {
                 let message = match &cfg.api_key_env {
-                    Some(var) => format!("no key: set {var} or configure api_key_command"),
+                    Some(var) => {
+                        format!("no key: set {var}, or set one up with `settings providers`")
+                    }
                     None => format!("{err:#}"),
                 };
                 self.key_errors.insert(cfg.name.clone(), message);
