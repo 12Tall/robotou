@@ -876,11 +876,20 @@ fn two_robotous_in_one_folder_never_share_a_kept_shell() {
     tick_until(&mut first, "the first shell is not shown", |_| {
         crate::kept::attached(&name)
     });
-    let here = crate::kept::current_dir(&name).expect("the shell's folder is read");
-    assert!(
-        here.ends_with(&*dir.file_name().unwrap().to_string_lossy()),
-        "{here}"
-    );
+    // tmux forks the pane, then changes to its folder: until then the shell's folder reads as
+    // the tmux server's (the folder of whichever robotou started it, another test's here).
+    let folder = dir.file_name().unwrap().to_string_lossy().into_owned();
+    let mut here = None;
+    let start = Instant::now();
+    while !here.as_deref().is_some_and(|h: &str| h.ends_with(&folder)) {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "the shell's folder is {here:?}, not {folder}"
+        );
+        here = crate::kept::current_dir(&name);
+        first.tick();
+        std::thread::sleep(Duration::from_millis(10));
+    }
     let state = first.save_state();
 
     // A second robotou in the same folder, resuming the same session, while the first runs.
