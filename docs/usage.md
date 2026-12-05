@@ -160,7 +160,10 @@ workspace; `robotou --session <name>` with a named session. The recent list is k
 ### Files panel
 
 ↑↓ choose, ←/→ fold and unfold, Enter opens a file (or folds a folder), `r` or F5 reads the tree
-again. Two keys copy files between this machine and the workspace, which matters most in a remote
+again. `h` (`files hidden`, or View → Show hidden files) shows the hidden files too, what
+`.gitignore` leaves out (`target/`, `node_modules/`, …), and hides them again; dotfiles always
+show, `.git` never does. It works on a host too; a local workspace keeps the choice with its session, a new connection
+to a host starts with them hidden. Two keys copy files between this machine and the workspace, which matters most in a remote
 workspace (the copy then goes over SFTP):
 
 - `u` (`files upload [--overwrite] <local file>`) copies a file of this machine into the selected

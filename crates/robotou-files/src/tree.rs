@@ -60,7 +60,8 @@ pub struct Row {
 
 /// Directory listings answered by a worker thread, in the order they were asked for.
 struct Loader {
-    requests: Sender<RelPath>,
+    /// A directory to list, and whether with the entries the ignore rules exclude.
+    requests: Sender<(RelPath, bool)>,
     replies: Receiver<(RelPath, io::Result<Vec<DirEntry>>)>,
     /// Requests sent and not answered yet.
     in_flight: usize,
@@ -68,12 +69,16 @@ struct Loader {
 
 impl Loader {
     fn spawn(backend: Arc<dyn FileSystemBackend>) -> Loader {
-        let (requests, jobs) = channel::<RelPath>();
+        let (requests, jobs) = channel::<(RelPath, bool)>();
         let (done, replies) = channel();
         // The thread ends when the tree, and with it `requests`, is dropped.
         thread::spawn(move || {
-            for dir in jobs {
-                let result = backend.list_dir(&dir);
+            for (dir, all) in jobs {
+                let result = if all {
+                    backend.list_dir_all(&dir)
+                } else {
+                    backend.list_dir(&dir)
+                };
                 if done.send((dir, result)).is_err() {
                     break;
                 }
@@ -86,8 +91,8 @@ impl Loader {
         }
     }
 
-    fn request(&mut self, dir: RelPath) {
-        if self.requests.send(dir).is_ok() {
+    fn request(&mut self, dir: RelPath, all: bool) {
+        if self.requests.send((dir, all)).is_ok() {
             self.in_flight += 1;
         }
     }
@@ -100,6 +105,8 @@ pub struct Tree {
     /// Directories to expand once their parents' listings arrive (restored sessions, or
     /// expanding a path whose ancestors were not read yet).
     pending_expand: HashSet<PathBuf>,
+    /// Whether files the ignore rules exclude are listed too.
+    show_ignored: bool,
 }
 
 impl Tree {
@@ -118,6 +125,7 @@ impl Tree {
             root: node,
             loader: Loader::spawn(backend),
             pending_expand: HashSet::new(),
+            show_ignored: false,
         };
         let root_path = tree.root.path.clone();
         tree.load(&root_path);
@@ -179,7 +187,25 @@ impl Tree {
                 if let Some(node) = find_mut(&mut self.root, &dir) {
                     node.loading = true;
                 }
-                self.loader.request(rel);
+                self.loader.request(rel, self.show_ignored);
+            }
+        }
+    }
+
+    /// Whether files the ignore rules exclude (`.gitignore`) are listed.
+    pub fn show_ignored(&self) -> bool {
+        self.show_ignored
+    }
+
+    /// Lists, or stops listing, the files the ignore rules exclude; what was read is read again.
+    pub fn set_show_ignored(&mut self, on: bool) {
+        if self.show_ignored != on {
+            self.show_ignored = on;
+            self.refresh();
+            // The root may not have been read yet (a pane being restored): ask again with the
+            // flag; this listing comes after the first and replaces it.
+            if self.root.children.is_none() {
+                self.loader.request(RelPath::root(), on);
             }
         }
     }
@@ -235,7 +261,7 @@ impl Tree {
             return;
         }
         node.loading = true;
-        self.loader.request(rel);
+        self.loader.request(rel, self.show_ignored);
     }
 
     /// Puts a listing into the tree. A directory that was read before keeps the expansion and

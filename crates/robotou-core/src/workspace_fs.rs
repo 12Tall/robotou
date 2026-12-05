@@ -139,6 +139,13 @@ pub trait FileSystemBackend: Send + Sync {
     /// workspace's ignore rules exclude are left out.
     fn list_dir(&self, dir: &RelPath) -> io::Result<Vec<DirEntry>>;
 
+    /// The entries directly inside `dir` with those the ignore rules exclude (`.git` is still
+    /// left out), for showing hidden files. A backend without ignore rules lists as
+    /// [`FileSystemBackend::list_dir`] does.
+    fn list_dir_all(&self, dir: &RelPath) -> io::Result<Vec<DirEntry>> {
+        self.list_dir(dir)
+    }
+
     /// Every regular file under the root, in no particular order, with the same rules as
     /// [`FileSystemBackend::list_dir`]. Stops after `cap` entries (files and directories) have
     /// been visited, so a huge tree costs a bounded amount. Names that are not valid UTF-8 are
@@ -264,6 +271,19 @@ impl FileSystemBackend for LocalBackend {
             .collect())
     }
 
+    fn list_dir_all(&self, dir: &RelPath) -> io::Result<Vec<DirEntry>> {
+        let path = dir.to_local(&self.root);
+        Ok(std::fs::read_dir(&path)?
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name() != OsStr::new(".git"))
+            .map(|entry| DirEntry {
+                name: entry.file_name().to_string_lossy().into_owned(),
+                // As in the walk: a link is not followed.
+                is_dir: entry.file_type().is_ok_and(|t| t.is_dir()),
+            })
+            .collect())
+    }
+
     fn list_files(&self, cap: usize) -> io::Result<Vec<RelPath>> {
         if !std::fs::metadata(&self.root)?.is_dir() {
             return Err(io::Error::new(
@@ -382,6 +402,16 @@ mod tests {
             .collect();
         files.sort();
         assert_eq!(files, [".gitignore", "README.md", "src/main.rs"]);
+        // With the hidden ones: what .gitignore excludes shows, .git still not.
+        let mut all: Vec<String> = backend
+            .list_dir_all(&RelPath::root())
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        all.sort();
+        assert!(all.contains(&"target".to_string()), "{all:?}");
+        assert!(!all.contains(&".git".to_string()), "{all:?}");
         assert!(
             backend.list_files(1).unwrap().is_empty(),
             "the root alone uses the cap"

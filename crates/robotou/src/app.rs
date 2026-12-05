@@ -1822,6 +1822,11 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("editor.goto_line", "Go to line").slash("editor go"),
         CommandSpec::new("files.refresh", "Refresh file tree"),
         CommandSpec::new(
+            "files.toggle_hidden",
+            "Files: show or hide hidden files (what .gitignore leaves out)",
+        )
+        .slash("files hidden"),
+        CommandSpec::new(
             "files.upload",
             "Files: upload a local file into the selected folder",
         )
