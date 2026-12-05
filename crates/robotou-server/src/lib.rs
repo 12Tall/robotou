@@ -11,7 +11,7 @@ pub mod place;
 pub mod proto;
 
 pub use client::{Attached, Client, Incoming};
-pub use daemon::default_shell;
+pub use daemon::{default_shell, take_queries};
 pub use place::Place;
 pub use proto::SessionInfo;
 

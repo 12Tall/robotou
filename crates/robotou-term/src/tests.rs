@@ -927,3 +927,21 @@ fn two_robotous_in_one_folder_never_share_a_kept_shell() {
     });
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The pane is its programs' terminal: a cursor position query gets the cursor's place.
+#[cfg(unix)]
+#[test]
+fn the_pane_answers_where_its_cursor_is() {
+    let dir = std::env::temp_dir();
+    let script = "stty -icanon -echo min 6; printf 'abc\\033[6n'; r=$(head -c 6 | tr -d '\\033'); echo; echo \"got$r\"";
+    let session = TermSession::spawn_argv(
+        "dsr",
+        &dir,
+        (24, 80),
+        "/bin/sh",
+        &["-c".to_string(), format!("{script}; sleep 5")],
+    )
+    .expect("/bin/sh must start on unix");
+    let got = || session.screen_with(|s| s.contents());
+    assert!(wait_for(|| got().contains("got[1;4R")), "{:?}", got());
+}

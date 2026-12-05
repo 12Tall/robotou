@@ -215,15 +215,15 @@ fn front_command(_session: &Session) -> Option<String> {
     None
 }
 
-/// The cursor position query (DSR 6). The server is the session's terminal, so it answers it
-/// (the Windows pseudo console sends one at start and waits for the answer), from the screen
-/// as it is at that point of the output.
+/// The cursor position query (DSR 6). Whatever shows a PTY's screen is its terminal and must
+/// answer it (the Windows pseudo console sends one at start and waits for the answer), from the
+/// screen as it is at that point of the output.
 const CURSOR_QUERY: &[u8] = b"\x1b[6n";
 
 /// Feeds `bytes` to the screen; the bytes to pass on to clients (without the queries the server
 /// answers) and the answers to type into the session. A query cut in two by the reads is passed
 /// on, for the client's terminal to answer.
-fn take_queries(parser: &mut vt100::Parser, bytes: &[u8]) -> (Vec<u8>, Vec<u8>) {
+pub fn take_queries(parser: &mut vt100::Parser, bytes: &[u8]) -> (Vec<u8>, Vec<u8>) {
     let mut shown = Vec::with_capacity(bytes.len());
     let mut answers = Vec::new();
     let mut rest = bytes;
