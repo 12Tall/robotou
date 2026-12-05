@@ -945,3 +945,65 @@ fn the_pane_answers_where_its_cursor_is() {
     let got = || session.screen_with(|s| s.contents());
     assert!(wait_for(|| got().contains("got[1;4R")), "{:?}", got());
 }
+
+#[test]
+fn ctrl_click_on_a_file_place_opens_it_and_a_triple_click_selects_the_row() {
+    let mut pane = detached();
+    let mut ctx = Ctx::new();
+    pane.run_command(
+        "term.paste",
+        &["error at src/main.rs:12:5 see https://x.org/a".into()],
+        &mut ctx,
+    );
+    let mut ctx = Ctx::new();
+    let click = with_mods(
+        mouse(MouseEventKind::Down(MouseButton::Left), 12, 1),
+        KeyModifiers::CONTROL,
+    );
+    assert_eq!(pane.handle_mouse(click, &mut ctx), Handled::Yes);
+    let opened: Vec<_> = ctx
+        .take_requests()
+        .into_iter()
+        .filter_map(|r| match r {
+            robotou_core::Request::OpenAt { path, line, col } => Some((path, line, col)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(opened.len(), 1, "{opened:?}");
+    let (path, line, col) = &opened[0];
+    assert!(
+        path.is_absolute() && path.ends_with("src/main.rs"),
+        "{path:?}"
+    );
+    assert_eq!(
+        (*line, *col),
+        (11, 4),
+        "1-based in the output, 0-based asked"
+    );
+
+    // Tooltips say what Ctrl+click does.
+    assert_eq!(
+        pane.tooltip(12, 1).unwrap(),
+        ["src/main.rs:12", "Ctrl+click opens it in the editor"]
+    );
+    assert_eq!(pane.tooltip(38, 1).unwrap()[0], "https://x.org/a");
+    assert_eq!(pane.tooltip(2, 1), None, "a plain word");
+
+    // A triple click selects the row and copies it.
+    let mut ctx = Ctx::new();
+    ctx.set_triple_click(true);
+    pane.handle_mouse(
+        mouse(MouseEventKind::Down(MouseButton::Left), 3, 1),
+        &mut ctx,
+    );
+    assert_eq!(
+        pane.clipboard.get().as_deref(),
+        Some("error at src/main.rs:12:5 see https://x.org/a")
+    );
+
+    // Clear empties the screen and asks the shell to draw its prompt again.
+    let before = pane.pending_writes();
+    pane.run_command("term.clear", &[], &mut ctx);
+    assert!(!screen_text(&mut pane, 60, 4, false).contains("error at"));
+    assert_eq!(&pane.pending_writes()[before.len()..], b"\x0c");
+}

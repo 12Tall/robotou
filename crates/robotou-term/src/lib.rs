@@ -26,7 +26,7 @@ use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Constraint, Layout, Rect};
 use robotou_core::clipboard::{copied_note, Clipboard};
 use robotou_core::t;
-use robotou_core::{find_url_at, Ctx, Handled, MenuItem, Pane, PaneEvent, PaneKind};
+use robotou_core::{find_place_at, find_url_at, Ctx, Handled, MenuItem, Pane, PaneEvent, PaneKind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use vt100::MouseProtocolMode;
@@ -642,7 +642,16 @@ impl TerminalPane {
             MouseEventKind::Down(MouseButton::Left) => {
                 self.selection = None;
                 self.selecting = false;
-                if ctx.double_click() {
+                if ctx.triple_click() {
+                    // The whole row, up to its last character.
+                    let line = self.sessions.get(self.active).and_then(|session| {
+                        session.screen_with(|screen| selection::line_at(screen, cell.0))
+                    });
+                    if line.is_some() {
+                        self.selection = line;
+                        self.copy_selection(ctx);
+                    }
+                } else if ctx.double_click() {
                     let word = self.sessions.get(self.active).and_then(|session| {
                         session.screen_with(|screen| selection::word_at(screen, cell.0, cell.1))
                     });
@@ -761,8 +770,16 @@ impl TerminalPane {
                 let cols = s.size().1.get();
                 s.rows(0, cols).nth(usize::from(body.row))
             });
-            if let Some(url) = line.and_then(|text| find_url_at(&text, usize::from(body.column))) {
+            let column = usize::from(body.column);
+            if let Some(url) = line.as_deref().and_then(|text| find_url_at(text, column)) {
                 ctx.run("browser.new_tab", vec![url]);
+                return Handled::Yes;
+            }
+            // A file a compiler or a test named (`src/main.rs:12:5`) opens in the editor.
+            if let Some(place) = line.as_deref().and_then(|text| find_place_at(text, column)) {
+                let path = self.place_path(&place.path);
+                let at = |n: Option<u32>| n.unwrap_or(1).saturating_sub(1);
+                ctx.open_at(path, at(place.line), at(place.col));
                 return Handled::Yes;
             }
         }
@@ -797,6 +814,41 @@ impl TerminalPane {
             }
         }
         Handled::Yes
+    }
+
+    /// The text of row `row` of the active screen's body.
+    fn body_line(&self, row: u16) -> Option<String> {
+        self.sessions.get(self.active)?.screen_with(|s| {
+            let cols = s.size().1.get();
+            s.rows(0, cols).nth(usize::from(row))
+        })
+    }
+
+    /// Where a path printed in the active session is: from the shell's directory for a local
+    /// shell; as printed for a host's, which the app takes from the workspace root.
+    fn place_path(&self, printed: &str) -> PathBuf {
+        let path = PathBuf::from(printed);
+        match self.sessions.get(self.active) {
+            Some(session) if !path.is_absolute() && !self.remote && session.relaunch.is_none() => {
+                session.current_cwd().join(path)
+            }
+            _ => path,
+        }
+    }
+
+    /// Clears the active session's screen and scrollback.
+    fn clear_active(&mut self) -> Result<(), String> {
+        if self.alternate_screen() {
+            return Err(t!("not while a program uses the whole terminal"));
+        }
+        self.selection = None;
+        match self.sessions.get_mut(self.active) {
+            Some(session) => {
+                session.clear();
+                Ok(())
+            }
+            None => Err(t!("no terminal session")),
+        }
     }
 
     /// Whether the active program is on the alternate screen (vim, less, htop and so on).
@@ -994,6 +1046,7 @@ impl Pane for TerminalPane {
             ("u", "scroll to bottom", "term.scroll_bottom"),
             ("y", "copy selection", "term.copy"),
             ("p", "paste", "term.paste_clipboard"),
+            ("d", "clear", "term.clear"),
         ]
         .into_iter()
         .map(|(key, label, command)| MenuItem {
@@ -1002,6 +1055,28 @@ impl Pane for TerminalPane {
             command: command.into(),
         })
         .collect()
+    }
+
+    /// On a URL or a file place in the output: what Ctrl+click does with it.
+    fn tooltip(&self, column: u16, row: u16) -> Option<Vec<String>> {
+        if row == 0 {
+            return None;
+        }
+        let session = self.sessions.get(self.active)?;
+        if session.screen_with(|s| s.mouse_protocol_mode()) != MouseProtocolMode::None {
+            return None;
+        }
+        let line = self.body_line(row - 1)?;
+        let column = usize::from(column);
+        if let Some(url) = find_url_at(&line, column) {
+            return Some(vec![url, t!("Ctrl+click opens it in the browser")]);
+        }
+        let place = find_place_at(&line, column)?;
+        let mut shown = place.path.clone();
+        if let Some(n) = place.line {
+            shown.push_str(&format!(":{n}"));
+        }
+        Some(vec![shown, t!("Ctrl+click opens it in the editor")])
     }
 
     fn context_menu(&self) -> Vec<MenuItem> {
@@ -1173,6 +1248,7 @@ impl Pane for TerminalPane {
                 Ok(())
             }
             "term.paste_clipboard" => self.paste_clipboard(),
+            "term.clear" => self.clear_active(),
             "term.paste" => match args.first() {
                 Some(text) => self.paste(text),
                 None => Ok(()),
