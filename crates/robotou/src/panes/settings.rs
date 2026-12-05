@@ -1,4 +1,5 @@
 //! Settings are draft text until validated save; never hot-reload runtime configuration.
+pub(crate) mod form;
 mod storage;
 #[cfg(test)]
 mod tests;
@@ -18,36 +19,8 @@ use robotou_editor::EditorPane;
 use std::path::PathBuf;
 use storage::{Document, FileKind};
 
-/// The examples at the foot of the overview.
-use robotou_core::i18n::{pad, tr};
+use robotou_core::i18n::tr;
 use robotou_core::t;
-
-const EXAMPLES: &str = "# config.toml: the language of robotou's text
-[ui]
-language = \"auto\"          # auto (the system's), en, zh-CN, ja
-
-# config.toml: a local Ollama model (install the model separately)
-[agent]
-provider = \"ollama\"        # default: claude
-effort = \"medium\"          # low, medium, high, xhigh, max
-[providers.ollama]
-model = \"llama3.1\"
-base_url = \"http://localhost:11434/v1\"
-api_key_env = \"\"           # a variable's NAME for remote providers, never the secret
-
-[lsp.rust]                  # language servers: another command, or enabled = false
-command = [\"rust-analyzer\"]
-
-[[remote.hosts]]            # address, port, user and keys stay in ~/.ssh/config
-id = \"dev\"
-destination = \"user@host\"
-root = \"/abs/path\"
-
-# keymap.toml: an empty command removes the binding
-[[bind]]
-key = \"ctrl+s\"
-command = \"settings.save\"
-when = \"settings\"";
 
 #[derive(Clone, Copy)]
 enum Pending {
@@ -70,6 +43,8 @@ pub struct SettingsPane {
     editor_area: Rect,
     /// The provider wizard, while it is open.
     wizard: Option<wizard::Wizard>,
+    /// The settings form, shown when no file is being edited as text.
+    pub(crate) form: form::Form,
 }
 
 impl SettingsPane {
@@ -86,10 +61,69 @@ impl SettingsPane {
             help: true,
             info_scroll: 0,
             restart_required: false,
-            message: t!("c or k opens a file to edit; p sets up an agent provider."),
+            message: t!("Changes are saved to config.toml as you make them."),
             editor_area: Rect::default(),
             wizard: None,
+            form: form::Form::new(""),
         }
+        .with_form()
+    }
+
+    /// The form filled from config.toml as it is on disk.
+    fn with_form(mut self) -> Self {
+        self.reload_form();
+        self
+    }
+
+    fn reload_form(&mut self) {
+        let text = self
+            .dir
+            .as_deref()
+            .and_then(|dir| Document::load(dir, FileKind::Config).ok())
+            .map(|(_, text)| text)
+            .unwrap_or_default();
+        self.form.reload(&text);
+    }
+
+    /// Makes a change from the form: config.toml as on disk with the change, checked, saved.
+    fn change_setting(&mut self, change: form::Change, name: &str) -> Result<()> {
+        if self
+            .document
+            .as_ref()
+            .is_some_and(|d| d.kind == FileKind::Config)
+            && self.dirty()
+        {
+            bail!(t!(
+                "save or discard the config draft first (Ctrl+S, or r to reload)"
+            ));
+        }
+        let dir = self
+            .dir
+            .clone()
+            .context(t!("user configuration directory is unavailable"))?;
+        let (mut document, text) = Document::load(&dir, FileKind::Config)?;
+        let updated = form::apply(&text, &change)?;
+        FileKind::Config.validate(&updated)?;
+        if updated != text {
+            document.save(&updated)?;
+            self.restart_required = true;
+        }
+        if self
+            .document
+            .as_ref()
+            .is_some_and(|d| d.kind == FileKind::Config)
+        {
+            self.open(FileKind::Config)?;
+            self.help = true;
+        }
+        self.form.reload(&updated);
+        self.message = t!("Saved {name}. Restart robotou to use it.", name);
+        Ok(())
+    }
+
+    /// Whether the form is what is shown.
+    fn showing_form(&self) -> bool {
+        self.help || self.document.is_none()
     }
     fn text(&self) -> String {
         self.editor
@@ -97,80 +131,6 @@ impl SettingsPane {
             .map(|b| b.rope.to_string())
             .unwrap_or_default()
     }
-    /// The overview: the two files and whether they exist, what config.toml sets, the keys,
-    /// then examples.
-    fn overview(&self) -> Vec<Line<'static>> {
-        let heading = |text: &str| {
-            Line::from(Span::styled(
-                tr(text).to_string(),
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            ))
-        };
-        let key = |k: &str| Span::styled(format!("{k:<7}"), Style::default().fg(Color::Yellow));
-        let dim = Style::default().fg(Color::DarkGray);
-        let mut lines = vec![heading("Files")];
-        let Some(dir) = &self.dir else {
-            lines.push(Line::from(format!(
-                "  {}",
-                tr("no configuration folder here (HOME is not set)")
-            )));
-            return lines;
-        };
-        for (k, kind, name) in [
-            ("c", FileKind::Config, "config.toml"),
-            ("k", FileKind::Keymap, "keymap.toml"),
-        ] {
-            let path = dir.join(name);
-            let open = self.document.as_ref().is_some_and(|d| d.kind == kind);
-            let state = if open {
-                Span::styled(pad(tr("open"), 14), Style::default().fg(Color::Green))
-            } else if path.is_file() {
-                Span::raw(format!("{:<14}", ""))
-            } else {
-                Span::styled(pad(tr("not made yet"), 14), dim)
-            };
-            lines.push(Line::from(vec![
-                Span::raw("  "),
-                key(k),
-                Span::styled(
-                    format!("{name:<13}"),
-                    Style::default().add_modifier(Modifier::BOLD),
-                ),
-                state,
-                Span::styled(home_short(&path), dim),
-            ]));
-        }
-        lines.push(Line::default());
-        lines.push(heading("In config.toml"));
-        lines.extend(config_summary(&dir.join("config.toml")));
-        lines.push(Line::default());
-        lines.push(heading("Keys"));
-        for (k, what) in [
-            ("p", "set up an agent provider: model, key, test"),
-            ("c / k", "open config.toml / keymap.toml to edit"),
-            ("Ctrl+S", "check the file and save it"),
-            ("F1", "this page, or back to the file"),
-            ("Esc", "back to the file"),
-            ("PgUp/Dn", "scroll this page"),
-        ] {
-            lines.push(Line::from(vec![
-                Span::raw("  "),
-                key(k),
-                Span::raw(format!(" {}", tr(what))),
-            ]));
-        }
-        lines.push(Line::default());
-        lines.push(heading("Examples"));
-        lines.extend(
-            EXAMPLES
-                .lines()
-                .map(|l| Line::from(Span::styled(format!("  {l}"), dim))),
-        );
-        lines
-    }
-
     fn dirty(&self) -> bool {
         self.document
             .as_ref()
@@ -201,6 +161,7 @@ impl SettingsPane {
             .context(t!("open config.toml or keymap.toml first"))?
             .save(&text)?;
         self.restart_required = true;
+        self.reload_form();
         self.message = t!("Saved. Restart required; active runtime configuration is unchanged.");
         self.error = None;
         Ok(())
@@ -291,6 +252,7 @@ impl SettingsPane {
         self.wizard = None;
         self.help = true;
         self.restart_required = true;
+        self.reload_form();
         let key = key_file
             .map(|p| t!(", key in {path}", path = home_short(&p)))
             .unwrap_or_default();
@@ -323,47 +285,6 @@ fn home_short(path: &std::path::Path) -> String {
     }
 }
 
-/// One line per table of the config file at `path`: its name and its values (tables inside it
-/// by name), or why there is nothing to show.
-fn config_summary(path: &std::path::Path) -> Vec<Line<'static>> {
-    let dim = Style::default().fg(Color::DarkGray);
-    let note = |text: &str| vec![Line::from(Span::styled(format!("  {text}"), dim))];
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return note(tr("nothing yet: every setting has its default"));
-    };
-    let table = match text.parse::<toml::Table>() {
-        Ok(table) => table,
-        Err(_) => return note(tr("not valid TOML: open it (c) to see where")),
-    };
-    if table.is_empty() {
-        return note(tr("nothing set: every setting has its default"));
-    }
-    let mut lines = Vec::new();
-    for (name, value) in &table {
-        let shown = match value {
-            toml::Value::Table(inner) => inner
-                .iter()
-                .map(|(k, v)| match v {
-                    toml::Value::Table(_) => format!("[{k}]"),
-                    v => format!("{k} = {v}"),
-                })
-                .collect::<Vec<_>>()
-                .join("  "),
-            toml::Value::Array(items) => t!("{n} entries", n = items.len()),
-            other => other.to_string(),
-        };
-        lines.push(Line::from(vec![
-            Span::raw("  "),
-            Span::styled(
-                format!("{name:<13}"),
-                Style::default().add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(shown),
-        ]));
-    }
-    lines
-}
-
 /// Whether a `config.toml` text would be saved: the same checks as `settings save`.
 #[cfg(test)]
 pub(crate) fn storage_kind_config_validates(text: &str) -> Result<()> {
@@ -372,7 +293,12 @@ pub(crate) fn storage_kind_config_validates(text: &str) -> Result<()> {
 
 pub fn commands() -> Vec<CommandSpec> {
     [
-        ("settings.config", "Settings: edit config.toml", "settings"),
+        ("settings.show", "Settings: the settings form", "settings"),
+        (
+            "settings.config",
+            "Settings: edit config.toml as text",
+            "settings config",
+        ),
         (
             "settings.keymap",
             "Settings: edit keymap.toml",
@@ -419,6 +345,17 @@ impl Pane for SettingsPane {
         commands()
     }
     fn hints(&self) -> Vec<(String, String)> {
+        if self.showing_form() && self.wizard.is_none() {
+            return [
+                ("Space", "change"),
+                ("Del", "default"),
+                ("c", "edit as text"),
+                ("p", "provider wizard"),
+            ]
+            .into_iter()
+            .map(|(a, b)| (a.into(), b.into()))
+            .collect();
+        }
         [
             ("Ctrl+S", "validate/save"),
             ("F1", "help"),
@@ -537,14 +474,22 @@ impl Pane for SettingsPane {
         } else if self.pending.is_some() {
             Paragraph::new(tr("Unsaved settings draft\n\ns: validate and save\nd: discard draft changes\nEsc: cancel\n\nFor workspace navigation/quit, repeat the command after resolving this prompt.")).wrap(Wrap{trim:false}).render(body,buf);
         } else if self.help || self.document.is_none() {
-            Paragraph::new(self.overview())
-                .scroll((self.info_scroll, 0))
-                .render(body, buf);
+            if self.dir.is_none() {
+                Paragraph::new(tr("no configuration folder here (HOME is not set)"))
+                    .render(body, buf);
+            } else {
+                self.form.render(body, (area.x, area.y), buf, focused);
+            }
         } else {
             self.editor.render(body, buf, focused);
         }
         if area.height > 2 {
-            Paragraph::new(Span::styled(tr(self.message.as_str()), dim))
+            let message = if self.showing_form() && self.wizard.is_none() && self.error.is_none() {
+                format!("{}  ·  {}", tr(self.message.as_str()), self.form.keys())
+            } else {
+                tr(self.message.as_str()).to_string()
+            };
+            Paragraph::new(Span::styled(message, dim))
                 .render(Rect::new(area.x, area.bottom() - 1, area.width, 1), buf);
         }
     }
@@ -575,6 +520,20 @@ impl Pane for SettingsPane {
             wizard.paste(args.first().map(String::as_str).unwrap_or_default());
             return true;
         }
+        if id == "settings.show" {
+            if self.request(Pending::Close).is_ok() {
+                self.help = true;
+                let name = args.first().map(String::as_str).unwrap_or_default();
+                self.form.select(name);
+            }
+            return true;
+        }
+        if let (true, Some(input), "editor.insert_text") =
+            (self.showing_form(), &mut self.form.editing, id)
+        {
+            input.insert(args.first().map(String::as_str).unwrap_or_default());
+            return true;
+        }
         if id.starts_with("editor.") {
             if matches!(
                 id,
@@ -603,6 +562,7 @@ impl Pane for SettingsPane {
     }
     fn wants_esc(&self) -> bool {
         self.wizard.is_some()
+            || (self.showing_form() && self.form.editing.is_some())
             || self.error.is_some()
             || self.pending.is_some()
             || (self.document.is_some() && (self.help || self.editor.wants_esc()))
@@ -654,24 +614,26 @@ impl Pane for SettingsPane {
             self.report(result, ctx);
             return Handled::Yes;
         }
-        if self.help || self.document.is_none() {
-            let result = match key.code {
-                KeyCode::Char('c') => self.request(Pending::Open(FileKind::Config)),
-                KeyCode::Char('k') => self.request(Pending::Open(FileKind::Keymap)),
-                KeyCode::Char('p') => self.open_wizard(),
-                KeyCode::Esc => {
-                    self.help = false;
+        if self.showing_form() {
+            let typing = self.form.editing.is_some();
+            let result = match self.form.handle_key(&key) {
+                form::Outcome::Change(change, name) => self.change_setting(change, &name),
+                form::Outcome::Run(id) => {
+                    self.run_command(id, &[], ctx);
                     Ok(())
                 }
-                KeyCode::PageDown => {
-                    self.info_scroll = self.info_scroll.saturating_add(8);
-                    Ok(())
-                }
-                KeyCode::PageUp => {
-                    self.info_scroll = self.info_scroll.saturating_sub(8);
-                    Ok(())
-                }
-                _ => Ok(()),
+                form::Outcome::None => Ok(()),
+                form::Outcome::Ignored if typing => Ok(()),
+                form::Outcome::Ignored => match key.code {
+                    KeyCode::Char('c') => self.request(Pending::Open(FileKind::Config)),
+                    KeyCode::Char('k') => self.request(Pending::Open(FileKind::Keymap)),
+                    KeyCode::Char('p') => self.open_wizard(),
+                    KeyCode::Esc if self.document.is_some() => {
+                        self.help = false;
+                        Ok(())
+                    }
+                    _ => Ok(()),
+                },
             };
             self.report(result, ctx);
             return Handled::Yes;
@@ -708,7 +670,19 @@ impl Pane for SettingsPane {
         self.report(result, ctx);
     }
     fn handle_mouse(&mut self, mut ev: MouseEvent, ctx: &mut Ctx) -> Handled {
-        if self.pending.is_some() || self.error.is_some() || self.help || self.document.is_none() {
+        if self.pending.is_some() || self.error.is_some() || self.wizard.is_some() {
+            return Handled::Yes;
+        }
+        if self.showing_form() {
+            let result = match self.form.handle_mouse(&ev) {
+                form::Outcome::Change(change, name) => self.change_setting(change, &name),
+                form::Outcome::Run(id) => {
+                    self.run_command(id, &[], ctx);
+                    Ok(())
+                }
+                _ => Ok(()),
+            };
+            self.report(result, ctx);
             return Handled::Yes;
         }
         if self.editor_area.contains((ev.column, ev.row).into()) {

@@ -215,3 +215,7 @@ useful.
   hover is Ctrl+K alone (key sequences are not supported), and the terminal keeps the shell's
   Ctrl+B, Ctrl+P and Ctrl+W (`pane.key` bindings pass a key on to the pane). Ctrl+H replaces.
   An unknown preset falls back to JetBrains with a notice.
+- UX-9.5: the Settings tab is a form of every documented setting (toggle, choice, number, text,
+  command words; language servers; remote hosts added, edited and removed). Each change is checked
+  and saved to `config.toml` at once with `toml_edit`, keeping comments. Del resets to the default.
+  `c` / `k` still edit the files as text. The palette's settings rows open the form at the row.

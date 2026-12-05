@@ -1,0 +1,1109 @@
+//! The settings form: every documented setting of `config.toml` as a row with its value and a
+//! control (toggle, choice, number, text, words), grouped by section, plus the language servers
+//! and remote hosts. A change is one edit of the file with `toml_edit`, so comments and the rest
+//! of the file stay as they were; the pane checks and saves it.
+
+use anyhow::{bail, Context, Result};
+use ratatui::{
+    buffer::Buffer,
+    crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind},
+    layout::Rect,
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{Paragraph, Widget},
+};
+use robotou_core::i18n::{pad, tr};
+use robotou_core::t;
+use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, Table, Value};
+use unicode_width::UnicodeWidthStr;
+
+/// One step of a setting's place in the file: a key, or an entry of an array of tables.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Seg {
+    Key(String),
+    Index(usize),
+}
+
+/// A setting's place: `[ui] language` is `[Key(ui), Key(language)]`.
+pub type Path = Vec<Seg>;
+
+fn path(keys: &[&str]) -> Path {
+    keys.iter().map(|k| Seg::Key(k.to_string())).collect()
+}
+
+/// How a setting is edited.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Control {
+    /// On or off: Space, Enter or a click switches it.
+    Toggle,
+    /// One of these: ←/→, Enter or a click picks the next.
+    Choice(Vec<String>),
+    /// A whole number in a range, typed.
+    Number(i64, i64),
+    /// Text, typed.
+    Text,
+    /// A list of words (a command and its arguments), typed with spaces between.
+    Words,
+}
+
+/// A setting row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Field {
+    pub path: Path,
+    pub label: String,
+    /// What it does (translated when drawn).
+    pub help: &'static str,
+    pub control: Control,
+    /// The value when it is not set, as shown.
+    pub default: String,
+    /// The value set in the file, as shown; `None` when it is not set.
+    pub value: Option<String>,
+    /// For a toggle: whether it is on, set or by default.
+    pub on: bool,
+}
+
+/// What a button row does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Button {
+    /// Runs a Settings command (`settings.providers`, `settings.config`, …).
+    Command(&'static str),
+    /// Asks for a new host as `id destination root`.
+    AddHost,
+    /// Removes remote host `i`.
+    RemoveHost(usize),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Row {
+    Heading(&'static str),
+    Field(Field),
+    Button(&'static str, String, Button),
+}
+
+/// An edit of `config.toml`.
+#[derive(Debug, Clone)]
+pub enum Change {
+    Set(Path, Value),
+    /// Back to the default: the key is removed.
+    Remove(Path),
+    AddHost {
+        id: String,
+        destination: String,
+        root: String,
+    },
+    RemoveHost(usize),
+}
+
+/// What a key or a click in the form asks the pane to do.
+// One is made per key press; boxing the change would only make it harder to use.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone)]
+pub enum Outcome {
+    None,
+    /// Save this change; the text names the setting for the message.
+    Change(Change, String),
+    /// Run a Settings command.
+    Run(&'static str),
+    /// The key was not the form's.
+    Ignored,
+}
+
+/// Text being typed into a row.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Input {
+    pub text: Vec<char>,
+    pub cursor: usize,
+}
+
+impl Input {
+    fn new(text: &str) -> Self {
+        let text: Vec<char> = text.chars().collect();
+        let cursor = text.len();
+        Input { text, cursor }
+    }
+    fn string(&self) -> String {
+        self.text.iter().collect()
+    }
+    pub fn insert(&mut self, s: &str) {
+        for c in s.chars().filter(|c| !c.is_control()) {
+            self.text.insert(self.cursor, c);
+            self.cursor += 1;
+        }
+    }
+}
+
+pub struct Form {
+    pub rows: Vec<Row>,
+    /// The selected row (never a heading).
+    pub selected: usize,
+    /// The text being typed into the selected row.
+    pub editing: Option<Input>,
+    /// The first row shown.
+    scroll: usize,
+    /// Where each row was drawn, for clicks: (y, row).
+    targets: Vec<(u16, usize)>,
+    /// The x where values start, for clicks on them.
+    value_x: u16,
+    /// Why the file could not be read as settings, shown instead of the rows' values.
+    pub problem: Option<String>,
+}
+
+const LABEL_WIDTH: usize = 24;
+const VALUE_WIDTH: usize = 30;
+
+impl Form {
+    /// The form for a `config.toml` text.
+    pub fn new(text: &str) -> Self {
+        let mut form = Form {
+            rows: Vec::new(),
+            selected: 0,
+            editing: None,
+            scroll: 0,
+            targets: Vec::new(),
+            value_x: 0,
+            problem: None,
+        };
+        form.reload(text);
+        form
+    }
+
+    /// Rebuilds the rows from the file's text, keeping the selection where it was.
+    pub fn reload(&mut self, text: &str) {
+        let (table, problem) = match text.parse::<toml::Table>() {
+            Ok(table) => (table, None),
+            Err(_) => (
+                toml::Table::new(),
+                Some(
+                    tr("config.toml is not valid TOML: edit it as text (c) to see where")
+                        .to_string(),
+                ),
+            ),
+        };
+        self.problem = problem;
+        self.rows = rows(&table, text);
+        self.editing = None;
+        self.selected = self.selected.min(self.rows.len().saturating_sub(1));
+        if !self.selectable(self.selected) {
+            self.step(1);
+        }
+    }
+
+    fn selectable(&self, i: usize) -> bool {
+        matches!(self.rows.get(i), Some(Row::Field(_) | Row::Button(..)))
+    }
+
+    /// Moves the selection by `by` selectable rows, stopping at the ends.
+    fn step(&mut self, by: isize) {
+        let mut at = self.selected;
+        let mut left = by.unsigned_abs();
+        while left > 0 {
+            let next = if by > 0 {
+                (at + 1..self.rows.len()).find(|&i| self.selectable(i))
+            } else {
+                (0..at).rev().find(|&i| self.selectable(i))
+            };
+            match next {
+                Some(i) => at = i,
+                None => break,
+            }
+            left -= 1;
+        }
+        if !self.selectable(at) {
+            at = (0..self.rows.len())
+                .find(|&i| self.selectable(i))
+                .unwrap_or(0);
+        }
+        self.selected = at;
+    }
+
+    /// Selects the setting at `section.key` (or the first row of `[section]`).
+    pub fn select(&mut self, name: &str) -> bool {
+        let found = self.rows.iter().position(|row| match row {
+            Row::Field(field) => {
+                let keys: Vec<&str> = field
+                    .path
+                    .iter()
+                    .filter_map(|s| match s {
+                        Seg::Key(k) => Some(k.as_str()),
+                        Seg::Index(_) => None,
+                    })
+                    .collect();
+                keys.join(".") == name || keys.first() == Some(&name)
+            }
+            _ => false,
+        });
+        if let Some(i) = found {
+            self.selected = i;
+            self.editing = None;
+        }
+        found.is_some()
+    }
+
+    pub fn selected_field(&self) -> Option<&Field> {
+        match self.rows.get(self.selected) {
+            Some(Row::Field(field)) => Some(field),
+            _ => None,
+        }
+    }
+
+    pub fn handle_key(&mut self, key: &KeyEvent) -> Outcome {
+        if let Some(input) = &mut self.editing {
+            match key.code {
+                KeyCode::Esc => self.editing = None,
+                KeyCode::Enter => return self.commit(),
+                KeyCode::Backspace if input.cursor > 0 => {
+                    input.cursor -= 1;
+                    input.text.remove(input.cursor);
+                }
+                KeyCode::Delete if input.cursor < input.text.len() => {
+                    input.text.remove(input.cursor);
+                }
+                KeyCode::Left => input.cursor = input.cursor.saturating_sub(1),
+                KeyCode::Right => input.cursor = (input.cursor + 1).min(input.text.len()),
+                KeyCode::Home => input.cursor = 0,
+                KeyCode::End => input.cursor = input.text.len(),
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    input.insert(&c.to_string());
+                }
+                _ => {}
+            }
+            return Outcome::None;
+        }
+        match key.code {
+            KeyCode::Up => self.step(-1),
+            KeyCode::Down => self.step(1),
+            KeyCode::PageUp => self.step(-10),
+            KeyCode::PageDown => self.step(10),
+            KeyCode::Home => {
+                self.selected = 0;
+                self.step(1);
+                self.step(-1);
+            }
+            KeyCode::End => self.step(isize::MAX),
+            KeyCode::Enter | KeyCode::Char(' ') => return self.activate(1),
+            KeyCode::Right => return self.cycle(1),
+            KeyCode::Left => return self.cycle(-1),
+            KeyCode::Delete | KeyCode::Backspace => return self.reset(),
+            _ => return Outcome::Ignored,
+        }
+        Outcome::None
+    }
+
+    /// Enter, Space or a click on the selected row.
+    fn activate(&mut self, by: isize) -> Outcome {
+        match self.rows.get(self.selected).cloned() {
+            Some(Row::Field(field)) => match &field.control {
+                Control::Toggle => Outcome::Change(
+                    Change::Set(field.path.clone(), Value::from(!field.on)),
+                    field.label.clone(),
+                ),
+                Control::Choice(_) => self.cycle(by),
+                Control::Number(..) | Control::Text | Control::Words => {
+                    let now = field.value.clone().unwrap_or_default();
+                    self.editing = Some(Input::new(&now));
+                    Outcome::None
+                }
+            },
+            Some(Row::Button(_, _, Button::Command(id))) => Outcome::Run(id),
+            Some(Row::Button(_, _, Button::AddHost)) => {
+                self.editing = Some(Input::default());
+                Outcome::None
+            }
+            Some(Row::Button(_, label, Button::RemoveHost(i))) => {
+                Outcome::Change(Change::RemoveHost(i), label)
+            }
+            _ => Outcome::None,
+        }
+    }
+
+    /// ←/→ on a choice: the previous or next value.
+    fn cycle(&mut self, by: isize) -> Outcome {
+        let Some(field) = self.selected_field() else {
+            return Outcome::Ignored;
+        };
+        let Control::Choice(options) = &field.control else {
+            return Outcome::Ignored;
+        };
+        if options.is_empty() {
+            return Outcome::None;
+        }
+        let now = field.value.as_deref().unwrap_or(&field.default);
+        let at = options.iter().position(|o| o == now).unwrap_or(0) as isize;
+        let len = options.len() as isize;
+        let next = &options[(at + by).rem_euclid(len) as usize];
+        Outcome::Change(
+            Change::Set(field.path.clone(), Value::from(next.as_str())),
+            field.label.clone(),
+        )
+    }
+
+    /// Delete on a setting: back to its default.
+    fn reset(&mut self) -> Outcome {
+        match self.selected_field() {
+            Some(field) if field.value.is_some() => {
+                Outcome::Change(Change::Remove(field.path.clone()), field.label.clone())
+            }
+            _ => Outcome::None,
+        }
+    }
+
+    /// Enter after typing: the typed value, checked against the row's control.
+    fn commit(&mut self) -> Outcome {
+        let Some(input) = self.editing.take() else {
+            return Outcome::None;
+        };
+        let typed = input.string();
+        let typed = typed.trim();
+        if let Some(Row::Button(_, _, Button::AddHost)) = self.rows.get(self.selected) {
+            let words: Vec<&str> = typed.split_whitespace().collect();
+            let [id, destination, root] = words[..] else {
+                self.editing = Some(input);
+                return Outcome::Change(
+                    Change::AddHost {
+                        id: String::new(),
+                        destination: String::new(),
+                        root: String::new(),
+                    },
+                    String::new(),
+                );
+            };
+            return Outcome::Change(
+                Change::AddHost {
+                    id: id.into(),
+                    destination: destination.into(),
+                    root: root.into(),
+                },
+                id.into(),
+            );
+        }
+        let Some(field) = self.selected_field().cloned() else {
+            return Outcome::None;
+        };
+        if typed.is_empty() {
+            return Outcome::Change(Change::Remove(field.path), field.label);
+        }
+        let value = match field.control {
+            Control::Number(..) => match typed.parse::<i64>() {
+                Ok(n) => Value::from(n),
+                Err(_) => {
+                    // Kept for another try; the pane says why.
+                    self.editing = Some(input);
+                    return Outcome::Change(
+                        Change::Set(field.path, Value::from(typed)),
+                        field.label,
+                    );
+                }
+            },
+            Control::Words => {
+                Value::Array(typed.split_whitespace().map(Value::from).collect::<Array>())
+            }
+            _ => Value::from(typed),
+        };
+        Outcome::Change(Change::Set(field.path, value), field.label)
+    }
+
+    pub fn handle_mouse(&mut self, ev: &MouseEvent) -> Outcome {
+        match ev.kind {
+            MouseEventKind::ScrollDown => {
+                self.step(3);
+                Outcome::None
+            }
+            MouseEventKind::ScrollUp => {
+                self.step(-3);
+                Outcome::None
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                let Some(&(_, row)) = self.targets.iter().find(|(y, _)| *y == ev.row) else {
+                    return Outcome::None;
+                };
+                let again = row == self.selected;
+                if !again {
+                    self.editing = None;
+                }
+                self.selected = row;
+                // A click on the value (or a second click on the row) works it, as Enter does.
+                let on_value = ev.column >= self.value_x;
+                let quick = matches!(
+                    self.rows.get(row),
+                    Some(Row::Field(Field {
+                        control: Control::Toggle | Control::Choice(_),
+                        ..
+                    }))
+                );
+                if (on_value && quick || again) && self.editing.is_none() {
+                    return self.activate(1);
+                }
+                Outcome::None
+            }
+            _ => Outcome::None,
+        }
+    }
+
+    /// Draws the form in `area`; `origin` is the pane's top-left, as clicks are given relative
+    /// to it.
+    pub fn render(&mut self, area: Rect, origin: (u16, u16), buf: &mut Buffer, focused: bool) {
+        self.targets.clear();
+        if area.height == 0 || area.width == 0 {
+            return;
+        }
+        let dim = Style::default().fg(Color::DarkGray);
+        let mut lines: Vec<Line> = Vec::new();
+        let mut top = 0;
+        if let Some(problem) = &self.problem {
+            lines.push(Line::styled(
+                format!(" {problem}"),
+                Style::default().fg(Color::Yellow),
+            ));
+            top = 1;
+        }
+        let visible = (area.height as usize).saturating_sub(top);
+        if self.selected < self.scroll {
+            self.scroll = self.selected;
+            // Its heading too.
+            if self.scroll > 0 && matches!(self.rows[self.scroll - 1], Row::Heading(_)) {
+                self.scroll -= 1;
+            }
+        } else if self.selected >= self.scroll + visible {
+            self.scroll = self.selected + 1 - visible;
+        }
+        self.value_x = (area.x + LABEL_WIDTH as u16).saturating_sub(origin.0);
+        for (n, i) in (self.scroll..self.rows.len()).take(visible).enumerate() {
+            let y = area.y + (top + n) as u16;
+            let selected = i == self.selected;
+            let line = match &self.rows[i] {
+                Row::Heading(text) => Line::styled(
+                    format!(" {}", tr(text)),
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Row::Field(field) => {
+                    self.targets.push((y.saturating_sub(origin.1), i));
+                    field_line(field, selected, focused, self.editing.as_ref(), area.width)
+                }
+                Row::Button(text, _, button) => {
+                    self.targets.push((y.saturating_sub(origin.1), i));
+                    let typing = selected && *button == Button::AddHost;
+                    let mut spans = vec![Span::styled(
+                        format!("   {}", tr(text)),
+                        if selected {
+                            Style::default().fg(Color::Black).bg(Color::Cyan)
+                        } else {
+                            Style::default().fg(Color::Cyan)
+                        },
+                    )];
+                    if let (true, Some(input)) = (typing, &self.editing) {
+                        spans.push(Span::raw("  "));
+                        spans.extend(input_spans(input));
+                        spans.push(Span::styled(
+                            format!("  {}", tr("id destination root, then Enter")),
+                            dim,
+                        ));
+                    }
+                    Line::from(spans)
+                }
+            };
+            lines.push(line);
+        }
+        Paragraph::new(lines).render(area, buf);
+    }
+
+    /// The keys, for the pane's hint line.
+    pub fn keys(&self) -> String {
+        if self.editing.is_some() {
+            return t!("Enter saves · Esc cancels");
+        }
+        t!("↑↓ choose · Enter/Space change · ←→ pick · Del default · c config.toml · k keymap.toml · p provider")
+    }
+}
+
+fn input_spans(input: &Input) -> Vec<Span<'static>> {
+    let before: String = input.text[..input.cursor].iter().collect();
+    let at: String = input
+        .text
+        .get(input.cursor)
+        .map_or(" ".to_string(), |c| c.to_string());
+    let after: String = input
+        .text
+        .get(input.cursor + 1..)
+        .unwrap_or_default()
+        .iter()
+        .collect();
+    let field = Style::default().bg(Color::DarkGray).fg(Color::White);
+    vec![
+        Span::styled(before, field),
+        Span::styled(at, field.add_modifier(Modifier::REVERSED)),
+        Span::styled(after, field),
+    ]
+}
+
+fn field_line(
+    field: &Field,
+    selected: bool,
+    focused: bool,
+    editing: Option<&Input>,
+    width: u16,
+) -> Line<'static> {
+    let dim = Style::default().fg(Color::DarkGray);
+    let label_style = if selected && focused {
+        Style::default().fg(Color::Black).bg(Color::Cyan)
+    } else if selected {
+        Style::default().add_modifier(Modifier::REVERSED)
+    } else {
+        Style::default()
+    };
+    let mut spans = vec![Span::styled(
+        format!(
+            " {}",
+            pad(&fit(&field.label, LABEL_WIDTH - 2), LABEL_WIDTH - 1)
+        ),
+        label_style,
+    )];
+    if let (true, Some(input)) = (selected, editing) {
+        spans.extend(input_spans(input));
+        spans.push(Span::styled(
+            format!("  {}", tr("Enter saves · Esc cancels")),
+            dim,
+        ));
+        return Line::from(spans);
+    }
+    let set = field.value.is_some();
+    let shown = field.value.clone().unwrap_or_else(|| field.default.clone());
+    let value = match &field.control {
+        Control::Toggle => {
+            if field.on {
+                format!("[x] {}", tr("on"))
+            } else {
+                format!("[ ] {}", tr("off"))
+            }
+        }
+        Control::Choice(_) => format!("‹ {shown} ›"),
+        _ if shown.is_empty() => "—".to_string(),
+        _ => shown,
+    };
+    let value_style = if set {
+        Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default()
+    };
+    let note = if set {
+        String::new()
+    } else {
+        format!(" ({})", tr("default"))
+    };
+    let value_text = fit(&format!("{value}{note}"), VALUE_WIDTH - 1);
+    let value_width = value_text.width();
+    let (value_part, note_part) = if note.is_empty() || !value_text.ends_with(&note) {
+        (value_text, String::new())
+    } else {
+        let cut = value_text.len() - note.len();
+        (value_text[..cut].to_string(), note)
+    };
+    spans.push(Span::styled(value_part, value_style));
+    spans.push(Span::styled(note_part, dim));
+    spans.push(Span::raw(
+        " ".repeat(VALUE_WIDTH.saturating_sub(value_width)),
+    ));
+    let room = (width as usize).saturating_sub(LABEL_WIDTH + VALUE_WIDTH);
+    spans.push(Span::styled(fit(tr(field.help), room), dim));
+    Line::from(spans)
+}
+
+/// `text` cut to `width` cells, with `…` when cut.
+fn fit(text: &str, width: usize) -> String {
+    if text.width() <= width {
+        return text.to_string();
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for c in text.chars() {
+        let w = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+        if used + w + 1 > width {
+            break;
+        }
+        out.push(c);
+        used += w;
+    }
+    out.push('…');
+    out
+}
+
+/// The value at `path` in a parsed file.
+fn lookup<'a>(table: &'a toml::Table, path: &[Seg]) -> Option<&'a toml::Value> {
+    let (first, rest) = path.split_first()?;
+    let Seg::Key(key) = first else { return None };
+    let mut value = table.get(key)?;
+    for seg in rest {
+        value = match seg {
+            Seg::Key(k) => value.get(k)?,
+            Seg::Index(i) => value.as_array()?.get(*i)?,
+        };
+    }
+    Some(value)
+}
+
+fn shown(value: &toml::Value) -> String {
+    match value {
+        toml::Value::String(s) => s.clone(),
+        toml::Value::Array(items) => items
+            .iter()
+            .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string))
+            .collect::<Vec<_>>()
+            .join(" "),
+        other => other.to_string(),
+    }
+}
+
+/// The settings the form shows: `(section, key, what it does, control, default)`.
+/// A fixed setting: `(section, key, control, default)`.
+type Fixed = (&'static str, &'static str, Control, &'static str);
+
+fn fixed() -> Vec<(&'static str, Vec<Fixed>)> {
+    let choice =
+        |options: &[&str]| Control::Choice(options.iter().map(|s| s.to_string()).collect());
+    vec![
+        (
+            "Appearance and language",
+            vec![(
+                "ui",
+                "language",
+                choice(&["auto", "en", "zh-CN", "ja"]),
+                "auto",
+            )],
+        ),
+        (
+            "Keys",
+            vec![(
+                "keys",
+                "preset",
+                choice(&["jetbrains", "vscode"]),
+                "jetbrains",
+            )],
+        ),
+        (
+            "Agent",
+            vec![
+                // The providers are filled in from the file.
+                ("agent", "provider", Control::Choice(Vec::new()), "claude"),
+                (
+                    "agent",
+                    "effort",
+                    choice(&robotou_agent::config::EFFORTS),
+                    "medium",
+                ),
+                ("agent", "max_tool_rounds", Control::Number(1, 100), ""),
+                ("agent", "show_pages", Control::Toggle, "true"),
+            ],
+        ),
+        ("Files", vec![("files", "icons", Control::Toggle, "true")]),
+        (
+            "Terminal",
+            vec![("terminal", "keep_running", Control::Toggle, "true")],
+        ),
+        (
+            "Updates",
+            vec![
+                ("update", "check", Control::Toggle, "true"),
+                ("update", "auto", Control::Toggle, "false"),
+            ],
+        ),
+        ("Web", vec![("browser", "search_url", Control::Text, "")]),
+        (
+            "Vault",
+            vec![("vault", "remember", Control::Toggle, "true")],
+        ),
+    ]
+}
+
+/// What each fixed setting does.
+pub fn help_of(section: &str, key: &str) -> &'static str {
+    match (section, key) {
+        ("ui", "language") => "Language of robotou's text: auto, en, zh-CN, ja",
+        ("keys", "preset") => "Key preset: jetbrains (default) or vscode",
+        ("agent", "provider") => "The agent's provider: claude, ollama, …",
+        ("agent", "effort") => "How hard the agent thinks: low to max",
+        ("agent", "max_tool_rounds") => "Most tool rounds the agent takes for one reply",
+        ("agent", "show_pages") => "Show web pages the agent reads",
+        ("browser", "search_url") => "Address the web tab searches with",
+        ("update", "check") => "Look for a newer build once a day",
+        ("update", "auto") => "Install a newer build by itself",
+        ("files", "icons") => "Icons before names in the files tree",
+        ("terminal", "keep_running") => "Keep shells running after robotou quits",
+        ("vault", "remember") => "Remember the 2FA and mail passphrase",
+        _ => "",
+    }
+}
+
+/// The form's rows for a parsed file (`text` is the same file, for the providers it names).
+fn rows(table: &toml::Table, text: &str) -> Vec<Row> {
+    let mut out = Vec::new();
+    for (heading, fields) in fixed() {
+        out.push(Row::Heading(heading));
+        for (section, key, mut control, default) in fields {
+            let at = path(&[section, key]);
+            let set = lookup(table, &at);
+            let mut default = default.to_string();
+            if (section, key) == ("agent", "provider") {
+                let mut names: Vec<String> = robotou_agent::provider::configured(text)
+                    .map(|list| list.into_iter().map(|p| p.name).collect())
+                    .unwrap_or_else(|_| vec!["claude".to_string()]);
+                if let Some(now) = set.and_then(toml::Value::as_str) {
+                    if !names.iter().any(|n| n == now) {
+                        names.push(now.to_string());
+                    }
+                }
+                control = Control::Choice(names);
+            }
+            if (section, key) == ("agent", "max_tool_rounds") {
+                default = robotou_agent::config::AgentSettings::default()
+                    .max_tool_rounds
+                    .to_string();
+            }
+            if (section, key) == ("browser", "search_url") {
+                default = robotou_browser::pane::Settings::default().search_url;
+            }
+            let on = match set {
+                Some(toml::Value::Boolean(on)) => *on,
+                _ => default == "true",
+            };
+            out.push(Row::Field(Field {
+                path: at,
+                label: key.to_string(),
+                help: help_of(section, key),
+                control,
+                default,
+                value: set.map(shown),
+                on,
+            }));
+        }
+        if heading == "Agent" {
+            out.push(Row::Button(
+                "Set up an agent provider…",
+                String::new(),
+                Button::Command("settings.providers"),
+            ));
+        }
+    }
+
+    out.push(Row::Heading("Language servers"));
+    let defaults = robotou_lsp::LspConfig::defaults();
+    let mut languages: Vec<String> = defaults.languages().map(|(l, _)| l.to_string()).collect();
+    if let Some(toml::Value::Table(lsp)) = table.get("lsp") {
+        for name in lsp.keys() {
+            if !languages.contains(name) {
+                languages.push(name.clone());
+            }
+        }
+    }
+    languages.sort();
+    for language in languages {
+        let base = defaults
+            .languages()
+            .find(|(l, _)| *l == language)
+            .map(|(_, command)| command.join(" "));
+        let enabled_path = path(&["lsp", &language, "enabled"]);
+        let enabled = lookup(table, &enabled_path);
+        out.push(Row::Field(Field {
+            path: enabled_path,
+            label: language.clone(),
+            help: "Language server on",
+            control: Control::Toggle,
+            default: "true".into(),
+            value: enabled.map(shown),
+            on: enabled.and_then(toml::Value::as_bool).unwrap_or(true),
+        }));
+        let command_path = path(&["lsp", &language, "command"]);
+        out.push(Row::Field(Field {
+            value: lookup(table, &command_path).map(shown),
+            path: command_path,
+            label: format!("  {}", tr("command")),
+            help: "Its command and arguments",
+            control: Control::Words,
+            default: base.unwrap_or_default(),
+            on: false,
+        }));
+    }
+
+    out.push(Row::Heading("Remote hosts"));
+    let hosts = lookup(table, &path(&["remote", "hosts"]))
+        .and_then(toml::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    for (i, host) in hosts.iter().enumerate() {
+        let id = host
+            .get("id")
+            .and_then(toml::Value::as_str)
+            .unwrap_or("?")
+            .to_string();
+        for (key, help) in [
+            (
+                "destination",
+                "What ssh connects to: user@host or a Host of ~/.ssh/config",
+            ),
+            ("root", "The project folder on the host"),
+        ] {
+            let at = vec![
+                Seg::Key("remote".into()),
+                Seg::Key("hosts".into()),
+                Seg::Index(i),
+                Seg::Key(key.into()),
+            ];
+            out.push(Row::Field(Field {
+                value: lookup(table, &at).map(shown),
+                path: at,
+                label: format!("{id} · {key}"),
+                help,
+                control: Control::Text,
+                default: String::new(),
+                on: false,
+            }));
+        }
+        out.push(Row::Button("Remove this host", id, Button::RemoveHost(i)));
+    }
+    out.push(Row::Button("Add a host…", String::new(), Button::AddHost));
+
+    out.push(Row::Heading("As text"));
+    out.push(Row::Button(
+        "Edit config.toml as text",
+        String::new(),
+        Button::Command("settings.config"),
+    ));
+    out.push(Row::Button(
+        "Edit keymap.toml (key bindings)",
+        String::new(),
+        Button::Command("settings.keymap"),
+    ));
+    out
+}
+
+/// The table at `segs` under `root`, made (as a header that only shows with keys in it) when it
+/// is missing.
+fn table_at<'a>(root: &'a mut Table, segs: &[Seg]) -> Result<&'a mut Table> {
+    let mut table = root;
+    let mut i = 0;
+    while i < segs.len() {
+        let Seg::Key(key) = &segs[i] else {
+            bail!(t!(
+                "this setting cannot be changed here: edit config.toml as text"
+            ));
+        };
+        if let Some(Seg::Index(n)) = segs.get(i + 1) {
+            table = table
+                .get_mut(key)
+                .and_then(Item::as_array_of_tables_mut)
+                .and_then(|list| list.get_mut(*n))
+                .context(t!("that entry is no longer in config.toml"))?;
+            i += 2;
+        } else {
+            if !table.contains_key(key) {
+                let mut new = Table::new();
+                // Only the innermost table gets a header: `[lsp.rust]`, not `[lsp]` too.
+                new.set_implicit(true);
+                table.insert(key, Item::Table(new));
+            }
+            table = table.get_mut(key).and_then(Item::as_table_mut).context(t!(
+                "this setting cannot be changed here: edit config.toml as text"
+            ))?;
+            i += 1;
+        }
+    }
+    Ok(table)
+}
+
+/// Every text the form draws through `tr`, for the translation check.
+#[cfg(test)]
+pub fn chrome() -> Vec<&'static str> {
+    let mut out = vec!["default", "command", "on", "off"];
+    let hosts: toml::Table = "[[remote.hosts]]\nid = 'h'\ndestination = 'd'\nroot = '/'\n"
+        .parse()
+        .unwrap();
+    for row in rows(&hosts, "") {
+        match row {
+            Row::Heading(text) => out.push(text),
+            Row::Field(field) => out.push(field.help),
+            Row::Button(text, ..) => out.push(text),
+        }
+    }
+    out.retain(|text| !text.is_empty());
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// `text` with `change` made, comments and everything else kept.
+pub fn apply(text: &str, change: &Change) -> Result<String> {
+    let mut doc: DocumentMut = text.parse().map_err(|_| {
+        anyhow::anyhow!(t!(
+            "config.toml is not valid TOML: edit it as text (c) to see where"
+        ))
+    })?;
+    match change {
+        Change::Set(at, value) => {
+            let (Some(Seg::Key(key)), parent) = (at.last(), &at[..at.len() - 1]) else {
+                bail!(t!(
+                    "this setting cannot be changed here: edit config.toml as text"
+                ));
+            };
+            let table = table_at(doc.as_table_mut(), parent)?;
+            table.set_implicit(false);
+            table.insert(key, Item::Value(value.clone()));
+        }
+        Change::Remove(at) => {
+            let (Some(Seg::Key(key)), parent) = (at.last(), &at[..at.len() - 1]) else {
+                bail!(t!(
+                    "this setting cannot be changed here: edit config.toml as text"
+                ));
+            };
+            let parsed: toml::Table = text.parse().unwrap_or_default();
+            if lookup(&parsed, at).is_some() {
+                table_at(doc.as_table_mut(), parent)?.remove(key);
+            }
+        }
+        Change::AddHost {
+            id,
+            destination,
+            root,
+        } => {
+            if id.is_empty() {
+                bail!(t!("type the host as: id destination root (for example dev me@server /home/me/project)"));
+            }
+            let remote = table_at(doc.as_table_mut(), &path(&["remote"]))?;
+            if !remote.contains_key("hosts") {
+                remote.insert("hosts", Item::ArrayOfTables(ArrayOfTables::new()));
+            }
+            let hosts = remote
+                .get_mut("hosts")
+                .and_then(Item::as_array_of_tables_mut)
+                .context(t!(
+                    "this setting cannot be changed here: edit config.toml as text"
+                ))?;
+            let mut host = Table::new();
+            host.insert("id", toml_edit::value(id.as_str()));
+            host.insert("destination", toml_edit::value(destination.as_str()));
+            host.insert("root", toml_edit::value(root.as_str()));
+            hosts.push(host);
+        }
+        Change::RemoveHost(i) => {
+            let remote = table_at(doc.as_table_mut(), &path(&["remote"]))?;
+            let hosts = remote
+                .get_mut("hosts")
+                .and_then(Item::as_array_of_tables_mut)
+                .context(t!("that entry is no longer in config.toml"))?;
+            if *i >= hosts.len() {
+                bail!(t!("that entry is no longer in config.toml"));
+            }
+            hosts.remove(*i);
+            if hosts.is_empty() {
+                remote.remove("hosts");
+            }
+        }
+    }
+    Ok(doc.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn field<'a>(form: &'a Form, name: &str) -> &'a Field {
+        form.rows
+            .iter()
+            .find_map(|row| match row {
+                Row::Field(f) if f.label == name => Some(f),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no field {name}"))
+    }
+
+    #[test]
+    fn values_come_from_the_file_and_defaults_fill_the_rest() {
+        let form = Form::new("[ui]\nlanguage = \"ja\"\n[files]\nicons = false\n");
+        assert_eq!(field(&form, "language").value.as_deref(), Some("ja"));
+        assert!(!field(&form, "icons").on);
+        let keep = field(&form, "keep_running");
+        assert!(keep.value.is_none() && keep.on);
+        assert_eq!(field(&form, "max_tool_rounds").default, "25");
+        // The providers to choose from are the presets.
+        let Control::Choice(names) = &field(&form, "provider").control else {
+            panic!()
+        };
+        assert!(names.iter().any(|n| n == "claude") && names.iter().any(|n| n == "ollama"));
+    }
+
+    #[test]
+    fn changes_keep_comments_and_other_text() {
+        let text = "# mine\n[agent]\neffort = \"high\" # why\n";
+        let set = Change::Set(path(&["ui", "language"]), Value::from("en"));
+        let out = apply(text, &set).unwrap();
+        assert!(
+            out.starts_with("# mine\n[agent]\neffort = \"high\" # why\n"),
+            "{out}"
+        );
+        assert!(out.contains("[ui]\nlanguage = \"en\""), "{out}");
+        let out = apply(&out, &Change::Remove(path(&["agent", "effort"]))).unwrap();
+        assert!(!out.contains("effort") && out.contains("# mine"), "{out}");
+        // A nested table gets one header.
+        let words = Value::Array(["pylsp"].into_iter().map(Value::from).collect());
+        let out = apply("", &Change::Set(path(&["lsp", "python", "command"]), words)).unwrap();
+        assert_eq!(out, "[lsp.python]\ncommand = [\"pylsp\"]\n");
+        // Removing what is not set changes nothing.
+        assert_eq!(
+            apply("", &Change::Remove(path(&["ui", "language"]))).unwrap(),
+            ""
+        );
+    }
+
+    #[test]
+    fn hosts_are_added_edited_and_removed() {
+        let add = Change::AddHost {
+            id: "dev".into(),
+            destination: "me@box".into(),
+            root: "/srv/p".into(),
+        };
+        let out = apply("", &add).unwrap();
+        assert!(out.contains("[[remote.hosts]]\nid = \"dev\""), "{out}");
+        let form = Form::new(&out);
+        assert_eq!(field(&form, "dev · root").value.as_deref(), Some("/srv/p"));
+        let root = field(&form, "dev · root").path.clone();
+        let out = apply(&out, &Change::Set(root, Value::from("/srv/q"))).unwrap();
+        assert!(out.contains("root = \"/srv/q\""), "{out}");
+        let out = apply(&out, &Change::RemoveHost(0)).unwrap();
+        assert!(!out.contains("hosts"), "{out}");
+    }
+
+    #[test]
+    fn keys_toggle_cycle_type_and_reset() {
+        let mut form = Form::new("[ui]\nlanguage = \"en\"\n");
+        let press = |form: &mut Form, code| form.handle_key(&KeyEvent::from(code));
+        assert!(form.select("ui.language"));
+        let Outcome::Change(Change::Set(_, v), _) = press(&mut form, KeyCode::Right) else {
+            panic!()
+        };
+        assert_eq!(v.as_str(), Some("zh-CN"));
+        assert!(matches!(
+            press(&mut form, KeyCode::Delete),
+            Outcome::Change(Change::Remove(_), _)
+        ));
+        assert!(form.select("files.icons"));
+        let Outcome::Change(Change::Set(_, v), _) = press(&mut form, KeyCode::Char(' ')) else {
+            panic!()
+        };
+        assert_eq!(v.as_bool(), Some(false));
+        assert!(form.select("agent.max_tool_rounds"));
+        assert!(matches!(press(&mut form, KeyCode::Enter), Outcome::None));
+        for c in "40".chars() {
+            press(&mut form, KeyCode::Char(c));
+        }
+        let Outcome::Change(Change::Set(_, v), _) = press(&mut form, KeyCode::Enter) else {
+            panic!()
+        };
+        assert_eq!(v.as_integer(), Some(40));
+        // Esc while typing only stops typing.
+        press(&mut form, KeyCode::Enter);
+        assert!(form.editing.is_some());
+        press(&mut form, KeyCode::Esc);
+        assert!(form.editing.is_none());
+    }
+}

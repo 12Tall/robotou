@@ -96,8 +96,8 @@ arguments, Ctrl+U clears, Esc closes. A click on a row runs it; a click outside 
 palette. The last 50 files and actions run from it are remembered (`palette.json` in the data
 folder) and come first.
 
-A setting found among everything (`keep running`, `language`, `icons`) opens `config.toml` in the
-Settings tab at that setting, or at its section's name when it is not set yet. `@` asks the file's
+A setting found among everything (`keep running`, `language`, `icons`) opens the settings form at
+its row. `@` asks the file's
 language server once, when you type it; without a server it says so.
 
 After `>` you can also type a whole command line, which runs as typed on Enter. Commands are named
@@ -226,14 +226,31 @@ and sessions, logs and other data in `$ROBOTOU_HOME/data`. The tests use this to
 real folders.
 
 `config.toml` holds LSP, Agent/provider and browser settings; `keymap.toml` holds key overrides.
-The **settings** workspace shows the resolved paths and configuration help. Opening the workspace
-alone does not read or create the files; choose a file explicitly. Keep API keys in environment
-variables, not in configuration or sessions.
+Keep API keys in environment variables, not in configuration or sessions.
+
+The **settings** tab is a form of every setting, grouped by section (appearance and language,
+keys, agent, files, terminal, updates, web, vault, language servers, remote hosts). Each row
+shows the value set in `config.toml`, or the default (marked `default`), and what the setting
+does. A change is saved to `config.toml` at once, after the same checks as a save of the file;
+comments and everything else in the file stay as they were. Settings take effect when robotou is
+restarted.
+
+| In the form | Key / mouse |
+| --- | --- |
+| Choose a setting | ↑↓, PgUp/PgDn, wheel; click a row |
+| Switch on/off, pick the next value | Space or Enter, ←/→ for the previous/next; click the value |
+| Type a number, text or command | Enter, type, Enter saves; Esc cancels |
+| Back to the default (removes it from the file) | Del |
+| Add a remote host | `Add a host…`, then `id destination root` |
+| Edit the file as text / `keymap.toml` / set up a provider | `c` / `k` / `p`, or the buttons at the end |
+
+Settings found in the palette (`keep running`, `language`) open the form at their row.
 
 | Action | Command / key |
 | --- | --- |
-| Edit/create `config.toml` | `settings`, or `c` on the overview/help page |
-| Edit/create `keymap.toml` | `settings keymap`, or `k` on the overview/help page |
+| The settings form | `settings` |
+| Edit/create `config.toml` as text | `settings config`, or `c` in the form |
+| Edit/create `keymap.toml` | `settings keymap`, or `k` in the form |
 | Validate and save | Ctrl+S / `settings save` |
 | Reload the on-disk version | `settings reload` |
 | Close the draft | `settings close` |
