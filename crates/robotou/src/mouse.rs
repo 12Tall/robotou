@@ -98,6 +98,7 @@ impl App {
             MouseEventKind::Down(MouseButton::Right) => self.mouse_right(ev),
             MouseEventKind::Up(MouseButton::Left) => {
                 self.drag = None;
+                self.moving = None;
                 // The pane that got the press gets the release: a terminal ends its selection
                 // there, and a program that asked for the mouse is told the button is up.
                 if let Some(id) = self.press_target.take() {
@@ -117,7 +118,9 @@ impl App {
         let hit = self.hitmap.hit(ev.column, ev.row).cloned();
         let leaving = match &hit {
             Some(Hit::Tab(index)) => *index != self.ws.active,
-            Some(Hit::Pane(id)) | Some(Hit::StackTab(id)) => *id != self.focused_id(),
+            Some(Hit::Pane(id)) | Some(Hit::StackTab(id)) | Some(Hit::Tool(id, _)) => {
+                *id != self.focused_id()
+            }
             Some(Hit::DockToggle(_)) => true,
             _ => false,
         };
@@ -129,6 +132,7 @@ impl App {
                 if self.ws.tabs.get(index).is_some_and(|tab| !tab.hidden) {
                     self.ws.active = index;
                     self.after_tab_change();
+                    self.moving = Some((Hit::Tab(index), None));
                 }
             }
             Some(Hit::DockToggle(name)) => {
@@ -147,7 +151,21 @@ impl App {
                 }
             }
             Some(Hit::Pane(id)) => self.click_pane(id, ev, double),
-            Some(Hit::StackTab(id)) => self.focus_pane(id),
+            Some(Hit::StackTab(id)) => {
+                self.focus_pane(id);
+                self.moving = Some((Hit::StackTab(id), None));
+            }
+            // A toolbar button runs its command with its pane focused.
+            Some(Hit::Tool(id, index)) => {
+                self.focus_pane(id);
+                let tool = self
+                    .panes
+                    .get(&id)
+                    .and_then(|p| p.toolbar().into_iter().nth(index));
+                if let Some(tool) = tool.filter(|t| t.enabled) {
+                    self.run_command(&tool.command, tool.args);
+                }
+            }
             None => {}
         }
     }
@@ -166,10 +184,42 @@ impl App {
 
     /// A drag moves the divider being dragged, or else goes to the pane that got the press.
     fn mouse_drag(&mut self, ev: MouseEvent) {
-        if let Some(drag) = self.drag.clone() {
+        if let Some((moving, swapped)) = self.moving.clone() {
+            self.move_tab_to(moving, swapped, ev);
+        } else if let Some(drag) = self.drag.clone() {
             self.drag_divider(&drag, ev.column, ev.row);
         } else if let Some(id) = self.press_target {
             self.forward(id, ev, false);
+        }
+    }
+
+    /// A tab dragged onto another tab of its row takes its place. After a swap the two must
+    /// not swap back while the pointer is still on the other one (tabs differ in width).
+    fn move_tab_to(&mut self, moving: Hit, swapped: Option<Hit>, ev: MouseEvent) {
+        let Some(under) = self.hitmap.hit(ev.column, ev.row).cloned() else {
+            return;
+        };
+        if under == moving {
+            // Back on its own tab: it may swap with the last one again.
+            self.moving = Some((moving, None));
+            return;
+        }
+        if Some(&under) == swapped.as_ref() {
+            return;
+        }
+        match (&moving, &under) {
+            (Hit::Tab(from), Hit::Tab(to)) => {
+                let (from, to) = (*from, *to);
+                if self.ws.move_tab(from, to) {
+                    self.moving = Some((Hit::Tab(to), Some(Hit::Tab(from))));
+                }
+            }
+            (Hit::StackTab(id), Hit::StackTab(to))
+                if self.ws.active_tab_mut().layout.move_in_stack(*id, *to) =>
+            {
+                self.moving = Some((moving.clone(), Some(under.clone())));
+            }
+            _ => {}
         }
     }
 

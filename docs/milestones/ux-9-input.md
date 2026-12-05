@@ -307,3 +307,10 @@ useful.
   fix, definition, usages show the preset's key); the editor's own keys (save, copy, cut) stay
   written out. Rename, delete and new file in the files tree are not hinted: the tree has no such
   commands yet.
+- UX-9.4a (first part): drag tracking for tabs: a top-row tab or a stack's tab dragged onto
+  another takes its place (`Workspace::move_tab`, `Layout::move_in_stack`; after a swap the two do
+  not swap back until the pointer leaves the other, as tabs differ in width). `Pane::toolbar()`
+  gives `Tool`s (label, command, arguments, tip, enabled) drawn at the right of the title row when
+  they fit; a click focuses the pane and runs the command, a dimmed one does nothing. Toolbars for
+  files, git, terminal, SQL console and db panel, web, debug and agent. Tooltips (the tips), hover
+  timing and a context menu for every pane follow.

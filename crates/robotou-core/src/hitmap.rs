@@ -44,6 +44,8 @@ pub enum Hit {
     Menu(usize),
     /// A tab of a stack of panes in the main area: the pane it shows.
     StackTab(PaneId),
+    /// A button of a pane's toolbar: the pane and the button's place.
+    Tool(PaneId, usize),
 }
 
 /// Rectangles in the order they were drawn. Later entries are on top of earlier ones.

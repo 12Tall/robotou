@@ -779,6 +779,15 @@ fn unique_path(dir: &Path, name: &str) -> PathBuf {
 }
 
 impl Pane for BrowserPane {
+    fn toolbar(&self) -> Vec<robotou_core::Tool> {
+        use robotou_core::Tool;
+        vec![
+            Tool::new("←", "browser.back", "Back"),
+            Tool::new("→", "browser.forward", "Forward"),
+            Tool::new("⟳", "browser.reload", "Reload"),
+        ]
+    }
+
     fn kind(&self) -> PaneKind {
         PaneKind::Browser
     }

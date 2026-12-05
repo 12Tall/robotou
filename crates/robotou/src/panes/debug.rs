@@ -147,6 +147,18 @@ impl DebugPane {
 }
 
 impl Pane for DebugPane {
+    fn toolbar(&self) -> Vec<robotou_core::Tool> {
+        use robotou_core::Tool;
+        let (active, paused) = (self.view.active, self.view.paused);
+        vec![
+            Tool::new("▶", "debug.continue", "Continue").enabled(paused),
+            Tool::new("↷", "debug.step_over", "Step over").enabled(paused),
+            Tool::new("↓", "debug.step_in", "Step into").enabled(paused),
+            Tool::new("↑", "debug.step_out", "Step out").enabled(paused),
+            Tool::new("■", "debug.stop", "Stop debugging").enabled(active),
+        ]
+    }
+
     fn kind(&self) -> PaneKind {
         PaneKind::Debug
     }

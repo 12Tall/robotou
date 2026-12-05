@@ -236,6 +236,9 @@ pub struct App {
     pub palette_targets: (Rect, Vec<(Rect, usize)>),
     /// A divider is being dragged.
     pub drag: Option<Drag>,
+    /// A tab being dragged (a top-row tab or a stack's tab), and the tab it last changed
+    /// places with: the pointer has to leave that one before they swap again.
+    pub moving: Option<(robotou_core::hitmap::Hit, Option<robotou_core::hitmap::Hit>)>,
     /// The pane that received the last left press, which keeps getting its drags.
     pub press_target: Option<PaneId>,
     /// Cell and time of the last left press, for double clicks.
@@ -339,6 +342,7 @@ impl App {
             hint_targets: Vec::new(),
             palette_targets: (Rect::default(), Vec::new()),
             drag: None,
+            moving: None,
             press_target: None,
             last_click: None,
             lsp: LspManager::new(LspConfig::none(), PathBuf::from(".")),

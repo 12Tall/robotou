@@ -567,6 +567,15 @@ fn slash(path: &Path) -> String {
 }
 
 impl Pane for GitPane {
+    fn toolbar(&self) -> Vec<robotou_core::Tool> {
+        use robotou_core::Tool;
+        vec![
+            Tool::new("⟳", "git.refresh", "Refresh"),
+            Tool::new("✓", "git.commit_prompt", "Commit the staged changes"),
+            Tool::new("⇡", "git.push", "Push"),
+        ]
+    }
+
     fn kind(&self) -> PaneKind {
         PaneKind::Git
     }

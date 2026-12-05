@@ -40,7 +40,7 @@ pub use lsp::{
 };
 pub use pane::{
     Ctx, Handled, MenuItem, PageLoad, PageSnapshot, Pane, PaneEvent, PaneId, PaneKind, Request,
-    SqlSnapshot,
+    SqlSnapshot, Tool,
 };
 pub use session::{PaneRecord, SessionError, SessionFile};
 pub use workspace::{DockSizes, DockVisibility, Tab, Workspace, WorkspaceTarget};

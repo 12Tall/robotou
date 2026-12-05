@@ -80,8 +80,8 @@ pub fn render(frame: &mut Frame, app: &mut App) {
                 (id, &tabs),
                 id == focused,
             );
-            for (rect, tab) in tab_hits {
-                hits.push(rect, Hit::StackTab(tab));
+            for (rect, hit) in tab_hits {
+                hits.push(rect, hit);
             }
         }
     }
@@ -159,7 +159,8 @@ pub fn chrome(rect: Rect, body: Rect) -> Chrome {
 }
 
 /// Draws a pane with its header: its title, or for a pane of a stack (`stack`: the pane shown
-/// and every pane's title, in tab order) one tab per pane. Returns where each tab is.
+/// and every pane's title, in tab order) one tab per pane, and its toolbar at the right when
+/// there is room. Returns where each tab and button is.
 fn draw_pane(
     frame: &mut Frame,
     rect: Rect,
@@ -167,8 +168,9 @@ fn draw_pane(
     pane: &mut dyn Pane,
     stack: (PaneId, &[(PaneId, String)]),
     focused: bool,
-) -> Vec<(Rect, PaneId)> {
+) -> Vec<(Rect, Hit)> {
     let parts = chrome(rect, body);
+    let tools = pane.toolbar();
     let title = pane.title();
     let label = format!(" {title} ");
     let mut tab_hits = Vec::new();
@@ -206,7 +208,7 @@ fn draw_pane(
                     break;
                 }
                 let x = parts.header.x + used;
-                tab_hits.push((Rect::new(x, parts.header.y, width, 1), *id));
+                tab_hits.push((Rect::new(x, parts.header.y, width, 1), Hit::StackTab(*id)));
                 let style = if *id == shown { title_style } else { other };
                 spans.push(Span::styled(text, style));
                 used += width;
@@ -222,7 +224,31 @@ fn draw_pane(
                 "┐"
             }
         });
+        // The toolbar, right-aligned, when it fits with a piece of rule before it.
+        let labels: Vec<String> = tools.iter().map(|t| format!(" {} ", t.label)).collect();
+        let width: usize = labels
+            .iter()
+            .map(|l| unicode_width::UnicodeWidthStr::width(l.as_str()))
+            .sum();
+        let room = !tools.is_empty() && width + 2 <= rule;
+        if room {
+            rule -= width;
+        }
         spans.push(Span::styled("─".repeat(rule), line_style));
+        if room {
+            let mut x = parts.header.x + used + rule as u16;
+            for (i, (tool, label)) in tools.iter().zip(labels).enumerate() {
+                let w = unicode_width::UnicodeWidthStr::width(label.as_str()) as u16;
+                tab_hits.push((Rect::new(x, parts.header.y, w, 1), Hit::Tool(stack.0, i)));
+                x += w;
+                let style = if tool.enabled {
+                    Style::default().fg(Color::White)
+                } else {
+                    Style::default().fg(Color::DarkGray)
+                };
+                spans.push(Span::styled(label, style));
+            }
+        }
         if let Some(corner) = corner {
             spans.push(Span::styled(corner, line_style));
         }

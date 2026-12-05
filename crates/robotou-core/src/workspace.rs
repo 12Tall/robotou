@@ -314,6 +314,27 @@ impl Workspace {
             .map(|p| p + 1)
     }
 
+    /// Moves the tab at `from` to the place `to` (a tab dragged onto another); the same tab stays
+    /// active. Returns false when either is out of range.
+    pub fn move_tab(&mut self, from: usize, to: usize) -> bool {
+        if from >= self.tabs.len() || to >= self.tabs.len() {
+            return false;
+        }
+        let active = self.active;
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+        self.active = if active == from {
+            to
+        } else if from < active && to >= active {
+            active - 1
+        } else if from > active && to <= active {
+            active + 1
+        } else {
+            active
+        };
+        true
+    }
+
     /// Activates the next visible tab, wrapping around. Returns true if the active tab changed.
     pub fn next_tab(&mut self) -> bool {
         let vis = self.visible_indices();
@@ -477,6 +498,25 @@ mod tests {
         );
         assert_eq!(ws.tabs[0].focus, code);
         assert!(!ws.fold_tab_into("sql", "code"), "no SQL tab left");
+    }
+
+    #[test]
+    fn a_tab_moves_to_another_place_and_the_same_tab_stays_active() {
+        let mut ws = Workspace::default_tabs();
+        ws.active = 1; // web
+        assert!(ws.move_tab(1, 3));
+        let names: Vec<&str> = ws.tabs.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["code", "otp", "settings", "web"]);
+        assert_eq!(ws.active_tab().name, "web");
+        ws.active = 0;
+        assert!(ws.move_tab(3, 0));
+        assert_eq!(ws.tabs[0].name, "web");
+        assert_eq!(
+            ws.active_tab().name,
+            "code",
+            "the active tab moved right by one"
+        );
+        assert!(!ws.move_tab(0, 9));
     }
 
     #[test]

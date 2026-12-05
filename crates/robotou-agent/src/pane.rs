@@ -901,6 +901,15 @@ impl Default for AgentPane {
 }
 
 impl Pane for AgentPane {
+    fn toolbar(&self) -> Vec<robotou_core::Tool> {
+        use robotou_core::Tool;
+        let streaming = self.active_chat().is_streaming();
+        vec![
+            Tool::new("+", "agent.new_chat", "New chat").enabled(!streaming),
+            Tool::new("■", "agent.cancel", "Stop the reply").enabled(streaming),
+        ]
+    }
+
     fn kind(&self) -> PaneKind {
         PaneKind::Agent
     }

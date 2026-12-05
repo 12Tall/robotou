@@ -2439,3 +2439,67 @@ fn panels_and_stacked_tabs_screen() {
     insta::assert_snapshot!("panels_and_stacked_tabs_100", screen_at(&mut app, 100));
     insta::assert_snapshot!("panels_and_stacked_tabs_200", screen_at(&mut app, 200));
 }
+
+fn drag_to(app: &mut App, from: Rect, to: Rect) {
+    press_at(app, from.x + 1, from.y, Instant::now());
+    app.handle_mouse_at(
+        mouse(MouseEventKind::Drag(MouseButton::Left), to.x + 1, to.y),
+        Instant::now(),
+    );
+    app.handle_mouse_at(
+        mouse(MouseEventKind::Up(MouseButton::Left), to.x + 1, to.y),
+        Instant::now(),
+    );
+    draw(app);
+}
+
+#[test]
+fn tabs_are_dragged_to_other_places() {
+    let mut app = App::new_default();
+    draw(&mut app);
+    // A top-row tab onto another.
+    let (web, settings) = (rect_of(&app, &Hit::Tab(1)), rect_of(&app, &Hit::Tab(3)));
+    drag_to(&mut app, web, settings);
+    let names: Vec<&str> = app.ws.tabs.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, ["code", "otp", "settings", "web"]);
+    assert_eq!(active_name(&app), "web");
+
+    // A stack's tab onto another: the console goes before the editor.
+    app.execute("tab.goto", vec!["code".into()]).unwrap();
+    let editor = app.focused_id();
+    app.execute("sql.focus", Vec::new()).unwrap();
+    let console = app.focused_id();
+    draw(&mut app);
+    let (from, to) = (
+        rect_of(&app, &Hit::StackTab(console)),
+        rect_of(&app, &Hit::StackTab(editor)),
+    );
+    drag_to(&mut app, from, to);
+    assert_eq!(
+        app.ws.active_tab().layout.stack_of(editor),
+        [console, editor]
+    );
+    assert_eq!(app.focused_id(), console);
+}
+
+#[test]
+fn a_toolbar_button_runs_its_command_in_its_pane() {
+    let mut app = App::new_default();
+    let files = app.docks.files;
+    assert_eq!(app.panes[&files].save_state()["show_hidden"], false);
+    draw(&mut app);
+    // `.*` in the files panel's title row shows hidden files.
+    let button = rect_of(&app, &Hit::Tool(files, 1));
+    click(&mut app, button.x + 1, button.y);
+    assert_eq!(app.focus, Focus::Dock(DockKind::Files));
+    assert_eq!(app.panes[&files].save_state()["show_hidden"], true);
+    // A console's stop button does nothing while nothing runs.
+    app.execute("sql.focus", Vec::new()).unwrap();
+    let console = app.focused_id();
+    let tools = app.panes[&console].toolbar();
+    assert_eq!(tools.len(), 3);
+    assert!(
+        tools.iter().all(|t| !t.enabled),
+        "no database, nothing running"
+    );
+}
