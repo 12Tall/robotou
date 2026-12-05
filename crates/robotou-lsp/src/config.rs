@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
+use robotou_core::t;
 
 /// How one language server is started.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,17 +66,17 @@ impl LspConfig {
     pub fn from_toml(text: &str) -> Result<LspConfig> {
         let mut config = LspConfig::defaults();
         let document: toml::Table =
-            toml::from_str(text).context("config.toml is not valid TOML")?;
+            toml::from_str(text).with_context(|| t!("config.toml is not valid TOML"))?;
         let Some(lsp) = document.get("lsp") else {
             return Ok(config);
         };
         let lsp = lsp
             .as_table()
-            .ok_or_else(|| anyhow!("[lsp] must be a table"))?;
+            .ok_or_else(|| anyhow!("{}", t!("[lsp] must be a table")))?;
         for (language, value) in lsp {
             let table = value
                 .as_table()
-                .ok_or_else(|| anyhow!("[lsp.{language}] must be a table"))?;
+                .ok_or_else(|| anyhow!("{}", t!("[lsp.{language}] must be a table", language)))?;
             let entry = config
                 .servers
                 .entry(language.clone())
@@ -84,25 +85,34 @@ impl LspConfig {
                     enabled: true,
                 });
             if let Some(command) = table.get("command") {
-                let items = command
-                    .as_array()
-                    .ok_or_else(|| anyhow!("[lsp.{language}] command must be a list"))?;
+                let items = command.as_array().ok_or_else(|| {
+                    anyhow!(
+                        "{}",
+                        t!("[lsp.{language}] command must be a list", language)
+                    )
+                })?;
                 let mut argv = Vec::new();
                 for item in items {
-                    let word = item
-                        .as_str()
-                        .ok_or_else(|| anyhow!("[lsp.{language}] command must hold strings"))?;
+                    let word = item.as_str().ok_or_else(|| {
+                        anyhow!(
+                            "{}",
+                            t!("[lsp.{language}] command must hold strings", language)
+                        )
+                    })?;
                     argv.push(word.to_string());
                 }
                 if argv.is_empty() {
-                    bail!("[lsp.{language}] command is empty");
+                    bail!("{}", t!("[lsp.{language}] command is empty", language));
                 }
                 entry.command = argv;
             }
             if let Some(enabled) = table.get("enabled") {
-                entry.enabled = enabled
-                    .as_bool()
-                    .ok_or_else(|| anyhow!("[lsp.{language}] enabled must be true or false"))?;
+                entry.enabled = enabled.as_bool().ok_or_else(|| {
+                    anyhow!(
+                        "{}",
+                        t!("[lsp.{language}] enabled must be true or false", language)
+                    )
+                })?;
             }
         }
         Ok(config)

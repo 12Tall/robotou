@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use ignore::Match;
+use robotou_core::t;
 use robotou_core::workspace_fs::{DirEntry, FileSystemBackend, RelPath};
 
 use crate::sftp::{status, Entry, Sftp, SftpError};
@@ -127,7 +128,10 @@ impl RemoteBackend {
         open: impl Fn() -> Result<Sftp, SftpError> + Send + Sync + 'static,
     ) -> Result<RemoteBackend, String> {
         if !root.starts_with('/') || root.contains(['\0', '\n']) {
-            return Err(format!("remote root must be an absolute path: {root:?}"));
+            return Err(t!(
+                "remote root must be an absolute path: {root}",
+                root = format!("{root:?}")
+            ));
         }
         Ok(RemoteBackend {
             root: root.to_string(),
@@ -288,7 +292,7 @@ impl FileSystemBackend for RemoteBackend {
             Ok(_) => Ok(()),
             Err(StoreError::Conflict(_)) => Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
-                format!("{} already exists on the host", path.as_str()),
+                t!("{path} already exists on the host", path = path.as_str()),
             )),
             Err(StoreError::Failed(err)) => Err(err),
         }
@@ -303,7 +307,7 @@ impl RemoteFiles for RemoteBackend {
             if !attrs.is_file() {
                 return Err(SftpError::Status {
                     code: status::FAILURE,
-                    message: format!("not a regular file: {}", path.as_str()),
+                    message: t!("not a regular file: {path}", path = path.as_str()),
                 });
             }
             let data = client.read_file(&remote, limit)?;
@@ -346,12 +350,12 @@ fn store_with(
     };
     if let Some(attrs) = &current {
         if attrs.is_symlink() {
-            return Err(failure(
-                "it is a symbolic link on the host; saving through links is not supported yet",
-            ));
+            return Err(failure(&t!(
+                "it is a symbolic link on the host; saving through links is not supported yet"
+            )));
         }
         if !attrs.is_file() {
-            return Err(failure("it is not a regular file on the host"));
+            return Err(failure(&t!("it is not a regular file on the host")));
         }
     }
     if let Some(why) = conflict(client, remote, current.as_ref(), base)? {
@@ -385,7 +389,7 @@ fn store_with(
     let moved = |a: &Option<crate::sftp::Attrs>| a.as_ref().map(|a| (a.size, a.mtime));
     if moved(&again) != moved(&current) {
         let _ = client.remove(&temp);
-        return Ok(Err("it changed on the host while saving".into()));
+        return Ok(Err(t!("it changed on the host while saving")));
     }
     if let Err(err) = client.rename(&temp, remote) {
         let _ = client.remove(&temp);
@@ -404,21 +408,21 @@ fn conflict(
 ) -> Result<Option<String>, SftpError> {
     let expected = match (base, current) {
         (Base::Any, _) | (Base::New, None) => return Ok(None),
-        (Base::New, Some(_)) => return Ok(Some("a file of that name was made on the host".into())),
-        (Base::Version(_), None) => return Ok(Some("it was deleted on the host".into())),
+        (Base::New, Some(_)) => return Ok(Some(t!("a file of that name was made on the host"))),
+        (Base::Version(_), None) => return Ok(Some(t!("it was deleted on the host"))),
         (Base::Version(v), Some(_)) => v,
     };
     let attrs = current.expect("matched Some above");
     if attrs.size != Some(expected.size)
         || (expected.mtime.is_some() && attrs.mtime != expected.mtime)
     {
-        return Ok(Some("it changed on the host since it was opened".into()));
+        return Ok(Some(t!("it changed on the host since it was opened")));
     }
     // Same size and time: compare the contents too, since a change within the same second keeps
     // the time.
     let now = client.read_file(remote, expected.size)?;
     if fnv1a(&now) != expected.hash {
-        return Ok(Some("it changed on the host since it was opened".into()));
+        return Ok(Some(t!("it changed on the host since it was opened")));
     }
     Ok(None)
 }

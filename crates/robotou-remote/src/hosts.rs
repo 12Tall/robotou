@@ -16,6 +16,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 
+use robotou_core::t;
 use serde::Deserialize;
 
 use crate::ssh::check_destination;
@@ -72,30 +73,34 @@ pub fn profiles_from_toml(text: &str) -> Result<Vec<HostProfile>, String> {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
         if !id_ok {
-            return Err(format!(
-                "remote host id {:?}: use letters, digits, -, _ or .",
-                host.id
+            return Err(t!(
+                "remote host id {id}: use letters, digits, -, _ or .",
+                id = format!("{:?}", host.id)
             ));
         }
         if !seen.insert(host.id.as_str()) {
-            return Err(format!("remote host id {:?} is used twice", host.id));
+            return Err(t!(
+                "remote host id {id} is used twice",
+                id = format!("{:?}", host.id)
+            ));
         }
         check_destination(&host.destination)
-            .map_err(|e| format!("remote host {}: {e}", host.id))?;
+            .map_err(|e| t!("remote host {id}: {e}", id = host.id, e))?;
         if !host.root.starts_with('/') || host.root.contains('\0') || host.root.contains('\n') {
-            return Err(format!(
-                "remote host {}: root must be an absolute path on the host, like /home/me/project",
-                host.id
+            return Err(t!(
+                "remote host {id}: root must be an absolute path on the host, like /home/me/project",
+                id = host.id
             ));
         }
         let mut ports = HashSet::new();
         for forward in &host.forwards {
             let rule = crate::forward::ForwardRule::parse(forward)
-                .map_err(|e| format!("remote host {}: forwards: {e}", host.id))?;
+                .map_err(|e| t!("remote host {id}: forwards: {e}", id = host.id, e))?;
             if !ports.insert(rule.local) {
-                return Err(format!(
-                    "remote host {}: forwards: local port {} is used twice",
-                    host.id, rule.local
+                return Err(t!(
+                    "remote host {id}: forwards: local port {port} is used twice",
+                    id = host.id,
+                    port = rule.local
                 ));
             }
         }

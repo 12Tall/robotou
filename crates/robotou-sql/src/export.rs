@@ -8,6 +8,7 @@
 use std::fmt::Write as _;
 
 use anyhow::{bail, Result};
+use robotou_core::t;
 
 use crate::{Cell, QueryResult};
 
@@ -121,15 +122,25 @@ pub struct Export {
 impl Export {
     /// A short account for the status line: `12 rows as CSV`, plus what is missing.
     pub fn summary(&self, format: Format) -> String {
-        let mut out = format!("{} rows as {}", self.rows, format.label());
+        let mut out = t!(
+            "{n} rows as {format}",
+            n = self.rows,
+            format = format.label()
+        );
         if self.more_rows {
-            out.push_str("; the query had more rows, which are not included");
+            out.push_str(&format!(
+                "; {}",
+                t!("the query had more rows, which are not included")
+            ));
         }
         if self.inexact_cells > 0 {
             let _ = write!(
                 out,
-                "; {} cut text or blob cells written as placeholders",
-                self.inexact_cells
+                "; {}",
+                t!(
+                    "{n} cut text or blob cells written as placeholders",
+                    n = self.inexact_cells
+                )
             );
         }
         out
@@ -152,7 +163,7 @@ fn inexact(cell: &Cell) -> bool {
 /// exactly.
 pub fn export(result: &QueryResult, format: Format, table: &str) -> Result<Export> {
     if result.columns.is_empty() {
-        bail!("the last statement returned no rows to copy");
+        bail!("{}", t!("the last statement returned no rows to copy"));
     }
     let inexact_cells = result.rows.iter().flatten().filter(|c| inexact(c)).count();
     if format == Format::Inserts && inexact_cells > 0 {

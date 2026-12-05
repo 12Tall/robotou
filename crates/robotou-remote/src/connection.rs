@@ -10,6 +10,8 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use robotou_core::t;
+
 use crate::probe::{self, Capabilities};
 use crate::ssh::{check_destination, SshError, Transport};
 
@@ -36,11 +38,13 @@ impl ConnectionState {
     pub fn label(&self) -> String {
         match self {
             ConnectionState::Disconnected => "disconnected".into(),
-            ConnectionState::Connecting => "connecting…".into(),
-            ConnectionState::Connected(caps) => format!("connected · {}", caps.summary()),
-            ConnectionState::AuthRequired(err) => format!("action needed: {err}"),
-            ConnectionState::Unreachable(err) => format!("unreachable: {err}"),
-            ConnectionState::Failed(err) => format!("failed: {err}"),
+            ConnectionState::Connecting => t!("connecting…"),
+            ConnectionState::Connected(caps) => {
+                t!("connected · {summary}", summary = caps.summary())
+            }
+            ConnectionState::AuthRequired(err) => t!("action needed: {err}", err),
+            ConnectionState::Unreachable(err) => t!("unreachable: {err}", err),
+            ConnectionState::Failed(err) => t!("failed: {err}", err),
         }
     }
 }

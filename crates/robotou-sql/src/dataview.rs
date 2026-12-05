@@ -3,6 +3,8 @@
 //! worker ([`crate::Worker::execute_read_only`]), so a filter can never write, and keeps the
 //! state. It asks for one row more than a page, so it knows whether there is a next page.
 
+use robotou_core::t;
+
 /// Rows per page.
 pub const PAGE_SIZE: usize = 200;
 
@@ -113,27 +115,27 @@ impl DataView {
     /// `users: rows 201–400 · filter: x > 1 · sort: name desc`, for `rows` rows shown.
     pub fn describe(&self, rows: usize) -> String {
         let mut out = if rows == 0 {
-            format!("{}: no rows", self.table)
+            t!("{table}: no rows", table = self.table)
         } else {
-            format!(
-                "{}: rows {}–{}{}",
-                self.table,
-                self.offset + 1,
-                self.offset + rows,
-                if self.more { "+" } else { "" }
+            t!(
+                "{table}: rows {first}–{last}{more}",
+                table = self.table,
+                first = self.offset + 1,
+                last = self.offset + rows,
+                more = if self.more { "+" } else { "" }
             )
         };
         if !self.filter.is_empty() {
-            out.push_str(&format!(
-                " · filter: {}",
-                self.filter.split_whitespace().collect::<Vec<_>>().join(" ")
-            ));
+            let filter = self.filter.split_whitespace().collect::<Vec<_>>().join(" ");
+            out.push_str(&format!(" · {}", t!("filter: {filter}", filter)));
         }
         if let Some((column, ascending)) = &self.sort {
-            out.push_str(&format!(
-                " · sort: {column} {}",
-                if *ascending { "asc" } else { "desc" }
-            ));
+            let sort = if *ascending {
+                t!("sort: {column} asc", column)
+            } else {
+                t!("sort: {column} desc", column)
+            };
+            out.push_str(&format!(" · {sort}"));
         }
         out
     }

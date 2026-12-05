@@ -6,6 +6,7 @@ use std::sync::mpsc::Receiver;
 use std::time::Instant;
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use robotou_core::t;
 use url::Url;
 
 use crate::fetch::{decode, Response};
@@ -78,10 +79,10 @@ pub fn layout_raw(raw: &Raw, width: u16) -> Doc {
         Body::Html(text) => layout(text, &raw.url, width),
         Body::Text(text) => layout_text(text, width),
         Body::Binary(bytes) => layout_text(
-            &format!(
-                "binary content ({}, {} KB) — press s to save",
-                raw.mime,
-                (bytes.len() + 512) / 1024
+            &t!(
+                "binary content ({mime}, {kb} KB) — press s to save",
+                mime = raw.mime,
+                kb = (bytes.len() + 512) / 1024
             ),
             width,
         ),

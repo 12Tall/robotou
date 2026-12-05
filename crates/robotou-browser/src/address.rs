@@ -3,6 +3,7 @@
 
 use std::net::IpAddr;
 
+use robotou_core::t;
 use url::Url;
 
 /// The default search engine: DuckDuckGo's HTML endpoint, which needs no key.
@@ -25,7 +26,7 @@ pub enum Target {
 pub fn classify(input: &str, search_template: &str) -> Result<Target, String> {
     let text = input.trim();
     if text.is_empty() {
-        return Err("nothing to open".into());
+        return Err(t!("nothing to open"));
     }
     if text
         .get(..6)
@@ -36,7 +37,7 @@ pub fn classify(input: &str, search_template: &str) -> Result<Target, String> {
     if has_scheme(text) {
         return Url::parse(text)
             .map(Target::Url)
-            .map_err(|e| format!("not a valid URL: {e}"));
+            .map_err(|e| t!("not a valid URL: {e}", e));
     }
     if looks_like_host(text) {
         let scheme = if is_local(host_of(text)) {
@@ -46,7 +47,7 @@ pub fn classify(input: &str, search_template: &str) -> Result<Target, String> {
         };
         return Url::parse(&format!("{scheme}://{text}"))
             .map(Target::Url)
-            .map_err(|e| format!("not a valid address: {e}"));
+            .map_err(|e| t!("not a valid address: {e}", e));
     }
     search_url(search_template, text).map(Target::Url)
 }
@@ -60,9 +61,9 @@ pub fn search_url(template: &str, query: &str) -> Result<Url, String> {
     } else {
         format!("{template}{encoded}")
     };
-    let url = Url::parse(&text).map_err(|e| format!("bad search_url: {e}"))?;
+    let url = Url::parse(&text).map_err(|e| t!("bad search_url: {e}", e))?;
     if !matches!(url.scheme(), "http" | "https") {
-        return Err("search_url must use http or https".into());
+        return Err(t!("search_url must use http or https"));
     }
     Ok(url)
 }

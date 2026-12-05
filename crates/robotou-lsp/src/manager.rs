@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::Duration;
 
+use robotou_core::t;
 use robotou_core::{DocSync, LspCall, LspCallKind, LspRange, LspReply};
 use serde_json::{json, Value};
 
@@ -414,7 +415,7 @@ impl LspManager {
                 {
                     ServerState::Starting
                 } else {
-                    ServerState::Failed("could not send initialize".into())
+                    ServerState::Failed(t!("could not send initialize"))
                 };
                 self.client_keys.insert(id, key.clone());
                 self.servers.insert(
@@ -435,9 +436,9 @@ impl LspManager {
                 self.unavailable.insert(key.clone());
                 let name = argv[0].clone();
                 let message = if err.kind() == io::ErrorKind::NotFound {
-                    format!("{name} not found")
+                    t!("{name} not found", name)
                 } else {
-                    format!("{name} failed to start: {err}")
+                    t!("{name} failed to start: {err}", name, err)
                 };
                 self.out.push(LspReply::Status { message });
                 false
@@ -500,7 +501,7 @@ impl LspManager {
         let value = match result {
             Ok(value) => value,
             Err(err) => {
-                let message = format!("initialize failed: {}", err.message);
+                let message = t!("initialize failed: {message}", message = err.message);
                 server.state = ServerState::Failed(message.clone());
                 server.last_error = Some(message.clone());
                 server.client = None;
@@ -666,7 +667,11 @@ impl LspManager {
         server.client = None;
         server.queued.clear();
         self.out.push(LspReply::Status {
-            message: format!("{} server stopped: {reason}", key.0),
+            message: t!(
+                "{language} server stopped: {reason}",
+                language = key.0,
+                reason
+            ),
         });
     }
 
@@ -739,14 +744,14 @@ impl Drop for LspManager {
 fn unsupported_message(kind: &LspCallKind) -> String {
     match kind {
         LspCallKind::Format { .. } => {
-            "no formatter: the language server cannot format this file".into()
+            t!("no formatter: the language server cannot format this file")
         }
-        LspCallKind::Rename { .. } => "the language server cannot rename here".into(),
-        LspCallKind::CodeActions { .. } => "the language server has no code actions here".into(),
+        LspCallKind::Rename { .. } => t!("the language server cannot rename here"),
+        LspCallKind::CodeActions { .. } => t!("the language server has no code actions here"),
         LspCallKind::SignatureHelp { .. } => {
-            "the language server has no signature help here".into()
+            t!("the language server has no signature help here")
         }
-        _ => "the language server does not support this request".into(),
+        _ => t!("the language server does not support this request"),
     }
 }
 

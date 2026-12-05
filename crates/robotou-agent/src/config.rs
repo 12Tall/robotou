@@ -1,4 +1,5 @@
 //! Pure configuration validation: no environment credentials, clients or network requests.
+use robotou_core::t;
 use serde::Deserialize;
 
 use crate::{
@@ -13,7 +14,10 @@ pub fn validate_effort(level: &str) -> Result<(), String> {
     if EFFORTS.contains(&level) {
         Ok(())
     } else {
-        Err(format!("effort must be one of {}", EFFORTS.join(", ")))
+        Err(t!(
+            "effort must be one of {efforts}",
+            efforts = EFFORTS.join(", ")
+        ))
     }
 }
 
@@ -46,17 +50,19 @@ impl AgentSettings {
             agent: AgentSettings,
         }
         let settings: File = toml::from_str(text).map_err(|e| format!("[agent]: {e}"))?;
-        let providers = configured(text).map_err(|e| format!("providers: {e}"))?;
+        let providers = configured(text).map_err(|e| t!("providers: {e}", e))?;
         let agent = settings.agent;
         if !providers.iter().any(|p| p.name == agent.provider) {
-            return Err(format!(
-                "[agent] provider '{}' is not configured",
-                agent.provider
+            return Err(t!(
+                "[agent] provider '{name}' is not configured",
+                name = agent.provider
             ));
         }
         validate_effort(&agent.effort)?;
         if !(1..=100).contains(&agent.max_tool_rounds) {
-            return Err("[agent] max_tool_rounds must be a whole number from 1 to 100".into());
+            return Err(t!(
+                "[agent] max_tool_rounds must be a whole number from 1 to 100"
+            ));
         }
         Ok((agent, providers))
     }

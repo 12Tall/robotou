@@ -5,6 +5,8 @@
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
+use robotou_core::t;
+
 use crate::quote::sh_quote;
 use crate::ssh::{SshError, Transport};
 
@@ -36,9 +38,13 @@ impl Capabilities {
         let mut parts = vec![format!("{} {}", self.os, self.arch)];
         parts.push(match &self.tmux {
             Some(version) => version.clone(),
-            None => "no tmux".into(),
+            None => t!("no tmux"),
         });
-        parts.push(if self.git.is_some() { "git" } else { "no git" }.into());
+        parts.push(if self.git.is_some() {
+            "git".into()
+        } else {
+            t!("no git")
+        });
         if self.sftp_server.is_some() {
             parts.push("sftp".into());
         }
@@ -78,13 +84,13 @@ pub fn parse(stdout: &str) -> Result<Capabilities, String> {
     let begin = stdout
         .lines()
         .position(|l| l.trim_end() == BEGIN)
-        .ok_or("the host did not run the probe (no start marker)")?;
+        .ok_or_else(|| t!("the host did not run the probe (no start marker)"))?;
     let mut caps = Capabilities::default();
     for line in stdout.lines().skip(begin + 1) {
         let line = line.trim_end_matches('\r');
         if line == END {
             if caps.os.is_empty() {
-                return Err("the probe did not report the operating system".into());
+                return Err(t!("the probe did not report the operating system"));
             }
             return Ok(caps);
         }
@@ -104,7 +110,7 @@ pub fn parse(stdout: &str) -> Result<Capabilities, String> {
             _ => {}
         }
     }
-    Err("the probe's report was cut off (no end marker)".into())
+    Err(t!("the probe's report was cut off (no end marker)"))
 }
 
 /// Runs the probe on `destination`.
@@ -116,11 +122,10 @@ pub fn run(
 ) -> Result<Capabilities, SshError> {
     let out = transport.run(destination, &command(), timeout, cancel)?;
     if out.status != Some(0) {
-        return Err(SshError::Failed(format!(
-            "the probe exited with {}: {}",
-            out.status
-                .map_or_else(|| "a signal".to_string(), |c| c.to_string()),
-            out.stderr.trim()
+        return Err(SshError::Failed(t!(
+            "the probe exited with {status}: {stderr}",
+            status = out.status.map_or_else(|| t!("a signal"), |c| c.to_string()),
+            stderr = out.stderr.trim()
         )));
     }
     parse(&String::from_utf8_lossy(&out.stdout)).map_err(SshError::Failed)

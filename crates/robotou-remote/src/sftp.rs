@@ -12,6 +12,7 @@ use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::thread;
 
+use robotou_core::t;
 use thiserror::Error;
 
 use crate::ssh::{classify, SshError};
@@ -79,16 +80,16 @@ pub enum SftpError {
     #[error(transparent)]
     Ssh(#[from] SshError),
     /// The server refused the request.
-    #[error("{message} (sftp status {code})")]
+    #[error("{}", t!("{message} (sftp status {code})", message = .message, code = .code))]
     Status { code: u32, message: String },
     /// The server sent something this client cannot read.
     #[error("sftp protocol error: {0}")]
     Protocol(String),
     /// The channel to the server broke.
-    #[error("sftp channel closed: {0}")]
+    #[error("{}", t!("sftp channel closed: {why}", why = .0))]
     Io(String),
     /// A file is larger than the caller allowed.
-    #[error("file is larger than {0} bytes")]
+    #[error("{}", t!("file is larger than {limit} bytes", limit = .0))]
     TooLarge(u64),
 }
 
@@ -573,7 +574,7 @@ fn refusal(reply: u8, body: &[u8], wanted: &str) -> SftpError {
             return SftpError::Status {
                 code,
                 message: if message.is_empty() {
-                    default_message(code).into()
+                    default_message(code)
                 } else {
                     message
                 },
@@ -587,13 +588,13 @@ fn unexpected(reply: u8, wanted: &str) -> SftpError {
     SftpError::Protocol(format!("reply type {reply}, expected {wanted}"))
 }
 
-fn default_message(code: u32) -> &'static str {
+fn default_message(code: u32) -> String {
     match code {
-        status::EOF => "end of file",
-        status::NO_SUCH_FILE => "no such file",
-        status::PERMISSION_DENIED => "permission denied",
-        status::OP_UNSUPPORTED => "operation not supported",
-        _ => "failure",
+        status::EOF => t!("end of file"),
+        status::NO_SUCH_FILE => t!("no such file"),
+        status::PERMISSION_DENIED => t!("permission denied"),
+        status::OP_UNSUPPORTED => t!("operation not supported"),
+        _ => t!("failure"),
     }
 }
 

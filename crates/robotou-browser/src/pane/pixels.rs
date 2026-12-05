@@ -21,6 +21,7 @@ use ratatui_image::protocol::halfblocks::Halfblocks;
 use ratatui_image::protocol::kitty::Kitty;
 use ratatui_image::protocol::Protocol;
 use ratatui_image::{Image, Resize};
+use robotou_core::t;
 
 use super::octants::Octants;
 use crate::chromium::{Frame, Page};
@@ -298,9 +299,9 @@ impl PixelView {
         };
         // Streams again for the same area at the new zoom.
         self.area = Rect::default();
-        format!(
-            "zoom {}% (Alt+= in, Alt+- out, Alt+0 100%)",
-            self.zoom_percent()
+        t!(
+            "zoom {percent}% (Alt+= in, Alt+- out, Alt+0 100%)",
+            percent = self.zoom_percent()
         )
     }
 
@@ -360,7 +361,12 @@ impl PixelView {
             Some(Made::Cells(cells)) => cells.render(area, buf),
             None => {
                 let style = Style::default().fg(Color::DarkGray);
-                buf.set_string(area.x + 1, area.y, "loading the page in Chromium…", style);
+                buf.set_string(
+                    area.x + 1,
+                    area.y,
+                    t!("loading the page in Chromium…"),
+                    style,
+                );
             }
         }
     }

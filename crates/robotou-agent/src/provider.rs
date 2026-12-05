@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use robotou_core::t;
 use serde::Deserialize;
 
 use crate::claude::ClaudeProvider;
@@ -56,11 +57,11 @@ pub struct ProviderConfig {
 /// Errors this crate reports with a fixed wording.
 #[derive(Debug, thiserror::Error)]
 pub enum ProviderError {
-    #[error("set {vars} to use the {provider} provider")]
+    #[error("{}", t!("set {vars} to use the {provider} provider", vars = .vars, provider = .provider))]
     MissingKey { provider: String, vars: String },
-    #[error("the api_key_command of {provider} failed: {message}")]
+    #[error("{}", t!("the api_key_command of {provider} failed: {message}", provider = .provider, message = .message))]
     KeyCommand { provider: String, message: String },
-    #[error("the api_key_file of {provider}: {message}")]
+    #[error("{}", t!("the api_key_file of {provider}: {message}", provider = .provider, message = .message))]
     KeyFile { provider: String, message: String },
     #[error("HTTP {status}: {message}")]
     Api { status: u16, message: String },
@@ -174,7 +175,11 @@ pub fn configured(config_toml: &str) -> Result<Vec<ProviderConfig>> {
                     (entry.kind, entry.base_url.clone(), entry.model.clone())
                 else {
                     anyhow::bail!(
-                        "provider '{name}' is not a preset: give kind, base_url and model"
+                        "{}",
+                        t!(
+                            "provider '{name}' is not a preset: give kind, base_url and model",
+                            name
+                        )
                     );
                 };
                 list.push(ProviderConfig {
@@ -208,7 +213,13 @@ pub fn configured(config_toml: &str) -> Result<Vec<ProviderConfig>> {
         }
         if let Some(command) = entry.api_key_command {
             if command.iter().any(|word| word.trim().is_empty()) {
-                anyhow::bail!("[providers.{name}] api_key_command must not have empty words");
+                anyhow::bail!(
+                    "{}",
+                    t!(
+                        "[providers.{name}] api_key_command must not have empty words",
+                        name
+                    )
+                );
             }
             cfg.api_key_command = (!command.is_empty()).then_some(command);
         }
@@ -219,18 +230,30 @@ pub fn configured(config_toml: &str) -> Result<Vec<ProviderConfig>> {
     for cfg in &list {
         let url = url::Url::parse(&cfg.base_url).map_err(|_| {
             anyhow::anyhow!(
-                "[providers.{}] base_url must be an absolute HTTP(S) URL",
-                cfg.name
+                "{}",
+                t!(
+                    "[providers.{name}] base_url must be an absolute HTTP(S) URL",
+                    name = cfg.name
+                )
             )
         })?;
         if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
             anyhow::bail!(
-                "[providers.{}] base_url must be an absolute HTTP(S) URL",
-                cfg.name
+                "{}",
+                t!(
+                    "[providers.{name}] base_url must be an absolute HTTP(S) URL",
+                    name = cfg.name
+                )
             );
         }
         if cfg.model.trim().is_empty() {
-            anyhow::bail!("[providers.{}] model must not be empty", cfg.name);
+            anyhow::bail!(
+                "{}",
+                t!(
+                    "[providers.{name}] model must not be empty",
+                    name = cfg.name
+                )
+            );
         }
     }
     Ok(list)
@@ -314,7 +337,7 @@ pub fn build(cfg: &ProviderConfig) -> Result<Box<dyn Provider>> {
                     (Some(var), None) => {
                         return Err(ProviderError::MissingKey {
                             provider: cfg.name.clone(),
-                            vars: format!("{var} (or api_key_file, or api_key_command)"),
+                            vars: t!("{var} (or api_key_file, or api_key_command)", var),
                         }
                         .into())
                     }
@@ -357,7 +380,7 @@ pub(crate) fn api_error_message(body: &str) -> String {
     }
     let t = body.trim();
     if t.is_empty() {
-        return "(empty error body)".to_string();
+        return t!("(empty error body)");
     }
     t.chars().take(300).collect()
 }
@@ -427,7 +450,7 @@ pub(crate) fn post_with_retry(
                 }
                 (err.to_string(), after)
             }
-            Err(e) => (format!("connection error: {e}"), None),
+            Err(e) => (t!("connection error: {e}", e), None),
         };
         let Some(&delay) = retry.delays.get(attempt) else {
             anyhow::bail!("{reason}");

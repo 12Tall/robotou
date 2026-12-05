@@ -5,6 +5,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
+use robotou_core::t;
 use rusqlite::Connection;
 
 /// The file name in the data folder.
@@ -122,7 +123,7 @@ pub fn create(path: &Path) -> Result<bool> {
     }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
-            .with_context(|| format!("cannot create {}", parent.display()))?;
+            .with_context(|| t!("cannot create {path}", path = parent.display()))?;
     }
     let temp = path.with_extension(format!("db.{}.tmp", std::process::id()));
     let _ = std::fs::remove_file(&temp);
@@ -131,10 +132,15 @@ pub fn create(path: &Path) -> Result<bool> {
             conn.execute_batch(&script())?;
             conn.close().map_err(|(_, err)| err)
         })
-        .with_context(|| format!("cannot build the demo database {}", temp.display()))
+        .with_context(|| {
+            t!(
+                "cannot build the demo database {path}",
+                path = temp.display()
+            )
+        })
         .and_then(|()| {
             std::fs::rename(&temp, path)
-                .with_context(|| format!("cannot move it to {}", path.display()))
+                .with_context(|| t!("cannot move it to {path}", path = path.display()))
         });
     if built.is_err() {
         let _ = std::fs::remove_file(&temp);
