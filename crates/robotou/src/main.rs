@@ -21,6 +21,7 @@ mod ports;
 mod remote;
 mod remote_dirs;
 mod remote_files;
+mod remote_server;
 mod run;
 mod term_sessions;
 mod term_setup;

@@ -103,7 +103,11 @@ fn agent() -> ureq::Agent {
 
 /// Asks GitHub for the newest nightly build of this platform.
 pub fn latest() -> Result<Release> {
-    let target = target().context(t!("no robotou build is published for this platform"))?;
+    latest_for(target().context(t!("no robotou build is published for this platform"))?)
+}
+
+/// Asks GitHub for the newest nightly build for `target` (a host's, say).
+pub fn latest_for(target: &str) -> Result<Release> {
     let url = format!("https://api.github.com/repos/{REPO}/releases/tags/nightly");
     let json: Value = agent()
         .get(&url)
@@ -284,8 +288,8 @@ fn add_line_once(rc: &Path, line: &str, dir: &Path) -> Result<bool> {
     Ok(true)
 }
 
-/// Downloads `release`, checks it, and puts its binary in place of `exe`.
-pub fn install(release: &Release, exe: &Path) -> Result<()> {
+/// Downloads `release` and checks it against its SHA-256.
+fn download(release: &Release) -> Result<Vec<u8>> {
     let bytes = agent()
         .get(&release.url)
         .call()
@@ -296,25 +300,57 @@ pub fn install(release: &Release, exe: &Path) -> Result<()> {
         .read_to_vec()
         .context(t!("the download broke off"))?;
     verify(&bytes, &release.sha256)?;
+    Ok(bytes)
+}
+
+/// Unpacks the downloaded `bytes` of `release` in `work`, with `tar`.
+fn unpack(release: &Release, bytes: &[u8], work: &Path) -> Result<()> {
+    let archive = work.join(&release.asset);
+    std::fs::write(&archive, bytes)?;
+    // tar unpacks both: GNU/BSD tar the .tar.gz, and Windows' own tar (bsdtar) the .zip.
+    let status = Command::new("tar")
+        .arg("-xf")
+        .arg(&archive)
+        .arg("-C")
+        .arg(work)
+        .status()
+        .context(t!("cannot run tar to unpack the download"))?;
+    if !status.success() {
+        bail!(t!("tar could not unpack {asset}", asset = release.asset));
+    }
+    Ok(())
+}
+
+/// The robotou binary of `release` (a build for another platform, such as a host's), checked
+/// against the release's SHA-256, and the hex SHA-256 of the binary itself.
+pub fn binary_for_host(release: &Release) -> Result<(Vec<u8>, String)> {
+    let bytes = download(release)?;
+    let work = tempfile::Builder::new()
+        .prefix("robotou-host-")
+        .tempdir()
+        .context(t!("cannot make a temporary folder"))?;
+    unpack(release, &bytes, work.path())?;
+    let name = if release.asset.contains("windows") {
+        "robotou.exe"
+    } else {
+        "robotou"
+    };
+    let file = find(work.path(), name).with_context(|| t!("no {name} in the download", name))?;
+    let binary = std::fs::read(&file)?;
+    let digest = hex(&Sha256::digest(&binary));
+    Ok((binary, digest))
+}
+
+/// Downloads `release`, checks it, and puts its binary in place of `exe`.
+pub fn install(release: &Release, exe: &Path) -> Result<()> {
+    let bytes = download(release)?;
     let dir = exe.parent().context(t!("the binary has no folder"))?;
     // Unpacked next to the binary, so the final rename stays on one file system.
     let work = tempfile::Builder::new()
         .prefix(".robotou-update-")
         .tempdir_in(dir)
         .with_context(|| t!("cannot write in {dir} (is it yours?)", dir = dir.display()))?;
-    let archive = work.path().join(&release.asset);
-    std::fs::write(&archive, &bytes)?;
-    // tar unpacks both: GNU/BSD tar the .tar.gz, and Windows' own tar (bsdtar) the .zip.
-    let status = Command::new("tar")
-        .arg("-xf")
-        .arg(&archive)
-        .arg("-C")
-        .arg(work.path())
-        .status()
-        .context(t!("cannot run tar to unpack the download"))?;
-    if !status.success() {
-        bail!(t!("tar could not unpack {asset}", asset = release.asset));
-    }
+    unpack(release, &bytes, work.path())?;
     let name = exe_name();
     let fresh = find(work.path(), name).with_context(|| t!("no {name} in the download", name))?;
     let output = Command::new(&fresh)
@@ -515,6 +551,17 @@ pub fn check_in_background(settings: UpdateSettings) -> Option<std::sync::mpsc::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The real nightly for a host: downloaded, checked, unpacked to its binary. Needs the
+    /// network: `cargo test -p robotou -- --ignored the_nightly_for_a_linux_host`.
+    #[test]
+    #[ignore = "downloads the nightly from GitHub"]
+    fn the_nightly_for_a_linux_host_comes_unpacked_and_checked() {
+        let release = latest_for("x86_64-unknown-linux-gnu").unwrap();
+        let (binary, digest) = binary_for_host(&release).unwrap();
+        assert!(binary.starts_with(b"\x7fELF"), "an ELF binary");
+        assert_eq!(digest, hex(&Sha256::digest(&binary)));
+    }
     use serde_json::json;
 
     #[test]

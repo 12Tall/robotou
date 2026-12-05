@@ -18,7 +18,7 @@ use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 
 use portable_pty::{native_pty_system, Child, CommandBuilder, PtySize};
-use robotou_remote::{OpenSsh, SshOptions};
+use robotou_remote::{OpenSsh, Sftp, SshOptions};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 const HOST: &str = "alpha";
@@ -140,19 +140,25 @@ fn host_sessions() -> Vec<robotou_core::tmux::TmuxSession> {
 #[test]
 #[ignore = "needs ci/sshd/start.sh"]
 fn a_host_shell_outlives_a_dropped_connection() {
-    // Put this build where robotou looks for the server on a host.
+    // Install this build as `remote server install` does: over SFTP, checked on the host.
     let exe = std::fs::read(env!("CARGO_BIN_EXE_robotou")).unwrap();
-    let (code, out) = ssh(
-        &format!("mkdir -p .robotou/bin && cat > {REMOTE_EXE}.tmp && chmod 755 {REMOTE_EXE}.tmp && mv {REMOTE_EXE}.tmp {REMOTE_EXE}"),
-        &exe,
-    );
-    assert_eq!(code, 0, "upload: {out}");
-
-    // The probe finds it.
     let transport = OpenSsh::new(SshOptions {
         config_file: Some(config()),
         ..SshOptions::default()
     });
+    let installed = robotou_remote::deploy::install(
+        &transport,
+        || Sftp::spawn(transport.sftp_command(HOST)?),
+        HOST,
+        "/home/robotou",
+        &exe,
+        &sha256(&exe),
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(installed, format!("/home/robotou/{REMOTE_EXE}"));
+
+    // The probe finds it.
     let caps = robotou_remote::probe::run(
         &transport,
         HOST,
@@ -181,8 +187,37 @@ fn a_host_shell_outlives_a_dropped_connection() {
     again.wait_for("kept-42");
     again.drop_connection();
 
-    assert_eq!(ssh(&format!("{REMOTE_EXE} server stop"), b"").0, 0);
-    wait_until("the host's server did not stop", || {
-        ssh(&format!("{REMOTE_EXE} server status"), b"").0 == 3
-    });
+    // `remote server remove`: the server stops and robotou is gone from the host.
+    let (code, out) = ssh(&robotou_remote::deploy::uninstall_command(), b"");
+    assert_eq!(code, 0, "uninstall: {out}");
+    assert!(out.contains(REMOTE_EXE), "{out}");
+    let (code, out) = ssh(
+        "test -e .robotou || test -e .local/share/robotou/run || echo gone",
+        b"",
+    );
+    assert_eq!((code, out.trim()), (0, "gone"));
+    let caps = robotou_remote::probe::run(
+        &transport,
+        HOST,
+        Duration::from_secs(30),
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(caps.server, None, "{caps:?}");
+}
+
+/// The host's own `sha256sum`, run here.
+fn sha256(data: &[u8]) -> String {
+    let mut child = Command::new("sha256sum")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(data).unwrap();
+    let out = child.wait_with_output().unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_string()
 }

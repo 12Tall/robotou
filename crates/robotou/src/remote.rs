@@ -97,6 +97,8 @@ pub struct RemoteState {
     /// connection's checks and git go through `transport`); a stand-in or a test's own config in
     /// tests.
     pub ssh: robotou_remote::OpenSsh,
+    /// `remote server install` / `remove`.
+    pub deploy: crate::remote_server::ServerDeploy,
     /// The connection was found down (unreachable) since it was last up: when it is up again,
     /// files whose save did not reach the host are sent.
     was_down: bool,
@@ -131,6 +133,7 @@ impl RemoteState {
             pending_open: None,
             forwards: Vec::new(),
             ssh: robotou_remote::OpenSsh::default(),
+            deploy: crate::remote_server::ServerDeploy::default(),
             was_down: false,
             shown: None,
         }
@@ -814,7 +817,7 @@ impl App {
         if caps.tmux.is_none() && caps.server.is_none() {
             self.notify(
                 "no tmux or robotou server on the host: this shell ends if the connection drops \
-                 (install either to keep it running)",
+                 (remote server install keeps it running)",
             );
         }
         Ok(name)
@@ -1068,6 +1071,7 @@ impl App {
             dirty |= before != self.remote.workspace.is_some();
         }
         dirty |= self.poll_remote_files();
+        dirty |= self.poll_server_deploy();
         let text = [
             self.remote.files_status(),
             self.remote.status(Instant::now()),
