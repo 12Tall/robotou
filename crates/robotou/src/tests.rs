@@ -2599,3 +2599,84 @@ fn a_pane_gives_the_tooltip_for_the_cell_under_the_pointer() {
     // On the border, nothing.
     assert_eq!(app.tooltip_at((inner.x + 2, inner.y - 1)), None);
 }
+
+#[test]
+fn an_open_file_follows_a_move_and_a_triple_click_selects_its_line() {
+    let project = tempfile::tempdir().unwrap();
+    std::fs::create_dir(project.path().join("src")).unwrap();
+    let old = project.path().join("a.rs");
+    std::fs::write(&old, "fn a() {}\nfn b() {}\n").unwrap();
+    let mut app = App::new_default();
+    let mut files = robotou_files::FilesPane::new(project.path());
+    assert!(files.wait_idle(Duration::from_secs(10)));
+    app.panes.insert(app.docks.files, Box::new(files));
+    app.execute("editor.open", vec![old.display().to_string()])
+        .unwrap();
+    app.execute(
+        "files.move",
+        vec!["a.rs".into(), "--into".into(), "src".into()],
+    )
+    .unwrap();
+    let start = Instant::now();
+    while !status_text(&app).is_some_and(|s| s.starts_with("moved")) {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            status_text(&app)
+        );
+        app.tick();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Three presses on the first line select it, with its line break; typing replaces it.
+    let editor = app.focused_id();
+    draw(&mut app);
+    let inner = app.pane_inner(editor).unwrap();
+    let at = Instant::now();
+    for i in 0..3 {
+        let down = mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            inner.x + 6,
+            inner.y + 1,
+        );
+        app.handle_mouse_at(down, at + Duration::from_millis(100 * i));
+        let up = mouse(
+            MouseEventKind::Up(MouseButton::Left),
+            inner.x + 6,
+            inner.y + 1,
+        );
+        app.handle_mouse_at(up, at + Duration::from_millis(100 * i + 50));
+    }
+    type_text(&mut app, "x");
+    press(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+    let moved = project.path().join("src").join("a.rs");
+    assert_eq!(std::fs::read_to_string(&moved).unwrap(), "xfn b() {}\n");
+    assert!(!old.exists(), "the save went to the new place");
+}
+
+#[test]
+fn after_a_longer_rest_the_pane_under_the_pointer_is_told_once() {
+    let file = TempFile::new("rest.rs", "fn main() {}\n");
+    let mut app = App::new_default();
+    app.execute(
+        "editor.open",
+        vec![file.path.to_string_lossy().into_owned()],
+    )
+    .unwrap();
+    let editor = app.focused_id();
+    draw(&mut app);
+    let inner = app.pane_inner(editor).unwrap();
+    let start = Instant::now();
+    let at = (inner.x + 5, inner.y + 1);
+    app.handle_mouse_at(mouse(MouseEventKind::Moved, at.0, at.1), start);
+    assert!(
+        !app.hover_tick(start + Duration::from_millis(650)),
+        "no tooltip in the text"
+    );
+    assert_eq!(app.hover.as_ref().and_then(|h| h.rested), None, "not yet");
+    app.hover_tick(start + Duration::from_millis(850));
+    assert_eq!(app.hover.as_ref().and_then(|h| h.rested), Some(editor));
+    assert!(app.hover.as_ref().is_some_and(|h| h.asked));
+    // A key: the pane is told the pointer left, and nothing more is asked until it moves.
+    press(&mut app, KeyCode::Right, KeyModifiers::NONE);
+    assert!(app.hover.is_none());
+}

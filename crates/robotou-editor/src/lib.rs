@@ -103,6 +103,8 @@ pub struct EditorPane {
     read_only_warned: bool,
     /// Documentation popup of the last hover request.
     hover: Option<lsp::Hover>,
+    /// Where the pointer rested to ask for documentation, until the answer comes.
+    pointer_hover: Option<buffer::Pos>,
     /// Completion candidates popup.
     completion: Option<Completion>,
     /// The last completion request was typed by the user (Ctrl+Space): say when nothing came.
@@ -158,6 +160,7 @@ impl EditorPane {
             mark_rx,
             read_only_warned: false,
             hover: None,
+            pointer_hover: None,
             completion: None,
             completion_explicit: false,
             signature: None,
@@ -716,6 +719,52 @@ impl EditorPane {
     }
 
     /// Selects the word under `pos`. Nothing is selected when `pos` is not on a word.
+    /// The file or folder `from` was moved to `to`: a buffer of a file there takes the new path,
+    /// so a save writes it there. The language servers close the old document and open the new.
+    fn follow_move(&mut self, from: &Path, to: &Path, ctx: &mut Ctx) {
+        if from == to {
+            return;
+        }
+        let mut moved = false;
+        for buf in &mut self.buffers {
+            let Some(path) = buf.path.clone() else {
+                continue;
+            };
+            let Ok(rest) = path.strip_prefix(from) else {
+                continue;
+            };
+            let new = if rest.as_os_str().is_empty() {
+                to.to_path_buf()
+            } else {
+                to.join(rest)
+            };
+            if buf.lsp_opened() {
+                ctx.lsp_sync(DocSync::Close { path });
+            }
+            buf.set_path(new);
+            moved = true;
+        }
+        if moved {
+            self.request_all_marks();
+            self.flush_lsp(ctx);
+        }
+    }
+
+    /// A triple click: the whole line, with its line break, so a drag or a copy takes lines.
+    fn select_line_at(&mut self, pos: buffer::Pos) {
+        let Some(buf) = self.buffers.get_mut(self.active) else {
+            return;
+        };
+        let (line, _) = buf.clamp(pos);
+        buf.move_to((line, 0), false);
+        if line + 1 < buf.line_count() {
+            buf.move_to((line + 1, 0), true);
+        } else {
+            let end = buf.line_chars(line).count();
+            buf.move_to((line, end), true);
+        }
+    }
+
     fn select_word_at(&mut self, pos: buffer::Pos) {
         let Some(buf) = self.buffers.get_mut(self.active) else {
             return;
@@ -862,7 +911,7 @@ impl Pane for EditorPane {
             focused,
         );
         if let Some(hover) = self.hover.as_mut() {
-            let (line, col) = text.cursor;
+            let (line, col) = hover.at.unwrap_or(text.cursor);
             let x = text_area.x
                 + gutter
                 + text.display_col(line, col).saturating_sub(text.scroll.1) as u16;
@@ -907,8 +956,16 @@ impl Pane for EditorPane {
                         open_in_browser(&url, ctx);
                         return Handled::Yes;
                     }
+                    // Ctrl+click on a name: where it is defined, as Ctrl+B.
+                    if let Some(buf) = self.buffers.get_mut(self.active) {
+                        buf.move_to(pos, false);
+                    }
+                    self.request_definition(ctx);
+                    return Handled::Yes;
                 }
-                if ctx.double_click() {
+                if ctx.triple_click() {
+                    self.select_line_at(pos);
+                } else if ctx.double_click() {
                     self.select_word_at(pos);
                 } else if let Some(buf) = self.buffers.get_mut(self.active) {
                     buf.move_to(pos, false);
@@ -948,6 +1005,32 @@ impl Pane for EditorPane {
         Handled::Yes
     }
 
+    fn pointer_rest(&mut self, column: u16, row: u16, ctx: &mut Ctx) {
+        let Some(buf) = self.buffers.get(self.active) else {
+            return;
+        };
+        if row < self.head_rows() || buf.path.is_none() {
+            return;
+        }
+        let gutter = view::gutter_width(buf.line_count());
+        if column < gutter {
+            return;
+        }
+        let Some(pos) = self.text_pos_at(column, row) else {
+            return;
+        };
+        // On a name only: not past the end of a line or below the last one.
+        let on_word = buf.line_chars(pos.0).nth(pos.1).is_some_and(is_word_char)
+            && usize::from(row - self.head_rows()) + buf.scroll.0 < buf.line_count();
+        if on_word {
+            self.request_hover_at(pos, ctx);
+        }
+    }
+
+    fn pointer_left(&mut self) -> bool {
+        self.leave_pointer_hover()
+    }
+
     fn handle_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
         self.close_armed = None;
         if self.buffers.is_empty() {
@@ -977,6 +1060,7 @@ impl Pane for EditorPane {
             | PaneEvent::Debug(_)
             | PaneEvent::Sessions(_) => {}
             PaneEvent::DebugMarks(marks) => self.debug_marks = Arc::clone(marks),
+            PaneEvent::Moved { from, to } => self.follow_move(from, to, ctx),
         }
     }
 
@@ -1524,6 +1608,133 @@ mod find_tests {
         pane.handle_mouse(ev, &mut ctx);
     }
 
+    /// The LSP requests a call left: `(kind, line, col)` of each position call.
+    fn positions(ctx: &mut Ctx) -> Vec<(String, u32, u32)> {
+        ctx.take_requests()
+            .into_iter()
+            .filter_map(|r| match r {
+                robotou_core::Request::Lsp(call) => match call.kind {
+                    robotou_core::lsp::LspCallKind::Hover { pos } => {
+                        Some(("hover".to_string(), pos.line, pos.col))
+                    }
+                    robotou_core::lsp::LspCallKind::Definition { pos } => {
+                        Some(("definition".to_string(), pos.line, pos.col))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn triple_click_selects_a_line_and_ctrl_click_asks_for_the_definition() {
+        let file = Scratch::file("mouse_more.rs", "fn main() {\n    let answer = 42;\n}\n");
+        let mut pane = pane_on(&file.0);
+        render(&mut pane, 40, 7);
+        let mut ctx = Ctx::new();
+        ctx.set_triple_click(true);
+        pane.handle_mouse(
+            mouse(MouseEventKind::Down(MouseButton::Left), 11, 2),
+            &mut ctx,
+        );
+        assert_eq!(
+            pane.active_buffer().and_then(|b| b.selection()),
+            Some(((1, 0), (2, 0)))
+        );
+        let mut ev = mouse(MouseEventKind::Down(MouseButton::Left), 12, 2);
+        ev.modifiers = KeyModifiers::CONTROL;
+        let mut ctx = Ctx::new();
+        pane.handle_mouse(ev, &mut ctx);
+        assert_eq!(pane.active_buffer().map(|b| b.cursor), Some((1, 9)));
+        assert_eq!(positions(&mut ctx), [("definition".to_string(), 1, 9)]);
+    }
+
+    #[test]
+    fn resting_the_pointer_on_a_name_shows_its_documentation_there_until_it_moves() {
+        let file = Scratch::file("mouse_hover.rs", "fn main() {\n    let answer = 42;\n}\n");
+        let mut pane = pane_on(&file.0);
+        render(&mut pane, 40, 7);
+        let path = pane.active_path().unwrap().to_path_buf();
+        let reply = |text: &str| robotou_core::lsp::LspReply::Hover {
+            path: path.clone(),
+            version: 0,
+            text: text.to_string(),
+        };
+        // Past the end of a line, on a space, or in the gutter: nothing is asked.
+        for (column, row) in [(30, 2), (5, 2), (1, 2)] {
+            let mut ctx = Ctx::new();
+            pane.pointer_rest(column, row, &mut ctx);
+            assert!(positions(&mut ctx).is_empty(), "{column},{row}");
+        }
+        let mut ctx = Ctx::new();
+        pane.pointer_rest(12, 2, &mut ctx);
+        assert_eq!(positions(&mut ctx), [("hover".to_string(), 1, 9)]);
+        pane.lsp_reply(&reply("let answer: i32"), &mut ctx);
+        assert_eq!(pane.hover.as_ref().and_then(|h| h.at), Some((1, 9)));
+        assert_eq!(
+            pane.active_buffer().map(|b| b.cursor),
+            Some((0, 0)),
+            "the cursor stays"
+        );
+        assert!(Pane::pointer_left(&mut pane));
+        assert!(pane.hover.is_none());
+        // Nothing to say: quietly nothing.
+        pane.pointer_rest(12, 2, &mut ctx);
+        pane.lsp_reply(&reply(""), &mut ctx);
+        assert!(pane.hover.is_none());
+        assert!(!ctx
+            .take_requests()
+            .iter()
+            .any(|r| matches!(r, robotou_core::Request::Notify(_))));
+        // Ctrl+Q's popup is not the pointer's: it stays.
+        pane.request_hover(&mut ctx);
+        pane.lsp_reply(&reply("fn main()"), &mut ctx);
+        pane.pointer_rest(12, 2, &mut ctx);
+        assert!(!Pane::pointer_left(&mut pane));
+        assert!(pane.hover.as_ref().is_some_and(|h| h.at.is_none()));
+    }
+
+    #[test]
+    fn a_moved_file_keeps_its_buffer_and_the_language_server_reopens_it() {
+        let file = Scratch::file("moving.rs", "fn main() {}\n");
+        let mut pane = pane_on(&file.0);
+        pane.flush_lsp(&mut Ctx::new());
+        let to = file.0.with_file_name("moved.py");
+        std::fs::rename(&file.0, &to).unwrap();
+        let mut ctx = Ctx::new();
+        pane.handle_event(
+            &PaneEvent::Moved {
+                from: file.0.parent().unwrap().to_path_buf(),
+                to: file.0.parent().unwrap().to_path_buf(),
+            },
+            &mut ctx,
+        );
+        pane.handle_event(
+            &PaneEvent::Moved {
+                from: file.0.clone(),
+                to: to.clone(),
+            },
+            &mut ctx,
+        );
+        assert_eq!(pane.active_path(), Some(to.as_path()));
+        let syncs: Vec<String> = ctx
+            .take_requests()
+            .into_iter()
+            .filter_map(|r| match r {
+                robotou_core::Request::LspSync(DocSync::Close { path }) => {
+                    Some(format!("close {}", path.file_name()?.to_string_lossy()))
+                }
+                robotou_core::Request::LspSync(DocSync::Open { path, language, .. }) => Some(
+                    format!("open {} {language}", path.file_name()?.to_string_lossy()),
+                ),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(syncs, ["close moving.rs", "open moved.py python"]);
+        let _ = std::fs::remove_file(&to);
+    }
+
     #[test]
     fn click_places_the_cursor_after_the_gutter_and_scroll() {
         let file = Scratch::file("mouse_click.rs", "fn main() {\n    let answer = 42;\n}\n");
@@ -1579,10 +1790,10 @@ mod find_tests {
             ),
             "{requests:?}"
         );
-        // Ctrl+click on the word `see` asks for nothing; the cursor goes there as a plain click.
+        // Ctrl+click on the word `see`: the cursor goes there and its definition is asked for.
         let mut ctx = Ctx::new();
         pane.handle_mouse(ctrl_click(4), &mut ctx);
-        assert!(ctx.take_requests().is_empty());
+        assert_eq!(positions(&mut ctx), [("definition".to_string(), 0, 1)]);
         assert_eq!(pane.active_buffer().map(|b| b.cursor), Some((0, 1)));
     }
 

@@ -12,7 +12,7 @@ use ratatui::widgets::{Block, Clear, Paragraph};
 use ratatui::Frame;
 use robotou_core::hitmap::{contains, Hit};
 use robotou_core::i18n::tr;
-use robotou_core::t;
+use robotou_core::{t, Ctx, PaneId};
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::App;
@@ -23,12 +23,20 @@ use crate::statusbar::StatusItem;
 /// How long the pointer rests before the tooltip shows.
 pub const REST: Duration = Duration::from_millis(600);
 
+/// How long it rests on a pane's cell before the pane is told ([`robotou_core::Pane::pointer_rest`]):
+/// the editor then asks the language server about the word there.
+pub const PANE_REST: Duration = Duration::from_millis(800);
+
 /// Where the pointer is, since when, and the tooltip shown there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hover {
     pub at: (u16, u16),
     pub since: Instant,
     pub shown: Option<Vec<String>>,
+    /// Whether the pane under it was told it rests there (once per place).
+    pub asked: bool,
+    /// That pane, to tell when the pointer leaves.
+    pub rested: Option<PaneId>,
 }
 
 impl App {
@@ -37,18 +45,23 @@ impl App {
         if self.hover.as_ref().is_some_and(|h| h.at == at) {
             return;
         }
-        self.redraw |= self.hover.as_ref().is_some_and(|h| h.shown.is_some());
+        self.hide_tooltip();
         self.hover = Some(Hover {
             at,
             since: now,
             shown: None,
+            asked: false,
+            rested: None,
         });
     }
 
     /// A key or a button: the tooltip goes until the pointer moves again.
     pub(crate) fn hide_tooltip(&mut self) {
         if let Some(hover) = self.hover.take() {
-            self.redraw |= hover.shown.is_some();
+            self.redraw |= hover.shown.as_ref().is_some_and(|lines| !lines.is_empty());
+            if let Some(pane) = hover.rested.and_then(|id| self.panes.get_mut(&id)) {
+                self.redraw |= pane.pointer_left();
+            }
         }
     }
 
@@ -60,16 +73,38 @@ impl App {
         let Some(hover) = &self.hover else {
             return false;
         };
-        if hover.shown.is_some() || now.saturating_duration_since(hover.since) < REST {
-            return false;
+        let (at, rested) = (hover.at, now.saturating_duration_since(hover.since));
+        if hover.shown.is_none() && rested >= REST {
+            let text = self.tooltip_at(at).unwrap_or_default();
+            if let Some(hover) = &mut self.hover {
+                // Nothing to say: remember it, so as not to ask again until the pointer moves.
+                hover.shown = Some(text.clone());
+            }
+            return !text.is_empty();
         }
-        let at = hover.at;
-        let text = self.tooltip_at(at).unwrap_or_default();
-        if let Some(hover) = &mut self.hover {
-            // Nothing to say: remember it, so as not to ask again until the pointer moves.
-            hover.shown = Some(text.clone());
+        let quiet = self
+            .hover
+            .as_ref()
+            .is_some_and(|h| !h.asked && h.shown.as_ref().is_some_and(Vec::is_empty));
+        if quiet && rested >= PANE_REST {
+            if let Some(hover) = &mut self.hover {
+                hover.asked = true;
+            }
+            if let Some(Hit::Pane(id)) = self.hitmap.hit(at.0, at.1).cloned() {
+                if let Some(hover) = &mut self.hover {
+                    hover.rested = Some(id);
+                }
+                let inner = self
+                    .pane_inner(id)
+                    .filter(|inner| contains(*inner, at.0, at.1));
+                if let (Some(inner), Some(pane)) = (inner, self.panes.get_mut(&id)) {
+                    let mut ctx = Ctx::new();
+                    pane.pointer_rest(at.0 - inner.x, at.1 - inner.y, &mut ctx);
+                    self.process_requests(ctx.take_requests());
+                }
+            }
         }
-        !text.is_empty()
+        false
     }
 
     /// The lines of the tooltip for what is at `at`, if it has one.

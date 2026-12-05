@@ -71,6 +71,8 @@ pub struct FilesPane {
     dragging: Option<(PathBuf, Option<PathBuf>)>,
     /// A new file to open once the copy that makes it is done.
     open_when_made: Option<PathBuf>,
+    /// A move to tell the app about once it is done, so editors follow it.
+    moving: Option<(PathBuf, PathBuf)>,
 }
 
 /// Lists the files under `root`, relative to it and sorted, for the go-to-file popup. Stops
@@ -113,6 +115,7 @@ impl FilesPane {
             restore_selection: None,
             dragging: None,
             open_when_made: None,
+            moving: None,
         }
     }
 
@@ -582,6 +585,9 @@ impl FilesPane {
             return ctx.notify(t!("a folder cannot go into itself"));
         }
         let target = to.to_local(self.root());
+        if self.transfer.is_none() {
+            self.moving = Some((from.to_local(self.root()), target.clone()));
+        }
         let backend = self.backend.clone();
         let (shown_from, shown_to) = (from.to_string(), to.to_string());
         self.start(ctx, String::new(), move || {
@@ -727,8 +733,12 @@ impl FilesPane {
         };
         self.transfer = None;
         let open = self.open_when_made.take();
+        let moved = self.moving.take();
         match result {
             Ok((message, select)) => {
+                if let Some((from, to)) = moved {
+                    ctx.moved(from, to);
+                }
                 if let Some(path) = open {
                     ctx.open_file(path);
                 }

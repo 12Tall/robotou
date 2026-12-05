@@ -126,6 +126,13 @@ pub enum PaneEvent {
     /// An answer from a language server. Diagnostics go to every pane; other answers only to the
     /// pane they concern.
     Lsp(Arc<LspReply>),
+    /// The file or folder `from` is now `to`: an editor showing a file there follows it.
+    Moved {
+        /// Where it was.
+        from: PathBuf,
+        /// Where it is now.
+        to: PathBuf,
+    },
     /// A list of locations for the usages pane, with the text of each location's line.
     Locations {
         /// Heading of the list, e.g. `Usages` or `Definitions`.
@@ -178,6 +185,7 @@ pub struct MenuItem {
 pub struct Ctx {
     requests: Vec<Request>,
     double_click: bool,
+    triple_click: bool,
 }
 
 /// A single request recorded in a [`Ctx`].
@@ -196,6 +204,13 @@ pub enum Request {
     OpenFile(PathBuf),
     /// The editor wrote this file to disk at the user's request.
     FileSaved(PathBuf),
+    /// A file or folder of the workspace was moved or renamed (by the files panel).
+    Moved {
+        /// Where it was.
+        from: PathBuf,
+        /// Where it is now.
+        to: PathBuf,
+    },
     /// Open a read-only text buffer in the editor, e.g. a diff.
     OpenScratch {
         /// Title shown in the sub-tab, e.g. `diff: src/main.rs`.
@@ -264,6 +279,14 @@ impl Ctx {
     /// Reports that the file at `path` was saved.
     pub fn file_saved(&mut self, path: impl Into<PathBuf>) {
         self.requests.push(Request::FileSaved(path.into()));
+    }
+
+    /// Says that the workspace's file or folder `from` is now `to`.
+    pub fn moved(&mut self, from: impl Into<PathBuf>, to: impl Into<PathBuf>) {
+        self.requests.push(Request::Moved {
+            from: from.into(),
+            to: to.into(),
+        });
     }
 
     /// Requests that a read-only scratch buffer is opened in the editor.
@@ -355,6 +378,17 @@ impl Ctx {
     /// True when the mouse event being handled is the second press of a double click.
     pub fn double_click(&self) -> bool {
         self.double_click
+    }
+
+    /// Set by the app while it forwards the third press of a triple click (which is not a
+    /// double click).
+    pub fn set_triple_click(&mut self, on: bool) {
+        self.triple_click = on;
+    }
+
+    /// True when the mouse event being handled is the third press of a triple click.
+    pub fn triple_click(&self) -> bool {
+        self.triple_click
     }
 }
 
@@ -467,6 +501,15 @@ pub trait Pane {
     /// there: one or two short lines.
     fn tooltip(&self, _column: u16, _row: u16) -> Option<Vec<String>> {
         None
+    }
+    /// The pointer has rested a while (longer than for a tooltip) on the cell `(column, row)`
+    /// of the inner area: the pane may ask for more about it, as the editor asks the language
+    /// server about the word there.
+    fn pointer_rest(&mut self, _column: u16, _row: u16, _ctx: &mut Ctx) {}
+    /// The pointer moved on, or a key was pressed, after [`Pane::pointer_rest`]: what it showed
+    /// goes. True when the screen changed.
+    fn pointer_left(&mut self) -> bool {
+        false
     }
     /// Entries for the context group of the shortcut menu.
     fn menu(&self) -> Vec<MenuItem> {

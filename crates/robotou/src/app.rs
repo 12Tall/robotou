@@ -248,7 +248,10 @@ pub struct App {
     /// The pane that received the last left press, which keeps getting its drags.
     pub press_target: Option<PaneId>,
     /// Cell and time of the last left press, for double clicks.
-    pub last_click: Option<(u16, u16, Instant)>,
+    /// The last press: where, when, and how many presses in a row it made (1 or 2).
+    pub last_click: Option<(u16, u16, Instant, u8)>,
+    /// How many presses in a row the press being handled makes: 1, 2 or 3.
+    pub clicks: u8,
     /// The language servers of this session.
     pub lsp: LspManager,
     /// The debug session and the breakpoints.
@@ -354,6 +357,7 @@ impl App {
             redraw: false,
             press_target: None,
             last_click: None,
+            clicks: 0,
             lsp: LspManager::new(LspConfig::none(), PathBuf::from(".")),
             problems: BTreeMap::new(),
             jumps_back: Vec::new(),
@@ -932,6 +936,7 @@ impl App {
                 Request::Notify(message) => self.notify(message),
                 Request::OpenFile(path) => self.open_file(path),
                 Request::FileSaved(path) => self.remote_file_saved(&path),
+                Request::Moved { from, to } => self.moved(from, to),
                 Request::OpenScratch {
                     title,
                     text,
@@ -1097,6 +1102,11 @@ impl App {
     fn offer_to_panes(&mut self, id: &str, args: &[String]) -> bool {
         let mut targets = vec![self.focused_id()];
         targets.extend(self.editor_target());
+        // The files panel's commands work from anywhere (the palette, the View menu), shown
+        // or not.
+        if id.starts_with("files.") {
+            targets.push(self.docks.files);
+        }
         for target in targets {
             let mut ctx = Ctx::new();
             let handled = self
