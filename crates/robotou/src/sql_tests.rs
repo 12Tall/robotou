@@ -313,3 +313,52 @@ fn a_sqlite_file_opened_from_the_files_tree_goes_to_the_sql_tab() {
         .values()
         .any(|p| p.open_file_text(&notes).is_some()));
 }
+
+#[test]
+fn the_db_panel_opens_a_table_as_a_console_tab_in_the_code_tab() {
+    use crate::app::{DockKind, Focus};
+    let dir = std::env::temp_dir().join(format!("robotou-db-panel-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("shop.db");
+    robotou_sql::Database::create(&path).unwrap();
+    let db = robotou_sql::Database::open(&path, robotou_sql::OpenMode::ReadWrite).unwrap();
+    for sql in [
+        "CREATE TABLE people(name TEXT)",
+        "INSERT INTO people VALUES ('bob'), ('ann')",
+    ] {
+        db.execute(
+            sql,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .unwrap();
+    }
+    drop(db);
+
+    let mut app = App::new_default();
+    app.execute("panel.toggle_db", Vec::new()).unwrap();
+    assert_eq!(app.focus, Focus::Dock(DockKind::Db));
+    // In the panel, sql connect adds the database to its tree.
+    app.execute("sql.connect", vec![path.to_string_lossy().into_owned()])
+        .unwrap();
+    tick_until(&mut app, "the table is never listed", |app| {
+        crate::tests::screen(app).contains("people")
+    });
+    // Down to the table, Enter: its rows open as a console tab of the code tab's main area.
+    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.ws.active_tab().name, "code");
+    assert_eq!(app.focus, Focus::Center);
+    let console = app.focused_id();
+    assert_eq!(app.panes[&console].title(), "shop.db: people");
+    assert_eq!(app.ws.active_tab().layout.stack_of(console).len(), 2);
+    tick_until(&mut app, "the rows never arrive", |app| {
+        let screen = crate::tests::screen(app);
+        screen.contains("bob") && screen.contains("ann")
+    });
+    // The console takes the sql commands while it has focus; the sql tab is left alone.
+    app.execute("sql.tables", Vec::new()).unwrap();
+    assert_eq!(app.focused_id(), console);
+    assert_eq!(app.ws.active_tab().name, "code");
+    let _ = std::fs::remove_dir_all(&dir);
+}

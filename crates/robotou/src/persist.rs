@@ -350,6 +350,7 @@ fn restore_parts(file: SessionFile) -> (Workspace, HashMap<PaneId, Box<dyn Pane>
     let docks = DockPanes {
         files: dock_id(&records, DockKind::Files, &mut ws, &mut panes),
         git: dock_id(&records, DockKind::Git, &mut ws, &mut panes),
+        db: dock_id(&records, DockKind::Db, &mut ws, &mut panes),
         terminal: dock_id(&records, DockKind::Terminal, &mut ws, &mut panes),
         agent: dock_id(&records, DockKind::Agent, &mut ws, &mut panes),
     };

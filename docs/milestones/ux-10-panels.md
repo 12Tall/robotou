@@ -75,3 +75,11 @@ columns.
   needs no change to how the editor draws its files. Alt+←/→ go on to the next pane past the
   shown pane's last file; `stack new`, `stack next`, `stack prev`; a middle click closes a tab.
   Closing a tab does not ask yet: a dirty console will (UX-10.2).
+- UX-10.2a: the db panel (`DockKind::Db`, `PaneKind::SqlPanel`: the SQL pane's tree alone) under
+  files and git, half the column when they show; `panel.toggle_db`, Alt+8 (JetBrains), View →
+  Database panel. Enter on a table runs `sql.open_console <path> <table>`: a console tab of the
+  code tab's stack, read only, its rows loaded once the database is open; on a database an empty
+  console; `+ new connection` the form in a console. `sql` commands go to a focused console or
+  panel before the SQL tab. Still to do (10.2b): the SQL tab goes, a `.db` from the files tree
+  opens in a console, sessions with a SQL tab move over, a dirty console asks before closing.
+

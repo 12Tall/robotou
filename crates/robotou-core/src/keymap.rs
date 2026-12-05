@@ -198,6 +198,7 @@ impl Keymap {
         // JetBrains' tool windows: again hides the one that is focused.
         add(&mut km, "alt+1", "panel.toggle_files");
         add(&mut km, "alt+9", "panel.toggle_git");
+        add(&mut km, "alt+8", "panel.toggle_db");
         add(&mut km, "alt+6", "problems.open");
         add(&mut km, "alt+5", "debug.open");
         add(&mut km, "alt+0", "panel.toggle_agent");
@@ -335,6 +336,7 @@ impl Keymap {
             "alt+shift+n",
             "alt+1",
             "alt+9",
+            "alt+8",
             "alt+6",
             "alt+5",
             "alt+0",

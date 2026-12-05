@@ -229,7 +229,8 @@ impl SqlPane {
         } else if height > 0 && self.tree.selected >= self.tree.top + height {
             self.tree.top = self.tree.selected + 1 - height;
         }
-        let text_width = area.width.saturating_sub(1);
+        // The panel has no draft beside its tree, so no line between them.
+        let text_width = area.width.saturating_sub(u16::from(!self.panel));
         for (row, node) in nodes.iter().enumerate().skip(self.tree.top).take(height) {
             let (text, mut style) =
                 row_text(&self.conns, &self.saved, &self.tree, node, self.active);
@@ -242,7 +243,7 @@ impl SqlPane {
                 .render(Rect::new(area.x, y, text_width, 1), buf);
         }
         // A line between the tree and the draft.
-        for y in area.y..area.bottom() {
+        for y in (area.y..area.bottom()).filter(|_| !self.panel) {
             buf[(area.right().saturating_sub(1), y)]
                 .set_symbol("│")
                 .set_style(Style::default().fg(Color::DarkGray));
@@ -339,6 +340,36 @@ impl SqlPane {
     /// Enter on a row: a database becomes the active one (opened if closed); a table shows its
     /// structure; a column goes into the draft; `+` asks for a path.
     fn activate(&mut self, node: &Node, ctx: &mut Ctx) -> anyhow::Result<()> {
+        // In the db panel, tables and databases open as consoles in the main area.
+        if self.panel {
+            let path = |c: usize| {
+                self.conns[c]
+                    .path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned())
+            };
+            match *node {
+                Node::Table(c, t) => {
+                    if let Some(path) = path(c) {
+                        let table = self.conns[c].schema.tables[t].name.clone();
+                        ctx.run("sql.open_console", vec![path, table]);
+                    }
+                    return Ok(());
+                }
+                Node::Conn(c) | Node::Note(c, _) => {
+                    if let Some(path) = path(c) {
+                        ctx.run("sql.open_console", vec![path]);
+                    }
+                    return Ok(());
+                }
+                Node::Add => {
+                    ctx.run("sql.open_console", vec!["--new".into()]);
+                    return Ok(());
+                }
+                Node::Column(..) => return Ok(()),
+                Node::Saved(_) => {}
+            }
+        }
         match *node {
             Node::Conn(c) => {
                 self.tree.set_conn(&self.conns[c], true);

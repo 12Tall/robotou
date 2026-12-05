@@ -645,6 +645,14 @@ Chats and attached context are saved in sessions; treat session files as potenti
 The SQL workspace holds one database connection and one editable draft. Commands work from any tab
 and switch to SQL. Paths are literal file paths; no SQLite URI parameters or remote databases.
 
+**The db panel** (`db` in the top row, Alt+8 in the JetBrains keys, View → Database panel) shows
+the databases and their tables in the left column, under files and git. With it focused,
+`sql connect <path>` adds a database to it. Enter on a table opens its rows as a console tab in
+the code tab's main area (`shop.db: people`), next to the open files; Enter on a database opens an
+empty console on it, and `+ new connection` opens the form in one. A console is the SQL pane
+without its tree: while it has focus, `sql …` commands go to it rather than to the SQL tab.
+(The SQL tab goes in a later step; until then both work.)
+
 | Action | Command / key |
 | --- | --- |
 | Open an existing database, read-only | `sql connect <path>` |
