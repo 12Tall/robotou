@@ -1,9 +1,9 @@
 # robotou
 
-A terminal workspace (TUI) for coding, AI agents, SQL and office work, written in Rust.
+A terminal workspace (TUI) for coding, AI agents and SQL, written in Rust.
 
-> Status: early. Milestones 1–5, SQLite and the settings editor are implemented; office is still a
-> placeholder. See the [roadmap](docs/roadmap.md) for remaining work and validation.
+> Status: early. Milestones 1–7, SQLite and the settings editor are implemented. See the
+> [roadmap](docs/roadmap.md) for remaining work and validation.
 
 ## Available now
 

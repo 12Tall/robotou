@@ -71,7 +71,8 @@ tmux).
 
 ### Deferred product areas
 
-- [ ] Office workspace: define supported document types and operations before implementation.
+- [ ] ~~Office workspace~~: removed on 2026-12-05 (it was a hidden placeholder tab); an older
+      session's office tab is dropped when it loads.
 - [ ] ~~Chromium browser mode~~ (#76): removed on 2026-12-05 to focus on the terminal and the
       backend; the browser is text only (no JavaScript, no pixel view).
 - [ ] Plugin system: define extension API and permissions before implementation.

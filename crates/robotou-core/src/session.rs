@@ -232,7 +232,9 @@ mod tests {
     fn into_parts_clamps_bad_active_index() {
         let mut file = sample();
         file.active = 99;
-        file.tabs[4].hidden = true;
+        // Clamped to the last tab, which is hidden: the first visible one instead.
+        let last = file.tabs.len() - 1;
+        file.tabs[last].hidden = true;
         let (ws, _) = file.into_parts();
         assert_eq!(ws.active, 0);
     }

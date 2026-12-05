@@ -32,8 +32,11 @@ impl Default for DockVisibility {
     }
 }
 
-/// The default tabs, in order. `office` starts hidden.
-pub const DEFAULT_TABS: [&str; 7] = ["code", "sql", "web", "otp", "mail", "settings", "office"];
+/// The default tabs, in order.
+pub const DEFAULT_TABS: [&str; 6] = ["code", "sql", "web", "otp", "mail", "settings"];
+
+/// Tabs older sessions may hold that robotou no longer has: dropped when a session loads.
+pub const RETIRED_TABS: [&str; 1] = ["office"];
 
 /// One workspace tab: a name, a centre split tree and the docks it shows.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -161,7 +164,7 @@ impl Workspace {
         }
     }
 
-    /// The default tabs: code, sql, web, otp, mail, settings, and office (hidden). Each holds one pane
+    /// The default tabs: code, sql, web, otp, mail and settings. Each holds one pane
     /// with a fresh id; the caller maps ids to pane kinds.
     pub fn default_tabs() -> Self {
         let mut ws = Workspace {
@@ -173,11 +176,29 @@ impl Workspace {
         };
         for name in DEFAULT_TABS {
             let pane = ws.alloc_pane_id();
-            let mut tab = Tab::new(name, pane);
-            tab.hidden = name == "office";
-            ws.tabs.push(tab);
+            ws.tabs.push(Tab::new(name, pane));
         }
         ws
+    }
+
+    /// Drops the tabs of [`RETIRED_TABS`] an older session holds, keeping the active tab when it
+    /// stays (else the first visible one). Never drops every tab.
+    pub fn drop_retired_tabs(&mut self) {
+        let retired = |t: &Tab| RETIRED_TABS.iter().any(|n| t.name.eq_ignore_ascii_case(n));
+        if self.tabs.iter().all(retired) || !self.tabs.iter().any(retired) {
+            return;
+        }
+        let active_retired = retired(&self.tabs[self.active]);
+        let kept_up_to_active = self.tabs[..=self.active]
+            .iter()
+            .filter(|t| !retired(t))
+            .count();
+        self.tabs.retain(|t| !retired(t));
+        self.active = if active_retired {
+            self.visible_indices().first().copied().unwrap_or(0)
+        } else {
+            kept_up_to_active - 1
+        };
     }
 
     /// Adds the default tab `name` when an older session lacks it, in its default place
@@ -310,21 +331,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_tabs_have_spec_names_and_hidden_office() {
+    fn default_tabs_have_spec_names() {
         let ws = Workspace::default_tabs();
         let names: Vec<&str> = ws.tabs.iter().map(|t| t.name.as_str()).collect();
-        assert_eq!(
-            names,
-            ["code", "sql", "web", "otp", "mail", "settings", "office"]
-        );
-        assert!(ws.tabs[6].hidden);
+        assert_eq!(names, ["code", "sql", "web", "otp", "mail", "settings"]);
+        assert!(ws.tabs.iter().all(|t| !t.hidden));
         assert_eq!(ws.active, 0);
-        assert_eq!(ws.pane_ids().len(), 7);
+        assert_eq!(ws.pane_ids().len(), 6);
+    }
+
+    #[test]
+    fn an_older_sessions_office_tab_is_dropped() {
+        let mut ws = Workspace::default_tabs();
+        ws.tabs.insert(2, Tab::new("office", PaneId(90)));
+        ws.tabs.push(Tab::new("Office", PaneId(91)));
+        ws.active = 4; // otp, after the first office
+        ws.drop_retired_tabs();
+        let names: Vec<&str> = ws.tabs.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["code", "sql", "web", "otp", "mail", "settings"]);
+        assert_eq!(ws.active_tab().name, "otp", "the active tab stays");
+
+        let mut on_office = Workspace::default_tabs();
+        on_office.tabs.push(Tab::new("office", PaneId(90)));
+        on_office.active = 6;
+        on_office.drop_retired_tabs();
+        assert_eq!(on_office.active_tab().name, "code");
+
+        let mut only = Workspace::new(vec![Tab::new("office", PaneId(1))]);
+        only.drop_retired_tabs();
+        assert_eq!(only.tabs.len(), 1, "never every tab");
     }
 
     #[test]
     fn next_and_prev_skip_hidden_tabs_and_wrap() {
         let mut ws = Workspace::default_tabs();
+        let mut hidden = Tab::new("extra", PaneId(90));
+        hidden.hidden = true;
+        ws.tabs.push(hidden);
         assert_eq!(ws.active_tab().name, "code");
         assert!(ws.next_tab());
         assert_eq!(ws.active_tab().name, "sql");
@@ -333,10 +376,10 @@ mod tests {
         assert!(ws.next_tab());
         assert!(ws.next_tab());
         assert_eq!(ws.active_tab().name, "settings");
-        // office is hidden, so next wraps to code.
+        // extra is hidden, so next wraps to code.
         assert!(ws.next_tab());
         assert_eq!(ws.active_tab().name, "code");
-        // prev from code skips hidden office and lands on settings.
+        // prev from code skips hidden extra and lands on settings.
         assert!(ws.prev_tab());
         assert_eq!(ws.active_tab().name, "settings");
     }
@@ -344,6 +387,9 @@ mod tests {
     #[test]
     fn numbering_skips_hidden_tabs() {
         let mut ws = Workspace::default_tabs();
+        let mut hidden = Tab::new("extra", PaneId(90));
+        hidden.hidden = true;
+        ws.tabs.push(hidden);
         assert_eq!(ws.tab_number(0), Some(1));
         assert_eq!(ws.tab_number(5), Some(6));
         assert_eq!(ws.tab_number(6), None);
@@ -360,10 +406,7 @@ mod tests {
         let id = ws.ensure_default_tab("otp").unwrap();
         let mail = ws.ensure_default_tab("mail").unwrap();
         let names: Vec<&str> = ws.tabs.iter().map(|t| t.name.as_str()).collect();
-        assert_eq!(
-            names,
-            ["code", "sql", "web", "otp", "mail", "settings", "office"]
-        );
+        assert_eq!(names, ["code", "sql", "web", "otp", "mail", "settings"]);
         assert_eq!(ws.active_tab().name, "settings", "the active tab stays");
         assert_eq!(ws.tabs[3].layout.pane_ids(), [id]);
         assert_eq!(ws.tabs[4].layout.pane_ids(), [mail]);
@@ -381,8 +424,9 @@ mod tests {
     #[test]
     fn select_by_name_unhides_and_activates() {
         let mut ws = Workspace::default_tabs();
-        assert!(ws.select_tab_named("OFFICE"));
-        assert_eq!(ws.active_tab().name, "office");
+        ws.tabs[2].hidden = true;
+        assert!(ws.select_tab_named("WEB"));
+        assert_eq!(ws.active_tab().name, "web");
         assert!(!ws.active_tab().hidden);
         assert!(!ws.select_tab_named("nope"));
     }

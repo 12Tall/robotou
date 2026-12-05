@@ -359,24 +359,30 @@ fn command_line_after_tab_completion_screen() {
 }
 
 #[test]
-fn alt_page_down_skips_hidden_office_when_wrapping() {
+fn alt_page_down_skips_hidden_tabs_when_wrapping() {
     let mut app = App::new_default();
-    for _ in 0..5 {
+    // Hide the web tab: paging steps over it.
+    app.ws.tabs[2].hidden = true;
+    press(&mut app, KeyCode::PageDown, KeyModifiers::ALT);
+    assert_eq!(active_name(&app), "sql");
+    press(&mut app, KeyCode::PageDown, KeyModifiers::ALT);
+    assert_eq!(active_name(&app), "otp", "web is hidden");
+    for _ in 0..2 {
         press(&mut app, KeyCode::PageDown, KeyModifiers::ALT);
     }
     assert_eq!(active_name(&app), "settings");
     press(&mut app, KeyCode::PageDown, KeyModifiers::ALT);
-    assert_eq!(
-        active_name(&app),
-        "code",
-        "settings -> office is hidden, so wrap to code"
-    );
+    assert_eq!(active_name(&app), "code", "wraps after the last tab");
     press(&mut app, KeyCode::PageDown, KeyModifiers::ALT);
     assert_eq!(active_name(&app), "sql");
     press(&mut app, KeyCode::PageUp, KeyModifiers::ALT);
     assert_eq!(active_name(&app), "code");
     press(&mut app, KeyCode::PageUp, KeyModifiers::ALT);
-    assert_eq!(active_name(&app), "settings", "prev from code skips office");
+    assert_eq!(
+        active_name(&app),
+        "settings",
+        "prev from code wraps to the last tab"
+    );
 }
 
 #[test]

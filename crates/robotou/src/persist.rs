@@ -279,6 +279,8 @@ pub fn check_openable(file: &SessionFile, name: &str) -> anyhow::Result<()> {
 /// their kind, so their ids survive the round trip. Missing panes are replaced, orphans dropped.
 fn restore_parts(file: SessionFile) -> (Workspace, HashMap<PaneId, Box<dyn Pane>>, DockPanes) {
     let (mut ws, records) = file.into_parts();
+    // Tabs robotou no longer has (office); their panes go with the unused ones below.
+    ws.drop_retired_tabs();
     let mut panes: HashMap<PaneId, Box<dyn Pane>> = HashMap::new();
     for record in &records {
         panes.insert(record.id, make_pane(&record.kind, &record.state));
