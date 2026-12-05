@@ -2,7 +2,7 @@
 name = "robotou"
 version.workspace = true
 edition.workspace = true
-description = "A terminal workspace for coding, agents, SQL and office work"
+description = "A terminal workspace for coding, agents and SQL"
 publish = false
 
 [[bin]]
