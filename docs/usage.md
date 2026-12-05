@@ -654,8 +654,11 @@ opens it as a console tab, with its drafts and connections.
 **The db panel** (`db` in the top row, Alt+8 in the JetBrains keys, View → Database panel) shows
 the databases and their tables in the left column, under files and git. With it focused,
 `sql connect <path>` adds a database to it. Enter on a table opens its rows as a console tab in
-the code tab's main area (`shop.db: people`); Enter on a database opens an empty console on it,
-and `+ new connection` opens the form in one. Below, "the SQL pane" is a console.
+the code tab's main area (`shop.db: people`), or goes to that tab when it is already open; Enter
+on a database opens an empty console on it, and `+ new connection` (or `n`) opens the form in
+one. `r` lists the tables again; Delete removes a saved connection from `connections.toml` after
+asking (press it again; the database file is untouched). `tab sql` shows the panel too. Below,
+"the SQL pane" is a console.
 
 | Action | Command / key |
 | --- | --- |

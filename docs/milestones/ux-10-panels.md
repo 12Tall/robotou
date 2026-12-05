@@ -99,3 +99,12 @@ columns.
   other's accounts. Folder and message tabs are deduplicated and kept with the session; a
   session that had the mail tab shows the panel in the code tab. `tab sql` shows the db panel.
   Deviation: a draft is not kept with the session (a restored draft tab opens empty).
+- UX-10.4: older sessions were already migrated in 10.2b (the SQL tab's panes become console
+  tabs) and 10.3 (the mail tab becomes the panel). This step adds the db panel's `n`, `r` and
+  Delete (asks once; forgets the saved entry, not the file), reuses the console tab of a table
+  opened again, makes the console a `sql` command opens when there is none a real console (no
+  tree, titled `console`), keeps the app's tests off the user's mail vault, and adds the
+  `panels_and_stacked_tabs` screens at 100 and 200 columns. Middle click already closes a
+  stack's tab. Left for UX-9.4: dragging tabs to reorder them.
+
+UX-10 is done.

@@ -1186,7 +1186,7 @@ impl App {
                 if self.ws.select_tab_named("code") {
                     self.after_tab_change();
                 }
-                let id = self.open_in_stack(make_pane(&PaneKind::Sql, &Value::Null));
+                let id = self.open_in_stack(Box::new(crate::panes::sql::SqlPane::blank_console()));
                 let remote = self.remote.workspace.is_some();
                 self.tell_sql_panes(remote);
                 id
@@ -1217,6 +1217,36 @@ impl App {
     /// `sql.open_console <path> [table]` (`--new`: the new connection form): a console as a tab
     /// of the code tab's main area, from the db panel.
     fn open_sql_console(&mut self, args: &[String]) -> anyhow::Result<()> {
+        // The same table again goes to its console.
+        if let [path, table] = args {
+            let name = std::path::Path::new(path)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.clone());
+            let console = format!("{name}: {table}");
+            let found = self.ws.tabs.iter().enumerate().find_map(|(index, tab)| {
+                tab.layout
+                    .pane_ids()
+                    .into_iter()
+                    .find(|id| {
+                        self.panes.get(id).is_some_and(|p| {
+                            let state = p.save_state();
+                            p.kind() == PaneKind::Sql
+                                && state["console"] == console.as_str()
+                                && state["path"] == path.as_str()
+                        })
+                    })
+                    .map(|id| (index, id))
+            });
+            if let Some((index, id)) = found {
+                if index != self.ws.active {
+                    self.ws.active = index;
+                    self.after_tab_change();
+                }
+                self.focus_pane(id);
+                return Ok(());
+            }
+        }
         let pane = match args {
             [flag] if flag == "--new" => crate::panes::sql::SqlPane::console_with_wizard(),
             [path] => crate::panes::sql::SqlPane::console(PathBuf::from(path), None),

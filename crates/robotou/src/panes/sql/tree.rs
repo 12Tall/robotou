@@ -2,6 +2,7 @@
 //! table's columns with their keys. Ported from draft PR #8 (`pane/tree.rs`). The rows are
 //! built from the connections on every use, so the selection is an index into them.
 
+use robotou_core::t;
 use std::path::PathBuf;
 
 use ratatui::{
@@ -252,6 +253,9 @@ impl SqlPane {
 
     /// A key while the tree has the focus. Returns false for keys it leaves alone.
     pub(super) fn tree_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> bool {
+        if key.code != KeyCode::Delete {
+            self.forget_armed = None;
+        }
         let nodes = self.tree.nodes(&self.conns, &self.saved);
         let last = nodes.len().saturating_sub(1);
         let node = nodes.get(self.tree.selected).cloned();
@@ -290,6 +294,52 @@ impl SqlPane {
                     let result = self.activate(&node, ctx);
                     self.report(result, ctx);
                 }
+            }
+            // The db panel: n a new connection (in a console), r the tables again, Delete
+            // forgets a saved connection after asking once.
+            KeyCode::Char('n') if self.panel => {
+                ctx.run("sql.open_console", vec!["--new".to_string()]);
+            }
+            KeyCode::Char('r') if self.panel => {
+                let c = match node {
+                    Some(Node::Conn(c) | Node::Table(c, _) | Node::Column(c, _, _)) => Some(c),
+                    _ => None,
+                };
+                let result = match c {
+                    Some(c) => self.switch(c).and_then(|()| self.tables()),
+                    None => Err(anyhow::anyhow!(t!("choose an open database first"))),
+                };
+                self.report(result, ctx);
+            }
+            KeyCode::Delete if self.panel => {
+                let name = match node {
+                    Some(Node::Saved(i)) => self.saved.databases.get(i).map(|e| e.name.clone()),
+                    Some(Node::Conn(c)) => self.conns[c]
+                        .path
+                        .as_ref()
+                        .and_then(|p| self.saved.for_path(p))
+                        .map(|e| e.name.clone()),
+                    _ => None,
+                };
+                let result = match name {
+                    None => Err(anyhow::anyhow!(t!(
+                        "only a saved connection can be removed here"
+                    ))),
+                    Some(name) if self.forget_armed.as_deref() == Some(name.as_str()) => {
+                        self.forget_armed = None;
+                        self.forget_connection(&name)
+                    }
+                    Some(name) => {
+                        self.message = t!(
+                            "Delete again removes {name} from connections.toml; the file is untouched.",
+                            name
+                        );
+                        ctx.notify(self.message.clone());
+                        self.forget_armed = Some(name);
+                        Ok(())
+                    }
+                };
+                self.report(result, ctx);
             }
             // In the db panel the rows open in a console, as with Enter.
             KeyCode::Char('v') if self.panel => {
