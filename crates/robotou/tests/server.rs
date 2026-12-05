@@ -1,7 +1,7 @@
 //! The real binary as the server that keeps terminals: `robotou server attach` in a pseudo
 //! terminal, as the terminal pane runs it, starts the server, shows a shell, and leaves it
 //! running when it is killed; the next attach shows its screen again. Ignored by default because
-//! it starts a detached server process; CI runs it on Linux, Windows and macOS with
+//! it starts a detached server process; CI runs it on Linux and Windows with
 //! `cargo test -p robotou --test server -- --ignored`.
 
 use std::io::Read;

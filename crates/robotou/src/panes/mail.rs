@@ -65,10 +65,6 @@ fn open_in_system_browser(url: &str) -> bool {
         let mut c = Command::new("rundll32");
         c.args(["url.dll,FileProtocolHandler", url]);
         c
-    } else if cfg!(target_os = "macos") {
-        let mut c = Command::new("open");
-        c.arg(url);
-        c
     } else {
         let mut c = Command::new("xdg-open");
         c.arg(url);

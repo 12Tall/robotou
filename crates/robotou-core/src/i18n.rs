@@ -125,7 +125,7 @@ pub fn resolve(setting: Option<&str>) -> Result<Lang, String> {
 }
 
 /// The system's language: the first of `LC_ALL`, `LC_MESSAGES` and `LANG` that is set, then
-/// the system's own setting (Windows, macOS); English when it is none of robotou's.
+/// the system's own setting (Windows); English when it is none of robotou's.
 pub fn system() -> Lang {
     let from_env = ["LC_ALL", "LC_MESSAGES", "LANG"]
         .iter()

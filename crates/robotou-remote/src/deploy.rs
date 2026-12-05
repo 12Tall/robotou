@@ -27,7 +27,6 @@ pub fn target_for(caps: &Capabilities) -> Option<&'static str> {
         // Static builds, so the host's libc does not matter.
         ("Linux", "x86_64" | "amd64") => Some("x86_64-unknown-linux-musl"),
         ("Linux", "aarch64" | "arm64") => Some("aarch64-unknown-linux-musl"),
-        ("Darwin", "arm64" | "aarch64") => Some("aarch64-apple-darwin"),
         ("Windows", "x86_64") => Some("x86_64-pc-windows-msvc"),
         _ => None,
     }
@@ -250,7 +249,8 @@ mod tests {
         );
         assert_eq!(
             target_for(&caps("Darwin", "arm64")),
-            Some("aarch64-apple-darwin")
+            None,
+            "macOS is not supported"
         );
         assert_eq!(target_for(&caps("Linux", "armv7l")), None);
         assert_eq!(target_for(&caps("FreeBSD", "amd64")), None);
