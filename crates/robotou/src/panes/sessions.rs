@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use ratatui::buffer::Buffer;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -16,7 +16,7 @@ use robotou_core::t;
 use robotou_core::tmux::{short_duration, SessionPlace, SessionRow, SessionsView};
 use robotou_core::{Ctx, Handled, Pane, PaneEvent, PaneKind};
 
-use super::list::{render_rows, ListCursor};
+use super::list::{enter, render_rows, ListCursor, ListMouse};
 
 /// The Sessions tab.
 #[derive(Default)]
@@ -224,6 +224,19 @@ impl Pane for SessionsPane {
         Handled::Yes
     }
 
+    fn handle_mouse(&mut self, ev: MouseEvent, ctx: &mut Ctx) -> Handled {
+        // A question being asked takes keys, not clicks.
+        if self.confirm.is_some() {
+            return Handled::No;
+        }
+        let rows = self.lines().1;
+        match self.cursor.mouse(&ev, ctx.double_click(), &rows) {
+            Some(ListMouse::Activate) => self.handle_key(enter(), ctx),
+            Some(ListMouse::Moved) => Handled::Yes,
+            None => Handled::No,
+        }
+    }
+
     fn handle_event(&mut self, ev: &PaneEvent, _ctx: &mut Ctx) {
         if let PaneEvent::Sessions(view) = ev {
             // The highlight stays on the same session when the list changes under it.
@@ -389,5 +402,33 @@ mod tests {
         };
         pane.handle_event(&PaneEvent::Sessions(Arc::new(empty)), &mut ctx);
         assert!(pane.confirm.is_none());
+    }
+
+    #[test]
+    fn click_selects_a_session_and_a_double_click_shows_it() {
+        let mut pane = pane();
+        let (_, at) = pane.lines();
+        let mut ctx = Ctx::new();
+        assert_eq!(
+            pane.handle_mouse(crate::panes::list::click_at(at[1] as u16), &mut ctx),
+            Handled::Yes
+        );
+        assert_eq!(pane.cursor.selected, 1);
+        ctx.set_double_click(true);
+        pane.handle_mouse(crate::panes::list::click_at(at[0] as u16), &mut ctx);
+        assert_eq!(
+            runs(&mut ctx),
+            [(
+                "sessions.show".into(),
+                vec!["local".into(), "robotou-12345678-1".into()]
+            )]
+        );
+        // While asking whether to end one, clicks do nothing.
+        pane.handle_key(key(KeyCode::Char('x')), &mut ctx);
+        assert_eq!(
+            pane.handle_mouse(crate::panes::list::click_at(at[1] as u16), &mut ctx),
+            Handled::No
+        );
+        assert_eq!(pane.cursor.selected, 0);
     }
 }

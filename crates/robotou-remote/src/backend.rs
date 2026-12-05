@@ -277,6 +277,22 @@ impl FileSystemBackend for RemoteBackend {
         self.with_session(|client| self.walk(client, cap))
             .map_err(to_io)
     }
+
+    fn read_file(&self, path: &RelPath, limit: u64) -> io::Result<Vec<u8>> {
+        self.fetch(path, limit).map(|fetched| fetched.data)
+    }
+
+    fn write_file(&self, path: &RelPath, data: &[u8], overwrite: bool) -> io::Result<()> {
+        let base = if overwrite { Base::Any } else { Base::New };
+        match self.store(path, data, base) {
+            Ok(_) => Ok(()),
+            Err(StoreError::Conflict(_)) => Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("{} already exists on the host", path.as_str()),
+            )),
+            Err(StoreError::Failed(err)) => Err(err),
+        }
+    }
 }
 
 impl RemoteFiles for RemoteBackend {

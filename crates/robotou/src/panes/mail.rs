@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ratatui::buffer::Buffer;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -39,7 +39,7 @@ use unicode_width::UnicodeWidthStr;
 use zeroize::Zeroizing;
 
 use self::fields::{Field, Form, FormField};
-use super::list::{render_rows, ListCursor};
+use super::list::{enter, render_rows, rows_from, ListCursor, ListMouse, WHEEL_STEP};
 
 /// How long the tab stays open without a key press in it.
 pub const AUTO_LOCK: Duration = Duration::from_secs(10 * 60);
@@ -1870,6 +1870,56 @@ impl Pane for MailPane {
                 }
                 Handled::Yes
             }
+        }
+    }
+
+    /// The folder and message lists take clicks and the wheel (a double click opens, as Enter
+    /// does); the wheel scrolls a message being read. Forms and questions take keys only.
+    fn handle_mouse(&mut self, ev: MouseEvent, ctx: &mut Ctx) -> Handled {
+        // Each folder or message is one row whatever the width.
+        let (_, selected_line) = self.lines(80);
+        let Some(open) = self.open_mut() else {
+            return Handled::No;
+        };
+        if open.confirm.is_some() {
+            return Handled::No;
+        }
+        let current = open.current;
+        let list = match &mut open.view {
+            View::Read(_) => {
+                let key = match ev.kind {
+                    MouseEventKind::ScrollUp => KeyCode::Up,
+                    MouseEventKind::ScrollDown => KeyCode::Down,
+                    _ => return Handled::No,
+                };
+                for _ in 0..WHEEL_STEP {
+                    self.handle_key(KeyEvent::new(key, KeyModifiers::NONE), ctx);
+                }
+                return Handled::Yes;
+            }
+            View::Folders(cursor) => {
+                let count = open.boxes.get(current).map_or(0, |b| b.folders.len());
+                Some((cursor, count))
+            }
+            View::List => open.boxes.get_mut(current).map(|b| {
+                let count = b.messages.len();
+                (&mut b.cursor, count)
+            }),
+            _ => None,
+        };
+        let (Some((cursor, count)), Some(line)) = (list, selected_line) else {
+            return Handled::No;
+        };
+        // The items are drawn one per row, the selected one at `line`.
+        let rows = rows_from(line - cursor.selected, count);
+        match cursor.mouse(&ev, ctx.double_click(), &rows) {
+            Some(ListMouse::Activate) => self.handle_key(enter(), ctx),
+            Some(ListMouse::Moved) => {
+                self.last_key = Instant::now();
+                self.keyring.touch();
+                Handled::Yes
+            }
+            None => Handled::No,
         }
     }
 

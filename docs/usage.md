@@ -116,6 +116,26 @@ first, as on quit). `robotou <folder>` starts in a folder; a plain `robotou` sta
 workspace; `robotou --session <name>` with a named session. The recent list is kept in
 `<data>/recent.json`.
 
+### Files panel
+
+↑↓ choose, ←/→ fold and unfold, Enter opens a file (or folds a folder), `r` or F5 reads the tree
+again. Two keys copy files between this machine and the workspace, which matters most in a remote
+workspace (the copy then goes over SFTP):
+
+- `u` (`files upload [--overwrite] <local file>`) copies a file of this machine into the selected
+  folder, or the selected file's folder, and selects it;
+- `d` (`files download [--overwrite] [local path]`) copies the selected file to this machine: the
+  command line is filled in with `~/Downloads/<name>` (your home folder when there is no
+  Downloads); a folder given as the path takes the file's name.
+
+A file that is already there is not replaced unless `--overwrite` is given. One copy runs at a
+time, in the background, up to 256 MB; the status bar says when it is done.
+
+### Lists and the mouse
+
+In the list panes (Problems, Usages, Debug, Sessions, and the lists of the 2FA and Mail tabs) a
+click selects an item, a double click does what Enter does, and the wheel moves the selection.
+
 ### Right-click menu
 
 A right click on a pane opens its menu at the pointer: in the editor cut, copy, paste, select all,
@@ -753,7 +773,8 @@ imports it with the same passphrase (import, choosing an Ente Auth encrypted exp
 
 `i` imports either of Ente Auth's exports (its data export, encrypted or plain): the encrypted one
 asks for its export password, the plain text one is a list of `otpauth://` URIs, which most
-other authenticator apps export too. Codes already in the vault are skipped, and lines that
+other authenticator apps export too. Tab completes the file's path as a shell does (`~` is your
+home folder; several matches are listed). Codes already in the vault are skipped, and lines that
 are not codes are counted and named. Delete a plain export once imported: it holds every
 secret unencrypted.
 

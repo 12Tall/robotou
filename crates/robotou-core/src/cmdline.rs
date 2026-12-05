@@ -35,6 +35,19 @@ pub fn rest_after(line: &str, words: usize) -> &str {
     rest.trim()
 }
 
+/// A typed path with `~/` (or a lone `~`) read as the home folder; other paths are kept as they
+/// are.
+pub fn expand_home(text: &str) -> std::path::PathBuf {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    match (text, home) {
+        ("~", Some(home)) => home.into(),
+        (_, Some(home)) if text.starts_with("~/") => {
+            std::path::PathBuf::from(home).join(&text[2..])
+        }
+        _ => std::path::PathBuf::from(text),
+    }
+}
+
 fn split_words(text: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut current = String::new();

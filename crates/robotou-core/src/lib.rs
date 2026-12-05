@@ -19,6 +19,7 @@ pub mod layout;
 pub mod links;
 pub mod lsp;
 pub mod pane;
+pub mod path_complete;
 pub mod session;
 pub mod tabstrip;
 pub mod theme;

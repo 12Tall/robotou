@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use ratatui::buffer::Buffer;
-use ratatui::crossterm::event::{KeyCode, KeyEvent};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseEvent};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -14,7 +14,7 @@ use ratatui::widgets::{Paragraph, Widget};
 use robotou_core::i18n::tr;
 use robotou_core::{Ctx, DebugView, Handled, Pane, PaneEvent, PaneKind};
 
-use super::list::{display_path, render_rows, ListCursor};
+use super::list::{display_path, enter, render_rows, ListCursor, ListMouse};
 
 /// Output lines shown at the bottom of the pane.
 const OUTPUT_SHOWN: usize = 12;
@@ -203,6 +203,15 @@ impl Pane for DebugPane {
         Handled::Yes
     }
 
+    fn handle_mouse(&mut self, ev: MouseEvent, ctx: &mut Ctx) -> Handled {
+        let rows = Self::actionable(&self.rows());
+        match self.cursor.mouse(&ev, ctx.double_click(), &rows) {
+            Some(ListMouse::Activate) => self.handle_key(enter(), ctx),
+            Some(ListMouse::Moved) => Handled::Yes,
+            None => Handled::No,
+        }
+    }
+
     fn handle_event(&mut self, ev: &PaneEvent, _ctx: &mut Ctx) {
         if let PaneEvent::Debug(view) = ev {
             self.view = Arc::clone(view);
@@ -220,5 +229,48 @@ impl Pane for DebugPane {
         .into_iter()
         .map(|(key, label)| (key.to_string(), label.to_string()))
         .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::panes::list::click_at;
+
+    fn runs(ctx: &mut Ctx) -> Vec<(String, Vec<String>)> {
+        ctx.take_requests()
+            .into_iter()
+            .filter_map(|r| match r {
+                robotou_core::Request::Run { command, args } => Some((command.to_string(), args)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn clicks_pick_the_rows_enter_acts_on() {
+        let mut pane = DebugPane::from_state(&serde_json::Value::Null);
+        let view = DebugView {
+            status: "paused".into(),
+            breakpoints: vec![("/p/a.rs".into(), 3, true), ("/p/b.rs".into(), 9, false)],
+            ..DebugView::default()
+        };
+        pane.handle_event(&PaneEvent::Debug(Arc::new(view)), &mut Ctx::new());
+        let rows = pane.rows();
+        let actionable = DebugPane::actionable(&rows);
+        assert_eq!(actionable.len(), 2);
+        let mut ctx = Ctx::new();
+        let header = (0..actionable[0]).last().unwrap() as u16;
+        assert_eq!(pane.handle_mouse(click_at(header), &mut ctx), Handled::No);
+        ctx.set_double_click(true);
+        pane.handle_mouse(click_at(actionable[1] as u16), &mut ctx);
+        assert_eq!(pane.cursor.selected, 1);
+        assert_eq!(
+            runs(&mut ctx),
+            [(
+                "lsp.jump".into(),
+                vec!["/p/b.rs".into(), "8".into(), "0".into()]
+            )]
+        );
     }
 }

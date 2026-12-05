@@ -2163,3 +2163,36 @@ fn otp_is_a_top_tab_and_otp_lock_works_from_any_tab() {
     app.execute("tab.goto", vec!["code".into()]).unwrap();
     app.execute("otp.lock", Vec::new()).unwrap();
 }
+
+#[test]
+fn u_in_the_files_panel_uploads_the_file_typed_on_the_command_line() {
+    let project = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let source = outside.path().join("data.csv");
+    std::fs::write(&source, "a,b\n").unwrap();
+    let mut app = App::new_default();
+    let mut files = robotou_files::FilesPane::new(project.path());
+    assert!(files.wait_idle(Duration::from_secs(10)));
+    app.panes.insert(app.docks.files, Box::new(files));
+    press(&mut app, KeyCode::Char('1'), KeyModifiers::ALT);
+    assert_eq!(app.focus, Focus::Dock(DockKind::Files));
+    press(&mut app, KeyCode::Char('u'), KeyModifiers::NONE);
+    match &app.mode {
+        Mode::CmdLine(state) => assert_eq!(state.text(), "upload "),
+        other => panic!("expected the command line, got {other:?}"),
+    }
+    type_text(&mut app, &source.display().to_string());
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    let uploaded = project.path().join("data.csv");
+    let start = Instant::now();
+    while !status_text(&app).is_some_and(|s| s.starts_with("uploaded")) {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            status_text(&app)
+        );
+        app.tick();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(std::fs::read_to_string(&uploaded).unwrap(), "a,b\n");
+}

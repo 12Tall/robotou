@@ -17,3 +17,6 @@ nucleo-matcher.workspace = true
 thiserror.workspace = true
 unicode-width.workspace = true
 sys-locale.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
