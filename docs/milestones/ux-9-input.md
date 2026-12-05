@@ -322,4 +322,11 @@ useful.
   toolbar's actions (dimmed when they do not apply), and every menu ends with `all actions…`.
   Hover in code (the language server's hover after 800 ms in the editor) comes with the editor's
   part of UX-9.4b.
+- UX-9.4b, files panel: `n` new file, `N` new folder (also `+` and `+/` on the title row), F2
+  rename, `m` move, and dragging an entry onto a folder, which marks the folder and puts `files
+  move … --into …` on the command line to confirm. `FileSystemBackend` gained `create_dir` and
+  `rename`, both never replacing (SFTP checks with `lstat` first, since `posix-rename` replaces);
+  locally and over SFTP, tested against `sftp-server`. Panes give tooltips for their own cells
+  (`Pane::tooltip`); a files row shows its path and git state. Left out: the file size in the
+  tooltip (the listing has no sizes), and an editor following a moved file.
 

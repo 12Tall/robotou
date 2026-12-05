@@ -162,7 +162,7 @@ in that pane, and a dimmed one does not apply now:
 
 | Pane | Buttons |
 | --- | --- |
-| Files | `⟳` refresh, `.*` hidden files |
+| Files | `+` new file, `+/` new folder, `⟳` refresh, `.*` hidden files |
 | Git | `⟳` refresh, `✓` commit, `⇡` push |
 | Terminal | `+` new, `×` close |
 | SQL console | `▶` run, `▶▶` run all, `■` stop; the db panel `+` new connection |
@@ -213,6 +213,19 @@ workspace (the copy then goes over SFTP):
 
 A file that is already there is not replaced unless `--overwrite` is given. One copy runs at a
 time, in the background, up to 256 MB; the status bar says when it is done.
+
+New entries, renaming and moving work the same way, locally and on a host, and never replace
+anything already there:
+
+- `n` (`files new_file <path>`, or `+` on the title row) and `N` (`files new_folder <path>`,
+  `+/`) put the selected folder on the command line for the name; a new file opens.
+- F2 (`files rename <path> --to <name>`) puts the entry and its name on the command line to edit.
+- `m` (`files move <path> --into <folder>`, `.` for the top) moves the selected entry. Dragging a
+  file or folder onto a folder (or onto a file, for its folder) marks the folder green, and the
+  drop puts the move on the command line: Enter moves, Esc leaves it.
+
+A file open in the editor keeps its old path when it is moved or renamed: close it first.
+Resting the pointer on an entry shows its path from the top and its git state.
 
 ### Lists and the mouse
 

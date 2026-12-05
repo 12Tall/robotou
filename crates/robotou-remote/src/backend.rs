@@ -321,6 +321,43 @@ impl FileSystemBackend for RemoteBackend {
             Err(StoreError::Failed(err)) => Err(err),
         }
     }
+
+    fn create_dir(&self, path: &RelPath) -> io::Result<()> {
+        let remote = self.remote_path(path.as_str());
+        self.with_session(|client| {
+            if client.lstat(&remote).is_ok() {
+                return Ok(false);
+            }
+            client.mkdir(&remote, 0o755).map(|()| true)
+        })
+        .map_err(to_io)?
+        .then_some(())
+        .ok_or_else(|| exists(path))
+    }
+
+    fn rename(&self, from: &RelPath, to: &RelPath) -> io::Result<()> {
+        let (source, target) = (
+            self.remote_path(from.as_str()),
+            self.remote_path(to.as_str()),
+        );
+        // `posix-rename` would replace what is there: check first.
+        self.with_session(|client| {
+            if client.lstat(&target).is_ok() {
+                return Ok(false);
+            }
+            client.rename(&source, &target).map(|()| true)
+        })
+        .map_err(to_io)?
+        .then_some(())
+        .ok_or_else(|| exists(to))
+    }
+}
+
+fn exists(path: &RelPath) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        t!("{path} already exists on the host", path = path.as_str()),
+    )
 }
 
 impl RemoteFiles for RemoteBackend {

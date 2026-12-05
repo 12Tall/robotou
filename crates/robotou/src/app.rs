@@ -2189,6 +2189,25 @@ fn build_registry() -> CommandRegistry {
         )
         .slash("files upload")
         .args("[--overwrite] <local file>"),
+        CommandSpec::new("files.new_file", "Files: new file")
+            .slash("files new_file")
+            .args("<path>"),
+        CommandSpec::new("files.new_folder", "Files: new folder")
+            .slash("files new_folder")
+            .args("<path>"),
+        CommandSpec::new("files.rename", "Files: rename a file or folder")
+            .slash("files rename")
+            .args("<path> --to <name>"),
+        CommandSpec::new(
+            "files.move",
+            "Files: move a file or folder into another folder",
+        )
+        .slash("files move")
+        .args("<path> --into <folder>"),
+        CommandSpec::new("files.new_file_prompt", "Files: new file…"),
+        CommandSpec::new("files.new_folder_prompt", "Files: new folder…"),
+        CommandSpec::new("files.rename_prompt", "Files: rename the selected entry…"),
+        CommandSpec::new("files.move_prompt", "Files: move the selected entry…"),
         CommandSpec::new("files.download", "Files: download the selected file")
             .slash("files download")
             .args("[--overwrite] [local path]"),

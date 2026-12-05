@@ -4,7 +4,7 @@ assertion_line: 2439
 expression: "screen_at(&mut app, 100)"
 ---
 " File Edit View Go Run Help │  1 code   2 web   3 otp   4   files   git   db   mail   term   agent  "
-" files ───────────── ⟳  .* ┐ editor │ me@example.com (locked) │ console ────────────────── ▶  ▶▶  ■ "
+" files ────── +  +/  ⟳  .* ┐ editor │ me@example.com (locked) │ console ────────────────── ▶  ▶▶  ■ "
 " ▾ 🗁 project               │ SQL [READ ONLY] disconnected | no database                             "
 " │ ▸ 🗀 src                 │ Use sql connect <path> or sql create <new-path>.                       "
 " │   ⚑ .gitignore          │  1                                                                     "

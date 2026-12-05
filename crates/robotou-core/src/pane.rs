@@ -463,6 +463,11 @@ pub trait Pane {
     fn context_menu(&self) -> Vec<MenuItem> {
         self.menu()
     }
+    /// The tooltip for the cell `(column, row)` of the pane's inner area, when the pointer rests
+    /// there: one or two short lines.
+    fn tooltip(&self, _column: u16, _row: u16) -> Option<Vec<String>> {
+        None
+    }
     /// Entries for the context group of the shortcut menu.
     fn menu(&self) -> Vec<MenuItem> {
         Vec::new()
