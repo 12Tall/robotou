@@ -24,7 +24,9 @@ const RUN_TIMEOUT: Duration = Duration::from_secs(60);
 /// `uname -m`); `None` where no build is published.
 pub fn target_for(caps: &Capabilities) -> Option<&'static str> {
     match (caps.os.as_str(), caps.arch.as_str()) {
-        ("Linux", "x86_64" | "amd64") => Some("x86_64-unknown-linux-gnu"),
+        // Static builds, so the host's libc does not matter.
+        ("Linux", "x86_64" | "amd64") => Some("x86_64-unknown-linux-musl"),
+        ("Linux", "aarch64" | "arm64") => Some("aarch64-unknown-linux-musl"),
         ("Darwin", "arm64" | "aarch64") => Some("aarch64-apple-darwin"),
         _ => None,
     }
@@ -188,13 +190,17 @@ mod tests {
     fn hosts_get_the_build_of_their_platform_or_none() {
         assert_eq!(
             target_for(&caps("Linux", "x86_64")),
-            Some("x86_64-unknown-linux-gnu")
+            Some("x86_64-unknown-linux-musl")
+        );
+        assert_eq!(
+            target_for(&caps("Linux", "aarch64")),
+            Some("aarch64-unknown-linux-musl")
         );
         assert_eq!(
             target_for(&caps("Darwin", "arm64")),
             Some("aarch64-apple-darwin")
         );
-        assert_eq!(target_for(&caps("Linux", "aarch64")), None);
+        assert_eq!(target_for(&caps("Linux", "armv7l")), None);
         assert_eq!(target_for(&caps("FreeBSD", "amd64")), None);
         assert_eq!(target_for(&caps("Darwin", "x86_64")), None);
     }

@@ -422,7 +422,8 @@ While a remote workspace is open:
 - `remote server install` puts robotou's terminal server on a host that has neither (robotou
   suggests it once when you connect to one): it says what it will upload and where
   (`~/.robotou/bin/robotou`, no root), and runs only when you give the command again within 30
-  seconds. It takes the newest nightly for the host (Linux x86_64 or macOS arm64), checks its
+  seconds. It takes the newest nightly for the host (a static build for Linux x86_64 or arm64, or macOS
+  arm64), checks its
   SHA-256 here and on the host and that it runs there, then reconnects so `ssh status` shows it.
   `remote server remove` (also asked twice) stops that server, ending the terminals it keeps, and
   deletes what install put there;
