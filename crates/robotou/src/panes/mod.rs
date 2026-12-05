@@ -36,6 +36,7 @@ pub fn make_pane(kind: &PaneKind, state: &Value) -> Box<dyn robotou_core::Pane> 
         PaneKind::Agent => return Box::new(AgentPane::from_state(state)),
         PaneKind::Browser => return Box::new(BrowserPane::from_state(state)),
         PaneKind::Sql => return Box::new(sql::SqlPane::from_state(state)),
+        PaneKind::SqlPanel => return Box::new(sql::SqlPane::panel(state)),
         PaneKind::Settings => return Box::new(settings::SettingsPane::new()),
         PaneKind::Placeholder(name) if name == "settings" => {
             return Box::new(settings::SettingsPane::new());

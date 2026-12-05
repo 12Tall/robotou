@@ -31,6 +31,13 @@ fn display_cell(cell: &Cell) -> String {
 
 impl SqlPane {
     pub(super) fn draw(&mut self, area: Rect, buf: &mut Buffer, focused: bool) {
+        // The db panel is its tree, over the whole pane.
+        if self.panel {
+            self.tree.focus = true;
+            self.tree.area = Rect::new(0, 0, area.width, area.height);
+            self.draw_tree(area, buf, focused);
+            return;
+        }
         let mode = if self.conns[self.active].mode == OpenMode::ReadOnly {
             tr("READ ONLY")
         } else {

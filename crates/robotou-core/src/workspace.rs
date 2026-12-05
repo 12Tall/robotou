@@ -13,6 +13,8 @@ pub struct DockVisibility {
     pub files: bool,
     /// Git panel (left, under files).
     pub git: bool,
+    /// The db panel (left, under git).
+    pub db: bool,
     /// Terminal (bottom of the centre column).
     pub terminal: bool,
     /// Agent (right).
@@ -26,6 +28,7 @@ impl Default for DockVisibility {
         DockVisibility {
             files: true,
             git: false,
+            db: false,
             terminal: false,
             agent: false,
         }
@@ -224,6 +227,7 @@ impl Workspace {
         tab.docks = DockVisibility {
             files: false,
             git: false,
+            db: false,
             terminal: false,
             agent: false,
         };

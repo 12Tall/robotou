@@ -41,8 +41,10 @@ const DOCK_STEP: i32 = 2;
 pub enum DockKind {
     /// Project tree, left column, top.
     Files,
-    /// Git panel, left column, bottom.
+    /// Git panel, left column, under files.
     Git,
+    /// The db panel: databases and tables, left column, at the bottom.
+    Db,
     /// Terminal, bottom of the centre column.
     Terminal,
     /// Agent, right column.
@@ -51,9 +53,10 @@ pub enum DockKind {
 
 impl DockKind {
     /// All docks in the order the tab bar lists them.
-    pub const ALL: [DockKind; 4] = [
+    pub const ALL: [DockKind; 5] = [
         DockKind::Files,
         DockKind::Git,
+        DockKind::Db,
         DockKind::Terminal,
         DockKind::Agent,
     ];
@@ -63,6 +66,7 @@ impl DockKind {
         match self {
             DockKind::Files => "files",
             DockKind::Git => "git",
+            DockKind::Db => "db",
             DockKind::Terminal => "term",
             DockKind::Agent => "agent",
         }
@@ -73,6 +77,7 @@ impl DockKind {
         match self {
             DockKind::Files => PaneKind::Files,
             DockKind::Git => PaneKind::Git,
+            DockKind::Db => PaneKind::SqlPanel,
             DockKind::Terminal => PaneKind::Terminal,
             DockKind::Agent => PaneKind::Agent,
         }
@@ -83,6 +88,7 @@ impl DockKind {
         match self {
             DockKind::Files => tab.docks.files,
             DockKind::Git => tab.docks.git,
+            DockKind::Db => tab.docks.db,
             DockKind::Terminal => tab.docks.terminal,
             DockKind::Agent => tab.docks.agent,
         }
@@ -92,6 +98,7 @@ impl DockKind {
         match self {
             DockKind::Files => tab.docks.files = on,
             DockKind::Git => tab.docks.git = on,
+            DockKind::Db => tab.docks.db = on,
             DockKind::Terminal => tab.docks.terminal = on,
             DockKind::Agent => tab.docks.agent = on,
         }
@@ -114,6 +121,8 @@ pub struct DockPanes {
     pub files: PaneId,
     /// Git pane.
     pub git: PaneId,
+    /// The db panel.
+    pub db: PaneId,
     /// Terminal pane.
     pub terminal: PaneId,
     /// Agent pane.
@@ -126,6 +135,7 @@ impl DockPanes {
         match kind {
             DockKind::Files => self.files,
             DockKind::Git => self.git,
+            DockKind::Db => self.db,
             DockKind::Terminal => self.terminal,
             DockKind::Agent => self.agent,
         }
@@ -262,6 +272,8 @@ pub struct Geometry {
     pub files: Option<Rect>,
     /// The git panel, when shown.
     pub git: Option<Rect>,
+    /// The db panel, when shown.
+    pub db: Option<Rect>,
 }
 
 impl App {
@@ -352,6 +364,7 @@ impl App {
                 tab.docks = DockVisibility {
                     files: false,
                     git: false,
+                    db: false,
                     terminal: false,
                     agent: false,
                 };
@@ -359,6 +372,7 @@ impl App {
                 tab.docks = DockVisibility {
                     files: false,
                     git: false,
+                    db: false,
                     terminal: false,
                     agent: false,
                 };
@@ -382,6 +396,7 @@ impl App {
         let docks = DockPanes {
             files: new_dock(&mut ws, &mut panes, DockKind::Files, files_state),
             git: new_dock(&mut ws, &mut panes, DockKind::Git, &root_state),
+            db: new_dock(&mut ws, &mut panes, DockKind::Db, &Value::Null),
             terminal: new_dock(&mut ws, &mut panes, DockKind::Terminal, &root_state),
             agent: new_dock(&mut ws, &mut panes, DockKind::Agent, &Value::Null),
         };
@@ -485,7 +500,7 @@ impl App {
         let body = ui::regions(screen, self.hint_row()).body;
         let tab = self.ws.active_tab();
         let sizes = self.ws.docks;
-        let left_w = if tab.docks.files || tab.docks.git {
+        let left_w = if tab.docks.files || tab.docks.git || tab.docks.db {
             sizes.left_width
         } else {
             0
@@ -509,13 +524,23 @@ impl App {
         } else {
             (middle, None)
         };
+        // The db panel takes the lower half under files and git, or the whole column.
+        let upper_shown = tab.docks.files || tab.docks.git;
+        let (upper, db) = match (upper_shown, tab.docks.db) {
+            (true, true) => {
+                let (upper, db) = split_rect(left, SplitDir::Down, 0.5);
+                (upper, Some(db))
+            }
+            (false, true) => (left, Some(left)),
+            _ => (left, None),
+        };
         let (files, git) = match (tab.docks.files, tab.docks.git) {
             (true, true) => {
-                let (files, git) = split_rect(left, SplitDir::Down, sizes.left_split);
+                let (files, git) = split_rect(upper, SplitDir::Down, sizes.left_split);
                 (Some(files), Some(git))
             }
-            (true, false) => (Some(left), None),
-            (false, true) => (None, Some(left)),
+            (true, false) => (Some(upper), None),
+            (false, true) => (None, Some(upper)),
             (false, false) => (None, None),
         };
         Geometry {
@@ -526,6 +551,7 @@ impl App {
             bottom,
             files,
             git,
+            db,
         }
     }
 
@@ -542,6 +568,9 @@ impl App {
         }
         if let Some(rect) = geo.git {
             out.push((self.docks.git, rect));
+        }
+        if let Some(rect) = geo.db {
+            out.push((self.docks.db, rect));
         }
         out.extend(tab.layout.rects(geo.center));
         if let Some(rect) = geo.bottom {
@@ -563,7 +592,7 @@ impl App {
         let geo = self.geometry(screen);
         let body = geo.body;
         let mut out = Vec::new();
-        if geo.left.width >= 2 && (tab.docks.files || tab.docks.git) {
+        if geo.left.width >= 2 && (tab.docks.files || tab.docks.git || tab.docks.db) {
             // The left column's right border.
             let boundary = Rect {
                 x: geo.left.right() - 1,
@@ -572,14 +601,19 @@ impl App {
             };
             out.push((DividerId::LeftWidth, boundary, body));
         }
-        if let (Some(_), Some(git)) = (geo.files, geo.git) {
-            // The git panel's header row.
+        if let (Some(files), Some(git)) = (geo.files, geo.git) {
+            // The git panel's header row; it divides the part of the column above the db panel.
             let boundary = Rect {
                 y: git.y,
                 height: 1,
                 ..geo.left
             };
-            out.push((DividerId::LeftSplit, boundary, geo.left));
+            let area = Rect {
+                y: files.y,
+                height: git.bottom() - files.y,
+                ..geo.left
+            };
+            out.push((DividerId::LeftSplit, boundary, area));
         }
         if geo.right.width >= 2 && tab.docks.agent {
             // The centre column's right border.
@@ -1077,6 +1111,14 @@ impl App {
 
     /// SQL commands always target a SQL pane in the SQL workspace, even from another tab.
     pub(crate) fn run_sql_command(&mut self, id: &str, args: Vec<String>) -> anyhow::Result<()> {
+        // A console of the main area, or the db panel, that has focus takes its commands.
+        let focused = self.focused_id();
+        if self.panes.get(&focused).is_some_and(|p| {
+            matches!(p.kind(), PaneKind::Sql | PaneKind::SqlPanel)
+                && (self.focus == Focus::Center || self.focus == Focus::Dock(DockKind::Db))
+        }) {
+            return self.run_on_sql_pane(focused, id, args);
+        }
         if !self.ws.select_tab_named("sql") {
             bail!(t!("there is no SQL tab"));
         }
@@ -1104,6 +1146,15 @@ impl App {
             new_id
         };
         self.focus_pane(pane_id);
+        self.run_on_sql_pane(pane_id, id, args)
+    }
+
+    fn run_on_sql_pane(
+        &mut self,
+        pane_id: PaneId,
+        id: &str,
+        args: Vec<String>,
+    ) -> anyhow::Result<()> {
         let mut ctx = Ctx::new();
         let handled = self
             .panes
@@ -1113,6 +1164,24 @@ impl App {
         if !handled {
             bail!(t!("unknown command: {id}", id));
         }
+        Ok(())
+    }
+
+    /// `sql.open_console <path> [table]` (`--new`: the new connection form): a console as a tab
+    /// of the code tab's main area, from the db panel.
+    fn open_sql_console(&mut self, args: &[String]) -> anyhow::Result<()> {
+        let pane = match args {
+            [flag] if flag == "--new" => crate::panes::sql::SqlPane::console_with_wizard(),
+            [path] => crate::panes::sql::SqlPane::console(PathBuf::from(path), None),
+            [path, table] => crate::panes::sql::SqlPane::console(PathBuf::from(path), Some(table)),
+            _ => bail!(t!("usage: sql open_console <path> [table]")),
+        };
+        if self.ws.select_tab_named("code") {
+            self.after_tab_change();
+        }
+        self.open_in_stack(Box::new(pane));
+        let remote = self.remote.workspace.is_some();
+        self.tell_sql_panes(remote);
         Ok(())
     }
 
@@ -1325,6 +1394,7 @@ impl App {
             "pane.zoom" => self.zoomed = !self.zoomed,
             "panel.toggle_files" => self.toggle_dock(DockKind::Files),
             "panel.toggle_git" => self.toggle_dock(DockKind::Git),
+            "panel.toggle_db" => self.toggle_dock(DockKind::Db),
             "panel.toggle_terminal" => self.toggle_dock(DockKind::Terminal),
             // The terminal panel's last session was closed.
             "panel.hide_terminal" => {
@@ -1363,6 +1433,7 @@ impl App {
             id if id.starts_with("agent.") => self.run_agent_command(id, args)?,
             id if id.starts_with("browser.") => self.run_browser_command(id, args)?,
             "sql.connect" | "sql.create" if self.remote_sql_open(id, &args) => {}
+            "sql.open_console" => self.open_sql_console(&args)?,
             id if id.starts_with("sql.") => self.run_sql_command(id, args)?,
             id if id.starts_with("settings.") => self.run_settings_command(id, args)?,
             "goto.file" => self.open_palette(""),
@@ -1688,10 +1759,10 @@ impl App {
             Focus::Dock(kind) => {
                 let sizes = &mut self.ws.docks;
                 match (kind, dir) {
-                    (DockKind::Files | DockKind::Git, Direction::Right) => {
+                    (DockKind::Files | DockKind::Git | DockKind::Db, Direction::Right) => {
                         sizes.left_width = grow(sizes.left_width, DOCK_STEP, 10, 120)
                     }
-                    (DockKind::Files | DockKind::Git, Direction::Left) => {
+                    (DockKind::Files | DockKind::Git | DockKind::Db, Direction::Left) => {
                         sizes.left_width = grow(sizes.left_width, -DOCK_STEP, 10, 120)
                     }
                     (DockKind::Agent, Direction::Left) => {
@@ -1832,6 +1903,11 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("pane.zoom", "Zoom pane").slash("zoom"),
         CommandSpec::new("panel.toggle_files", "Toggle files panel").slash("files"),
         CommandSpec::new("panel.toggle_git", "Toggle git panel").slash("git"),
+        CommandSpec::new("panel.toggle_db", "Toggle db panel: databases and tables").slash("db"),
+        CommandSpec::new(
+            "sql.open_console",
+            "SQL: open a console on a database: <path> [table]",
+        ),
         CommandSpec::new("panel.toggle_terminal", "Toggle terminal panel").slash("term"),
         CommandSpec::new("panel.toggle_agent", "Toggle agent panel").slash("agent"),
         CommandSpec::new("panel.hide_all", "Hide all panels (again brings them back)")

@@ -74,6 +74,7 @@ fn entries(app: &App, index: usize) -> Vec<(&'static str, &'static str, Applies)
         2 => vec![
             ("Files panel", "panel.toggle_files", Always),
             ("Git panel", "panel.toggle_git", Always),
+            ("Database panel", "panel.toggle_db", Always),
             ("Terminal panel", "panel.toggle_terminal", Always),
             ("Agent panel", "panel.toggle_agent", Always),
             ("Problems", "problems.open", Always),

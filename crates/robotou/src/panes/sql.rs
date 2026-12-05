@@ -140,6 +140,13 @@ impl Conn {
 }
 
 pub struct SqlPane {
+    /// The db panel of the left column: only the tree, whose tables and databases open as
+    /// consoles in the main area.
+    panel: bool,
+    /// A console opened from the db panel: its tab's name (`app.db: users`).
+    console: Option<String>,
+    /// A table whose rows a new console shows once its database is open.
+    open_when_connected: Option<String>,
     editor: EditorPane,
     /// A command for the app to run on the next tick: a database the form named that is not a
     /// file here, which the app opens (from the remote workspace's host, say).
@@ -274,6 +281,12 @@ impl SqlPane {
             &schema,
         );
         let mut pane = Self {
+            panel: false,
+            console: state
+                .get("console")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            open_when_connected: None,
             editor,
             message: if restored {
                 t!("Restored draft; disconnected. sql connect to open read-only.")
@@ -336,6 +349,46 @@ impl SqlPane {
                 .map(|d| d.join(robotou_sql::connections::FILE_NAME));
         }
         pane.load_saved();
+        pane
+    }
+
+    /// The db panel: the tree alone, over the whole pane. Enter on a table or a database opens
+    /// a console in the main area (`sql.open_console`).
+    pub fn panel(state: &Value) -> Self {
+        let mut pane = Self::from_state(state);
+        pane.panel = true;
+        pane.tree.open = true;
+        pane.tree.focus = true;
+        pane.message = String::new();
+        pane
+    }
+
+    /// A console on the database `path`, read only, named `<database>: <table>` (or
+    /// `<database>: console`). With a table, its rows are loaded at once.
+    pub fn console(path: PathBuf, table: Option<&str>) -> Self {
+        let mut pane = Self::from_state(&Value::Null);
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        pane.console = Some(format!("{name}: {}", table.unwrap_or("console")));
+        // The panel has the tree; the console is the draft and the results.
+        pane.tree.open = false;
+        pane.tree.focus = false;
+        pane.open_when_connected = table.map(str::to_string);
+        if let Err(err) = pane.connect(path, OpenMode::ReadOnly, false) {
+            pane.message = format!("{err:#}");
+        }
+        pane
+    }
+
+    /// A console that starts with the new connection form.
+    pub fn console_with_wizard() -> Self {
+        let mut pane = Self::from_state(&Value::Null);
+        pane.console = Some(t!("new connection"));
+        if let Err(err) = pane.new_connection() {
+            pane.message = format!("{err:#}");
+        }
         pane
     }
 
@@ -2058,10 +2111,17 @@ fn sql_args(id: &str) -> Option<&'static str> {
 
 impl Pane for SqlPane {
     fn kind(&self) -> PaneKind {
-        PaneKind::Sql
+        if self.panel {
+            PaneKind::SqlPanel
+        } else {
+            PaneKind::Sql
+        }
     }
     fn title(&self) -> String {
-        "sql".into()
+        if self.panel {
+            return "db".into();
+        }
+        self.console.clone().unwrap_or_else(|| "sql".into())
     }
     fn render(&mut self, area: Rect, buf: &mut Buffer, focused: bool) {
         self.draw(area, buf, focused);
@@ -2136,12 +2196,17 @@ impl Pane for SqlPane {
             .iter()
             .filter(|c| c.path.is_some())
             .count();
-        json!({
+        let mut state = json!({
             "connections": connections,
             "active": active,
             "path": self.conns[self.active].path,
             "draft": self.draft(),
-        })
+        });
+        // A console's tab name; the sql tab's pane saves as before.
+        if let (Some(console), Some(map)) = (&self.console, state.as_object_mut()) {
+            map.insert("console".into(), json!(console));
+        }
+        state
     }
     fn selection_text(&self) -> Option<String> {
         self.editor.selection_text()
@@ -2224,6 +2289,15 @@ impl Pane for SqlPane {
     }
 
     fn handle_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
+        // The db panel has only its tree.
+        if self.panel {
+            self.tree.focus = true;
+            return if self.tree_key(key, ctx) {
+                Handled::Yes
+            } else {
+                Handled::No
+            };
+        }
         if self.confirm_write {
             match key.code {
                 KeyCode::Enter => {
@@ -2570,6 +2644,16 @@ impl Pane for SqlPane {
                         Ok(()) => t!("Connected. Ctrl+Enter runs SQL; sql tables browses schema."),
                         Err(err) => t!("Error opening database: {err}", err),
                     };
+                    // A console from the db panel: its table's rows.
+                    if let Some(table) = self
+                        .open_when_connected
+                        .take()
+                        .filter(|_| self.conns[self.active].connected)
+                    {
+                        if let Err(err) = self.open_data(&table) {
+                            self.message = t!("Error: {err}", err = format!("{err:#}"));
+                        }
+                    }
                     // Reconnected to the same database (writable, say): show the table again.
                     if let Some(view) = self
                         .data

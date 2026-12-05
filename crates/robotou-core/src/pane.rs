@@ -38,6 +38,8 @@ pub enum PaneKind {
     Browser,
     /// SQLite connection, query draft and results.
     Sql,
+    /// The db panel: the databases and their tables, in the left column.
+    SqlPanel,
     /// Validated user configuration editor.
     Settings,
     /// The debug session: stack, variables and output.
@@ -65,6 +67,7 @@ impl PaneKind {
             PaneKind::Usages => "usages",
             PaneKind::Browser => "browser",
             PaneKind::Sql => "sql",
+            PaneKind::SqlPanel => "db",
             PaneKind::Settings => "settings",
             PaneKind::Debug => "debug",
             PaneKind::Sessions => "sessions",
@@ -85,7 +88,7 @@ impl PaneKind {
             PaneKind::Agent => "agent",
             PaneKind::Problems => "problems",
             PaneKind::Browser => "web",
-            PaneKind::Sql => "sql",
+            PaneKind::Sql | PaneKind::SqlPanel => "sql",
             PaneKind::Settings => "settings",
             PaneKind::Debug => "debug",
             PaneKind::Sessions => "sessions",
