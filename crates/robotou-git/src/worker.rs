@@ -35,6 +35,9 @@ pub enum GitJob {
     Stage(Vec<PathBuf>),
     /// Unstage these paths.
     Unstage(Vec<PathBuf>),
+    /// Throw away the working tree's changes to these paths: tracked ones, then untracked ones
+    /// (deleted).
+    Discard(Vec<PathBuf>, Vec<PathBuf>),
     /// Commit the index.
     Commit {
         /// The message.
@@ -176,12 +179,14 @@ fn execute(repo: Option<&GitRepo>, job: GitJob) -> GitResult {
                 path,
                 marks: Err(why),
             },
-            GitJob::Stage(_) | GitJob::Unstage(_) | GitJob::Commit { .. } | GitJob::Push => {
-                GitResult::Written {
-                    success: String::new(),
-                    result: Err(why),
-                }
-            }
+            GitJob::Stage(_)
+            | GitJob::Unstage(_)
+            | GitJob::Discard(..)
+            | GitJob::Commit { .. }
+            | GitJob::Push => GitResult::Written {
+                success: String::new(),
+                result: Err(why),
+            },
         };
     };
     match job {
@@ -205,6 +210,15 @@ fn execute(repo: Option<&GitRepo>, job: GitJob) -> GitResult {
             success: t!("unstaged {files}", files = count_text(paths.len())),
             result: repo.unstage(&paths).map_err(|e| format!("{e:#}")),
         },
+        GitJob::Discard(tracked, untracked) => GitResult::Written {
+            success: t!(
+                "discarded the changes to {files}",
+                files = count_text(tracked.len() + untracked.len())
+            ),
+            result: repo
+                .discard(&tracked, &untracked)
+                .map_err(|e| format!("{e:#}")),
+        },
         GitJob::Commit { msg } => GitResult::Written {
             success: t!("committed"),
             result: repo.commit(&msg).map_err(|e| format!("{e:#}")),
@@ -220,7 +234,7 @@ fn execute(repo: Option<&GitRepo>, job: GitJob) -> GitResult {
     }
 }
 
-fn count_text(n: usize) -> String {
+pub(crate) fn count_text(n: usize) -> String {
     match n {
         1 => t!("1 file"),
         n => t!("{n} files", n),

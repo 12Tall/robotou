@@ -346,4 +346,11 @@ useful.
   a place shows what Ctrl+click does; `term clear` (menu `d`) empties the screen and the
   scrollback and sends Ctrl+L. Word selection, Ctrl+click on URLs and the right-click menu were
   already there.
+- UX-9.4b, git panel: a right press selects the row under it, so the right-click menu works on
+  that row; Delete (menu `b`, `git.discard`) throws away the unstaged changes of the selected
+  file, folder or section after a second press (`git restore --worktree`, `git checkout` on an
+  older git; `git clean -f` for new files; the index is kept); the menu opens the file (`o`, as
+  F4); tooltips on changes (kind and section) and commits (hash, author, age, refs). A double
+  click still shows the diff, as in JetBrains, rather than opening the file. usage.md gained a
+  git panel section.
 

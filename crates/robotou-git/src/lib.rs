@@ -111,6 +111,8 @@ pub struct GitPane {
     error: Option<String>,
     /// Rows of the body at the last render, for PgUp and PgDn.
     page: usize,
+    /// The paths a first "discard" was asked for; a second one for the same paths does it.
+    discard_armed: Option<Vec<PathBuf>>,
 }
 
 impl GitPane {
@@ -145,6 +147,7 @@ impl GitPane {
             last_status: HashMap::new(),
             error: None,
             page: 10,
+            discard_armed: None,
         }
     }
 
@@ -353,6 +356,12 @@ impl GitPane {
         }
         let height = self.page;
         match ev.kind {
+            // A right press selects the row the right-click menu then works on.
+            MouseEventKind::Down(MouseButton::Right) => {
+                if !self.select_at(ev.row) {
+                    return Handled::No;
+                }
+            }
             MouseEventKind::Down(MouseButton::Left) => {
                 let offset = (ev.row - 1) as usize;
                 match self.sub {
@@ -529,6 +538,62 @@ impl GitPane {
         self.submit(job, ctx);
     }
 
+    /// The working-tree changes of the selected file, folder or heading of the "changes"
+    /// section: `(tracked, untracked)`.
+    fn discardable(&self) -> Option<(Vec<PathBuf>, Vec<PathBuf>)> {
+        let row = self.rows.get(self.changes_sel)?;
+        if self.sub != SubTab::Changes || row.section != Section::Changes {
+            return None;
+        }
+        let entries = changes::entries(&self.changes, Section::Changes);
+        let list = match row.kind {
+            RowKind::Header => entries,
+            RowKind::Folder { .. } => changes::entries_under(&entries, &row.path),
+            RowKind::File => entries.into_iter().filter(|e| e.path == row.path).collect(),
+        };
+        let (untracked, tracked): (Vec<_>, Vec<_>) = list.iter().partition(|e| e.letter == '?');
+        let paths =
+            |list: Vec<&changes::Entry>| list.iter().map(|e| PathBuf::from(&e.path)).collect();
+        (!list.is_empty()).then(|| (paths(tracked), paths(untracked)))
+    }
+
+    /// Delete: throws away the working tree's changes to the selection, after a second press
+    /// (an untracked file is deleted). Staged changes stay.
+    fn discard(&mut self, ctx: &mut Ctx) {
+        let Some((tracked, untracked)) = self.discardable() else {
+            ctx.notify(t!("select a change that is not staged"));
+            return;
+        };
+        let all: Vec<PathBuf> = tracked.iter().chain(&untracked).cloned().collect();
+        if self.discard_armed.as_ref() != Some(&all) {
+            ctx.notify(t!(
+                "Delete again throws away the changes to {files}; new files are deleted",
+                files = worker::count_text(all.len())
+            ));
+            self.discard_armed = Some(all);
+            return;
+        }
+        self.discard_armed = None;
+        self.submit(GitJob::Discard(tracked, untracked), ctx);
+    }
+
+    /// The row of the list at `row` of the pane (row 0 is the strip), selected.
+    fn select_at(&mut self, row: u16) -> bool {
+        let Some(offset) = (row as usize).checked_sub(1) else {
+            return false;
+        };
+        match self.sub {
+            SubTab::Log if self.log_top + offset < self.commits.len() => {
+                self.log_sel = self.log_top + offset;
+            }
+            SubTab::Changes if self.changes_top + offset < self.rows.len() => {
+                self.changes_sel = self.changes_top + offset;
+            }
+            _ => return false,
+        }
+        true
+    }
+
     /// `v`: switches between the folder tree and the flat list.
     fn toggle_flat(&mut self) {
         self.flat = !self.flat;
@@ -641,6 +706,9 @@ impl Pane for GitPane {
     }
 
     fn handle_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
+        if key.code != KeyCode::Delete {
+            self.discard_armed = None;
+        }
         let mods = key.modifiers;
         let ctrl = mods.contains(KeyModifiers::CONTROL);
         let alt = mods.contains(KeyModifiers::ALT);
@@ -682,6 +750,7 @@ impl Pane for GitPane {
             KeyCode::Left if self.sub == SubTab::Changes => self.fold_or_parent(),
             KeyCode::Right if self.sub == SubTab::Changes => self.unfold_or_enter(),
             KeyCode::F(4) if self.sub == SubTab::Changes => self.open_selected(ctx),
+            KeyCode::Delete if self.sub == SubTab::Changes => self.discard(ctx),
             _ => return Handled::No,
         }
         Handled::Yes
@@ -698,6 +767,49 @@ impl Pane for GitPane {
         }
     }
 
+    /// A commit: its subject, short hash, author, age and refs. A change: its path, and what
+    /// kind of change it is and where.
+    fn tooltip(&self, _column: u16, row: u16) -> Option<Vec<String>> {
+        let offset = (row as usize).checked_sub(1)?;
+        match self.sub {
+            SubTab::Log => {
+                let commit = self.commits.get(self.log_top + offset)?;
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs() as i64);
+                let mut about = format!(
+                    "{} · {} · {}",
+                    &commit.hash[..commit.hash.len().min(8)],
+                    commit.author,
+                    view::relative_time(commit.time, now)
+                );
+                if !commit.refs.is_empty() {
+                    about.push_str(&format!(" · {}", commit.refs.join(", ")));
+                }
+                Some(vec![commit.subject.clone(), about])
+            }
+            SubTab::Changes => {
+                let row = self.rows.get(self.changes_top + offset)?;
+                if row.kind != RowKind::File {
+                    return None;
+                }
+                let what = match (row.section, row.letter) {
+                    (Section::Changes, '?') => t!("new, not in git yet"),
+                    (Section::Changes, 'D') => t!("deleted, not staged"),
+                    (Section::Changes, _) => t!("changed, not staged"),
+                    (Section::Staged, 'A') => t!("added, staged"),
+                    (Section::Staged, 'D') => t!("deleted, staged"),
+                    (Section::Staged, 'R') => t!("renamed, staged"),
+                    (Section::Staged, _) => t!("changed, staged"),
+                };
+                Some(vec![
+                    row.path.clone(),
+                    t!("{what}: double click shows the diff", what),
+                ])
+            }
+        }
+    }
+
     fn menu(&self) -> Vec<MenuItem> {
         [
             ("c", "commit", "git.commit_prompt"),
@@ -706,6 +818,8 @@ impl Pane for GitPane {
             ("d", "diff", "git.diff"),
             ("i", "stage / unstage", "git.toggle_stage"),
             ("x", "tree / flat", "git.toggle_tree"),
+            ("o", "open the file (F4)", "git.open_file"),
+            ("b", "discard changes… (Delete)", "git.discard"),
         ]
         .into_iter()
         .map(|(key, label, command)| MenuItem {
@@ -797,6 +911,8 @@ impl Pane for GitPane {
             "git.diff" => self.activate(ctx),
             "git.toggle_stage" => self.toggle_stage(ctx),
             "git.toggle_tree" => self.toggle_flat(),
+            "git.open_file" => self.open_selected(ctx),
+            "git.discard" => self.discard(ctx),
             _ => return false,
         }
         true
