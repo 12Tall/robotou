@@ -2113,3 +2113,91 @@ fn keys_preset_vscode_comes_from_config_and_the_shell_keeps_ctrl_b() {
     assert_eq!(DockKind::Files.visible(app.ws.active_tab()), files);
     assert_eq!(app.focus, Focus::Dock(DockKind::Terminal));
 }
+
+#[test]
+fn status_items_are_clickable_and_messages_are_kept() {
+    use crate::statusbar::StatusItem;
+    let target = |app: &App, wanted: StatusItem| {
+        app.status_targets
+            .iter()
+            .find(|(_, item)| *item == wanted)
+            .map(|(rect, _)| *rect)
+            .unwrap_or_else(|| panic!("no {wanted:?} in {:?}", app.status_targets))
+    };
+    let mut app = App::new_default();
+    app.notify("first");
+    app.notify("second");
+    assert_eq!(crate::statusbar::kept(&app).len(), 2);
+    draw(&mut app);
+    // The message is an item; a click lists the messages, newest first.
+    let message = target(&app, StatusItem::Message);
+    click(&mut app, message.x + 1, message.y);
+    let (rows, _) = screen_rows(&mut app);
+    let text = rows.join("\n");
+    let (second, first) = (text.find("second").unwrap(), text.find("first").unwrap());
+    assert!(second < first, "{text}");
+
+    // Problems open the Problems pane.
+    app.status = None;
+    draw(&mut app);
+    let problems = target(&app, StatusItem::Problems);
+    click(&mut app, problems.x + 1, problems.y);
+    assert_eq!(app.focused_kind(), PaneKind::Problems);
+
+    // In an editor, the cursor item goes to a line.
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.rs");
+    std::fs::write(&file, "fn main() {}\n").unwrap();
+    app.execute("editor.open", vec![file.to_string_lossy().into_owned()])
+        .unwrap();
+    app.status = None;
+    draw(&mut app);
+    let cursor = target(&app, StatusItem::Cursor);
+    click(&mut app, cursor.x + 1, cursor.y);
+    assert_eq!(palette(&app).text(), ":");
+    let (rows, _) = screen_rows(&mut app);
+    assert!(
+        rows[29].contains("Ln 1, Col 1") && rows[29].contains("Rust"),
+        "{}",
+        rows[29]
+    );
+}
+
+#[test]
+fn the_git_item_names_the_branch() {
+    if !robotou_git::git_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .current_dir(dir.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    git(&["init", "-q", "-b", "topic"]);
+    git(&[
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.invalid",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "x",
+    ]);
+    let mut app = App::new_with_root(dir.path());
+    let start = std::time::Instant::now();
+    while app.git_badge.badge.is_none() {
+        app.tick();
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(10),
+            "no badge"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let (rows, _) = screen_rows(&mut app);
+    assert!(rows[29].contains(" topic"), "{}", rows[29]);
+}

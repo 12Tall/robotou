@@ -956,12 +956,13 @@ fn the_status_bar_names_the_mode_and_the_input_row_shows_its_keys() {
     use ratatui::style::Color;
     let (mut app, _) = app_with(probe_ok());
     let (status, hints, bg) = bottom_rows(&mut app);
-    assert!(status.starts_with(" WORK "), "{status}");
+    // No mode badge while working: the status row starts with the place.
+    assert!(status.starts_with(" ⌂ local "), "{status}");
     assert!(
         hints.contains("search") && hints.contains("all actions"),
         "{hints}"
     );
-    assert_eq!(bg, Color::Cyan);
+    assert_eq!(bg, Color::Gray);
 
     app.execute("remote.open", Vec::new()).unwrap();
     let (status, hints, bg) = bottom_rows(&mut app);
@@ -986,7 +987,7 @@ fn the_status_bar_names_the_mode_and_the_input_row_shows_its_keys() {
     assert!(status.starts_with(" PALETTE ") && hints.trim_start().starts_with("Enter run"));
     press(&mut app, KeyCode::Esc);
     assert!(
-        bottom_rows(&mut app).0.starts_with(" WORK "),
+        bottom_rows(&mut app).0.starts_with(" ⌂ local "),
         "back to work"
     );
 }

@@ -295,3 +295,6 @@ useful.
   command words; language servers; remote hosts added, edited and removed). Each change is checked
   and saved to `config.toml` at once with `toml_edit`, keeping comments. Del resets to the default.
   `c` / `k` still edit the files as text. The palette's settings rows open the form at the row.
+- UX-9.6a: the status row's clickable items (place, git branch with ⇡⇣ polled in the background,
+  ⊘/⚠ problems, the message with a list of the last 50 (`messages`), Ln/Col, language and server
+  state). The `WORK` badge is gone; the name of an open palette, menu or picker shows first.

@@ -68,7 +68,8 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     }
     app.hitmap = hits;
 
-    let cut = render_status(frame, r.status, app);
+    let (cut, status_targets) = crate::statusbar::render(frame, r.status, app);
+    app.status_targets = status_targets;
     let hint_targets = render_hint(frame, r.hint, app);
     if cut {
         render_message(frame, r.hint, app);
@@ -265,108 +266,6 @@ fn render_tab_bar(frame: &mut Frame, area: Rect, app: &App) -> Vec<(Rect, Hit)> 
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
     hits
-}
-
-/// Draws the status line. Returns whether it cut the transient message short.
-/// The status bar: the mode badge and where you are (tab › pane · the pane's own status) on the
-/// left; on the right, remote files not yet on the host, the last message (highlighted, so it
-/// is not mistaken for the place) and the connection. Returns whether the message was cut
-/// short, so it is also shown in full above.
-fn render_status(frame: &mut Frame, area: Rect, app: &App) -> bool {
-    let width = unicode_width::UnicodeWidthStr::width;
-    let bar = Style::default().fg(Color::Black).bg(Color::Gray);
-    let tab = &app.ws.active_tab().name;
-    let title = app
-        .panes
-        .get(&app.focused_id())
-        .map(|p| p.status_title())
-        .unwrap_or_default();
-    let mut place = format!(" {tab} › {title}");
-    if let Some(status) = app.panes.get(&app.focused_id()).and_then(|p| p.status()) {
-        place.push_str(" · ");
-        place.push_str(tr(&status));
-    }
-    let badge = mode_label(&app.mode);
-    let remote = app.remote.status(std::time::Instant::now());
-    // A message that only repeats the connection is not doubled.
-    let message = app
-        .status
-        .as_ref()
-        .map(|(m, _)| m.replace('\n', " ⏎ "))
-        .filter(|m| remote.as_deref() != Some(m.as_str()));
-    // While a message shows, the connection keeps only its first part, so the message fits.
-    let remote = match (&message, remote) {
-        (Some(_), Some(r)) => Some(r.split(" · ").next().unwrap_or_default().to_string()),
-        (_, r) => r,
-    };
-    let mut right: Vec<Span> = Vec::new();
-    if let Some(files) = app.remote.files_status() {
-        right.push(Span::styled(format!(" {files} "), bar));
-    }
-    let total = area.width as usize;
-    let fixed = badge.width()
-        + 12
-        + right.iter().map(|s| s.width()).sum::<usize>()
-        + remote.as_deref().map_or(0, |r| width(r) + 3);
-    let mut cut = app.status.as_ref().is_some_and(|(m, _)| m.contains('\n'));
-    if let Some(message) = message {
-        let room = total.saturating_sub(fixed).max(8);
-        let shown = if width(message.as_str()) + 2 > room {
-            cut = true;
-            let mut out: String = String::new();
-            for c in message.chars() {
-                if width(out.as_str()) + 4 > room {
-                    break;
-                }
-                out.push(c);
-            }
-            out + "…"
-        } else {
-            message
-        };
-        right.push(Span::styled(
-            format!(" {shown} "),
-            Style::default().fg(Color::Black).bg(Color::Yellow),
-        ));
-    }
-    if let Some(remote) = &remote {
-        right.push(Span::styled(format!(" │ {remote} "), bar));
-    }
-    let right_width: usize = right.iter().map(|s| s.width()).sum();
-    let left_room = total.saturating_sub(badge.width() + right_width);
-    let mut left = String::new();
-    for c in place.chars() {
-        if width(left.as_str()) + 2 > left_room {
-            left.push('…');
-            break;
-        }
-        left.push(c);
-    }
-    let pad = left_room.saturating_sub(width(left.as_str()));
-    let mut spans = vec![
-        badge,
-        Span::styled(left, bar),
-        Span::styled(" ".repeat(pad), bar),
-    ];
-    spans.extend(right);
-    frame.render_widget(Paragraph::new(Line::from(spans)).style(bar), area);
-    cut
-}
-
-/// The mode's name, in a colour of its own: the main one for `WORK`, a second for the modes that
-/// take keys away from the pane.
-fn mode_label(mode: &Mode) -> Span<'static> {
-    let bg = match mode {
-        Mode::Normal => Color::Cyan,
-        _ => Color::Yellow,
-    };
-    Span::styled(
-        format!(" {} ", tr(mode.label())),
-        Style::default()
-            .fg(Color::Black)
-            .bg(bg)
-            .add_modifier(Modifier::BOLD),
-    )
 }
 
 /// The input row while no input layer is open: what keys do now. The mode is on the status bar.

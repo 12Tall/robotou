@@ -320,6 +320,17 @@ impl GitRepo {
         (!text.is_empty() && text != "HEAD").then_some(text)
     }
 
+    /// Commits on this branch not on its upstream, and on the upstream not here; `None`
+    /// without an upstream.
+    pub fn ahead_behind(&self) -> Option<(u32, u32)> {
+        let out = self
+            .output(&["rev-list", "--left-right", "--count", "HEAD...@{upstream}"])
+            .ok()?;
+        let text = String::from_utf8_lossy(&out);
+        let mut numbers = text.split_whitespace().map(|n| n.parse::<u32>().ok());
+        Some((numbers.next()??, numbers.next()??))
+    }
+
     /// Pushes the current branch with `git push`. Never prompts for credentials.
     pub fn push(&self) -> Result<()> {
         self.output(&["push"])?;
