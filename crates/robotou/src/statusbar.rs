@@ -323,6 +323,8 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) -> (bool, Vec<(Rect, Sta
         (Some(_), Some(status)) => format!(" ⇄ {status} "),
         (Some(ws), None) => format!(" ⇄ {} ", ws.destination),
         (None, Some(status)) => format!(" ⌂ {} · SSH {status} ", tr("local")),
+        // While a message shows, `local` goes so the message has the room.
+        (None, None) if message_shown => " ⌂ ".to_string(),
         (None, None) => format!(" ⌂ {} ", tr("local")),
     };
     left.push(Piece {
@@ -354,16 +356,19 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) -> (bool, Vec<(Rect, Sta
         });
     }
     let (errors, warnings) = app.problem_counts();
-    left.push(sep());
-    left.push(Piece {
-        text: format!(" ⊘ {errors}  ⚠ {warnings} "),
-        style: if errors > 0 {
-            bar.fg(Color::Red).add_modifier(Modifier::BOLD)
-        } else {
-            bar
-        },
-        item: Some(StatusItem::Problems),
-    });
+    // No problems and a message: the counts give it their room.
+    if errors + warnings > 0 || !message_shown {
+        left.push(sep());
+        left.push(Piece {
+            text: format!(" ⊘ {errors}  ⚠ {warnings} "),
+            style: if errors > 0 {
+                bar.fg(Color::Red).add_modifier(Modifier::BOLD)
+            } else {
+                bar
+            },
+            item: Some(StatusItem::Problems),
+        });
+    }
 
     // Right: the cursor (the editor's own status: line, column, the problem under it) and the
     // language. Other panes' status goes after the title in the middle.

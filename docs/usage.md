@@ -70,7 +70,8 @@ click, as in an IDE:
 | Cursor | in an editor, `Ln, Col` and the problem under the cursor | go to a line (the palette on `:`) |
 | Language | the file's language and its server: `✓` running, `⟳` starting, `✗` failed | `lsp status` |
 
-When the row is narrow the cursor and the language give way first. While the palette, a menu or
+While a message shows, `local` and zero problem counts give it their room. When the row is
+narrow the cursor and the language give way first. While the palette, a menu or
 a picker is open its name shows first, on yellow (`PALETTE`, `MENU`, `PICK HOST`).
 
 The row above it is the **input row**: the keys of what is open, each key in bold cyan before what
