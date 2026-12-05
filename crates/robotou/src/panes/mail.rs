@@ -482,6 +482,10 @@ fn safe_file_name(name: &str) -> String {
 
 impl MailPane {
     pub fn new() -> Self {
+        // The app's tests never open the user's vault (nor ask the system for its passphrase).
+        if cfg!(test) {
+            return Self::with(None, Cost::MIN, Clipboard::internal_only());
+        }
         Self::with(vault_path(), Cost::MODERATE, Clipboard::new())
             .sharing(Keyring::shared(), super::otp::vault_path())
     }

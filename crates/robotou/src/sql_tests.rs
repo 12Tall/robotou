@@ -407,6 +407,21 @@ fn the_db_panel_opens_a_table_as_a_console_tab_in_the_code_tab() {
     app.execute("sql.tables", Vec::new()).unwrap();
     assert_eq!(app.focused_id(), console);
     assert_eq!(app.ws.active_tab().name, "code");
+    // The same table again goes to its tab.
+    app.execute("panel.toggle_db", Vec::new()).unwrap();
+    assert_eq!(app.focus, Focus::Dock(DockKind::Db));
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.focused_id(), console);
+    assert_eq!(app.ws.active_tab().layout.stack_of(console).len(), 2);
+    // Delete removes only a saved connection; n opens the form in a new console.
+    app.execute("panel.toggle_db", Vec::new()).unwrap();
+    app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+    let shown = crate::tests::screen(&mut app);
+    assert!(shown.contains("only a saved connection"), "{shown}");
+    app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+    assert_eq!(app.ws.active_tab().layout.stack_of(console).len(), 3);
+    assert_eq!(app.panes[&app.focused_id()].title(), "new connection");
     // Restored with the session, it is still a console: the tree stays in the panel.
     let mut back = App::from_session(app.capture(), "test", Keymap::defaults());
     let restored = back.panes.get_mut(&console).unwrap();

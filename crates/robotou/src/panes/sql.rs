@@ -147,6 +147,8 @@ pub struct SqlPane {
     console: Option<String>,
     /// A table whose rows a new console shows once its database is open.
     open_when_connected: Option<String>,
+    /// The db panel: the saved connection a first Delete asked about; the next forgets it.
+    forget_armed: Option<String>,
     editor: EditorPane,
     /// A command for the app to run on the next tick: a database the form named that is not a
     /// file here, which the app opens (from the remote workspace's host, say).
@@ -287,6 +289,7 @@ impl SqlPane {
                 .and_then(Value::as_str)
                 .map(str::to_string),
             open_when_connected: None,
+            forget_armed: None,
             editor,
             message: if restored {
                 t!("Restored draft; disconnected. sql connect to open read-only.")
@@ -384,6 +387,15 @@ impl SqlPane {
         if let Err(err) = pane.connect(path, OpenMode::ReadOnly, false) {
             pane.message = format!("{err:#}");
         }
+        pane
+    }
+
+    /// A console on no database yet: where `sql …` commands go when no console is open.
+    pub fn blank_console() -> Self {
+        let mut pane = Self::from_state(&Value::Null);
+        pane.console = Some(t!("console"));
+        pane.tree.open = false;
+        pane.tree.focus = false;
         pane
     }
 
@@ -2139,7 +2151,9 @@ impl Pane for SqlPane {
             return [
                 ("Enter", "open in a console"),
                 ("→/←", "expand/collapse"),
-                ("↑↓", "choose"),
+                ("n", "new connection"),
+                ("r", "refresh"),
+                ("Delete", "remove"),
             ]
             .into_iter()
             .map(|(k, v)| (k.into(), v.into()))

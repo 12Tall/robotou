@@ -126,6 +126,13 @@ pub(crate) fn screen(app: &mut App) -> String {
     format!("{}", terminal.backend())
 }
 
+/// Renders the app into a `width`x30 test buffer and returns its text.
+fn screen_at(app: &mut App, width: u16) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(width, 30)).expect("test backend");
+    terminal.draw(|frame| ui::render(frame, app)).expect("draw");
+    format!("{}", terminal.backend())
+}
+
 /// The transient status message, if one is showing.
 fn status_text(app: &App) -> Option<&str> {
     app.status.as_ref().map(|(m, _)| m.as_str())
@@ -2413,4 +2420,22 @@ fn a_stack_of_panes_shows_tabs_that_keys_clicks_and_sessions_follow() {
     assert_eq!(app.ws.active_tab().layout.stack_of(first), [first]);
     assert_eq!(app.focused_id(), first);
     assert!(!app.panes.contains_key(&second));
+}
+
+/// The left column with all four panels, and the code tab's stack of an editor, a mail folder
+/// and a SQL console, at 100 and 200 columns.
+#[test]
+fn panels_and_stacked_tabs_screen() {
+    let mut app = App::new_default();
+    app.execute("panel.toggle_git", Vec::new()).unwrap();
+    app.execute("panel.toggle_db", Vec::new()).unwrap();
+    app.execute("panel.toggle_mail", Vec::new()).unwrap();
+    app.execute(
+        "mail.open_folder",
+        vec!["me@example.com".into(), "INBOX".into()],
+    )
+    .unwrap();
+    app.execute("sql.focus", Vec::new()).unwrap();
+    insta::assert_snapshot!("panels_and_stacked_tabs_100", screen_at(&mut app, 100));
+    insta::assert_snapshot!("panels_and_stacked_tabs_200", screen_at(&mut app, 200));
 }
