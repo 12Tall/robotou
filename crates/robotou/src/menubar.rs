@@ -1,0 +1,214 @@
+//! The menus of the top row: File, Edit, View, Go, Run and Help. Each opens as a menu box under
+//! its word with every entry's key, as the current preset and `keymap.toml` bind it; entries that
+//! do nothing in the focused pane are dimmed. ←/→ go to the next menu.
+
+use robotou_core::{CommandId, MenuItem, PaneKind};
+
+use crate::app::App;
+use crate::context_menu::ContextMenu;
+use crate::modes::Mode;
+
+/// The menus: their word and the Alt+letter that opens them.
+pub const MENUS: [(&str, char); 6] = [
+    ("File", 'f'),
+    ("Edit", 'e'),
+    ("View", 'v'),
+    ("Go", 'g'),
+    ("Run", 'u'),
+    ("Help", 'h'),
+];
+
+/// Below this width the words fold into `≡`.
+pub const WORDS_FROM: u16 = 90;
+
+/// Where an entry applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Applies {
+    Always,
+    /// An editor, or a pane with text (SQL, Settings) for the edit commands.
+    Text,
+    /// A code editor only.
+    Editor,
+}
+
+/// `(label, command with its arguments, where it applies)` of menu `index`.
+fn entries(app: &App, index: usize) -> Vec<(&'static str, &'static str, Applies)> {
+    use Applies::*;
+    match index {
+        0 => {
+            let mut list = vec![
+                ("Open folder…", "workspace.open_prompt", Always),
+                ("Connect to host…", "remote.open", Always),
+                ("Recent workspaces and sessions…", "workspace.pick", Always),
+                ("Save", "editor.save", Text),
+                ("Save session as…", "session.save_prompt", Always),
+                ("Terminal sessions…", "sessions.open", Always),
+            ];
+            if app.remote.connection.is_some() {
+                list.push(("Ports: forward one here…", "remote.ports", Always));
+            }
+            if app.remote.workspace.is_some() {
+                list.push(("Terminal on the host", "remote.terminal", Always));
+                list.push(("Close remote workspace", "remote.close", Always));
+            }
+            list.extend([
+                ("Settings", "app.settings", Always),
+                ("Detach (terminals keep running)", "app.detach", Always),
+                ("Quit", "app.quit", Always),
+            ]);
+            list
+        }
+        1 => vec![
+            ("Undo", "editor.undo", Text),
+            ("Redo", "editor.redo", Text),
+            ("Cut", "editor.cut", Text),
+            ("Copy", "editor.copy", Text),
+            ("Paste", "editor.paste", Text),
+            ("Find", "editor.find", Text),
+            ("Replace", "editor.replace", Text),
+            ("Duplicate line", "editor.duplicate_line", Text),
+            ("Comment", "editor.toggle_comment", Editor),
+            ("Format", "lsp.format", Editor),
+            ("Rename", "lsp.rename", Editor),
+        ],
+        2 => vec![
+            ("Files panel", "panel.toggle_files", Always),
+            ("Git panel", "panel.toggle_git", Always),
+            ("Terminal panel", "panel.toggle_terminal", Always),
+            ("Agent panel", "panel.toggle_agent", Always),
+            ("Problems", "problems.open", Always),
+            ("Debug", "debug.open", Always),
+            ("Hide all panels", "panel.hide_all", Always),
+            ("Split right", "pane.split_right", Always),
+            ("Split down", "pane.split_down", Always),
+            ("Zoom", "pane.zoom", Always),
+            ("Close pane", "pane.close", Always),
+            ("Next workspace", "tab.next", Always),
+            ("Previous workspace", "tab.prev", Always),
+        ],
+        3 => vec![
+            ("Search everywhere", "goto.file", Always),
+            ("Actions", "palette.open", Always),
+            ("Symbol of the file", "palette.open @", Always),
+            ("Line", "palette.open :", Editor),
+            ("Definition", "lsp.goto_definition", Editor),
+            ("Usages", "lsp.references", Editor),
+            ("Back", "nav.back", Always),
+            ("Forward", "nav.forward", Always),
+            ("Next problem", "problems.next", Always),
+            ("Previous problem", "problems.prev", Always),
+            ("Next file", "editor.next_tab", Editor),
+            ("Previous file", "editor.prev_tab", Editor),
+        ],
+        4 => vec![
+            ("Continue", "debug.continue", Always),
+            ("Stop", "debug.stop", Always),
+            ("Toggle breakpoint", "debug.toggle_breakpoint", Editor),
+            ("Step over", "debug.step_over", Always),
+            ("Step into", "debug.step_in", Always),
+            ("Step out", "debug.step_out", Always),
+            ("Debug pane", "debug.open", Always),
+            (
+                "Run a command in the terminal…",
+                "cmdline.prefill term run",
+                Always,
+            ),
+        ],
+        _ => vec![
+            ("All keys", "keys.show", Always),
+            ("What to type in the palette", "palette.open ?", Always),
+            ("Messages", "messages.show", Always),
+        ],
+    }
+}
+
+/// Every text the menus show through `tr`, for the translation check.
+#[cfg(test)]
+pub fn chrome(app: &App) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = MENUS.iter().map(|(word, _)| *word).collect();
+    for index in 0..MENUS.len() {
+        out.extend(entries(app, index).into_iter().map(|(label, _, _)| label));
+    }
+    out.extend([
+        "Ports: forward one here…",
+        "Terminal on the host",
+        "Close remote workspace",
+        "not here: focus an editor",
+    ]);
+    out
+}
+
+impl App {
+    /// The key bound to `command` (with its arguments), as shown: one without a pane condition
+    /// first, else the one for the focused pane.
+    pub(crate) fn chord_of(&self, command: &str) -> String {
+        let mut words = command.split_whitespace();
+        let id = words.next().unwrap_or_default();
+        let args: Vec<&str> = words.collect();
+        let context = self.focused_kind().context().to_string();
+        let mine = |b: &&robotou_core::keymap::Binding| {
+            b.command.as_str() == id && b.args.iter().map(String::as_str).eq(args.iter().copied())
+        };
+        let bindings = &self.keymap.bindings;
+        bindings
+            .iter()
+            .filter(mine)
+            .find(|b| b.when.is_none())
+            .or_else(|| {
+                bindings
+                    .iter()
+                    .filter(mine)
+                    .find(|b| b.when.as_ref().is_some_and(|w| w.0 == context))
+            })
+            .or_else(|| bindings.iter().find(mine))
+            .map(|b| b.chord.to_string())
+            .unwrap_or_default()
+    }
+
+    fn applies(&self, applies: Applies) -> bool {
+        match applies {
+            Applies::Always => true,
+            Applies::Text => matches!(
+                self.focused_kind(),
+                PaneKind::Editor | PaneKind::Sql | PaneKind::Settings
+            ),
+            Applies::Editor => self.focused_kind() == PaneKind::Editor,
+        }
+    }
+
+    /// Opens menu `index` under its word.
+    pub(crate) fn open_menu(&mut self, index: usize) {
+        let index = index.min(MENUS.len() - 1);
+        let mut used = String::new();
+        let mut items = Vec::new();
+        let mut keys = Vec::new();
+        let mut dimmed = Vec::new();
+        for (label, command, applies) in entries(self, index) {
+            // The entry's letter: the first of its label not taken yet.
+            let shown = robotou_core::i18n::tr(label);
+            let letter = shown
+                .chars()
+                .map(|c| c.to_lowercase().next().unwrap_or(c))
+                .find(|c| c.is_alphanumeric() && c.is_ascii() && !used.contains(*c))
+                .map(|c| c.to_string())
+                .unwrap_or_default();
+            used.push_str(&letter);
+            items.push(MenuItem {
+                key: letter,
+                label: label.into(),
+                command: CommandId::from(command),
+            });
+            keys.push(self.chord_of(command));
+            dimmed.push(!self.applies(applies));
+        }
+        let x = self.menu_words.get(index).copied().unwrap_or(0);
+        self.mode = Mode::Context(ContextMenu {
+            items,
+            at: (x, 1),
+            selected: 0,
+            bar: Some(index),
+            keys,
+            dimmed,
+        });
+    }
+}

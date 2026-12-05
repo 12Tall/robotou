@@ -202,6 +202,13 @@ impl Keymap {
         add(&mut km, "alt+5", "debug.open");
         add(&mut km, "alt+0", "panel.toggle_agent");
         add(&mut km, "ctrl+shift+f12", "panel.hide_all");
+        // The menus of the top row: File, Edit, View, Go, Run (Alt+R is the find bar's), Help.
+        for (n, letter) in ['f', 'e', 'v', 'g', 'u', 'h'].into_iter().enumerate() {
+            add(&mut km, &format!("alt+{letter}"), &format!("menu.bar {n}"));
+        }
+        // The shell's forward-word.
+        km.push_parsed("alt+f", "pane.key", Some("terminal"))
+            .expect("built-in key table must parse");
         add(&mut km, "alt+left", "subtab.prev");
         add(&mut km, "alt+right", "subtab.next");
         add(&mut km, "alt+t", "subtab.new");

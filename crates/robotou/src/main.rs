@@ -12,6 +12,7 @@ mod hintbar;
 mod logging;
 mod lsp;
 mod mentions;
+mod menubar;
 mod modes;
 mod mouse;
 mod palette;

@@ -79,6 +79,9 @@ fn chrome() -> BTreeSet<String> {
     for text in crate::panes::settings::form::chrome() {
         add(text);
     }
+    for text in crate::menubar::chrome(&crate::app::App::new_default()) {
+        add(text);
+    }
     for group in [
         crate::palette::Group::Recent,
         crate::palette::Group::Files,

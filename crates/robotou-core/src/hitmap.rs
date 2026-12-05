@@ -40,6 +40,8 @@ pub enum Hit {
     Divider(DividerId),
     /// The main menu (≡) at the left of the tab bar.
     MainMenu,
+    /// A menu word of the top row (File, Edit, …), by its index.
+    Menu(usize),
 }
 
 /// Rectangles in the order they were drawn. Later entries are on top of earlier ones.

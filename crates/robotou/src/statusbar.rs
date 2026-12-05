@@ -200,6 +200,7 @@ impl App {
                     items,
                     at: (at.0, up),
                     selected: 0,
+                    ..Default::default()
                 });
             }
             StatusItem::Place => self.run_command("workspace.pick", Vec::new()),
