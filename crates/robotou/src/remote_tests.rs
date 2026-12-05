@@ -2681,7 +2681,9 @@ fn quit_ends_the_hosts_terminals() {
     );
     assert_eq!(
         kills[0],
-        format!("tmux kill-session -t ={first}; tmux kill-session -t ={second}")
+        format!(
+            "tmux kill-session -t ={first} 2>/dev/null; tmux kill-session -t ={second} 2>/dev/null; "
+        )
     );
     let reopen = app
         .capture()

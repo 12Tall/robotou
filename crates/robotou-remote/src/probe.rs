@@ -1,6 +1,8 @@
 //! The capability probe: one short remote command, run after login, that reports what the host
 //! has. It runs under `sh -c` so it works whatever the user's login shell is (fish, csh, …), and
 //! it brackets its report with markers so text a login script prints is not mistaken for it.
+//! `robotou server status` tells a robotou with the terminal server: it never starts one, and an
+//! older robotou refuses the two words at once instead of starting its interface.
 
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -25,6 +27,9 @@ pub struct Capabilities {
     pub shell: String,
     /// tmux's `tmux -V` text when tmux is on the non-interactive PATH.
     pub tmux: Option<String>,
+    /// The path of a robotou on the host that has the terminal server (`robotou server`):
+    /// `~/.robotou/bin/robotou`, else one on the non-interactive PATH.
+    pub server: Option<String>,
     /// git's path when git is on the non-interactive PATH.
     pub git: Option<String>,
     /// The `sftp-server` binary when it is at a usual place. Servers that use `internal-sftp`
@@ -36,6 +41,9 @@ impl Capabilities {
     /// A one-line summary for the status line, e.g. `Linux x86_64 · tmux 3.5a · git · sftp`.
     pub fn summary(&self) -> String {
         let mut parts = vec![format!("{} {}", self.os, self.arch)];
+        if self.server.is_some() {
+            parts.push("robotou server".into());
+        }
         parts.push(match &self.tmux {
             Some(version) => version.clone(),
             None => t!("no tmux"),
@@ -66,6 +74,12 @@ echo "home=$HOME"
 echo "shell=$SHELL"
 if command -v tmux >/dev/null 2>&1; then echo "tmux=$(tmux -V)"; fi
 if command -v git >/dev/null 2>&1; then echo "git=$(command -v git)"; fi
+for p in "$HOME/.robotou/bin/robotou" "$(command -v robotou 2>/dev/null)"; do
+  if [ -n "$p" ] && [ -x "$p" ]; then
+    "$p" server status </dev/null >/dev/null 2>&1; s=$?
+    if [ "$s" = 0 ] || [ "$s" = 3 ]; then echo "server=$p"; break; fi
+  fi
+done
 for p in /usr/lib/openssh/sftp-server /usr/libexec/openssh/sftp-server /usr/lib/ssh/sftp-server /usr/libexec/sftp-server; do
   if [ -x "$p" ]; then echo "sftp=$p"; break; fi
 done
@@ -105,6 +119,7 @@ pub fn parse(stdout: &str) -> Result<Capabilities, String> {
             "home" => caps.home = value,
             "shell" => caps.shell = value,
             "tmux" => caps.tmux = Some(value),
+            "server" => caps.server = Some(value),
             "git" => caps.git = Some(value),
             "sftp" => caps.sftp_server = Some(value),
             _ => {}
@@ -135,7 +150,7 @@ pub fn run(
 mod tests {
     use super::*;
 
-    const REPORT: &str = "Welcome to dev!\nrobotou-probe-begin\nhostname=dev\nos=Linux\narch=x86_64\nhome=/home/deb\nshell=/usr/bin/fish\ntmux=tmux 3.5a\ngit=/usr/bin/git\nsftp=/usr/lib/openssh/sftp-server\nrobotou-probe-end\n";
+    const REPORT: &str = "Welcome to dev!\nrobotou-probe-begin\nhostname=dev\nos=Linux\narch=x86_64\nhome=/home/deb\nshell=/usr/bin/fish\ntmux=tmux 3.5a\nserver=/home/deb/.robotou/bin/robotou\ngit=/usr/bin/git\nsftp=/usr/lib/openssh/sftp-server\nrobotou-probe-end\n";
 
     #[test]
     fn parses_a_report_and_ignores_a_banner() {
@@ -144,7 +159,14 @@ mod tests {
         assert_eq!(caps.hostname, "dev");
         assert_eq!(caps.shell, "/usr/bin/fish");
         assert_eq!(caps.tmux.as_deref(), Some("tmux 3.5a"));
-        assert_eq!(caps.summary(), "Linux x86_64 · tmux 3.5a · git · sftp");
+        assert_eq!(
+            caps.server.as_deref(),
+            Some("/home/deb/.robotou/bin/robotou")
+        );
+        assert_eq!(
+            caps.summary(),
+            "Linux x86_64 · robotou server · tmux 3.5a · git · sftp"
+        );
     }
 
     #[test]

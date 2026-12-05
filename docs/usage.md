@@ -408,15 +408,17 @@ While a remote workspace is open:
 - the terminal panel is on the host: showing it (Alt+F12) opens a terminal there, and Alt+T or
   `term new [name]` opens another (`<profile> (remote) 2`, … each its own tmux session). Local
   sessions restored from the last run stay until closed; no new local shell starts;
-- `remote terminal` opens a sub-tab `<profile> (remote)` in the terminal panel. With tmux on the
-  host it is the workspace's own tmux session, `robotou-<profile>-<folder>-<hash of the root>`
-  (two folders on one host never share one): what runs in it keeps running if the connection
-  drops, the sub-tab shows `(reconnecting in Ns)` and reattaches by itself (up to 3 tries, 1 s doubling;
+- `remote terminal` opens a sub-tab `<profile> (remote)` in the terminal panel. When the host
+  has robotou with its terminal server (`~/.robotou/bin/robotou`, or `robotou` on its PATH), or
+  tmux, it is the workspace's own kept session, `robotou-<profile>-<folder>-<hash of the root>`
+  (two folders on one host never share one), in robotou's server there (a session tmux keeps
+  already stays in tmux); `ssh status` shows `robotou server` when the host has it. What runs in
+  it keeps running if the connection drops, the sub-tab shows `(reconnecting in Ns)` and reattaches by itself (up to 3 tries, 1 s doubling;
   then it shows `(ended)` and the session keeps running on the host),
   and `remote terminal` later, even after `detach`, reattaches to it; `quit` ends it. Typing `exit`
-  in it ends it for good. Without tmux it is a plain login shell, which ends with the connection.
-  `remote close` closes the sub-tab and leaves the tmux session running on the host (end it with
-  `exit` or `tmux kill-session -t robotou-<profile>`);
+  in it ends it for good. Without either it is a plain login shell, which ends with the
+  connection. `remote close` closes the sub-tab and leaves the session running on the host (end
+  it with `exit`, in the Sessions tab, or with `robotou server kill <name>` there);
 - tmux takes Esc, like any full-screen program; robotou's shortcuts still work, and the hint line
   says so: Alt+F12 leaves the terminal panel, Ctrl+Shift+A opens the actions;
 - the git panel shows the repository on the host: log, changes, diffs, staging, commit and push

@@ -80,10 +80,11 @@ fn run(args: &[String]) -> Result<i32, String> {
             }
         }
         Some("list") => {
+            // The columns of `robotou_core::tmux::LIST_FORMAT`, so one reader reads both.
             for s in connect(&place)?.list().map_err(|e| e.to_string())? {
                 println!(
                     "{}\t{}\t{}\t{}\t{}",
-                    s.name, s.clients, s.activity, s.command, s.dir
+                    s.clients, s.activity, s.command, s.name, s.dir
                 );
             }
             Ok(0)

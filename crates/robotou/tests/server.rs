@@ -151,7 +151,8 @@ fn a_kept_shell_outlives_its_attach_and_shows_again() {
     // The shell runs on, shown nowhere.
     wait_until("the session is not listed unshown", || {
         let (code, out) = server(&dir, &["list"]);
-        code == 0 && out.lines().any(|l| l.starts_with("kept-1\t0\t"))
+        let list = robotou_core::tmux::parse_list(&out);
+        code == 0 && list.iter().any(|s| s.name == "kept-1" && s.clients == 0)
     });
 
     let mut again = Attach::start(&dir, "kept-1");

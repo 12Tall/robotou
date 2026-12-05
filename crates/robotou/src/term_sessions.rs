@@ -10,12 +10,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context as _};
 use robotou_core::t;
-use robotou_core::tmux::{
-    parse_list, SessionPlace, SessionRow, SessionsView, TmuxSession, LIST_FORMAT,
-};
+use robotou_core::tmux::{parse_list, SessionPlace, SessionRow, SessionsView, TmuxSession};
 use robotou_core::{PaneEvent, PaneKind};
 use robotou_remote::quote::sh_quote;
-use robotou_remote::ConnectionState;
+use robotou_remote::{Capabilities, ConnectionState};
 use robotou_term::kept;
 
 use crate::app::{App, DockKind, Focus};
@@ -43,22 +41,13 @@ pub struct SessionsState {
 }
 
 /// The line run on the host: ends `end` (exact names), then prints the host's clock and its
-/// tmux sessions (nothing when tmux or its server is not there).
-fn host_line(end: &[String]) -> String {
-    let mut line: String = end
-        .iter()
-        .map(|name| {
-            format!(
-                "tmux kill-session -t {} 2>/dev/null; ",
-                sh_quote(&format!("={name}"))
-            )
-        })
-        .collect();
-    line.push_str(&format!(
-        "date +%s; tmux list-sessions -F {} 2>/dev/null; true",
-        sh_quote(LIST_FORMAT)
-    ));
-    line
+/// kept terminals, tmux's and the robotou server's (nothing for one that is not there).
+fn host_line(end: &[String], caps: &Capabilities) -> String {
+    format!(
+        "{}date +%s; {}true",
+        crate::remote::host_end_line(caps, end),
+        crate::remote::host_list_line(caps)
+    )
 }
 
 /// Reads the host's answer to [`host_line`]: its clock, then its sessions.
@@ -165,11 +154,10 @@ impl App {
             .workspace
             .as_ref()
             .map(|ws| ws.destination.clone());
-        let connected = self
-            .remote
-            .connection
-            .as_ref()
-            .is_some_and(|c| matches!(c.state(), ConnectionState::Connected(_)));
+        let caps = match self.remote.connection.as_ref().map(|c| c.state()) {
+            Some(ConnectionState::Connected(caps)) => Some(caps.clone()),
+            _ => None,
+        };
         let end = std::mem::take(&mut self.sessions.end_on_host);
         let transport = Arc::clone(&self.remote.transport);
         let (tx, rx) = channel();
@@ -184,14 +172,14 @@ impl App {
                     .collect())
             };
             let host = host.map(|destination| {
-                if !connected {
+                let Some(caps) = caps else {
                     return Err(t!("not connected to the host"));
-                }
+                };
                 let cancel = AtomicBool::new(false);
                 let out = transport
                     .run(
                         &destination,
-                        &host_line(&end),
+                        &host_line(&end, &caps),
                         Duration::from_secs(10),
                         &cancel,
                     )
@@ -381,13 +369,31 @@ mod tests {
 
     #[test]
     fn the_host_is_asked_for_its_clock_and_sessions_after_ending_any() {
-        let line = host_line(&["robotou-dev".into()]);
+        let tmux = Capabilities {
+            tmux: Some("tmux 3.5a".into()),
+            ..Default::default()
+        };
+        let line = host_line(&["robotou-dev".into()], &tmux);
         assert!(
             line.starts_with("tmux kill-session -t =robotou-dev 2>/dev/null; date +%s; "),
             "{line}"
         );
         assert!(
             line.contains("tmux list-sessions -F '#{session_attached}"),
+            "{line}"
+        );
+        assert!(!line.contains("server"), "{line}");
+        let both = Capabilities {
+            server: Some("/home/deb/.robotou/bin/robotou".into()),
+            ..tmux
+        };
+        let line = host_line(&["robotou-dev".into()], &both);
+        assert!(
+            line.contains("/home/deb/.robotou/bin/robotou server kill robotou-dev 2>/dev/null; "),
+            "{line}"
+        );
+        assert!(
+            line.ends_with("/home/deb/.robotou/bin/robotou server list 2>/dev/null; true"),
             "{line}"
         );
         let (now, list) =
