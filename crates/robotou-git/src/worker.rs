@@ -9,6 +9,7 @@ use std::thread;
 use std::sync::Arc;
 
 use crate::repo::{Change, Commit, GitHost, GitRepo, LineMark, LocalGit};
+use robotou_core::t;
 
 /// Commits loaded by a refresh.
 pub const LOG_LIMIT: usize = 500;
@@ -138,11 +139,11 @@ fn serve(
         }
         None => {
             let reason = if host.available() {
-                "not a git repository"
+                t!("not a git repository")
             } else {
-                "git is not installed"
+                t!("git is not installed")
             };
-            let _ = results.send(GitResult::Repo(Err(reason.to_string())));
+            let _ = results.send(GitResult::Repo(Err(reason)));
             None
         }
     };
@@ -157,7 +158,7 @@ fn serve(
 /// Runs one job. Without a repository every job fails with the reason.
 fn execute(repo: Option<&GitRepo>, job: GitJob) -> GitResult {
     let Some(repo) = repo else {
-        let why = "no git repository".to_string();
+        let why = t!("no git repository");
         return match job {
             GitJob::Refresh => GitResult::Refreshed {
                 commits: Err(why.clone()),
@@ -197,19 +198,19 @@ fn execute(repo: Option<&GitRepo>, job: GitJob) -> GitResult {
             hash,
         },
         GitJob::Stage(paths) => GitResult::Written {
-            success: format!("staged {}", count_text(paths.len())),
+            success: t!("staged {files}", files = count_text(paths.len())),
             result: repo.stage(&paths).map_err(|e| format!("{e:#}")),
         },
         GitJob::Unstage(paths) => GitResult::Written {
-            success: format!("unstaged {}", count_text(paths.len())),
+            success: t!("unstaged {files}", files = count_text(paths.len())),
             result: repo.unstage(&paths).map_err(|e| format!("{e:#}")),
         },
         GitJob::Commit { msg } => GitResult::Written {
-            success: "committed".to_string(),
+            success: t!("committed"),
             result: repo.commit(&msg).map_err(|e| format!("{e:#}")),
         },
         GitJob::Push => GitResult::Written {
-            success: "pushed".to_string(),
+            success: t!("pushed"),
             result: repo.push().map_err(|e| format!("{e:#}")),
         },
         GitJob::DiffLines { path } => GitResult::Lines {
@@ -221,8 +222,8 @@ fn execute(repo: Option<&GitRepo>, job: GitJob) -> GitResult {
 
 fn count_text(n: usize) -> String {
     match n {
-        1 => "1 file".to_string(),
-        n => format!("{n} files"),
+        1 => t!("1 file"),
+        n => t!("{n} files", n),
     }
 }
 

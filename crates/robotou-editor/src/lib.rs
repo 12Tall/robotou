@@ -23,6 +23,7 @@ use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::Rect;
+use robotou_core::t;
 use robotou_core::{
     find_url_at, CommandId, Ctx, DocSync, Handled, LspPos, MenuItem, Pane, PaneEvent, PaneKind,
 };
@@ -61,7 +62,7 @@ struct SavedFile {
 /// `Ln 3, Col 7` for the cursor of a buffer, counted from 1.
 fn cursor_position(buf: &Buffer) -> String {
     let (line, col) = buf.cursor;
-    format!("Ln {}, Col {}", line + 1, col + 1)
+    t!("Ln {line}, Col {col}", line = line + 1, col = col + 1)
 }
 
 /// The editor pane: a list of open buffers, one of them active.
@@ -247,7 +248,7 @@ impl EditorPane {
         }
         if !self.read_only_warned {
             self.read_only_warned = true;
-            ctx.notify("read-only");
+            ctx.notify(t!("read-only"));
         }
         true
     }
@@ -286,7 +287,8 @@ impl EditorPane {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
-        let buffer = Buffer::open(path).map_err(|err| format!("cannot open {name}: {err}"))?;
+        let buffer =
+            Buffer::open(path).map_err(|err| t!("cannot open {name}: {err}", name, err))?;
         self.insert_after_active(buffer);
         self.request_marks(path);
         Ok(())
@@ -303,13 +305,13 @@ impl EditorPane {
             return Ok(());
         };
         if self.buffers[index].dirty() {
-            return Err(format!(
-                "{} has unsaved changes; not reloaded",
-                path.display()
+            return Err(t!(
+                "{path} has unsaved changes; not reloaded",
+                path = path.display()
             ));
         }
-        let mut fresh =
-            Buffer::open(path).map_err(|err| format!("cannot reload {}: {err}", path.display()))?;
+        let mut fresh = Buffer::open(path)
+            .map_err(|err| t!("cannot reload {path}: {err}", path = path.display(), err))?;
         let old = &self.buffers[index];
         fresh.remote_copy = old.remote_copy;
         fresh.read_only = old.read_only;
@@ -339,8 +341,9 @@ impl EditorPane {
             Some(index) => index,
             None => {
                 let buffer = if path.is_file() {
-                    Buffer::open(path)
-                        .map_err(|err| format!("cannot open {}: {err}", path.display()))?
+                    Buffer::open(path).map_err(|err| {
+                        t!("cannot open {name}: {err}", name = path.display(), err)
+                    })?
                 } else {
                     Buffer::from_text(Some(path.to_path_buf()), "")
                 };
@@ -349,7 +352,7 @@ impl EditorPane {
             }
         };
         if self.buffers[index].read_only {
-            return Err(format!("{} is read-only", path.display()));
+            return Err(t!("{path} is read-only", path = path.display()));
         }
         // The servers must see the text that is written, so the pending edits go first.
         self.flush_lsp(ctx);
@@ -366,7 +369,7 @@ impl EditorPane {
             let new_end = new.len() - suffix;
             let piece: String = new[prefix..new_end].iter().collect();
             buf.replace_char_ranges(&[(prefix..old_end, piece)]);
-            buf.save().map_err(|err| format!("save failed: {err}"))?;
+            buf.save().map_err(|err| t!("save failed: {err}", err))?;
             if buf.lsp_opened() {
                 ctx.lsp_sync(DocSync::Save {
                     path: path.to_path_buf(),
@@ -452,7 +455,7 @@ impl EditorPane {
             return;
         }
         if self.active_read_only() {
-            ctx.notify("read-only: cannot save");
+            ctx.notify(t!("read-only: cannot save"));
             return;
         }
         // The servers must see the text that is written, so the pending edits go first.
@@ -461,17 +464,17 @@ impl EditorPane {
             return;
         };
         match buf.path.clone() {
-            None => ctx.notify("untitled file: no file name to save to"),
+            None => ctx.notify(t!("untitled file: no file name to save to")),
             Some(path) => match buf.save() {
                 Ok(()) => {
-                    ctx.notify(format!("saved {}", path.display()));
+                    ctx.notify(t!("saved {path}", path = path.display()));
                     if buf.lsp_opened() {
                         ctx.lsp_sync(DocSync::Save { path: path.clone() });
                     }
                     ctx.file_saved(path.clone());
                     self.request_marks(&path);
                 }
-                Err(err) => ctx.notify(format!("save failed: {err}")),
+                Err(err) => ctx.notify(t!("save failed: {err}", err)),
             },
         }
     }
@@ -528,7 +531,7 @@ impl EditorPane {
         };
         if buf.dirty() && self.close_armed != Some(index) {
             self.close_armed = Some(index);
-            ctx.notify("unsaved changes — press again to discard");
+            ctx.notify(t!("unsaved changes — press again to discard"));
             return;
         }
         let removed = self.buffers.remove(index);
@@ -708,7 +711,7 @@ impl EditorPane {
         };
         match self.url_at(buf.cursor) {
             Some(url) => open_in_browser(&url, ctx),
-            None => ctx.notify("no URL under the cursor"),
+            None => ctx.notify(t!("no URL under the cursor")),
         }
     }
 

@@ -9,6 +9,7 @@ use std::path::Path;
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use robotou_core::t;
 use robotou_core::{
     CodeActionC, CompletionItem, Ctx, FileEdits, Handled, LspCall, LspCallKind, LspPos, LspRange,
     SignatureInfo, SignatureParam, TextEditC,
@@ -266,7 +267,7 @@ impl EditorPane {
                 area,
                 screen,
                 anchor,
-                "code actions",
+                &t!("code actions"),
                 &list.rows(),
                 Some(selected),
             );
@@ -295,7 +296,7 @@ impl EditorPane {
         if !self.lsp_at_cursor(ctx, |pos| LspCallKind::Completion { pos, trigger }) {
             self.completion_explicit = false;
             if explicit {
-                ctx.notify("no completions");
+                ctx.notify(t!("no completions"));
             }
         }
     }
@@ -400,7 +401,7 @@ impl EditorPane {
         if popup.shown.is_empty() {
             self.completion = None;
             if explicit {
-                ctx.notify("no completions");
+                ctx.notify(t!("no completions"));
             }
             return;
         }
@@ -460,13 +461,13 @@ impl EditorPane {
             return;
         }
         if edits.is_empty() {
-            ctx.notify("nothing to format");
+            ctx.notify(t!("nothing to format"));
             return;
         }
         let (line, col) = buf.cursor;
         buf.apply_edits(edits);
         buf.move_to((line, col), false);
-        ctx.notify("formatted");
+        ctx.notify(t!("formatted"));
     }
 
     /// Edits to files from a rename, a code action or the server: each file's buffer in this
@@ -486,7 +487,7 @@ impl EditorPane {
     /// Code-action answer: the list pops up, or the status says there is none.
     pub(crate) fn lsp_actions(&mut self, items: &[CodeActionC], ctx: &mut Ctx) {
         if items.is_empty() {
-            ctx.notify("no actions");
+            ctx.notify(t!("no actions"));
             return;
         }
         self.close_popups();
@@ -764,7 +765,7 @@ impl EditorPane {
             pos,
             new_name: name,
         }) {
-            ctx.notify("rename needs a file on disk");
+            ctx.notify(t!("rename needs a file on disk"));
         }
     }
 
@@ -775,7 +776,7 @@ impl EditorPane {
                 .map(|(start, end)| LspRange::new(lsp_of(start), lsp_of(end)))
         });
         if !self.lsp_at_cursor(ctx, move |_| LspCallKind::Format { range }) {
-            ctx.notify("format needs a file on disk");
+            ctx.notify(t!("format needs a file on disk"));
         }
     }
 
@@ -792,7 +793,7 @@ impl EditorPane {
             }
         };
         if !self.lsp_at_cursor(ctx, move |_| LspCallKind::CodeActions { range }) {
-            ctx.notify("no code actions here");
+            ctx.notify(t!("no code actions here"));
         }
     }
 }

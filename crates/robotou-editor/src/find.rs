@@ -11,6 +11,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span as TextSpan};
 use ratatui::widgets::{Paragraph, Widget};
+use robotou_core::t;
 use robotou_core::{Ctx, Handled};
 
 use crate::buffer::Buffer;
@@ -314,7 +315,7 @@ impl EditorPane {
             KeyCode::Enter if ctrl && alt => {
                 if self.find.replace_mode {
                     let count = self.replace_all();
-                    ctx.notify(format!("replaced {count} occurrence(s)"));
+                    ctx.notify(t!("replaced {count} occurrence(s)", count));
                 }
                 Handled::Yes
             }
@@ -377,7 +378,7 @@ impl EditorPane {
                         self.goto_position(&line);
                         self.goto = None;
                     }
-                    None => ctx.notify(format!("not a line number: {line}")),
+                    None => ctx.notify(t!("not a line number: {line}", line)),
                 }
             }
             _ => {}
@@ -415,7 +416,7 @@ impl EditorPane {
         if self.find.open {
             let focused = |field: Field| self.find.field == field;
             let mut find_line = vec![
-                TextSpan::styled(" Find: ", bold),
+                TextSpan::styled(format!(" {} ", t!("Find:")), bold),
                 TextSpan::raw(self.find.query.clone()),
             ];
             if focused(Field::Find) || !self.find.replace_mode {
@@ -439,22 +440,29 @@ impl EditorPane {
             }
             find_line.push(TextSpan::styled(
                 format!(
-                    "   regex {} (Alt+R)   Enter next · Shift+Enter prev · Esc close",
-                    if self.find.regex { "on" } else { "off" }
+                    "   {}",
+                    if self.find.regex {
+                        t!("regex on (Alt+R)   Enter next · Shift+Enter prev · Esc close")
+                    } else {
+                        t!("regex off (Alt+R)   Enter next · Shift+Enter prev · Esc close")
+                    }
                 ),
                 dim,
             ));
             lines.push(Line::from(find_line));
             if self.find.replace_mode {
                 let mut replace_line = vec![
-                    TextSpan::styled(" Replace: ", bold),
+                    TextSpan::styled(format!(" {} ", t!("Replace:")), bold),
                     TextSpan::raw(self.find.replacement.clone()),
                 ];
                 if focused(Field::Replace) {
                     replace_line.push(TextSpan::styled(" ", caret));
                 }
                 replace_line.push(TextSpan::styled(
-                    "   Tab switch · Enter replace · Ctrl+Alt+Enter replace all",
+                    format!(
+                        "   {}",
+                        t!("Tab switch · Enter replace · Ctrl+Alt+Enter replace all")
+                    ),
                     dim,
                 ));
                 lines.push(Line::from(replace_line));
@@ -462,18 +470,21 @@ impl EditorPane {
         }
         if let Some(text) = &self.goto {
             lines.push(Line::from(vec![
-                TextSpan::styled(" Go to line: ", bold),
+                TextSpan::styled(format!(" {} ", t!("Go to line:")), bold),
                 TextSpan::raw(text.clone()),
                 TextSpan::styled(" ", caret),
-                TextSpan::styled("   line or line:col · Enter go · Esc cancel", dim),
+                TextSpan::styled(
+                    format!("   {}", t!("line or line:col · Enter go · Esc cancel")),
+                    dim,
+                ),
             ]));
         }
         if let Some(text) = &self.rename {
             lines.push(Line::from(vec![
-                TextSpan::styled(" Rename to: ", bold),
+                TextSpan::styled(format!(" {} ", t!("Rename to:")), bold),
                 TextSpan::raw(text.clone()),
                 TextSpan::styled(" ", caret),
-                TextSpan::styled("   Enter rename · Esc cancel", dim),
+                TextSpan::styled(format!("   {}", t!("Enter rename · Esc cancel")), dim),
             ]));
         }
         Paragraph::new(lines).render(area, screen);
@@ -513,7 +524,7 @@ pub(crate) fn run_find_command(
                 if parse_goto(text).is_some() {
                     pane.goto_position(text);
                 } else {
-                    ctx.notify(format!("not a line number: {text}"));
+                    ctx.notify(t!("not a line number: {line}", line = text));
                 }
             }
             None => {

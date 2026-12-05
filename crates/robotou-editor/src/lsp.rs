@@ -5,6 +5,7 @@
 use std::path::Path;
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
+use robotou_core::t;
 use robotou_core::{Ctx, DocSync, LspCall, LspCallKind, LspPos, LspReply, Severity};
 
 use crate::buffer::{Buffer, LspNext};
@@ -117,21 +118,21 @@ impl EditorPane {
     pub(crate) fn request_hover(&mut self, ctx: &mut Ctx) {
         self.hover = None;
         if !self.lsp_at_cursor(ctx, |pos| LspCallKind::Hover { pos }) {
-            ctx.notify("no documentation");
+            ctx.notify(t!("no documentation"));
         }
     }
 
     /// Ctrl+B: where the symbol under the cursor is defined.
     pub(crate) fn request_definition(&mut self, ctx: &mut Ctx) {
         if !self.lsp_at_cursor(ctx, |pos| LspCallKind::Definition { pos }) {
-            ctx.notify("no definition found");
+            ctx.notify(t!("no definition found"));
         }
     }
 
     /// Alt+F7: every use of the symbol under the cursor.
     pub(crate) fn request_references(&mut self, ctx: &mut Ctx) {
         if !self.lsp_at_cursor(ctx, |pos| LspCallKind::References { pos }) {
-            ctx.notify("no usages found");
+            ctx.notify(t!("no usages found"));
         }
     }
 
@@ -149,7 +150,7 @@ impl EditorPane {
             }
             LspReply::Hover { path, text, .. } => {
                 if text.trim().is_empty() {
-                    ctx.notify("no documentation");
+                    ctx.notify(t!("no documentation"));
                 } else if self.active_path() == Some(path.as_path()) {
                     self.hover = Some(Hover {
                         text: text.clone(),
@@ -237,7 +238,7 @@ impl EditorPane {
         };
         let mut starts: Vec<LspPos> = buf.diagnostics.iter().map(|d| d.range.start).collect();
         if starts.is_empty() {
-            ctx.notify("no problems in this file");
+            ctx.notify(t!("no problems in this file"));
             return;
         }
         starts.sort();

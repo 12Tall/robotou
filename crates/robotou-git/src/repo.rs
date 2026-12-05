@@ -7,6 +7,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
+use robotou_core::t;
 
 /// One commit of the log.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -256,7 +257,7 @@ impl GitRepo {
     /// Message, stat and patch of one commit.
     pub fn show(&self, hash: &str) -> Result<String> {
         if hash.is_empty() || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
-            bail!("not a commit id: {hash}");
+            bail!("{}", t!("not a commit id: {hash}", hash));
         }
         let out = self.output(&[
             "show",
@@ -306,7 +307,7 @@ impl GitRepo {
     /// Commits the index with `message`.
     pub fn commit(&self, message: &str) -> Result<()> {
         if message.trim().is_empty() {
-            bail!("commit message required");
+            bail!("{}", t!("commit message required"));
         }
         self.output(&["commit", "-q", "-m", message])?;
         Ok(())
@@ -359,10 +360,12 @@ impl GitRepo {
         // The flags every call uses: no quoting of paths, no pager.
         let mut all = vec!["-c", "core.quotepath=off", "--no-pager"];
         all.extend_from_slice(args);
-        let out = self
-            .host
-            .run(&self.root, &all)
-            .with_context(|| format!("cannot run git {}", args.first().unwrap_or(&"")))?;
+        let out = self.host.run(&self.root, &all).with_context(|| {
+            t!(
+                "cannot run git {command}",
+                command = args.first().unwrap_or(&"")
+            )
+        })?;
         let code = out.code.unwrap_or(-1);
         if ok_codes.contains(&code) {
             return Ok(out.stdout);
@@ -375,10 +378,11 @@ impl GitRepo {
 fn failure_text(args: &[&str], out: &GitOutput) -> String {
     let stderr = String::from_utf8_lossy(&out.stderr);
     let stdout = String::from_utf8_lossy(&out.stdout);
+    let failed = t!("failed");
     let detail = [stderr.trim(), stdout.trim()]
         .into_iter()
         .find(|text| !text.is_empty())
-        .unwrap_or("failed");
+        .unwrap_or(&failed);
     format!("git {}: {detail}", args.first().unwrap_or(&""))
 }
 

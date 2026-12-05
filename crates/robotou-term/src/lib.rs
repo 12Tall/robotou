@@ -25,6 +25,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Constraint, Layout, Rect};
 use robotou_core::clipboard::{copied_note, Clipboard};
+use robotou_core::t;
 use robotou_core::{find_url_at, Ctx, Handled, MenuItem, Pane, PaneEvent, PaneKind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -240,7 +241,7 @@ impl TerminalPane {
             self.spawn_kept(&name, &cwd, tmux_name)?
         } else {
             TermSession::spawn(&name, &cwd, self.size, &default_shell())
-                .map_err(|err| format!("cannot start a shell: {err:#}"))?
+                .map_err(|err| t!("cannot start a shell: {err}", err = format!("{err:#}")))?
         };
         self.sessions.push(session);
         self.active = self.sessions.len() - 1;
@@ -252,8 +253,13 @@ impl TerminalPane {
     /// A sub-tab `name` showing the kept tmux session `tmux_name` (made in `cwd` if not there).
     fn spawn_kept(&self, name: &str, cwd: &Path, tmux_name: String) -> Result<TermSession, String> {
         let args = kept::attach_args(&tmux_name, cwd, &default_shell());
-        let mut session = TermSession::spawn_argv(name, cwd, self.size, "tmux", &args)
-            .map_err(|err| format!("cannot start a shell in tmux: {err:#}"))?;
+        let mut session =
+            TermSession::spawn_argv(name, cwd, self.size, "tmux", &args).map_err(|err| {
+                t!(
+                    "cannot start a shell in tmux: {err}",
+                    err = format!("{err:#}")
+                )
+            })?;
         session.kept = Some(tmux_name);
         Ok(session)
     }
@@ -273,7 +279,7 @@ impl TerminalPane {
             return Ok(());
         }
         if self.detached || !kept::available() {
-            return Err("no tmux here to show it in".into());
+            return Err(t!("no tmux here to show it in"));
         }
         let name = self.fresh_name();
         let session = self.spawn_kept(&name, &self.root.clone(), tmux_name.to_string())?;
@@ -289,7 +295,7 @@ impl TerminalPane {
             .sessions
             .iter()
             .position(|s| s.name == name)
-            .ok_or_else(|| format!("no terminal called {name}"))?;
+            .ok_or_else(|| t!("no terminal called {name}", name))?;
         self.active = index;
         self.sessions[index].unread = false;
         self.hide = false;
@@ -342,8 +348,13 @@ impl TerminalPane {
         let mut session = if self.detached {
             TermSession::detached(name, &self.root, self.size)
         } else {
-            TermSession::spawn_argv(name, &self.root, self.size, program, args)
-                .map_err(|err| format!("cannot start {program}: {err:#}"))?
+            TermSession::spawn_argv(name, &self.root, self.size, program, args).map_err(|err| {
+                t!(
+                    "cannot start {program}: {err}",
+                    program,
+                    err = format!("{err:#}")
+                )
+            })?
         };
         let mut r = relaunch::Relaunch::new(program, args, first_retry);
         r.once = !relaunch;
@@ -404,7 +415,10 @@ impl TerminalPane {
                     }
                     Err(err) => {
                         r.launch_failed(now);
-                        session.note(&format!("\r\n[robotou: cannot reconnect: {err:#}]\r\n"));
+                        session.note(&format!(
+                            "\r\n[robotou: {}]\r\n",
+                            t!("cannot reconnect: {err}", err = format!("{err:#}"))
+                        ));
                     }
                 }
                 changed = true;
@@ -509,7 +523,11 @@ impl TerminalPane {
             }
             let code = session.exit_status().map(|s| s.exit_code()).unwrap_or(0);
             if code != 0 && session.relaunch.is_none() {
-                ctx.notify(format!("{} exited with code {code}", session.name));
+                ctx.notify(t!(
+                    "{name} exited with code {code}",
+                    name = session.name,
+                    code
+                ));
             }
             self.sessions.remove(index);
             let active = self.active;
@@ -534,12 +552,12 @@ impl TerminalPane {
     fn rename_active(&mut self, name: &str) -> Result<(), String> {
         let name = name.trim();
         if name.is_empty() {
-            return Err("usage: term rename <name>".into());
+            return Err(t!("usage: term rename <name>"));
         }
         let session = self
             .sessions
             .get_mut(self.active)
-            .ok_or("no terminal session to rename")?;
+            .ok_or_else(|| t!("no terminal session to rename"))?;
         session.name = name.to_string();
         Ok(())
     }
@@ -587,7 +605,7 @@ impl TerminalPane {
     /// Copies the selected text to the clipboard and says so.
     fn copy_selection(&mut self, ctx: &mut Ctx) {
         let Some(selection) = self.selection else {
-            ctx.notify("nothing selected: drag over text with the mouse (Shift+drag in programs that use the mouse)");
+            ctx.notify(t!("nothing selected: drag over text with the mouse (Shift+drag in programs that use the mouse)"));
             return;
         };
         let Some(session) = self.sessions.get(self.active) else {
@@ -599,19 +617,19 @@ impl TerminalPane {
         }
         let copied = self.clipboard.set(&text);
         let count = text.chars().count();
-        let unit = if count == 1 {
-            "character"
+        let what = if count == 1 {
+            t!("copied 1 character")
         } else {
-            "characters"
+            t!("copied {count} characters", count)
         };
-        ctx.notify(format!("copied {count} {unit}{}", copied_note(copied)));
+        ctx.notify(format!("{what}{}", copied_note(copied)));
     }
 
     /// Pastes the clipboard into the active session.
     fn paste_clipboard(&mut self) -> Result<(), String> {
         match self.clipboard.get() {
             Some(text) => self.paste(&text),
-            None => Err("the clipboard is empty".into()),
+            None => Err(t!("the clipboard is empty")),
         }
     }
 
@@ -686,7 +704,7 @@ impl TerminalPane {
                             text.push_str(&label);
                         }
                     }
-                    None if s.exited() => text.push_str(" (exited)"),
+                    None if s.exited() => text.push_str(&format!(" {}", t!("(exited)"))),
                     None => {}
                 }
                 text.push(' ');
@@ -825,11 +843,11 @@ impl Pane for TerminalPane {
         }
         if self.sessions.is_empty() {
             let text = match &self.start_error {
-                Some(message) => format!("terminal: {message}"),
+                Some(message) => t!("terminal: {message}", message),
                 None if self.remote => {
-                    "terminal on the host: opening… (remote terminal opens one)".to_string()
+                    t!("terminal on the host: opening… (remote terminal opens one)")
                 }
-                None => "terminal (not started)".to_string(),
+                None => t!("terminal (not started)"),
             };
             view::draw_message(area, buf, &text);
             return;
@@ -1073,7 +1091,7 @@ impl Pane for TerminalPane {
     }
 
     fn esc_hint(&self) -> String {
-        "goes to the program".into()
+        t!("goes to the program")
     }
 
     fn wants_esc(&self) -> bool {
@@ -1090,7 +1108,7 @@ impl Pane for TerminalPane {
             "term.rename" => self.rename_active(&args.join(" ")),
             "term.run" => {
                 if args.is_empty() {
-                    Err("usage: term run <command>".into())
+                    Err(t!("usage: term run <command>"))
                 } else {
                     self.run_text(&args.join(" "))
                 }
@@ -1114,7 +1132,7 @@ impl Pane for TerminalPane {
                     id == "term.open_relaunch",
                     Duration::from_secs(1),
                 ),
-                _ => Err(format!("usage: {id} <name> <program> [args…]")),
+                _ => Err(t!("usage: {id} <name> <program> [args…]", id)),
             },
             // The app found tmux and `[terminal] keep_running` on: new shells are kept.
             "term.keep_running" => {
@@ -1128,7 +1146,7 @@ impl Pane for TerminalPane {
             }
             "term.attach_kept" => match args.first() {
                 Some(name) => self.attach_kept(name),
-                None => Err("usage: term.attach_kept <tmux session>".into()),
+                None => Err(t!("usage: term.attach_kept <tmux session>")),
             },
             "term.show_named" => self.show_named(&args.join(" ")),
             "term.close_named" => {

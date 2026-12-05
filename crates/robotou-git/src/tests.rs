@@ -568,3 +568,19 @@ fn changes_since_head_join_staged_unstaged_and_new_files() {
         .expect("diff");
     assert_eq!(clean, "");
 }
+
+#[test]
+fn a_click_on_the_strip_follows_the_width_of_the_translated_labels() {
+    use robotou_core::i18n::{with_lang, Lang};
+    // ` Log ` and ` Changes `, each and a space: Changes starts at column 6.
+    assert_eq!(strip_sub_at(5), Some(SubTab::Log));
+    assert_eq!(strip_sub_at(6), Some(SubTab::Changes));
+    assert_eq!(strip_sub_at(16), None);
+    // ` 日志 ` and ` 更改 ` take 6 cells each, so Changes starts at column 7.
+    with_lang(Lang::ZhCn, || {
+        assert_eq!(strip_sub_at(6), Some(SubTab::Log));
+        assert_eq!(strip_sub_at(7), Some(SubTab::Changes));
+        assert_eq!(strip_sub_at(13), Some(SubTab::Changes));
+        assert_eq!(strip_sub_at(14), None);
+    });
+}
