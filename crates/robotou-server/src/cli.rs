@@ -119,14 +119,17 @@ fn run(args: &[String]) -> Result<i32, String> {
 /// `robotou server uninstall`: stops the server (its sessions end), removes its folder and, when
 /// this robotou is the one robotou installed on a host (`~/.robotou/bin`), this binary too.
 fn uninstall(place: &Place, exe: &std::path::Path) -> Result<i32, String> {
-    match Client::connect(place) {
-        Ok(mut client) => client.stop().map_err(|e| e.to_string())?,
-        Err(e) if no_server(&e) => {}
-        Err(e) => return Err(e.to_string()),
+    // Only a running server is asked: with none, nothing waits on a pipe.
+    if crate::daemon::holds(place) {
+        match Client::connect(place) {
+            Ok(mut client) => client.stop().map_err(|e| e.to_string())?,
+            Err(e) if no_server(&e) => {}
+            Err(e) => return Err(e.to_string()),
+        }
     }
     // The server lets go of its folder as it ends.
     let since = std::time::Instant::now();
-    while Client::connect(place).is_ok() && since.elapsed() < std::time::Duration::from_secs(10) {
+    while crate::daemon::holds(place) && since.elapsed() < std::time::Duration::from_secs(10) {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     match std::fs::remove_dir_all(place.dir()) {

@@ -324,6 +324,18 @@ impl From<io::Error> for ServeError {
     }
 }
 
+/// Whether a server holds `place`: its lock is taken until [`serve`] returns. Unlike a
+/// connection, this never waits on a named pipe that is going away.
+pub fn holds(place: &Place) -> bool {
+    let Ok(file) = std::fs::OpenOptions::new()
+        .write(true)
+        .open(place.lock_path())
+    else {
+        return false;
+    };
+    matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+}
+
 /// Runs a server at `place` until it is stopped, or until it has had no session and no client
 /// for `idle`. `ready` is called once it accepts connections.
 pub fn serve(place: &Place, idle: Duration, ready: impl FnOnce()) -> Result<(), ServeError> {
