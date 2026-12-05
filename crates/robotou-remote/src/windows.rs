@@ -16,7 +16,9 @@ pub fn server_path() -> String {
 }
 
 /// The probe for a Windows host: the same `key=value` report as the POSIX one, between the
-/// same markers. The server counts when it answers `server status` with 0 or 3.
+/// same markers, on one line (`cmd /c` stops at a newline). The server counts when it answers
+/// `server status` with 0 or 3; `cmd /c exit 9` first, so a missing server reads as neither.
+/// Each `if` is in parentheses, so the `&` after it always runs what follows.
 pub fn probe_command() -> String {
     let server = server_path();
     [
@@ -26,10 +28,11 @@ pub fn probe_command() -> String {
         "echo hostname=%COMPUTERNAME%".to_string(),
         "echo home=%USERPROFILE%".to_string(),
         "echo shell=%ComSpec%".to_string(),
+        "cmd /c exit 9".to_string(),
+        format!("(if exist \"{server}\" call \"{server}\" server status <nul >nul 2>&1)"),
         format!(
-            "if exist \"{server}\" (call \"{server}\" server status >nul 2>&1 \
-             & if not errorlevel 4 if errorlevel 3 (echo server={server}) \
-             else if not errorlevel 1 (echo server={server}))"
+            "(if errorlevel 3 (if not errorlevel 4 echo server={server}) \
+             else (if not errorlevel 1 echo server={server}))"
         ),
         "echo robotou-probe-end".to_string(),
     ]

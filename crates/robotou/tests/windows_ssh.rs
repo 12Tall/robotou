@@ -135,6 +135,9 @@ fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
 #[test]
 #[ignore = "needs a Windows SSH server (CI)"]
 fn a_windows_host_keeps_terminals_and_serves_files() {
+    // What the Windows probe prints, for when it is not understood.
+    let raw = run(&robotou_remote::windows::probe_command());
+    eprintln!("windows probe: {:?}\n{}", raw.status, text(&raw));
     // The POSIX probe fails there; the Windows one answers.
     let caps = probe();
     assert!(caps.is_windows(), "{caps:?}");
