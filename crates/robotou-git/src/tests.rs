@@ -584,3 +584,103 @@ fn a_click_on_the_strip_follows_the_width_of_the_translated_labels() {
         assert_eq!(strip_sub_at(14), None);
     });
 }
+
+#[test]
+fn discard_restores_tracked_files_deletes_new_ones_and_keeps_the_index() {
+    let Some(repo) = TempRepo::new("discard") else {
+        return;
+    };
+    repo.write("kept.txt", "one\n");
+    repo.write("staged.txt", "a\n");
+    repo.git(&["add", "-A"]);
+    repo.git(&["commit", "-q", "-m", "first"]);
+    repo.write("kept.txt", "changed\n");
+    repo.write("staged.txt", "b\n");
+    repo.git(&["add", "staged.txt"]);
+    repo.write("new.txt", "fresh\n");
+    let git = GitRepo::discover(repo.path()).expect("a repository");
+    git.discard(&[PathBuf::from("kept.txt")], &[PathBuf::from("new.txt")])
+        .expect("discard");
+    // Restored as committed; git on Windows may write it with CRLF (`core.autocrlf`).
+    assert_eq!(
+        std::fs::read_to_string(repo.path().join("kept.txt"))
+            .unwrap()
+            .replace("\r\n", "\n"),
+        "one\n"
+    );
+    assert!(!repo.path().join("new.txt").exists());
+    let changes = git.status().expect("status");
+    assert_eq!(changes.len(), 1, "{changes:?}");
+    assert_eq!(changes[0].staged, Some('M'), "the staged change stays");
+}
+
+#[test]
+fn right_click_selects_the_row_and_delete_twice_discards_a_change() {
+    let mut pane = GitPane::preloaded(Path::new("/repo"), sample_commits(), sample_changes());
+    mouse_ctx(
+        &mut pane,
+        mouse(MouseEventKind::Down(MouseButton::Left), 8, 0),
+        false,
+    );
+    let row_of = |pane: &GitPane, label: &str| {
+        pane.rows
+            .iter()
+            .position(|r| r.kind == RowKind::File && r.label == label)
+            .expect("a file row")
+    };
+    let main = row_of(&pane, "main.rs");
+    let right = MouseEventKind::Down(MouseButton::Right);
+    mouse_ctx(&mut pane, mouse(right, 3, main as u16 + 1), false);
+    assert_eq!(pane.changes_sel, main, "the menu works on the row clicked");
+
+    // Tooltips: a change says what it is; a commit its hash, author and refs.
+    assert_eq!(
+        pane.tooltip(3, main as u16 + 1).unwrap(),
+        [
+            "crates/app/src/main.rs",
+            "changed, not staged: double click shows the diff"
+        ]
+    );
+    let delete = |pane: &mut GitPane| {
+        let mut ctx = Ctx::new();
+        pane.handle_key(key(KeyCode::Delete, KeyModifiers::NONE), &mut ctx);
+        ctx.take_requests()
+    };
+    assert_eq!(
+        delete(&mut pane),
+        [Request::Notify(
+            "Delete again throws away the changes to 1 file; new files are deleted".into()
+        )]
+    );
+    // The second press asks the worker (none here).
+    assert_eq!(
+        delete(&mut pane),
+        [Request::Notify("git is not running in this pane".into())]
+    );
+    // Another key in between disarms it.
+    delete(&mut pane);
+    pane.handle_key(key(KeyCode::Down, KeyModifiers::NONE), &mut Ctx::new());
+    pane.handle_key(key(KeyCode::Up, KeyModifiers::NONE), &mut Ctx::new());
+    assert!(
+        matches!(delete(&mut pane).as_slice(), [Request::Notify(t)] if t.starts_with("Delete again"))
+    );
+    // A staged change is not discarded here.
+    let lib = row_of(&pane, "lib.rs");
+    mouse_ctx(&mut pane, mouse(right, 3, lib as u16 + 1), false);
+    assert_eq!(
+        delete(&mut pane),
+        [Request::Notify("select a change that is not staged".into())]
+    );
+
+    mouse_ctx(
+        &mut pane,
+        mouse(MouseEventKind::Down(MouseButton::Left), 2, 0),
+        false,
+    );
+    let tip = pane.tooltip(10, 1).unwrap();
+    assert_eq!(tip[0], "first");
+    assert!(
+        tip[1].starts_with("01234567 · Ada · ") && tip[1].ends_with("HEAD, main"),
+        "{tip:?}"
+    );
+}

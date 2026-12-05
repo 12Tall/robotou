@@ -229,6 +229,17 @@ the new place. In a remote workspace open files are local copies, which do not f
 bar says to close and reopen them.
 Resting the pointer on an entry shows its path from the top and its git state.
 
+### Git panel
+
+Alt+9 (or `git` in the top row) shows it: the log and the changes, a click on `log` or `changes`
+in its first row (or Alt+←/→) switches between them. In the changes, Space stages or unstages the
+selected file, folder or section, Enter (or a double click) shows the diff, F4 opens the file,
+`v` switches between folders and a flat list, Ctrl+K commits and Ctrl+Shift+K pushes. Delete
+throws away a change that is not staged, after a second Delete: the file goes back to what the
+index has, and a new file is deleted. In the log, Enter (or a double click) shows the commit.
+A right click selects the row under the pointer and opens the panel's menu for it. Resting the
+pointer on a change says what kind it is; on a commit, its hash, author, age and branches.
+
 ### Lists and the mouse
 
 In the list panes (Problems, Usages, Debug, Sessions, the 2FA tab's list and the mail panel and
