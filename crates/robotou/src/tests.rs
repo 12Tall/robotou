@@ -2680,3 +2680,28 @@ fn after_a_longer_rest_the_pane_under_the_pointer_is_told_once() {
     press(&mut app, KeyCode::Right, KeyModifiers::NONE);
     assert!(app.hover.is_none());
 }
+
+#[test]
+fn a_place_from_the_terminal_opens_from_the_workspace_root_or_says_it_is_missing() {
+    let project = tempfile::tempdir().unwrap();
+    std::fs::create_dir(project.path().join("src")).unwrap();
+    std::fs::write(project.path().join("src/lib.rs"), "one\ntwo\nthree\n").unwrap();
+    let mut app = App::new_with_root(project.path());
+    app.process_requests(vec![robotou_core::Request::OpenAt {
+        path: "src/lib.rs".into(),
+        line: 2,
+        col: 1,
+    }]);
+    assert!(screen(&mut app).contains("lib.rs"));
+    assert!(status_text(&app).is_none_or(|s| !s.contains("no such file")));
+    app.process_requests(vec![robotou_core::Request::OpenAt {
+        path: "src/gone.rs".into(),
+        line: 0,
+        col: 0,
+    }]);
+    let said = status_text(&app).unwrap_or_default();
+    assert!(
+        said.starts_with("no such file") && said.ends_with("gone.rs"),
+        "{said}"
+    );
+}

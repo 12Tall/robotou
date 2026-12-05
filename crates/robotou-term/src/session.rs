@@ -309,6 +309,14 @@ impl TermSession {
         self.status.clone()
     }
 
+    /// Clears the screen and the scrollback, then asks the program to draw itself again
+    /// (Ctrl+L: a shell shows its prompt at the top).
+    pub fn clear(&mut self) {
+        *lock(&self.parser) = new_parser(self.size);
+        self.dirty.store(true, Ordering::Relaxed);
+        self.write(b"\x0c");
+    }
+
     /// Shows `text` on the screen as if the program had printed it (a note from robotou).
     pub fn note(&self, text: &str) {
         lock(&self.parser).process(text.as_bytes());

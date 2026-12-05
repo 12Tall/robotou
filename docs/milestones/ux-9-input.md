@@ -338,4 +338,12 @@ useful.
   buffer along (`Request::Moved` → `PaneEvent::Moved`; the server closes the old document and
   opens the new); a remote workspace's copies do not follow and say so. `files.*` commands now
   reach the files panel from anywhere (palette, View menu), not only when it has focus.
+- UX-9.4b, terminal: Ctrl+click on a file place in the output (`path:line:col`, `path(line,col)`,
+  a quoted or slashed path; `robotou_core::find_place_at`) opens it at that line
+  (`Request::OpenAt`, through the app's `open_place`, so a host's file is fetched; a missing
+  local file says so). Relative paths are taken from the shell's current folder, or from the
+  host's project root for a remote terminal. A triple click selects the row; resting on a URL or
+  a place shows what Ctrl+click does; `term clear` (menu `d`) empties the screen and the
+  scrollback and sends Ctrl+L. Word selection, Ctrl+click on URLs and the right-click menu were
+  already there.
 

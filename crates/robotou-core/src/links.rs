@@ -82,6 +82,80 @@ fn trim_url(url: &[char]) -> usize {
     len
 }
 
+/// A file named in program output, with the line and column after it when given (1-based, as
+/// compilers print them): `src/main.rs:12:5`, `app.ts(12,5)`, `"/x/y.py"`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Place {
+    pub path: String,
+    pub line: Option<u32>,
+    pub col: Option<u32>,
+}
+
+/// The file place that covers character `col` of `line`, if any. A word counts as a path when
+/// it has a line number, or a `/` (or `\`) and a name with a dot: `e.g.` and `1.5` do not.
+/// URLs are not places.
+pub fn find_place_at(line: &str, col: usize) -> Option<Place> {
+    let chars: Vec<char> = line.chars().collect();
+    if col >= chars.len() {
+        return None;
+    }
+    let ends = |c: &char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '>');
+    if ends(&chars[col]) {
+        return None;
+    }
+    let start = chars[..col].iter().rposition(ends).map_or(0, |i| i + 1);
+    let end = chars[col..]
+        .iter()
+        .position(ends)
+        .map_or(chars.len(), |n| col + n);
+    let mut word: String = chars[start..end].iter().collect();
+    if word.contains("://") {
+        return None;
+    }
+    // Brackets around it, and punctuation after it.
+    word = word.trim_start_matches(['(', '[', '{']).to_string();
+    while word.ends_with(['.', ',', ';', ':', ']', '}']) {
+        word.pop();
+    }
+    let number = |s: &str| s.parse::<u32>().ok().filter(|n| *n > 0);
+    let (path, line, col) = if let Some(open) = word.rfind('(').filter(|_| word.ends_with(')')) {
+        // `file(12,5)` (TypeScript, MSBuild).
+        let inside = &word[open + 1..word.len() - 1];
+        let mut parts = inside.split(',').map(str::trim);
+        let line = parts.next().and_then(number)?;
+        (
+            word[..open].to_string(),
+            Some(line),
+            parts.next().and_then(number),
+        )
+    } else {
+        word = word.trim_end_matches(')').to_string();
+        // `file:12:5` or `file:12`; a drive letter's colon (`C:\x`) is not a line.
+        let mut parts: Vec<&str> = word.rsplitn(3, ':').collect();
+        parts.reverse();
+        match parts.as_slice() {
+            [path, l, c] if number(l).is_some() && number(c).is_some() => {
+                (path.to_string(), number(l), number(c))
+            }
+            [rest @ .., l] if number(l).is_some() && !rest.is_empty() => {
+                (rest.join(":"), number(l), None)
+            }
+            _ => (word.clone(), None, None),
+        }
+    };
+    let name = path.rsplit(['/', '\\']).next().unwrap_or_default();
+    let slash = path.contains(['/', '\\']);
+    let looks_like_file = name.contains('.') && name.chars().any(char::is_alphabetic);
+    if path.is_empty() || name.is_empty() || !(line.is_some() || (slash && looks_like_file)) {
+        return None;
+    }
+    if line.is_some() && !name.chars().any(char::is_alphabetic) {
+        // `12:30:45` is a time, not a file.
+        return None;
+    }
+    Some(Place { path, line, col })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,5 +246,51 @@ mod tests {
     fn columns_count_chars_not_bytes() {
         let line = "héllo https://a.org";
         assert_eq!(find_url_at(line, 8).as_deref(), Some("https://a.org"));
+    }
+
+    #[test]
+    fn places_in_compiler_output_are_found_with_their_line_and_column() {
+        let at = |line: &str, word: &str| {
+            let col = line.find(word).unwrap() + 1;
+            find_place_at(line, col)
+        };
+        let place = |path: &str, line: Option<u32>, col: Option<u32>| {
+            Some(Place {
+                path: path.to_string(),
+                line,
+                col,
+            })
+        };
+        let rust = "  --> src/main.rs:12:5";
+        assert_eq!(at(rust, "src"), place("src/main.rs", Some(12), Some(5)));
+        assert_eq!(at(rust, ":12"), place("src/main.rs", Some(12), Some(5)));
+        assert_eq!(
+            at("app.ts(3,14): error TS2304", "app"),
+            place("app.ts", Some(3), Some(14))
+        );
+        assert_eq!(
+            at("  File \"/x/y.py\", line 4", "/x"),
+            place("/x/y.py", None, None)
+        );
+        assert_eq!(
+            at("see Makefile:7.", "Make"),
+            place("Makefile", Some(7), None)
+        );
+        assert_eq!(
+            at("C:\\src\\a.rs:3:1 here", "src"),
+            place("C:\\src\\a.rs", Some(3), Some(1))
+        );
+        assert_eq!(at("(lib/util.go)", "lib"), place("lib/util.go", None, None));
+        // Not places.
+        for (line, word) in [
+            ("e.g. this", "e.g"),
+            ("at 12:30:45", "12"),
+            ("version 1.5", "1.5"),
+            ("open https://x.org/a.rs:3", "x.org"),
+            ("plain words", "plain"),
+            ("a dir src/", "src"),
+        ] {
+            assert_eq!(at(line, word), None, "{line}");
+        }
     }
 }

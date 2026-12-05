@@ -204,6 +204,16 @@ pub enum Request {
     OpenFile(PathBuf),
     /// The editor wrote this file to disk at the user's request.
     FileSaved(PathBuf),
+    /// Open a file at a line and column (0-based), as a jump to a definition does: a relative
+    /// path is taken from the files root; a file of a remote workspace is fetched first.
+    OpenAt {
+        /// The file.
+        path: PathBuf,
+        /// Line, from 0.
+        line: u32,
+        /// Column, from 0.
+        col: u32,
+    },
     /// A file or folder of the workspace was moved or renamed (by the files panel).
     Moved {
         /// Where it was.
@@ -279,6 +289,15 @@ impl Ctx {
     /// Reports that the file at `path` was saved.
     pub fn file_saved(&mut self, path: impl Into<PathBuf>) {
         self.requests.push(Request::FileSaved(path.into()));
+    }
+
+    /// Opens `path` at `line` and `col` (both from 0).
+    pub fn open_at(&mut self, path: impl Into<PathBuf>, line: u32, col: u32) {
+        self.requests.push(Request::OpenAt {
+            path: path.into(),
+            line,
+            col,
+        });
     }
 
     /// Says that the workspace's file or folder `from` is now `to`.

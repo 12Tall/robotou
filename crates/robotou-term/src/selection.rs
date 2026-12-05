@@ -69,6 +69,22 @@ pub fn word_at(screen: &vt100::Screen, row: u16, col: u16) -> Option<Selection> 
     })
 }
 
+/// The row `row` from its first column to its last non-blank one (a triple click); `None` for a
+/// blank row.
+pub fn line_at(screen: &vt100::Screen, row: u16) -> Option<Selection> {
+    let cols = screen.size().1.get();
+    let filled = |c: u16| {
+        screen
+            .cell(row, c)
+            .is_some_and(|cell| !cell.contents().trim().is_empty())
+    };
+    let end = (0..cols).rev().find(|c| filled(*c))?;
+    Some(Selection {
+        anchor: (row, 0),
+        head: (row, end),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

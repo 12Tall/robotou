@@ -937,6 +937,19 @@ impl App {
                 Request::OpenFile(path) => self.open_file(path),
                 Request::FileSaved(path) => self.remote_file_saved(&path),
                 Request::Moved { from, to } => self.moved(from, to),
+                Request::OpenAt { path, line, col } => {
+                    let path = if path.is_absolute() {
+                        path
+                    } else {
+                        self.files_root().join(path)
+                    };
+                    // A local file is checked here; a host's is fetched, which says so if not.
+                    if self.remote.workspace.is_none() && !path.is_file() {
+                        self.notify(t!("no such file: {path}", path = path.display()));
+                    } else {
+                        self.open_place(&path, robotou_core::LspPos::new(line, col));
+                    }
+                }
                 Request::OpenScratch {
                     title,
                     text,
@@ -2164,6 +2177,7 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("term.run", "Run command in terminal")
             .slash("term run")
             .args("<command>"),
+        CommandSpec::new("term.clear", "Clear the terminal and its scrollback").slash("term clear"),
         CommandSpec::new("term.next", "Next terminal session").slash("term next"),
         CommandSpec::new("term.prev", "Previous terminal session").slash("term prev"),
         CommandSpec::new("term.close", "Close terminal session").slash("term close"),

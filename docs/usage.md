@@ -253,11 +253,18 @@ iTerm2, kitty, WezTerm, Alacritty and foot put them on the clipboard of the mach
 inside tmux, set `set-clipboard on`. The status line says where a copy went.
 
 In the terminal pane, drag over text to select it; releasing the button copies it. A double click
-copies the word under the pointer, and a click clears the selection. When the program in it uses
+copies the word under the pointer, a triple click the whole row, and a click clears the selection. When the program in it uses
 the mouse (vim, htop, tmux with `mouse on`), the drag goes to the program; hold Shift to select
 instead. Ctrl+Shift+C copies the selection and Ctrl+Shift+V pastes the clipboard; the program sees
 neither. Pasting with your terminal's own paste also works, and the right-click menu has copy
 selection and paste.
+
+Ctrl+click on a URL in the output opens it in the browser; on a file a compiler or a test named
+(`src/main.rs:12:5`, `app.ts(3,14)`, `"/x/y.py"`) opens it in the editor at that line. A
+relative path is taken from the shell's current folder (in a remote workspace, from the
+project's root on the host). Resting the pointer on one says so. `term clear` (the right-click
+menu's clear, `d`) empties the screen and the scrollback and lets the shell show its prompt
+again; not while a full-screen program runs.
 
 A terminal sub-tab closes when its shell ends (`exit`, Ctrl+D), or with Alt+W. Closing the last one
 hides the terminal panel; showing it again starts a fresh shell.

@@ -32,7 +32,7 @@ pub use debug::{DebugFrame, DebugMarks, DebugScope, DebugVar, DebugView};
 pub use hitmap::{DividerId, Hit, HitMap};
 pub use keymap::{Binding, Chord, Keymap, KeymapError, When};
 pub use layout::{neighbor_in, Direction, Layout, SplitDir};
-pub use links::find_url_at;
+pub use links::{find_place_at, find_url_at, Place};
 pub use lsp::{
     CodeActionC, CompletionItem, Diagnostic, DocSync, FileEdits, Location, LocationKind, LspCall,
     LspCallKind, LspPos, LspRange, LspReply, Severity, SignatureInfo, SignatureParam, SymbolC,
