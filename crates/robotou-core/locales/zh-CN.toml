@@ -419,6 +419,7 @@
 "Go to line, as line or line:column" = "转到行：行 或 行:列"
 "Go to symbol" = "转到符号"
 "Help" = "帮助"
+"Hide all panels (again brings them back)" = "隐藏所有面板（再按一次恢复）"
 "How hard the agent thinks: low to max" = "智能体思考的强度：low 到 max"
 "Icons before names in the files tree" = "文件树中名称前的图标"
 "Install a newer build by itself" = "自动安装更新的版本"

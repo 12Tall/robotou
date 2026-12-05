@@ -1,5 +1,6 @@
 ---
 source: crates/robotou/src/tests.rs
+assertion_line: 368
 expression: screen(&mut app)
 ---
 " ≡   1 code   2 sql   3 web   4 otp   5 mail   6 settings               files   git   term   agent  "
@@ -8,7 +9,7 @@ expression: screen(&mut app)
 " │ ▸ 🗀 src│ Next tab                                                            Alt+PgDn │          "
 " │   ⚑ .gi│ Previous tab                                                        Alt+PgUp │          "
 " │   🗎 REA│ Go to tab  tab <name>                                                        │          "
-"          │ Focus pane by number                                                   Alt+1 │          "
+"          │ Focus pane by number                                                         │          "
 "          │ Focus left                                                    Alt+Shift+Left │          "
 "          │ Focus right                                                  Alt+Shift+Right │          "
 "          │ Focus up                                                        Alt+Shift+Up │          "
@@ -18,7 +19,7 @@ expression: screen(&mut app)
 "          │ Close pane  pane close                                               Ctrl+F4 │          "
 "          │ Resize pane                                              Ctrl+Alt+Shift+Left │          "
 "          │ Zoom pane  zoom                                                              │          "
-"          │ Toggle files panel  files                                                    │          "
+"          │ Toggle files panel  files                                              Alt+1 │          "
 "          └ Enter run · Tab fill in · ? help · Esc close ────────────────────────────────┘          "
 "                           │                                                                        "
 "                           │                                                                        "

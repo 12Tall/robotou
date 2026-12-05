@@ -419,6 +419,7 @@
 "Go to line, as line or line:column" = "行へ移動：行 または 行:列"
 "Go to symbol" = "シンボルへ移動"
 "Help" = "ヘルプ"
+"Hide all panels (again brings them back)" = "すべてのパネルを隠す（もう一度で戻す）"
 "How hard the agent thinks: low to max" = "エージェントの思考の深さ：low〜max"
 "Icons before names in the files tree" = "ファイルツリーの名前の前のアイコン"
 "Install a newer build by itself" = "新しいビルドを自動でインストール"
