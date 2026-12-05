@@ -217,7 +217,12 @@ impl CommandRegistry {
             .iter()
             .enumerate()
             .filter_map(|(i, spec)| {
-                let text = format!("{} {}", spec.title, spec.id);
+                let text = format!(
+                    "{} {} {}",
+                    spec.title,
+                    spec.slash.as_deref().unwrap_or(""),
+                    spec.id
+                );
                 let hay = nucleo_matcher::Utf32Str::new(&text, &mut buf);
                 pattern.score(hay, &mut matcher).map(|s| (s, i))
             })

@@ -11,8 +11,8 @@ use robotou_core::{Hit, HitMap, Pane};
 
 use crate::app::{App, DockKind};
 use crate::hintbar::{self, HintAction};
-use crate::modes::{CmdLineState, GotoState, HostPickerState, Mode, MENU_GLOBAL};
-use robotou_core::i18n::{pad, tr, trf};
+use crate::modes::{HostPickerState, Mode};
+use robotou_core::i18n::tr;
 
 /// The rows of the screen: tab bar, body, the input row and the status bar.
 pub struct Regions {
@@ -50,19 +50,12 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     let r = regions(area);
     let rects = app.pane_rects(area);
     let focused = app.focused_id();
-    // Pane numbers are only shown while the shortcut menu is open, where 1-9 focuses a pane.
-    let numbers = if matches!(app.mode, Mode::Menu) {
-        app.numbered_panes()
-    } else {
-        Vec::new()
-    };
 
     let mut hits = HitMap::new();
     for &(id, rect) in &rects {
         hits.push(rect, Hit::Pane(id));
-        let number = numbers.iter().position(|p| *p == id).map(|i| i + 1);
         if let Some(pane) = app.panes.get_mut(&id) {
-            draw_pane(frame, rect, r.body, pane.as_mut(), number, id == focused);
+            draw_pane(frame, rect, r.body, pane.as_mut(), None, id == focused);
         }
     }
 
@@ -76,26 +69,17 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     app.hitmap = hits;
 
     let cut = render_status(frame, r.status, app);
-    let mut drawer_targets = Vec::new();
-    let hint_targets = match &app.mode {
-        Mode::CmdLine(state) => {
-            drawer_targets = render_cmdline(frame, r.hint, app, state);
-            Vec::new()
-        }
-        _ => {
-            let targets = render_hint(frame, r.hint, app);
-            if cut {
-                render_message(frame, r.hint, app);
-            }
-            targets
-        }
-    };
+    let hint_targets = render_hint(frame, r.hint, app);
+    if cut {
+        render_message(frame, r.hint, app);
+    }
     app.hint_targets = hint_targets;
-    app.drawer_targets = drawer_targets;
+    app.palette_targets = match &app.mode {
+        Mode::Palette(state) => crate::palette_view::render(frame, area, state),
+        _ => (Rect::default(), Vec::new()),
+    };
     match &app.mode {
-        Mode::Menu => render_menu(frame, r.body, app),
         Mode::Context(menu) => crate::context_menu::render(frame, area, menu),
-        Mode::GotoFile(state) => render_goto(frame, area, state),
         Mode::HostPicker(state) => render_host_picker(frame, area, state),
         Mode::Ports(state) => render_ports(frame, area, app, state),
         Mode::Workspaces(state) => render_workspace_picker(frame, area, state),
@@ -392,330 +376,6 @@ fn render_hint(frame: &mut Frame, area: Rect, app: &App) -> Vec<(Rect, HintActio
     targets
 }
 
-/// The command bar: as many rows as its text takes (wrapped, and at its newlines), up to a third
-/// of the screen, growing upward over the bottom of the panes; the command drawer above it.
-/// Returns the drawer's click targets.
-fn render_cmdline(
-    frame: &mut Frame,
-    hint: Rect,
-    app: &App,
-    state: &CmdLineState,
-) -> Vec<(Rect, crate::drawer::Target)> {
-    // The label and ` /` (or the pane's prompt, for plain text) before the first row; the rows
-    // after it line up under the text.
-    // Commands show the focused pane's name, whose commands can be typed without it.
-    let prompt = match state.plain {
-        Some((name, _)) => format!(" {name}› "),
-        None => match app.focused_kind().scope() {
-            Some(scope) => format!(" {scope}: "),
-            None => " : ".to_string(),
-        },
-    };
-    let indent = unicode_width::UnicodeWidthStr::width(prompt.as_str());
-    let columns = (hint.width as usize).saturating_sub(indent).max(1);
-    let rows = crate::cmdbar::rows(&state.text, columns);
-    let (row, column) = crate::cmdbar::cursor(&state.text, &rows, state.cursor);
-    let most = (frame.area().height as usize / 3).max(1);
-    let height = rows.len().min(most);
-    let top = row.saturating_sub(height - 1).min(rows.len() - height);
-    let area = Rect {
-        x: hint.x,
-        y: hint.bottom().saturating_sub(height as u16),
-        width: hint.width,
-        height: height as u16,
-    };
-    let mut lines = Vec::new();
-    for (i, range) in rows.iter().enumerate().skip(top).take(height) {
-        let text: String = state.text[range.clone()].iter().collect();
-        let mut spans = if i == 0 {
-            vec![Span::styled(
-                prompt.clone(),
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            )]
-        } else {
-            vec![Span::raw(" ".repeat(indent))]
-        };
-        let used = indent + unicode_width::UnicodeWidthStr::width(text.as_str());
-        spans.push(Span::raw(text));
-        // The rest of the highlighted suggestion, dimmed after the cursor at the end.
-        if i == rows.len() - 1 {
-            if let Some(ghost) = state.ghost() {
-                let room = (hint.width as usize).saturating_sub(used);
-                let ghost: String = ghost.chars().take(room).collect();
-                spans.push(Span::styled(ghost, Style::default().fg(Color::DarkGray)));
-            }
-        }
-        lines.push(Line::from(spans));
-    }
-    frame.render_widget(Clear, area);
-    frame.render_widget(Paragraph::new(lines), area);
-    frame.set_cursor_position((
-        hint.x + (indent + column) as u16,
-        area.y + (row - top) as u16,
-    ));
-
-    if state.plain.is_some() {
-        render_suggestions(frame, area, hint.x + indent as u16, state);
-        Vec::new()
-    } else {
-        render_drawer(frame, area, &app.mode, state)
-    }
-}
-
-/// The command drawer, full width just above the command bar: a rule with the keys, the
-/// categories on the left (the chosen one highlighted), the list on the right (scrolled to the
-/// highlighted row), and at the bottom what the highlighted command does, or, once picked,
-/// what the next Enter runs.
-fn render_drawer(
-    frame: &mut Frame,
-    bar: Rect,
-    mode: &Mode,
-    state: &CmdLineState,
-) -> Vec<(Rect, crate::drawer::Target)> {
-    use crate::drawer::Target;
-    let width = unicode_width::UnicodeWidthStr::width;
-    let screen = frame.area();
-    let names = crate::drawer::names();
-    // Keep the tab bar and a little of the panes in sight.
-    let most = (screen.height / 2).min(bar.y.saturating_sub(1));
-    let wanted = names.len().max(state.suggestions.len()) as u16 + 2;
-    let height = wanted.min(most);
-    if height < 4 {
-        return Vec::new();
-    }
-    let area = Rect {
-        x: screen.x,
-        y: bar.y - height,
-        width: screen.width,
-        height,
-    };
-    frame.render_widget(Clear, area);
-    let dim = Style::default().fg(Color::DarkGray);
-    let mut targets = Vec::new();
-
-    // The rule, with the keys at its right end.
-    let keys: Vec<String> = mode
-        .keys()
-        .iter()
-        .map(|(k, l)| format!("{k} {}", tr(l)))
-        .collect();
-    let keys = format!(" {} ", keys.join(" · "));
-    let keys = keys.as_str();
-    let title = format!(" {} ", tr("Commands"));
-    let title = title.as_str();
-    let fill = (area.width as usize).saturating_sub(width(title) + width(keys) + 1);
-    let rule = if fill > 0 {
-        Line::from(vec![
-            Span::styled("─", dim),
-            Span::styled(title, Style::default().add_modifier(Modifier::BOLD)),
-            Span::styled("─".repeat(fill), dim),
-            Span::styled(keys, dim),
-        ])
-    } else {
-        Line::styled("─".repeat(area.width as usize), dim)
-    };
-    frame.render_widget(Paragraph::new(rule), Rect { height: 1, ..area });
-
-    let rows = (height - 2) as usize;
-    let column = names.iter().map(|n| width(tr(n))).max().unwrap_or(0) as u16 + 3;
-    let body_y = area.y + 1;
-    // Categories, scrolled so the chosen one shows.
-    let first = state.category.saturating_sub(rows.saturating_sub(1));
-    for (row, (i, name)) in names.iter().enumerate().skip(first).take(rows).enumerate() {
-        let rect = Rect::new(area.x, body_y + row as u16, column, 1);
-        let style = if i == state.category {
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default()
-        };
-        frame.render_widget(
-            Paragraph::new(Span::styled(
-                pad(&format!(" {}", tr(name)), column as usize - 1),
-                style,
-            )),
-            rect,
-        );
-        targets.push((rect, Target::Category(i)));
-    }
-    for row in 0..rows as u16 {
-        frame.render_widget(
-            Paragraph::new(Span::styled("│", dim)),
-            Rect::new(area.x + column, body_y + row, 1, 1),
-        );
-    }
-
-    // The list.
-    let list_x = area.x + column + 2;
-    let list_width = area.width.saturating_sub(column + 2);
-    if state.suggestions.is_empty() && state.signature.is_none() {
-        let note = if state.text.is_empty() {
-            tr("nothing in this category").to_string()
-        } else {
-            trf(
-                "no {category} command matches; PgUp/PgDn for another category",
-                &[("category", tr(names[state.category]))],
-            )
-        };
-        frame.render_widget(
-            Paragraph::new(Span::styled(note, dim)),
-            Rect::new(list_x, body_y, list_width, 1),
-        );
-    }
-    let label_width = state
-        .suggestions
-        .iter()
-        .map(|s| width(s.label.as_str()))
-        .max()
-        .unwrap_or(0)
-        .min(32);
-    let top = state.selected.saturating_sub(rows.saturating_sub(1));
-    for (row, (i, s)) in state
-        .suggestions
-        .iter()
-        .enumerate()
-        .skip(top)
-        .take(rows)
-        .enumerate()
-    {
-        let rect = Rect::new(list_x, body_y + row as u16, list_width, 1);
-        let chosen = i == state.selected;
-        let armed = state
-            .armed
-            .as_ref()
-            .is_some_and(|a| a.id == s.id && a.label == s.label);
-        let style = if armed {
-            Style::default().fg(Color::Black).bg(Color::Green)
-        } else if chosen {
-            Style::default().add_modifier(Modifier::REVERSED)
-        } else {
-            Style::default()
-        };
-        let mut label: String = s.label.chars().take(label_width).collect();
-        label.push_str(&" ".repeat(label_width.saturating_sub(width(label.as_str()))));
-        let mut spans = vec![
-            Span::styled(if chosen { "› " } else { "  " }, style),
-            Span::styled(label, style.add_modifier(Modifier::BOLD)),
-        ];
-        if !s.detail.is_empty() {
-            spans.push(Span::styled(format!("  {}", s.detail), dim));
-        }
-        if state.category == 0 && !s.id.is_empty() {
-            spans.push(Span::styled(
-                format!("  · {}", tr(names[crate::drawer::of(&s.id)])),
-                dim,
-            ));
-        }
-        frame.render_widget(Paragraph::new(Line::from(spans)), rect);
-        targets.push((rect, Target::Row(i)));
-    }
-
-    // What happens next.
-    let detail_rect = Rect::new(area.x, area.bottom() - 1, area.width, 1);
-    let line = if let Some(armed) = &state.armed {
-        let what = if armed.line.is_empty() {
-            armed.label.clone()
-        } else {
-            armed.line.clone()
-        };
-        let about = if armed.line.is_empty() {
-            String::new()
-        } else {
-            format!(" — {}", armed.detail)
-        };
-        Line::from(vec![
-            Span::styled(
-                format!(" ⏎ {} ", tr("Enter runs:")),
-                Style::default()
-                    .fg(Color::Green)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(what, Style::default().add_modifier(Modifier::BOLD)),
-            Span::styled(format!("{about}   ({})", tr("Esc: not now")), dim),
-        ])
-    } else if let Some(signature) = &state.signature {
-        Line::from(vec![
-            Span::styled(" ", dim),
-            Span::styled(signature.clone(), Style::default().fg(Color::Cyan)),
-            Span::styled(format!("   {}", tr("Enter runs it as typed")), dim),
-        ])
-    } else if let Some(s) = state.suggestions.get(state.selected) {
-        Line::from(vec![
-            Span::styled(
-                format!(" {}", s.label),
-                Style::default().add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(format!("  {}", s.detail), dim),
-        ])
-    } else {
-        Line::default()
-    };
-    frame.render_widget(Paragraph::new(line), detail_rect);
-    targets
-}
-
-/// What the typed text can become, in a list just above the command bar, starting under the
-/// typed text: the suggestions with their details dimmed, the highlighted one reversed; or,
-/// once the command is known, its arguments and title.
-fn render_suggestions(frame: &mut Frame, bar: Rect, x: u16, state: &CmdLineState) {
-    let width = unicode_width::UnicodeWidthStr::width;
-    let rows: Vec<(String, String, bool)> = if !state.suggestions.is_empty() {
-        state
-            .suggestions
-            .iter()
-            .enumerate()
-            .map(|(i, s)| (s.label.clone(), s.detail.clone(), i == state.selected))
-            .collect()
-    } else if let Some(signature) = &state.signature {
-        vec![(String::new(), signature.clone(), false)]
-    } else {
-        return;
-    };
-    let height = (rows.len() as u16).min(bar.y);
-    if height == 0 {
-        return;
-    }
-    let label_width = rows.iter().map(|r| width(r.0.as_str())).max().unwrap_or(0);
-    let full = rows
-        .iter()
-        .map(|r| label_width + width(r.1.as_str()) + 4)
-        .max()
-        .unwrap_or(0) as u16;
-    let screen = frame.area();
-    let w = full.min(screen.width);
-    let x = x.saturating_sub(1).min(screen.right().saturating_sub(w));
-    let area = Rect {
-        x,
-        y: bar.y - height,
-        width: w,
-        height,
-    };
-    let base = Style::default().fg(Color::White).bg(Color::DarkGray);
-    let lines: Vec<Line> = rows
-        .into_iter()
-        .take(height as usize)
-        .map(|(label, detail, selected)| {
-            let style = if selected {
-                base.add_modifier(Modifier::REVERSED)
-            } else {
-                base
-            };
-            let pad = " ".repeat(label_width - width(label.as_str()));
-            let gap = if label.is_empty() { " " } else { "  " };
-            Line::from(vec![
-                Span::styled(format!(" {label}{pad}"), style),
-                Span::styled(format!("{gap}{detail} "), base.fg(Color::Gray)),
-            ])
-        })
-        .collect();
-    frame.render_widget(Clear, area);
-    frame.render_widget(Paragraph::new(lines).style(base), area);
-}
-
 /// A message the status line cut short (too long, or of several lines) in full above it, up to
 /// a third of the screen, while it lasts.
 fn render_message(frame: &mut Frame, status: Rect, app: &App) {
@@ -743,55 +403,6 @@ fn render_message(frame: &mut Frame, status: Rect, app: &App) {
     frame.render_widget(Clear, area);
     let style = Style::default().fg(Color::Black).bg(Color::Gray);
     frame.render_widget(Paragraph::new(lines).style(style), area);
-}
-
-fn render_menu(frame: &mut Frame, body: Rect, app: &App) {
-    let mut lines: Vec<String> = app
-        .menu_context()
-        .iter()
-        .map(|item| format!(" {:<8}{}", item.key, tr(&item.label)))
-        .collect();
-    if !lines.is_empty() {
-        lines.push(String::new());
-    }
-    lines.extend(
-        MENU_GLOBAL
-            .iter()
-            .map(|(keys, label)| format!(" {keys:<8}{}", tr(label))),
-    );
-
-    let widest = lines
-        .iter()
-        .map(|l| unicode_width::UnicodeWidthStr::width(l.as_str()))
-        .max()
-        .unwrap_or(0);
-    let width = ((widest + 4) as u16).min(body.width);
-    let height = ((lines.len() + 2) as u16).min(body.height);
-    let area = Rect {
-        x: body.right().saturating_sub(width),
-        y: body.bottom().saturating_sub(height),
-        width,
-        height,
-    };
-    frame.render_widget(Clear, area);
-    let block = Block::bordered().title(format!(" {} ", tr("menu")));
-    let rows: Vec<Line> = lines.into_iter().map(Line::from).collect();
-    frame.render_widget(Paragraph::new(rows).block(block), area);
-}
-
-/// The go-to-file popup: the filtered project files, relative to the root.
-fn render_goto(frame: &mut Frame, screen: Rect, state: &GotoState) {
-    let rows: Vec<String> = state
-        .matches()
-        .into_iter()
-        .map(|i| state.files[i].to_string_lossy().into_owned())
-        .collect();
-    let title = if state.is_loading() {
-        " Go to file (loading…) "
-    } else {
-        " Go to file "
-    };
-    render_popup(frame, screen, title, &state.query, &rows, state.selected);
 }
 
 fn render_workspace_picker(

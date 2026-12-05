@@ -23,13 +23,13 @@ fn connect_and_disconnect_a_real_host_from_the_ui() {
 
     let mut app = App::start(&project, &home, &session, true);
     app.wait_for("local.txt");
-    app.send(b"\x1b");
+    app.send(b"\x1ba");
     app.send(format!("ssh connect {host}").as_bytes());
     app.send(b"\r");
     app.wait_for(&format!("SSH {host}: connected"));
     let connected = app.contents();
 
-    app.send(b"\x1b");
+    app.send(b"\x1ba");
     app.send(b"ssh disconnect");
     app.send(b"\r");
     app.wait_for(&format!("SSH {host}: disconnected"));
@@ -99,7 +99,7 @@ fn edit_and_save_a_remote_file_from_the_ui() {
     .unwrap();
     let session = format!("pty-ssh-ws-{}", std::process::id());
     let command = |app: &mut App, line: &str| {
-        app.send(b"\x1b");
+        app.send(b"\x1ba");
         app.send(line.as_bytes());
         app.send(b"\r");
     };
@@ -112,7 +112,7 @@ fn edit_and_save_a_remote_file_from_the_ui() {
 
     // Open from go-to-file, edit, save: the host has it.
     app.send(b"\x1bn");
-    app.wait_for("Go to file");
+    app.wait_for("Search everywhere");
     app.send(b"on-host");
     app.wait_gone("loading");
     app.send(b"\r");
@@ -227,7 +227,7 @@ fn a_remote_command_survives_a_lost_connection_and_the_terminal_reattaches() {
     .unwrap();
     let name = format!("pty-ssh-m73-{}", std::process::id());
     let command = |app: &mut App, line: &str| {
-        app.send(b"\x1b");
+        app.send(b"\x1ba");
         app.send(line.as_bytes());
         app.send(b"\r");
     };
@@ -366,7 +366,7 @@ fn the_git_panel_shows_the_hosts_repository() {
     .unwrap();
     let session = format!("pty-ssh-git-{}", std::process::id());
     let command = |app: &mut App, line: &str| {
-        app.send(b"\x1b");
+        app.send(b"\x1ba");
         app.send(line.as_bytes());
         app.send(b"\r");
     };
@@ -426,7 +426,7 @@ fn run_builds_and_tests_on_the_host() {
     .unwrap();
     let name = format!("pty-ssh-run-{}", std::process::id());
     let command = |app: &mut App, line: &str| {
-        app.send(b"\x1b");
+        app.send(b"\x1ba");
         app.send(line.as_bytes());
         app.send(b"\r");
     };
@@ -506,7 +506,7 @@ fn two_workspaces_on_one_host_have_terminals_of_their_own() {
     )
     .unwrap();
     let command = |app: &mut App, line: &str| {
-        app.send(b"\x1b");
+        app.send(b"\x1ba");
         app.send(line.as_bytes());
         app.send(b"\r");
     };
@@ -594,7 +594,7 @@ fn the_sessions_tab_shows_and_ends_a_terminal_on_the_host() {
     )
     .unwrap();
     let command = |app: &mut App, line: &str| {
-        app.send(b"\x1b");
+        app.send(b"\x1ba");
         app.send(line.as_bytes());
         app.send(b"\r");
     };

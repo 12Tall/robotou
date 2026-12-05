@@ -45,9 +45,9 @@ everything; the `🔍` at the right of the tab bar opens it too.
 
 | Prefix | Rows |
 | --- | --- |
-| (none) | everything: recent items first, then files, commands and settings, in groups with a heading |
+| (none) | everything: recent items first, then files and commands, in groups with a heading (settings rows follow in UX-9.2b) |
 | `>` | commands |
-| `@` | symbols of the focused file (LSP `textDocument/documentSymbol`; without a server, says so) |
+| `@` | symbols of the focused file (LSP `textDocument/documentSymbol`; without a server, says so). Follows in UX-9.2b |
 | `:` | `:<line>[:<col>]` in the focused editor |
 | `?` | the prefixes, as rows that fill them in |
 
@@ -193,5 +193,14 @@ as you type already.
    completion as you type), terminal, git, SQL, agent, the list panes, the rest.
 5. docs/usage.md rewritten for each step; zh-CN and ja for every new text.
 
-Saved sessions, user keymaps (`[[bind]]`) and config files keep working: a binding to a command
-that went away (`menu.open`, `cmdline.open`) is reported once at start and skipped.
+Saved sessions, user keymaps (`[[bind]]`) and config files keep working: `cmdline.open` and
+`menu.open` still open the palette on actions, so a user binding to them keeps doing something
+useful.
+
+## Done
+
+- UX-9.2 (first part): the palette replaces the command line, the shortcut menu, the drawer and
+  go-to-file; Esc goes to the pane. Prefixes none, `>`, `:` and `?`; recent list in
+  `palette.json`; argument values for `open`, `tab`, `workspace open` and `remote open`. Commands
+  without declared arguments that still take some (`find two`) run as a typed line: first when
+  no action matches, else last.

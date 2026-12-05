@@ -87,9 +87,8 @@ pub const WELCOME_ACTIONS: [(u16, &str, &str); 3] = [
 ];
 
 /// The keys after the actions on the welcome page: `(key, what it does)`.
-const WELCOME_KEYS: [(&str, &str); 9] = [
-    ("Esc", "command (open, split, quit, …)"),
-    ("Esc /", "shortcuts"),
+const WELCOME_KEYS: [(&str, &str); 8] = [
+    ("Ctrl+Shift+N", "search files, actions"),
     ("Ctrl+Shift+A", "all actions"),
     ("Right click", "pane menu"),
     ("Alt+PgUp/PgDn", "tabs"),

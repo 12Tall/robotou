@@ -20,7 +20,7 @@ use serde_json::Value;
 
 use crate::agent_tools::AgentJob;
 use crate::lsp::Place;
-use crate::modes::{CmdLineState, GotoState, Mode};
+use crate::modes::{FileListing, Mode};
 use crate::mouse::Drag;
 use crate::panes::make_pane;
 use crate::ui;
@@ -165,8 +165,8 @@ pub struct App {
     pub screen: Rect,
     /// When true, the focused centre pane fills the body.
     pub zoomed: bool,
-    /// Command-line history by tab name, oldest first: each tab browses its own.
-    pub histories: HashMap<String, Vec<String>>,
+    /// What was run and opened from the palette, newest first; read when first needed.
+    pub palette_recent: Option<Vec<crate::palette::Recent>>,
     /// Something changed since the last save.
     pub changed: bool,
     /// Whether sessions are read and written at all (off in tests).
@@ -183,18 +183,18 @@ pub struct App {
     pub last_editor: Option<PaneId>,
     /// The first Ctrl+Q with unsaved files was shown; a second one quits.
     pub quit_armed: bool,
-    /// Project files for completing `open` on the command line, listed the first time they are
-    /// needed and dropped when the command line closes.
-    pub cmdline_files: Option<GotoState>,
+    /// The project files the palette searches, listed the first time they are needed and
+    /// dropped when it closes.
+    pub palette_files: Option<FileListing>,
     /// A host's folders for completing `remote open <host> <folder>`, listed as they are
-    /// typed and dropped when the command line closes.
-    pub cmdline_remote_dirs: Option<crate::remote_dirs::RemoteDirs>,
+    /// typed and dropped when the palette closes.
+    pub palette_remote_dirs: Option<crate::remote_dirs::RemoteDirs>,
     /// Rectangles of the last render, for mouse hit testing.
     pub hitmap: HitMap,
     /// The clickable hints of the hint line, as last drawn.
     pub hint_targets: Vec<(Rect, crate::hintbar::HintAction)>,
-    /// Where the command drawer's categories and rows were drawn, for clicks.
-    pub drawer_targets: Vec<(Rect, crate::drawer::Target)>,
+    /// The palette's box and where its rows were drawn (row index), for clicks.
+    pub palette_targets: (Rect, Vec<(Rect, usize)>),
     /// A divider is being dragged.
     pub drag: Option<Drag>,
     /// The pane that received the last left press, which keeps getting its drags.
@@ -271,7 +271,7 @@ impl App {
             session_name,
             screen: Rect::new(0, 0, 100, 30),
             zoomed: false,
-            histories: HashMap::new(),
+            palette_recent: None,
             changed: false,
             persist: false,
             update_check: None,
@@ -281,11 +281,11 @@ impl App {
             last_editor: None,
             quit_armed: false,
             detached: false,
-            cmdline_files: None,
-            cmdline_remote_dirs: None,
+            palette_files: None,
+            palette_remote_dirs: None,
             hitmap: HitMap::new(),
             hint_targets: Vec::new(),
-            drawer_targets: Vec::new(),
+            palette_targets: (Rect::default(), Vec::new()),
             drag: None,
             press_target: None,
             last_click: None,
@@ -614,26 +614,7 @@ impl App {
             // The forwards' states change too (starting, up, retrying): redraw now and then.
             dirty |= state.poll();
         }
-        if let Mode::GotoFile(state) = &mut self.mode {
-            dirty |= state.poll();
-        }
-        if !matches!(self.mode, Mode::CmdLine(_)) {
-            self.cmdline_files = None;
-            self.cmdline_remote_dirs = None;
-        // `|`, not `||`: both are polled.
-        } else if self.cmdline_files.as_mut().is_some_and(GotoState::poll)
-            | self
-                .cmdline_remote_dirs
-                .as_mut()
-                .is_some_and(crate::remote_dirs::RemoteDirs::poll)
-        {
-            // The files for `open`, or a host's folders, arrived: suggest them.
-            if let Mode::CmdLine(mut state) = std::mem::take(&mut self.mode) {
-                self.suggest(&mut state);
-                self.mode = Mode::CmdLine(state);
-            }
-            dirty = true;
-        }
+        dirty |= self.poll_palette();
         dirty |= self.poll_remote();
         dirty |= self.poll_changes();
         dirty |= self.poll_lsp();
@@ -671,9 +652,7 @@ impl App {
         }
         match &self.mode {
             Mode::Normal => self.handle_normal_key(key),
-            Mode::Menu => self.handle_menu_key(key),
-            Mode::CmdLine(_) => self.handle_cmdline_key(key),
-            Mode::GotoFile(_) => self.handle_goto_key(key),
+            Mode::Palette(_) => self.handle_palette_key(key),
             Mode::HostPicker(_) => self.handle_host_picker_key(key),
             Mode::Ports(_) => self.handle_ports_key(key),
             Mode::Workspaces(_) => self.handle_workspace_picker_key(key),
@@ -707,17 +686,8 @@ impl App {
     /// Pasted text goes to the focused editor as one insert, or to the focused terminal.
     pub fn handle_paste(&mut self, text: &str) {
         self.changed = true;
-        if let Mode::CmdLine(state) = &mut self.mode {
-            // Into the command bar at the cursor, lines and all.
-            let text = text.replace("\r\n", "\n").replace('\r', "\n");
-            for c in text.chars() {
-                state.text.insert(state.cursor, c);
-                state.cursor += 1;
-            }
-            if let Mode::CmdLine(mut state) = std::mem::take(&mut self.mode) {
-                self.suggest(&mut state);
-                self.mode = Mode::CmdLine(state);
-            }
+        if matches!(self.mode, Mode::Palette(_)) {
+            self.paste_in_palette(text);
             return;
         }
         if !matches!(self.mode, Mode::Normal) {
@@ -739,24 +709,7 @@ impl App {
         self.process_requests(ctx.take_requests());
     }
 
-    /// Opens the command line with its drawer: every command, by category.
-    pub(crate) fn open_cmdline(&mut self) {
-        let mut state = CmdLineState::default();
-        self.suggest(&mut state);
-        self.mode = Mode::CmdLine(state);
-    }
-
     pub fn handle_normal_key(&mut self, key: KeyEvent) {
-        if key.code == KeyCode::Esc {
-            // Esc opens the command line, unless the pane has something to close or cancel
-            // (or runs a full-screen program).
-            if self.focused_wants_esc() {
-                self.dispatch_to_pane(key);
-            } else {
-                self.open_cmdline();
-            }
-            return;
-        }
         let context = self.focused_kind().context().to_string();
         let hit = self
             .keymap
@@ -780,12 +733,6 @@ impl App {
         self.panes
             .get(&self.focused_id())
             .map_or(0, |pane| pane.sub_tab_count())
-    }
-
-    fn focused_wants_esc(&self) -> bool {
-        self.panes
-            .get(&self.focused_id())
-            .is_some_and(|p| p.wants_esc())
     }
 
     fn dispatch_to_pane(&mut self, key: KeyEvent) {
@@ -1173,7 +1120,7 @@ impl App {
         Ok(())
     }
 
-    /// Opens the command line with `args` joined as its text (a leading slash is dropped).
+    /// Opens the palette on a command line: `>` and `args` joined (a leading slash is dropped).
     fn prefill_cmdline(&mut self, args: &[String]) {
         let line = args.join(" ");
         let line = line.strip_prefix('/').unwrap_or(&line);
@@ -1183,28 +1130,15 @@ impl App {
             .scope()
             .and_then(|scope| line.strip_prefix(scope)?.strip_prefix(' '))
             .unwrap_or(line);
-        let text: Vec<char> = line.chars().collect();
-        let cursor = text.len();
-        let mut state = CmdLineState {
-            text,
-            cursor,
-            ..CmdLineState::default()
-        };
-        // Suggestions at once, e.g. the folders of `workspace open ~/`.
-        self.suggest(&mut state);
-        self.mode = Mode::CmdLine(state);
-    }
-
-    /// Opens the go-to-file popup over the project files.
-    fn open_goto(&mut self) {
-        self.mode = Mode::GotoFile(self.project_listing());
+        // Values at once, e.g. the folders of `workspace open ~/`.
+        self.open_palette(&format!(">{line}"));
     }
 
     /// The project files, listed on a worker thread: of the remote workspace when one is open.
-    pub(crate) fn project_listing(&self) -> GotoState {
+    pub(crate) fn project_listing(&self) -> FileListing {
         if let Some(ws) = &self.remote.workspace {
             let files = ws.files();
-            return GotoState::loading(move || {
+            return FileListing::loading(move || {
                 let mut paths: Vec<PathBuf> = files
                     .list_files(PROJECT_FILE_CAP)
                     .unwrap_or_default()
@@ -1216,7 +1150,7 @@ impl App {
             });
         }
         let root = self.files_root();
-        GotoState::loading(move || robotou_files::project_files(&root, PROJECT_FILE_CAP))
+        FileListing::loading(move || robotou_files::project_files(&root, PROJECT_FILE_CAP))
     }
 
     /// Runs the command `id` with its arguments.
@@ -1328,9 +1262,12 @@ impl App {
             "sql.connect" | "sql.create" if self.remote_sql_open(id, &args) => {}
             id if id.starts_with("sql.") => self.run_sql_command(id, args)?,
             id if id.starts_with("settings.") => self.run_settings_command(id, args)?,
-            "goto.file" => self.open_goto(),
-            "palette.open" | "cmdline.open" => self.open_cmdline(),
-            "menu.open" => self.mode = Mode::Menu,
+            "goto.file" => self.open_palette(""),
+            // `cmdline.open` and `menu.open` were the command line and the shortcut menu,
+            // which the palette replaced; user keymaps may still name them.
+            "palette.open" | "cmdline.open" | "menu.open" => {
+                self.open_palette(args.first().map_or(">", String::as_str))
+            }
             "context.open" => self.open_context_menu_by_key(),
             "session.save" => {
                 if let Some(name) = args.first() {
@@ -1813,13 +1750,15 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("editor.next_tab", "Editor: next tab"),
         CommandSpec::new("editor.prev_tab", "Editor: previous tab"),
         CommandSpec::new("editor.close_tab", "Editor: close tab").slash("editor close"),
-        CommandSpec::new("goto.file", "Go to file"),
+        CommandSpec::new("goto.file", "Search everywhere: files, recent, actions"),
         CommandSpec::new("editor.save", "Save file").slash("editor save"),
         CommandSpec::new("editor.undo", "Undo"),
         CommandSpec::new("editor.redo", "Redo"),
         CommandSpec::new("editor.duplicate_line", "Duplicate line"),
         CommandSpec::new("editor.toggle_comment", "Toggle comment"),
-        CommandSpec::new("editor.find", "Find in file").slash("editor find"),
+        CommandSpec::new("editor.find", "Find in file")
+            .slash("editor find")
+            .args("[text]"),
         CommandSpec::new("editor.replace", "Replace in file"),
         CommandSpec::new("editor.find_next", "Find next"),
         CommandSpec::new("editor.find_prev", "Find previous"),
@@ -1834,9 +1773,7 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("files.download", "Files: download the selected file")
             .slash("files download")
             .args("[--overwrite] [local path]"),
-        CommandSpec::new("palette.open", "All actions: the command drawer"),
-        CommandSpec::new("cmdline.open", "Command line"),
-        CommandSpec::new("menu.open", "Menu"),
+        CommandSpec::new("palette.open", "Actions"),
         CommandSpec::new("context.open", "Right-click menu of the focused pane"),
         CommandSpec::new(
             "remote.open",

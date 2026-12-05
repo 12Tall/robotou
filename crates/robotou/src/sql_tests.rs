@@ -10,10 +10,10 @@ fn sql_commands_switch_workspace_and_paste_edits_the_draft() {
     assert!(app.panes.values().any(|p| p.kind() == PaneKind::Sql));
     app.execute("sql.prompt_connect", vec![]).unwrap();
     assert_eq!(app.ws.active_tab().name, "sql");
-    let Mode::CmdLine(line) = &app.mode else {
-        panic!("connect menu must open command line")
+    let Mode::Palette(line) = &app.mode else {
+        panic!("connect menu must open the palette")
     };
-    assert_eq!(line.text.iter().collect::<String>(), "connect ");
+    assert_eq!(line.text(), ">connect ");
     app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     app.handle_paste("SELECT 42;");
     let pane = app.panes.get(&app.focused_id()).unwrap();
@@ -256,7 +256,7 @@ fn a_typed_filter_keeps_its_quotes() {
 }
 
 #[test]
-fn plain_text_in_the_command_bar_runs_as_sql_and_comes_back_from_the_history() {
+fn sql_text_given_to_the_pane_runs_and_leaves_the_draft_alone() {
     let dir = std::env::temp_dir().join(format!("robotou-sql-bar-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -277,37 +277,16 @@ fn plain_text_in_the_command_bar_runs_as_sql_and_comes_back_from_the_history() {
             .clone()
     };
     let before = draft(&app);
-    let open = |app: &mut App| {
-        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-    };
-    // Tab on the empty command line switches to SQL.
-    open(&mut app);
-    app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-    let Mode::CmdLine(state) = &app.mode else {
-        panic!("command line open")
-    };
-    assert_eq!(state.plain.map(|p| p.0), Some("sql"));
-    app.handle_paste("SELECT 6 * 7 AS answer;\nSELECT 'two'");
-    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    app.execute(
+        "sql.run_text",
+        vec!["SELECT 6 * 7 AS answer;\nSELECT 'two'".into()],
+    )
+    .unwrap();
     tick_until(&mut app, "statements did not run", |app| {
         sql_status(app).starts_with("Statement 2 of 2: 1 rows shown")
     });
     assert_eq!(draft(&app), before, "the draft is left alone");
 
-    // Tab again goes back to commands; Up brings the SQL back in plain mode.
-    open(&mut app);
-    app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-    app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-    let Mode::CmdLine(state) = &app.mode else {
-        panic!()
-    };
-    assert!(state.plain.is_none() && state.text().is_empty());
-    app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
-    let Mode::CmdLine(state) = &app.mode else {
-        panic!()
-    };
-    assert_eq!(state.plain.map(|p| p.0), Some("sql"));
-    assert_eq!(state.text(), "SELECT 6 * 7 AS answer;\nSELECT 'two'");
     drop(app);
     let _ = std::fs::remove_dir_all(&dir);
 }

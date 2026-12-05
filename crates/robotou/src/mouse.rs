@@ -4,9 +4,7 @@
 
 use std::time::{Duration, Instant};
 
-use ratatui::crossterm::event::{
-    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
-};
+use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use robotou_core::hitmap::contains;
 use robotou_core::layout::{MAX_RATIO, MIN_RATIO};
@@ -62,6 +60,15 @@ impl App {
                     self.mode = Mode::Normal;
                     self.mouse_right(ev);
                 }
+                _ => {}
+            }
+            return;
+        }
+        if matches!(self.mode, Mode::Palette(_)) {
+            match ev.kind {
+                MouseEventKind::Down(MouseButton::Left) => self.click_in_palette(ev),
+                MouseEventKind::ScrollUp => self.scroll_palette(-1),
+                MouseEventKind::ScrollDown => self.scroll_palette(1),
                 _ => {}
             }
             return;
@@ -321,51 +328,33 @@ impl App {
         true
     }
 
-    /// A click while the menu, command line or go-to-file popup is open closes it. A click on
-    /// a go-to-file row opens it; one in the command drawer picks a category or a command.
+    /// A click in the palette runs the row under it; one outside closes the palette.
+    fn click_in_palette(&mut self, ev: MouseEvent) {
+        let (area, targets) = &self.palette_targets;
+        let row = targets
+            .iter()
+            .find(|(rect, _)| contains(*rect, ev.column, ev.row))
+            .map(|(_, i)| *i);
+        let inside = contains(*area, ev.column, ev.row);
+        let Mode::Palette(state) = std::mem::take(&mut self.mode) else {
+            return;
+        };
+        match row {
+            Some(i) => {
+                let mut state = state;
+                state.selected = i;
+                state.arrowed = true;
+                self.run_palette_row(state, i);
+            }
+            None if inside => self.mode = Mode::Palette(state),
+            None => {}
+        }
+    }
+
+    /// A click while a picker is open closes it; one on a row picks that row.
     fn click_in_overlay(&mut self, ev: MouseEvent) {
         let area = ui::popup_area(self.screen);
         match std::mem::take(&mut self.mode) {
-            // In the command drawer: a category shows it; a row is picked (as Enter does), and
-            // a click on the picked row runs it. Elsewhere, the command line closes.
-            Mode::CmdLine(mut state) => {
-                let hit = self
-                    .drawer_targets
-                    .iter()
-                    .find(|(rect, _)| contains(*rect, ev.column, ev.row))
-                    .map(|(_, target)| *target);
-                match hit {
-                    Some(crate::drawer::Target::Category(i)) => {
-                        state.category = i;
-                        self.suggest(&mut state);
-                        self.mode = Mode::CmdLine(state);
-                    }
-                    Some(crate::drawer::Target::Row(i)) => {
-                        let again = state.armed.is_some() && state.selected == i;
-                        state.selected = i;
-                        state.arrowed = true;
-                        self.mode = Mode::CmdLine(state);
-                        if again {
-                            self.handle_cmdline_key(KeyEvent::new(
-                                KeyCode::Enter,
-                                KeyModifiers::NONE,
-                            ));
-                        } else if let Mode::CmdLine(mut state) = std::mem::take(&mut self.mode) {
-                            self.pick(&mut state, i);
-                            self.mode = Mode::CmdLine(state);
-                        }
-                    }
-                    None => {}
-                }
-            }
-            Mode::GotoFile(state) => {
-                let matches = state.matches();
-                let row = ui::popup_row_at(area, state.selected, matches.len(), ev.column, ev.row);
-                if let Some(rel) = row.map(|i| state.files[matches[i]].clone()) {
-                    let path = self.files_root().join(rel);
-                    self.open_file(path);
-                }
-            }
             Mode::Workspaces(state) => {
                 let matches = state.matches();
                 let row = ui::popup_row_at(area, state.selected, matches.len(), ev.column, ev.row);
