@@ -9,6 +9,7 @@
 //! long each time up to 30 s, and the wait resets once a run lasts long enough. After
 //! [`robotou_core::RECONNECT_TRIES`] failed tries in a row it gives up.
 
+use robotou_core::t;
 use std::time::{Duration, Instant};
 
 /// A run shorter than this counts as a failed attempt for the backoff.
@@ -67,16 +68,16 @@ impl Relaunch {
     pub fn ended(&mut self, code: u32, signal: Option<&str>, now: Instant) -> String {
         let lost = signal.is_some() || code == 255;
         if self.once && lost {
-            let how = "the connection was lost, and this shell cannot come back".to_string();
+            let how = t!("the connection was lost, and this shell cannot come back");
             self.state = RelaunchState::Ended(how.clone());
             return format!("\r\n[robotou: {how}]\r\n");
         }
         if !lost {
             self.ended_by_itself = true;
             let how = if code == 0 {
-                "the session ended".to_string()
+                t!("the session ended")
             } else {
-                format!("the session ended with code {code}")
+                t!("the session ended with code {code}", code)
             };
             self.state = RelaunchState::Ended(how.clone());
             return format!("\r\n[robotou: {how}]\r\n");
@@ -90,9 +91,10 @@ impl Relaunch {
         }
         let delay = self.delay();
         self.state = RelaunchState::Waiting(now + delay);
+        let seconds = delay.as_secs_f32().ceil() as u64;
         format!(
-            "\r\n[robotou: connection lost; reconnecting in {}s]\r\n",
-            delay.as_secs_f32().ceil() as u64
+            "\r\n[robotou: {}]\r\n",
+            t!("connection lost; reconnecting in {seconds}s", seconds)
         )
     }
 
@@ -128,10 +130,10 @@ impl Relaunch {
         if self.failures <= robotou_core::RECONNECT_TRIES {
             return None;
         }
-        let how = format!(
-            "the connection was lost; gave up after {} tries (the session on the host keeps \
+        let how = t!(
+            "the connection was lost; gave up after {tries} tries (the session on the host keeps \
              running: `remote terminal` reattaches)",
-            robotou_core::RECONNECT_TRIES
+            tries = robotou_core::RECONNECT_TRIES
         );
         self.state = RelaunchState::Ended(how.clone());
         Some(format!("\r\n[robotou: {how}]\r\n"))
@@ -141,11 +143,11 @@ impl Relaunch {
     pub fn label(&self, now: Instant) -> Option<String> {
         match &self.state {
             RelaunchState::Running => None,
-            RelaunchState::Waiting(at) => Some(format!(
-                "(reconnecting in {}s)",
-                at.saturating_duration_since(now).as_secs() + 1
+            RelaunchState::Waiting(at) => Some(t!(
+                "(reconnecting in {seconds}s)",
+                seconds = at.saturating_duration_since(now).as_secs() + 1
             )),
-            RelaunchState::Ended(_) => Some("(ended)".into()),
+            RelaunchState::Ended(_) => Some(t!("(ended)")),
         }
     }
 }

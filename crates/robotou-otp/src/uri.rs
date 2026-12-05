@@ -3,6 +3,7 @@
 //! `otpauth://hotp/…&counter=N` and Ente's `otpauth://steam/…` are read too.
 
 use data_encoding::BASE32_NOPAD;
+use robotou_core::t;
 use url::Url;
 use zeroize::Zeroizing;
 
@@ -24,20 +25,20 @@ pub struct Entry {
 /// Why a line is not a usable code.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum UriError {
-    #[error("not an otpauth:// URI")]
+    #[error("{}", t!("not an otpauth:// URI"))]
     NotOtpauth,
-    #[error("unknown code type {0:?} (expected totp, hotp or steam)")]
+    #[error("{}", t!("unknown code type {kind} (expected totp, hotp or steam)", kind = format!("{:?}", .0)))]
     Kind(String),
-    #[error("no secret")]
+    #[error("{}", t!("no secret"))]
     NoSecret,
-    #[error("the secret is not base32")]
+    #[error("{}", t!("the secret is not base32"))]
     BadSecret,
-    #[error("unsupported algorithm {0:?}")]
+    #[error("{}", t!("unsupported algorithm {algorithm}", algorithm = format!("{:?}", .0)))]
     Algorithm(String),
-    #[error("bad {0}")]
+    #[error("{}", t!("bad {field}", field = .0))]
     Number(&'static str),
-    #[error("not a Google Authenticator export: {0}")]
-    Migration(&'static str),
+    #[error("{}", t!("not a Google Authenticator export: {why}", why = .0))]
+    Migration(String),
 }
 
 impl Entry {
@@ -47,7 +48,7 @@ impl Entry {
             (false, false) => format!("{} ({})", self.issuer, self.account),
             (false, true) => self.issuer.clone(),
             (true, false) => self.account.clone(),
-            (true, true) => "(no name)".into(),
+            (true, true) => t!("(no name)"),
         }
     }
 

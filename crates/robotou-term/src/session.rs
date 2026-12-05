@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use anyhow::{Context, Result};
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+use robotou_core::t;
 
 /// Scrollback lines kept by each session.
 pub const SCROLLBACK: usize = 2000;
@@ -114,7 +115,7 @@ impl TermSession {
         let size = clamp_size(size);
         let pair = native_pty_system()
             .openpty(pty_size(size))
-            .context("cannot open a pseudo terminal")?;
+            .with_context(|| t!("cannot open a pseudo terminal"))?;
         let mut cmd = CommandBuilder::new(program);
         cmd.args(args);
         if cwd.is_dir() {
@@ -127,17 +128,17 @@ impl TermSession {
         let child = pair
             .slave
             .spawn_command(cmd)
-            .with_context(|| format!("cannot start {program}"))?;
+            .with_context(|| t!("cannot start {program}", program))?;
         // The parent must not keep the slave open, or the reader never sees the end of output.
         drop(pair.slave);
         let reader = pair
             .master
             .try_clone_reader()
-            .context("cannot read from the terminal")?;
+            .with_context(|| t!("cannot read from the terminal"))?;
         let writer = pair
             .master
             .take_writer()
-            .context("cannot write to the terminal")?;
+            .with_context(|| t!("cannot write to the terminal"))?;
 
         let parser = Arc::new(Mutex::new(new_parser(size)));
         let dirty = Arc::new(AtomicBool::new(true));

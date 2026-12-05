@@ -269,3 +269,23 @@ fn messages_and_pane_text_are_shown_in_the_chosen_language() {
         "no tab named nope"
     );
 }
+
+#[test]
+fn the_pane_crates_speak_the_chosen_language() {
+    let gone = robotou_otp::UriError::Migration(robotou_core::t!("no data"));
+    with_lang(Lang::ZhCn, || {
+        assert_eq!(robotou_otp::UriError::NoSecret.to_string(), "没有密钥");
+        assert_eq!(robotou_git::relative_time(0, 7_200), "2 小时前");
+    });
+    with_lang(Lang::Ja, || {
+        assert_eq!(
+            robotou_otp::UriError::NoSecret.to_string(),
+            "シークレットがありません"
+        );
+        assert_eq!(robotou_git::relative_time(0, 30), "たった今");
+    });
+    // A reason made in English stays English inside a translated message.
+    with_lang(Lang::ZhCn, || {
+        assert_eq!(gone.to_string(), "不是 Google Authenticator 导出：no data");
+    });
+}

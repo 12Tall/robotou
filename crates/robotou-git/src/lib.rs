@@ -25,6 +25,7 @@ use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::{Constraint, Layout, Rect};
+use robotou_core::t;
 use robotou_core::{CommandId, Ctx, Handled, MenuItem, Pane, PaneEvent, PaneKind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -151,7 +152,7 @@ impl GitPane {
     pub fn new_detached() -> Self {
         let mut pane = GitPane::new(Path::new("."));
         pane.started = true;
-        pane.state = RepoState::Unavailable("not started".into());
+        pane.state = RepoState::Unavailable(t!("not started"));
         pane
     }
 
@@ -223,8 +224,8 @@ impl GitPane {
 
     fn unavailable_reason(&self) -> String {
         match &self.state {
-            RepoState::Starting => "git is starting".to_string(),
-            RepoState::Ready(_) => "git is not running in this pane".to_string(),
+            RepoState::Starting => t!("git is starting"),
+            RepoState::Ready(_) => t!("git is not running in this pane"),
             RepoState::Unavailable(reason) => reason.clone(),
         }
     }
@@ -300,7 +301,7 @@ impl GitPane {
                 let shown = slash(&path);
                 match text {
                     Ok(text) if text.trim().is_empty() => {
-                        ctx.notify(format!("no changes in {shown}"));
+                        ctx.notify(t!("no changes in {shown}", shown));
                     }
                     Ok(text) => ctx.open_scratch(format!("diff: {shown}"), text, Some("diff")),
                     Err(e) => ctx.notify(e),
@@ -512,7 +513,7 @@ impl GitPane {
             RowKind::File => entries.into_iter().filter(|e| e.path == row.path).collect(),
         };
         if list.is_empty() {
-            ctx.notify("nothing to stage here");
+            ctx.notify(t!("nothing to stage here"));
             return;
         }
         let paths: Vec<PathBuf> = list.iter().map(|e| PathBuf::from(&e.path)).collect();
@@ -576,9 +577,9 @@ impl Pane for GitPane {
         }
         self.ensure_started();
         match self.state.clone() {
-            RepoState::Starting => view::message(area, buf, "git: starting…"),
+            RepoState::Starting => view::message(area, buf, &t!("git: starting…")),
             RepoState::Unavailable(reason) => {
-                view::message(area, buf, &format!("git: {reason}"));
+                view::message(area, buf, &t!("git: {reason}", reason));
             }
             RepoState::Ready(_) => {
                 let [strip, body] =
@@ -610,7 +611,7 @@ impl Pane for GitPane {
                     SubTab::Changes => {
                         follow(&mut self.changes_top, self.changes_sel, height);
                         if self.rows.is_empty() {
-                            view::message(body, buf, "no changes");
+                            view::message(body, buf, &t!("no changes"));
                         } else {
                             let (rows, sel, top) = (&self.rows, self.changes_sel, self.changes_top);
                             view::draw_changes(body, buf, rows, sel, top);
@@ -758,7 +759,7 @@ impl Pane for GitPane {
 
     fn status(&self) -> Option<String> {
         match self.state {
-            RepoState::Ready(_) => Some(format!("{} changes", self.changes.len())),
+            RepoState::Ready(_) => Some(t!("{n} changes", n = self.changes.len())),
             _ => None,
         }
     }
@@ -768,7 +769,7 @@ impl Pane for GitPane {
             "git.commit" => {
                 let msg = args.join(" ");
                 if msg.trim().is_empty() {
-                    ctx.notify("commit message required");
+                    ctx.notify(t!("commit message required"));
                 } else {
                     self.submit(GitJob::Commit { msg }, ctx);
                 }
@@ -791,11 +792,12 @@ impl Pane for GitPane {
 /// Rows the wheel moves a list by.
 const WHEEL_ROWS: isize = 3;
 
-/// The sub-tab a click on the strip at `column` selects. The labels are ` Log ` and
-/// ` Changes `, each followed by a space.
+/// The sub-tab a click on the strip at `column` selects: the labels of [`view::strip_labels`],
+/// each followed by a space, measured in cells (a CJK character takes two).
 fn strip_sub_at(column: u16) -> Option<SubTab> {
-    let log = " Log ".chars().count() as u16 + 1;
-    let changes = " Changes ".chars().count() as u16 + 1;
+    let [log, changes] = view::strip_labels();
+    let cells = |label: &str| ratatui::text::Span::raw(label).width() as u16 + 1;
+    let (log, changes) = (cells(&log), cells(&changes));
     if column < log {
         Some(SubTab::Log)
     } else if column < log + changes {

@@ -8,19 +8,26 @@ use ratatui::style::{Color, Modifier, Style};
 use crate::changes::{Row, RowKind};
 use crate::graph::GraphRow;
 use crate::repo::Commit;
+use robotou_core::t;
 
 /// `3h ago`, `2d ago` and so on, for a commit time `time` seen at `now` (seconds since the
 /// epoch). Times in the future read as `just now`.
 pub fn relative_time(time: i64, now: i64) -> String {
     let secs = (now - time).max(0);
     match secs {
-        0..=59 => "just now".to_string(),
-        60..=3_599 => format!("{}m ago", secs / 60),
-        3_600..=86_399 => format!("{}h ago", secs / 3_600),
-        86_400..=2_591_999 => format!("{}d ago", secs / 86_400),
-        2_592_000..=31_535_999 => format!("{}mo ago", secs / 2_592_000),
-        _ => format!("{}y ago", secs / 31_536_000),
+        0..=59 => t!("just now"),
+        60..=3_599 => t!("{n}m ago", n = secs / 60),
+        3_600..=86_399 => t!("{n}h ago", n = secs / 3_600),
+        86_400..=2_591_999 => t!("{n}d ago", n = secs / 86_400),
+        2_592_000..=31_535_999 => t!("{n}mo ago", n = secs / 2_592_000),
+        _ => t!("{n}y ago", n = secs / 31_536_000),
     }
+}
+
+/// The labels of the sub-tab strip, ` Log ` and ` Changes ` in the chosen language; each is
+/// followed by a space on the strip.
+pub fn strip_labels() -> [String; 2] {
+    [format!(" {} ", t!("Log")), format!(" {} ", t!("Changes"))]
 }
 
 /// Writes `text` at `(x, y)` without going past `limit`. Returns the column after it.
@@ -62,7 +69,11 @@ pub fn message(area: Rect, buf: &mut Buffer, text: &str) {
 pub fn strip(area: Rect, buf: &mut Buffer, changes_active: bool, error: Option<&str>) {
     let right = area.right();
     let mut x = area.x;
-    for (label, active) in [(" Log ", !changes_active), (" Changes ", changes_active)] {
+    let [log, changes] = strip_labels();
+    for (label, active) in [
+        (log.as_str(), !changes_active),
+        (changes.as_str(), changes_active),
+    ] {
         let style = if active {
             Style::default()
                 .fg(Color::Black)
@@ -98,7 +109,7 @@ pub fn draw_log(
     now: i64,
 ) {
     if commits.is_empty() {
-        message(area, buf, "no commits yet");
+        message(area, buf, &t!("no commits yet"));
         return;
     }
     let graph_width = graph

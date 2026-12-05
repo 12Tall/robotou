@@ -14,6 +14,7 @@
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use crypto_secretstream::{Header, Key, PullStream, PushStream, Stream, Tag};
+use robotou_core::t;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -48,23 +49,23 @@ impl Cost {
         if ok {
             Ok(())
         } else {
-            Err(Error::Format("key derivation limits out of range"))
+            Err(Error::Format(t!("key derivation limits out of range")))
         }
     }
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("not an Ente encrypted export: {0}")]
-    Format(&'static str),
-    #[error("unsupported export version {0}")]
+    #[error("{}", t!("not an Ente encrypted export: {why}", why = .0))]
+    Format(String),
+    #[error("{}", t!("unsupported export version {version}", version = .0))]
     Version(u32),
-    #[error("wrong password, or the file is damaged")]
+    #[error("{}", t!("wrong password, or the file is damaged"))]
     WrongPassword,
-    #[error("the decrypted data is not text")]
+    #[error("{}", t!("the decrypted data is not text"))]
     NotText,
     /// Sealed with another passphrase or salt than the key given.
-    #[error("sealed with another key")]
+    #[error("{}", t!("sealed with another key"))]
     OtherKey,
 }
 
@@ -106,13 +107,13 @@ impl SealKey {
         cost.check()?;
         let params =
             argon2::Params::new((cost.mem_limit / 1024) as u32, cost.ops_limit, 1, Some(32))
-                .map_err(|_| Error::Format("key derivation limits out of range"))?;
+                .map_err(|_| Error::Format(t!("key derivation limits out of range")))?;
         let argon =
             argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
         let mut key = Zeroizing::new([0u8; 32]);
         argon
             .hash_password_into(password.as_bytes(), &salt, key.as_mut())
-            .map_err(|_| Error::Format("key derivation failed"))?;
+            .map_err(|_| Error::Format(t!("key derivation failed")))?;
         Ok(Self { key, salt, cost })
     }
 
@@ -164,19 +165,20 @@ pub fn open_with_key(text: &str, seal: &SealKey) -> Result<Zeroizing<String>, Er
 #[allow(clippy::type_complexity)]
 fn parts(text: &str) -> Result<([u8; 16], Cost, Header, Vec<u8>), Error> {
     let backup: Backup =
-        serde_json::from_str(text).map_err(|_| Error::Format("not the expected JSON"))?;
+        serde_json::from_str(text).map_err(|_| Error::Format(t!("not the expected JSON")))?;
     if backup.version != 1 {
         return Err(Error::Version(backup.version));
     }
-    let b64 = |s: &str, what| STANDARD.decode(s.trim()).map_err(|_| Error::Format(what));
-    let salt: [u8; 16] = b64(&backup.kdf_params.salt, "salt is not base64")?
+    let b64 = |s: &str, what: String| STANDARD.decode(s.trim()).map_err(|_| Error::Format(what));
+    let salt: [u8; 16] = b64(&backup.kdf_params.salt, t!("salt is not base64"))?
         .try_into()
-        .map_err(|_| Error::Format("salt is not 16 bytes"))?;
-    let header = Header::try_from(b64(&backup.encryption_nonce, "nonce is not base64")?.as_slice())
-        .map_err(|_| Error::Format("nonce is not 24 bytes"))?;
-    let data = b64(&backup.encrypted_data, "data is not base64")?;
+        .map_err(|_| Error::Format(t!("salt is not 16 bytes")))?;
+    let header =
+        Header::try_from(b64(&backup.encryption_nonce, t!("nonce is not base64"))?.as_slice())
+            .map_err(|_| Error::Format(t!("nonce is not 24 bytes")))?;
+    let data = b64(&backup.encrypted_data, t!("data is not base64"))?;
     if data.len() < Stream::ABYTES {
-        return Err(Error::Format("data too short"));
+        return Err(Error::Format(t!("data too short")));
     }
     let cost = Cost {
         mem_limit: backup.kdf_params.mem_limit,

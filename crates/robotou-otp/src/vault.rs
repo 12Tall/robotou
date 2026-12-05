@@ -3,6 +3,7 @@
 //! passphrase; the key stays in memory to write changes back; the codes never touch the disk
 //! unencrypted.
 
+use robotou_core::t;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -21,7 +22,7 @@ pub enum VaultError {
         path: PathBuf,
         source: std::io::Error,
     },
-    #[error("a vault already exists at {0}")]
+    #[error("{}", t!("a vault already exists at {path}", path = .0.display()))]
     Exists(PathBuf),
 }
 

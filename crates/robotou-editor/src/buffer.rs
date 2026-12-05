@@ -7,6 +7,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use robotou_core::t;
 use robotou_core::{Diagnostic, LspPos, LspRange, TextEditC};
 use ropey::Rope;
 use unicode_width::UnicodeWidthChar;
@@ -258,12 +259,12 @@ impl Buffer {
     /// Writes the text to its file and clears the dirty flag. Untitled buffers cannot be saved.
     pub fn save(&mut self) -> io::Result<()> {
         if self.read_only {
-            return Err(io::Error::other("read-only buffer cannot be saved"));
+            return Err(io::Error::other(t!("read-only buffer cannot be saved")));
         }
         let path = self
             .path
             .as_ref()
-            .ok_or_else(|| io::Error::other("untitled buffer has no file name"))?;
+            .ok_or_else(|| io::Error::other(t!("untitled buffer has no file name")))?;
         fs::write(path, self.rope.to_string())?;
         self.saved_version = self.version;
         Ok(())

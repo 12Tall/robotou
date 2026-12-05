@@ -294,8 +294,11 @@ The following are translated:
 - the Settings page and the provider wizard
 - messages in the status bar, errors, and the command line's own output (`robotou update`, say)
 - the SQL, Sessions, 2FA codes, Mail, Problems, Usages and Debug panes
+- the files, git, terminal and editor panes: their messages, the find bar and the notes the
+  terminal writes when a connection drops
 
-Still English for now: the inside of the files, git, terminal, editor, agent and web panes.
+Still English for now: the inside of the agent and web panes, and the language servers' and
+debuggers' messages. Git's own error text is shown as git prints it.
 Never translated: what you type (commands, SQL), file names, what programs print, and what the
 agent's tools tell the model.
 What you type stays the same in every language: command words (`sql connect`, `split`), tab

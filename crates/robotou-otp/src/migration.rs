@@ -4,6 +4,7 @@
 //! digits (5: 1 six, 2 eight), type (6: 1 HOTP, 2 TOTP), counter (7).
 
 use base64::Engine;
+use robotou_core::t;
 use url::Url;
 use zeroize::Zeroizing;
 
@@ -12,12 +13,12 @@ use crate::uri::{Entry, UriError};
 
 /// The entries in one export URI.
 pub fn parse(text: &str) -> Result<Vec<Entry>, UriError> {
-    let url = Url::parse(text.trim()).map_err(|_| UriError::Migration("not an address"))?;
+    let url = Url::parse(text.trim()).map_err(|_| UriError::Migration(t!("not an address")))?;
     let data = url
         .query_pairs()
         .find(|(k, _)| k == "data")
         .map(|(_, v)| v.into_owned())
-        .ok_or(UriError::Migration("no data"))?;
+        .ok_or_else(|| UriError::Migration(t!("no data")))?;
     // Some QR readers turn `+` into a space.
     let data = data.trim().replace(' ', "+");
     let bytes = Zeroizing::new(
@@ -29,7 +30,7 @@ pub fn parse(text: &str) -> Result<Vec<Entry>, UriError> {
             .or_else(|_| {
                 base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(data.trim_end_matches('='))
             })
-            .map_err(|_| UriError::Migration("data is not base64"))?,
+            .map_err(|_| UriError::Migration(t!("data is not base64")))?,
     );
     let mut entries = Vec::new();
     for (field, value) in fields(&bytes)? {
@@ -38,7 +39,7 @@ pub fn parse(text: &str) -> Result<Vec<Entry>, UriError> {
         }
     }
     if entries.is_empty() {
-        return Err(UriError::Migration("no codes in it"));
+        return Err(UriError::Migration(t!("no codes in it")));
     }
     Ok(entries)
 }
@@ -98,24 +99,25 @@ enum Value<'a> {
 
 /// The fields of one protobuf message, in order.
 fn fields(mut bytes: &[u8]) -> Result<Vec<(u64, Value<'_>)>, UriError> {
-    const BAD: UriError = UriError::Migration("data is damaged");
+    let bad = || UriError::Migration(t!("data is damaged"));
     let mut out = Vec::new();
     while !bytes.is_empty() {
-        let key = varint(&mut bytes).ok_or(BAD)?;
+        let key = varint(&mut bytes).ok_or_else(bad)?;
         let value = match key & 7 {
-            0 => Value::Int(varint(&mut bytes).ok_or(BAD)?),
+            0 => Value::Int(varint(&mut bytes).ok_or_else(bad)?),
             1 | 5 => {
                 let n = if key & 7 == 1 { 8 } else { 4 };
-                bytes = bytes.get(n..).ok_or(BAD)?;
+                bytes = bytes.get(n..).ok_or_else(bad)?;
                 continue;
             }
             2 => {
-                let len = usize::try_from(varint(&mut bytes).ok_or(BAD)?).map_err(|_| BAD)?;
-                let (value, rest) = (bytes.get(..len).ok_or(BAD)?, &bytes[len..]);
+                let len =
+                    usize::try_from(varint(&mut bytes).ok_or_else(bad)?).map_err(|_| bad())?;
+                let (value, rest) = (bytes.get(..len).ok_or_else(bad)?, &bytes[len..]);
                 bytes = rest;
                 Value::Bytes(value)
             }
-            _ => return Err(BAD),
+            _ => return Err(bad()),
         };
         out.push((key >> 3, value));
     }
