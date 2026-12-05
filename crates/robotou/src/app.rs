@@ -189,6 +189,9 @@ pub struct App {
     /// A host's folders for completing `remote open <host> <folder>`, listed as they are
     /// typed and dropped when the palette closes.
     pub palette_remote_dirs: Option<crate::remote_dirs::RemoteDirs>,
+    /// The file `@` in the palette asked its language server about, and its symbols once they
+    /// came; dropped when the palette closes.
+    pub palette_symbols: Option<(PathBuf, Option<Vec<robotou_core::SymbolC>>)>,
     /// Rectangles of the last render, for mouse hit testing.
     pub hitmap: HitMap,
     /// The clickable hints of the hint line, as last drawn.
@@ -283,6 +286,7 @@ impl App {
             detached: false,
             palette_files: None,
             palette_remote_dirs: None,
+            palette_symbols: None,
             hitmap: HitMap::new(),
             hint_targets: Vec::new(),
             palette_targets: (Rect::default(), Vec::new()),

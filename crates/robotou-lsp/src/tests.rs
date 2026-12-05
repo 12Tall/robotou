@@ -834,3 +834,58 @@ fn completion_items_say_whether_they_are_snippets() {
         true
     );
 }
+
+#[test]
+fn document_symbols_are_flattened_in_order_with_their_containers() {
+    let call = LspCall {
+        path: PathBuf::from("/p/a.rs"),
+        version: 1,
+        kind: LspCallKind::Symbols,
+    };
+    let range = |line: u32, start: u32, end: u32| json!({"start": {"line": line, "character": start}, "end": {"line": line, "character": end}});
+    // Nested, given out of order: `main` after `App`, whose `new` is inside it.
+    let answer = json!([
+        {"name": "main", "kind": 12, "range": range(9, 0, 20), "selectionRange": range(9, 3, 7)},
+        {"name": "App", "kind": 23, "range": range(0, 0, 40), "selectionRange": range(0, 7, 10),
+         "children": [
+            {"name": "new", "kind": 6, "range": range(2, 4, 30), "selectionRange": range(2, 11, 14)}
+         ]}
+    ]);
+    let text_of = |_: &Path| None;
+    let reply = crate::translate::reply_for(&call, answer, crate::Encoding::Utf16, &text_of)
+        .unwrap()
+        .unwrap();
+    let LspReply::Symbols { items, .. } = reply else {
+        panic!("{reply:?}")
+    };
+    let got: Vec<(String, String, u32, String)> = items
+        .into_iter()
+        .map(|s| (s.name, s.kind, s.pos.line, s.container))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("App".into(), "struct".into(), 0, String::new()),
+            ("new".into(), "method".into(), 2, "App".into()),
+            ("main".into(), "function".into(), 9, String::new()),
+        ]
+    );
+
+    // The flat form, with its container names, sorted by position.
+    let answer = json!([
+        {"name": "b", "kind": 13, "location": {"uri": "file:///p/a.rs", "range": range(5, 0, 1)}},
+        {"name": "a", "kind": 12, "location": {"uri": "file:///p/a.rs", "range": range(1, 0, 1)},
+         "containerName": "m"}
+    ]);
+    let reply = crate::translate::reply_for(&call, answer, crate::Encoding::Utf16, &text_of)
+        .unwrap()
+        .unwrap();
+    let LspReply::Symbols { items, .. } = reply else {
+        panic!("{reply:?}")
+    };
+    let names: Vec<(&str, &str)> = items
+        .iter()
+        .map(|s| (s.name.as_str(), s.container.as_str()))
+        .collect();
+    assert_eq!(names, [("a", "m"), ("b", "")]);
+}

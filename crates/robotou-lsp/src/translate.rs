@@ -8,13 +8,15 @@ use std::path::Path;
 use lsp_types::{
     AnnotatedTextEdit, CodeActionOrCommand, CompletionItem as LspCompletionItem,
     CompletionItemKind, CompletionResponse, Diagnostic as LspDiagnostic, DiagnosticSeverity,
-    DocumentChangeOperation, DocumentChanges, Documentation, GotoDefinitionResponse, Hover,
-    HoverContents, Location as LspLocation, NumberOrString, OneOf, ParameterLabel,
-    PublishDiagnosticsParams, SignatureHelp, TextEdit, Uri, WorkspaceEdit as LspWorkspaceEdit,
+    DocumentChangeOperation, DocumentChanges, DocumentSymbol, DocumentSymbolResponse,
+    Documentation, GotoDefinitionResponse, Hover, HoverContents, Location as LspLocation,
+    NumberOrString, OneOf, ParameterLabel, PublishDiagnosticsParams, SignatureHelp, SymbolKind,
+    TextEdit, Uri, WorkspaceEdit as LspWorkspaceEdit,
 };
 use robotou_core::{
     CodeActionC, CompletionItem, Diagnostic, FileEdits, Location, LocationKind, LspCall,
-    LspCallKind, LspPos, LspRange, LspReply, Severity, SignatureInfo, SignatureParam, TextEditC,
+    LspCallKind, LspPos, LspRange, LspReply, Severity, SignatureInfo, SignatureParam, SymbolC,
+    TextEditC,
 };
 use serde_json::{json, Value};
 
@@ -52,6 +54,10 @@ pub fn initialize_params(root: &Path) -> Value {
                 "hover": {"dynamicRegistration": false, "contentFormat": ["markdown", "plaintext"]},
                 "definition": {"dynamicRegistration": false, "linkSupport": false},
                 "references": {"dynamicRegistration": false},
+                "documentSymbol": {
+                    "dynamicRegistration": false,
+                    "hierarchicalDocumentSymbolSupport": true,
+                },
                 "completion": {
                     "dynamicRegistration": false,
                     "contextSupport": true,
@@ -235,6 +241,10 @@ pub fn request_for(
                 }),
             )
         }
+        LspCallKind::Symbols => (
+            "textDocument/documentSymbol",
+            json!({"textDocument": document}),
+        ),
         LspCallKind::ExecuteCommand { command, arguments } => (
             "workspace/executeCommand",
             json!({"command": command, "arguments": arguments}),
@@ -299,6 +309,29 @@ pub fn reply_for(
                 kind: LocationKind::Definition,
                 items,
             }))
+        }
+        LspCallKind::Symbols => {
+            let response: Option<DocumentSymbolResponse> = parse(value, "documentSymbol")?;
+            let mut items = Vec::new();
+            match response {
+                None => {}
+                Some(DocumentSymbolResponse::Nested(symbols)) => {
+                    nested_symbols(&symbols, "", own, enc, &mut items);
+                }
+                Some(DocumentSymbolResponse::Flat(symbols)) => {
+                    for symbol in symbols {
+                        let range = range_to_core(own, symbol.location.range, enc);
+                        items.push(SymbolC {
+                            name: symbol.name,
+                            kind: symbol_kind(symbol.kind).to_string(),
+                            pos: range.start,
+                            container: symbol.container_name.unwrap_or_default(),
+                        });
+                    }
+                    items.sort_by_key(|item| item.pos);
+                }
+            }
+            Ok(Some(LspReply::Symbols { path, items }))
         }
         LspCallKind::References { .. } => {
             let locs: Option<Vec<LspLocation>> = parse(value, "references")?;
@@ -436,6 +469,72 @@ fn text_edit(text: Option<&str>, edit: &TextEdit, enc: Encoding) -> TextEditC {
         range: range_to_core(text, edit.range, enc),
         text: edit.new_text.clone(),
     }
+}
+
+/// Flattens nested symbols into `out` in document order, each after its parent, with the names
+/// of the symbols it is inside.
+fn nested_symbols(
+    symbols: &[DocumentSymbol],
+    container: &str,
+    text: Option<&str>,
+    enc: Encoding,
+    out: &mut Vec<SymbolC>,
+) {
+    let mut sorted: Vec<&DocumentSymbol> = symbols.iter().collect();
+    sorted.sort_by_key(|symbol| (symbol.range.start.line, symbol.range.start.character));
+    for symbol in sorted {
+        let range = range_to_core(text, symbol.selection_range, enc);
+        out.push(SymbolC {
+            name: symbol.name.clone(),
+            kind: symbol_kind(symbol.kind).to_string(),
+            pos: range.start,
+            container: container.to_string(),
+        });
+        if let Some(children) = &symbol.children {
+            let inner = if container.is_empty() {
+                symbol.name.clone()
+            } else {
+                format!("{container} › {}", symbol.name)
+            };
+            nested_symbols(children, &inner, text, enc, out);
+        }
+    }
+}
+
+/// A symbol kind as text.
+fn symbol_kind(kind: SymbolKind) -> &'static str {
+    const NAMES: &[(SymbolKind, &str)] = &[
+        (SymbolKind::FILE, "file"),
+        (SymbolKind::MODULE, "module"),
+        (SymbolKind::NAMESPACE, "namespace"),
+        (SymbolKind::PACKAGE, "package"),
+        (SymbolKind::CLASS, "class"),
+        (SymbolKind::METHOD, "method"),
+        (SymbolKind::PROPERTY, "property"),
+        (SymbolKind::FIELD, "field"),
+        (SymbolKind::CONSTRUCTOR, "constructor"),
+        (SymbolKind::ENUM, "enum"),
+        (SymbolKind::INTERFACE, "interface"),
+        (SymbolKind::FUNCTION, "function"),
+        (SymbolKind::VARIABLE, "variable"),
+        (SymbolKind::CONSTANT, "constant"),
+        (SymbolKind::STRING, "string"),
+        (SymbolKind::NUMBER, "number"),
+        (SymbolKind::BOOLEAN, "boolean"),
+        (SymbolKind::ARRAY, "array"),
+        (SymbolKind::OBJECT, "object"),
+        (SymbolKind::KEY, "key"),
+        (SymbolKind::NULL, "null"),
+        (SymbolKind::ENUM_MEMBER, "enum member"),
+        (SymbolKind::STRUCT, "struct"),
+        (SymbolKind::EVENT, "event"),
+        (SymbolKind::OPERATOR, "operator"),
+        (SymbolKind::TYPE_PARAMETER, "type parameter"),
+    ];
+    NAMES
+        .iter()
+        .find(|(k, _)| *k == kind)
+        .map_or("symbol", |(_, name)| name)
 }
 
 fn locations(locs: Vec<LspLocation>, enc: Encoding, text_of: &TextOf<'_>) -> Vec<Location> {

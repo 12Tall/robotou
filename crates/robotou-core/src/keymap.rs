@@ -232,6 +232,8 @@ impl Keymap {
         add(&mut km, "alt+a", "palette.open");
         add(&mut km, "ctrl+shift+n", "goto.file");
         add(&mut km, "alt+n", "goto.file");
+        add(&mut km, "ctrl+alt+shift+n", "palette.open @");
+        add(&mut km, "alt+shift+n", "palette.open @");
         add(&mut km, "alt+o", "workspace.pick");
         add(&mut km, "alt+d", "changes.show");
         add(&mut km, "ctrl+alt+s", "session.save");

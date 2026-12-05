@@ -69,13 +69,18 @@ fn chrome() -> BTreeSet<String> {
         crate::palette::Scope::Commands,
         crate::palette::Scope::Line,
         crate::palette::Scope::Help,
+        crate::palette::Scope::Symbols,
     ] {
         add(scope.title());
+    }
+    for (_, _, what) in crate::palette::SETTINGS {
+        add(what);
     }
     for group in [
         crate::palette::Group::Recent,
         crate::palette::Group::Files,
         crate::palette::Group::Commands,
+        crate::palette::Group::Settings,
         crate::palette::Group::Values,
     ] {
         add(group.heading());

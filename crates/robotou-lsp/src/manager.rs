@@ -751,6 +751,7 @@ fn unsupported_message(kind: &LspCallKind) -> String {
         LspCallKind::SignatureHelp { .. } => {
             t!("the language server has no signature help here")
         }
+        LspCallKind::Symbols => t!("the language server does not list symbols"),
         _ => t!("the language server does not support this request"),
     }
 }

@@ -115,6 +115,8 @@ pub enum LspCallKind {
         /// The range to ask about.
         range: LspRange,
     },
+    /// The symbols of the document (functions, types, …), for `@` in the palette.
+    Symbols,
     /// Run a server command, as returned by a code action.
     ExecuteCommand {
         /// Command identifier.
@@ -255,6 +257,20 @@ pub struct SignatureInfo {
     pub params: Vec<SignatureParam>,
 }
 
+/// One symbol of a document.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SymbolC {
+    /// Its name, as the server gives it.
+    pub name: String,
+    /// Its kind, as text (`function`, `struct`, …).
+    pub kind: String,
+    /// Where its name is.
+    pub pos: LspPos,
+    /// The symbols it is inside (`impl App`, a module), outermost first, joined with ` › `;
+    /// empty at the top level.
+    pub container: String,
+}
+
 /// Edits to apply to each file, keyed by path.
 pub type FileEdits = Vec<(PathBuf, Vec<TextEditC>)>;
 
@@ -336,6 +352,13 @@ pub enum LspReply {
         version: u64,
         /// The edits, in the text as it was at the request.
         edits: Vec<TextEditC>,
+    },
+    /// The symbols of a document, in document order, nested ones after their parent.
+    Symbols {
+        /// The document.
+        path: PathBuf,
+        /// The symbols.
+        items: Vec<SymbolC>,
     },
     /// Code actions for a range.
     CodeActions {

@@ -35,7 +35,8 @@ pub use layout::{neighbor_in, Direction, Layout, SplitDir};
 pub use links::find_url_at;
 pub use lsp::{
     CodeActionC, CompletionItem, Diagnostic, DocSync, FileEdits, Location, LocationKind, LspCall,
-    LspCallKind, LspPos, LspRange, LspReply, Severity, SignatureInfo, SignatureParam, TextEditC,
+    LspCallKind, LspPos, LspRange, LspReply, Severity, SignatureInfo, SignatureParam, SymbolC,
+    TextEditC,
 };
 pub use pane::{
     Ctx, Handled, MenuItem, PageLoad, PageSnapshot, Pane, PaneEvent, PaneId, PaneKind, Request,

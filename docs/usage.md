@@ -10,6 +10,7 @@ Alt+F12 for the terminal. Panes are separated by a line; the focused pane's titl
 | --- | --- |
 | Search everywhere: files, recent places, actions | Ctrl+Shift+N (fallback Alt+N) |
 | Actions: every command, with its key | Ctrl+Shift+A (fallback Alt+A) |
+| Go to a symbol of the file | Ctrl+Alt+Shift+N (fallback Alt+Shift+N) |
 | Right-click menu of a pane (cut, copy, paste, go to definition, …; copy and paste in the terminal) | Right click, or Shift+F10 |
 | Workspace tabs | Alt+PgUp / Alt+PgDn |
 | Pane sub-tabs | Alt+Left / Alt+Right |
@@ -53,8 +54,9 @@ look for:
 
 | Typed | Finds |
 | --- | --- |
-| (nothing) | recent files and commands first, then the project's files, then actions that match |
+| (nothing) | recent files and commands first, then the project's files, then actions and settings that match |
 | `>` | actions: every command, its title and its key; what you ran lately first |
+| `@` | symbols of the file in the editor (functions, types, …), from its language server; Enter goes there |
 | `:` | a line of the focused file: `:42` or `:42:7` |
 | `?` | these prefixes, as rows that fill them in |
 
@@ -68,6 +70,10 @@ PgUp/PgDn, or the wheel) choose a row, Tab puts the highlighted action in the bo
 arguments, Ctrl+U clears, Esc closes. A click on a row runs it; a click outside closes the
 palette. The last 50 files and actions run from it are remembered (`palette.json` in the data
 folder) and come first.
+
+A setting found among everything (`keep running`, `language`, `icons`) opens `config.toml` in the
+Settings tab at that setting, or at its section's name when it is not set yet. `@` asks the file's
+language server once, when you type it; without a server it says so.
 
 After `>` you can also type a whole command line, which runs as typed on Enter. Commands are named
 `<pane> <action>`, such as `sql filter`, `term run` or `git commit`. A few that belong to no pane

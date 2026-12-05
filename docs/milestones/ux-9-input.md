@@ -45,9 +45,9 @@ everything; the `🔍` at the right of the tab bar opens it too.
 
 | Prefix | Rows |
 | --- | --- |
-| (none) | everything: recent items first, then files and commands, in groups with a heading (settings rows follow in UX-9.2b) |
+| (none) | everything: recent items first, then files and commands, in groups with a heading |
 | `>` | commands |
-| `@` | symbols of the focused file (LSP `textDocument/documentSymbol`; without a server, says so). Follows in UX-9.2b |
+| `@` | symbols of the focused file (LSP `textDocument/documentSymbol`; without a server, says so) |
 | `:` | `:<line>[:<col>]` in the focused editor |
 | `?` | the prefixes, as rows that fill them in |
 
@@ -204,3 +204,6 @@ useful.
   `palette.json`; argument values for `open`, `tab`, `workspace open` and `remote open`. Commands
   without declared arguments that still take some (`find two`) run as a typed line: first when
   no action matches, else last.
+- UX-9.2b: `@` lists the symbols of the file in the editor (nested ones with their containers),
+  Ctrl+Alt+Shift+N or Alt+Shift+N; settings rows for the documented `config.toml` keys open the
+  Settings tab at the key.
