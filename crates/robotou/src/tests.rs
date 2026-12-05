@@ -2489,7 +2489,7 @@ fn a_toolbar_button_runs_its_command_in_its_pane() {
     assert_eq!(app.panes[&files].save_state()["show_hidden"], false);
     draw(&mut app);
     // `.*` in the files panel's title row shows hidden files.
-    let button = rect_of(&app, &Hit::Tool(files, 1));
+    let button = rect_of(&app, &Hit::Tool(files, 3));
     click(&mut app, button.x + 1, button.y);
     assert_eq!(app.focus, Focus::Dock(DockKind::Files));
     assert_eq!(app.panes[&files].save_state()["show_hidden"], true);
@@ -2509,7 +2509,7 @@ fn resting_the_pointer_shows_a_tooltip_that_a_move_or_a_key_takes_away() {
     let mut app = App::new_default();
     draw(&mut app);
     let files = app.docks.files;
-    let button = rect_of(&app, &Hit::Tool(files, 1));
+    let button = rect_of(&app, &Hit::Tool(files, 3));
     let start = Instant::now();
     let moved = |app: &mut App, x: u16, y: u16, at: Instant| {
         app.handle_mouse_at(mouse(MouseEventKind::Moved, x, y), at);
@@ -2585,4 +2585,17 @@ fn every_pane_has_a_right_click_menu() {
     };
     assert!(menu.items.is_empty());
     assert_eq!(menu.count(), 1);
+}
+
+#[test]
+fn a_pane_gives_the_tooltip_for_the_cell_under_the_pointer() {
+    let mut app = App::new_default();
+    draw(&mut app);
+    let files = app.docks.files;
+    let inner = app.pane_inner(files).unwrap();
+    // The first row is the root: its full path.
+    let tip = app.tooltip_at((inner.x + 2, inner.y)).unwrap();
+    assert_eq!(tip[0], app.files_root().display().to_string());
+    // On the border, nothing.
+    assert_eq!(app.tooltip_at((inner.x + 2, inner.y - 1)), None);
 }

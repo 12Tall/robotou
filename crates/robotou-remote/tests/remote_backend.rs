@@ -360,3 +360,49 @@ fn uploads_and_downloads_copy_files_without_overwriting_by_accident() {
     assert!(remote.read_file(&rel("src"), 1024).is_err(), "a folder");
     assert!(leftovers(&tmp.path().join("src")).is_empty());
 }
+
+#[test]
+#[ignore = "needs ROBOTOU_TEST_SFTP_SERVER"]
+fn makes_folders_and_moves_entries_like_the_local_backend_never_over_one() {
+    for which in ["local", "remote"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let r = tmp.path();
+        fs::create_dir(r.join("src")).unwrap();
+        fs::write(r.join("a.txt"), "a").unwrap();
+        fs::write(r.join("src/b.txt"), "b").unwrap();
+        let backend: Box<dyn FileSystemBackend> = if which == "local" {
+            Box::new(LocalBackend::new(r))
+        } else {
+            Box::new(remote(r))
+        };
+        let rel = |p: &str| RelPath::parse(p).unwrap();
+        backend.create_dir(&rel("docs")).unwrap();
+        assert!(r.join("docs").is_dir(), "{which}");
+        let again = backend.create_dir(&rel("docs")).unwrap_err();
+        assert_eq!(again.kind(), std::io::ErrorKind::AlreadyExists, "{which}");
+
+        backend.rename(&rel("a.txt"), &rel("docs/a.txt")).unwrap();
+        assert_eq!(
+            fs::read_to_string(r.join("docs/a.txt")).unwrap(),
+            "a",
+            "{which}"
+        );
+        backend.rename(&rel("src"), &rel("docs/src")).unwrap();
+        assert!(
+            r.join("docs/src/b.txt").is_file(),
+            "{which}: a folder moves whole"
+        );
+        // Never over another entry.
+        fs::write(r.join("c.txt"), "c").unwrap();
+        let over = backend
+            .rename(&rel("c.txt"), &rel("docs/a.txt"))
+            .unwrap_err();
+        assert_eq!(over.kind(), std::io::ErrorKind::AlreadyExists, "{which}");
+        assert_eq!(
+            fs::read_to_string(r.join("docs/a.txt")).unwrap(),
+            "a",
+            "{which}"
+        );
+        assert!(r.join("c.txt").is_file(), "{which}");
+    }
+}

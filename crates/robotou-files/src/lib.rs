@@ -67,6 +67,10 @@ pub struct FilesPane {
     git_dirty_dirs: HashSet<PathBuf>,
     /// A saved selection to restore once its row has been read.
     restore_selection: Option<PathBuf>,
+    /// The entry being dragged, from the press on its row, and the folder it would go into.
+    dragging: Option<(PathBuf, Option<PathBuf>)>,
+    /// A new file to open once the copy that makes it is done.
+    open_when_made: Option<PathBuf>,
 }
 
 /// Lists the files under `root`, relative to it and sorted, for the go-to-file popup. Stops
@@ -107,6 +111,8 @@ impl FilesPane {
             git_status: HashMap::new(),
             git_dirty_dirs: HashSet::new(),
             restore_selection: None,
+            dragging: None,
+            open_when_made: None,
         }
     }
 
@@ -270,12 +276,38 @@ impl FilesPane {
                 };
                 let was_selected = row.path == self.selected;
                 self.selected = row.path.clone();
+                self.dragging = Some((row.path.clone(), None));
                 if row.is_dir {
                     if was_selected {
                         self.tree.set_expanded(&row.path, !row.expanded);
                     }
                 } else if ctx.double_click() {
                     ctx.open_file(row.path);
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                let Some((source, _)) = self.dragging.clone() else {
+                    return Handled::No;
+                };
+                let under = rows.get(self.top + ev.row as usize);
+                let into = under
+                    .filter(|row| row.path != source)
+                    .map(|row| {
+                        if row.is_dir {
+                            row.path.clone()
+                        } else {
+                            row.path.parent().unwrap_or(self.root()).to_path_buf()
+                        }
+                    })
+                    // Not into itself, below itself, or where it already is.
+                    .filter(|dir| {
+                        !dir.starts_with(&source) && Some(dir.as_path()) != source.parent()
+                    });
+                self.dragging = Some((source, into));
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                if let Some((source, Some(into))) = self.dragging.take() {
+                    self.move_prompt_for(&source, &into, ctx);
                 }
             }
             MouseEventKind::ScrollUp => self.wheel(&rows, -Self::WHEEL_ROWS),
@@ -352,6 +384,10 @@ impl FilesPane {
             KeyCode::Char('u') => self.upload_prompt(ctx),
             KeyCode::Char('d') => self.download_prompt(ctx),
             KeyCode::Char('h') => self.toggle_hidden(ctx),
+            KeyCode::Char('n') => self.new_prompt("files new_file ", ctx),
+            KeyCode::Char('N') => self.new_prompt("files new_folder ", ctx),
+            KeyCode::F(2) => self.rename_prompt(ctx),
+            KeyCode::Char('m') => self.move_prompt(ctx),
             _ => return Handled::No,
         }
         Handled::Yes
@@ -382,6 +418,184 @@ impl FilesPane {
             .into_iter()
             .find(|r| r.path == self.selected && !r.is_dir)
             .map(|r| r.path)
+    }
+
+    /// The selected entry as a path from the root; `None` for the root itself.
+    fn selected_rel(&self) -> Option<RelPath> {
+        RelPath::from_local(self.root(), &self.selected)
+            .ok()
+            .filter(|rel| !rel.as_str().is_empty())
+    }
+
+    /// `files new_file ` or `files new_folder `, with the folder it goes into, on the command
+    /// line.
+    fn new_prompt(&mut self, start: &str, ctx: &mut Ctx) {
+        let dir = RelPath::from_local(self.root(), &self.upload_dir())
+            .map(|d| d.to_string())
+            .unwrap_or_default();
+        let dir = if dir.is_empty() {
+            dir
+        } else {
+            format!("{dir}/")
+        };
+        ctx.run("cmdline.prefill", vec![format!("{start}{dir}")]);
+    }
+
+    /// `files rename <entry> --to <its name>` on the command line, to edit the name.
+    fn rename_prompt(&mut self, ctx: &mut Ctx) {
+        let Some(rel) = self.selected_rel() else {
+            return ctx.notify(t!("select a file or a folder"));
+        };
+        let name = self
+            .selected
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy();
+        ctx.run(
+            "cmdline.prefill",
+            vec![format!("files rename {rel} --to {name}")],
+        );
+    }
+
+    /// `files move <entry> --into ` on the command line, for the folder to type.
+    fn move_prompt(&mut self, ctx: &mut Ctx) {
+        let Some(rel) = self.selected_rel() else {
+            return ctx.notify(t!("select a file or a folder"));
+        };
+        ctx.run("cmdline.prefill", vec![format!("files move {rel} --into ")]);
+    }
+
+    /// A drop: the move on the command line, which Enter does and Esc leaves.
+    fn move_prompt_for(&mut self, source: &Path, into: &Path, ctx: &mut Ctx) {
+        let (Ok(from), Ok(dir)) = (
+            RelPath::from_local(self.root(), source),
+            RelPath::from_local(self.root(), into),
+        ) else {
+            return;
+        };
+        let dir = if dir.as_str().is_empty() {
+            ".".to_string()
+        } else {
+            dir.to_string()
+        };
+        ctx.run(
+            "cmdline.prefill",
+            vec![format!("files move {from} --into {dir}")],
+        );
+    }
+
+    /// A path from the root as typed, `.` or nothing being the root.
+    fn typed_rel(&self, text: &str) -> Result<RelPath, String> {
+        let text = text.trim().trim_end_matches('/');
+        if text.is_empty() || text == "." {
+            return Ok(RelPath::root());
+        }
+        RelPath::parse(text).map_err(|e| e.to_string())
+    }
+
+    /// `files new_file <path>` and `files new_folder <path>`: an empty file (opened) or a
+    /// folder, never over something already there.
+    fn create(&mut self, folder: bool, args: &[String], ctx: &mut Ctx) {
+        let text = args.join(" ");
+        let rel = match self.typed_rel(&text) {
+            Ok(rel) if !rel.as_str().is_empty() => rel,
+            Ok(_) if folder => return ctx.notify(t!("usage: files new_folder <path>")),
+            Ok(_) => return ctx.notify(t!("usage: files new_file <path>")),
+            Err(e) => return ctx.notify(e),
+        };
+        let target = rel.to_local(self.root());
+        let backend = self.backend.clone();
+        let shown = rel.to_string();
+        if self.transfer.is_none() && !folder {
+            self.open_when_made = Some(target.clone());
+        }
+        self.start(ctx, String::new(), move || {
+            let made = if folder {
+                backend.create_dir(&rel)
+            } else {
+                backend.write_file(&rel, b"", false)
+            };
+            match made {
+                Ok(()) => Ok((t!("created {path}", path = shown), Some(target))),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    Err(t!("{path} already exists", path = shown))
+                }
+                Err(e) => Err(t!("not created: {e}", e)),
+            }
+        });
+    }
+
+    /// `files rename <entry> --to <name>` and `files move <entry> --into <folder>`.
+    fn relocate(&mut self, args: &[String], ctx: &mut Ctx) {
+        let words: Vec<&str> = args.iter().map(String::as_str).collect();
+        let Some(at) = words.iter().position(|w| *w == "--to" || *w == "--into") else {
+            return ctx.notify(t!(
+                "usage: files rename <path> --to <name>, files move <path> --into <folder>"
+            ));
+        };
+        let renaming = words[at] == "--to";
+        let from = match self.typed_rel(&words[..at].join(" ")) {
+            Ok(rel) if !rel.as_str().is_empty() => rel,
+            Ok(_) => return ctx.notify(t!("select a file or a folder")),
+            Err(e) => return ctx.notify(e),
+        };
+        let rest = words[at + 1..].join(" ");
+        let name = from
+            .as_str()
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        let parent = from
+            .as_str()
+            .rsplit_once('/')
+            .map_or("", |(dir, _)| dir)
+            .to_string();
+        let to = if renaming {
+            if rest.trim().is_empty() || rest.contains('/') {
+                return ctx.notify(t!("a new name, without /"));
+            }
+            let name = rest.trim();
+            self.typed_rel(&if parent.is_empty() {
+                name.to_string()
+            } else {
+                format!("{parent}/{name}")
+            })
+        } else {
+            self.typed_rel(&rest).and_then(|dir| {
+                let joined = if dir.as_str().is_empty() {
+                    name.clone()
+                } else {
+                    format!("{dir}/{name}")
+                };
+                RelPath::parse(&joined).map_err(|e| e.to_string())
+            })
+        };
+        let to = match to {
+            Ok(to) => to,
+            Err(e) => return ctx.notify(e),
+        };
+        if to == from {
+            return;
+        }
+        if to.as_str().starts_with(&format!("{}/", from.as_str())) {
+            return ctx.notify(t!("a folder cannot go into itself"));
+        }
+        let target = to.to_local(self.root());
+        let backend = self.backend.clone();
+        let (shown_from, shown_to) = (from.to_string(), to.to_string());
+        self.start(ctx, String::new(), move || {
+            match backend.rename(&from, &to) {
+                Ok(()) => Ok((
+                    t!("moved {from} to {to}", from = shown_from, to = shown_to),
+                    Some(target),
+                )),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    Err(t!("{path} already exists", path = shown_to))
+                }
+                Err(e) => Err(t!("not moved: {e}", e)),
+            }
+        });
     }
 
     fn upload_prompt(&mut self, ctx: &mut Ctx) {
@@ -496,7 +710,9 @@ impl FilesPane {
             let _ = tx.send(copy());
         });
         self.transfer = Some(rx);
-        ctx.notify(starting);
+        if !starting.is_empty() {
+            ctx.notify(starting);
+        }
     }
 
     /// Reports a copy that finished; an uploaded file is shown and selected.
@@ -510,8 +726,12 @@ impl FilesPane {
             Err(TryRecvError::Disconnected) => Err(t!("the copy stopped unexpectedly")),
         };
         self.transfer = None;
+        let open = self.open_when_made.take();
         match result {
             Ok((message, select)) => {
+                if let Some(path) = open {
+                    ctx.open_file(path);
+                }
                 if let Some(path) = select {
                     if let Some(dir) = path.parent() {
                         self.tree.set_expanded(dir, true);
@@ -563,6 +783,8 @@ impl Pane for FilesPane {
     fn toolbar(&self) -> Vec<robotou_core::Tool> {
         use robotou_core::Tool;
         vec![
+            Tool::new("+", "files.new_file_prompt", "New file…"),
+            Tool::new("+/", "files.new_folder_prompt", "New folder…"),
             Tool::new("⟳", "files.refresh", "Refresh the tree"),
             Tool::new(".*", "files.toggle_hidden", "Show or hide hidden files"),
         ]
@@ -607,7 +829,21 @@ impl Pane for FilesPane {
         for (offset, row) in rows.iter().skip(self.top).take(height).enumerate() {
             let y = area.y + offset as u16;
             let selected = self.top + offset == index;
-            let on = |style: Style| if selected { style.patch(bar) } else { style };
+            let target = self
+                .dragging
+                .as_ref()
+                .and_then(|(_, into)| into.as_ref())
+                .is_some_and(|into| *into == row.path);
+            let on = |style: Style| {
+                if selected {
+                    style.patch(bar)
+                } else if target {
+                    // The folder a dragged entry would go into.
+                    style.bg(Color::Indexed(22))
+                } else {
+                    style
+                }
+            };
             screen.set_style(
                 Rect {
                     x: area.x,
@@ -665,8 +901,33 @@ impl Pane for FilesPane {
         }
     }
 
+    /// The entry's path from the root, and its git state or what a click does.
+    fn tooltip(&self, _column: u16, row: u16) -> Option<Vec<String>> {
+        let rows = self.tree.rows();
+        let entry = rows.get(self.top + row as usize)?;
+        let rel = RelPath::from_local(self.root(), &entry.path).ok()?;
+        let path = if rel.as_str().is_empty() {
+            self.root().display().to_string()
+        } else {
+            rel.to_string()
+        };
+        let state = match self.git_status.get(&entry.path) {
+            Some('M') => t!("modified since the last commit"),
+            Some('A') => t!("added to the next commit"),
+            Some('?') => t!("not in git yet"),
+            Some('D') => t!("deleted"),
+            _ if entry.is_dir => t!("drag an entry here to move it in"),
+            _ => t!("double click opens it; drag it onto a folder to move it"),
+        };
+        Some(vec![path, state])
+    }
+
     fn menu(&self) -> Vec<MenuItem> {
         [
+            ("n", "new file…", "files.new_file_prompt"),
+            ("N", "new folder…", "files.new_folder_prompt"),
+            ("e", "rename… (F2)", "files.rename_prompt"),
+            ("m", "move to…", "files.move_prompt"),
             ("r", "refresh", "files.refresh"),
             ("u", "upload a file here", "files.upload_prompt"),
             ("d", "download the file", "files.download_prompt"),
@@ -752,6 +1013,13 @@ impl Pane for FilesPane {
             "files.upload_prompt" => self.upload_prompt(ctx),
             "files.download_prompt" => self.download_prompt(ctx),
             "files.toggle_hidden" => self.toggle_hidden(ctx),
+            "files.new_file" => self.create(false, args, ctx),
+            "files.new_folder" => self.create(true, args, ctx),
+            "files.new_file_prompt" => self.new_prompt("files new_file ", ctx),
+            "files.new_folder_prompt" => self.new_prompt("files new_folder ", ctx),
+            "files.rename" | "files.move" => self.relocate(args, ctx),
+            "files.rename_prompt" => self.rename_prompt(ctx),
+            "files.move_prompt" => self.move_prompt(ctx),
             _ => return false,
         }
         true
@@ -1116,6 +1384,148 @@ mod tests {
         assert!(pane.run_command(id, &args, &mut ctx));
         pane.wait_transfer(&mut ctx);
         notes(&ctx.take_requests())
+    }
+
+    /// The text a request puts on the command line.
+    fn prefilled(requests: &[Request]) -> String {
+        requests
+            .iter()
+            .find_map(|r| match r {
+                Request::Run { command, args } if command.as_str() == "cmdline.prefill" => {
+                    Some(args[0].clone())
+                }
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn new_files_and_folders_are_made_in_the_selected_folder_and_never_over_one() {
+        let project = Project::new("create");
+        let mut pane = ready(FilesPane::new(&project.0));
+        let src = row_of(&pane, "src");
+        click(&mut pane, src, false);
+        click(&mut pane, src, false);
+        let main = row_of(&pane, "main.rs");
+        click(&mut pane, main, false);
+        // n and N put the selected entry's folder on the command line.
+        assert_eq!(
+            prefilled(&press(&mut pane, KeyCode::Char('n'))),
+            "files new_file src/"
+        );
+        assert_eq!(
+            prefilled(&press(&mut pane, KeyCode::Char('N'))),
+            "files new_folder src/"
+        );
+
+        let mut ctx = Ctx::new();
+        assert!(pane.run_command("files.new_file", &["src/lib.rs".into()], &mut ctx));
+        pane.wait_transfer(&mut ctx);
+        let made = project.0.join("src").join("lib.rs");
+        assert_eq!(std::fs::read(&made).unwrap(), b"");
+        let requests = ctx.take_requests();
+        assert!(
+            requests.contains(&Request::OpenFile(made.clone())),
+            "{requests:?}"
+        );
+        assert_eq!(notes(&requests), ["created src/lib.rs"]);
+        assert_eq!(pane.selected, made, "shown and selected");
+
+        // Never over something there.
+        std::fs::write(&made, "keep").unwrap();
+        let said = copy(&mut pane, "files.new_file", &["src/lib.rs"]);
+        assert_eq!(said, ["src/lib.rs already exists"]);
+        assert_eq!(std::fs::read_to_string(&made).unwrap(), "keep");
+
+        assert_eq!(
+            copy(&mut pane, "files.new_folder", &["docs"]),
+            ["created docs"]
+        );
+        assert!(project.0.join("docs").is_dir());
+        assert_eq!(
+            copy(&mut pane, "files.new_folder", &["docs"]),
+            ["docs already exists"]
+        );
+        assert_eq!(
+            copy(&mut pane, "files.new_folder", &["../out"]).len(),
+            1,
+            "outside the root is refused"
+        );
+        assert!(!project.0.parent().unwrap().join("out").exists());
+    }
+
+    #[test]
+    fn entries_are_renamed_and_moved_and_a_drag_onto_a_folder_asks_first() {
+        let project = Project::new("move");
+        let mut pane = ready(FilesPane::new(&project.0));
+        let readme = row_of(&pane, "README.md");
+        click(&mut pane, readme, false);
+        assert_eq!(
+            prefilled(&press(&mut pane, KeyCode::F(2))),
+            "files rename README.md --to README.md"
+        );
+        let said = copy(
+            &mut pane,
+            "files.rename",
+            &["README.md", "--to", "read", "me.md"],
+        );
+        assert_eq!(said, ["moved README.md to read me.md"]);
+        assert!(project.0.join("read me.md").is_file());
+        assert_eq!(pane.selected, project.0.join("read me.md"));
+        // Not over another entry, not into itself.
+        let said = copy(&mut pane, "files.rename", &["read", "me.md", "--to", "src"]);
+        assert_eq!(said, ["src already exists"]);
+        let mut ctx = Ctx::new();
+        pane.run_command(
+            "files.move",
+            &["src".into(), "--into".into(), "src/deep".into()],
+            &mut ctx,
+        );
+        assert_eq!(
+            notes(&ctx.take_requests()),
+            ["a folder cannot go into itself"]
+        );
+
+        // A drag from a file onto a folder: the folder is marked, and the drop asks.
+        let from = row_of(&pane, "read me.md");
+        click(&mut pane, from, false);
+        let to = row_of(&pane, "src");
+        let mut ctx = Ctx::new();
+        pane.handle_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), to), &mut ctx);
+        assert_eq!(
+            pane.dragging.as_ref().and_then(|(_, into)| into.clone()),
+            Some(project.0.join("src"))
+        );
+        pane.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), to), &mut ctx);
+        let line = prefilled(&ctx.take_requests());
+        assert_eq!(line, "files move read me.md --into src");
+        assert!(project.0.join("read me.md").is_file(), "nothing moved yet");
+        let said = copy(&mut pane, "files.move", &["read", "me.md", "--into", "src"]);
+        assert_eq!(said, ["moved read me.md to src/read me.md"]);
+        assert!(project.0.join("src").join("read me.md").is_file());
+
+        // Back to the top, by dropping on the root row; a drop where it already is does nothing.
+        let from = row_of(&pane, "read me.md");
+        click(&mut pane, from, false);
+        let mut ctx = Ctx::new();
+        let main = row_of(&pane, "main.rs");
+        pane.handle_mouse(
+            mouse(MouseEventKind::Drag(MouseButton::Left), main),
+            &mut ctx,
+        );
+        pane.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), main), &mut ctx);
+        assert!(ctx.take_requests().is_empty(), "same folder");
+        click(&mut pane, from, false);
+        pane.handle_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 0), &mut ctx);
+        pane.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 0), &mut ctx);
+        assert_eq!(
+            prefilled(&ctx.take_requests()),
+            "files move src/read me.md --into ."
+        );
+
+        // A row's tooltip: its path and what to do with it.
+        let tip = pane.tooltip(1, row_of(&pane, "main.rs")).unwrap();
+        assert_eq!(tip[0], "src/main.rs");
     }
 
     #[test]

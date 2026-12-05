@@ -164,6 +164,18 @@ pub trait FileSystemBackend: Send + Sync {
     fn write_file(&self, path: &RelPath, _data: &[u8], _overwrite: bool) -> io::Result<()> {
         Err(unsupported(path))
     }
+
+    /// Makes the folder `path`, whose parent exists; [`io::ErrorKind::AlreadyExists`] when
+    /// something is there.
+    fn create_dir(&self, path: &RelPath) -> io::Result<()> {
+        Err(unsupported(path))
+    }
+
+    /// Moves or renames `from` to `to`, a file or a folder. Never replaces: something at `to`
+    /// is [`io::ErrorKind::AlreadyExists`].
+    fn rename(&self, from: &RelPath, _to: &RelPath) -> io::Result<()> {
+        Err(unsupported(from))
+    }
 }
 
 fn unsupported(path: &RelPath) -> io::Error {
@@ -310,6 +322,29 @@ impl FileSystemBackend for LocalBackend {
 
     fn write_file(&self, path: &RelPath, data: &[u8], overwrite: bool) -> io::Result<()> {
         write_local(&path.to_local(&self.root), data, overwrite)
+    }
+
+    fn create_dir(&self, path: &RelPath) -> io::Result<()> {
+        std::fs::create_dir(path.to_local(&self.root))
+    }
+
+    fn rename(&self, from: &RelPath, to: &RelPath) -> io::Result<()> {
+        let (source, target) = (from.to_local(&self.root), to.to_local(&self.root));
+        // `fs::rename` replaces a file on Unix: check first (a race with another program is
+        // possible, as in any file manager). On a case-insensitive disk `README.md` is already
+        // there when renaming `readme.md`: the same file, which may change case.
+        let same = |a: &Path, b: &Path| {
+            a.canonicalize()
+                .ok()
+                .is_some_and(|a| b.canonicalize().ok() == Some(a))
+        };
+        if std::fs::symlink_metadata(&target).is_ok() && !same(&source, &target) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("{to} already exists"),
+            ));
+        }
+        std::fs::rename(source, target)
     }
 }
 

@@ -4,7 +4,7 @@ assertion_line: 728
 expression: screen(&mut app)
 ---
 " File Edit View Go Run Help │  1 code   2 web   3 otp   4   files   git   db   mail   term   agent  "
-" files ───────────── ⟳  .* ┐ editor ────────────────────────────────────────────────────────────────"
+" files ────── +  +/  ⟳  .* ┐ editor ────────────────────────────────────────────────────────────────"
 " ▾ 🗁 project               │  hello.rs ×                                                            "
 " │ ▸ 🗀 src                 │  1 fn main() {                                                         "
 " │   ⚑ .gitignore          │  2     println!("hi");                                                 "

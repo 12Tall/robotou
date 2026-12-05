@@ -142,7 +142,14 @@ impl App {
                 with_key(tr(&title).to_string(), &command)
             }
             Hit::Divider(_) => tr("Drag to resize; double click resets").to_string(),
-            Hit::MainMenu | Hit::Menu(_) | Hit::Pane(_) => return None,
+            Hit::Pane(id) => {
+                let inner = self.pane_inner(*id)?;
+                if !contains(inner, x, y) {
+                    return None;
+                }
+                return self.panes.get(id)?.tooltip(x - inner.x, y - inner.y);
+            }
+            Hit::MainMenu | Hit::Menu(_) => return None,
         };
         Some(vec![line])
     }
