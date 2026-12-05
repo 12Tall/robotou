@@ -118,6 +118,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         Mode::Workspaces(state) => render_workspace_picker(frame, area, state),
         _ => {}
     }
+    crate::tooltip::render(frame, area, app);
 }
 
 /// Where a pane's parts go: a header row with its title and a rule, which also separates it from

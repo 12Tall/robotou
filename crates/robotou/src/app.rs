@@ -238,6 +238,12 @@ pub struct App {
     pub drag: Option<Drag>,
     /// A tab being dragged (a top-row tab or a stack's tab), and the tab it last changed
     /// places with: the pointer has to leave that one before they swap again.
+    /// The pointer and the tooltip shown there.
+    pub hover: Option<crate::tooltip::Hover>,
+    /// `[ui] tooltips`.
+    pub tooltips: bool,
+    /// Something changed that the event loop would not redraw for (a tooltip went).
+    pub redraw: bool,
     pub moving: Option<(robotou_core::hitmap::Hit, Option<robotou_core::hitmap::Hit>)>,
     /// The pane that received the last left press, which keeps getting its drags.
     pub press_target: Option<PaneId>,
@@ -343,6 +349,9 @@ impl App {
             palette_targets: (Rect::default(), Vec::new()),
             drag: None,
             moving: None,
+            hover: None,
+            tooltips: true,
+            redraw: false,
             press_target: None,
             last_click: None,
             lsp: LspManager::new(LspConfig::none(), PathBuf::from(".")),
@@ -688,6 +697,7 @@ impl App {
     /// needs a redraw.
     pub fn tick(&mut self) -> bool {
         let mut dirty = self.poll_git_badge();
+        dirty |= self.hover_tick(Instant::now());
         let mut requests = Vec::new();
         for pane in self.panes.values_mut() {
             let mut ctx = Ctx::new();
@@ -742,6 +752,7 @@ impl App {
         if key.kind == KeyEventKind::Release {
             return;
         }
+        self.hide_tooltip();
         self.changed = true;
         if !self.is_quit_key(&key) {
             self.quit_armed = false;

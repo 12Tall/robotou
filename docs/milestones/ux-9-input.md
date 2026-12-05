@@ -314,3 +314,12 @@ useful.
   they fit; a click focuses the pane and runs the command, a dimmed one does nothing. Toolbars for
   files, git, terminal, SQL console and db panel, web, debug and agent. Tooltips (the tips), hover
   timing and a context menu for every pane follow.
+- UX-9.4a (second part): tooltips. The app keeps the pointer from mouse-move events
+  (`tooltip::Hover`); after 600 ms at rest a box near it describes the toolbar button (its tip,
+  key, and "not available now" when dimmed), tab, stack tab, panel word, divider, hint or status
+  item. A move, a key or a button takes it away; `[ui] tooltips = false` (settings form, palette)
+  turns them off. The right-click menu opens in every pane: a pane without entries offers its
+  toolbar's actions (dimmed when they do not apply), and every menu ends with `all actions…`.
+  Hover in code (the language server's hover after 800 ms in the editor) comes with the editor's
+  part of UX-9.4b.
+

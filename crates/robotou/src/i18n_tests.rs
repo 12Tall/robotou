@@ -12,7 +12,7 @@ use serde_json::Value;
 use crate::app::App;
 use crate::modes::{HostPickerState, Mode};
 
-const KINDS: [PaneKind; 14] = [
+const KINDS: [PaneKind; 16] = [
     PaneKind::Editor,
     PaneKind::Files,
     PaneKind::Git,
@@ -27,6 +27,8 @@ const KINDS: [PaneKind; 14] = [
     PaneKind::Sessions,
     PaneKind::Otp,
     PaneKind::Mail,
+    PaneKind::SqlPanel,
+    PaneKind::MailPanel,
 ];
 
 /// Whether `text` is a word to translate rather than a key, a name or a symbol.
@@ -61,6 +63,9 @@ fn chrome() -> BTreeSet<String> {
         }
         for item in pane.menu().into_iter().chain(pane.context_menu()) {
             add(&item.label);
+        }
+        for tool in pane.toolbar() {
+            add(&tool.tip);
         }
         add(&pane.esc_hint());
     }

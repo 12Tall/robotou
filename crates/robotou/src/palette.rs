@@ -855,6 +855,11 @@ pub const SETTINGS: &[(&str, &str, &str)] = &[
         "Key hints row: smart (learns), always or off",
     ),
     (
+        "ui",
+        "tooltips",
+        "Tooltips when the pointer rests on a button, tab or status item",
+    ),
+    (
         "keys",
         "preset",
         "Key preset: jetbrains (default) or vscode",
