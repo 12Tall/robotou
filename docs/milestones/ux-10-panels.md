@@ -89,3 +89,13 @@ columns.
   (`Workspace::fold_tab_into`), drafts and connections kept. A local `.db` from the files tree
   opens its own console; on a host it still goes through `sql connect`, which fetches it. Closing
   a console with a draft asks once. The agent's `sql_query` uses any console.
+- UX-10.3: the mail tab is gone (default tabs: code, web, otp, settings). The mail panel
+  (`DockKind::Mail`, `PaneKind::MailPanel`; Alt+7, View → Mail panel, `mail`, `tab mail`) shares
+  the lower half of the left column with the db panel. `MailPane` has a part: the panel, a
+  folder, a message, a draft, or the whole pane (the add-account tab, which then shows the new
+  account's inbox). Each pane opens the vault with the key the keyring shares and starts threads
+  only for the accounts it shows. Saves re-read the vault from disk and change it by address
+  (`persist`), and the panel follows other panes' saves, so two panes never write over each
+  other's accounts. Folder and message tabs are deduplicated and kept with the session; a
+  session that had the mail tab shows the panel in the code tab. `tab sql` shows the db panel.
+  Deviation: a draft is not kept with the session (a restored draft tab opens empty).

@@ -225,7 +225,8 @@ mod tests {
         assert!(!ws.tabs[0].docks.agent);
         assert_eq!(ws.tabs[0].layout, file.tabs[0].layout);
         assert_eq!(panes, file.panes);
-        assert!(ws.next_pane > 6);
+        // Above the four default tabs' panes and the split.
+        assert!(ws.next_pane > 5);
     }
 
     #[test]

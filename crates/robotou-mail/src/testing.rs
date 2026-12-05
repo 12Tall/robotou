@@ -9,14 +9,31 @@ use crate::net::{Security, Server};
 /// A scripted IMAP server on loopback: each command line it is sent is passed to `answer`, which gives
 /// the untagged lines; then the tagged OK (or the NO/BAD `answer` put first, as `!NO ...`).
 pub fn fake_imap(
-    answer: impl Fn(&str) -> Vec<String> + Send + 'static,
+    answer: impl Fn(&str) -> Vec<String> + Send + Sync + 'static,
 ) -> (Server, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let log = Arc::new(Mutex::new(Vec::new()));
-    let seen = log.clone();
+    let answer = Arc::new(answer);
+    let log_all = log.clone();
+    // Every connection is served the same way (each mail pane has its own).
     std::thread::spawn(move || {
-        let (s, _) = listener.accept().unwrap();
+        for s in listener.incoming() {
+            let Ok(s) = s else { return };
+            let seen = log_all.clone();
+            let answer = answer.clone();
+            std::thread::spawn(move || serve_imap(s, &*answer, &seen));
+        }
+    });
+    (Server::new("127.0.0.1", port, Security::Plain), log)
+}
+
+fn serve_imap(
+    s: std::net::TcpStream,
+    answer: &(impl Fn(&str) -> Vec<String> + ?Sized),
+    seen: &Mutex<Vec<String>>,
+) {
+    {
         let mut w = s.try_clone().unwrap();
         let mut r = BufReader::new(s);
         w.write_all(b"* OK fake IMAP ready\r\n").unwrap();
@@ -60,8 +77,7 @@ pub fn fake_imap(
                 return;
             }
         }
-    });
-    (Server::new("127.0.0.1", port, Security::Plain), log)
+    }
 }
 
 /// A scripted SMTP server on loopback offering `auth` (e.g. `PLAIN LOGIN`); logs what it is sent.

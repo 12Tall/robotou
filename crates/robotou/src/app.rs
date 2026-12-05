@@ -43,8 +43,10 @@ pub enum DockKind {
     Files,
     /// Git panel, left column, under files.
     Git,
-    /// The db panel: databases and tables, left column, at the bottom.
+    /// The db panel: databases and tables, left column, under git.
     Db,
+    /// The mail panel: accounts and folders, left column, at the bottom.
+    Mail,
     /// Terminal, bottom of the centre column.
     Terminal,
     /// Agent, right column.
@@ -53,10 +55,11 @@ pub enum DockKind {
 
 impl DockKind {
     /// All docks in the order the tab bar lists them.
-    pub const ALL: [DockKind; 5] = [
+    pub const ALL: [DockKind; 6] = [
         DockKind::Files,
         DockKind::Git,
         DockKind::Db,
+        DockKind::Mail,
         DockKind::Terminal,
         DockKind::Agent,
     ];
@@ -67,6 +70,7 @@ impl DockKind {
             DockKind::Files => "files",
             DockKind::Git => "git",
             DockKind::Db => "db",
+            DockKind::Mail => "mail",
             DockKind::Terminal => "term",
             DockKind::Agent => "agent",
         }
@@ -78,6 +82,7 @@ impl DockKind {
             DockKind::Files => PaneKind::Files,
             DockKind::Git => PaneKind::Git,
             DockKind::Db => PaneKind::SqlPanel,
+            DockKind::Mail => PaneKind::MailPanel,
             DockKind::Terminal => PaneKind::Terminal,
             DockKind::Agent => PaneKind::Agent,
         }
@@ -89,6 +94,7 @@ impl DockKind {
             DockKind::Files => tab.docks.files,
             DockKind::Git => tab.docks.git,
             DockKind::Db => tab.docks.db,
+            DockKind::Mail => tab.docks.mail,
             DockKind::Terminal => tab.docks.terminal,
             DockKind::Agent => tab.docks.agent,
         }
@@ -99,6 +105,7 @@ impl DockKind {
             DockKind::Files => tab.docks.files = on,
             DockKind::Git => tab.docks.git = on,
             DockKind::Db => tab.docks.db = on,
+            DockKind::Mail => tab.docks.mail = on,
             DockKind::Terminal => tab.docks.terminal = on,
             DockKind::Agent => tab.docks.agent = on,
         }
@@ -123,6 +130,8 @@ pub struct DockPanes {
     pub git: PaneId,
     /// The db panel.
     pub db: PaneId,
+    /// The mail panel.
+    pub mail: PaneId,
     /// Terminal pane.
     pub terminal: PaneId,
     /// Agent pane.
@@ -136,6 +145,7 @@ impl DockPanes {
             DockKind::Files => self.files,
             DockKind::Git => self.git,
             DockKind::Db => self.db,
+            DockKind::Mail => self.mail,
             DockKind::Terminal => self.terminal,
             DockKind::Agent => self.agent,
         }
@@ -278,6 +288,8 @@ pub struct Geometry {
     pub git: Option<Rect>,
     /// The db panel, when shown.
     pub db: Option<Rect>,
+    /// The mail panel, when shown.
+    pub mail: Option<Rect>,
 }
 
 impl App {
@@ -371,6 +383,7 @@ impl App {
                     files: false,
                     git: false,
                     db: false,
+                    mail: false,
                     terminal: false,
                     agent: false,
                 };
@@ -379,6 +392,7 @@ impl App {
                     files: false,
                     git: false,
                     db: false,
+                    mail: false,
                     terminal: false,
                     agent: false,
                 };
@@ -386,8 +400,6 @@ impl App {
                     PaneKind::Settings
                 } else if tab.name == "otp" {
                     PaneKind::Otp
-                } else if tab.name == "mail" {
-                    PaneKind::Mail
                 } else {
                     PaneKind::Placeholder(tab.name.clone())
                 };
@@ -401,6 +413,7 @@ impl App {
             files: new_dock(&mut ws, &mut panes, DockKind::Files, files_state),
             git: new_dock(&mut ws, &mut panes, DockKind::Git, &root_state),
             db: new_dock(&mut ws, &mut panes, DockKind::Db, &Value::Null),
+            mail: new_dock(&mut ws, &mut panes, DockKind::Mail, &Value::Null),
             terminal: new_dock(&mut ws, &mut panes, DockKind::Terminal, &root_state),
             agent: new_dock(&mut ws, &mut panes, DockKind::Agent, &Value::Null),
         };
@@ -504,7 +517,7 @@ impl App {
         let body = ui::regions(screen, self.hint_row()).body;
         let tab = self.ws.active_tab();
         let sizes = self.ws.docks;
-        let left_w = if tab.docks.files || tab.docks.git || tab.docks.db {
+        let left_w = if tab.docks.files || tab.docks.git || tab.docks.db || tab.docks.mail {
             sizes.left_width
         } else {
             0
@@ -528,15 +541,26 @@ impl App {
         } else {
             (middle, None)
         };
-        // The db panel takes the lower half under files and git, or the whole column.
+        // The db and mail panels take the lower half under files and git (or the whole
+        // column), shared between them.
         let upper_shown = tab.docks.files || tab.docks.git;
-        let (upper, db) = match (upper_shown, tab.docks.db) {
+        let lower_shown = tab.docks.db || tab.docks.mail;
+        let (upper, lower) = match (upper_shown, lower_shown) {
             (true, true) => {
-                let (upper, db) = split_rect(left, SplitDir::Down, 0.5);
-                (upper, Some(db))
+                let (upper, lower) = split_rect(left, SplitDir::Down, 0.5);
+                (upper, Some(lower))
             }
             (false, true) => (left, Some(left)),
             _ => (left, None),
+        };
+        let (db, mail) = match (lower, tab.docks.db, tab.docks.mail) {
+            (Some(lower), true, true) => {
+                let (db, mail) = split_rect(lower, SplitDir::Down, 0.5);
+                (Some(db), Some(mail))
+            }
+            (Some(lower), true, false) => (Some(lower), None),
+            (Some(lower), false, true) => (None, Some(lower)),
+            _ => (None, None),
         };
         let (files, git) = match (tab.docks.files, tab.docks.git) {
             (true, true) => {
@@ -556,6 +580,7 @@ impl App {
             files,
             git,
             db,
+            mail,
         }
     }
 
@@ -575,6 +600,9 @@ impl App {
         }
         if let Some(rect) = geo.db {
             out.push((self.docks.db, rect));
+        }
+        if let Some(rect) = geo.mail {
+            out.push((self.docks.mail, rect));
         }
         out.extend(tab.layout.rects(geo.center));
         if let Some(rect) = geo.bottom {
@@ -596,7 +624,9 @@ impl App {
         let geo = self.geometry(screen);
         let body = geo.body;
         let mut out = Vec::new();
-        if geo.left.width >= 2 && (tab.docks.files || tab.docks.git || tab.docks.db) {
+        if geo.left.width >= 2
+            && (tab.docks.files || tab.docks.git || tab.docks.db || tab.docks.mail)
+        {
             // The left column's right border.
             let boundary = Rect {
                 x: geo.left.right() - 1,
@@ -761,7 +791,7 @@ impl App {
                 PaneKind::Terminal => "term.paste",
                 PaneKind::Agent => "agent.paste",
                 PaneKind::Otp => "otp.paste",
-                PaneKind::Mail => "mail.paste",
+                PaneKind::Mail | PaneKind::MailPanel => "mail.paste",
                 _ => return,
             };
             pane.run_command(command, &[text.to_string()], &mut ctx);
@@ -1202,6 +1232,64 @@ impl App {
         Ok(())
     }
 
+    /// The mail panel's tabs in the code tab's main area: `mail.open_folder <account> <folder>`,
+    /// `mail.open_message <account> <folder> <uid>`, `mail.compose <account> [<folder> <uid>
+    /// reply|reply_all|forward]` and `mail.add_account`. The same folder or message again goes
+    /// to its tab.
+    fn open_mail_tab(&mut self, id: &str, args: &[String]) -> anyhow::Result<()> {
+        use serde_json::json;
+        let uid = |text: &str| {
+            text.parse::<u32>()
+                .with_context(|| t!("not a message number: {text}", text))
+        };
+        let state = match (id, args) {
+            ("mail.open_folder", [account, folder]) => {
+                json!({"part": "folder", "account": account, "folder": folder})
+            }
+            ("mail.open_message", [account, folder, n]) => {
+                json!({"part": "message", "account": account, "folder": folder, "uid": uid(n)?})
+            }
+            ("mail.compose", [account]) => {
+                json!({"part": "compose", "account": account, "answer": null})
+            }
+            ("mail.compose", [account, folder, n, then]) => json!({
+                "part": "compose",
+                "account": account,
+                "answer": [folder, uid(n)?, then],
+            }),
+            ("mail.add_account", []) => json!({"part": "add"}),
+            _ => bail!(t!(
+                "usage: mail open_folder <account> <folder>, mail open_message <account> <folder> <uid>, mail compose <account>"
+            )),
+        };
+        if matches!(id, "mail.open_folder" | "mail.open_message") {
+            let found = self.ws.tabs.iter().enumerate().find_map(|(index, tab)| {
+                tab.layout
+                    .pane_ids()
+                    .into_iter()
+                    .find(|p| {
+                        self.panes.get(p).is_some_and(|pane| {
+                            pane.kind() == PaneKind::Mail && pane.save_state() == state
+                        })
+                    })
+                    .map(|p| (index, p))
+            });
+            if let Some((index, pane)) = found {
+                if index != self.ws.active {
+                    self.ws.active = index;
+                    self.after_tab_change();
+                }
+                self.focus_pane(pane);
+                return Ok(());
+            }
+        }
+        if self.ws.select_tab_named("code") {
+            self.after_tab_change();
+        }
+        self.open_in_stack(make_pane(&PaneKind::Mail, &state));
+        Ok(())
+    }
+
     /// The browser pane of the web tab, created (and configured from `[browser]`) when the tab
     /// does not have one yet.
     pub(crate) fn browser_pane_id(&mut self) -> PaneId {
@@ -1383,10 +1471,17 @@ impl App {
             "tab.prev" => self.switch_tab(|ws| ws.prev_tab()),
             "tab.goto" => {
                 let name = args.first().context(t!("usage: tab <name>"))?;
-                if !self.ws.select_tab_named(name) {
-                    bail!(t!("no tab named {name}", name));
+                if self.ws.select_tab_named(name) {
+                    self.after_tab_change();
+                } else {
+                    // The SQL and mail tabs became panels: `tab sql` and `tab mail` show them.
+                    let panel = match name.to_ascii_lowercase().as_str() {
+                        "sql" | "db" => DockKind::Db,
+                        "mail" => DockKind::Mail,
+                        _ => bail!(t!("no tab named {name}", name)),
+                    };
+                    self.show_dock(panel);
                 }
-                self.after_tab_change();
             }
             "pane.focus" => {
                 let text = args.first().context(t!("usage: pane.focus <number>"))?;
@@ -1412,6 +1507,7 @@ impl App {
             "panel.toggle_files" => self.toggle_dock(DockKind::Files),
             "panel.toggle_git" => self.toggle_dock(DockKind::Git),
             "panel.toggle_db" => self.toggle_dock(DockKind::Db),
+            "panel.toggle_mail" => self.toggle_dock(DockKind::Mail),
             "panel.toggle_terminal" => self.toggle_dock(DockKind::Terminal),
             // The terminal panel's last session was closed.
             "panel.hide_terminal" => {
@@ -1451,6 +1547,9 @@ impl App {
             id if id.starts_with("browser.") => self.run_browser_command(id, args)?,
             "sql.connect" | "sql.create" if self.remote_sql_open(id, &args) => {}
             "sql.open_console" => self.open_sql_console(&args)?,
+            "mail.open_folder" | "mail.open_message" | "mail.compose" | "mail.add_account" => {
+                self.open_mail_tab(id, &args)?
+            }
             id if id.starts_with("sql.") => self.run_sql_command(id, args)?,
             id if id.starts_with("settings.") => self.run_settings_command(id, args)?,
             "goto.file" => self.open_palette(""),
@@ -1531,7 +1630,7 @@ impl App {
                 let ids: Vec<PaneId> = self
                     .panes
                     .iter()
-                    .filter(|(_, p)| p.kind() == PaneKind::Mail)
+                    .filter(|(_, p)| matches!(p.kind(), PaneKind::Mail | PaneKind::MailPanel))
                     .map(|(id, _)| *id)
                     .collect();
                 for id in ids {
@@ -1551,12 +1650,7 @@ impl App {
                     "the remembered passphrase is forgotten; [vault] remember = false keeps robotou from remembering it again"
                 ));
             }
-            "mail.open" => {
-                if !self.ws.select_tab_named("mail") {
-                    bail!(t!("there is no mail tab"));
-                }
-                self.after_tab_change();
-            }
+            "mail.open" => self.show_dock(DockKind::Mail),
             "app.settings" => {
                 if !self.ws.select_tab_named("settings") {
                     bail!(t!("there is no settings tab"));
@@ -1790,12 +1884,14 @@ impl App {
             Focus::Dock(kind) => {
                 let sizes = &mut self.ws.docks;
                 match (kind, dir) {
-                    (DockKind::Files | DockKind::Git | DockKind::Db, Direction::Right) => {
-                        sizes.left_width = grow(sizes.left_width, DOCK_STEP, 10, 120)
-                    }
-                    (DockKind::Files | DockKind::Git | DockKind::Db, Direction::Left) => {
-                        sizes.left_width = grow(sizes.left_width, -DOCK_STEP, 10, 120)
-                    }
+                    (
+                        DockKind::Files | DockKind::Git | DockKind::Db | DockKind::Mail,
+                        Direction::Right,
+                    ) => sizes.left_width = grow(sizes.left_width, DOCK_STEP, 10, 120),
+                    (
+                        DockKind::Files | DockKind::Git | DockKind::Db | DockKind::Mail,
+                        Direction::Left,
+                    ) => sizes.left_width = grow(sizes.left_width, -DOCK_STEP, 10, 120),
                     (DockKind::Agent, Direction::Left) => {
                         sizes.right_width = grow(sizes.right_width, DOCK_STEP, 10, 120)
                     }
@@ -1836,6 +1932,13 @@ impl App {
     }
 
     /// JetBrains rule: hidden → show and focus; shown but not focused → focus; focused → hide.
+    /// Shows the dock `kind` on the active tab and focuses it.
+    pub(crate) fn show_dock(&mut self, kind: DockKind) {
+        kind.set_visible(self.ws.active_tab_mut(), true);
+        self.focus = Focus::Dock(kind);
+        self.refresh_git_on_focus();
+    }
+
     pub(crate) fn toggle_dock(&mut self, kind: DockKind) {
         let visible = kind.visible(self.ws.active_tab());
         if !visible {
@@ -1935,6 +2038,20 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("panel.toggle_files", "Toggle files panel").slash("files"),
         CommandSpec::new("panel.toggle_git", "Toggle git panel").slash("git"),
         CommandSpec::new("panel.toggle_db", "Toggle db panel: databases and tables").slash("db"),
+        CommandSpec::new(
+            "panel.toggle_mail",
+            "Toggle mail panel: accounts and folders",
+        ),
+        CommandSpec::new(
+            "mail.open_folder",
+            "Mail: open a folder in a tab: <account> <folder>",
+        ),
+        CommandSpec::new(
+            "mail.open_message",
+            "Mail: open a message in a tab: <account> <folder> <uid>",
+        ),
+        CommandSpec::new("mail.compose", "Mail: write a new message: <account>"),
+        CommandSpec::new("mail.add_account", "Mail: add an account"),
         CommandSpec::new(
             "sql.open_console",
             "SQL: open a console on a database: <path> [table]",
@@ -2111,7 +2228,7 @@ fn build_registry() -> CommandRegistry {
         .slash("sessions"),
         CommandSpec::new("otp.open", "2FA codes: the OTP tab (Ente-compatible vault)").slash("otp"),
         CommandSpec::new("otp.lock", "2FA codes: lock the vault"),
-        CommandSpec::new("mail.open", "Mail: the mail tab (IMAP/SMTP accounts)").slash("mail"),
+        CommandSpec::new("mail.open", "Mail: the mail panel (IMAP/SMTP accounts)").slash("mail"),
         CommandSpec::new("mail.lock", "Mail: lock the account vault"),
         CommandSpec::new(
             "vault.forget",

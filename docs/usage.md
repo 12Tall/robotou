@@ -194,7 +194,8 @@ time, in the background, up to 256 MB; the status bar says when it is done.
 
 ### Lists and the mouse
 
-In the list panes (Problems, Usages, Debug, Sessions, and the lists of the 2FA and Mail tabs) a
+In the list panes (Problems, Usages, Debug, Sessions, the 2FA tab's list and the mail panel and
+folder tabs) a
 click selects an item, a double click does what Enter does, and the wheel moves the selection.
 
 ### Right-click menu
@@ -868,12 +869,12 @@ SHA512, 6 to 10 digits, any period), counter-based HOTP and Steam Guard codes.
 
 They are kept in one encrypted file, `<data dir>/otp/codes.json`, readable only by you. The
 first visit asks for a passphrase (at least 8 characters, typed twice); it cannot be recovered.
-The same passphrase opens the mail tab's vault: unlocking either tab unlocks both. Unlocking
+The same passphrase opens the mail vault: unlocking either unlocks both. Unlocking
 takes about a second: the key is derived with Argon2id (256 MiB).
 
 **Remembered passphrase.** Once typed, the passphrase is remembered in the system's credential
 store (Windows Credential Manager; on Linux the Secret Service: GNOME Keyring, KWallet), and
-the 2FA and mail tabs open by themselves when you show them, in this run and the next ones.
+the 2FA tab and the mail panel open by themselves when you show them, in this run and the next ones.
 They lock again after 10 minutes without a key press there (and open again by themselves when
 shown). `L` or `otp lock` / `mail lock` locks on purpose: then the passphrase is asked until
 robotou restarts. `vault forget` removes it from the store; `[vault] remember = false` in
@@ -905,20 +906,35 @@ secret unencrypted.
 
 ## Mail
 
-The `mail` tab (or `mail` in the palette) reads and sends mail over IMAP and SMTP. Like the
-`otp` tab, it belongs to you, not to a workspace: it is the same in a local and a remote
-workspace, and it connects from the machine robotou runs on.
+The **mail panel** reads and sends mail over IMAP and SMTP: `mail` in the top row, Alt+7 in the
+JetBrains keys, View → Mail panel, or `mail` / `tab mail` in the palette. It shows your accounts
+and their folders in the left column, under files, git and db. Enter on a folder opens its
+messages as a tab of the code tab's main area (`me@example.com: INBOX`), next to the open
+files; Enter on a message there opens it in a tab of its own, and `c`, `r`, `R` and `f` write in
+a new tab. Opening the same folder or message again goes to its tab. The tabs are kept with the
+session. Like the `otp` tab, mail belongs to you, not to a workspace: it is the same in a local
+and a remote workspace, and it connects from the machine robotou runs on.
+
+| In the panel | Action |
+| --- | --- |
+| ↑↓, Enter | Choose; open the folder (Enter on an account folds it) |
+| →, ← | Unfold, fold (← on a folder goes to its account) |
+| `c` | Write a new message from this account |
+| `A`, `X` | Add an account (in a tab), remove this one (after `y`) |
+| `g` | Refresh the folders |
+| `L` | Lock |
 
 Accounts and their passwords or tokens are kept in one encrypted file,
 `<data dir>/mail/accounts.json`, readable only by you, in the same format as the 2FA vault and
 opened with the same passphrase (see [Remembered passphrase](#2fa-codes-otp-tab): it opens by
 itself once remembered). The first visit, when neither vault exists yet, asks for it (at least
-8 characters, typed twice); it cannot be recovered. The tab locks again after 10 minutes
-without a key press here (not while you are writing), or with `L`.
+8 characters, typed twice); it cannot be recovered. The panel and the tabs unlock together, and
+lock again after 10 minutes without a key press in them (not while you are writing), or with
+`L`.
 
 ### Adding an account
 
-`A` opens the account form. Type the address: for Gmail, Outlook.com/Hotmail, iCloud, Yahoo,
+`A` (or `+ add account` in the panel) opens the account form in a tab. Type the address: for Gmail, Outlook.com/Hotmail, iCloud, Yahoo,
 Fastmail, QQ, 163/126/yeah.net and Aliyun the servers are filled in, and the form says what to
 sign in with; for other domains it guesses `imap.<domain>` (TLS, 993) and `smtp.<domain>`
 (TLS, 465), which you can change. Tab and Shift+Tab move between fields, ←→ change a choice,
@@ -951,6 +967,8 @@ certificate. An unencrypted connection is only allowed to this machine (a local 
 
 ### Reading and writing
 
+In a folder tab:
+
 | Key | Action |
 | --- | --- |
 | ↑↓, PgUp/PgDn | Choose |
@@ -963,14 +981,12 @@ certificate. An unencrypted connection is only allowed to this machine (a local 
 | `s` | Star |
 | `g` | Refresh |
 | `M` | Show 50 more |
-| `F` | Folders |
-| Tab, Shift+Tab | Next or previous account |
-| `A`, `X` | Add an account, remove this one (after `y`) |
-| `L` | Lock |
+| `F` | Show another folder in this tab |
 
 A message is shown as text; mail with only HTML is shown as its text. Its attachments are listed
 with numbers: `1` to `9` save one (the path is asked, `~/Downloads` by default; existing files
-are not overwritten). While reading, `r`, `R`, `f` and `d` work as in the list and Esc goes back.
+are not overwritten). While reading, `r`, `R`, `f` and `d` work as in the list; a reply written
+from a message tab returns to the message when sent or discarded.
 
 While writing, Tab moves between To, Cc, Bcc, Subject and the message; addresses are separated
 with commas. `Ctrl+S` (or `Ctrl+Enter`) sends, Esc asks before discarding. A sent message is

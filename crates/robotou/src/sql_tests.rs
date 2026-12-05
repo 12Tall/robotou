@@ -407,5 +407,14 @@ fn the_db_panel_opens_a_table_as_a_console_tab_in_the_code_tab() {
     app.execute("sql.tables", Vec::new()).unwrap();
     assert_eq!(app.focused_id(), console);
     assert_eq!(app.ws.active_tab().name, "code");
+    // Restored with the session, it is still a console: the tree stays in the panel.
+    let mut back = App::from_session(app.capture(), "test", Keymap::defaults());
+    let restored = back.panes.get_mut(&console).unwrap();
+    assert_eq!(restored.title(), "shop.db: people");
+    let area = ratatui::layout::Rect::new(0, 0, 80, 20);
+    let mut buf = ratatui::buffer::Buffer::empty(area);
+    restored.render(area, &mut buf, true);
+    let shown: String = buf.content().iter().map(|c| c.symbol()).collect();
+    assert!(!shown.contains("new connection"), "{shown}");
     let _ = std::fs::remove_dir_all(&dir);
 }

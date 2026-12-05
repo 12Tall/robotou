@@ -3,7 +3,7 @@ source: crates/robotou/src/tests.rs
 assertion_line: 368
 expression: screen(&mut app)
 ---
-" File Edit View Go Run Help │  1 code   2 web   3 otp   4   5      files   git   db   term   agent  "
+" File Edit View Go Run Help │  1 code   2 web   3 otp   4   files   git   db   mail   term   agent  "
 " files ───┌ Actions ─────────────────────────────────────────────────────────────────────┐──────────"
 " ▾ 🗁 proje│› >                                                                           │          "
 " │ ▸ 🗀 src│ Next tab                                                            Alt+PgDn │          "
