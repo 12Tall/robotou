@@ -171,6 +171,7 @@
 "cannot replace {exe}" = "无法替换 {exe}"
 "cannot run git {command}" = "无法运行 git {command}"
 "cannot run powershell" = "无法运行 powershell"
+"cannot read the zip archive" = "无法读取 zip 压缩包"
 "cannot run tar to unpack the download" = "无法运行 tar 解压下载内容"
 "cannot run {program}: {e}" = "无法运行 {program}：{e}"
 "cannot split here" = "此处无法拆分"
