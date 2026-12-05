@@ -191,6 +191,10 @@ pub struct App {
     pub last_save: Instant,
     /// The editor pane that had focus most recently; `open` and commands go there.
     pub last_editor: Option<PaneId>,
+    /// The SQL console that had focus last: where `sql …` commands go from elsewhere.
+    pub last_sql: Option<PaneId>,
+    /// A console whose draft is not empty, after a first close: the next close discards it.
+    close_armed: Option<PaneId>,
     /// The first Ctrl+Q with unsaved files was shown; a second one quits.
     pub quit_armed: bool,
     /// The project files the palette searches, listed the first time they are needed and
@@ -306,6 +310,8 @@ impl App {
             switch_to: None,
             last_save: Instant::now(),
             last_editor: None,
+            last_sql: None,
+            close_armed: None,
             quit_armed: false,
             detached: false,
             palette_files: None,
@@ -376,9 +382,7 @@ impl App {
                     terminal: false,
                     agent: false,
                 };
-                let kind = if tab.name == "sql" {
-                    PaneKind::Sql
-                } else if tab.name == "settings" {
+                let kind = if tab.name == "settings" {
                     PaneKind::Settings
                 } else if tab.name == "otp" {
                     PaneKind::Otp
@@ -732,12 +736,10 @@ impl App {
             return;
         }
         let id = self.focused_id();
-        if self
-            .panes
-            .get(&id)
-            .is_some_and(|p| p.kind() == PaneKind::Editor)
-        {
-            self.last_editor = Some(id);
+        match self.panes.get(&id).map(|p| p.kind()) {
+            Some(PaneKind::Editor) => self.last_editor = Some(id),
+            Some(PaneKind::Sql) => self.last_sql = Some(id),
+            _ => {}
         }
     }
 
@@ -939,7 +941,14 @@ impl App {
         };
         if is_sqlite(&path) {
             let arg = path.to_string_lossy().into_owned();
-            if let Err(err) = self.execute("sql.connect", vec![arg]) {
+            // On a host the database is fetched first, which `sql connect` does; here it
+            // opens in a console of its own.
+            let command = if self.remote.workspace.is_some() {
+                "sql.connect"
+            } else {
+                "sql.open_console"
+            };
+            if let Err(err) = self.execute(command, vec![arg]) {
                 self.notify(format!("{err:#}"));
             }
             return;
@@ -1109,7 +1118,8 @@ impl App {
         Ok(())
     }
 
-    /// SQL commands always target a SQL pane in the SQL workspace, even from another tab.
+    /// SQL commands go to the focused console or db panel; from elsewhere to the console used
+    /// last (else the first one, else a new one in the code tab), which gets focus.
     pub(crate) fn run_sql_command(&mut self, id: &str, args: Vec<String>) -> anyhow::Result<()> {
         // A console of the main area, or the db panel, that has focus takes its commands.
         let focused = self.focused_id();
@@ -1119,31 +1129,38 @@ impl App {
         }) {
             return self.run_on_sql_pane(focused, id, args);
         }
-        if !self.ws.select_tab_named("sql") {
-            bail!(t!("there is no SQL tab"));
-        }
-        self.after_tab_change();
-        let ids = self.ws.active_tab().layout.pane_ids();
-        let pane_id = ids.iter().copied().find(|id| {
-            self.panes
-                .get(id)
-                .is_some_and(|p| p.kind() == PaneKind::Sql)
-        });
-        let pane_id = if let Some(id) = pane_id {
-            id
-        } else {
-            // Do not replace a user's editor or discard its draft when recreating the SQL pane.
-            let target = self.ws.active_tab().focus;
-            let new_id = self.ws.alloc_pane_id();
-            self.ws
-                .active_tab_mut()
-                .layout
-                .split(target, SplitDir::Right, new_id);
-            self.panes
-                .insert(new_id, make_pane(&PaneKind::Sql, &Value::Null));
-            let remote = self.remote.workspace.is_some();
-            self.tell_sql_panes(remote);
-            new_id
+        let is_console =
+            |app: &App, id: &PaneId| app.panes.get(id).is_some_and(|p| p.kind() == PaneKind::Sql);
+        let tab_of = |app: &App, id: PaneId| app.ws.tabs.iter().position(|t| t.layout.contains(id));
+        let known = self
+            .last_sql
+            .filter(|id| is_console(self, id) && tab_of(self, *id).is_some())
+            .or_else(|| {
+                self.ws
+                    .tabs
+                    .iter()
+                    .flat_map(|t| t.layout.pane_ids())
+                    .find(|id| is_console(self, id))
+            });
+        let pane_id = match known {
+            Some(id) => {
+                if let Some(index) = tab_of(self, id) {
+                    if index != self.ws.active {
+                        self.ws.active = index;
+                        self.after_tab_change();
+                    }
+                }
+                id
+            }
+            None => {
+                if self.ws.select_tab_named("code") {
+                    self.after_tab_change();
+                }
+                let id = self.open_in_stack(make_pane(&PaneKind::Sql, &Value::Null));
+                let remote = self.remote.workspace.is_some();
+                self.tell_sql_panes(remote);
+                id
+            }
         };
         self.focus_pane(pane_id);
         self.run_on_sql_pane(pane_id, id, args)
@@ -1723,8 +1740,22 @@ impl App {
                 self.normalize_focus();
             }
             Focus::Center => {
+                let id = self.ws.active_tab().focus;
+                // A console with a draft asks once: the draft goes with it.
+                let has_draft = self.panes.get(&id).is_some_and(|p| {
+                    p.kind() == PaneKind::Sql
+                        && p.save_state()["draft"]
+                            .as_str()
+                            .is_some_and(|d| !d.trim().is_empty())
+                });
+                if has_draft && self.close_armed != Some(id) {
+                    self.close_armed = Some(id);
+                    bail!(t!(
+                        "the console's draft is not saved: close it again to discard it"
+                    ));
+                }
+                self.close_armed = None;
                 let tab = self.ws.active_tab_mut();
-                let id = tab.focus;
                 let ids = tab.layout.pane_ids();
                 if ids.len() <= 1 {
                     bail!(t!("cannot close the last pane"));
@@ -2140,7 +2171,7 @@ fn build_registry() -> CommandRegistry {
     r
 }
 
-/// Whether `path` is a SQLite database, opened in the SQL tab rather than the editor: by its
+/// Whether `path` is a SQLite database, opened in a SQL console rather than the editor: by its
 /// first bytes when it is here, else (a remote file not fetched yet) by its extension.
 fn is_sqlite(path: &std::path::Path) -> bool {
     use std::io::Read;

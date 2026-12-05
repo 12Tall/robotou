@@ -291,6 +291,13 @@ impl SqlPane {
                     self.report(result, ctx);
                 }
             }
+            // In the db panel the rows open in a console, as with Enter.
+            KeyCode::Char('v') if self.panel => {
+                if let Some(node) = node {
+                    let result = self.activate(&node, ctx);
+                    self.report(result, ctx);
+                }
+            }
             KeyCode::Char('v') => {
                 if let Some(Node::Table(c, t)) = node {
                     let name = self.conns[c].schema.tables[t].name.clone();

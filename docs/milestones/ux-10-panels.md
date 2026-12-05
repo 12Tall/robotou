@@ -83,3 +83,9 @@ columns.
   panel before the SQL tab. Still to do (10.2b): the SQL tab goes, a `.db` from the files tree
   opens in a console, sessions with a SQL tab move over, a dirty console asks before closing.
 
+- UX-10.2b: the SQL tab is gone (default tabs: code, web, otp, mail, settings). `sql …` commands
+  go to the focused console or panel, else to the console used last (its tab is activated), else
+  to a new console in the code tab. A session's SQL tab folds into the code tab's stack
+  (`Workspace::fold_tab_into`), drafts and connections kept. A local `.db` from the files tree
+  opens its own console; on a host it still goes through `sql connect`, which fetches it. Closing
+  a console with a draft asks once. The agent's `sql_query` uses any console.

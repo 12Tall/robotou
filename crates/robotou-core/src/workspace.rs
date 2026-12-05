@@ -36,7 +36,7 @@ impl Default for DockVisibility {
 }
 
 /// The default tabs, in order.
-pub const DEFAULT_TABS: [&str; 6] = ["code", "sql", "web", "otp", "mail", "settings"];
+pub const DEFAULT_TABS: [&str; 5] = ["code", "web", "otp", "mail", "settings"];
 
 /// Tabs older sessions may hold that robotou no longer has: dropped when a session loads.
 pub const RETIRED_TABS: [&str; 1] = ["office"];
@@ -182,6 +182,41 @@ impl Workspace {
             ws.tabs.push(Tab::new(name, pane));
         }
         ws
+    }
+
+    /// Moves every pane of the tab `from` into the focused stack of the tab `into`, after its
+    /// tabs, and removes `from` (an older session's SQL tab becomes console tabs of the code
+    /// tab). `into` keeps showing what it showed. Returns false when either tab is missing.
+    pub fn fold_tab_into(&mut self, from: &str, into: &str) -> bool {
+        let Some(at) = self
+            .tabs
+            .iter()
+            .position(|t| t.name.eq_ignore_ascii_case(from))
+        else {
+            return false;
+        };
+        if !self.tabs.iter().any(|t| t.name.eq_ignore_ascii_case(into)) || self.tabs.len() < 2 {
+            return false;
+        }
+        let moved = self.tabs.remove(at).layout.pane_ids();
+        if self.active > at || self.active >= self.tabs.len() {
+            self.active = self.active.saturating_sub(1);
+        }
+        let Some(target) = self
+            .tabs
+            .iter_mut()
+            .find(|t| t.name.eq_ignore_ascii_case(into))
+        else {
+            return false;
+        };
+        let shown = target.focus;
+        let mut last = shown;
+        for id in moved {
+            target.layout.stack_onto(last, id);
+            last = id;
+        }
+        target.layout.show(shown);
+        true
     }
 
     /// Drops the tabs of [`RETIRED_TABS`] an older session holds, keeping the active tab when it
@@ -338,10 +373,10 @@ mod tests {
     fn default_tabs_have_spec_names() {
         let ws = Workspace::default_tabs();
         let names: Vec<&str> = ws.tabs.iter().map(|t| t.name.as_str()).collect();
-        assert_eq!(names, ["code", "sql", "web", "otp", "mail", "settings"]);
+        assert_eq!(names, ["code", "web", "otp", "mail", "settings"]);
         assert!(ws.tabs.iter().all(|t| !t.hidden));
         assert_eq!(ws.active, 0);
-        assert_eq!(ws.pane_ids().len(), 6);
+        assert_eq!(ws.pane_ids().len(), 5);
     }
 
     #[test]
@@ -349,15 +384,15 @@ mod tests {
         let mut ws = Workspace::default_tabs();
         ws.tabs.insert(2, Tab::new("office", PaneId(90)));
         ws.tabs.push(Tab::new("Office", PaneId(91)));
-        ws.active = 4; // otp, after the first office
+        ws.active = 3; // otp, after the first office
         ws.drop_retired_tabs();
         let names: Vec<&str> = ws.tabs.iter().map(|t| t.name.as_str()).collect();
-        assert_eq!(names, ["code", "sql", "web", "otp", "mail", "settings"]);
+        assert_eq!(names, ["code", "web", "otp", "mail", "settings"]);
         assert_eq!(ws.active_tab().name, "otp", "the active tab stays");
 
         let mut on_office = Workspace::default_tabs();
         on_office.tabs.push(Tab::new("office", PaneId(90)));
-        on_office.active = 6;
+        on_office.active = 5;
         on_office.drop_retired_tabs();
         assert_eq!(on_office.active_tab().name, "code");
 
@@ -374,8 +409,7 @@ mod tests {
         ws.tabs.push(hidden);
         assert_eq!(ws.active_tab().name, "code");
         assert!(ws.next_tab());
-        assert_eq!(ws.active_tab().name, "sql");
-        assert!(ws.next_tab());
+        assert_eq!(ws.active_tab().name, "web");
         assert!(ws.next_tab());
         assert!(ws.next_tab());
         assert!(ws.next_tab());
@@ -395,10 +429,10 @@ mod tests {
         hidden.hidden = true;
         ws.tabs.push(hidden);
         assert_eq!(ws.tab_number(0), Some(1));
+        assert_eq!(ws.tab_number(4), Some(5));
+        assert_eq!(ws.tab_number(5), None);
+        ws.tabs[5].hidden = false;
         assert_eq!(ws.tab_number(5), Some(6));
-        assert_eq!(ws.tab_number(6), None);
-        ws.tabs[6].hidden = false;
-        assert_eq!(ws.tab_number(6), Some(7));
     }
 
     #[test]
@@ -406,16 +440,38 @@ mod tests {
         let mut ws = Workspace::default_tabs();
         assert_eq!(ws.ensure_default_tab("otp"), None, "already there");
         ws.tabs.retain(|t| t.name != "otp" && t.name != "mail");
-        ws.active = 3; // settings
+        ws.active = 2; // settings
         let id = ws.ensure_default_tab("otp").unwrap();
         let mail = ws.ensure_default_tab("mail").unwrap();
         let names: Vec<&str> = ws.tabs.iter().map(|t| t.name.as_str()).collect();
-        assert_eq!(names, ["code", "sql", "web", "otp", "mail", "settings"]);
+        assert_eq!(names, ["code", "web", "otp", "mail", "settings"]);
         assert_eq!(ws.active_tab().name, "settings", "the active tab stays");
-        assert_eq!(ws.tabs[3].layout.pane_ids(), [id]);
-        assert_eq!(ws.tabs[4].layout.pane_ids(), [mail]);
-        assert!(!ws.tabs[3].docks.files && !ws.tabs[4].docks.files);
+        assert_eq!(ws.tabs[2].layout.pane_ids(), [id]);
+        assert_eq!(ws.tabs[3].layout.pane_ids(), [mail]);
+        assert!(!ws.tabs[2].docks.files && !ws.tabs[3].docks.files);
         assert_eq!(ws.ensure_default_tab("nope"), None);
+    }
+
+    #[test]
+    fn an_older_sessions_sql_tab_becomes_console_tabs_of_the_code_tab() {
+        let mut ws = Workspace::default_tabs();
+        let code = ws.tabs[0].focus;
+        let mut sql = Tab::new("sql", PaneId(90));
+        sql.layout
+            .split(PaneId(90), crate::layout::SplitDir::Right, PaneId(91));
+        ws.tabs.insert(1, sql);
+        ws.active = 2; // web
+        assert!(ws.fold_tab_into("sql", "code"));
+        let names: Vec<&str> = ws.tabs.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["code", "web", "otp", "mail", "settings"]);
+        assert_eq!(ws.active_tab().name, "web", "the active tab stays");
+        // The code tab still shows its editor; the SQL panes are its next tabs, in order.
+        assert_eq!(
+            ws.tabs[0].layout.stack_of(code),
+            [code, PaneId(90), PaneId(91)]
+        );
+        assert_eq!(ws.tabs[0].focus, code);
+        assert!(!ws.fold_tab_into("sql", "code"), "no SQL tab left");
     }
 
     #[test]

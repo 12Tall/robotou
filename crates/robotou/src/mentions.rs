@@ -85,7 +85,7 @@ pub fn expand(text: &str, sources: &dyn Sources) -> Result<Attachments, String> 
             }
             "@sql" => {
                 let sql = sources.sql().ok_or_else(|| {
-                    t!("no database to attach: open one in the sql tab with sql connect")
+                    t!("no database to attach: open one from the db panel or with sql connect")
                 })?;
                 let label = format!("@sql {} · {} rows", sql.database, sql.rows);
                 (label, sql_body(&sql))

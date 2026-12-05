@@ -2130,6 +2130,16 @@ impl Pane for SqlPane {
         commands()
     }
     fn hints(&self) -> Vec<(String, String)> {
+        if self.panel {
+            return [
+                ("Enter", "open in a console"),
+                ("→/←", "expand/collapse"),
+                ("↑↓", "choose"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect();
+        }
         [
             ("Ctrl+Enter", "run"),
             ("Ctrl+Shift+Enter", "run all"),
