@@ -100,6 +100,17 @@ pub fn start(session_name: &str, fresh: bool) -> App {
         }
         Err(err) => Some(err),
     };
+    let hints_notice = match ui_hints(&config_text) {
+        Ok(mode) => {
+            if let Some(dir) = robotou_core::config::data_dir() {
+                app.hint_learning = crate::hintbar::Learning::load(mode, dir.join("hints.json"));
+            } else {
+                app.hint_learning.mode = mode;
+            }
+            None
+        }
+        Err(err) => Some(err),
+    };
     let terminal_notice = match terminal_keep_running(&config_text) {
         Ok(keep) => {
             if keep.unwrap_or(true) && robotou_term::kept::available() {
@@ -126,6 +137,7 @@ pub fn start(session_name: &str, fresh: bool) -> App {
         .or(remote_notice)
         .or(language_notice)
         .or(files_notice)
+        .or(hints_notice)
         .or(terminal_notice)
         .or(update_notice)
     {
@@ -147,6 +159,17 @@ pub fn terminal_keep_running(text: &str) -> Result<Option<bool>, String> {
         None => Ok(None),
         Some(toml::Value::Boolean(on)) => Ok(Some(*on)),
         Some(_) => Err(t!("[terminal] keep_running must be true or false")),
+    }
+}
+
+/// `[ui] hints` of a `config.toml` text: smart (the default), always or off.
+pub fn ui_hints(text: &str) -> Result<crate::hintbar::HintsMode, String> {
+    let value: toml::Table = toml::from_str(text).map_err(|e| e.to_string())?;
+    match value.get("ui").and_then(|ui| ui.get("hints")) {
+        None => Ok(crate::hintbar::HintsMode::Smart),
+        Some(toml::Value::String(name)) => crate::hintbar::HintsMode::parse(name)
+            .ok_or_else(|| t!("[ui] hints must be smart, always or off")),
+        Some(_) => Err(t!("[ui] hints must be smart, always or off")),
     }
 }
 

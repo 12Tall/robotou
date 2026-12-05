@@ -850,6 +850,11 @@ pub const SETTINGS: &[(&str, &str, &str)] = &[
         "Language of robotou's text: auto, en, zh-CN, ja",
     ),
     (
+        "ui",
+        "hints",
+        "Key hints row: smart (learns), always or off",
+    ),
+    (
         "keys",
         "preset",
         "Key preset: jetbrains (default) or vscode",

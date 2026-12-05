@@ -248,7 +248,7 @@ impl App {
         self.pane_rects(self.screen)
             .into_iter()
             .find(|(p, _)| *p == id)
-            .map(|(_, rect)| ui::chrome(rect, ui::regions(self.screen).body).inner)
+            .map(|(_, rect)| ui::chrome(rect, ui::regions(self.screen, self.hint_row()).body).inner)
     }
 
     /// The area a divider divides on the current screen.
@@ -330,7 +330,11 @@ impl App {
             return false;
         };
         match action {
-            HintAction::Command(id) => self.run_command(id, Vec::new()),
+            HintAction::Command(command) => {
+                let mut words = command.split_whitespace().map(str::to_string);
+                let id = words.next().unwrap_or_default();
+                self.run_command(&id, words.collect());
+            }
             HintAction::Keys(keys) => {
                 for key in keys {
                     self.handle_key(key);

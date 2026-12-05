@@ -1,6 +1,14 @@
 //! The hint line at the bottom: which keys do what right now. Each hint is a key, drawn as a key,
 //! and a label; hints that do not fit are left out, the focused pane's first and the way to the
 //! command palette last, so it is always there. A click on a hint does what its key does.
+//!
+//! A pane's hints follow what is under its cursor, and a pane writes `>command` for a key to
+//! show the key that command is bound to. The row learns (`[ui] hints = "smart"`): pressing a
+//! hint's key counts in `<data>/hints.json`, and a hint used [`KNOWN`] times leaves its place to
+//! the next one; search and all actions after [`KNOWN_GLOBAL`].
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use ratatui::crossterm::event::{KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
@@ -16,8 +24,8 @@ use crate::app::App;
 /// What a click on a hint does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HintAction {
-    /// Runs an app command.
-    Command(&'static str),
+    /// Runs an app command, with its arguments after spaces.
+    Command(String),
     /// Presses these keys in turn.
     Keys(Vec<KeyEvent>),
     /// Nothing: the hint names a kind of key ("type", "↑↓") rather than one key.
@@ -30,6 +38,8 @@ pub struct Hint {
     pub key: String,
     pub label: String,
     pub action: HintAction,
+    /// What learning counts it as: its English label.
+    pub id: String,
 }
 
 impl Hint {
@@ -38,18 +48,22 @@ impl Hint {
     pub fn keys(key: impl Into<String>, label: impl Into<String>) -> Self {
         let key = key.into();
         let action = parse_keys(&key).map_or(HintAction::None, HintAction::Keys);
+        let label = label.into();
         Self {
             key,
-            label: label.into(),
+            id: label.clone(),
+            label,
             action,
         }
     }
 
-    fn command(key: impl Into<String>, label: impl Into<String>, id: &'static str) -> Self {
+    fn command(key: impl Into<String>, label: impl Into<String>, command: &str) -> Self {
+        let label = label.into();
         Self {
             key: key.into(),
-            label: label.into(),
-            action: HintAction::Command(id),
+            id: label.clone(),
+            label,
+            action: HintAction::Command(command.to_string()),
         }
     }
 
@@ -61,6 +75,110 @@ impl Hint {
 
 /// Space between two hints.
 const GAP: usize = 2;
+
+/// Uses of a pane's hint after which it leaves its place.
+pub const KNOWN: u32 = 5;
+/// Uses of search and all actions after which they leave theirs.
+pub const KNOWN_GLOBAL: u32 = 3;
+
+/// `[ui] hints`: what the hint row does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HintsMode {
+    /// Follows the context and learns.
+    #[default]
+    Smart,
+    /// Follows the context; known keys stay.
+    Always,
+    /// No hint row; the panes get its line.
+    Off,
+}
+
+impl HintsMode {
+    /// The mode `[ui] hints` names.
+    pub fn parse(name: &str) -> Option<HintsMode> {
+        match name {
+            "smart" => Some(HintsMode::Smart),
+            "always" => Some(HintsMode::Always),
+            "off" => Some(HintsMode::Off),
+            _ => None,
+        }
+    }
+}
+
+/// How often each hint's key was pressed, and where that is kept.
+#[derive(Debug, Default)]
+pub struct Learning {
+    pub mode: HintsMode,
+    /// Uses by the hint's English label, up to [`KNOWN`].
+    pub counts: BTreeMap<String, u32>,
+    /// `hints.json`; `None` keeps the counts in memory (tests).
+    pub path: Option<PathBuf>,
+}
+
+impl Learning {
+    /// The counts kept at `path` (none when it is missing or unreadable), in `mode`.
+    pub fn load(mode: HintsMode, path: PathBuf) -> Learning {
+        let counts = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default();
+        Learning {
+            mode,
+            counts,
+            path: Some(path),
+        }
+    }
+
+    /// Uses of the hint `id`.
+    pub fn count(&self, id: &str) -> u32 {
+        self.counts.get(id).copied().unwrap_or(0)
+    }
+
+    /// Counts a use of `id`; the file is written while the count still grows.
+    fn bump(&mut self, id: &str) {
+        let count = self.counts.entry(id.to_string()).or_insert(0);
+        if *count >= KNOWN {
+            return;
+        }
+        *count += 1;
+        if let Some(path) = &self.path {
+            if let Ok(text) = serde_json::to_string_pretty(&self.counts) {
+                if let Some(dir) = path.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                if let Err(err) = std::fs::write(path, text) {
+                    tracing::warn!("hints not saved to {}: {err}", path.display());
+                }
+            }
+        }
+    }
+}
+
+/// Counts `key` for the hint it presses, when one shown in the row does (smart mode only).
+/// Called before the key runs, in the normal mode.
+pub fn learn(app: &mut App, key: &KeyEvent) {
+    if app.hint_learning.mode != HintsMode::Smart || !app.mode.keys().is_empty() {
+        return;
+    }
+    let context = app.focused_kind().context().to_string();
+    let bound = app.keymap.lookup(key, Some(&context)).map(|b| {
+        std::iter::once(b.command.as_str())
+            .chain(b.args.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join(" ")
+    });
+    let (hints, _) = english(app);
+    let pressed = hints.iter().find(|hint| match &hint.action {
+        HintAction::Keys(keys) => {
+            keys.len() == 1 && keys[0].code == key.code && keys[0].modifiers == key.modifiers
+        }
+        HintAction::Command(command) => bound.as_deref() == Some(command.as_str()),
+        HintAction::None => false,
+    });
+    if let Some(id) = pressed.map(|hint| hint.id.clone()) {
+        app.hint_learning.bump(&id);
+    }
+}
 
 /// The keys in `text`, one chord per word: `Esc e` is Esc then `e`. `None` when a word is not a
 /// key, as in `type` or `Alt+←/→`.
@@ -121,10 +239,23 @@ pub fn english(app: &App) -> (Vec<Hint>, usize) {
         .map(|pane| {
             pane.hints()
                 .into_iter()
-                .map(|(key, label)| Hint::keys(key, label))
+                .filter_map(|(key, label)| match key.strip_prefix('>') {
+                    // The key the command is bound to, in the preset and keymap.toml.
+                    Some(command) => {
+                        let chord = app.chord_of(command);
+                        (!chord.is_empty()).then(|| Hint::command(chord, label, command))
+                    }
+                    None => Some(Hint::keys(key, label)),
+                })
                 .collect()
         })
         .unwrap_or_default();
+    let learning = &app.hint_learning;
+    let smart = learning.mode == HintsMode::Smart;
+    let known = |hint: &Hint, uses: u32| {
+        smart && hint.action != HintAction::None && learning.count(&hint.id) >= uses
+    };
+    hints.retain(|hint| !known(hint, KNOWN));
     let palette = app
         .keymap
         .chord_for("palette.open")
@@ -139,6 +270,7 @@ pub fn english(app: &App) -> (Vec<Hint>, usize) {
         // cancel); robotou's shortcuts still work.
         let mut global = vec![Hint {
             key: "Esc".into(),
+            id: label.clone(),
             label,
             action: HintAction::None,
         }];
@@ -165,6 +297,10 @@ pub fn english(app: &App) -> (Vec<Hint>, usize) {
             Hint::command(palette, "all actions", "palette.open"),
         ]
     };
+    let global: Vec<Hint> = global
+        .into_iter()
+        .filter(|hint| !known(hint, KNOWN_GLOBAL))
+        .collect();
     let keep = global.len();
     hints.extend(global);
     (hints, keep)

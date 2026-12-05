@@ -84,8 +84,19 @@ a picker is open its name shows first, on yellow (`PALETTE`, `MENU`, `PICK HOST`
 
 The row above it is the **input row**: the keys of what is open, each key in bold cyan before what
 it does. Click a hint to do what its key does. When the row is too narrow, the focused pane's later
-hints are left out; `search` and `all actions` always stay. A message too long for the status
+hints are left out; `search` and `all actions` stay. A message too long for the status
 bar, or of several lines, shows in full above the input row for as long as it lasts.
+
+The hints follow what is under the cursor. In the editor: with a selection, copy, cut and
+comment; on a problem, quick fix (Alt+Enter, or the key your preset binds) and its message; on a
+name in a code file, definition and usages; while the file is unsaved, save; then the usual keys.
+In the files tree: on a file, open, download and upload; on a folder, expand and upload here.
+
+The row learns. Each press of a key the row shows counts (in `hints.json` in robotou's data
+folder); a hint used five times leaves its place to the next, so the row shows keys you have not
+used yet, and `search` and `all actions` leave after three. `[ui] hints` in `config.toml` (or the
+settings form) picks `"smart"` (the default, learning), `"always"` (every hint stays) or `"off"`
+(no hint row; the panes get its line). Deleting `hints.json` starts the learning over.
 
 | Open | Keys shown |
 | --- | --- |
@@ -340,6 +351,7 @@ robotou's own text can be shown in English, Simplified Chinese (简体中文) or
 ```toml
 [ui]
 language = "auto"   # auto (default): the system's; or "en", "zh-CN", "ja"
+hints = "smart"     # the key hints row: smart (default, learns), always or off
 ```
 
 `auto` takes the language from `LC_ALL`, `LC_MESSAGES` or `LANG` (the first that is set), else

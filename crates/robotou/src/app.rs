@@ -200,6 +200,8 @@ pub struct App {
     pub git_badge: crate::statusbar::GitPoll,
     /// The column each menu word of the top row starts at, for opening its menu there.
     pub menu_words: Vec<u16>,
+    /// What the hint row learned, and `[ui] hints`.
+    pub hint_learning: crate::hintbar::Learning,
     /// Where each status-row item was drawn, for clicks.
     pub status_targets: Vec<(Rect, crate::statusbar::StatusItem)>,
     /// Rectangles of the last render, for mouse hit testing.
@@ -302,6 +304,7 @@ impl App {
             git_badge: crate::statusbar::GitPoll::default(),
             status_targets: Vec::new(),
             menu_words: Vec::new(),
+            hint_learning: crate::hintbar::Learning::default(),
             hitmap: HitMap::new(),
             hint_targets: Vec::new(),
             palette_targets: (Rect::default(), Vec::new()),
@@ -479,7 +482,7 @@ impl App {
 
     /// Where the parts of the body are drawn for a screen of size `screen`.
     pub fn geometry(&self, screen: Rect) -> Geometry {
-        let body = ui::regions(screen).body;
+        let body = ui::regions(screen, self.hint_row()).body;
         let tab = self.ws.active_tab();
         let sizes = self.ws.docks;
         let left_w = if tab.docks.files || tab.docks.git {
@@ -730,7 +733,13 @@ impl App {
         self.process_requests(ctx.take_requests());
     }
 
+    /// Whether the hint row is shown (`[ui] hints` is not "off").
+    pub fn hint_row(&self) -> bool {
+        self.hint_learning.mode != crate::hintbar::HintsMode::Off
+    }
+
     pub fn handle_normal_key(&mut self, key: KeyEvent) {
+        crate::hintbar::learn(self, &key);
         let context = self.focused_kind().context().to_string();
         let hit = self
             .keymap

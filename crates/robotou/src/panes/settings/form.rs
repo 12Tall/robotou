@@ -666,12 +666,15 @@ fn fixed() -> Vec<(&'static str, Vec<Fixed>)> {
     vec![
         (
             "Appearance and language",
-            vec![(
-                "ui",
-                "language",
-                choice(&["auto", "en", "zh-CN", "ja"]),
-                "auto",
-            )],
+            vec![
+                (
+                    "ui",
+                    "language",
+                    choice(&["auto", "en", "zh-CN", "ja"]),
+                    "auto",
+                ),
+                ("ui", "hints", choice(&["smart", "always", "off"]), "smart"),
+            ],
         ),
         (
             "Keys",
@@ -721,6 +724,7 @@ fn fixed() -> Vec<(&'static str, Vec<Fixed>)> {
 pub fn help_of(section: &str, key: &str) -> &'static str {
     match (section, key) {
         ("ui", "language") => "Language of robotou's text: auto, en, zh-CN, ja",
+        ("ui", "hints") => "Key hints row: smart (learns), always or off",
         ("keys", "preset") => "Key preset: jetbrains (default) or vscode",
         ("agent", "provider") => "The agent's provider: claude, ollama, …",
         ("agent", "effort") => "How hard the agent thinks: low to max",
