@@ -601,8 +601,11 @@ fn discard_restores_tracked_files_deletes_new_ones_and_keeps_the_index() {
     let git = GitRepo::discover(repo.path()).expect("a repository");
     git.discard(&[PathBuf::from("kept.txt")], &[PathBuf::from("new.txt")])
         .expect("discard");
+    // Restored as committed; git on Windows may write it with CRLF (`core.autocrlf`).
     assert_eq!(
-        std::fs::read_to_string(repo.path().join("kept.txt")).unwrap(),
+        std::fs::read_to_string(repo.path().join("kept.txt"))
+            .unwrap()
+            .replace("\r\n", "\n"),
         "one\n"
     );
     assert!(!repo.path().join("new.txt").exists());
