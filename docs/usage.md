@@ -18,6 +18,10 @@ Alt+F12 for the terminal. Panes are separated by a line; the focused pane's titl
 | Find / replace | Ctrl+F / Ctrl+R |
 | Save file | Ctrl+S |
 | Toggle terminal | Alt+F12 |
+| Files / git / agent panel: show and focus; again hides it | Alt+1 / Alt+9 / Alt+0 |
+| Problems / Debug | Alt+6 / Alt+5 |
+| Hide every panel (editor only); again brings them back | Ctrl+Shift+F12 (`panels`) |
+| Recent files (in the editor) | Ctrl+E |
 | Open a folder, a host, a recent workspace or a session | Alt+O (`workspaces`), or the `≡` menu |
 | Open a folder | `workspace open <folder>` (folders are offered as you type) |
 | What you changed: this file (unsaved edits, then since the last commit), or everything | Alt+D (`changes`); again on the diff for every file |

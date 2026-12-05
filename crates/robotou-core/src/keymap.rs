@@ -195,9 +195,13 @@ impl Keymap {
         for key in ["alt+pagedown", "ctrl+pagedown"] {
             add(&mut km, key, "tab.next");
         }
-        for n in 1..=9 {
-            add(&mut km, &format!("alt+{n}"), &format!("pane.focus {n}"));
-        }
+        // JetBrains' tool windows: again hides the one that is focused.
+        add(&mut km, "alt+1", "panel.toggle_files");
+        add(&mut km, "alt+9", "panel.toggle_git");
+        add(&mut km, "alt+6", "problems.open");
+        add(&mut km, "alt+5", "debug.open");
+        add(&mut km, "alt+0", "panel.toggle_agent");
+        add(&mut km, "ctrl+shift+f12", "panel.hide_all");
         add(&mut km, "alt+left", "subtab.prev");
         add(&mut km, "alt+right", "subtab.next");
         add(&mut km, "alt+t", "subtab.new");
@@ -270,6 +274,8 @@ impl Keymap {
             ("ctrl+tab", "editor.next_tab"),
             ("ctrl+enter", "editor.open_url"),
             ("ctrl+shift+tab", "editor.prev_tab"),
+            // Recent files; only in the editor, as the shell uses Ctrl+E.
+            ("ctrl+e", "goto.file"),
         ] {
             km.push_parsed(key, cmd, Some("editor"))
                 .expect("built-in key table must parse");
@@ -492,10 +498,20 @@ mod tests {
     fn lookup_last_definition_wins_and_carries_args() {
         let km = Keymap::defaults();
         let b = km
-            .lookup(&ev(KeyCode::Char('3'), KeyModifiers::ALT), Some("editor"))
+            .lookup(
+                &ev(KeyCode::Char('N'), KeyModifiers::ALT | KeyModifiers::SHIFT),
+                Some("editor"),
+            )
             .unwrap();
-        assert_eq!(b.command.as_str(), "pane.focus");
-        assert_eq!(b.args, vec!["3".to_string()]);
+        assert_eq!(b.command.as_str(), "palette.open");
+        assert_eq!(b.args, vec!["@".to_string()]);
+        // Ctrl+E is recent files in the editor only: the shell keeps it.
+        let ctrl_e = ev(KeyCode::Char('e'), KeyModifiers::CONTROL);
+        assert_eq!(
+            km.lookup(&ctrl_e, Some("editor")).unwrap().command.as_str(),
+            "goto.file"
+        );
+        assert!(km.lookup(&ctrl_e, Some("terminal")).is_none());
         assert_eq!(
             km.lookup(&ev(KeyCode::F(2), KeyModifiers::NONE), None)
                 .unwrap()

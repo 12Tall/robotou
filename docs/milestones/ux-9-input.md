@@ -207,3 +207,7 @@ useful.
 - UX-9.2b: `@` lists the symbols of the file in the editor (nested ones with their containers),
   Ctrl+Alt+Shift+N or Alt+Shift+N; settings rows for the documented `config.toml` keys open the
   Settings tab at the key.
+- UX-9.3 (first part): the JetBrains tool-window keys. Alt+1 files, Alt+9 git, Alt+0 agent (show
+  and focus, again hides), Alt+6 Problems, Alt+5 Debug, Ctrl+Shift+F12 hides every panel and
+  brings the same ones back, Ctrl+E recent files in the editor (the shell keeps Ctrl+E). Alt+2…4,
+  7, 8 are free; `pane.focus <n>` stays as a command. The VS Code preset and the hint row follow.

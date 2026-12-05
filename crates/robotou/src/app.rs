@@ -192,6 +192,8 @@ pub struct App {
     /// The file `@` in the palette asked its language server about, and its symbols once they
     /// came; dropped when the palette closes.
     pub palette_symbols: Option<(PathBuf, Option<Vec<robotou_core::SymbolC>>)>,
+    /// The panels `panel.hide_all` hid, to bring back.
+    pub hidden_docks: Vec<DockKind>,
     /// Rectangles of the last render, for mouse hit testing.
     pub hitmap: HitMap,
     /// The clickable hints of the hint line, as last drawn.
@@ -287,6 +289,7 @@ impl App {
             palette_files: None,
             palette_remote_dirs: None,
             palette_symbols: None,
+            hidden_docks: Vec::new(),
             hitmap: HitMap::new(),
             hint_targets: Vec::new(),
             palette_targets: (Rect::default(), Vec::new()),
@@ -1245,6 +1248,7 @@ impl App {
                 }
             }
             "panel.toggle_agent" => self.toggle_dock(DockKind::Agent),
+            "panel.hide_all" => self.hide_all_docks(),
             "subtab.prev" => self.send_subtab(PaneEvent::SubTab(-1)),
             "subtab.next" => self.send_subtab(PaneEvent::SubTab(1)),
             "subtab.new" => self.send_subtab(PaneEvent::NewSubTab),
@@ -1597,6 +1601,26 @@ impl App {
         Ok(())
     }
 
+    /// Hides every panel, leaving the editor area; again brings back those it hid.
+    fn hide_all_docks(&mut self) {
+        let shown: Vec<DockKind> = DockKind::ALL
+            .into_iter()
+            .filter(|kind| kind.visible(self.ws.active_tab()))
+            .collect();
+        if shown.is_empty() {
+            for kind in std::mem::take(&mut self.hidden_docks) {
+                kind.set_visible(self.ws.active_tab_mut(), true);
+            }
+        } else {
+            for kind in &shown {
+                kind.set_visible(self.ws.active_tab_mut(), false);
+            }
+            self.hidden_docks = shown;
+            self.focus = Focus::Center;
+            self.normalize_focus();
+        }
+    }
+
     /// JetBrains rule: hidden → show and focus; shown but not focused → focus; focused → hide.
     pub(crate) fn toggle_dock(&mut self, kind: DockKind) {
         let visible = kind.visible(self.ws.active_tab());
@@ -1698,6 +1722,8 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("panel.toggle_git", "Toggle git panel").slash("git"),
         CommandSpec::new("panel.toggle_terminal", "Toggle terminal panel").slash("term"),
         CommandSpec::new("panel.toggle_agent", "Toggle agent panel").slash("agent"),
+        CommandSpec::new("panel.hide_all", "Hide all panels (again brings them back)")
+            .slash("panels"),
         CommandSpec::new("agent.ask", "Ask the agent")
             .slash("ask")
             .args("<text>"),

@@ -548,11 +548,38 @@ fn alt_f12_focuses_then_hides_then_shows_terminal() {
 }
 
 #[test]
-fn alt_2_focuses_git() {
+fn alt_digits_are_jetbrains_tool_windows_and_ctrl_shift_f12_hides_them_all() {
     let mut app = App::new_default();
-    app.ws.active_tab_mut().docks.git = true;
-    press(&mut app, KeyCode::Char('2'), KeyModifiers::ALT);
+    // Alt+9 shows and focuses git; again (focused) hides it.
+    press(&mut app, KeyCode::Char('9'), KeyModifiers::ALT);
     assert_eq!(app.focus, Focus::Dock(DockKind::Git));
+    assert!(app.ws.active_tab().docks.git);
+    press(&mut app, KeyCode::Char('9'), KeyModifiers::ALT);
+    assert_eq!(app.focus, Focus::Center);
+    assert!(!app.ws.active_tab().docks.git);
+    // Alt+0 is the agent; Alt+2 is no longer bound.
+    press(&mut app, KeyCode::Char('0'), KeyModifiers::ALT);
+    assert_eq!(app.focus, Focus::Dock(DockKind::Agent));
+    press(&mut app, KeyCode::Char('2'), KeyModifiers::ALT);
+    assert_eq!(app.focus, Focus::Dock(DockKind::Agent));
+    // Ctrl+Shift+F12 hides every panel, and brings back the same ones.
+    let shown: Vec<DockKind> = DockKind::ALL
+        .into_iter()
+        .filter(|k| k.visible(app.ws.active_tab()))
+        .collect();
+    assert!(shown.contains(&DockKind::Agent), "{shown:?}");
+    let hide_all = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
+    press(&mut app, KeyCode::F(12), hide_all);
+    assert!(DockKind::ALL
+        .iter()
+        .all(|k| !k.visible(app.ws.active_tab())));
+    assert_eq!(app.focus, Focus::Center);
+    press(&mut app, KeyCode::F(12), hide_all);
+    let back: Vec<DockKind> = DockKind::ALL
+        .into_iter()
+        .filter(|k| k.visible(app.ws.active_tab()))
+        .collect();
+    assert_eq!(back, shown);
 }
 
 #[test]
