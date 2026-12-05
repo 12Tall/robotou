@@ -1,5 +1,5 @@
 //! robotou server: a per-user daemon that keeps terminal sessions running while robotou is
-//! closed or its connection to a host is down, on Linux, macOS and Windows. robotou shows a
+//! closed or its connection to a host is down, on Linux and Windows. robotou shows a
 //! session by running `robotou server attach <name>` where it ran `tmux attach` before. See
 //! `docs/milestones/m7.6-server.md`.
 

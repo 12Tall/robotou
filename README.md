@@ -45,7 +45,7 @@ cargo test --workspace --all-features
 
 CI also treats compiler warnings as errors and runs the test suite on both Linux and Windows.
 
-Acceptance tests are ignored by default. CI runs them on Linux, Windows and macOS; locally they
+Acceptance tests are ignored by default. CI runs them on Linux and Windows; locally they
 need `rust-analyzer` (`rustup component add rust-analyzer`) and `pyright-langserver`
 (`npm install --global pyright`) on PATH:
 
@@ -80,7 +80,7 @@ ROBOTOU_TEST_SFTP_SERVER=/usr/lib/openssh/sftp-server \
 
 ## Install and update
 
-Linux (x86_64) and macOS (Apple silicon), into `~/.local/bin`, put on PATH by a line in your
+Linux (x86_64, arm64), into `~/.local/bin`, put on PATH by a line in your
 shell's startup file (`~/.zshrc`, `~/.bashrc`, fish's `conf.d`, else `~/.profile`):
 
 ```sh
@@ -110,8 +110,7 @@ with `--force`.
 
 ## Releases
 
-Each commit to `main` that passes CI is built for Linux (x86_64), Windows (x86_64) and macOS
-(Apple silicon), plus static Linux builds (`x86_64-unknown-linux-musl`,
+Each commit to `main` that passes CI is built for Linux (x86_64) and Windows (x86_64), plus static Linux builds (`x86_64-unknown-linux-musl`,
 `aarch64-unknown-linux-musl`) that run whatever the system's libc, and published as the rolling [`nightly`](https://github.com/12Tall/robotou/releases/tag/nightly)
 pre-release, replacing the previous build. Its download links stay the same, for example:
 

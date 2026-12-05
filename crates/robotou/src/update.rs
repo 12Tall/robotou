@@ -34,8 +34,6 @@ pub fn target() -> Option<&'static str> {
         Some("aarch64-unknown-linux-musl")
     } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
         Some("x86_64-pc-windows-msvc")
-    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        Some("aarch64-apple-darwin")
     } else {
         None
     }
@@ -328,7 +326,7 @@ fn unpack(release: &Release, bytes: &[u8], work: &Path) -> Result<()> {
 pub fn binary_for_host(release: &Release) -> Result<(Vec<u8>, String)> {
     let bytes = download(release)?;
     let binary = if release.asset.ends_with(".zip") {
-        // A Windows host's build: read here, since tar on Linux or macOS may not read a zip.
+        // A Windows host's build: read here, since tar on Linux may not read a zip.
         exe_in_zip(&bytes, "robotou.exe")?
     } else {
         let work = tempfile::Builder::new()
@@ -660,7 +658,7 @@ mod tests {
         assert_eq!(release.asset, "robotou-x86_64-unknown-linux-gnu.tar.gz");
         assert_eq!(release.sha256, "b".repeat(64));
         assert_eq!(release.short(), "7248187");
-        let err = parse_release(&answer(), "aarch64-apple-darwin").unwrap_err();
+        let err = parse_release(&answer(), "riscv64gc-unknown-linux-gnu").unwrap_err();
         assert!(err.to_string().contains("no build for"), "{err}");
     }
 

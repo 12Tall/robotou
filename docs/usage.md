@@ -163,7 +163,7 @@ selection and `p` paste.
 A terminal sub-tab closes when its shell ends (`exit`, Ctrl+D), or with Alt+W. Closing the last one
 hides the terminal panel; showing it again starts a fresh shell.
 
-**Detach and resume.** Each local shell runs in robotou's own server, on Linux, macOS and Windows
+**Detach and resume.** Each local shell runs in robotou's own server, on Linux and Windows
 alike, so it can outlive robotou. The server is `robotou server`: robotou starts it when it first
 needs it, it keeps the shells (and what runs in them) with their screens, and it exits by itself a
 minute after its last shell ends. `robotou server list`, `kill <name>`, `stop` and `status` work
@@ -201,7 +201,6 @@ Configuration is read at startup from the directory resolved by `directories::Pr
 
 - Linux: `$XDG_CONFIG_HOME/robotou`, or `~/.config/robotou`.
 - Windows: `%APPDATA%\robotou\config`.
-- macOS: `~/Library/Application Support/robotou`.
 
 Set `ROBOTOU_HOME` to a folder to keep everything elsewhere: configuration in `$ROBOTOU_HOME/config`,
 and sessions, logs and other data in `$ROBOTOU_HOME/data`. The tests use this to stay out of your
@@ -283,7 +282,7 @@ language = "auto"   # auto (default): the system's; or "en", "zh-CN", "ja"
 ```
 
 `auto` takes the language from `LC_ALL`, `LC_MESSAGES` or `LANG` (the first that is set), else
-from the system's own setting (Windows, macOS). Any other language falls back to English. The
+from the system's own setting (Windows). Any other language falls back to English. The
 setting is read at startup, so it takes effect after you restart robotou.
 
 The following are translated:
@@ -420,7 +419,7 @@ While a remote workspace is open:
   suggests it once when you connect to one): it says what it will upload and where
   (`~/.robotou/bin/robotou`, no root), and runs only when you give the command again within 30
   seconds. It takes the newest nightly for the host (a static build for Linux x86_64 or arm64,
-  macOS arm64, or Windows x86_64, see below), checks its
+  or Windows x86_64, see below), checks its
   SHA-256 here and on the host and that it runs there, then reconnects so `ssh status` shows it.
   `remote server remove` (also asked twice) stops that server, ending the terminals it keeps, and
   deletes what install put there;
@@ -553,7 +552,6 @@ The order is: the environment variable, when set, then `api_key_file`, then `api
 api_key_command = ["pass", "show", "robotou/anthropic"]
 # 1Password: ["op", "read", "op://Private/Anthropic/credential"]
 # GNOME keyring / KWallet (Secret Service): ["secret-tool", "lookup", "service", "anthropic"]
-# macOS Keychain: ["security", "find-generic-password", "-s", "anthropic", "-w"]
 ```
 
 Use `agent new [provider]`, `agent provider <name>` and `ask <text>`.

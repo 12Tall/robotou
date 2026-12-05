@@ -17,7 +17,7 @@ use crate::app::App;
 use crate::modes::Mode;
 
 /// How the host is asked which TCP ports it listens on: `ss`, else `netstat`, else `lsof`
-/// (macOS and the BSDs).
+/// (the BSDs).
 const LISTENING: &str = "ss -ltnpH 2>/dev/null || netstat -ltnp 2>/dev/null || \
                          lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null";
 

@@ -1,7 +1,7 @@
 //! Smoke test of the real binary in a pseudo terminal: start, open a file with go-to-file, edit
 //! it, save and quit. It checks what a user would see on screen, not internal state. Ignored by
 //! default because it depends on the platform's pseudo terminal; CI runs it
-//! on Linux, Windows and macOS with `cargo test -p robotou --test pty_smoke -- --ignored`.
+//! on Linux and Windows with `cargo test -p robotou --test pty_smoke -- --ignored`.
 //!
 //! `ROBOTOU_HOME` points the app's config, sessions and logs at a temporary folder.
 
