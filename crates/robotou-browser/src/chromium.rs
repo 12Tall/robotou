@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine as _;
+use robotou_core::t;
 use serde_json::{json, Value};
 use url::Url;
 
@@ -181,10 +182,9 @@ pub fn shared(configured: Option<&str>) -> Result<Arc<Browser>, String> {
     }
     if slot.is_none() {
         let started = match find(configured) {
-            None => Err(
+            None => Err(t!(
                 "no Chromium found: install Chrome, Chromium or Edge, or set [browser] chromium"
-                    .to_string(),
-            ),
+            )),
             Some(binary) => Browser::launch(&binary)
                 .map(Arc::new)
                 .map_err(|e| format!("{}: {e:#}", binary.display())),

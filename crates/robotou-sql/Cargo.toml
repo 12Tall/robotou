@@ -6,6 +6,7 @@ edition.workspace = true
 publish = false
 
 [dependencies]
+robotou-core = { path = "../robotou-core" }
 rusqlite.workspace = true
 anyhow.workspace = true
 serde.workspace = true

@@ -17,6 +17,7 @@ use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use robotou_core::t;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -304,9 +305,11 @@ impl Chat {
                 wait_ms,
                 reason,
             } => {
-                self.run.retry = Some(format!(
-                    "retrying (attempt {attempt}) in {}s: {reason}",
-                    wait_ms.div_ceil(1000)
+                self.run.retry = Some(t!(
+                    "retrying (attempt {attempt}) in {seconds}s: {reason}",
+                    attempt,
+                    seconds = wait_ms.div_ceil(1000),
+                    reason
                 ));
             }
             StreamEvent::Started { .. }
@@ -406,22 +409,22 @@ impl Chat {
         }
         if let Some((input, output, cache_read)) = self.run.usage.take() {
             self.view.push(ViewItem::Usage {
-                text: format!(
-                    "{} in · {} out · {} cached",
-                    fmt_tokens(input),
-                    fmt_tokens(output),
-                    fmt_tokens(cache_read)
+                text: t!(
+                    "{input} in · {output} out · {cached} cached",
+                    input = fmt_tokens(input),
+                    output = fmt_tokens(output),
+                    cached = fmt_tokens(cache_read)
                 ),
             });
         }
         if cancelled {
             self.view.push(ViewItem::Notice {
-                text: "(stopped)".to_string(),
+                text: t!("(stopped)"),
                 error: false,
             });
         } else if limit_reached {
             self.view.push(ViewItem::Notice {
-                text: format!("stopped: more than {max_rounds} tool rounds"),
+                text: t!("stopped: more than {max_rounds} tool rounds", max_rounds),
                 error: false,
             });
         } else if let Some(note) = stop_note(&turn.stop) {
@@ -662,12 +665,12 @@ impl Chat {
 fn stop_note(stop: &StopReason) -> Option<String> {
     match stop {
         StopReason::EndTurn | StopReason::ToolUse => None,
-        StopReason::MaxTokens => Some("reply cut off (max tokens)".to_string()),
+        StopReason::MaxTokens => Some(t!("reply cut off (max tokens)")),
         StopReason::Refusal {
             category,
             explanation,
         } => {
-            let mut note = "refused by the model".to_string();
+            let mut note = t!("refused by the model");
             if let Some(category) = category {
                 note.push_str(&format!(" ({category})"));
             }
@@ -677,7 +680,7 @@ fn stop_note(stop: &StopReason) -> Option<String> {
             Some(note)
         }
         StopReason::Other(s) if s == "cancelled" => None,
-        StopReason::Other(s) => Some(format!("stopped: {s}")),
+        StopReason::Other(s) => Some(t!("stopped: {s}", s)),
     }
 }
 

@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{bail, Context, Result};
+use robotou_core::t;
 
 use crate::export::{literal, quote_ident};
 use crate::{Cell, QueryResult};
@@ -48,7 +49,7 @@ pub fn key_query(table: &str) -> String {
 
 /// The key of the table [`key_query`] described, or why it cannot be edited.
 pub fn key_from(result: &QueryResult) -> Result<Key> {
-    let first = result.rows.first().context("no such table")?;
+    let first = result.rows.first().with_context(|| t!("no such table"))?;
     let text = |cell: &Cell| match cell {
         Cell::Text {
             text,
@@ -58,8 +59,11 @@ pub fn key_from(result: &QueryResult) -> Result<Key> {
     };
     match first.first().and_then(text).as_deref() {
         Some("table") => {}
-        Some(kind) => bail!("only tables can be edited; this is a {kind}"),
-        None => bail!("no such table"),
+        Some(kind) => bail!(
+            "{}",
+            t!("only tables can be edited; this is a {kind}", kind)
+        ),
+        None => bail!("{}", t!("no such table")),
     }
     let mut key = Vec::new();
     let mut names = Vec::new();
@@ -81,7 +85,10 @@ pub fn key_from(result: &QueryResult) -> Result<Key> {
         ));
     }
     if matches!(first.get(1), Some(Cell::Integer(1))) {
-        bail!("the table is WITHOUT ROWID and has no primary key");
+        bail!(
+            "{}",
+            t!("the table is WITHOUT ROWID and has no primary key")
+        );
     }
     ROWID_NAMES
         .iter()
@@ -156,7 +163,7 @@ impl Edits {
                 let index = columns
                     .iter()
                     .position(|c| c.eq_ignore_ascii_case(name))
-                    .with_context(|| format!("the result has no key column {name}"))?;
+                    .with_context(|| t!("the result has no key column {name}", name))?;
                 row.get(index).and_then(literal).context(
                     "the row's key is cut text or a blob, so the row cannot be found again",
                 )

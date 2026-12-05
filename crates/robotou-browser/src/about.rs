@@ -1,6 +1,8 @@
 //! The `about:` pages the browser generates itself. They are plain HTML run through the same
 //! layout as fetched pages, so their links and forms work like any other.
 
+use robotou_core::t;
+
 use crate::address::search_form;
 
 /// How many recent pages `about:home` lists.
@@ -12,12 +14,12 @@ pub fn page(name: &str, search_template: &str, history: &[(String, String)]) -> 
     match name.trim_end_matches('/').to_ascii_lowercase().as_str() {
         "home" | "" => Some(home(search_template, history)),
         "history" => Some(list_page(
-            "History",
-            "All pages visited, newest first.",
+            &t!("History"),
+            &t!("All pages visited, newest first."),
             history,
-            "No pages visited yet.",
+            &t!("No pages visited yet."),
         )),
-        "blank" => Some(document("Blank", "")),
+        "blank" => Some(document(&t!("Blank"), "")),
         _ => None,
     }
 }
@@ -27,14 +29,15 @@ fn home(search_template: &str, history: &[(String, String)]) -> String {
     let mut body = String::new();
     body.push_str("<h1>robotou</h1>\n");
     body.push_str(&format!(
-        "<form action=\"{}\" method=\"get\"><label>Search <input type=\"text\" name=\"{}\"></label> <input type=\"submit\" value=\"Search\"></form>\n",
+        "<form action=\"{}\" method=\"get\"><label>{search} <input type=\"text\" name=\"{}\"></label> <input type=\"submit\" value=\"{search}\"></form>\n",
         escape(&action),
-        escape(&field)
+        escape(&field),
+        search = escape(&t!("Search"))
     ));
     let recent = &history[..history.len().min(RECENT_ON_HOME)];
-    body.push_str("<h2>Recent</h2>\n");
-    body.push_str(&link_list(recent, "No pages visited yet."));
-    document("Home", &body)
+    body.push_str(&format!("<h2>{}</h2>\n", escape(&t!("Recent"))));
+    body.push_str(&link_list(recent, &t!("No pages visited yet.")));
+    document(&t!("Home"), &body)
 }
 
 fn list_page(title: &str, intro: &str, items: &[(String, String)], empty: &str) -> String {

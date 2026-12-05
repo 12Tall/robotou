@@ -2691,6 +2691,7 @@ dependencies = [
 name = "robotou-dap"
 version = "0.1.0"
 dependencies = [
+ "robotou-core",
  "robotou-lsp",
  "serde_json",
  "tracing",
@@ -2823,6 +2824,7 @@ name = "robotou-sql"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "robotou-core",
  "rusqlite",
  "serde",
  "serde_json",

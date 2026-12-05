@@ -2,6 +2,7 @@
 //! page keys. Activation (following links, toggling and submitting fields) lives here too.
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use robotou_core::t;
 use robotou_core::{Ctx, Handled};
 
 use super::page::{apply_line_key, Find, LineEdit, PageTab};
@@ -245,7 +246,7 @@ fn page_key(p: &mut BrowserPane, key: KeyEvent, ctx: &mut Ctx) -> Handled {
                     let url = link.href.clone();
                     p.open_tab(url, true);
                 }
-                None => ctx.notify(format!("no link [{n}] on this page")),
+                None => ctx.notify(t!("no link [{n}] on this page", n)),
             }
         }
         KeyCode::Up | KeyCode::Char('k') => p.scroll_by(-1),
@@ -339,7 +340,7 @@ fn go_to_number(p: &mut BrowserPane, number: &str, ctx: &mut Ctx) {
         .and_then(|doc| item_numbered(doc, n));
     match item {
         Some(item) => p.activate(item, false, ctx),
-        None => ctx.notify(format!("no link or field [{n}] on this page")),
+        None => ctx.notify(t!("no link or field [{n}] on this page", n)),
     }
 }
 
@@ -593,7 +594,7 @@ impl BrowserPane {
                 return;
             };
             let Some(index) = field.form else {
-                ctx.notify("that field is not in a form");
+                ctx.notify(t!("that field is not in a form"));
                 return;
             };
             let Some(form) = doc.forms.get(index) else {
@@ -612,7 +613,7 @@ impl BrowserPane {
         };
         let items = visible_items(doc, scroll, height);
         if items.is_empty() {
-            ctx.notify("no links or fields on screen");
+            ctx.notify(t!("no links or fields on screen"));
             return;
         }
         let codes = hint_codes(items.len());

@@ -296,11 +296,12 @@ The following are translated:
 - the SQL, Sessions, 2FA codes, Mail, Problems, Usages and Debug panes
 - the files, git, terminal and editor panes: their messages, the find bar and the notes the
   terminal writes when a connection drops
+- the agent, web, remote host, language server and debugger messages, and the `about:` pages
 
-Still English for now: the inside of the agent and web panes, and the language servers' and
-debuggers' messages. Git's own error text is shown as git prints it.
-Never translated: what you type (commands, SQL), file names, what programs print, and what the
-agent's tools tell the model.
+Never translated: what you type (commands, SQL), file names, what programs, language servers
+and debuggers print (git's errors, SQLite's), web pages, and what the agent's tools tell the
+model. One exception: when a tool fails because git or the host connection failed, the model
+may see that error in your language.
 What you type stays the same in every language: command words (`sql connect`, `split`), tab
 names and file names are never translated.
 

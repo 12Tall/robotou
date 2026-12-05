@@ -5,6 +5,7 @@
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
+use robotou_core::t;
 use robotou_core::tabstrip::{Strip, TabInfo};
 use unicode_width::UnicodeWidthChar;
 
@@ -231,17 +232,21 @@ fn draw_message(tab: &PageTab, area: Rect, buf: &mut Buffer) {
     let dim = Style::default().fg(Color::Gray);
     let lines: Vec<(String, Style)> = match &tab.load {
         Load::Loading { host, started, .. } => vec![(
-            format!("loading {host}… {:.1} s", started.elapsed().as_secs_f32()),
+            t!(
+                "loading {host}… {seconds} s",
+                host,
+                seconds = format!("{:.1}", started.elapsed().as_secs_f32())
+            ),
             dim,
         )],
         Load::Error(message) => vec![
             (
-                format!("Could not load {}", tab.current().url),
+                t!("Could not load {url}", url = tab.current().url),
                 Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
             ),
             (message.clone(), Style::default()),
             (String::new(), Style::default()),
-            ("press r to retry".to_string(), dim),
+            (t!("press r to retry"), dim),
         ],
         Load::Idle => Vec::new(),
     };
@@ -325,22 +330,22 @@ fn write_str(buf: &mut Buffer, x: u16, y: u16, end: u16, text: &str, style: Styl
 /// The status line text while the pane has focus.
 pub(super) fn status(p: &BrowserPane) -> Option<String> {
     if let (Some(view), None) = (p.pixels.as_ref(), p.address.as_ref()) {
-        return Some(format!(
-            "pixel view ({}): clicks and keys go to the page · Alt+= zoom · Alt+P text view",
-            view.method()
+        return Some(t!(
+            "pixel view ({method}): clicks and keys go to the page · Alt+= zoom · Alt+P text view",
+            method = view.method()
         ));
     }
     if p.address.is_some() {
-        return Some("address: Enter opens, Esc cancels".into());
+        return Some(t!("address: Enter opens, Esc cancels"));
     }
     if let Some(hints) = p.hints.as_ref() {
-        return Some(format!(
-            "hint: {}  (letters pick a link, Esc cancels)",
-            hints.typed
+        return Some(t!(
+            "hint: {typed}  (letters pick a link, Esc cancels)",
+            typed = hints.typed
         ));
     }
     if !p.pending.is_empty() {
-        return Some(format!("go to [{}]", p.pending));
+        return Some(t!("go to [{n}]", n = p.pending));
     }
     let tab = p.active_tab();
     if let Some(find) = tab.find.as_ref() {
@@ -349,21 +354,22 @@ pub(super) fn status(p: &BrowserPane) -> Option<String> {
         } else {
             find.current + 1
         };
-        return Some(format!(
-            "find: {}  {}/{}",
-            find.query.text,
+        return Some(t!(
+            "find: {query}  {shown}/{total}",
+            query = find.query.text,
             shown,
-            find.matches.len()
+            total = find.matches.len()
         ));
     }
     match &tab.load {
         Load::Loading { host, started, .. } => {
-            return Some(format!(
-                "loading {host}… {:.1} s",
-                started.elapsed().as_secs_f32()
+            return Some(t!(
+                "loading {host}… {seconds} s",
+                host,
+                seconds = format!("{:.1}", started.elapsed().as_secs_f32())
             ))
         }
-        Load::Error(message) => return Some(format!("error: {message}")),
+        Load::Error(message) => return Some(t!("error: {message}", message)),
         Load::Idle => {}
     }
     let mut parts = Vec::new();
@@ -384,14 +390,14 @@ pub(super) fn status(p: &BrowserPane) -> Option<String> {
             parts.push(format!("{} {reason}", raw.status));
         }
         if raw.truncated {
-            parts.push("truncated at 10 MB".into());
+            parts.push(t!("truncated at 10 MB"));
         }
     }
     if let Some(doc) = tab.doc.as_ref() {
-        parts.push(format!(
-            "line {}/{}",
-            tab.scroll + 1,
-            doc.lines.len().max(1)
+        parts.push(t!(
+            "line {line}/{total}",
+            line = tab.scroll + 1,
+            total = doc.lines.len().max(1)
         ));
     }
     parts.retain(|part| !part.is_empty());

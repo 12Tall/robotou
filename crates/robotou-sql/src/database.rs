@@ -6,6 +6,7 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
+use robotou_core::t;
 use rusqlite::{
     fallible_iterator::FallibleIterator,
     hooks::{AuthAction, AuthContext, Authorization},
@@ -156,14 +157,20 @@ impl Database {
     /// Opens an existing file only; paths are literal (SQLite URI handling is disabled).
     pub fn open(path: &Path, mode: OpenMode) -> Result<Self> {
         if !path.is_file() {
-            bail!("database is not an existing file: {}", path.display());
+            bail!(
+                "{}",
+                t!(
+                    "database is not an existing file: {path}",
+                    path = path.display()
+                )
+            );
         }
         let flags = match mode {
             OpenMode::ReadOnly => OpenFlags::SQLITE_OPEN_READ_ONLY,
             OpenMode::ReadWrite => OpenFlags::SQLITE_OPEN_READ_WRITE,
         } | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let connection = Connection::open_with_flags(path, flags)
-            .with_context(|| format!("cannot open database {}", path.display()))?;
+            .with_context(|| t!("cannot open database {path}", path = path.display()))?;
         connection.busy_timeout(Duration::from_millis(250))?;
         // Force schema access: SQLite otherwise accepts a non-database until the first query.
         connection.query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(()))?;

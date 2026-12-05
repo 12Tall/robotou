@@ -17,6 +17,7 @@ use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
+use robotou_core::t;
 use robotou_core::tabstrip::{Click, Strip, TabInfo};
 use robotou_core::{Ctx, Handled, MenuItem, Pane, PaneEvent, PaneKind};
 use serde::{Deserialize, Serialize};
@@ -203,7 +204,10 @@ impl AgentPane {
             if let Err(err) = (self.factory)(cfg) {
                 let message = match &cfg.api_key_env {
                     Some(var) => {
-                        format!("no key: set {var}, or set one up with `settings providers`")
+                        t!(
+                            "no key: set {var}, or set one up with `settings providers`",
+                            var
+                        )
                     }
                     None => format!("{err:#}"),
                 };
@@ -249,9 +253,15 @@ impl AgentPane {
             .providers
             .iter()
             .find(|p| p.name == name)
-            .ok_or_else(|| format!("no provider named {name}; known: {}", self.provider_names()))?;
+            .ok_or_else(|| {
+                t!(
+                    "no provider named {name}; known: {known}",
+                    name,
+                    known = self.provider_names()
+                )
+            })?;
         let mut chat = Chat::new(
-            format!("chat {}", self.chats.len() + 1),
+            t!("chat {n}", n = self.chats.len() + 1),
             cfg.name.clone(),
             cfg.model.clone(),
             self.default_effort.clone(),
@@ -307,7 +317,13 @@ impl AgentPane {
             .providers
             .iter()
             .find(|p| p.name == name)
-            .ok_or_else(|| format!("no provider named {name}; known: {}", self.provider_names()))?
+            .ok_or_else(|| {
+                t!(
+                    "no provider named {name}; known: {known}",
+                    name,
+                    known = self.provider_names()
+                )
+            })?
             .clone();
         let chat = self.active_chat_mut();
         chat.provider = cfg.name;
@@ -366,7 +382,7 @@ impl AgentPane {
             .iter()
             .find(|p| p.name == chat.provider)
             .cloned()
-            .ok_or_else(|| format!("unknown provider {}", chat.provider))?;
+            .ok_or_else(|| t!("unknown provider {name}", name = chat.provider))?;
         let provider = (self.factory)(&cfg).map_err(|e| format!("{e:#}"))?;
         let request = ChatRequest {
             model: chat.model.clone(),
@@ -571,7 +587,7 @@ impl AgentPane {
     /// Sends a message of the active chat whose mentions were expanded by the app.
     fn send_expanded(&mut self, display: &str, attachments: &[(String, String)], ctx: &mut Ctx) {
         if self.active_chat().is_busy() {
-            ctx.notify("a reply is still running: Esc stops it");
+            ctx.notify(t!("a reply is still running: Esc stops it"));
             return;
         }
         let index = self.active;
@@ -671,7 +687,7 @@ impl AgentPane {
     fn submit(&mut self, ctx: &mut Ctx) {
         let chat = self.active_chat();
         if chat.is_busy() {
-            ctx.notify("a reply is still running: Esc stops it");
+            ctx.notify(t!("a reply is still running: Esc stops it"));
             return;
         }
         let text = chat.input.trim().to_string();
@@ -758,7 +774,7 @@ impl AgentPane {
     fn compare(&mut self, task: &str, ctx: &mut Ctx) -> Result<(), String> {
         let task = task.trim().to_string();
         if task.is_empty() {
-            return Err("usage: agent compare <task>".to_string());
+            return Err(t!("usage: agent compare <task>"));
         }
         let mut opened = Vec::new();
         let mut skipped = Vec::new();
@@ -784,9 +800,9 @@ impl AgentPane {
         let skipped = if skipped.is_empty() {
             String::new()
         } else {
-            format!("; skipped: {}", skipped.join(", "))
+            format!("; {}", t!("skipped: {names}", names = skipped.join(", ")))
         };
-        ctx.notify(format!("compare: {} chats{skipped}", opened.len()));
+        ctx.notify(t!("compare: {n} chats{skipped}", n = opened.len(), skipped));
         Ok(())
     }
 
@@ -796,9 +812,9 @@ impl AgentPane {
         let result = match id {
             "agent.ask" => {
                 if rest.trim().is_empty() {
-                    Err("usage: ask <text>".to_string())
+                    Err(t!("usage: ask <text>"))
                 } else if self.active_chat().is_busy() {
-                    Err("a reply is still running: Esc stops it".to_string())
+                    Err(t!("a reply is still running: Esc stops it"))
                 } else {
                     ctx.agent_send(rest.trim().to_string());
                     Ok(())
@@ -810,10 +826,10 @@ impl AgentPane {
             }
             "agent.provider" => match args.first() {
                 Some(name) => self.set_provider(name),
-                None => Err("usage: agent provider <name>".to_string()),
+                None => Err(t!("usage: agent provider <name>")),
             },
             "agent.model" => match rest.trim() {
-                "" => Err("usage: agent model <id>".to_string()),
+                "" => Err(t!("usage: agent model <id>")),
                 model => {
                     let model = model.to_string();
                     self.active_chat_mut().model = model;
@@ -823,12 +839,15 @@ impl AgentPane {
             },
             "agent.effort" => match args.first() {
                 Some(level) => self.set_effort(level),
-                None => Err(format!("usage: agent effort {}", EFFORTS.join("|"))),
+                None => Err(t!(
+                    "usage: agent effort {efforts}",
+                    efforts = EFFORTS.join("|")
+                )),
             },
             "agent.log" => {
                 let chat = self.active_chat();
                 let text = log_text(&chat.log);
-                ctx.open_scratch(format!("agent log · {}", chat.title), text, None);
+                ctx.open_scratch(t!("agent log · {title}", title = chat.title), text, None);
                 Ok(())
             }
             "agent.compare" => self.compare(&rest, ctx),
@@ -836,7 +855,7 @@ impl AgentPane {
                 if self.cancel_active() {
                     Ok(())
                 } else {
-                    Err("nothing to stop".to_string())
+                    Err(t!("nothing to stop"))
                 }
             }
             "agent.cycle_provider" => {
@@ -1076,11 +1095,7 @@ impl Pane for AgentPane {
                     }
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
-                        self.finish(
-                            index,
-                            Err("the reply stopped unexpectedly".to_string()),
-                            ctx,
-                        );
+                        self.finish(index, Err(t!("the reply stopped unexpectedly")), ctx);
                         break;
                     }
                 }
@@ -1099,9 +1114,9 @@ impl Pane for AgentPane {
         if chat.is_streaming() {
             Some("streaming".to_string())
         } else if chat.awaiting().is_some() {
-            Some("waiting for approval".to_string())
+            Some(t!("waiting for approval"))
         } else if !chat.run.calls.is_empty() {
-            Some("running tools".to_string())
+            Some(t!("running tools"))
         } else {
             None
         }
@@ -1144,7 +1159,7 @@ fn settled(mut view: Vec<ViewItem>) -> Vec<ViewItem> {
 /// The action log as text: one line per call, oldest first.
 fn log_text(log: &[LogEntry]) -> String {
     if log.is_empty() {
-        return "no tool calls yet in this chat".to_string();
+        return t!("no tool calls yet in this chat");
     }
     log.iter()
         .map(|entry| {

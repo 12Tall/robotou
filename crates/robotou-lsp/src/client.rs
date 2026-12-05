@@ -11,6 +11,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use robotou_core::t;
 use robotou_core::LspCall;
 use serde_json::{json, Value};
 
@@ -316,8 +317,8 @@ fn read_loop(
                     return;
                 }
             }
-            Ok(None) => break "the server closed its output".to_string(),
-            Err(err) => break format!("could not read from the server: {err}"),
+            Ok(None) => break t!("the server closed its output"),
+            Err(err) => break t!("could not read from the server: {err}", err),
         }
     };
     let _ = events.send((id, Incoming::Closed { reason }));

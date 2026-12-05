@@ -9,6 +9,7 @@
 //! the rows; that is a full scan, so it is left to the user.
 
 use anyhow::{bail, Result};
+use robotou_core::t;
 
 use crate::{split, Cell, QueryResult};
 
@@ -90,7 +91,7 @@ pub fn finish(table: &str, mut result: QueryResult) -> Result<QueryResult> {
         .iter()
         .position(|row| row.first().and_then(cell_text) == Some(CREATE));
     let Some(create_at) = create_at else {
-        bail!("no table or view named {table}");
+        bail!("{}", t!("no table or view named {table}", table));
     };
     let mut create = result.rows.split_off(create_at);
     let row = create.swap_remove(0);

@@ -15,6 +15,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use robotou_core::t;
+
 use crate::connection::Backoff;
 use crate::ssh::{check_destination, OpenSsh};
 
@@ -42,7 +44,7 @@ impl ForwardRule {
             p.parse::<u16>()
                 .ok()
                 .filter(|p| *p > 0)
-                .ok_or_else(|| format!("not a port: {p:?}"))
+                .ok_or_else(|| t!("not a port: {port}", port = format!("{p:?}")))
         };
         let parts: Vec<&str> = text.split(':').collect();
         let rule = match parts.as_slice() {
@@ -62,8 +64,9 @@ impl ForwardRule {
                 remote: port(r)?,
             },
             _ => {
-                return Err(format!(
-                    "not a forward: {text:?} (use 8080, 8080:3000 or 8080:db:5432)"
+                return Err(t!(
+                    "not a forward: {text} (use 8080, 8080:3000 or 8080:db:5432)",
+                    text = format!("{text:?}")
                 ))
             }
         };
@@ -73,7 +76,10 @@ impl ForwardRule {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
         if !host_ok {
-            return Err(format!("not a host name: {:?}", rule.host));
+            return Err(t!(
+                "not a host name: {host}",
+                host = format!("{:?}", rule.host)
+            ));
         }
         Ok(rule)
     }
@@ -128,13 +134,13 @@ pub enum ForwardState {
 impl ForwardState {
     pub fn label(&self, now: Instant) -> String {
         match self {
-            ForwardState::Starting => "starting".into(),
-            ForwardState::Up => "up".into(),
-            ForwardState::Waiting(at) => format!(
-                "reconnecting in {}s",
-                at.saturating_duration_since(now).as_secs() + 1
+            ForwardState::Starting => t!("starting"),
+            ForwardState::Up => t!("up"),
+            ForwardState::Waiting(at) => t!(
+                "reconnecting in {seconds}s",
+                seconds = at.saturating_duration_since(now).as_secs() + 1
             ),
-            ForwardState::Stopped(why) => format!("stopped: {why}"),
+            ForwardState::Stopped(why) => t!("stopped: {why}", why),
         }
     }
 }
@@ -157,9 +163,9 @@ impl Forward {
     pub fn start(ssh: OpenSsh, destination: &str, rule: ForwardRule) -> Result<Forward, String> {
         check_destination(destination).map_err(|e| e.to_string())?;
         if !local_port_free(rule.local) {
-            return Err(format!(
-                "{LOOPBACK}:{} is already in use on this machine",
-                rule.local
+            return Err(t!(
+                "{address} is already in use on this machine",
+                address = format!("{LOOPBACK}:{}", rule.local)
             ));
         }
         let mut forward = Forward {
@@ -194,7 +200,7 @@ impl Forward {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| format!("cannot start ssh: {e}"))?;
+            .map_err(|e| t!("cannot start ssh: {e}", e))?;
         let buffer = Arc::new(Mutex::new(String::new()));
         if let Some(mut stderr) = child.stderr.take() {
             let buffer = Arc::clone(&buffer);
@@ -253,9 +259,9 @@ impl Forward {
 
     fn respawn(&mut self) -> Result<(), String> {
         if !local_port_free(self.rule.local) {
-            self.state = ForwardState::Stopped(format!(
-                "{LOOPBACK}:{} was taken by another program meanwhile",
-                self.rule.local
+            self.state = ForwardState::Stopped(t!(
+                "{address} was taken by another program meanwhile",
+                address = format!("{LOOPBACK}:{}", self.rule.local)
             ));
             return Ok(());
         }
@@ -298,9 +304,9 @@ impl Forward {
     /// row, stops.
     fn wait_or_give_up(&mut self, now: Instant) {
         if self.failures > robotou_core::RECONNECT_TRIES {
-            self.state = ForwardState::Stopped(format!(
-                "connection lost; gave up after {} tries (`remote forward` starts it again)",
-                robotou_core::RECONNECT_TRIES
+            self.state = ForwardState::Stopped(t!(
+                "connection lost; gave up after {tries} tries (`remote forward` starts it again)",
+                tries = robotou_core::RECONNECT_TRIES
             ));
             return;
         }

@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use robotou_core::t;
 use thiserror::Error;
 
 /// Connection settings passed to `ssh` on every run.
@@ -44,32 +45,32 @@ impl Default for SshOptions {
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum SshError {
     /// No `ssh` program could be started.
-    #[error("ssh is not installed or not on PATH")]
+    #[error("{}", t!("ssh is not installed or not on PATH"))]
     NotFound,
     /// The destination is not a plain `ssh` destination.
-    #[error("invalid ssh destination: {0}")]
+    #[error("{}", t!("invalid ssh destination: {why}", why = .0))]
     BadDestination(String),
     /// The host is not in `known_hosts`. The user must verify and add its key.
-    #[error("unknown host key: {0}")]
+    #[error("{}", t!("unknown host key: {why}", why = .0))]
     HostKeyUnknown(String),
     /// The host's key differs from the one in `known_hosts`. Never retried automatically.
-    #[error("HOST KEY CHANGED: {0}")]
+    #[error("{}", t!("HOST KEY CHANGED: {why}", why = .0))]
     HostKeyChanged(String),
     /// The login needs something non-interactive mode cannot give (a password, a passphrase, or a
     /// key the server accepts).
-    #[error("authentication needed: {0}")]
+    #[error("{}", t!("authentication needed: {why}", why = .0))]
     AuthRequired(String),
     /// The network or name lookup failed; worth retrying later.
-    #[error("host unreachable: {0}")]
+    #[error("{}", t!("host unreachable: {why}", why = .0))]
     Unreachable(String),
     /// The run did not finish in time and was stopped.
-    #[error("timed out")]
+    #[error("{}", t!("timed out"))]
     TimedOut,
     /// The run was cancelled and stopped.
-    #[error("cancelled")]
+    #[error("{}", t!("cancelled"))]
     Cancelled,
     /// `ssh` failed for another reason.
-    #[error("ssh failed: {0}")]
+    #[error("{}", t!("ssh failed: {why}", why = .0))]
     Failed(String),
 }
 
@@ -302,7 +303,7 @@ pub fn classify(stderr: &str) -> SshError {
     {
         SshError::Unreachable(line)
     } else if line.is_empty() {
-        SshError::Failed("ssh exited with status 255".into())
+        SshError::Failed(t!("ssh exited with status 255"))
     } else {
         SshError::Failed(line)
     }

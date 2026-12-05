@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use robotou_core::t;
 use serde_json::{json, Value};
 
 use crate::client::{DapClient, Incoming};
@@ -410,18 +411,22 @@ impl Session {
         let Some(what) = self.pending.remove(&seq) else {
             return;
         };
-        let why = message.unwrap_or_else(|| format!("{command} failed"));
+        let why = message.unwrap_or_else(|| t!("{command} failed", command));
         match what {
             Pending::Initialize if success => {
                 let launch = self.launch.clone();
                 self.send("launch", launch, Pending::Launch);
             }
             Pending::Initialize | Pending::Launch if !success => {
-                self.end(format!("could not start: {why}"));
+                self.end(t!("could not start: {why}", why));
             }
             Pending::SetBreakpoints(path) => {
                 if !success {
-                    self.note(&format!("breakpoints in {}: {why}", path.display()));
+                    self.note(&t!(
+                        "breakpoints in {path}: {why}",
+                        path = path.display(),
+                        why
+                    ));
                     return;
                 }
                 let lines = self.wanted.get(&path).cloned().unwrap_or_default();
@@ -443,7 +448,7 @@ impl Session {
             }
             Pending::StackTrace { generation } if generation == self.generation => {
                 if !success {
-                    return self.note(&format!("stack: {why}"));
+                    return self.note(&t!("stack: {why}", why));
                 }
                 self.frames = body["stackFrames"]
                     .as_array()
@@ -454,7 +459,7 @@ impl Session {
             }
             Pending::Scopes { generation } if generation == self.generation => {
                 if !success {
-                    return self.note(&format!("scopes: {why}"));
+                    return self.note(&t!("scopes: {why}", why));
                 }
                 self.scopes = body["scopes"]
                     .as_array()
@@ -504,7 +509,7 @@ impl Session {
                 }
             }
             Pending::ConfigurationDone if !success => {
-                self.end(format!("could not start: {why}"));
+                self.end(t!("could not start: {why}", why));
             }
             _ => {}
         }
@@ -587,8 +592,8 @@ impl Session {
             "exited" => self.exit_code = body["exitCode"].as_i64(),
             "terminated" => {
                 let how = match self.exit_code {
-                    Some(code) => format!("the program exited with code {code}"),
-                    None => "the program ended".to_string(),
+                    Some(code) => t!("the program exited with code {code}", code),
+                    None => t!("the program ended"),
                 };
                 self.end(how);
             }
@@ -618,10 +623,13 @@ impl Session {
         let why = if self.stopping {
             "stopped".to_string()
         } else if stderr.is_empty() {
-            "the debugger ended".to_string()
+            t!("the debugger ended")
         } else {
             let last = stderr.lines().rev().find(|l| !l.trim().is_empty());
-            format!("the debugger ended: {}", last.unwrap_or_default().trim())
+            t!(
+                "the debugger ended: {last}",
+                last = last.unwrap_or_default().trim()
+            )
         };
         self.state = SessionState::Ended(why);
     }

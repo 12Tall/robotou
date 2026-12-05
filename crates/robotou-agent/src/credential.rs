@@ -23,6 +23,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use robotou_core::t;
 
 use crate::provider::ProviderError;
 
@@ -150,24 +151,25 @@ pub fn read_key_file(path: &Path) -> std::result::Result<Secret, String> {
     let shown = path.display();
     let meta = std::fs::metadata(path).map_err(|e| format!("{shown}: {e}"))?;
     if !meta.is_file() {
-        return Err(format!("{shown} is not a file"));
+        return Err(t!("{shown} is not a file", shown));
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
         if meta.permissions().mode() & 0o077 != 0 {
-            return Err(format!(
-                "{shown} can be read by others; run chmod 600 on it"
+            return Err(t!(
+                "{shown} can be read by others; run chmod 600 on it",
+                shown
             ));
         }
     }
     if meta.len() > 64 * 1024 {
-        return Err(format!("{shown} is too big for a key"));
+        return Err(t!("{shown} is too big for a key", shown));
     }
     let text = Secret(std::fs::read_to_string(path).map_err(|e| format!("{shown}: {e}"))?);
     let first = text.expose().lines().next().unwrap_or_default().trim();
     if first.is_empty() {
-        return Err(format!("{shown} has no key on its first line"));
+        return Err(t!("{shown} has no key on its first line", shown));
     }
     Ok(Secret(first.to_string()))
 }
@@ -239,7 +241,7 @@ fn is_auth_error(err: &anyhow::Error) -> bool {
 /// printed on stdout.
 pub fn run(argv: &[String], timeout: Duration) -> std::result::Result<Secret, String> {
     let Some((program, args)) = argv.split_first() else {
-        return Err("the command is empty".into());
+        return Err(t!("the command is empty"));
     };
     let mut child = Command::new(program)
         .args(args)
@@ -247,7 +249,7 @@ pub fn run(argv: &[String], timeout: Duration) -> std::result::Result<Secret, St
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("cannot run {program}: {e}"))?;
+        .map_err(|e| t!("cannot run {program}: {e}", program, e))?;
     // Read both pipes on threads, so a chatty helper cannot fill one and stall.
     let mut stdout = child.stdout.take().expect("piped stdout");
     let mut stderr = child.stderr.take().expect("piped stderr");
@@ -271,8 +273,10 @@ pub fn run(argv: &[String], timeout: Duration) -> std::result::Result<Secret, St
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!(
-                    "{program} did not finish within {timeout:?} (it must not ask for input)"
+                return Err(t!(
+                    "{program} did not finish within {timeout} (it must not ask for input)",
+                    program,
+                    timeout = format!("{timeout:?}")
                 ));
             }
             Err(e) => return Err(format!("{program}: {e}")),
@@ -283,7 +287,7 @@ pub fn run(argv: &[String], timeout: Duration) -> std::result::Result<Secret, St
     if !status.success() {
         let code = status
             .code()
-            .map_or_else(|| "a signal".to_string(), |c| format!("code {c}"));
+            .map_or_else(|| t!("a signal"), |c| t!("code {c}", c));
         let last = stderr
             .lines()
             .rev()
@@ -294,11 +298,16 @@ pub fn run(argv: &[String], timeout: Duration) -> std::result::Result<Secret, St
                 format!(": {short}")
             })
             .unwrap_or_default();
-        return Err(format!("{program} failed with {code}{last}"));
+        return Err(t!(
+            "{program} failed with {code}{last}",
+            program,
+            code,
+            last
+        ));
     }
     let key = output.expose().lines().next().unwrap_or("").trim();
     if key.is_empty() {
-        return Err(format!("{program} printed no key"));
+        return Err(t!("{program} printed no key", program));
     }
     Ok(Secret::from(key))
 }

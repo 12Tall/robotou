@@ -9,6 +9,7 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget};
+use robotou_core::t;
 
 use super::{AgentPane, CardAction, Hit};
 use crate::chat::{CardState, Chat, ViewItem};
@@ -118,10 +119,10 @@ fn draw_model_row(pane: &AgentPane, area: Rect, buf: &mut Buffer) {
     ];
     if let Some(effort) = &chat.effort {
         spans.push(Span::styled(" · ", dim()));
-        spans.push(Span::styled(format!("effort {effort}"), dim()));
+        spans.push(Span::styled(t!("effort {effort}", effort), dim()));
     }
     if let Some(served) = chat.served_by.as_ref().filter(|s| **s != chat.model) {
-        spans.push(Span::styled(" · served by ", dim()));
+        spans.push(Span::styled(format!(" · {} ", t!("served by")), dim()));
         spans.push(Span::styled(
             served.clone(),
             Style::default().fg(Color::Yellow),
@@ -131,7 +132,7 @@ fn draw_model_row(pane: &AgentPane, area: Rect, buf: &mut Buffer) {
     let note = if let Some(error) = pane.key_errors.get(&chat.provider) {
         Some(format!("  {error}"))
     } else if !pane.providers.iter().any(|p| p.name == chat.provider) {
-        Some("  unknown provider".to_string())
+        Some(t!("  unknown provider"))
     } else {
         None
     };
@@ -174,11 +175,11 @@ fn view_lines(chat: &Chat, width: usize, frame: usize) -> (Vec<Line<'static>>, B
     if chat.view.is_empty() {
         let lines = vec![
             Line::from(Span::styled(
-                "Ask about this project. Enter sends, Shift+Enter adds a line.",
+                t!("Ask about this project. Enter sends, Shift+Enter adds a line."),
                 dim(),
             )),
             Line::from(Span::styled(
-                "Mentions: @file <path>, @selection, @problems, @terminal.",
+                t!("Mentions: @file <path>, @selection, @problems, @terminal."),
                 dim(),
             )),
         ];
@@ -192,7 +193,7 @@ fn view_lines(chat: &Chat, width: usize, frame: usize) -> (Vec<Line<'static>>, B
                     out.push(Line::default());
                 }
                 let prefix = Span::styled(
-                    "you › ",
+                    format!("{} › ", t!("you")),
                     Style::default()
                         .fg(Color::Green)
                         .add_modifier(Modifier::BOLD),
@@ -217,7 +218,7 @@ fn view_lines(chat: &Chat, width: usize, frame: usize) -> (Vec<Line<'static>>, B
                 } else {
                     out.push(Line::from(vec![
                         Span::styled("◆ ", accent()),
-                        Span::styled("(empty reply)", dim()),
+                        Span::styled(t!("(empty reply)"), dim()),
                     ]));
                 }
             }
@@ -265,15 +266,17 @@ fn view_lines(chat: &Chat, width: usize, frame: usize) -> (Vec<Line<'static>>, B
                 }
                 CardState::Approved | CardState::ApprovedAll | CardState::Rejected => {
                     let (mark, word, style) = match state {
-                        CardState::Rejected => ("✗", "rejected", Style::default().fg(Color::Red)),
+                        CardState::Rejected => {
+                            ("✗", t!("rejected"), Style::default().fg(Color::Red))
+                        }
                         CardState::ApprovedAll => (
                             "✓",
-                            "approved all",
+                            t!("approved all"),
                             Style::default()
                                 .fg(Color::Green)
                                 .add_modifier(Modifier::DIM),
                         ),
-                        _ => ("✓", "approved", Style::default().fg(Color::Green)),
+                        _ => ("✓", t!("approved"), Style::default().fg(Color::Green)),
                     };
                     out.push(Line::from(Span::styled(
                         format!("  {mark} {label} ({word})"),
@@ -347,23 +350,23 @@ fn approval_card(label: &str, preview: &[String], width: usize, call_id: &str) -
     let mut buttons = Vec::new();
     let options = [
         (
-            "[Approve]",
+            format!("[{}]", t!("Approve")),
             Color::Green,
             CardAction::Approve(call_id.to_string()),
         ),
         (
-            "[Reject]",
+            format!("[{}]", t!("Reject")),
             Color::Red,
             CardAction::Reject(call_id.to_string()),
         ),
         (
-            "[Approve all]",
+            format!("[{}]", t!("Approve all")),
             Color::Yellow,
             CardAction::ApproveAll(call_id.to_string()),
         ),
     ];
     for (text, color, action) in options {
-        let len = text.chars().count();
+        let len = Span::raw(text.as_str()).width();
         buttons.push((row, x, x + len, action));
         spans.push(Span::styled(
             text,
@@ -372,9 +375,9 @@ fn approval_card(label: &str, preview: &[String], width: usize, call_id: &str) -
         spans.push(Span::raw(" "));
         x += len + 1;
     }
-    let hint = "  r: reason";
+    let hint = format!("  {}", t!("r: reason"));
+    let used = x + Span::raw(hint.as_str()).width();
     spans.push(Span::styled(hint, dim()));
-    let used = x + hint.chars().count();
     spans.push(Span::raw(" ".repeat((box_w - 1).saturating_sub(used))));
     spans.push(Span::styled("│", border));
     lines.push(Line::from(spans));
@@ -401,8 +404,8 @@ fn waiting_line(chat: &Chat, frame: usize) -> Line<'static> {
     let spinner = SPINNER[frame % SPINNER.len()];
     let label = match &chat.run.retry {
         Some(retry) => retry.clone(),
-        None if chat.run.thinking => "thinking…".to_string(),
-        None => "waiting for the first token…".to_string(),
+        None if chat.run.thinking => t!("thinking…"),
+        None => t!("waiting for the first token…"),
     };
     Line::from(vec![
         Span::styled("◆ ", accent()),
@@ -439,7 +442,7 @@ fn draw_input(
         let text: String = chat.input.chars().skip(start).take(end - start).collect();
         let mut spans = vec![Span::styled(if index == 0 { "› " } else { "  " }, prompt)];
         if index == 0 && chat.input.is_empty() {
-            spans.push(Span::styled("Message the agent…", dim()));
+            spans.push(Span::styled(t!("Message the agent…"), dim()));
         } else {
             spans.push(Span::raw(text));
         }
@@ -506,5 +509,33 @@ mod tests {
         assert_eq!(row_of(&rows, 4), 1, "the start of a continuation row");
         assert_eq!(row_of(&rows, 6), 1, "the end of the wrapped line");
         assert_eq!(row_of(&rows, 8), 2, "on the second logical line");
+    }
+
+    #[test]
+    fn card_buttons_take_clicks_where_their_translated_labels_are_drawn() {
+        use robotou_core::i18n::{with_lang, Lang};
+        with_lang(Lang::ZhCn, || {
+            let card = approval_card("edit", &["x".to_string()], 60, "c1");
+            let row = card.buttons[0].0;
+            let text: String = card.lines[row]
+                .spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect();
+            for (label, (_, x0, x1, _)) in
+                ["[批准]", "[拒绝]", "[全部批准]"].iter().zip(&card.buttons)
+            {
+                let at = text.find(label).expect(label);
+                let start = Span::raw(&text[..at]).width();
+                assert_eq!(
+                    (*x0, *x1),
+                    (start, start + Span::raw(*label).width()),
+                    "{label}"
+                );
+            }
+            // The box keeps its width: the right border lines up with the top's.
+            let width = |line: &Line| line.spans.iter().map(Span::width).sum::<usize>();
+            assert_eq!(width(&card.lines[row]), width(&card.lines[0]));
+        });
     }
 }

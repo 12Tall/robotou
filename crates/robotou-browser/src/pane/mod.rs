@@ -20,6 +20,7 @@ use std::time::Instant;
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyEvent, KeyEventKind, MouseEvent};
 use ratatui::layout::Rect;
+use robotou_core::t;
 use robotou_core::{Ctx, Handled, MenuItem, PageLoad, PageSnapshot, Pane, PaneEvent, PaneKind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -91,15 +92,18 @@ impl Settings {
             settings.search_url = template;
         }
         if let Some(home) = file.browser.home {
-            let url = Url::parse(&home).map_err(|e| format!("[browser] home: {e}"))?;
+            let url = Url::parse(&home).map_err(|e| t!("[browser] home: {e}", e))?;
             if !matches!(url.scheme(), "http" | "https" | "about") {
-                return Err("[browser] home must use http, https or about".into());
+                return Err(t!("[browser] home must use http, https or about"));
             }
             settings.home = home;
         }
         if let Some(engine) = file.browser.engine {
             settings.engine = crate::chromium::Engine::parse(&engine).ok_or_else(|| {
-                format!("[browser] engine must be auto, chromium or text, not `{engine}`")
+                t!(
+                    "[browser] engine must be auto, chromium or text, not `{engine}`",
+                    engine
+                )
             })?;
         }
         if let Some(graphics) = file.browser.graphics {
@@ -262,17 +266,17 @@ impl BrowserPane {
         }
         let url = self.active_tab().current().url.clone();
         if !matches!(url.scheme(), "http" | "https") {
-            return Err("the pixel view shows web pages: open one first".into());
+            return Err(t!("the pixel view shows web pages: open one first"));
         }
         let page = match self.chromium.page() {
             Ok(Some(page)) => page,
             Ok(None) => {
                 return Err(match self.chromium.unavailable() {
-                    Some(why) => format!("the pixel view needs Chromium: {why}"),
-                    None => "the pixel view needs Chromium: [browser] engine is text".into(),
+                    Some(why) => t!("the pixel view needs Chromium: {why}", why),
+                    None => t!("the pixel view needs Chromium: [browser] engine is text"),
                 })
             }
-            Err(why) => return Err(format!("the pixel view needs Chromium: {why}")),
+            Err(why) => return Err(t!("the pixel view needs Chromium: {why}", why)),
         };
         // The tab may show a page loaded before Chromium was used: show it there too.
         if page.url().as_ref() != Some(&url) {
@@ -445,7 +449,7 @@ impl BrowserPane {
                     let tab = &mut self.tabs[i];
                     tab.raw = None;
                     tab.doc = None;
-                    tab.load = Load::Error(format!("there is no about:{name} page"));
+                    tab.load = Load::Error(t!("there is no about:{name} page", name));
                 }
             }
             return;
@@ -456,7 +460,7 @@ impl BrowserPane {
         std::thread::spawn(move || {
             let result = match fetcher.lock() {
                 Ok(mut fetcher) => fetcher.fetch(req).map_err(|e| format!("{e:#}")),
-                Err(_) => Err("the fetcher stopped after an earlier panic".to_string()),
+                Err(_) => Err(t!("the fetcher stopped after an earlier panic")),
             };
             let _ = tx.send(result);
         });
@@ -562,9 +566,9 @@ impl BrowserPane {
         let target = tab.pos as isize + delta;
         if target < 0 || target as usize >= tab.history.len() {
             ctx.notify(if delta < 0 {
-                "no earlier page in this tab"
+                t!("no earlier page in this tab")
             } else {
-                "no later page in this tab"
+                t!("no later page in this tab")
             });
             return;
         }
@@ -649,7 +653,7 @@ impl BrowserPane {
                 let url = Url::parse(&format!("about:{name}"));
                 match url {
                     Ok(url) => self.navigate(FetchRequest::get(url)),
-                    Err(_) => ctx.notify(format!("no about page named {name}")),
+                    Err(_) => ctx.notify(t!("no about page named {name}", name)),
                 }
             }
             Err(message) => ctx.notify(message),
@@ -661,7 +665,8 @@ impl BrowserPane {
         let url = self.current_url();
         let copied = robotou_core::clipboard::Clipboard::new().set(&url);
         ctx.notify(format!(
-            "copied {url}{}",
+            "{}{}",
+            t!("copied {url}", url),
             robotou_core::clipboard::copied_note(copied)
         ));
     }
@@ -669,7 +674,7 @@ impl BrowserPane {
     /// Writes the body of the active tab to the download folder.
     fn save_body(&self, ctx: &mut Ctx) {
         let Some(raw) = self.active_tab().raw.as_ref() else {
-            ctx.notify("nothing loaded to save");
+            ctx.notify(t!("nothing loaded to save"));
             return;
         };
         let dir = download_dir();
@@ -677,12 +682,12 @@ impl BrowserPane {
         let bytes = raw.bytes();
         let result = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, &bytes));
         match result {
-            Ok(()) => ctx.notify(format!(
-                "saved {} ({} KB)",
-                path.display(),
-                (bytes.len() + 512) / 1024
+            Ok(()) => ctx.notify(t!(
+                "saved {path} ({kb} KB)",
+                path = path.display(),
+                kb = (bytes.len() + 512) / 1024
             )),
-            Err(err) => ctx.notify(format!("save failed: {err}")),
+            Err(err) => ctx.notify(t!("save failed: {err}", err)),
         }
     }
 
@@ -697,9 +702,7 @@ impl BrowserPane {
                         changed = true;
                         None
                     }
-                    Err(TryRecvError::Disconnected) => {
-                        Some(Err("the download thread stopped".to_string()))
-                    }
+                    Err(TryRecvError::Disconnected) => Some(Err(t!("the download thread stopped"))),
                 },
                 _ => None,
             };
@@ -735,7 +738,7 @@ impl BrowserPane {
             "browser.search" => {
                 let query = args.join(" ");
                 if query.trim().is_empty() {
-                    ctx.notify("usage: web <query>");
+                    ctx.notify(t!("usage: web <query>"));
                 } else {
                     match search_url(&self.settings.search_url, &query) {
                         Ok(url) => self.navigate(FetchRequest::get(url)),
@@ -773,7 +776,7 @@ impl BrowserPane {
                 };
                 match self.pixels.as_mut() {
                     Some(view) => ctx.notify(view.zoom(step)),
-                    None => ctx.notify("zoom is for the pixel view: Alt+P"),
+                    None => ctx.notify(t!("zoom is for the pixel view: Alt+P")),
                 }
             }
             "browser.home" => {
@@ -1014,7 +1017,7 @@ impl Pane for BrowserPane {
 
     fn esc_hint(&self) -> String {
         if self.pixels.is_some() && self.address.is_none() {
-            "goes to the page".into()
+            t!("goes to the page")
         } else {
             "cancels".into()
         }

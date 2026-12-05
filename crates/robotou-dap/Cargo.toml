@@ -6,6 +6,7 @@ description = "Debugging for robotou: a Debug Adapter Protocol client and the de
 publish = false
 
 [dependencies]
+robotou-core = { path = "../robotou-core" }
 robotou-lsp = { path = "../robotou-lsp" }
 serde_json.workspace = true
 tracing.workspace = true
