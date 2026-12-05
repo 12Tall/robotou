@@ -12,7 +12,7 @@ use robotou_sql::{Cell, OpenMode};
 
 use super::SqlPane;
 
-fn display_cell(cell: &Cell) -> String {
+pub(super) fn display_cell(cell: &Cell) -> String {
     match cell {
         Cell::Null => "NULL".into(),
         Cell::Integer(n) => n.to_string(),
@@ -243,7 +243,7 @@ impl SqlPane {
         Paragraph::new(label)
             .style(Style::default().fg(Color::Cyan))
             .render(Rect::new(results.x, results.y, results.width, 1), buf);
-        let Some(result) = &self.result else {
+        if self.result.is_none() {
             Paragraph::new(tr(
                 "No results. sql tables lists tables; Ctrl+Enter runs the statement at the cursor.",
             ))
@@ -258,7 +258,7 @@ impl SqlPane {
                 buf,
             );
             return;
-        };
+        }
         if results.height < 2 {
             return;
         }
@@ -269,15 +269,12 @@ impl SqlPane {
         if visible_rows > 0 && self.selected >= self.top + visible_rows {
             self.top = self.selected + 1 - visible_rows;
         }
-        let width = results.width.clamp(1, 24);
-        let visible_cols = (results.width / width).max(1) as usize;
         // The columns shown follow the cell cursor.
-        self.col = self.col.min(result.columns.len().saturating_sub(1));
-        if self.col < self.left {
-            self.left = self.col;
-        } else if self.col >= self.left + visible_cols {
-            self.left = self.col + 1 - visible_cols;
-        }
+        self.follow_column();
+        let slots = self.column_slots();
+        let Some(result) = &self.result else {
+            return;
+        };
         // The data view's edits, when its table can be edited: rows of the page by key, then
         // the new rows after them.
         let edits = self
@@ -304,11 +301,8 @@ impl SqlPane {
                 truncated: false,
             }),
         };
-        for (slot, column) in (self.left..result.columns.len())
-            .take(visible_cols)
-            .enumerate()
-        {
-            let x = results.x.saturating_add(slot as u16 * width);
+        for &(column, at, width) in &slots {
+            let x = area.x.saturating_add(at);
             let cell_width = width
                 .saturating_sub(1)
                 .max(1)

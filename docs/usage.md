@@ -747,7 +747,11 @@ asking (press it again; the database file is untouched). `tab sql` shows the pan
 | Browse a table page by page | `v` on a `sql tables` row, or `sql go <table>`; in the right-click menu, "show all rows" opens the table selected in the tree or list (`sql rows`) |
 | Data view: next / previous page | `n` / `p` (results focused) |
 | Results: move the cell cursor | arrows (the columns shown follow it), or a click |
-| Data view: edit the selected cell (writable mode) | Enter or F2, type, Enter keeps / Esc drops; `sql null` sets NULL |
+| Results: a cell's whole value | rest the pointer on a cell whose value is cut (it shows up to 8 lines) |
+| Results: copy the selected cell's value | Ctrl+C (results focused), `sql copy-cell`, or right click on the cell / `v` |
+| Results: change a column's width | drag the right edge of its header; a double click on the edge fits it to the header and the rows shown |
+| Results: what Enter does on a cell (edit, open the structure, take a history entry) | a double click on it |
+| Data view: edit the selected cell (writable mode) | Enter, F2, a double click or `sql edit-cell` (right click / `e`), type, Enter keeps / Esc drops; `sql null` (right click / `l`) sets NULL |
 | Data view: add a new row | `+` or Insert |
 | Data view: mark the selected row deleted (again: unmark) | Delete |
 | Data view: save the edits (shows the statements first) / drop them | `sql save` or right click / `p`, Enter / `sql discard` |

@@ -668,6 +668,131 @@ fn structure_view_follows_foreign_keys_and_reports_missing_tables() {
     close(&mut p);
 }
 
+fn mouse_at(p: &mut SqlPane, kind: MouseEventKind, column: u16, row: u16, double: bool) {
+    let mut ctx = Ctx::new();
+    ctx.set_double_click(double);
+    p.handle_mouse(
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut ctx,
+    );
+}
+
+#[test]
+fn result_columns_resize_and_cells_answer_the_mouse() {
+    let left = MouseEventKind::Down(MouseButton::Left);
+    let long = "x".repeat(100);
+    let mut p = SqlPane::from_state(&Value::Null);
+    p.copies = Some(Vec::new());
+    p.result = Some(QueryResult {
+        columns: vec!["id".into(), "note".into()],
+        rows: vec![
+            vec![Cell::Integer(1), text(&long)],
+            vec![Cell::Integer(2), text("short")],
+        ],
+        truncated: false,
+        affected_rows: 0,
+        elapsed: Duration::ZERO,
+    });
+    screen(&mut p);
+    let (x0, header) = (p.result_area.x, p.result_area.y + 1);
+    let first_row = header + 1;
+    assert_eq!(p.column_at(x0 + 23), Some((0, true)), "the gap is the edge");
+    assert_eq!(p.column_at(x0 + 24), Some((1, false)));
+
+    // Dragging the first header's edge narrows the column; the next one moves along.
+    mouse_at(&mut p, left, x0 + 23, header, false);
+    mouse_at(
+        &mut p,
+        MouseEventKind::Drag(MouseButton::Left),
+        x0 + 13,
+        header,
+        false,
+    );
+    mouse_at(
+        &mut p,
+        MouseEventKind::Up(MouseButton::Left),
+        x0 + 13,
+        header,
+        false,
+    );
+    assert!(p.resizing.is_none());
+    assert_eq!(p.column_width(0), 14);
+    let shown = screen(&mut p);
+    let header_line = shown.lines().nth(usize::from(header)).unwrap();
+    let note_at = header_line[..header_line.find("note").unwrap()]
+        .chars()
+        .count();
+    assert_eq!(note_at, usize::from(x0 + 14), "{shown}");
+    // Not below the narrowest.
+    mouse_at(&mut p, left, x0 + 13, header, false);
+    mouse_at(
+        &mut p,
+        MouseEventKind::Drag(MouseButton::Left),
+        0,
+        header,
+        false,
+    );
+    mouse_at(
+        &mut p,
+        MouseEventKind::Up(MouseButton::Left),
+        0,
+        header,
+        false,
+    );
+    assert_eq!(p.column_width(0), MIN_COLUMN_WIDTH);
+    // A double click on the edge fits the header and the values ("id" and its sort mark).
+    let edge = x0 + MIN_COLUMN_WIDTH - 1;
+    mouse_at(&mut p, left, edge, header, true);
+    assert_eq!(p.column_width(0), 5);
+    assert!(p.resizing.is_none(), "a double click does not start a drag");
+    // The widths stay with these columns only.
+    p.result.as_mut().unwrap().columns = vec!["a".into(), "b".into()];
+    assert_eq!(p.column_width(0), COLUMN_WIDTH);
+    p.result.as_mut().unwrap().columns = vec!["id".into(), "note".into()];
+    assert_eq!(p.column_width(0), 5);
+
+    // Tooltips: a header names its column, a cut value shows whole, one that fits says nothing.
+    let note = x0 + 5;
+    assert_eq!(p.tooltip(note, header).unwrap()[0], "note");
+    let tip = p.tooltip(note, first_row).unwrap();
+    assert_eq!(tip.concat(), format!("\"{long}\""));
+    assert!(p.tooltip(note, first_row + 1).is_none());
+    assert!(p.tooltip(note, first_row + 2).is_none(), "below the rows");
+
+    // A right press selects the cell; the right-click menu starts with copying it.
+    mouse_at(
+        &mut p,
+        MouseEventKind::Down(MouseButton::Right),
+        x0,
+        first_row + 1,
+        false,
+    );
+    assert!(p.results_focus);
+    assert_eq!((p.selected, p.col), (1, 0));
+    assert_eq!(p.context_menu()[0].command, "sql.copy_cell".into());
+    key(&mut p, KeyCode::Char('c'), KeyModifiers::CONTROL);
+    mouse_at(&mut p, left, note, first_row, false);
+    assert_eq!((p.selected, p.col), (0, 1));
+    p.run_command("sql.copy_cell", &[], &mut Ctx::new());
+    assert_eq!(p.copies.as_deref().unwrap(), ["2".to_string(), long]);
+    // Under the last row nothing changes.
+    mouse_at(&mut p, left, x0, first_row + 5, false);
+    assert_eq!((p.selected, p.col), (0, 1));
+
+    // A double click does what Enter does: here a history entry goes into the draft.
+    p.result_kind = ResultKind::History;
+    p.history_rows = vec!["SELECT 1".into(), "SELECT 2".into()];
+    mouse_at(&mut p, left, x0, first_row + 1, false);
+    assert!(p.draft().is_empty(), "one click only selects");
+    mouse_at(&mut p, left, x0, first_row + 1, true);
+    assert_eq!(p.draft(), "SELECT 2");
+}
+
 #[test]
 fn data_view_pages_filters_and_sorts_read_only() {
     let f = Fixture::new();

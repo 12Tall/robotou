@@ -40,6 +40,10 @@ const AGENT_MAX_ROWS: usize = 500;
 const SNAPSHOT_ROWS: usize = 50;
 /// The table `sql copy sql` writes INSERTs for when none is named.
 const INSERT_TABLE: &str = "query_result";
+/// A result column's width, its gap included, until the user drags its header's edge.
+const COLUMN_WIDTH: u16 = 24;
+/// The narrowest a dragged column gets, its gap included.
+const MIN_COLUMN_WIDTH: u16 = 4;
 
 /// A `sql_query` call of the agent, answered when its result comes back.
 struct AgentCall {
@@ -169,6 +173,12 @@ pub struct SqlPane {
     /// The first column shown, and the selected one (the cell cursor's column).
     left: usize,
     col: usize,
+    /// Column widths (the header and its gap) the user set by dragging a header's right edge,
+    /// for the columns they were set for: a result with other columns starts again from
+    /// [`COLUMN_WIDTH`], while paging or sorting a table keeps them.
+    widths: (Vec<String>, Vec<u16>),
+    /// A header's right edge being dragged: the column, where the drag started, its width then.
+    resizing: Option<(usize, u16, u16)>,
     message: String,
     editor_area: Rect,
     result_area: Rect,
@@ -306,6 +316,8 @@ impl SqlPane {
             top: 0,
             left: 0,
             col: 0,
+            widths: (Vec::new(), Vec::new()),
+            resizing: None,
             editor_area: Rect::default(),
             result_area: Rect::default(),
             agent: None,
@@ -1118,11 +1130,134 @@ impl SqlPane {
         })
     }
 
-    /// The column whose header is at pane column `x` in the results, if any.
-    fn column_at(&self, x: u16) -> Option<String> {
-        let width = self.result_area.width.clamp(1, 24);
-        let slot = usize::from(x.checked_sub(self.result_area.x)? / width);
-        self.result.as_ref()?.columns.get(self.left + slot).cloned()
+    /// Column `column`'s width in the results, its gap included: dragged, or the default.
+    fn column_width(&self, column: usize) -> u16 {
+        let room = self.result_area.width.max(1);
+        let set = match &self.result {
+            Some(result) if self.widths.0 == result.columns => self.widths.1.get(column).copied(),
+            _ => None,
+        };
+        set.unwrap_or(COLUMN_WIDTH).clamp(1, room)
+    }
+
+    /// Sets column `column`'s width, its gap included.
+    fn set_column_width(&mut self, column: usize, width: u16) {
+        let Some(result) = &self.result else {
+            return;
+        };
+        if self.widths.0 != result.columns {
+            self.widths = (
+                result.columns.clone(),
+                vec![COLUMN_WIDTH; result.columns.len()],
+            );
+        }
+        let room = self.result_area.width.max(MIN_COLUMN_WIDTH);
+        if let Some(w) = self.widths.1.get_mut(column) {
+            *w = width.clamp(MIN_COLUMN_WIDTH, room);
+        }
+    }
+
+    /// The columns shown from the first one (`left`): each with its pane column and width,
+    /// its gap included. Only whole columns, but always at least one.
+    fn column_slots(&self) -> Vec<(usize, u16, u16)> {
+        let Some(result) = &self.result else {
+            return Vec::new();
+        };
+        let mut slots = Vec::new();
+        let mut x = 0u16;
+        for column in self.left..result.columns.len() {
+            let width = self.column_width(column);
+            if !slots.is_empty() && x.saturating_add(width) > self.result_area.width {
+                break;
+            }
+            slots.push((column, self.result_area.x + x, width));
+            x = x.saturating_add(width);
+        }
+        slots
+    }
+
+    /// Moves the first column shown so that the cell cursor's column is in view.
+    fn follow_column(&mut self) {
+        let columns = self.result.as_ref().map_or(0, |r| r.columns.len());
+        self.col = self.col.min(columns.saturating_sub(1));
+        if self.col < self.left {
+            self.left = self.col;
+        }
+        while self.left < self.col && !self.column_slots().iter().any(|s| s.0 == self.col) {
+            self.left += 1;
+        }
+    }
+
+    /// The column shown at pane column `x` in the results, and whether `x` is its right edge
+    /// (the gap after it, where dragging changes its width).
+    fn column_at(&self, x: u16) -> Option<(usize, bool)> {
+        self.column_slots()
+            .into_iter()
+            .find(|&(_, at, width)| x >= at && x < at + width)
+            .map(|(column, at, width)| (column, width > 1 && x == at + width - 1))
+    }
+
+    /// The width that fits column `column`'s header and the rows shown, its gap included.
+    fn fitting_width(&self, column: usize) -> u16 {
+        use unicode_width::UnicodeWidthStr;
+        let Some(result) = &self.result else {
+            return COLUMN_WIDTH;
+        };
+        let header = result
+            .columns
+            .get(column)
+            .map_or(0, |name| name.width() + 2);
+        let rows = self.result_area.height.saturating_sub(2) as usize;
+        let cells = result
+            .rows
+            .iter()
+            .skip(self.top)
+            .take(rows)
+            .filter_map(|row| row.get(column))
+            .map(|cell| draw::display_cell(cell).width())
+            .max()
+            .unwrap_or(0);
+        u16::try_from(header.max(cells) + 1).unwrap_or(u16::MAX)
+    }
+
+    /// The selected cell's value as text, for copying: a string without its quotes; a BLOB
+    /// has none.
+    fn cell_value(&self) -> Result<(String, bool)> {
+        let cell = self
+            .result
+            .as_ref()
+            .and_then(|r| r.rows.get(self.selected))
+            .and_then(|row| row.get(self.col))
+            .context(t!("No cell is selected"))?;
+        Ok(match cell {
+            Cell::Null => ("NULL".into(), false),
+            Cell::Integer(n) => (n.to_string(), false),
+            Cell::Real(n) => (n.to_string(), false),
+            Cell::Text { text, truncated } => (text.clone(), *truncated),
+            Cell::Blob { .. } => bail!(t!("A BLOB cannot be copied as text")),
+        })
+    }
+
+    /// `sql copy-cell`: the selected cell's value to the clipboard.
+    fn copy_cell(&mut self) -> Result<()> {
+        let (text, truncated) = self.cell_value()?;
+        let copied = match &mut self.copies {
+            Some(copies) => {
+                copies.push(text.clone());
+                Copied::System
+            }
+            None => self.editor.copy_to_clipboard(&text),
+        };
+        self.message = if truncated {
+            t!(
+                "Copied the cell's first {chars} characters (the rest was not read){note}",
+                chars = text.chars().count(),
+                note = copied_note(copied)
+            )
+        } else {
+            t!("Copied the cell{note}", note = copied_note(copied))
+        };
+        Ok(())
     }
 
     /// Notes the statement just sent to the worker, for the log.
@@ -1852,6 +1987,7 @@ impl SqlPane {
                 Ok(())
             }
             "sql.null" => self.set_null(),
+            "sql.edit_cell" => self.start_cell_edit(),
             "sql.save" => self.preview_save(),
             "sql.discard" => {
                 let edits = self
@@ -1926,6 +2062,7 @@ impl SqlPane {
             }
             "sql.sort" => self.sort_command(args),
             "sql.copy" => self.copy(args),
+            "sql.copy_cell" => self.copy_cell(),
             "sql.history" => self.show_history(&args.join(" ")),
             "sql.export" => self.export_file(args),
             "sql.log" => {
@@ -2043,6 +2180,11 @@ pub fn commands() -> Vec<CommandSpec> {
             "sql rows",
         ),
         (
+            "sql.edit_cell",
+            "SQL: edit the data view's selected cell",
+            "sql edit-cell",
+        ),
+        (
             "sql.null",
             "SQL: set the data view's selected cell to NULL",
             "sql null",
@@ -2071,6 +2213,11 @@ pub fn commands() -> Vec<CommandSpec> {
             "sql.copy",
             "SQL: copy result as CSV, JSON, Markdown or INSERTs",
             "sql copy",
+        ),
+        (
+            "sql.copy_cell",
+            "SQL: copy the selected cell's value",
+            "sql copy-cell",
         ),
         (
             "sql.export",
@@ -2216,6 +2363,73 @@ impl Pane for SqlPane {
             command: command.into(),
         })
         .collect()
+    }
+    fn context_menu(&self) -> Vec<MenuItem> {
+        let mut items = Vec::new();
+        if !self.panel && self.results_focus && self.result.is_some() {
+            items.push(MenuItem {
+                key: "v".into(),
+                label: "copy cell value".into(),
+                command: "sql.copy_cell".into(),
+            });
+            if self.result_kind == ResultKind::Data && self.edits.is_some() {
+                for (key, label, command) in [
+                    ("e", "edit cell", "sql.edit_cell"),
+                    ("l", "set cell to NULL", "sql.null"),
+                ] {
+                    items.push(MenuItem {
+                        key: key.into(),
+                        label: label.into(),
+                        command: command.into(),
+                    });
+                }
+            }
+        }
+        items.extend(self.menu());
+        items
+    }
+    fn tooltip(&self, column: u16, row: u16) -> Option<Vec<String>> {
+        if self.panel || !self.result_area.contains((column, row).into()) {
+            return None;
+        }
+        let result = self.result.as_ref()?;
+        let (index, edge) = self.column_at(column)?;
+        let name = result.columns.get(index)?;
+        if row == self.result_area.y + 1 {
+            let mut lines = vec![name.clone()];
+            if edge {
+                lines.push(tr("Drag to change the width; double-click to fit").to_string());
+            } else if self.result_kind == ResultKind::Data {
+                lines.push(tr("Click to sort by this column").to_string());
+            }
+            return Some(lines);
+        }
+        let line = self.top + usize::from(row.checked_sub(self.result_area.y + 2)?);
+        let cell = result.rows.get(line)?.get(index)?;
+        let text = draw::display_cell(cell);
+        let room = usize::from(self.column_width(index).saturating_sub(1));
+        let cut = matches!(
+            cell,
+            Cell::Text {
+                truncated: true,
+                ..
+            }
+        );
+        if unicode_width::UnicodeWidthStr::width(text.as_str()) <= room && !cut {
+            return None;
+        }
+        // The whole value, a few lines of it at most.
+        const WIDTH: usize = 60;
+        const LINES: usize = 8;
+        let chars: Vec<char> = text.chars().collect();
+        let mut lines: Vec<String> = chars.chunks(WIDTH).map(|c| c.iter().collect()).collect();
+        if lines.len() > LINES {
+            lines.truncate(LINES);
+            lines.push(t!("… {chars} characters in all", chars = chars.len()));
+        } else if cut {
+            lines.push(tr("(only the start was read)").to_string());
+        }
+        Some(lines)
     }
     fn unsaved_files(&self) -> Vec<String> {
         let mut unsaved = Vec::new();
@@ -2459,6 +2673,11 @@ impl Pane for SqlPane {
             }
             return self.editor.handle_key(key, ctx);
         }
+        if key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL {
+            let result = self.copy_cell();
+            self.report(result, ctx);
+            return Handled::Yes;
+        }
         let page = self.result_area.height.saturating_sub(2).max(1) as isize;
         match key.code {
             KeyCode::Up => self.move_result(-1),
@@ -2555,6 +2774,20 @@ impl Pane for SqlPane {
         {
             return Handled::Yes;
         }
+        if let Some((column, from, width)) = self.resizing {
+            match ev.kind {
+                MouseEventKind::Drag(MouseButton::Left) => {
+                    let to = i32::from(width) + i32::from(ev.column) - i32::from(from);
+                    self.set_column_width(column, to.clamp(0, i32::from(u16::MAX)) as u16);
+                    return Handled::Yes;
+                }
+                MouseEventKind::Up(MouseButton::Left) => {
+                    self.resizing = None;
+                    return Handled::Yes;
+                }
+                _ => self.resizing = None,
+            }
+        }
         if self.tree.area.contains((ev.column, ev.row).into()) {
             let row = usize::from(ev.row - self.tree.area.y);
             match ev.kind {
@@ -2584,30 +2817,59 @@ impl Pane for SqlPane {
         if self.result_area.contains((ev.column, ev.row).into()) {
             self.tree.focus = false;
             self.focus_results();
+            let header = ev.row == self.result_area.y + 1;
             match ev.kind {
                 MouseEventKind::ScrollDown => self.move_result(3),
                 MouseEventKind::ScrollUp => self.move_result(-3),
+                // A header's right edge: dragging changes the column's width, a double click
+                // fits it to the header and the rows shown.
                 MouseEventKind::Down(MouseButton::Left)
-                    if ev.row == self.result_area.y + 1
-                        && self.result_kind == ResultKind::Data
-                        && !self.busy() =>
+                    if header && matches!(self.column_at(ev.column), Some((_, true))) =>
                 {
-                    if let Some(column) = self.column_at(ev.column) {
+                    let Some((column, _)) = self.column_at(ev.column) else {
+                        return Handled::Yes;
+                    };
+                    if ctx.double_click() {
+                        self.set_column_width(column, self.fitting_width(column));
+                    } else {
+                        self.resizing = Some((column, ev.column, self.column_width(column)));
+                    }
+                }
+                // Elsewhere on a data view's header: sort by that column.
+                MouseEventKind::Down(MouseButton::Left)
+                    if header && self.result_kind == ResultKind::Data && !self.busy() =>
+                {
+                    let name = self
+                        .column_at(ev.column)
+                        .and_then(|(c, _)| self.result.as_ref()?.columns.get(c).cloned());
+                    if let Some(name) = name {
                         let result = self.change_view(|view| {
-                            view.cycle_sort(&column);
+                            view.cycle_sort(&name);
                             true
                         });
                         self.report(result, ctx);
                     }
                 }
-                MouseEventKind::Down(MouseButton::Left) if ev.row >= self.result_area.y + 2 => {
+                // A cell: selects it; a double click does what Enter does there (edit the
+                // cell of a data view, open a table's structure, take a history entry). A
+                // right press selects the cell the right-click menu then works on.
+                MouseEventKind::Down(button @ (MouseButton::Left | MouseButton::Right))
+                    if ev.row >= self.result_area.y + 2 =>
+                {
                     let row = self.top + (ev.row - self.result_area.y - 2) as usize;
-                    self.selected = row.min(self.row_count().saturating_sub(1));
-                    // The cell under the pointer.
-                    let width = self.result_area.width.clamp(1, 24);
-                    let slot = usize::from((ev.column - self.result_area.x) / width);
-                    let columns = self.result.as_ref().map_or(0, |r| r.columns.len());
-                    self.col = (self.left + slot).min(columns.saturating_sub(1));
+                    if row >= self.row_count() {
+                        return Handled::Yes;
+                    }
+                    let Some((column, _)) = self.column_at(ev.column) else {
+                        return Handled::Yes;
+                    };
+                    let again = self.selected == row && self.col == column;
+                    self.selected = row;
+                    self.col = column;
+                    if button == MouseButton::Left && again && ctx.double_click() {
+                        return self
+                            .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), ctx);
+                    }
                 }
                 _ => {}
             }
