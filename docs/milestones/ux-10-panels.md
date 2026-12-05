@@ -1,0 +1,68 @@
+# UX-10: SQL and Mail as side panels
+
+Asked for on 2026-12-05: "maybe sql mail in the left aside, like file tree and git". Today SQL
+and Mail are workspace tabs (`2 sql`, `5 mail`), each a whole screen with its own tree or list
+inside. After UX-10 they work like the files tree: the tree is a panel on the left, and what it
+opens (a query console, a table's rows, a folder of mail, a message) is a tab in the main area,
+next to the open files.
+
+## 1. What it looks like
+
+```
+ File Edit View Go Run Help │ 1 code  2 server       files git db mail │ term agent
+ db ────────────┬ main.rs × │ app.db: users × │ Inbox × │ Re: build × ──────────────
+ ▾ app.db       │ SELECT * FROM users LIMIT 100;
+   ▸ users      │ ───────────────────────────────────────────────
+   ▸ orders     │  id │ name  │ email
+ ▸ prod (pg)    │   1 │ …
+```
+
+- The left column holds **files, git, db, mail**. Each has its word in the top row, a View menu
+  entry, a key (Alt+1 files, Alt+9 git, **Alt+8 db**, **Alt+7 mail**: free in the JetBrains
+  table) and its command (`panel.toggle_db`, `panel.toggle_mail`). New workspaces show files
+  and git as now; db and mail show when toggled, then stay per tab like the others. Shown
+  panels share the column top to bottom.
+- **db panel**: connections → schemas → tables, from the same `sql` connection settings as
+  today. Enter or a double click on a table opens its rows in a console tab (`SELECT * … LIMIT
+  100`, run at once); on a connection, a new console. `n` new connection (the wizard), `r`
+  refresh, Delete removes one (asks). A `.db` file opened from the files tree goes there too.
+- **mail panel**: accounts → folders, behind the vault passphrase shared with 2FA (the lock
+  shows in the panel). Enter on a folder opens its message list as a tab; Enter on a message
+  opens it as a tab; `c` writes a new mail in a tab.
+- The workspace tabs `sql` and `mail` go: the numbered tabs are the projects (and web, otp,
+  settings, decided separately). `tab sql` and `tab mail` show and focus the panels.
+
+## 2. Tabs of any kind in the main area
+
+The main area is a split tree whose leaves are panes; the editor's files are tabs inside one
+editor pane. A leaf becomes a **stack**: one or more panes, one shown, and the tab row above it
+lists the editor's files and the stack's other panes alike (`main.rs × │ app.db: users ×`).
+
+- Ctrl+Tab and Alt+←/→ go through all of them in order; Ctrl+F4 closes the shown one (a dirty
+  console asks, as a file does); a middle click closes; a drag reorders (UX-9.4).
+- Opening a console or a message puts it in the stack that had focus last, after its current
+  tab; the same table or message again goes to its tab instead of a second one.
+- Sessions save the stacks; an older session's leaf loads as a stack of one.
+
+## 3. Panes
+
+- **SQL console** (from `SqlPane`, without its tree column): one connection, its editor, the
+  result grid, the log; each console owns its connection, as now. Ctrl+Enter, cell editing and
+  the agent tools are unchanged. Its tab is named `<connection>: <table>` or `<connection>:
+  console N`.
+- **db panel** (new, small): the tree of `sql/tree.rs` and the wizard. It opens its own
+  connection to read schemas, apart from the consoles, so browsing never waits on a long query.
+- **mail folder** and **message** tabs (from `MailPane`'s list and reading views); the **mail
+  panel** (new) has accounts and folders. One vault, unlocked once for all of them.
+
+## 4. Order
+
+1. UX-10.1: stacks in the main area (core layout, the tab row, keys, sessions), with the
+   existing panes; no visible change but `split`/`open` putting a pane into a stack.
+2. UX-10.2: the db panel and SQL consoles in stacks; the `sql` tab goes.
+3. UX-10.3: the mail panel, folder and message tabs; the `mail` tab goes.
+4. UX-10.4: session migration (a saved `sql` tab's consoles and a `mail` tab open as panels and
+   tabs), usage.md, zh-CN and ja.
+
+Each with tests at the app level (keys, clicks, sessions) and screen snapshots at 100 and 200
+columns.
