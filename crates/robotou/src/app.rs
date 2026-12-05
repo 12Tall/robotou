@@ -723,6 +723,11 @@ impl App {
             .lookup(&key, Some(&context))
             .map(|b| (b.command.0.clone(), b.args.clone()));
         if let Some((id, args)) = hit {
+            // The key is the pane's after all (the shell's Ctrl+B in the VS Code preset).
+            if id == "pane.key" {
+                self.dispatch_to_pane(key);
+                return;
+            }
             // Ctrl+F4 closes the file tab while the editor has several; with one file it closes
             // the pane, as it always did.
             if id == "editor.close_tab" && self.focused_sub_tab_count() <= 1 {

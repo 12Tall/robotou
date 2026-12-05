@@ -850,6 +850,11 @@ pub const SETTINGS: &[(&str, &str, &str)] = &[
         "Language of robotou's text: auto, en, zh-CN, ja",
     ),
     (
+        "keys",
+        "preset",
+        "Key preset: jetbrains (default) or vscode",
+    ),
+    (
         "agent",
         "provider",
         "The agent's provider: claude, ollama, …",

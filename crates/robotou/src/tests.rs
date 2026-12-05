@@ -2084,3 +2084,32 @@ fn settings_are_found_in_the_palette_and_open_the_settings_tab() {
     assert!(matches!(app.mode, Mode::Normal));
     assert_eq!(active_name(&app), "settings");
 }
+
+#[test]
+fn keys_preset_vscode_comes_from_config_and_the_shell_keeps_ctrl_b() {
+    let (keymap, notice) = crate::persist::preset_keymap("[keys]\npreset = \"vscode\"\n");
+    assert_eq!(keymap, Keymap::vscode());
+    assert!(notice.is_none());
+    let (keymap, notice) = crate::persist::preset_keymap("");
+    assert_eq!(keymap, Keymap::defaults());
+    assert!(notice.is_none());
+    let (keymap, notice) = crate::persist::preset_keymap("[keys]\npreset = \"emacs\"\n");
+    assert_eq!(keymap, Keymap::defaults());
+    assert!(notice.unwrap().contains("emacs"));
+    use crate::panes::settings::storage_kind_config_validates as validates;
+    assert!(validates("[keys]\npreset = \"vscode\"\n").is_ok());
+    assert!(validates("[keys]\npreset = \"emacs\"\n").is_err());
+
+    let mut app = App::new_default();
+    app.keymap = Keymap::vscode();
+    // Outside the terminal Ctrl+B is the files panel, as in VS Code: it is focused.
+    press(&mut app, KeyCode::Char('b'), KeyModifiers::CONTROL);
+    assert_eq!(app.focus, Focus::Dock(DockKind::Files));
+    // In the terminal it is the shell's.
+    app.execute("panel.toggle_terminal", Vec::new()).unwrap();
+    assert_eq!(app.focus, Focus::Dock(DockKind::Terminal));
+    let files = DockKind::Files.visible(app.ws.active_tab());
+    press(&mut app, KeyCode::Char('b'), KeyModifiers::CONTROL);
+    assert_eq!(DockKind::Files.visible(app.ws.active_tab()), files);
+    assert_eq!(app.focus, Focus::Dock(DockKind::Terminal));
+}

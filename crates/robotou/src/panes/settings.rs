@@ -364,6 +364,12 @@ fn config_summary(path: &std::path::Path) -> Vec<Line<'static>> {
     lines
 }
 
+/// Whether a `config.toml` text would be saved: the same checks as `settings save`.
+#[cfg(test)]
+pub(crate) fn storage_kind_config_validates(text: &str) -> Result<()> {
+    FileKind::Config.validate(text)
+}
+
 pub fn commands() -> Vec<CommandSpec> {
     [
         ("settings.config", "Settings: edit config.toml", "settings"),

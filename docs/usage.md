@@ -30,6 +30,27 @@ Alt+F12 for the terminal. Panes are separated by a line; the focused pane's titl
 | Quit, leaving its terminals running (`robotou` resumes) | `detach` (Ctrl+Alt+D) |
 | Show bindings | `keys` |
 
+The keys above are JetBrains'. For VS Code's, set the preset in `config.toml` (it is read at
+start; restart robotou after changing it):
+
+```toml
+[keys]
+preset = "vscode"   # default: "jetbrains"
+```
+
+| Action | VS Code preset |
+| --- | --- |
+| Search files / all actions / symbols of the file | Ctrl+P (fallback Alt+P) / Ctrl+Shift+P or F1 (fallback Alt+Shift+P) / Ctrl+Shift+O |
+| Go to definition / usages / rename / quick fix / format | F12 / Shift+F12 / F2 / Ctrl+. (or Alt+Enter) / Shift+Alt+F |
+| Hover | Ctrl+K (VS Code's Ctrl+K Ctrl+I: robotou keys are single presses) |
+| Replace / close file / back, forward | Ctrl+H / Ctrl+W / Alt+Left, Alt+Right |
+| Terminal / files / git panel / Problems | Ctrl+` (or Alt+F12) / Ctrl+B or Ctrl+Shift+E / Ctrl+Shift+G / Ctrl+Shift+M |
+| Next / previous problem | F8 / Shift+F8 |
+
+Find (Ctrl+F), go to line (Ctrl+G), the debug keys and robotou's own keys are the same in both.
+In the terminal, Ctrl+B, Ctrl+P and Ctrl+W stay the shell's. `keymap.toml` applies over either
+preset.
+
 Esc belongs to the focused pane and only cancels: it closes a popup, a search or a selection, and
 in the terminal it goes to the program. It never opens anything.
 

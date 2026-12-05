@@ -211,3 +211,7 @@ useful.
   and focus, again hides), Alt+6 Problems, Alt+5 Debug, Ctrl+Shift+F12 hides every panel and
   brings the same ones back, Ctrl+E recent files in the editor (the shell keeps Ctrl+E). Alt+2…4,
   7, 8 are free; `pane.focus <n>` stays as a command. The VS Code preset and the hint row follow.
+- UX-9.3 (VS Code preset): `[keys] preset = "vscode"` as in the table above, with two changes:
+  hover is Ctrl+K alone (key sequences are not supported), and the terminal keeps the shell's
+  Ctrl+B, Ctrl+P and Ctrl+W (`pane.key` bindings pass a key on to the pane). Ctrl+H replaces.
+  An unknown preset falls back to JetBrains with a notice.
