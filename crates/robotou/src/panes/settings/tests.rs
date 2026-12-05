@@ -473,3 +473,58 @@ fn the_provider_wizard_waits_for_a_dirty_draft_and_esc_leaves_it() {
     assert!(p.wizard.is_none());
     assert!(!dir.path().join("keys").exists());
 }
+
+#[test]
+fn the_form_saves_each_change_to_config_toml_keeping_the_rest() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("config.toml");
+    fs::write(&path, "# mine\n[agent]\neffort = \"high\"\n").unwrap();
+    let mut p = SettingsPane::with_dir(Some(dir.path().into()));
+    let mut ctx = Ctx::new();
+    // As the palette's settings row does.
+    p.run_command("settings.show", &["ui.language".into()], &mut ctx);
+    key(&mut p, KeyCode::Right);
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(
+        text.starts_with("# mine\n[agent]\neffort = \"high\"\n"),
+        "{text}"
+    );
+    assert!(text.contains("[ui]\nlanguage = \"en\""), "{text}");
+    assert!(p.restart_required);
+    assert!(screen(&mut p).contains("Saved language"));
+    // A value that does not pass the checks is not saved, and the pane says why.
+    p.run_command("settings.show", &["agent.max_tool_rounds".into()], &mut ctx);
+    key(&mut p, KeyCode::Enter);
+    for c in "500".chars() {
+        key(&mut p, KeyCode::Char(c));
+    }
+    key(&mut p, KeyCode::Enter);
+    assert!(p
+        .error
+        .as_deref()
+        .unwrap_or_default()
+        .contains("max_tool_rounds"));
+    assert!(!fs::read_to_string(&path).unwrap().contains("500"));
+    key(&mut p, KeyCode::Esc);
+    // Del puts a setting back to its default.
+    p.run_command("settings.show", &["agent.effort".into()], &mut ctx);
+    key(&mut p, KeyCode::Delete);
+    assert!(!fs::read_to_string(&path).unwrap().contains("effort"));
+    // A click on a toggle's value switches it.
+    p.run_command("settings.show", &["files.icons".into()], &mut ctx);
+    let shown = screen(&mut p);
+    let (y, line) = shown
+        .lines()
+        .enumerate()
+        .find(|(_, l)| l.contains(" icons "))
+        .unwrap();
+    let x = line.find("[x]").unwrap() as u16;
+    let click = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: x,
+        row: y as u16,
+        modifiers: KeyModifiers::NONE,
+    };
+    p.handle_mouse(click, &mut ctx);
+    assert!(fs::read_to_string(&path).unwrap().contains("icons = false"));
+}

@@ -118,6 +118,13 @@ impl LspConfig {
         Ok(config)
     }
 
+    /// Every configured language, enabled or not, with its command.
+    pub fn languages(&self) -> impl Iterator<Item = (&str, &[String])> {
+        self.servers
+            .iter()
+            .map(|(language, server)| (language.as_str(), server.command.as_slice()))
+    }
+
     /// The server for a language, when one is configured and enabled.
     pub fn server(&self, language: &str) -> Option<&ServerConfig> {
         self.servers

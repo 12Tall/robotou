@@ -841,8 +841,8 @@ impl App {
     }
 }
 
-/// The settings the palette finds: `(section, key, what it does)`. Each opens `config.toml` at
-/// its line, or at its section when the key is not set yet.
+/// The settings the palette finds: `(section, key, what it does)`. Each opens the settings
+/// form at its row.
 pub const SETTINGS: &[(&str, &str, &str)] = &[
     (
         "ui",
@@ -903,15 +903,14 @@ fn fuzzy_order(names: &[String], query: &str) -> Vec<usize> {
 }
 
 impl App {
-    /// Opens `config.toml` in the Settings tab and finds the setting in it.
+    /// Opens the settings form in the Settings tab at the setting.
     fn open_setting(&mut self, section: &str, key: &str) {
-        self.run_command("settings.config", Vec::new());
-        let needle = if key.is_empty() {
-            format!("[{section}")
+        let name = if key.is_empty() {
+            section.to_string()
         } else {
-            key.to_string()
+            format!("{section}.{key}")
         };
-        self.run_command("editor.find", vec![needle]);
+        self.run_command("settings.show", vec![name]);
     }
 }
 
