@@ -179,6 +179,82 @@ still open it at once. Enter or Tab takes the item; Esc closes it, and it stays 
 word ends. `[editor] auto_complete = false` goes back to Ctrl+Space only. The palette completes
 as you type already.
 
+## 4. Bars (UX-9.6)
+
+The user asked for smarter bars and chose (plan inputs U-100 to U-102): menu words at the top,
+a status row of clickable items with place and git, problems, cursor and language, and messages,
+and a hint row that follows the context and learns.
+
+### The top row
+
+```
+ File  Edit  View  Go  Run  Help │ 1 code  2 sql ●  3 web │  main ⇡1   🔍   files  git³  term²  agent●
+```
+
+- **Menus** File, Edit, View, Go, Run, Help: a click, or Alt+F / Alt+E / Alt+V / Alt+G / Alt+U
+  (Run, as JetBrains; Alt+R is the find bar's regex) / Alt+H. In the terminal Alt+F stays the
+  shell's (forward a word). In an open menu ←/→ go to the next menu, ↑↓ choose, Enter runs, Esc
+  closes. Every entry shows its key as the current preset and `keymap.toml` bind it, and entries
+  that do nothing in the focused pane are dimmed. Below 90 columns the words fold into `≡`.
+- **Tabs** carry a mark: `●` unsaved files, `⟳` the agent or a run working, `⇄` a remote host.
+  When they do not fit they shrink to their numbers, then the rest go behind `+N`.
+- **Git**: the branch with commits ahead `⇡` and behind `⇣`; a click opens the git panel.
+- **🔍** opens the palette on everything.
+- **Panel toggles** show a count or state: changed files on `git`, sessions on `term`, `●` while
+  the agent works.
+
+| Menu | Entries |
+| --- | --- |
+| File | Open folder…, Connect to host…, Recent workspaces and sessions…, Save, Save all, Save session as…, Settings, Detach, Quit |
+| Edit | Undo, Redo, Cut, Copy, Paste, Find, Replace, Duplicate line, Comment, Format, Rename |
+| View | Files, Git, Terminal, Agent panels; Problems; Debug; Hide all panels; Split right / down; Zoom; Close pane; next / previous workspace |
+| Go | Search everywhere, Actions, Symbol, Line, Definition, Usages, Back, Forward, Next / previous problem, Next / previous file |
+| Run | Continue, Stop, Toggle breakpoint, Step over / into / out, Debug pane, Run a command in the terminal… |
+| Help | Keys, What to type in the palette, Check for updates, About robotou |
+
+### The status row
+
+```
+ ⇄ dev ✓ │  main ⇡1 │ ⊘ 2  ⚠ 5 │ Saved effort. Restart robotou to use it.   │ Ln 12, Col 4 │ Rust ✓
+```
+
+Left to right, each a click target:
+
+| Item | Shows | Click |
+| --- | --- | --- |
+| Place | `⌂ local`, or `⇄ host` and its connection state | the connection's menu (reconnect, ports, terminal on the host, close) |
+| Git | branch, `⇡` ahead, `⇣` behind; nothing outside a repository | git panel |
+| Problems | `⊘` errors and `⚠` warnings in open files | Problems |
+| Message | the last message, highlighted for a few seconds | the last 50 messages in a list |
+| Cursor | `Ln, Col` (and the selection's size) in an editor | the palette on `:` |
+| Language | the file's language and its server: `✓` running, `⟳` starting, `✗` failed, nothing without one | `lsp status` |
+
+The mode badge (`WORK`) goes; while the palette or a menu is open its name shows in the place of
+the message.
+
+### The hint row
+
+The focused pane's keys for what is under the cursor, not a fixed list:
+
+- in the editor: with a selection, copy, cut, comment; on an error, quick fix (Alt+Enter) and the
+  message; on a name the language server knows, definition and usages; unsaved, save;
+- in the files tree: on a file, open, rename, delete; on a folder, new file;
+- elsewhere the pane's own list, as now.
+
+It learns: every command run counts in `<data>/hints.json`. A hint whose command was run five
+times by its key gives its place to one not used yet, so the row teaches new keys instead of
+repeating known ones; "search" and "all actions" stay until each was used three times.
+`[ui] hints = "smart"` (default), `"always"` (no learning) or `"off"` (the row goes and the panes
+get it), also in the settings form.
+
+### Order
+
+1. UX-9.6a: the status row.
+2. UX-9.6b: the top row and the menus.
+3. UX-9.6c: the hint row, its learning and `[ui] hints`.
+
+Each with snapshots at 80, 120 and 200 columns, click tests on every item, zh-CN and ja.
+
 ## Order of work and checks
 
 1. **UX-9.2 palette**, with the old entry points removed in the same PR so there is never two
