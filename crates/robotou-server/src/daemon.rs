@@ -395,9 +395,7 @@ impl Server {
     /// Stops accepting: the accept loop is woken by a connection of its own.
     fn shut_down(&self) {
         if !self.stop.swap(true, Ordering::Relaxed) {
-            if let Ok(name) = self.place.name() {
-                let _ = Stream::connect(name);
-            }
+            let _ = self.place.connect();
         }
     }
 

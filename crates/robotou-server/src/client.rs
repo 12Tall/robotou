@@ -32,7 +32,7 @@ impl Client {
     /// Connects to the server at `place`. An error of kind `NotFound` or `ConnectionRefused`
     /// means no server runs there.
     pub fn connect(place: &Place) -> io::Result<Client> {
-        let stream = Stream::connect(place.name()?)?;
+        let stream = place.connect()?;
         let token = place.read_token().unwrap_or_default();
         // Named pipes have no timeouts: there the handshake waits as long as it takes.
         let _ = stream.set_recv_timeout(Some(Duration::from_secs(10)));

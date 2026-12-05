@@ -171,8 +171,7 @@ fn kill_ends_a_session_and_its_clients_hear_of_it() {
 fn clients_without_the_token_or_of_another_version_are_refused() {
     let server = TestServer::start();
     let hello = |version: u32, token: &str| -> Welcome {
-        use interprocess::local_socket::{prelude::*, Stream};
-        let stream = Stream::connect(server.place.name().unwrap()).unwrap();
+        let stream = server.place.connect().unwrap();
         write_frame(
             &mut &stream,
             &Frame::json(
