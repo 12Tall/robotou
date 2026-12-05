@@ -12,6 +12,7 @@ pub mod probe;
 pub mod quote;
 pub mod sftp;
 pub mod ssh;
+pub mod windows;
 
 pub use backend::{Base, Fetched, RemoteBackend, RemoteFiles, StoreError, Version};
 pub use connection::{Connection, ConnectionState};

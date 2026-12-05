@@ -38,6 +38,11 @@ pub struct Capabilities {
 }
 
 impl Capabilities {
+    /// Whether the host is Windows: its commands are `cmd` lines (see [`crate::windows`]).
+    pub fn is_windows(&self) -> bool {
+        self.os == "Windows"
+    }
+
     /// A one-line summary for the status line, e.g. `Linux x86_64 · tmux 3.5a · git · sftp`.
     pub fn summary(&self) -> String {
         let mut parts = vec![format!("{} {}", self.os, self.arch)];
@@ -128,14 +133,39 @@ pub fn parse(stdout: &str) -> Result<Capabilities, String> {
     Err(t!("the probe's report was cut off (no end marker)"))
 }
 
-/// Runs the probe on `destination`.
+/// Runs the probe on `destination`: the POSIX one, then, when the host did not run that, the
+/// Windows one (see [`crate::windows`]). Login and connection errors come back at once.
 pub fn run(
     transport: &dyn Transport,
     destination: &str,
     timeout: Duration,
     cancel: &AtomicBool,
 ) -> Result<Capabilities, SshError> {
-    let out = transport.run(destination, &command(), timeout, cancel)?;
+    match run_one(transport, destination, &command(), timeout, cancel) {
+        Err(SshError::Failed(posix)) => {
+            let windows = crate::windows::probe_command();
+            match run_one(transport, destination, &windows, timeout, cancel) {
+                Ok(mut caps) if caps.is_windows() => {
+                    crate::windows::normalize(&mut caps);
+                    Ok(caps)
+                }
+                Err(e @ (SshError::Cancelled | SshError::TimedOut)) => Err(e),
+                // Not Windows either: what the POSIX probe said is the better reason.
+                _ => Err(SshError::Failed(posix)),
+            }
+        }
+        other => other,
+    }
+}
+
+fn run_one(
+    transport: &dyn Transport,
+    destination: &str,
+    command: &str,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<Capabilities, SshError> {
+    let out = transport.run(destination, command, timeout, cancel)?;
     if out.status != Some(0) {
         return Err(SshError::Failed(t!(
             "the probe exited with {status}: {stderr}",
@@ -181,6 +211,91 @@ mod tests {
             parse("robotou-probe-begin\nrobotou-probe-end\n").is_err(),
             "no os"
         );
+    }
+
+    /// Answers the POSIX probe with `posix` and the Windows one with `windows`.
+    struct TwoProbes {
+        posix: Result<crate::ssh::RunOutput, SshError>,
+        windows: Result<crate::ssh::RunOutput, SshError>,
+        runs: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl Transport for TwoProbes {
+        fn run(
+            &self,
+            _destination: &str,
+            remote_command: &str,
+            _timeout: Duration,
+            _cancel: &AtomicBool,
+        ) -> Result<crate::ssh::RunOutput, SshError> {
+            self.runs.lock().unwrap().push(remote_command.into());
+            if remote_command.starts_with("sh -c") {
+                self.posix.clone()
+            } else {
+                self.windows.clone()
+            }
+        }
+    }
+
+    fn out(status: i32, stdout: &str, stderr: &str) -> Result<crate::ssh::RunOutput, SshError> {
+        Ok(crate::ssh::RunOutput {
+            status: Some(status),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: stderr.into(),
+        })
+    }
+
+    fn probe(fake: &TwoProbes) -> Result<Capabilities, SshError> {
+        run(fake, "h", Duration::from_secs(1), &AtomicBool::new(false))
+    }
+
+    #[test]
+    fn a_host_without_sh_is_asked_as_windows() {
+        let fake = TwoProbes {
+            posix: out(1, "", "'sh' is not recognized as an internal or external command"),
+            windows: out(
+                0,
+                "robotou-probe-begin\r\nos=Windows\r\narch=AMD64\r\nhostname=WIN\r\nhome=C:\\Users\\me\r\nshell=C:\\Windows\\system32\\cmd.exe\r\nserver=C:\\Users\\me\\.robotou\\bin\\robotou.exe\r\nrobotou-probe-end\r\n",
+                "",
+            ),
+            runs: Default::default(),
+        };
+        let caps = probe(&fake).unwrap();
+        assert!(caps.is_windows());
+        assert_eq!(caps.arch, "x86_64");
+        assert_eq!(caps.home, "/C:/Users/me");
+        assert_eq!(
+            caps.server.as_deref(),
+            Some(r"C:\Users\me\.robotou\bin\robotou.exe")
+        );
+        assert_eq!(fake.runs.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_unix_host_is_asked_once_and_a_failure_keeps_the_posix_reason() {
+        let unix = TwoProbes {
+            posix: out(0, REPORT, ""),
+            windows: out(1, "", "never asked"),
+            runs: Default::default(),
+        };
+        assert_eq!(probe(&unix).unwrap().os, "Linux");
+        assert_eq!(unix.runs.lock().unwrap().len(), 1);
+
+        let neither = TwoProbes {
+            posix: out(127, "", "sh: not found"),
+            windows: out(127, "", "echo: not found"),
+            runs: Default::default(),
+        };
+        let err = probe(&neither).unwrap_err().to_string();
+        assert!(err.contains("sh: not found"), "{err}");
+
+        let refused = TwoProbes {
+            posix: Err(SshError::AuthRequired("denied".into())),
+            windows: out(0, "", ""),
+            runs: Default::default(),
+        };
+        assert!(matches!(probe(&refused), Err(SshError::AuthRequired(_))));
+        assert_eq!(refused.runs.lock().unwrap().len(), 1, "not asked again");
     }
 
     /// The probe command, run by a local `sh` as the remote shell would, reports this machine.

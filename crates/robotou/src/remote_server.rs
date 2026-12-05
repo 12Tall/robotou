@@ -22,6 +22,8 @@ pub struct InstallJob {
     pub destination: String,
     pub home: String,
     pub target: &'static str,
+    /// A Windows host: `robotou.exe` and `cmd` lines.
+    pub windows: bool,
 }
 
 /// Installs the server for `job`; the installed path. The real one downloads the nightly and
@@ -46,6 +48,7 @@ pub fn install_from_release(
         move || Sftp::spawn(ssh.sftp_command(&destination)?),
         &job.destination,
         &job.home,
+        job.windows,
         &binary,
         &digest,
         cancel,
@@ -133,7 +136,7 @@ impl App {
                 destination
             ));
         };
-        let path = deploy::install_path(&caps.home);
+        let path = deploy::reported_path(&caps.home, caps.is_windows());
         if !self.remote.deploy.confirmed("install", &destination) {
             return self.notify(t!(
                 "remote server install downloads the newest robotou for {target}, checks its SHA-256 and uploads it to {path} on {destination} (about 10 MB, no root): run it again to confirm",
@@ -146,6 +149,7 @@ impl App {
             destination: destination.clone(),
             home: caps.home.clone(),
             target,
+            windows: caps.is_windows(),
         };
         let install = self.remote.deploy.install;
         let transport = Arc::clone(&self.remote.transport);
@@ -174,7 +178,7 @@ impl App {
                 "the robotou server is being installed or removed already"
             ));
         }
-        let path = deploy::install_path(&caps.home);
+        let path = deploy::reported_path(&caps.home, caps.is_windows());
         if caps.server.as_deref() != Some(path.as_str()) {
             return self.notify(t!(
                 "robotou did not install a server on {destination} ({path} is not there)",
@@ -190,13 +194,14 @@ impl App {
             ));
         }
         let transport = Arc::clone(&self.remote.transport);
+        let line = deploy::uninstall_command(caps.is_windows());
         let (tx, rx) = channel();
         {
             let destination = destination.clone();
             std::thread::spawn(move || {
                 let out = transport.run(
                     &destination,
-                    &deploy::uninstall_command(),
+                    &line,
                     Duration::from_secs(60),
                     &AtomicBool::new(false),
                 );

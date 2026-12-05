@@ -107,7 +107,18 @@ impl App {
         name: &str,
         input: &Value,
     ) -> bool {
+        let windows = self.remote.workspace.as_ref().is_some_and(|ws| ws.windows);
         match name {
+            "search_text" | "git_status" | "git_diff" | "run_command" if windows => self
+                .answer_agent(
+                    chat_id,
+                    call_id,
+                    false,
+                    format!(
+                        "{name} does not work on a Windows host yet: only the file tools \
+                         (read_file, write_file, edit_file, list_dir) do"
+                    ),
+                ),
             "read_file" | "write_file" | "edit_file" | "open_in_editor" => {
                 self.remote_file_tool(chat_id, call_id, name, input)
             }

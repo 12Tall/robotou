@@ -150,9 +150,14 @@ impl GitPane {
 
     /// A panel that never starts git. Its text says so; commands answer with that reason.
     pub fn new_detached() -> Self {
+        GitPane::unavailable(t!("not started"))
+    }
+
+    /// A panel that never starts git, for the reason `why` (shown, and given to commands).
+    pub fn unavailable(why: String) -> Self {
         let mut pane = GitPane::new(Path::new("."));
         pane.started = true;
-        pane.state = RepoState::Unavailable(t!("not started"));
+        pane.state = RepoState::Unavailable(why);
         pane
     }
 

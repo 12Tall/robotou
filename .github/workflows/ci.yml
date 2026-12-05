@@ -152,3 +152,25 @@ jobs:
       - name: Stop the servers
         if: always()
         run: ci/sshd/stop.sh
+
+  ssh-windows:
+    name: SSH server (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the test
+        run: cargo test -p robotou --test windows_ssh --no-run
+      - name: Start OpenSSH Server for this user
+        shell: pwsh
+        run: ci/sshd/windows.ps1 -Dir "$env:RUNNER_TEMP\sshd"
+      - name: Probe, files, terminal server, removal on a Windows host
+        run: cargo test -p robotou --test windows_ssh -- --ignored --nocapture
+        env:
+          ROBOTOU_TEST_WINDOWS_SSH_CONFIG: ${{ runner.temp }}\sshd\ssh_config
+      - name: sshd log
+        if: failure()
+        shell: pwsh
+        run: Get-WinEvent -LogName OpenSSH/Operational -MaxEvents 50 -ErrorAction SilentlyContinue | Format-List TimeCreated, Message

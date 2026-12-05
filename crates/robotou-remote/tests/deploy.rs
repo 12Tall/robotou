@@ -71,6 +71,7 @@ fn deploy(home: &Path, binary: &[u8], digest: &str) -> Result<String, String> {
         open,
         "host",
         home.to_str().unwrap(),
+        false,
         binary,
         digest,
         &AtomicBool::new(false),
@@ -95,7 +96,7 @@ fn bin(home: &Path) -> Vec<String> {
 fn a_checked_upload_is_installed_under_the_home_folder() {
     let home = tempfile::tempdir().unwrap();
     let path = deploy(home.path(), GOOD, &sha256(GOOD)).unwrap();
-    assert_eq!(path, install_path(home.path().to_str().unwrap()));
+    assert_eq!(path, install_path(home.path().to_str().unwrap(), false));
     assert_eq!(std::fs::read(&path).unwrap(), GOOD);
     let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode(Path::new(&path)), 0o755);

@@ -151,6 +151,7 @@ fn a_host_shell_outlives_a_dropped_connection() {
         || Sftp::spawn(transport.sftp_command(HOST)?),
         HOST,
         "/home/robotou",
+        false,
         &exe,
         &sha256(&exe),
         &AtomicBool::new(false),
@@ -188,7 +189,7 @@ fn a_host_shell_outlives_a_dropped_connection() {
     again.drop_connection();
 
     // `remote server remove`: the server stops and robotou is gone from the host.
-    let (code, out) = ssh(&robotou_remote::deploy::uninstall_command(), b"");
+    let (code, out) = ssh(&robotou_remote::deploy::uninstall_command(false), b"");
     assert_eq!(code, 0, "uninstall: {out}");
     assert!(out.contains(REMOTE_EXE), "{out}");
     let (code, out) = ssh(

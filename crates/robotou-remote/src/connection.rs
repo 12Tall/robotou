@@ -392,7 +392,8 @@ mod tests {
             (ok("no markers here"), "failed"),
         ];
         for (answer, want) in cases {
-            let mut conn = Connection::new("dev", Fake::new(vec![answer]));
+            // A host that does not run the POSIX probe is asked the Windows one too.
+            let mut conn = Connection::new("dev", Fake::new(vec![answer, ok("no markers either")]));
             conn.connect();
             settle(&mut conn);
             let got = match conn.state() {
