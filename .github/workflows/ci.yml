@@ -49,6 +49,33 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --all-features
 
+  musl:
+    # The static Linux builds the release publishes and `remote server install` puts on hosts.
+    name: Musl (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build robotou, static
+        run: |
+          cargo build --release --locked --bin robotou --target ${{ matrix.target }}
+          file target/${{ matrix.target }}/release/robotou | tee /dev/stderr | grep -q 'static'
+          target/${{ matrix.target }}/release/robotou --version
+      - name: The terminal server's tests, on musl
+        run: cargo test -p robotou-server --target ${{ matrix.target }}
+
   acceptance:
     name: Acceptance (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

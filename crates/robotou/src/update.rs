@@ -30,6 +30,8 @@ const CHECK_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 pub fn target() -> Option<&'static str> {
     if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         Some("x86_64-unknown-linux-gnu")
+    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        Some("aarch64-unknown-linux-musl")
     } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
         Some("x86_64-pc-windows-msvc")
     } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {

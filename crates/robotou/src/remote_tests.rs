@@ -3071,7 +3071,7 @@ fn a_host_without_a_keeper_is_offered_the_server_which_installs_on_the_second_as
     app.remote.deploy.install = |job, _, _, _| {
         assert_eq!(job.destination, "deb@dev");
         assert_eq!(job.home, "/home/deb");
-        assert_eq!(job.target, "x86_64-unknown-linux-gnu");
+        assert_eq!(job.target, "x86_64-unknown-linux-musl");
         INSTALLS.fetch_add(1, Ordering::SeqCst);
         Ok("/home/deb/.robotou/bin/robotou (abc1234)".into())
     };
