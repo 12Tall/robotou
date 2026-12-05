@@ -3,8 +3,15 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use interprocess::local_socket::{prelude::*, Name};
+use interprocess::local_socket::{prelude::*, ConnectOptions, Name, Stream};
+use interprocess::ConnectWaitMode;
+
+/// How long a connection waits for a busy server. Windows keeps a pipe's name while any of its
+/// instances is open, even after the server has stopped listening: without a bound, a client
+/// would wait there forever.
+const CONNECT_WAIT: Duration = Duration::from_secs(5);
 
 /// The folder of the user's server: `<data>/run`. `ROBOTOU_SERVER_DIR` overrides it.
 pub fn default_dir() -> Option<PathBuf> {
@@ -73,6 +80,14 @@ impl Place {
                 .to_ns_name::<GenericNamespaced>()
                 .map(|n| n.into_owned())
         }
+    }
+
+    /// Connects to the server here, waiting at most a few seconds for a busy one.
+    pub fn connect(&self) -> io::Result<Stream> {
+        ConnectOptions::new()
+            .name(self.name()?)
+            .wait_mode(ConnectWaitMode::Timeout(CONNECT_WAIT))
+            .connect_sync()
     }
 
     /// Makes the folder, readable only by the user on Unix.
