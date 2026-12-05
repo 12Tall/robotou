@@ -380,6 +380,17 @@ fn the_db_panel_opens_a_table_as_a_console_tab_in_the_code_tab() {
     tick_until(&mut app, "the table is never listed", |app| {
         crate::tests::screen(app).contains("people")
     });
+    // The hint row shows the panel's keys, not a console's.
+    let hints: Vec<String> = crate::hintbar::english(&app)
+        .0
+        .into_iter()
+        .map(|h| h.label)
+        .collect();
+    assert!(
+        hints.contains(&"open in a console".to_string()),
+        "{hints:?}"
+    );
+    assert!(!hints.contains(&"run".to_string()), "{hints:?}");
     // Down to the table, Enter: its rows open as a console tab of the code tab's main area.
     app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
     app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));

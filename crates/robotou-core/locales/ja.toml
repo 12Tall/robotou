@@ -489,6 +489,7 @@
 "off" = "オフ"
 "on" = "オン"
 "Open a menu of the top row (0 File … 5 Help)" = "上部のメニューを開く（0 ファイル … 5 ヘルプ）"
+"open in a console" = "コンソールで開く"
 "PALETTE" = "パレット"
 "Paste" = "貼り付け"
 "Ports: forward one here…" = "ポート：ここへ転送…"

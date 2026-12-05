@@ -489,6 +489,7 @@
 "off" = "关"
 "on" = "开"
 "Open a menu of the top row (0 File … 5 Help)" = "打开顶栏的菜单（0 文件 … 5 帮助）"
+"open in a console" = "在控制台中打开"
 "PALETTE" = "命令面板"
 "Paste" = "粘贴"
 "Ports: forward one here…" = "端口：转发一个到本机…"
