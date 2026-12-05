@@ -6,6 +6,7 @@ edition.workspace = true
 publish = false
 
 [dependencies]
+tracing.workspace = true
 robotou-core = { path = "../robotou-core" }
 thiserror.workspace = true
 serde.workspace = true

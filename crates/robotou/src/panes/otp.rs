@@ -2,8 +2,10 @@
 //!
 //! The vault is an Ente Auth encrypted export (see `robotou_otp::ente`), so Ente can import it
 //! with the same passphrase, and robotou imports Ente's exports, plain or encrypted. The
-//! passphrase is asked once per run; the vault locks again after [`AUTO_LOCK`] without a key
-//! press here, or with `L`. Deriving the key takes about a second, so it runs on a thread.
+//! passphrase (shared with the mail tab) is asked once per run, or not at all once remembered
+//! in the system's credential store (see `crate::remember`); the vault locks again after
+//! [`AUTO_LOCK`] without a key press here (and opens by itself when shown, if remembered), or
+//! with `L` (then it is asked until robotou restarts). Deriving the key takes about a second, so it runs on a thread.
 //!
 //! Keys: ↑↓ choose, Enter/c copy the code, / filter, a add (an otpauth:// URI), i import a file,
 //! d delete (asks), n next code of a counter (HOTP) entry, L lock.
@@ -24,7 +26,9 @@ use robotou_core::i18n::tr;
 use robotou_core::path_complete::{self, Completion};
 use robotou_core::t;
 use robotou_core::{Ctx, Handled, Pane, PaneKind};
-use robotou_otp::{Cost, Entry, ImportFile, Keyring, Kind, Unlocked, UriError, Vault, VaultError};
+use robotou_otp::{
+    Cost, Entry, ImportFile, Keyring, Kind, Recall, Unlocked, UriError, Vault, VaultError,
+};
 use zeroize::Zeroizing;
 
 use super::list::{enter, render_rows, rows_from, ListCursor, ListMouse};
@@ -258,6 +262,18 @@ impl OtpPane {
             self.state = self.start();
             self.say(t!("locked"));
         }
+    }
+
+    /// Locked on the user's word (`L`, the lock command): the remembered passphrase does not
+    /// open it again in this run.
+    fn lock_on_purpose(&mut self) {
+        self.seen = self.keyring.hold();
+        self.lock_here();
+    }
+
+    /// The vaults the shared key opens: this one and the other tab's.
+    fn vaults(&self) -> Vec<PathBuf> {
+        self.path.iter().chain(&self.sibling).cloned().collect()
     }
 
     /// Follows the other tab: locks when it locked, opens when it unlocked.
@@ -564,7 +580,7 @@ impl OtpPane {
                 }
             }
             KeyCode::Char('n') => self.next_counter(),
-            KeyCode::Char('L') => self.lock(),
+            KeyCode::Char('L') => self.lock_on_purpose(),
             KeyCode::Esc if !open.filter.is_empty() => {
                 open.filter.clear();
                 open.cursor.selected = 0;
@@ -619,7 +635,14 @@ impl OtpPane {
                     lines.push(Line::styled(path.display().to_string(), dim));
                 }
                 lines.push(Line::raw(""));
-                ask(&mut lines, tr("Passphrase:"), input);
+                if self.keyring.recall_state() == Recall::Running {
+                    lines.push(Line::styled(
+                        tr("Opening with the remembered passphrase…"),
+                        dim,
+                    ));
+                } else {
+                    ask(&mut lines, tr("Passphrase:"), input);
+                }
             }
             State::Unlocking(..) => lines.push(Line::styled(tr("Unlocking…"), bold)),
             State::Open(open) => {
@@ -827,6 +850,10 @@ impl Pane for OtpPane {
     }
 
     fn render(&mut self, area: Rect, buf: &mut Buffer, _focused: bool) {
+        // Shown locked: open with the remembered passphrase, if there is one.
+        if matches!(self.state, State::Locked(_)) {
+            self.keyring.recall(self.vaults());
+        }
         self.drawn_second = (self.now)();
         let (lines, selected) = self.lines();
         match (selected, self.open_mut()) {
@@ -1047,7 +1074,7 @@ impl Pane for OtpPane {
                 true
             }
             "otp.lock" => {
-                self.lock();
+                self.lock_on_purpose();
                 true
             }
             _ => false,
@@ -1276,6 +1303,77 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         panic!("still unlocking");
+    }
+
+    /// The passphrase in memory, as the system's credential store keeps it.
+    #[derive(Default)]
+    struct Remembered(std::sync::Mutex<Option<String>>);
+
+    impl robotou_otp::PassphraseStore for Remembered {
+        fn load(&self) -> Result<Option<Zeroizing<String>>, String> {
+            Ok(self.0.lock().unwrap().clone().map(Zeroizing::new))
+        }
+        fn save(&self, passphrase: &str) -> Result<(), String> {
+            *self.0.lock().unwrap() = Some(passphrase.into());
+            Ok(())
+        }
+        fn forget(&self) -> Result<(), String> {
+            *self.0.lock().unwrap() = None;
+            Ok(())
+        }
+    }
+
+    fn shown(p: &mut OtpPane) -> String {
+        let area = Rect::new(0, 0, 80, 20);
+        let mut buf = Buffer::empty(area);
+        p.render(area, &mut buf, true);
+        text(p)
+    }
+
+    /// Ticks and draws until `want` holds (the remembered passphrase opens on a thread).
+    fn until(p: &mut OtpPane, what: &str, want: impl Fn(&OtpPane) -> bool) {
+        for _ in 0..500 {
+            shown(p);
+            p.tick();
+            if want(p) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("{what}: {}", text(p));
+    }
+
+    #[test]
+    fn a_remembered_passphrase_opens_the_tab_without_asking() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(Remembered::default());
+        // First run: typed once, and remembered.
+        let keyring = Keyring::new();
+        keyring.set_store(store.clone());
+        let mut first = pane(dir.path()).sharing(keyring, None);
+        typed(&mut first, "long passphrase");
+        enter(&mut first);
+        typed(&mut first, "long passphrase");
+        enter(&mut first);
+        first.settle();
+        until(&mut first, "remembered", |_| {
+            store.0.lock().unwrap().is_some()
+        });
+
+        // Next run: shown, it opens by itself.
+        let keyring = Keyring::new();
+        keyring.set_store(store.clone());
+        let mut next = pane(dir.path()).sharing(keyring.clone(), None);
+        until(&mut next, "opened", |p| matches!(p.state, State::Open(_)));
+
+        // Locked on purpose: it stays locked and asks.
+        next.run_command("otp.lock", &[], &mut Ctx::new());
+        for _ in 0..20 {
+            shown(&mut next);
+            next.tick();
+        }
+        assert!(matches!(next.state, State::Locked(_)), "{}", text(&next));
+        assert!(text(&next).contains("Passphrase:"), "{}", text(&next));
     }
 
     #[test]

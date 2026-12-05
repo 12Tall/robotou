@@ -18,6 +18,7 @@ mod mouse;
 mod panes;
 mod persist;
 mod ports;
+mod remember;
 mod remote;
 mod remote_dirs;
 mod remote_files;
@@ -191,6 +192,11 @@ fn main() -> Result<()> {
     }
 
     let _log = logging::init();
+    // The vaults' passphrase is remembered in the system's credential store, unless
+    // `[vault] remember = false`.
+    if remember::enabled(&persist::user_config_text()) {
+        robotou_otp::Keyring::shared().set_store(std::sync::Arc::new(remember::SystemStore));
+    }
     term_setup::install_panic_hook();
     update::clean_up();
     let mut fresh = opts.fresh;

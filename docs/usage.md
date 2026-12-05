@@ -778,8 +778,19 @@ SHA512, 6 to 10 digits, any period), counter-based HOTP and Steam Guard codes.
 
 They are kept in one encrypted file, `<data dir>/otp/codes.json`, readable only by you. The
 first visit asks for a passphrase (at least 8 characters, typed twice); it cannot be recovered.
-Each run asks for it once, and the tab locks again after 10 minutes without a key press here,
-or with `L`. Unlocking takes about a second: the key is derived with Argon2id (256 MiB).
+The same passphrase opens the mail tab's vault: unlocking either tab unlocks both. Unlocking
+takes about a second: the key is derived with Argon2id (256 MiB).
+
+**Remembered passphrase.** Once typed, the passphrase is remembered in the system's credential
+store (Windows Credential Manager; on Linux the Secret Service: GNOME Keyring, KWallet), and
+the 2FA and mail tabs open by themselves when you show them, in this run and the next ones.
+They lock again after 10 minutes without a key press there (and open again by themselves when
+shown). `L` or `otp lock` / `mail lock` locks on purpose: then the passphrase is asked until
+robotou restarts. `vault forget` removes it from the store; `[vault] remember = false` in
+`config.toml` stops robotou from remembering it. Where there is no credential store (a Linux
+box without a desktop session, say), the passphrase is asked once per run as before. Anyone
+who can use your login session can open the vaults; the passphrase still protects copies of
+the files elsewhere.
 
 The file is an Ente Auth encrypted export (Argon2id and XChaCha20-Poly1305), so Ente Auth
 imports it with the same passphrase (import, choosing an Ente Auth encrypted export).
@@ -809,10 +820,11 @@ The `mail` tab (or `mail` on the command line) reads and sends mail over IMAP an
 workspace, and it connects from the machine robotou runs on.
 
 Accounts and their passwords or tokens are kept in one encrypted file,
-`<data dir>/mail/accounts.json`, readable only by you, in the same format as the 2FA vault but
-with a passphrase of its own (use a different one). The first visit asks for it (at least 8
-characters, typed twice); it cannot be recovered. Each run asks for it once, and the tab locks
-again after 10 minutes without a key press here (not while you are writing), or with `L`.
+`<data dir>/mail/accounts.json`, readable only by you, in the same format as the 2FA vault and
+opened with the same passphrase (see [Remembered passphrase](#2fa-codes-otp-tab): it opens by
+itself once remembered). The first visit, when neither vault exists yet, asks for it (at least
+8 characters, typed twice); it cannot be recovered. The tab locks again after 10 minutes
+without a key press here (not while you are writing), or with `L`.
 
 ### Adding an account
 

@@ -2,9 +2,9 @@
 //! the user, not to a workspace, so it is the same on every host.
 //!
 //! The accounts and their passwords or tokens are kept in a sealed vault
-//! (`<data dir>/mail/accounts.json`, see `robotou_mail::vault`) with a passphrase of its own,
-//! asked once per run; the tab locks again after [`AUTO_LOCK`] without a key press here (not
-//! while a message is being written), or with `L`. Each account's network work runs on its own
+//! (`<data dir>/mail/accounts.json`, see `robotou_mail::vault`) with the 2FA tab's passphrase,
+//! asked once per run or remembered (see `crate::remember`); the tab locks again after
+//! [`AUTO_LOCK`] without a key press here (not while a message is being written), or with `L`. Each account's network work runs on its own
 //! thread (`robotou_mail::Worker`).
 //!
 //! Keys in the list: ↑↓ choose, Enter read, c write, r reply, R reply to all, f forward,
@@ -34,7 +34,7 @@ use robotou_mail::message::{self, Message, Summary};
 use robotou_mail::net::{Security, Server};
 use robotou_mail::oauth::{self, OAuthError, Provider, SignIn, Tokens};
 use robotou_mail::{Draft, MailError, Reply, Request, Vault, VaultError, Worker};
-use robotou_otp::{Cost, Keyring, Unlocked};
+use robotou_otp::{Cost, Keyring, Recall, Unlocked};
 use unicode_width::UnicodeWidthStr;
 use zeroize::Zeroizing;
 
@@ -446,6 +446,18 @@ impl MailPane {
             self.state = self.start();
             self.say(t!("locked"));
         }
+    }
+
+    /// Locked on the user's word (`L`, the lock command): the remembered passphrase does not
+    /// open it again in this run.
+    fn lock_on_purpose(&mut self) {
+        self.seen = self.keyring.hold();
+        self.lock_here();
+    }
+
+    /// The vaults the shared key opens: this one and the other tab's.
+    fn vaults(&self) -> Vec<PathBuf> {
+        self.path.iter().chain(&self.sibling).cloned().collect()
     }
 
     /// Follows the other tab: locks when it locked, opens when it unlocked.
@@ -1022,7 +1034,7 @@ impl MailPane {
                     Handled::Yes
                 }
                 KeyCode::Char('L') => {
-                    self.lock();
+                    self.lock_on_purpose();
                     Handled::Yes
                 }
                 _ => Handled::No,
@@ -1090,7 +1102,7 @@ impl MailPane {
             }
             KeyCode::Char('A') => open.view = View::AddAccount(Box::new(Self::account_form())),
             KeyCode::Char('X') => open.confirm = Some(Confirm::RemoveAccount(current)),
-            KeyCode::Char('L') => self.lock(),
+            KeyCode::Char('L') => self.lock_on_purpose(),
             _ => return Handled::No,
         }
         Handled::Yes
@@ -1496,7 +1508,14 @@ impl MailPane {
                     lines.push(Line::styled(path.display().to_string(), dim));
                 }
                 lines.push(Line::raw(""));
-                ask(&mut lines, tr("Passphrase:"), f);
+                if self.keyring.recall_state() == Recall::Running {
+                    lines.push(Line::styled(
+                        tr("Opening with the remembered passphrase…"),
+                        dim,
+                    ));
+                } else {
+                    ask(&mut lines, tr("Passphrase:"), f);
+                }
             }
             State::Unlocking(..) => lines.push(Line::styled(tr("Unlocking…"), bold)),
             State::Open(open) => selected = self.open_lines(open, width, &mut lines),
@@ -1791,6 +1810,10 @@ impl Pane for MailPane {
     }
 
     fn render(&mut self, area: Rect, buf: &mut Buffer, _focused: bool) {
+        // Shown locked: open with the remembered passphrase, if there is one.
+        if matches!(self.state, State::Locked(_)) {
+            self.keyring.recall(self.vaults());
+        }
         let (lines, selected) = self.lines(area.width);
         let cursor = match &mut self.state {
             State::Open(open) => {
@@ -2076,7 +2099,7 @@ impl Pane for MailPane {
                 true
             }
             "mail.lock" => {
-                self.lock();
+                self.lock_on_purpose();
                 true
             }
             _ => false,

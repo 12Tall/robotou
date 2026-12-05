@@ -1414,6 +1414,15 @@ impl App {
                     self.process_requests(ctx.take_requests());
                 }
             }
+            "vault.forget" => {
+                let keyring = robotou_otp::Keyring::shared();
+                keyring.forget().map_err(|e| {
+                    anyhow::anyhow!(t!("cannot forget the remembered passphrase: {e}", e))
+                })?;
+                self.notify(t!(
+                    "the remembered passphrase is forgotten; [vault] remember = false keeps robotou from remembering it again"
+                ));
+            }
             "mail.open" => {
                 if !self.ws.select_tab_named("mail") {
                     bail!(t!("there is no mail tab"));
@@ -1910,6 +1919,10 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("otp.lock", "2FA codes: lock the vault"),
         CommandSpec::new("mail.open", "Mail: the mail tab (IMAP/SMTP accounts)").slash("mail"),
         CommandSpec::new("mail.lock", "Mail: lock the account vault"),
+        CommandSpec::new(
+            "vault.forget",
+            "2FA and mail: forget the passphrase remembered in the system's credential store",
+        ),
         CommandSpec::new("app.quit", "Quit, ending its terminals").slash("quit"),
         CommandSpec::new(
             "app.detach",
