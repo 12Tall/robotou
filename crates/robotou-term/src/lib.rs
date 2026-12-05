@@ -808,6 +808,14 @@ impl TerminalPane {
 }
 
 impl Pane for TerminalPane {
+    fn toolbar(&self) -> Vec<robotou_core::Tool> {
+        use robotou_core::Tool;
+        vec![
+            Tool::new("+", "term.new", "New terminal"),
+            Tool::new("×", "term.close", "Close this terminal"),
+        ]
+    }
+
     fn kind(&self) -> PaneKind {
         PaneKind::Terminal
     }

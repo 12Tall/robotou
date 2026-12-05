@@ -560,6 +560,14 @@ fn default_download_dir() -> PathBuf {
 }
 
 impl Pane for FilesPane {
+    fn toolbar(&self) -> Vec<robotou_core::Tool> {
+        use robotou_core::Tool;
+        vec![
+            Tool::new("⟳", "files.refresh", "Refresh the tree"),
+            Tool::new(".*", "files.toggle_hidden", "Show or hide hidden files"),
+        ]
+    }
+
     fn tick(&mut self) -> bool {
         self.poll_tree()
     }

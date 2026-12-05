@@ -143,10 +143,25 @@ that have it (`run` from the editor: did you mean `term run` or `sql run`?). Sub
 focused pane are `subtab new`, `subtab close`, `subtab next` and `subtab prev`.
 
 A pane of the main area can hold other panes as tabs, one shown at a time: its header then lists
-them (`untitled │ untitled`), a click shows one, a middle click closes it. `stack new` opens an
-empty editor as a new tab of the focused pane; `stack next` and `stack prev` go through them, and
-Alt+←/→ go on to the next or previous one past the last or first file of the pane shown. The tabs
-are kept in the session. (SQL consoles and mail open here once they move to the side panels.)
+them (`untitled │ untitled`), a click shows one, a middle click closes it, and dragging one onto
+another puts it in that place. `stack new` opens an empty editor as a new tab of the focused
+pane; `stack next` and `stack prev` go through them, and Alt+←/→ go on to the next or previous
+one past the last or first file of the pane shown. The tabs are kept in the session. SQL
+consoles and mail folders, messages and drafts open here. The numbered tabs of the top row are
+dragged the same way (their numbers follow their places).
+
+**Toolbars.** Some panes have buttons at the right of their title row; a click runs the action
+in that pane, and a dimmed one does not apply now:
+
+| Pane | Buttons |
+| --- | --- |
+| Files | `⟳` refresh, `.*` hidden files |
+| Git | `⟳` refresh, `✓` commit, `⇡` push |
+| Terminal | `+` new, `×` close |
+| SQL console | `▶` run, `▶▶` run all, `■` stop; the db panel `+` new connection |
+| Web | `←` back, `→` forward, `⟳` reload |
+| Debug | `▶` continue, `↷` step over, `↓` step into, `↑` step out, `■` stop |
+| Agent | `+` new chat, `■` stop the reply |
 
 Some terminals cannot tell Ctrl+Shift+letter from Ctrl+letter; Alt+N and Alt+A open the palette
 there.

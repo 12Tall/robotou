@@ -182,7 +182,13 @@ fn a_debug_run_pauses_at_breakpoints_steps_shows_variables_and_runs_again_with_f
     let shown = screen(&mut app);
     assert!(shown.contains("the program exited with code 0"), "{shown}");
     assert!(shown.contains("ran from 6"), "{shown}");
-    assert!(!shown.contains("▶ "), "no paused line any more: {shown}");
+    // (The debug pane's title row has the toolbar's ▶.)
+    assert!(
+        !shown
+            .lines()
+            .any(|l| l.contains("▶ ") && !l.contains("Debug ─")),
+        "no paused line any more: {shown}"
+    );
 
     // F5 with no session starts the last program again; the breakpoints are kept.
     key(&mut app, KeyCode::F(5), KeyModifiers::NONE);

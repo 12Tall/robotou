@@ -180,6 +180,25 @@ impl Layout {
         }
     }
 
+    /// Moves `id` to the place of `to` in their stack (a tab dragged onto another). Returns
+    /// false when they are not in the same stack.
+    pub fn move_in_stack(&mut self, id: PaneId, to: PaneId) -> bool {
+        match self {
+            Layout::Leaf { stack, .. } => {
+                let (Some(from), Some(at)) = (
+                    stack.iter().position(|p| *p == id),
+                    stack.iter().position(|p| *p == to),
+                ) else {
+                    return false;
+                };
+                let moved = stack.remove(from);
+                stack.insert(at, moved);
+                true
+            }
+            Layout::Split { a, b, .. } => a.move_in_stack(id, to) || b.move_in_stack(id, to),
+        }
+    }
+
     /// Shows `id` in its stack. Returns false if `id` is not in the tree.
     pub fn show(&mut self, id: PaneId) -> bool {
         match self {
@@ -436,6 +455,18 @@ mod tests {
 
     fn p(n: u64) -> PaneId {
         PaneId(n)
+    }
+
+    #[test]
+    fn a_tab_of_a_stack_moves_to_another_tab_s_place() {
+        let mut l = Layout::leaf(PaneId(1));
+        l.stack_onto(PaneId(1), PaneId(2));
+        l.stack_onto(PaneId(2), PaneId(3));
+        assert!(l.move_in_stack(PaneId(3), PaneId(1)));
+        assert_eq!(l.stack_of(PaneId(1)), [PaneId(3), PaneId(1), PaneId(2)]);
+        assert!(l.move_in_stack(PaneId(3), PaneId(2)));
+        assert_eq!(l.stack_of(PaneId(1)), [PaneId(1), PaneId(2), PaneId(3)]);
+        assert!(!l.move_in_stack(PaneId(1), PaneId(9)));
     }
 
     #[test]

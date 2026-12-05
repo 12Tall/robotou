@@ -2127,6 +2127,24 @@ fn sql_args(id: &str) -> Option<&'static str> {
 }
 
 impl Pane for SqlPane {
+    fn toolbar(&self) -> Vec<robotou_core::Tool> {
+        use robotou_core::Tool;
+        if self.panel {
+            return vec![Tool::new("+", "sql.open_console", "New connection").args(&["--new"])];
+        }
+        let connected = self
+            .conns
+            .get(self.active)
+            .is_some_and(|c| c.worker.is_some());
+        let running = self.running.is_some();
+        vec![
+            Tool::new("▶", "sql.execute", "Run the statement at the cursor")
+                .enabled(connected && !running),
+            Tool::new("▶▶", "sql.run_all", "Run every statement").enabled(connected && !running),
+            Tool::new("■", "sql.cancel", "Stop the running statement").enabled(running),
+        ]
+    }
+
     fn kind(&self) -> PaneKind {
         if self.panel {
             PaneKind::SqlPanel

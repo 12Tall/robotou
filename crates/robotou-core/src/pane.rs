@@ -366,6 +366,40 @@ pub struct PageSnapshot {
     pub text: String,
 }
 
+/// A button on a pane's title row: a short label (a symbol), the command it runs, and what it
+/// does, shown when the pointer rests on it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tool {
+    pub label: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub tip: String,
+    /// False when it does not apply now: drawn dimmed, and a click does nothing.
+    pub enabled: bool,
+}
+
+impl Tool {
+    pub fn new(label: &str, command: &str, tip: &str) -> Self {
+        Self {
+            label: label.into(),
+            command: command.into(),
+            args: Vec::new(),
+            tip: tip.into(),
+            enabled: true,
+        }
+    }
+
+    pub fn args(mut self, args: &[&str]) -> Self {
+        self.args = args.iter().map(|a| a.to_string()).collect();
+        self
+    }
+
+    pub fn enabled(mut self, on: bool) -> Self {
+        self.enabled = on;
+        self
+    }
+}
+
 /// The SQL tab as the agent's `@sql` sees it: the open database, the statement in the draft
 /// (or its selection) and the first rows of the last result as a Markdown table.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -416,6 +450,11 @@ pub trait Pane {
     }
     /// Handles a non-key event such as a sub-tab change.
     fn handle_event(&mut self, _ev: &PaneEvent, _ctx: &mut Ctx) {}
+    /// Buttons for the right of the pane's title row: a click runs the command with the pane
+    /// focused.
+    fn toolbar(&self) -> Vec<Tool> {
+        Vec::new()
+    }
     /// Pane-local commands, listed before global ones in menus.
     fn commands(&self) -> Vec<CommandSpec> {
         Vec::new()
