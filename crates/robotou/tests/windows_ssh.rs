@@ -112,6 +112,11 @@ impl Attach {
                 String::from_utf8_lossy(&self.seen)
             );
             if let Ok(chunk) = self.output.recv_timeout(Duration::from_millis(200)) {
+                // ConPTY asks where the cursor is and waits for the answer, as a terminal gives.
+                let asks = chunk.windows(4).filter(|w| w == b"\x1b[6n").count();
+                for _ in 0..asks {
+                    self.send("\x1b[1;1R");
+                }
                 self.seen.extend(chunk);
             }
         }
