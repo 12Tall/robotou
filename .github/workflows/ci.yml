@@ -96,7 +96,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build the tests
-        run: cargo test -p robotou-remote --test sshd --test sftp --test remote_backend --no-run
+        run: |
+          cargo test -p robotou-remote --test sshd --test sftp --test remote_backend --no-run
+          cargo test -p robotou --test server_ssh --no-run
       - name: SFTP client and remote backend against a local sftp-server
         run: |
           if [ ! -x /usr/lib/openssh/sftp-server ]; then
@@ -112,6 +114,10 @@ jobs:
           ci/sshd/start.sh "$RUNNER_TEMP/sshd"
       - name: Wrong-host, refusal, stale-result and SFTP tests
         run: cargo test -p robotou-remote --test sshd -- --ignored
+        env:
+          ROBOTOU_TEST_SSHD_CONFIG: ${{ runner.temp }}/sshd/ssh_config
+      - name: Terminal server on a host (survives a dropped connection)
+        run: cargo test -p robotou --test server_ssh -- --ignored
         env:
           ROBOTOU_TEST_SSHD_CONFIG: ${{ runner.temp }}/sshd/ssh_config
       - name: Server logs

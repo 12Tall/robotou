@@ -295,6 +295,67 @@ pub(crate) fn terminal_extra(key: &str, name: &str) -> Option<String> {
     Some(rest.trim().to_string())
 }
 
+/// The remote command that shows the host terminal `name` (made in `root` when missing) and
+/// keeps it running when the connection drops, so running it again reattaches: through the
+/// host's robotou server (see `robotou_server`), or tmux. A session tmux keeps already stays
+/// with it. `None` when the host can keep neither.
+pub(crate) fn host_attach_line(
+    caps: &robotou_remote::Capabilities,
+    name: &str,
+    root: &str,
+) -> Option<String> {
+    use robotou_remote::quote::{sh_command, sh_quote};
+    let tmux = sh_command(&["tmux", "new-session", "-A", "-s", name, "-c", root]);
+    match (&caps.server, &caps.tmux) {
+        (Some(server), tmux_version) => {
+            let server = sh_command(&[server, "server", "attach", name, "--cwd", root]);
+            let script = match tmux_version {
+                Some(_) => format!(
+                    "if tmux has-session -t {} 2>/dev/null; then exec {tmux}; fi; exec {server}",
+                    sh_quote(&format!("={name}"))
+                ),
+                None => format!("exec {server}"),
+            };
+            // `sh`, whatever the login shell is (fish, csh, …).
+            Some(format!("sh -c {}", sh_quote(&script)))
+        }
+        (None, Some(_)) => Some(tmux),
+        (None, None) => None,
+    }
+}
+
+/// The remote line that ends the host terminals `names` (exact names), wherever the host keeps
+/// them; nothing when it keeps none.
+pub(crate) fn host_end_line(caps: &robotou_remote::Capabilities, names: &[String]) -> String {
+    use robotou_remote::quote::sh_quote;
+    let mut line = String::new();
+    for name in names {
+        if caps.tmux.is_some() {
+            let target = sh_quote(&format!("={name}"));
+            line.push_str(&format!("tmux kill-session -t {target} 2>/dev/null; "));
+        }
+        if let Some(server) = &caps.server {
+            let (server, name) = (sh_quote(server), sh_quote(name));
+            line.push_str(&format!("{server} server kill {name} 2>/dev/null; "));
+        }
+    }
+    line
+}
+
+/// The remote line that lists the host's kept terminals in the columns of
+/// [`robotou_core::tmux::LIST_FORMAT`]: tmux's and the robotou server's.
+pub(crate) fn host_list_line(caps: &robotou_remote::Capabilities) -> String {
+    use robotou_remote::quote::sh_quote;
+    let mut line = format!(
+        "tmux list-sessions -F {} 2>/dev/null; ",
+        sh_quote(robotou_core::tmux::LIST_FORMAT)
+    );
+    if let Some(server) = &caps.server {
+        line.push_str(&format!("{} server list 2>/dev/null; ", sh_quote(server)));
+    }
+    line
+}
+
 /// The terminal pane command that opens one of `ws`'s remote terminals, and its arguments
 /// (`[sub-tab name, program, args…]`): tmux's `new-session -A` when the host has tmux, so the
 /// same command reattaches; a login shell otherwise. `extra` names any but the first terminal
@@ -305,25 +366,14 @@ fn terminal_command(
     ssh: &robotou_remote::OpenSsh,
     extra: Option<&str>,
 ) -> (&'static str, Vec<String>) {
-    use robotou_remote::quote::{sh_command, sh_quote};
+    use robotou_remote::quote::sh_quote;
     let name = match extra {
         None => format!("{} (remote)", ws.key),
         Some(extra) => format!("{} (remote) {extra}", ws.key),
     };
-    let tmux_session = host_tmux_name(&ws.key, &ws.root, extra);
-    let (command, remote_command) = match &caps.tmux {
-        Some(_) => (
-            "term.open_relaunch",
-            sh_command(&[
-                "tmux",
-                "new-session",
-                "-A",
-                "-s",
-                &tmux_session,
-                "-c",
-                &ws.root,
-            ]),
-        ),
+    let session = host_tmux_name(&ws.key, &ws.root, extra);
+    let (command, remote_command) = match host_attach_line(caps, &session, &ws.root) {
+        Some(line) => ("term.open_relaunch", line),
         None => (
             "term.open_command",
             format!("cd {} && exec \"${{SHELL:-sh}}\" -l", sh_quote(&ws.root)),
@@ -761,10 +811,10 @@ impl App {
         if focus && self.focus != crate::app::Focus::Dock(crate::app::DockKind::Terminal) {
             self.toggle_dock(crate::app::DockKind::Terminal);
         }
-        if caps.tmux.is_none() {
+        if caps.tmux.is_none() && caps.server.is_none() {
             self.notify(
-                "no tmux on the host: this shell ends if the connection drops (install tmux to \
-                 keep it running)",
+                "no tmux or robotou server on the host: this shell ends if the connection drops \
+                 (install either to keep it running)",
             );
         }
         Ok(name)
@@ -907,22 +957,14 @@ impl App {
                 )
             })
             .collect();
-        let tmux = self.remote.connection.as_ref().is_some_and(
-            |c| matches!(c.state(), ConnectionState::Connected(caps) if caps.tmux.is_some()),
-        );
-        if names.is_empty() || !tmux {
+        let caps = match self.remote.connection.as_ref().map(|c| c.state()) {
+            Some(ConnectionState::Connected(caps)) => caps.clone(),
+            _ => return,
+        };
+        let line = host_end_line(&caps, &names);
+        if line.is_empty() {
             return;
         }
-        let line = names
-            .iter()
-            .map(|n| {
-                format!(
-                    "tmux kill-session -t {}",
-                    robotou_remote::quote::sh_quote(&format!("={n}"))
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("; ");
         let cancel = std::sync::atomic::AtomicBool::new(false);
         let result = self.remote.transport.run(
             &ws.destination,
@@ -1117,6 +1159,63 @@ mod tests {
                     host_tmux_name("dev", "/home/deb/my project", None)
                 )
             ]
+        );
+    }
+
+    #[test]
+    fn with_the_host_server_the_remote_terminal_is_kept_by_it_unless_tmux_has_it() {
+        let server = "/home/deb/.robotou/bin/robotou";
+        let only_server = robotou_remote::Capabilities {
+            server: Some(server.into()),
+            ..Default::default()
+        };
+        let line = host_attach_line(&only_server, "robotou-dev-p-1", "/srv").unwrap();
+        assert_eq!(
+            line,
+            "sh -c 'exec /home/deb/.robotou/bin/robotou server attach robotou-dev-p-1 --cwd /srv'"
+        );
+        let both = robotou_remote::Capabilities {
+            tmux: Some("tmux 3.5a".into()),
+            ..only_server
+        };
+        let line = host_attach_line(&both, "robotou-dev-p-1", "/srv").unwrap();
+        assert!(
+            line.starts_with(
+                "sh -c 'if tmux has-session -t =robotou-dev-p-1 2>/dev/null; then exec tmux \
+                 new-session -A -s robotou-dev-p-1 -c /srv; fi; exec /home/deb/.robotou/bin/\
+                 robotou server attach"
+            ),
+            "{line}"
+        );
+        let ws = workspace("dev", "/srv");
+        let (command, _) = terminal_command(&ws, &both, &robotou_remote::OpenSsh::default(), None);
+        assert_eq!(command, "term.open_relaunch", "the same command reattaches");
+        let none = robotou_remote::Capabilities::default();
+        assert_eq!(host_attach_line(&none, "x", "/"), None);
+    }
+
+    /// The line a host with the server runs, run by a local `sh` as the host's would, reaches
+    /// the server with its words intact (here a stand-in that prints what it was asked).
+    #[cfg(unix)]
+    #[test]
+    fn the_host_attach_line_runs_under_a_posix_shell() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("robotou");
+        std::fs::write(&fake, "#!/bin/sh\nfor a; do echo \"[$a]\"; done\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let caps = robotou_remote::Capabilities {
+            server: Some(fake.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let line = host_attach_line(&caps, "s 1", "/a b'c").unwrap();
+        let out = std::process::Command::new("sh")
+            .args(["-c", &line])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "[server]\n[attach]\n[s 1]\n[--cwd]\n[/a b'c]\n"
         );
     }
 

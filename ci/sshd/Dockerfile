@@ -1,5 +1,6 @@
 # A throwaway SSH server for robotou's remote tests (M7). Never published or used outside tests.
-FROM debian:bookworm-slim
+# trixie: its glibc runs robotou as the CI runner builds it (the server test uploads it).
+FROM debian:trixie-slim
 RUN apt-get update \
  && apt-get install -y --no-install-recommends openssh-server tmux git \
  && rm -rf /var/lib/apt/lists/* \
