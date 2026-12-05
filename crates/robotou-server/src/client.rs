@@ -34,7 +34,8 @@ impl Client {
     pub fn connect(place: &Place) -> io::Result<Client> {
         let stream = Stream::connect(place.name()?)?;
         let token = place.read_token().unwrap_or_default();
-        stream.set_recv_timeout(Some(Duration::from_secs(10)))?;
+        // Named pipes have no timeouts: there the handshake waits as long as it takes.
+        let _ = stream.set_recv_timeout(Some(Duration::from_secs(10)));
         write_frame(
             &mut &stream,
             &Frame::json(
@@ -52,7 +53,7 @@ impl Client {
         if let Some(error) = welcome.error {
             return Err(other(format!("the server refused: {error}")));
         }
-        stream.set_recv_timeout(None)?;
+        let _ = stream.set_recv_timeout(None);
         Ok(Client { stream, next_id: 1 })
     }
 

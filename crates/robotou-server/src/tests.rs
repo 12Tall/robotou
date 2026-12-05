@@ -49,8 +49,15 @@ impl Drop for TestServer {
         if let Ok(mut client) = Client::connect(&self.place) {
             let _ = client.stop();
         }
+        // A server that cannot be stopped is left behind rather than hanging the test run.
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            let start = Instant::now();
+            while !thread.is_finished() && start.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if thread.is_finished() {
+                let _ = thread.join();
+            }
         }
     }
 }

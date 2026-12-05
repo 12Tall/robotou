@@ -30,6 +30,8 @@ struct Attach {
     writer: Box<dyn std::io::Write + Send>,
     output: Receiver<Vec<u8>>,
     seen: Vec<u8>,
+    /// Cursor position queries answered so far.
+    answered: usize,
     _master: Box<dyn portable_pty::MasterPty + Send>,
 }
 
@@ -66,6 +68,7 @@ impl Attach {
             writer: pair.master.take_writer().unwrap(),
             output,
             seen: Vec::new(),
+            answered: 0,
             _master: pair.master,
         }
     }
@@ -75,12 +78,25 @@ impl Attach {
         self.writer.flush().unwrap();
     }
 
+    /// Answers the cursor position queries a real terminal would: the Windows console host
+    /// sends one at start and waits for it.
+    fn answer_queries(&mut self) {
+        let queries = self.seen.windows(4).filter(|w| w == b"\x1b[6n").count();
+        while self.answered < queries {
+            self.answered += 1;
+            self.send("\x1b[1;1R");
+        }
+    }
+
     fn wait_for(&mut self, needle: &str) {
         let start = Instant::now();
         while !String::from_utf8_lossy(&self.seen).contains(needle) {
             let left = TIMEOUT.saturating_sub(start.elapsed());
             match self.output.recv_timeout(left) {
-                Ok(bytes) => self.seen.extend_from_slice(&bytes),
+                Ok(bytes) => {
+                    self.seen.extend_from_slice(&bytes);
+                    self.answer_queries();
+                }
                 Err(_) => panic!(
                     "no {needle:?}; saw {:?}",
                     String::from_utf8_lossy(&self.seen)

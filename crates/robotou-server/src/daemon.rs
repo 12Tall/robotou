@@ -215,6 +215,33 @@ fn front_command(_session: &Session) -> Option<String> {
     None
 }
 
+/// The cursor position query (DSR 6). The server is the session's terminal, so it answers it
+/// (the Windows pseudo console sends one at start and waits for the answer), from the screen
+/// as it is at that point of the output.
+const CURSOR_QUERY: &[u8] = b"\x1b[6n";
+
+/// Feeds `bytes` to the screen; the bytes to pass on to clients (without the queries the server
+/// answers) and the answers to type into the session. A query cut in two by the reads is passed
+/// on, for the client's terminal to answer.
+fn take_queries(parser: &mut vt100::Parser, bytes: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let mut shown = Vec::with_capacity(bytes.len());
+    let mut answers = Vec::new();
+    let mut rest = bytes;
+    while let Some(at) = rest
+        .windows(CURSOR_QUERY.len())
+        .position(|w| w == CURSOR_QUERY)
+    {
+        parser.process(&rest[..at]);
+        shown.extend_from_slice(&rest[..at]);
+        let (row, col) = parser.screen().cursor_position();
+        answers.extend_from_slice(format!("\x1b[{};{}R", row + 1, col + 1).as_bytes());
+        rest = &rest[at + CURSOR_QUERY.len()..];
+    }
+    parser.process(rest);
+    shown.extend_from_slice(rest);
+    (shown, answers)
+}
+
 /// Copies the PTY's output into the screen and to the clients, holding back while a client is
 /// far behind (and dropping it when it stays stuck).
 fn read_output(session: Arc<Session>, mut reader: Box<dyn Read + Send>) {
@@ -227,13 +254,19 @@ fn read_output(session: Arc<Session>, mut reader: Box<dyn Read + Send>) {
             Err(_) => break,
         };
         session.activity.store(now_secs(), Ordering::Relaxed);
-        {
+        let answers = {
             let mut screen = lock(&session.screen);
-            screen.parser.process(&buf[..n]);
-            screen.subscribers.retain(|s| {
-                s.pending.fetch_add(n, Ordering::Relaxed);
-                s.tx.send(Out::Bytes(buf[..n].to_vec())).is_ok()
-            });
+            let (shown, answers) = take_queries(&mut screen.parser, &buf[..n]);
+            if !shown.is_empty() {
+                screen.subscribers.retain(|s| {
+                    s.pending.fetch_add(shown.len(), Ordering::Relaxed);
+                    s.tx.send(Out::Bytes(shown.clone())).is_ok()
+                });
+            }
+            answers
+        };
+        if !answers.is_empty() {
+            session.write(&answers);
         }
         let since = Instant::now();
         loop {
@@ -594,5 +627,24 @@ fn forward(conn: &Conn, rx: &Receiver<Out>, pending: &AtomicUsize) {
         if sent.is_err() {
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_queries_are_answered_where_the_cursor_is_then_and_not_passed_on() {
+        let mut parser = vt100::Parser::new(nonzero(24), nonzero(80), 0);
+        let (shown, answers) = take_queries(&mut parser, b"ab\x1b[6n\r\nc\x1b[6nd");
+        assert_eq!(shown, b"ab\r\ncd");
+        assert_eq!(answers, b"\x1b[1;3R\x1b[2;2R");
+        assert_eq!(parser.screen().contents(), "ab\ncd");
+        let (shown, answers) = take_queries(&mut parser, b"plain");
+        assert_eq!(
+            (shown.as_slice(), answers.as_slice()),
+            (&b"plain"[..], &b""[..])
+        );
     }
 }
