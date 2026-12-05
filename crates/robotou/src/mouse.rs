@@ -60,7 +60,13 @@ impl App {
         }
         if matches!(self.mode, Mode::Context(_)) {
             match ev.kind {
-                MouseEventKind::Down(MouseButton::Left) => self.click_in_context_menu(ev),
+                MouseEventKind::Down(MouseButton::Left) => {
+                    // Another menu word opens its menu instead.
+                    match self.hitmap.hit(ev.column, ev.row).cloned() {
+                        Some(Hit::Menu(index)) => self.open_menu(index),
+                        _ => self.click_in_context_menu(ev),
+                    }
+                }
                 // Another right click moves the menu there.
                 MouseEventKind::Down(MouseButton::Right) => {
                     self.mode = Mode::Normal;
@@ -131,6 +137,7 @@ impl App {
                 }
             }
             Some(Hit::MainMenu) => self.open_main_menu((ev.column, ev.row + 1)),
+            Some(Hit::Menu(index)) => self.open_menu(index),
             Some(Hit::Divider(id)) => {
                 if double {
                     self.reset_divider(&id);

@@ -3,7 +3,7 @@ source: crates/robotou/src/agent_tests.rs
 assertion_line: 226
 expression: screen(&mut app)
 ---
-" ≡   1 code   2 sql   3 web   4 otp   5 mail   6 settings               files   git   term   agent  "
+" File Edit View Go Run Help │  1 code   2 sql   3 web   4 otp   5   6   files   git   term   agent  "
 " files ────────────────────┐ editor ───────────────────────┐ agent ─────────────────────────────────"
 " ▾ 🗁 project               │ Welcome to robotou.           │  What is robotou? ×                    "
 " │ ▸ 🗀 src                 │                               │ ◆ claude-opus-5-5 · med                "

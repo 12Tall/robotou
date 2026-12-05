@@ -198,6 +198,8 @@ pub struct App {
     pub messages: std::collections::VecDeque<crate::statusbar::Message>,
     /// The git branch for the status row, asked for in the background.
     pub git_badge: crate::statusbar::GitPoll,
+    /// The column each menu word of the top row starts at, for opening its menu there.
+    pub menu_words: Vec<u16>,
     /// Where each status-row item was drawn, for clicks.
     pub status_targets: Vec<(Rect, crate::statusbar::StatusItem)>,
     /// Rectangles of the last render, for mouse hit testing.
@@ -299,6 +301,7 @@ impl App {
             messages: std::collections::VecDeque::new(),
             git_badge: crate::statusbar::GitPoll::default(),
             status_targets: Vec::new(),
+            menu_words: Vec::new(),
             hitmap: HitMap::new(),
             hint_targets: Vec::new(),
             palette_targets: (Rect::default(), Vec::new()),
@@ -1187,6 +1190,7 @@ impl App {
             || matches!(
                 id,
                 "cmdline.prefill"
+                    | "menu.bar"
                     | "cmdline.open"
                     | "palette.open"
                     | "menu.open"
@@ -1471,6 +1475,10 @@ impl App {
             "lsp.status" => self.lsp_command(&args)?,
             "problems.open" => self.open_problems(),
             "messages.show" => self.show_messages(),
+            "menu.bar" => {
+                let index = args.first().and_then(|a| a.parse().ok()).unwrap_or(0);
+                self.open_menu(index);
+            }
             id if id.starts_with("debug.") => self.debug_command(id, &args),
             id if id.starts_with("sessions.") => self.sessions_command(id, &args)?,
             "nav.back" => self.nav_back(),
@@ -1929,6 +1937,8 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("nav.forward", "Navigate forward"),
         CommandSpec::new("problems.open", "Show problems").slash("problems"),
         CommandSpec::new("messages.show", "Show the last messages").slash("messages"),
+        CommandSpec::new("menu.bar", "Open a menu of the top row (0 File … 5 Help)")
+            .args("[number]"),
         CommandSpec::new("debug.start", "Debug: start a program")
             .slash("debug")
             .args("<program> [args…]"),

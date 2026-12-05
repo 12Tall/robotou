@@ -22,7 +22,7 @@ Alt+F12 for the terminal. Panes are separated by a line; the focused pane's titl
 | Problems / Debug | Alt+6 / Alt+5 |
 | Hide every panel (editor only); again brings them back | Ctrl+Shift+F12 (`panels`) |
 | Recent files (in the editor) | Ctrl+E |
-| Open a folder, a host, a recent workspace or a session | Alt+O (`workspaces`), or the `≡` menu |
+| Open a folder, a host, a recent workspace or a session | Alt+O (`workspaces`), or the File menu |
 | Open a folder | `workspace open <folder>` (folders are offered as you type) |
 | What you changed: this file (unsaved edits, then since the last commit), or everything | Alt+D (`changes`); again on the diff for every file |
 | Save session | `session save [session]` |
@@ -50,6 +50,14 @@ preset = "vscode"   # default: "jetbrains"
 Find (Ctrl+F), go to line (Ctrl+G), the debug keys and robotou's own keys are the same in both.
 In the terminal, Ctrl+B, Ctrl+P and Ctrl+W stay the shell's. `keymap.toml` applies over either
 preset.
+
+The top row starts with the menus **File, Edit, View, Go, Run, Help**: click a word, or press
+Alt+F, Alt+E, Alt+V, Alt+G, Alt+U (Run) or Alt+H (in the terminal Alt+F stays the shell's). In a
+menu, ↑↓ and Enter, an entry's letter or a click run an entry; ←/→ go to the next menu; Esc
+closes it. Each entry shows its key as your preset and `keymap.toml` bind it, and the entries that
+do nothing in the focused pane (Comment, Definition, … outside an editor) are dimmed. Below 90
+columns the words fold into `≡`, which opens File. When the tabs do not fit, the ones at the
+right other than the active one shrink to their numbers.
 
 Esc belongs to the focused pane and only cancels: it closes a popup, a search or a selection, and
 in the terminal it goes to the program. It never opens anything.
@@ -129,7 +137,7 @@ there.
 ### Workspaces
 
 A workspace is a local folder or a folder on a host, as in a desktop editor. Open one from the
-`≡` menu at the left of the tab bar, the welcome page (shown when no file is open; its `Start`
+File menu at the left of the top row, the welcome page (shown when no file is open; its `Start`
 lines are clickable), or Alt+O, which lists:
 
 - **Open folder…**: the palette with `workspace open <folder>`, the folders completed as
@@ -212,7 +220,7 @@ still reattached and listed:
 - a second robotou in the same folder gets shells of its own: a shell another robotou shows is
   never reattached under it.
 
-**Sessions** (`sessions`, or ≡ → Terminal sessions) is a tab listing the workspace's terminal
+**Sessions** (`sessions`, or File → Terminal sessions) is a tab listing the workspace's terminal
 sessions kept here and, in a remote workspace, kept in tmux on its host. Each row shows whether a
 terminal shows it (green `here`; yellow `elsewhere`, another robotou or terminal; grey
 `detached`), how long it has been idle, the program in front, its name and its folder. It lists
@@ -386,8 +394,8 @@ accept key or agent login without a prompt. Host key checking is never turned of
 | After a conflict: replace the host's file with yours | `remote overwrite` |
 | After a conflict: take the host's file instead of yours | `remote revert` |
 | Compare your copy with the host's file | `remote diff` |
-| Pick a port the host listens on and forward it here (Enter again stops it) | `ports` (Ctrl+Alt+P, or ≡ → Ports) |
-| See and end the workspace's terminal sessions, here and on the host | `sessions` (or ≡ → Terminal sessions) |
+| Pick a port the host listens on and forward it here (Enter again stops it) | `ports` (Ctrl+Alt+P, or File → Ports) |
+| See and end the workspace's terminal sessions, here and on the host | `sessions` (or File → Terminal sessions) |
 | Forward a local port to the host | `remote forward 8080`, `8080:3000` or `15432:db:5432` |
 | Stop forwarding / list forwards | `remote unforward <port>` / `remote forwards` |
 | Connect only (pick a host) | `ssh connect` |
@@ -435,7 +443,7 @@ half written, and it keeps its permissions. The status line says `saved to the h
   file not opened yet is fetched first. After an outage the servers are started again. A rename
   that would change files not fetched yet is not applied (open them first).
 
-**Ports** (`ports`, Ctrl+Alt+P, or ≡ → Ports) lists the TCP ports the host listens on (from
+**Ports** (`ports`, Ctrl+Alt+P, or File → Ports) lists the TCP ports the host listens on (from
 `ss`, `netstat` or `lsof`, with the program when the host says), the forwards running first
 (⇄). Enter forwards a port to the same port here, or the next free one when something here holds
 it, and stops a forward; the popup stays open. Typing filters, or types a rule such as `8080:3000`.

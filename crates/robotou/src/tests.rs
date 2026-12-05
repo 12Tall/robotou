@@ -1716,7 +1716,7 @@ fn right_click_opens_the_pane_menu_at_the_pointer_and_its_letters_run_entries() 
     press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
     assert!(matches!(app.mode, Mode::Normal));
     right_click(&mut app, at.0, at.1);
-    click(&mut app, 0, 0);
+    click(&mut app, pane.x + 1, pane.bottom() - 2);
     assert!(matches!(app.mode, Mode::Normal));
 }
 
@@ -1945,10 +1945,10 @@ fn workspace_open_switches_to_the_folders_own_session() {
 }
 
 #[test]
-fn the_menu_at_the_left_of_the_tab_bar_has_the_workspace_entries() {
+fn the_file_menu_of_the_top_row_has_the_workspace_entries() {
     let mut app = App::new_default();
     screen(&mut app);
-    let menu = rect_of(&app, &Hit::MainMenu);
+    let menu = rect_of(&app, &Hit::Menu(0));
     click(&mut app, menu.x + 1, menu.y);
     let Mode::Context(open) = &app.mode else {
         panic!("no menu");
@@ -1974,6 +1974,74 @@ fn the_menu_at_the_left_of_the_tab_bar_has_the_workspace_entries() {
     // `r` picks the recent workspaces.
     press(&mut app, KeyCode::Char('r'), KeyModifiers::NONE);
     assert!(matches!(app.mode, Mode::Workspaces(_)));
+}
+
+#[test]
+fn menus_show_keys_dim_what_does_not_apply_and_arrows_move_between_them() {
+    let mut app = App::new_default();
+    screen(&mut app);
+    // From the files panel, where editor entries do nothing.
+    press(&mut app, KeyCode::Char('1'), KeyModifiers::ALT);
+    assert_eq!(app.focus, Focus::Dock(DockKind::Files));
+    // Alt+V opens View under its word, with the preset's keys.
+    press(&mut app, KeyCode::Char('v'), KeyModifiers::ALT);
+    let Mode::Context(view) = &app.mode else {
+        panic!("no menu")
+    };
+    assert_eq!(view.bar, Some(2));
+    assert_eq!(view.at.0, rect_of(&app, &Hit::Menu(2)).x);
+    let files = view
+        .items
+        .iter()
+        .position(|i| i.command.as_str() == "panel.toggle_files")
+        .unwrap();
+    assert_eq!(view.keys[files], "Alt+1");
+    let shown = screen(&mut app);
+    assert!(
+        shown.contains("Files panel") && shown.contains("Alt+1"),
+        "{shown}"
+    );
+    // → goes to Go; the line entry needs an editor.
+    press(&mut app, KeyCode::Right, KeyModifiers::NONE);
+    let Mode::Context(go) = &app.mode else {
+        panic!("no menu")
+    };
+    assert_eq!(go.bar, Some(3));
+    let line = go
+        .items
+        .iter()
+        .position(|i| i.command.as_str() == "palette.open :")
+        .unwrap();
+    assert!(go.dimmed[line]);
+    let symbol = go
+        .items
+        .iter()
+        .position(|i| i.command.as_str() == "palette.open @")
+        .unwrap();
+    assert!(!go.dimmed[symbol]);
+    // An entry with arguments runs with them: the palette on `@`.
+    let letter = go.items[symbol].key.chars().next().unwrap();
+    press(&mut app, KeyCode::Char(letter), KeyModifiers::NONE);
+    assert_eq!(palette(&app).text(), "@");
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    // A click on another word while a menu is open opens that one.
+    press(&mut app, KeyCode::Char('h'), KeyModifiers::ALT);
+    let run = rect_of(&app, &Hit::Menu(4));
+    click(&mut app, run.x + 1, run.y);
+    assert!(matches!(&app.mode, Mode::Context(m) if m.bar == Some(4)));
+}
+
+#[test]
+fn a_narrow_top_row_folds_the_menus_into_the_menu_symbol() {
+    let mut app = App::new_default();
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    let top: String = (0..80)
+        .map(|x| terminal.backend().buffer()[(x, 0)].symbol().to_string())
+        .collect();
+    assert!(top.starts_with(" ≡ ") && !top.contains("File"), "{top}");
+    // The inactive tabs shrink to their numbers so the panel toggles still fit.
+    assert!(top.contains("agent"), "{top}");
 }
 
 #[test]

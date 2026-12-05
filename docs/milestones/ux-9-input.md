@@ -298,3 +298,6 @@ useful.
 - UX-9.6a: the status row's clickable items (place, git branch with ⇡⇣ polled in the background,
   ⊘/⚠ problems, the message with a list of the last 50 (`messages`), Ln/Col, language and server
   state). The `WORK` badge is gone; the name of an open palette, menu or picker shows first.
+- UX-9.6b: the menu words with their entries' keys and dimmed entries, Alt+F/E/V/G/U/H, ←/→
+  between menus, `≡` below 90 columns, tabs shrinking from the right. Help has Keys, What to type
+  and Messages (no update or about command exists in the app yet).

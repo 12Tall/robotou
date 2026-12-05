@@ -59,9 +59,14 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         }
     }
 
+    let mut words = Vec::new();
     for (rect, hit) in render_tab_bar(frame, r.tabs, app) {
+        if let Hit::Menu(_) = hit {
+            words.push(rect.x);
+        }
         hits.push(rect, hit);
     }
+    app.menu_words = words;
     // Dividers go last so that they win over the borders they cover.
     for (id, boundary, _) in app.dividers(area) {
         hits.push(boundary, Hit::Divider(id));
@@ -210,11 +215,28 @@ fn push_label(
 
 /// Draws the tab bar and returns the rectangle of every tab label and dock toggle.
 fn render_tab_bar(frame: &mut Frame, area: Rect, app: &App) -> Vec<(Rect, Hit)> {
-    let mut tabs = vec![(
-        " ≡ ".to_string(),
-        Style::default().add_modifier(Modifier::BOLD),
-        Hit::MainMenu,
-    )];
+    let mut tabs = Vec::new();
+    if area.width >= crate::menubar::WORDS_FROM {
+        for (index, (word, _)) in crate::menubar::MENUS.iter().enumerate() {
+            let lead = if index == 0 { " " } else { "" };
+            tabs.push((
+                format!("{lead}{}", tr(word)),
+                Style::default().add_modifier(Modifier::BOLD),
+                Hit::Menu(index),
+            ));
+        }
+        tabs.push((
+            "│".to_string(),
+            Style::default().fg(Color::DarkGray),
+            Hit::MainMenu,
+        ));
+    } else {
+        tabs.push((
+            " ≡ ".to_string(),
+            Style::default().add_modifier(Modifier::BOLD),
+            Hit::MainMenu,
+        ));
+    }
     for index in app.ws.visible_indices() {
         let number = app.ws.tab_number(index).unwrap_or(0);
         let name = &app.ws.tabs[index].name;
@@ -246,11 +268,26 @@ fn render_tab_bar(frame: &mut Frame, area: Rect, app: &App) -> Vec<(Rect, Hit)> 
         ));
     }
 
-    let used: usize = tabs
-        .iter()
-        .chain(&docks)
-        .map(|(text, _, _)| text.chars().count() + 1)
-        .sum();
+    let width_of = |tabs: &[(String, Style, Hit)], docks: &[(String, Style, Hit)]| -> usize {
+        tabs.iter()
+            .chain(docks)
+            .map(|(text, _, _)| unicode_width::UnicodeWidthStr::width(text.as_str()) + 1)
+            .sum()
+    };
+    // Too wide: the tabs other than the active one shrink to their numbers, from the right,
+    // one at a time until the row fits.
+    for at in (0..tabs.len()).rev() {
+        if width_of(&tabs, &docks) <= area.width as usize {
+            break;
+        }
+        if let Hit::Tab(index) = tabs[at].2 {
+            if index != app.ws.active {
+                let number = app.ws.tab_number(index).unwrap_or(0);
+                tabs[at].0 = format!(" {number} ");
+            }
+        }
+    }
+    let used = width_of(&tabs, &docks);
     let pad = (area.width as usize).saturating_sub(used);
 
     let mut spans = Vec::new();

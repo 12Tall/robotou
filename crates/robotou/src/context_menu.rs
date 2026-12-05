@@ -4,8 +4,8 @@
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
-use ratatui::text::Line;
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 use ratatui::Frame;
 use robotou_core::hitmap::contains;
@@ -16,26 +16,49 @@ use unicode_width::UnicodeWidthStr;
 use crate::app::App;
 use crate::modes::Mode;
 
-/// An open right-click menu.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// An open right-click menu, or a menu of the top row.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ContextMenu {
     pub items: Vec<MenuItem>,
     /// Where it was opened: its top-left corner, unless that would not fit.
     pub at: (u16, u16),
     pub selected: usize,
+    /// Which menu of the top row this is (←/→ go to its neighbours); `None` for a pane's menu.
+    pub bar: Option<usize>,
+    /// Each entry's key (`Alt+1`), shown at the right; empty for none.
+    pub keys: Vec<String>,
+    /// Entries that do nothing in the focused pane, shown dimmed.
+    pub dimmed: Vec<bool>,
 }
 
 /// The palette entry every menu ends with.
 const ALL_ACTIONS: &str = "all actions…";
 
 impl ContextMenu {
-    /// The entries, with the palette last.
-    fn rows(&self) -> Vec<(String, String)> {
+    /// The entries, with the palette last: letter, label and key.
+    fn rows(&self) -> Vec<(String, String, String)> {
         self.items
             .iter()
-            .map(|item| (item.key.clone(), tr(&item.label).to_string()))
-            .chain([(String::new(), tr(ALL_ACTIONS).to_string())])
+            .enumerate()
+            .map(|(i, item)| {
+                (
+                    item.key.clone(),
+                    tr(&item.label).to_string(),
+                    self.keys.get(i).cloned().unwrap_or_default(),
+                )
+            })
+            .chain([(String::new(), tr(ALL_ACTIONS).to_string(), String::new())])
             .collect()
+    }
+
+    /// The widest key at the right, with the gap before it; 0 without any.
+    fn keys_width(&self) -> usize {
+        self.keys
+            .iter()
+            .map(|k| k.width())
+            .max()
+            .filter(|w| *w > 0)
+            .map_or(0, |w| w + 3)
     }
 
     /// The box on `screen`: at the pointer, moved left or up to fit.
@@ -43,11 +66,12 @@ impl ContextMenu {
         let rows = self.rows();
         let label = rows
             .iter()
-            .map(|(_, label)| label.width())
+            .map(|(_, label, _)| label.width())
             .max()
             .unwrap_or(0);
-        // Each row is " key  label " with keys padded to the widest, inside the border.
-        let width = ((self.key_width() + label + 6) as u16).min(screen.width);
+        // Each row is " letter  label   key " with letters padded to the widest, inside the
+        // border.
+        let width = ((self.key_width() + label + self.keys_width() + 6) as u16).min(screen.width);
         let height = ((rows.len() + 2) as u16).min(screen.height);
         let x = self.at.0.min(screen.right().saturating_sub(width));
         let y = self.at.1.min(screen.bottom().saturating_sub(height));
@@ -75,7 +99,7 @@ impl ContextMenu {
             .unwrap_or(0)
     }
 
-    fn count(&self) -> usize {
+    pub(crate) fn count(&self) -> usize {
         self.items.len() + 1
     }
 }
@@ -84,22 +108,34 @@ impl ContextMenu {
 pub fn render(frame: &mut Frame, screen: Rect, menu: &ContextMenu) {
     let area = menu.area(screen);
     let key_width = menu.key_width();
+    let inner = area.width.saturating_sub(2) as usize;
     let lines: Vec<Line> = menu
         .rows()
         .into_iter()
         .enumerate()
-        .map(|(i, (key, label))| {
-            let text = format!(" {key:<key_width$}  {label} ");
-            let style = if i == menu.selected {
-                Style::default().add_modifier(Modifier::REVERSED)
+        .map(|(i, (key, label, chord))| {
+            let start = format!(" {key:<key_width$}  {label}");
+            let gap = inner.saturating_sub(start.width() + chord.width() + 1);
+            let mut style = if menu.dimmed.get(i).copied().unwrap_or(false) {
+                Style::default().fg(Color::DarkGray)
             } else {
                 Style::default()
             };
-            Line::styled(text, style)
+            if i == menu.selected {
+                style = style.add_modifier(Modifier::REVERSED);
+            }
+            Line::from(vec![
+                Span::styled(format!("{start}{}", " ".repeat(gap)), style),
+                Span::styled(format!("{chord} "), style.fg(Color::Cyan)),
+            ])
         })
         .collect();
     frame.render_widget(Clear, area);
-    frame.render_widget(Paragraph::new(lines).block(Block::bordered()), area);
+    let mut block = Block::bordered();
+    if let Some(index) = menu.bar {
+        block = block.title(format!(" {} ", tr(crate::menubar::MENUS[index].0)));
+    }
+    frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
 impl App {
@@ -118,52 +154,14 @@ impl App {
             items,
             at,
             selected: 0,
+            ..Default::default()
         });
     }
 
-    /// The main menu (≡ at the left of the tab bar): workspaces, sessions, the host's ports and
-    /// terminal (when connected), settings, detach, quit.
-    pub fn open_main_menu(&mut self, at: (u16, u16)) {
-        let item = |key: &str, label: &str, command: &str| MenuItem {
-            key: key.into(),
-            label: label.into(),
-            command: command.into(),
-        };
-        let mut items = vec![
-            item("o", "Open folder…", "workspace.open_prompt"),
-            item("h", "Connect to host…", "remote.open"),
-            item(
-                "r",
-                "Recent workspaces and sessions…  Alt+O",
-                "workspace.pick",
-            ),
-            item("s", "Save session as…", "session.save_prompt"),
-        ];
-        // Work on the host, while connected to one.
-        if self.remote.connection.is_some() {
-            items.push(item(
-                "p",
-                tr("Ports: forward one here…  Ctrl+Alt+P"),
-                "remote.ports",
-            ));
-        }
-        items.push(item("m", "Terminal sessions…", "sessions.open"));
-        if self.remote.workspace.is_some() {
-            items.push(item("t", tr("Terminal on the host"), "remote.terminal"));
-            items.push(item("c", tr("Close remote workspace"), "remote.close"));
-        }
-        items.push(item(",", "Settings", "app.settings"));
-        items.push(item(
-            "d",
-            "Detach (terminals keep running)  Ctrl+Alt+D",
-            "app.detach",
-        ));
-        items.push(item("q", "Quit", "app.quit"));
-        self.mode = Mode::Context(ContextMenu {
-            items,
-            at,
-            selected: 0,
-        });
+    /// `≡` at the left of the top row (when it is too narrow for the menu words): the File
+    /// menu, with ←/→ to the others.
+    pub fn open_main_menu(&mut self, _at: (u16, u16)) {
+        self.open_menu(0);
     }
 
     /// Shift+F10: the menu at the top-left of the focused pane.
@@ -178,8 +176,17 @@ impl App {
     /// Runs entry `index` (the last one is the palette) after closing the menu.
     fn run_context_entry(&mut self, menu: &ContextMenu, index: usize) {
         self.mode = Mode::Normal;
+        if menu.dimmed.get(index).copied().unwrap_or(false) {
+            self.notify(tr("not here: focus an editor"));
+            return;
+        }
         match menu.items.get(index) {
-            Some(item) => self.run_command(&item.command.0.clone(), Vec::new()),
+            Some(item) => {
+                // A menu's command may carry its arguments: `palette.open @`.
+                let mut words = item.command.0.split_whitespace().map(str::to_string);
+                let id = words.next().unwrap_or_default();
+                self.run_command(&id, words.collect());
+            }
             None => self.run_command("palette.open", Vec::new()),
         }
     }
@@ -191,6 +198,16 @@ impl App {
         let mut menu = menu;
         match key.code {
             KeyCode::Esc => {}
+            KeyCode::Left | KeyCode::Right if menu.bar.is_some() => {
+                let count = crate::menubar::MENUS.len();
+                let now = menu.bar.unwrap_or(0);
+                let next = if key.code == KeyCode::Left {
+                    (now + count - 1) % count
+                } else {
+                    (now + 1) % count
+                };
+                self.open_menu(next);
+            }
             KeyCode::Up => {
                 menu.selected = (menu.selected + menu.count() - 1) % menu.count();
                 self.mode = Mode::Context(menu);
@@ -250,6 +267,7 @@ mod tests {
             ],
             at,
             selected: 0,
+            ..Default::default()
         }
     }
 
