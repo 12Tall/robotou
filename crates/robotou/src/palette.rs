@@ -1,0 +1,827 @@
+//! The command palette: one search box for commands, files, recent places and lines, as in
+//! JetBrains' Search Everywhere and VS Code's Quick Open. What is typed first says what to look
+//! for: nothing for everything, `>` for commands, `:` for a line, `?` for help. Enter runs the
+//! highlighted row; a command that needs arguments asks for them in the same box; `>` followed
+//! by a whole command line (`>session save work`) runs that line. Esc closes it.
+
+use std::path::{Path, PathBuf};
+
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use robotou_core::cmdline::parse_cmdline;
+use robotou_core::command::Resolved;
+use robotou_core::i18n::tr;
+use robotou_core::t;
+use serde::{Deserialize, Serialize};
+
+use crate::app::App;
+use crate::modes::{goto_matches, Mode};
+
+/// The most rows of one kind (files, argument values) offered at once.
+pub const MAX_ROWS: usize = 50;
+/// Commands shown among everything else when nothing says to look for commands only.
+const MAX_COMMANDS_AMONG_ALL: usize = 12;
+/// Recent rows shown among everything else.
+const MAX_RECENT_AMONG_ALL: usize = 8;
+/// How many recent items are remembered.
+const RECENT_MAX: usize = 50;
+/// Rows PgUp and PgDn move by.
+const PAGE: usize = 10;
+
+/// State of the open palette.
+#[derive(Debug, Clone, Default)]
+pub struct PaletteState {
+    /// The typed text, prefix included, one entry per character.
+    pub text: Vec<char>,
+    /// Cursor as a character index into `text`.
+    pub cursor: usize,
+    /// What the text finds, in display order.
+    pub rows: Vec<Row>,
+    /// The highlighted row.
+    pub selected: usize,
+    /// The highlight was moved with the keys or the wheel: Enter takes that row even where it
+    /// would otherwise run what is typed.
+    pub arrowed: bool,
+    /// Once a command is typed out: its name, arguments and title.
+    pub signature: Option<String>,
+    /// Whether Enter runs the typed command line rather than the highlighted value (an
+    /// argument that can be anything, such as a folder, typed by hand).
+    pub typed_wins: bool,
+    /// The project's files are still being listed.
+    pub loading: bool,
+}
+
+impl PaletteState {
+    /// A palette holding `text`, with the cursor at its end.
+    pub fn with_text(text: &str) -> PaletteState {
+        let text: Vec<char> = text.chars().collect();
+        PaletteState {
+            cursor: text.len(),
+            text,
+            ..PaletteState::default()
+        }
+    }
+
+    /// The typed text as a string.
+    pub fn text(&self) -> String {
+        self.text.iter().collect()
+    }
+
+    fn set_text(&mut self, text: &str) {
+        self.text = text.chars().collect();
+        self.cursor = self.text.len();
+    }
+
+    /// What the palette looks for, from the text's first character.
+    pub fn scope(&self) -> Scope {
+        match self.text.first() {
+            Some('>') => Scope::Commands,
+            Some(':') => Scope::Line,
+            Some('?') => Scope::Help,
+            _ => Scope::Everything,
+        }
+    }
+
+    /// The text after the prefix.
+    pub fn query(&self) -> String {
+        let text = self.text();
+        match self.scope() {
+            Scope::Everything => text,
+            _ => text.chars().skip(1).collect(),
+        }
+    }
+}
+
+/// What the palette looks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    /// Recent places, files and commands.
+    Everything,
+    /// Commands (`>`).
+    Commands,
+    /// A line of the focused file (`:`).
+    Line,
+    /// The prefixes (`?`).
+    Help,
+}
+
+impl Scope {
+    /// The palette's title for this scope.
+    pub fn title(self) -> &'static str {
+        match self {
+            Scope::Everything => "Search everywhere",
+            Scope::Commands => "Actions",
+            Scope::Line => "Go to line",
+            Scope::Help => "Help",
+        }
+    }
+}
+
+/// The kind of a row, which groups them under a heading when everything is searched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Group {
+    Recent,
+    Files,
+    Commands,
+    /// Values for the argument being typed.
+    Values,
+    /// The `:` and `?` rows.
+    Other,
+}
+
+impl Group {
+    /// The heading shown above the group.
+    pub fn heading(self) -> &'static str {
+        match self {
+            Group::Recent => "Recent",
+            Group::Files => "Files",
+            Group::Commands => "Actions",
+            Group::Values => "Values",
+            Group::Other => "",
+        }
+    }
+}
+
+/// What a row does when it is run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    /// Runs a command by its id, or asks for its arguments first when it needs some and has a
+    /// name to type (`line`).
+    Command {
+        id: String,
+        line: String,
+        needs_args: bool,
+    },
+    /// Runs a whole command line, such as `session save work`.
+    Line(String),
+    /// Puts this text in the box (the next step, as a host's folders after the host).
+    Fill(String),
+    /// Opens a file.
+    File(PathBuf),
+    /// Goes to `line[:col]` in the focused editor.
+    GotoLine(String),
+}
+
+/// One row of the palette.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Row {
+    pub group: Group,
+    /// What the row is called.
+    pub label: String,
+    /// Shown dimmed after the label: a command's name and arguments, a file's folder.
+    pub detail: String,
+    /// A command's key, at the right.
+    pub key: String,
+    pub action: Action,
+}
+
+/// One remembered item: a command or command line run from the palette, or a file opened.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Recent {
+    /// A command by its id, with the line it was run as (empty for one without a name).
+    Command { id: String, line: String },
+    /// A file, by its full path.
+    File(PathBuf),
+}
+
+impl App {
+    /// Opens the palette with `text` in it (`>` for commands, empty for everything).
+    pub fn open_palette(&mut self, text: &str) {
+        let mut state = PaletteState::with_text(text);
+        self.refresh_palette(&mut state);
+        self.mode = Mode::Palette(state);
+    }
+
+    /// The recent items, newest first, read from the data folder the first time.
+    fn recent(&mut self) -> &[Recent] {
+        if self.palette_recent.is_none() {
+            self.palette_recent = Some(read_recent());
+        }
+        self.palette_recent.as_deref().unwrap_or_default()
+    }
+
+    /// Puts `item` first in the recent list and saves it.
+    pub(crate) fn remember_recent(&mut self, item: Recent) {
+        self.recent();
+        let list = self.palette_recent.get_or_insert_with(Vec::new);
+        list.retain(|r| *r != item);
+        list.insert(0, item);
+        list.truncate(RECENT_MAX);
+        write_recent(list);
+    }
+
+    /// Works out the rows for what is typed.
+    pub(crate) fn refresh_palette(&mut self, st: &mut PaletteState) {
+        st.rows.clear();
+        st.selected = 0;
+        st.arrowed = false;
+        st.signature = None;
+        st.typed_wins = false;
+        st.loading = false;
+        let query = st.query();
+        match st.scope() {
+            Scope::Help => st.rows = help_rows(),
+            Scope::Line => {
+                let place = query.trim();
+                if !place.is_empty() {
+                    st.rows.push(Row {
+                        group: Group::Other,
+                        label: t!("Go to line {place}", place),
+                        detail: String::new(),
+                        key: String::new(),
+                        action: Action::GotoLine(place.to_string()),
+                    });
+                }
+            }
+            Scope::Commands => self.command_rows(st, &query),
+            Scope::Everything => self.everything_rows(st, &query),
+        }
+    }
+
+    /// A command's row.
+    fn command_row(&self, spec: &robotou_core::CommandSpec, group: Group) -> Row {
+        let line = spec.slash.clone().unwrap_or_default();
+        let needs_args = spec.args.as_deref().is_some_and(|a| a.starts_with('<'));
+        let detail = match (&spec.slash, &spec.args) {
+            (Some(name), Some(args)) => format!("{name} {args}"),
+            (Some(name), None) => name.clone(),
+            (None, _) => String::new(),
+        };
+        Row {
+            group,
+            label: tr(&spec.title).to_string(),
+            detail,
+            key: self.keymap.chord_for(&spec.id.0).unwrap_or_default(),
+            action: Action::Command {
+                id: spec.id.0.clone(),
+                line,
+                needs_args,
+            },
+        }
+    }
+
+    /// The row of a recent item, if it still names something.
+    fn recent_row(&self, item: &Recent) -> Option<Row> {
+        match item {
+            Recent::Command { id, line } => {
+                let spec = self.registry.get(id)?;
+                let mut row = self.command_row(spec, Group::Recent);
+                if !line.is_empty() {
+                    row.detail = line.clone();
+                    row.action = Action::Line(line.clone());
+                }
+                Some(row)
+            }
+            Recent::File(path) => Some(self.file_row(path, Group::Recent)),
+        }
+    }
+
+    /// A file's row: its name, then its folder (relative to the project when inside it).
+    fn file_row(&self, path: &Path, group: Group) -> Row {
+        let root = self.files_root();
+        let shown = path.strip_prefix(&root).unwrap_or(path);
+        let name = shown
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| shown.to_string_lossy().into_owned());
+        let folder = shown
+            .parent()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
+        Row {
+            group,
+            label: name,
+            detail: folder,
+            key: String::new(),
+            action: Action::File(path.to_path_buf()),
+        }
+    }
+
+    /// The project files, listing them on a worker the first time (rows come when they arrive).
+    fn palette_file_list(&mut self) -> Option<&[PathBuf]> {
+        if self.palette_files.is_none() {
+            self.palette_files = Some(self.project_listing());
+        }
+        let files = self.palette_files.as_ref()?;
+        (!files.is_loading()).then_some(files.files.as_slice())
+    }
+
+    /// Everything: recent items, files and commands that match.
+    fn everything_rows(&mut self, st: &mut PaletteState, query: &str) {
+        let q = query.trim().to_lowercase();
+        let recent: Vec<Recent> = self.recent().to_vec();
+        let mut recent_files = Vec::new();
+        for item in &recent {
+            let Some(row) = self.recent_row(item) else {
+                continue;
+            };
+            let hay = format!("{} {}", row.label, row.detail).to_lowercase();
+            if q.is_empty() || fuzzy_contains(&hay, &q) {
+                if let Recent::File(path) = item {
+                    recent_files.push(path.clone());
+                }
+                st.rows.push(row);
+            }
+            if st.rows.len() >= MAX_RECENT_AMONG_ALL {
+                break;
+            }
+        }
+        let root = self.files_root();
+        let files: Vec<PathBuf> = match self.palette_file_list() {
+            Some(list) => goto_matches(list, query)
+                .into_iter()
+                .map(|i| root.join(&list[i]))
+                .filter(|path| !recent_files.contains(path))
+                .take(MAX_ROWS)
+                .collect(),
+            None => {
+                st.loading = true;
+                Vec::new()
+            }
+        };
+        for path in files {
+            st.rows.push(self.file_row(&path, Group::Files));
+        }
+        if !q.is_empty() {
+            let specs = self.palette_items(query);
+            for spec in specs.iter().take(MAX_COMMANDS_AMONG_ALL) {
+                st.rows.push(self.command_row(spec, Group::Commands));
+            }
+        }
+    }
+
+    /// Commands (`>`): the matches of what is typed, or once a command is typed out, values
+    /// for its argument.
+    fn command_rows(&mut self, st: &mut PaletteState, query: &str) {
+        let scope = self.focused_kind().scope();
+        let words: Vec<String> = query.split_whitespace().map(str::to_string).collect();
+        // A name that a longer one starts with (`git` of `git commit`) is still a search.
+        let typed = query.trim();
+        let longer = self
+            .registry
+            .list()
+            .iter()
+            .filter_map(|spec| spec.slash.as_deref())
+            .any(|name| name.len() > typed.len() && name.starts_with(typed));
+        if let Resolved::Found { spec, words: used } = self.registry.resolve(&words, scope) {
+            let past_name = words.len() > used || query.ends_with(char::is_whitespace);
+            // Past the name of a command that takes arguments: values for them. Words after
+            // one that takes none are still a search (`split right`).
+            if past_name && !longer && (spec.args.is_some() || spec.raw) {
+                let name = words[..used].join(" ");
+                st.signature = Some(match &spec.args {
+                    Some(args) => format!("{name} {args}  {}", tr(&spec.title)),
+                    None => format!("{name}  {}", tr(&spec.title)),
+                });
+                let id = spec.id.0.clone();
+                self.value_rows(st, &id, query, used);
+                return;
+            }
+        }
+        let q = query.trim();
+        // A command with words after it (`find two`), to run as a line: first when nothing
+        // else matches, else last (`split right` is Split right, not `split` with `right`).
+        let as_line = match self.registry.resolve(&words, scope) {
+            Resolved::Found { spec, words: used } if words.len() > used && !longer => {
+                let mut row = self.command_row(spec, Group::Commands);
+                row.detail = q.to_string();
+                row.action = Action::Line(q.to_string());
+                Some(row)
+            }
+            _ => None,
+        };
+        let mut specs = self.palette_items(q);
+        if q.is_empty() {
+            // What was run lately first, and not again below.
+            let recent: Vec<Recent> = self.recent().to_vec();
+            for item in &recent {
+                if let Recent::Command { id, line } = item {
+                    if let Some(row) = self.recent_row(item) {
+                        st.rows.push(row);
+                    }
+                    if line.is_empty() {
+                        specs.retain(|spec| spec.id.0 != *id);
+                    }
+                }
+            }
+        }
+        // A name typed out in full (`split`, or the focused pane's `save`) comes first.
+        if let Resolved::Found { spec, words: used } = self.registry.resolve(&words, scope) {
+            if used == words.len() && !words.is_empty() {
+                let spec = spec.clone();
+                specs.retain(|s| s.id != spec.id);
+                specs.insert(0, spec);
+            }
+        }
+        if specs.is_empty() {
+            st.rows.extend(as_line);
+            return;
+        }
+        for spec in &specs {
+            st.rows.push(self.command_row(spec, Group::Commands));
+        }
+        st.rows.extend(as_line);
+    }
+
+    /// Values for the argument being typed after command `id`, which took `used` words.
+    fn value_rows(&mut self, st: &mut PaletteState, id: &str, query: &str, used: usize) {
+        let rest = robotou_core::cmdline::rest_after(query, used);
+        let head = if rest.is_empty() {
+            query.to_string()
+        } else {
+            query.trim_end()[..query.trim_end().len() - rest.len()].to_string()
+        };
+        let values: Vec<(String, String)> = match id {
+            "remote.open" => {
+                let spaced = query.ends_with(char::is_whitespace);
+                let host_typed = rest.contains(char::is_whitespace) || spaced && !rest.is_empty();
+                // A host typed in full, or a folder typed by hand, runs as typed.
+                let known = self.remote.choices().into_iter().any(|h| {
+                    h.destination == rest.trim() || h.profile.as_deref() == Some(rest.trim())
+                });
+                st.typed_wins = host_typed || known;
+                self.remote_open_completions(&head, rest, spaced)
+            }
+            _ => {
+                let typed = rest.trim_matches('"');
+                let values: Vec<String> = match id {
+                    "editor.open" => {
+                        // A path of its own (`/tmp/x`, `~/notes`) is opened as typed.
+                        st.typed_wins = Path::new(typed).is_absolute()
+                            || typed.starts_with('~')
+                            || typed.starts_with("./");
+                        match self.palette_file_list() {
+                            Some(files) => goto_matches(files, typed)
+                                .into_iter()
+                                .take(MAX_ROWS)
+                                // Forward slashes on every system: they work everywhere and need
+                                // no escaping on the line.
+                                .map(|i| files[i].to_string_lossy().replace('\\', "/"))
+                                .collect(),
+                            None => Vec::new(),
+                        }
+                    }
+                    "workspace.open" => {
+                        st.typed_wins = !typed.is_empty();
+                        crate::workspaces::folder_completions(typed, MAX_ROWS)
+                    }
+                    "tab.goto" => self
+                        .ws
+                        .tabs
+                        .iter()
+                        .map(|tab| tab.name.clone())
+                        .filter(|name| name.starts_with(typed) && name != typed)
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                values
+                    .into_iter()
+                    .map(|value| {
+                        let quoted = if value.contains(char::is_whitespace) {
+                            format!("\"{value}\"")
+                        } else {
+                            value.clone()
+                        };
+                        (format!("{head}{quoted}"), value)
+                    })
+                    .collect()
+            }
+        };
+        st.rows = values
+            .into_iter()
+            .map(|(line, label)| Row {
+                group: Group::Values,
+                label,
+                detail: String::new(),
+                key: String::new(),
+                // A line that ends in a space has another argument to come.
+                action: if line.ends_with(' ') {
+                    Action::Fill(format!(">{line}"))
+                } else {
+                    Action::Line(line)
+                },
+            })
+            .collect();
+    }
+
+    /// Runs row `index`, or with no rows, what is typed.
+    pub(crate) fn run_palette_row(&mut self, mut st: PaletteState, index: usize) {
+        let row = st.rows.get(index).cloned();
+        let typed_line = (st.scope() == Scope::Commands)
+            .then(|| st.query())
+            .filter(|q| !q.trim().is_empty());
+        // A value typed by hand (a folder) runs as typed unless a row was chosen.
+        if st.typed_wins && !st.arrowed {
+            if let Some(line) = typed_line {
+                self.mode = Mode::Normal;
+                self.run_cmdline(&line);
+                return;
+            }
+        }
+        let Some(row) = row else {
+            self.mode = Mode::Normal;
+            if let Some(line) = typed_line {
+                self.run_cmdline(&line);
+            }
+            return;
+        };
+        match row.action {
+            Action::Command {
+                id,
+                line,
+                needs_args,
+            } => {
+                if needs_args && !line.is_empty() {
+                    st.set_text(&format!(">{line} "));
+                    self.refresh_palette(&mut st);
+                    self.mode = Mode::Palette(st);
+                    return;
+                }
+                self.mode = Mode::Normal;
+                self.remember_recent(Recent::Command {
+                    id: id.clone(),
+                    line: String::new(),
+                });
+                self.run_command(&id, Vec::new());
+            }
+            Action::Line(line) => {
+                self.mode = Mode::Normal;
+                self.run_cmdline(&line);
+            }
+            Action::Fill(text) => {
+                st.set_text(&text);
+                self.refresh_palette(&mut st);
+                self.mode = Mode::Palette(st);
+            }
+            Action::File(path) => {
+                self.mode = Mode::Normal;
+                self.remember_recent(Recent::File(path.clone()));
+                self.open_file(path);
+            }
+            Action::GotoLine(place) => {
+                self.mode = Mode::Normal;
+                self.run_command("editor.goto_line", vec![place]);
+            }
+        }
+    }
+
+    /// Tab: puts the highlighted row in the box, to add arguments to it.
+    fn fill_palette_row(&mut self, st: &mut PaletteState) {
+        let Some(row) = st.rows.get(st.selected) else {
+            return;
+        };
+        let text = match &row.action {
+            Action::Command {
+                line, needs_args, ..
+            } if !line.is_empty() => {
+                let spec_args = self
+                    .registry
+                    .find_slash(line)
+                    .is_some_and(|spec| spec.args.is_some());
+                if *needs_args || spec_args {
+                    format!(">{line} ")
+                } else {
+                    format!(">{line}")
+                }
+            }
+            Action::Line(line) => format!(">{line}"),
+            Action::Fill(text) => text.clone(),
+            _ => return,
+        };
+        st.set_text(&text);
+        self.refresh_palette(st);
+    }
+
+    /// Keys of the open palette.
+    pub fn handle_palette_key(&mut self, key: KeyEvent) {
+        let mut st = match std::mem::take(&mut self.mode) {
+            Mode::Palette(state) => state,
+            other => {
+                self.mode = other;
+                return;
+            }
+        };
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let len = st.text.len();
+        let count = st.rows.len();
+        let mut edited = false;
+        match key.code {
+            KeyCode::Esc => return,
+            KeyCode::Enter => {
+                let selected = st.selected;
+                self.run_palette_row(st, selected);
+                return;
+            }
+            KeyCode::Tab => self.fill_palette_row(&mut st),
+            KeyCode::Up | KeyCode::BackTab if count > 0 => {
+                st.selected = (st.selected + count - 1) % count;
+                st.arrowed = true;
+            }
+            KeyCode::Down if count > 0 => {
+                st.selected = (st.selected + 1) % count;
+                st.arrowed = true;
+            }
+            KeyCode::PageUp if count > 0 => {
+                st.selected = st.selected.saturating_sub(PAGE);
+                st.arrowed = true;
+            }
+            KeyCode::PageDown if count > 0 => {
+                st.selected = (st.selected + PAGE).min(count - 1);
+                st.arrowed = true;
+            }
+            KeyCode::Left => st.cursor = st.cursor.saturating_sub(1),
+            KeyCode::Right => st.cursor = (st.cursor + 1).min(len),
+            KeyCode::Home => st.cursor = 0,
+            KeyCode::End => st.cursor = len,
+            KeyCode::Backspace if st.cursor > 0 => {
+                st.cursor -= 1;
+                st.text.remove(st.cursor);
+                edited = true;
+            }
+            KeyCode::Delete if st.cursor < len => {
+                st.text.remove(st.cursor);
+                edited = true;
+            }
+            KeyCode::Char('u') if ctrl => {
+                st.text.clear();
+                st.cursor = 0;
+                edited = true;
+            }
+            KeyCode::Char(c) if !ctrl && !alt => {
+                st.text.insert(st.cursor, c);
+                st.cursor += 1;
+                edited = true;
+            }
+            _ => {}
+        }
+        if edited {
+            self.refresh_palette(&mut st);
+        }
+        self.mode = Mode::Palette(st);
+    }
+
+    /// Pasted text goes into the box at the cursor, on one line.
+    pub(crate) fn paste_in_palette(&mut self, text: &str) {
+        let Mode::Palette(mut st) = std::mem::take(&mut self.mode) else {
+            return;
+        };
+        for c in text
+            .chars()
+            .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        {
+            st.text.insert(st.cursor, c);
+            st.cursor += 1;
+        }
+        self.refresh_palette(&mut st);
+        self.mode = Mode::Palette(st);
+    }
+
+    /// Moves the palette's highlight by `delta` rows (the wheel).
+    pub(crate) fn scroll_palette(&mut self, delta: isize) {
+        if let Mode::Palette(st) = &mut self.mode {
+            let count = st.rows.len();
+            if count > 0 {
+                st.selected = st.selected.saturating_add_signed(delta).min(count - 1);
+                st.arrowed = true;
+            }
+        }
+    }
+
+    /// The listing of files for the palette arrived, or a host's folders: show them.
+    pub(crate) fn poll_palette(&mut self) -> bool {
+        if !matches!(self.mode, Mode::Palette(_)) {
+            self.palette_files = None;
+            self.palette_remote_dirs = None;
+            return false;
+        }
+        // `|`, not `||`: both are polled.
+        let arrived = self
+            .palette_files
+            .as_mut()
+            .is_some_and(crate::modes::FileListing::poll)
+            | self
+                .palette_remote_dirs
+                .as_mut()
+                .is_some_and(crate::remote_dirs::RemoteDirs::poll);
+        if arrived {
+            if let Mode::Palette(mut st) = std::mem::take(&mut self.mode) {
+                let (selected, arrowed) = (st.selected, st.arrowed);
+                self.refresh_palette(&mut st);
+                if arrowed && selected < st.rows.len() {
+                    st.selected = selected;
+                    st.arrowed = true;
+                }
+                self.mode = Mode::Palette(st);
+            }
+        }
+        arrived
+    }
+}
+
+/// The `?` rows: what each prefix looks for.
+fn help_rows() -> Vec<Row> {
+    [
+        ("", "Files, recent places and actions"),
+        (
+            ">",
+            "Actions: every command, and command lines such as session save work",
+        ),
+        (":", "Go to line, as line or line:column"),
+    ]
+    .into_iter()
+    .map(|(prefix, what)| Row {
+        group: Group::Other,
+        label: if prefix.is_empty() {
+            tr("(nothing)").to_string()
+        } else {
+            prefix.to_string()
+        },
+        detail: tr(what).to_string(),
+        key: String::new(),
+        action: Action::Fill(prefix.to_string()),
+    })
+    .collect()
+}
+
+/// Whether the characters of `needle` appear in `hay` in order.
+fn fuzzy_contains(hay: &str, needle: &str) -> bool {
+    let mut hay = hay.chars();
+    needle
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .all(|c| hay.any(|h| h == c))
+}
+
+fn read_recent() -> Vec<Recent> {
+    crate::workspaces::data_file("palette.json")
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+fn write_recent(list: &[Recent]) {
+    let Some(path) = crate::workspaces::data_file("palette.json") else {
+        return;
+    };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(text) = serde_json::to_string_pretty(list) {
+        if let Err(err) = std::fs::write(&path, text) {
+            tracing::warn!("could not save {}: {err}", path.display());
+        }
+    }
+}
+
+/// The message for a command line that names no command, suggesting `names`, the full names
+/// of other panes' commands with that action.
+pub fn unknown_command(name: &str, names: &[String]) -> String {
+    match names {
+        [] => t!("unknown command: {name}", name),
+        [only] => t!("unknown command: {name} — did you mean {only}?", name, only),
+        [rest @ .., last] => t!(
+            "unknown command: {name} — did you mean {some} or {last}?",
+            name,
+            some = rest.join(", "),
+            last
+        ),
+    }
+}
+
+impl App {
+    /// Runs a command line (`session save work`), as typed after `>`, and remembers it.
+    pub(crate) fn run_cmdline(&mut self, line: &str) {
+        self.mode = Mode::Normal;
+        if line.trim().is_empty() {
+            return;
+        }
+        let Some((name, args)) = parse_cmdline(line) else {
+            return;
+        };
+        let words: Vec<String> = std::iter::once(name.clone()).chain(args).collect();
+        let scope = self.focused_kind().scope();
+        let (id, raw, used) = match self.registry.resolve(&words, scope) {
+            Resolved::Found { spec, words: used } => (spec.id.0.clone(), spec.raw, used),
+            Resolved::Unknown(names) => {
+                self.notify(unknown_command(&name, &names));
+                return;
+            }
+        };
+        self.remember_recent(Recent::Command {
+            id: id.clone(),
+            line: line.trim().to_string(),
+        });
+        let args = if raw {
+            let rest = robotou_core::cmdline::rest_after(line, used);
+            if rest.is_empty() {
+                Vec::new()
+            } else {
+                vec![rest.to_string()]
+            }
+        } else {
+            words[used..].to_vec()
+        };
+        self.run_command(&id, args)
+    }
+}

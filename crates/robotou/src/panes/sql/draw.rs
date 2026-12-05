@@ -57,7 +57,7 @@ impl SqlPane {
             format!(
                 " | ● {}",
                 t!(
-                    "TRANSACTION, {changes} (Esc o commit, n roll back)",
+                    "TRANSACTION, {changes} (sql commit / sql rollback)",
                     changes = super::changes(self.conns[self.active].tx_changes)
                 )
             )

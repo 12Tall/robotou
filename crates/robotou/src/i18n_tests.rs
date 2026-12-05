@@ -10,7 +10,7 @@ use robotou_core::PaneKind;
 use serde_json::Value;
 
 use crate::app::App;
-use crate::modes::{CmdLineState, GotoState, HostPickerState, Mode, MENU_GLOBAL};
+use crate::modes::{HostPickerState, Mode};
 
 const KINDS: [PaneKind; 14] = [
     PaneKind::Editor,
@@ -64,17 +64,25 @@ fn chrome() -> BTreeSet<String> {
         }
         add(&pane.esc_hint());
     }
-    for (_, label) in MENU_GLOBAL {
-        add(label);
+    for scope in [
+        crate::palette::Scope::Everything,
+        crate::palette::Scope::Commands,
+        crate::palette::Scope::Line,
+        crate::palette::Scope::Help,
+    ] {
+        add(scope.title());
     }
-    for name in crate::drawer::names() {
-        add(name);
+    for group in [
+        crate::palette::Group::Recent,
+        crate::palette::Group::Files,
+        crate::palette::Group::Commands,
+        crate::palette::Group::Values,
+    ] {
+        add(group.heading());
     }
     let mut modes = vec![
         Mode::Normal,
-        Mode::Menu,
-        Mode::CmdLine(CmdLineState::default()),
-        Mode::GotoFile(GotoState::default()),
+        Mode::Palette(crate::palette::PaletteState::default()),
         Mode::HostPicker(HostPickerState::default()),
         Mode::HostPicker(HostPickerState {
             open_workspace: true,
@@ -226,14 +234,14 @@ fn the_screen_is_shown_in_the_chosen_language() {
         assert!(screen.contains("工作"), "the mode badge: {screen}");
     });
     with_lang(Lang::Ja, || {
-        app.execute("cmdline.open", Vec::new()).unwrap();
+        app.execute("palette.open", Vec::new()).unwrap();
         let screen = crate::tests::screen(&mut app);
-        assert!(screen.contains("コマンド"), "{screen}");
+        assert!(screen.contains("アクション"), "{screen}");
     });
     // Typed command words stay English in every language.
     with_lang(Lang::ZhCn, || {
         app.mode = Mode::Normal;
-        app.execute("cmdline.open", Vec::new()).unwrap();
+        app.execute("palette.open", Vec::new()).unwrap();
         for c in "split".chars() {
             app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
         }
@@ -249,11 +257,7 @@ fn messages_and_pane_text_are_shown_in_the_chosen_language() {
         let err = app.execute("tab.goto", vec!["nope".into()]).unwrap_err();
         assert_eq!(err.to_string(), "没有名为 nope 的标签页");
         // A message from a command line that names no command.
-        app.execute("cmdline.open", Vec::new()).unwrap();
-        for c in "frobnicate".chars() {
-            app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
-        }
-        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        app.run_cmdline("frobnicate");
         let screen = crate::tests::screen(&mut app);
         assert!(screen.contains("未知的命令：frobnicate"), "{screen}");
     });

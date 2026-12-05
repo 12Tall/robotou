@@ -194,12 +194,12 @@ fn agent_commands_are_registered_with_their_names() {
 }
 
 #[test]
-fn esc_menu_context_keys_of_the_agent_do_not_shadow_globals() {
+fn the_agent_menu_keys_are_its_own_letters() {
     let fixture = Fixture::new();
     let fake = Fake::new();
     let app = agent_app(&fixture, &fake);
-    let keys: Vec<String> = app
-        .menu_context()
+    let keys: Vec<String> = app.panes[&app.focused_id()]
+        .menu()
         .into_iter()
         .map(|item| item.key)
         .collect();
@@ -208,10 +208,6 @@ fn esc_menu_context_keys_of_the_agent_do_not_shadow_globals() {
         assert!(
             "bcdeimruxy".contains(&key),
             "agent menu key {key} must come from b c d e i m r u x y"
-        );
-        assert!(
-            !"/fgtae1234567890hjklsvewz[]?q".contains(&key),
-            "{key} is global"
         );
     }
 }
@@ -254,16 +250,15 @@ fn alt_t_and_alt_w_make_and_close_chats_while_the_agent_has_focus() {
 }
 
 #[test]
-fn esc_with_an_empty_input_opens_the_command_line_and_with_text_clears_it() {
+fn esc_with_text_in_the_input_clears_it() {
     let fixture = Fixture::new();
     let fake = Fake::new();
     let mut app = agent_app(&fixture, &fake);
     app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     assert!(
-        matches!(app.mode, crate::modes::Mode::CmdLine(_)),
-        "Esc opens the command line"
+        matches!(app.mode, crate::modes::Mode::Normal),
+        "Esc opens nothing"
     );
-    app.mode = crate::modes::Mode::Normal;
     type_text(&mut app, "draft");
     app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     assert!(matches!(app.mode, crate::modes::Mode::Normal));
@@ -777,9 +772,9 @@ fn shortcut_i_on_the_web_tab_prefills_at_page_in_the_agent_input() {
     app.execute("browser.open", vec![format!("{base}/")])
         .expect("browser.open");
     wait_for_text(&mut app, "Hello");
-    // Esc opens the command line, `/` its shortcuts.
-    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-    press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+    // The right-click menu's i.
+    let _ = screen(&mut app);
+    press(&mut app, KeyCode::F(10), KeyModifiers::SHIFT);
     press(&mut app, KeyCode::Char('i'), KeyModifiers::NONE);
     assert_eq!(app.focus, Focus::Dock(DockKind::Agent));
     assert!(screen(&mut app).contains("@page"), "{}", screen(&mut app));
@@ -788,22 +783,17 @@ fn shortcut_i_on_the_web_tab_prefills_at_page_in_the_agent_input() {
 }
 
 #[test]
-fn plain_text_in_the_command_bar_is_sent_to_the_agent() {
+fn ask_in_the_palette_is_sent_to_the_agent() {
     let fake = Fake::new();
     fake.push(Reply::text(&["noted"]));
     let fixture = Fixture::new();
     let mut app = agent_app(&fixture, &fake);
-    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-    // Tab on the empty line switches to the agent's prompt.
-    press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
-    type_text(&mut app, "look at this");
-    press(&mut app, KeyCode::Enter, KeyModifiers::ALT);
-    type_text(&mut app, "and this");
-    assert!(screen(&mut app).contains("ask› look at this"));
+    app.execute("palette.open", Vec::new()).unwrap();
+    type_text(&mut app, "ask look at this");
     press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     wait_idle(&mut app);
     assert_eq!(
         fake.requests()[0].messages[0].blocks,
-        vec![Block::Text("look at this\nand this".into())]
+        vec![Block::Text("look at this".into())]
     );
 }

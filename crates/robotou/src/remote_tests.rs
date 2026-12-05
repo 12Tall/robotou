@@ -92,7 +92,7 @@ fn press(app: &mut App, code: KeyCode) {
 #[test]
 fn ssh_connect_shows_the_connection_whatever_has_focus_and_disconnect_clears_it() {
     let (mut app, fake) = app_with(probe_ok());
-    press(&mut app, KeyCode::Esc);
+    app.execute("palette.open", Vec::new()).unwrap();
     for c in "ssh connect deb@dev".chars() {
         press(&mut app, KeyCode::Char(c));
     }
@@ -142,11 +142,11 @@ fn the_picker_lists_profiles_then_new_aliases_and_connects_the_choice() {
     assert!(status_line(&mut app).contains("SSH pi: connected"));
 }
 
-/// The text on the command line, when it is open.
+/// The text in the palette, when it is open, without its `>`.
 fn cmdline_text(app: &App) -> String {
     match &app.mode {
-        Mode::CmdLine(st) => st.text.iter().collect(),
-        other => panic!("no command line: {other:?}"),
+        Mode::Palette(st) => st.query(),
+        other => panic!("no palette: {other:?}"),
     }
 }
 
@@ -788,14 +788,10 @@ fn go_to_file_lists_the_remote_project() {
     let cache = scratch("cache-c");
     let mut app = remote_workspace_app(&local, &cache);
     app.execute("goto.file", Vec::new()).unwrap();
-    wait_until(
-        &mut app,
-        "the goto list never loaded",
-        |app| matches!(&app.mode, Mode::GotoFile(st) if !st.is_loading()),
-    );
-    let Mode::GotoFile(st) = &app.mode else {
-        unreachable!()
-    };
+    wait_until(&mut app, "the goto list never loaded", |app| {
+        app.palette_files.as_ref().is_some_and(|f| !f.is_loading())
+    });
+    let st = app.palette_files.as_ref().expect("listed");
     let files: Vec<String> = st
         .files
         .iter()
@@ -961,7 +957,10 @@ fn the_status_bar_names_the_mode_and_the_input_row_shows_its_keys() {
     let (mut app, _) = app_with(probe_ok());
     let (status, hints, bg) = bottom_rows(&mut app);
     assert!(status.starts_with(" WORK "), "{status}");
-    assert!(hints.contains("Esc command  Esc / shortcuts"), "{hints}");
+    assert!(
+        hints.contains("search") && hints.contains("all actions"),
+        "{hints}"
+    );
     assert_eq!(bg, Color::Cyan);
 
     app.execute("remote.open", Vec::new()).unwrap();
@@ -984,12 +983,7 @@ fn the_status_bar_names_the_mode_and_the_input_row_shows_its_keys() {
 
     app.execute("goto.file", Vec::new()).unwrap();
     let (status, hints, _) = bottom_rows(&mut app);
-    assert!(status.starts_with(" GO TO FILE ") && hints.trim_start().starts_with("Enter open"));
-    press(&mut app, KeyCode::Esc);
-
-    app.execute("palette.open", Vec::new()).unwrap();
-    let (status, _, _) = bottom_rows(&mut app);
-    assert!(status.starts_with(" COMMAND "), "{status}");
+    assert!(status.starts_with(" PALETTE ") && hints.trim_start().starts_with("Enter run"));
     press(&mut app, KeyCode::Esc);
     assert!(
         bottom_rows(&mut app).0.starts_with(" WORK "),
@@ -1071,7 +1065,7 @@ fn remote_terminal_needs_a_remote_workspace() {
 fn with_a_full_screen_program_the_hint_line_says_esc_goes_to_it() {
     let (mut app, _) = app_with(probe_ok());
     app.execute("panel.toggle_terminal", Vec::new()).unwrap();
-    assert!(bottom_rows(&mut app).1.contains("Esc command"));
+    assert!(!bottom_rows(&mut app).1.contains("Esc goes to the program"));
     // The program switches to the alternate screen, as vim, htop and tmux do.
     app.execute("term.run", vec!["\x1b[?1049h".into()]).unwrap();
     let (_, line, _) = bottom_rows(&mut app);
@@ -2438,15 +2432,10 @@ fn remote_performance_on_a_real_host() {
         app.remote.workspace.is_some()
     });
     app.execute("goto.file", Vec::new()).unwrap();
-    let listing = timed(
-        &mut app,
-        "listing 2000 files",
-        15,
-        &|app| matches!(&app.mode, Mode::GotoFile(st) if !st.is_loading()),
-    );
-    let Mode::GotoFile(st) = &app.mode else {
-        unreachable!()
-    };
+    let listing = timed(&mut app, "listing 2000 files", 15, &|app| {
+        app.palette_files.as_ref().is_some_and(|f| !f.is_loading())
+    });
+    let st = app.palette_files.as_ref().expect("listed");
     let listed = st.files.len();
     app.mode = Mode::Normal;
 
@@ -2532,18 +2521,27 @@ fn fake_dir_lister(
     })
 }
 
-/// The suggestions on the command line, once `wanted` of them have arrived.
+/// The values the palette offers, once `wanted` of them have arrived.
 fn suggestions_when(app: &mut App, wanted: usize) -> Vec<(String, String)> {
     let start = Instant::now();
     loop {
-        let Mode::CmdLine(st) = &app.mode else {
-            panic!("no command line: {:?}", app.mode);
+        let Mode::Palette(st) = &app.mode else {
+            panic!("no palette: {:?}", app.mode);
         };
-        if st.suggestions.len() >= wanted || start.elapsed() > Duration::from_secs(5) {
+        if st.rows.len() >= wanted || start.elapsed() > Duration::from_secs(5) {
             return st
-                .suggestions
+                .rows
                 .iter()
-                .map(|s| (s.label.clone(), s.line.clone()))
+                .map(|r| {
+                    let line = match &r.action {
+                        crate::palette::Action::Line(line) => line.clone(),
+                        crate::palette::Action::Fill(text) => {
+                            text.strip_prefix('>').unwrap_or(text).to_string()
+                        }
+                        other => panic!("not a value: {other:?}"),
+                    };
+                    (r.label.clone(), line)
+                })
                 .collect();
         }
         app.tick();
@@ -2586,7 +2584,7 @@ fn remote_open_completes_hosts_then_folders_on_the_host() {
     press(&mut app, KeyCode::Esc);
     app.tick();
     assert!(
-        app.cmdline_remote_dirs.is_none(),
+        app.palette_remote_dirs.is_none(),
         "the session ends with the line"
     );
 }

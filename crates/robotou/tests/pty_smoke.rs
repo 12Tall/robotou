@@ -26,7 +26,7 @@ fn open_edit_save_and_quit() {
     // Go to file (Alt+N), pick notes.txt, and check its text is shown in the editor.
     app.wait_for("notes.txt");
     app.send(b"\x1bn");
-    app.wait_for("Go to file");
+    app.wait_for("Search everywhere");
     app.send(b"notes");
     // The file list loads in the background; Enter before it arrives would pick nothing.
     app.wait_gone("loading");

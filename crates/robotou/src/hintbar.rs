@@ -156,9 +156,12 @@ pub fn english(app: &App) -> (Vec<Hint>, usize) {
         global.push(Hint::command(palette, "all actions", "palette.open"));
         global
     } else {
+        let search = app
+            .keymap
+            .chord_for("goto.file")
+            .unwrap_or_else(|| "Ctrl+Shift+N".to_string());
         vec![
-            Hint::command("Esc", "command", "cmdline.open"),
-            Hint::command("Esc /", "shortcuts", "menu.open"),
+            Hint::command(search, "search", "goto.file"),
             Hint::command(palette, "all actions", "palette.open"),
         ]
     };

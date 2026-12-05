@@ -88,10 +88,10 @@ fn type_text(app: &mut App, text: &str) {
     }
 }
 
-/// Ticks the app until the go-to-file popup has its file list.
+/// Ticks the app until the palette has the project's files.
 fn wait_for_goto_files(app: &mut App) {
     let start = Instant::now();
-    while matches!(&app.mode, Mode::GotoFile(state) if state.is_loading()) {
+    while app.palette_files.as_ref().is_some_and(|f| f.is_loading()) {
         assert!(
             start.elapsed() < Duration::from_secs(10),
             "file list did not arrive"
@@ -99,6 +99,24 @@ fn wait_for_goto_files(app: &mut App) {
         app.tick();
         std::thread::sleep(Duration::from_millis(1));
     }
+}
+
+/// The open palette.
+fn palette(app: &App) -> &crate::palette::PaletteState {
+    match &app.mode {
+        Mode::Palette(state) => state,
+        other => panic!("no palette: {other:?}"),
+    }
+}
+
+/// The labels of the palette's rows.
+fn palette_labels(app: &App) -> Vec<String> {
+    palette(app).rows.iter().map(|r| r.label.clone()).collect()
+}
+
+/// Opens the palette on actions (`>`), as Ctrl+Shift+A does.
+fn open_actions(app: &mut App) {
+    app.execute("palette.open", Vec::new()).unwrap();
 }
 
 /// Renders the app into a 100x30 test buffer and returns its text.
@@ -117,7 +135,7 @@ fn status_text(app: &App) -> Option<&str> {
 fn open_edit_save_from_the_command_line() {
     let file = TempFile::new("notes.txt", "hello\n");
     let mut app = App::new_default();
-    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    open_actions(&mut app);
     type_text(&mut app, &format!("open {}", file.path.display()));
     press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     assert_eq!(active_name(&app), "code");
@@ -181,12 +199,17 @@ fn goto_file_filters_and_opens_the_match() {
     let mut app = App::new_with_root(&fixture.root());
     app.execute("goto.file", Vec::new()).unwrap();
     wait_for_goto_files(&mut app);
-    assert!(matches!(app.mode, Mode::GotoFile(_)));
+    assert_eq!(palette(&app).text(), "", "searches everything");
     type_text(&mut app, "main");
     press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     assert!(matches!(app.mode, Mode::Normal));
     assert_eq!(active_name(&app), "code");
     assert!(screen(&mut app).contains("main.rs"));
+    // The file is remembered and comes first next time.
+    app.execute("goto.file", Vec::new()).unwrap();
+    let first = &palette(&app).rows[0];
+    assert_eq!(first.group, crate::palette::Group::Recent);
+    assert_eq!(first.label, "main.rs");
 }
 
 #[test]
@@ -197,7 +220,7 @@ fn goto_file_popup_renders_matches() {
     wait_for_goto_files(&mut app);
     type_text(&mut app, "read");
     let text = screen(&mut app);
-    assert!(text.contains("Go to file"));
+    assert!(text.contains("Search everywhere"), "{text}");
     assert!(text.contains("README.md"));
     assert!(!text.contains("target"), "ignored paths are not listed");
 }
@@ -207,24 +230,20 @@ fn goto_file_opens_at_once_and_fills_in_the_list() {
     let fixture = Fixture::new();
     let mut app = App::new_with_root(&fixture.root());
     app.execute("goto.file", Vec::new()).unwrap();
-    // The popup is up before the listing; typing works meanwhile and filters what arrives.
-    assert!(matches!(app.mode, Mode::GotoFile(_)));
+    // The palette is up before the listing; typing works meanwhile and filters what arrives.
+    assert!(matches!(app.mode, Mode::Palette(_)));
     type_text(&mut app, "read");
     wait_for_goto_files(&mut app);
     let text = screen(&mut app);
-    assert!(text.contains("Go to file"));
-    assert!(!text.contains("loading"));
-    assert!(text.contains("README.md"));
-    if let Mode::GotoFile(state) = &app.mode {
-        assert_eq!(state.query, "read");
-    }
+    assert!(text.contains("README.md"), "{text}");
+    assert_eq!(palette(&app).text(), "read");
 }
 
 #[test]
 fn closing_a_loading_goto_popup_lets_its_worker_finish() {
     let (release, wait) = std::sync::mpsc::channel::<()>();
     let (finished, done) = std::sync::mpsc::channel::<()>();
-    let mut state = crate::modes::GotoState::loading(move || {
+    let mut state = crate::modes::FileListing::loading(move || {
         let _ = wait.recv();
         let _ = finished.send(());
         vec![std::path::PathBuf::from("late.rs")]
@@ -343,17 +362,17 @@ fn default_screen() {
 }
 
 #[test]
-fn menu_open_screen() {
+fn palette_open_screen() {
     let mut app = App::new_default();
-    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    open_actions(&mut app);
     insta::assert_snapshot!(screen(&mut app));
 }
 
 #[test]
-fn command_line_after_tab_completion_screen() {
+fn palette_after_tab_completion_screen() {
     let mut app = App::new_default();
-    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-    type_text(&mut app, "spl");
+    open_actions(&mut app);
+    type_text(&mut app, "session lo");
     press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
     insta::assert_snapshot!(screen(&mut app));
 }
@@ -386,27 +405,26 @@ fn alt_page_down_skips_hidden_tabs_when_wrapping() {
 }
 
 #[test]
-fn esc_opens_the_command_line_and_slash_there_the_menu() {
+fn esc_goes_to_the_pane_and_opens_nothing() {
     let mut app = App::new_default();
     press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-    assert!(matches!(app.mode, Mode::CmdLine(_)));
-    press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
-    assert!(matches!(app.mode, Mode::Menu));
-    // `/` after other text is just a character.
+    assert!(matches!(app.mode, Mode::Normal));
+    // The palette is a key away; Esc closes it.
+    press(
+        &mut app,
+        KeyCode::Char('a'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    );
+    assert_eq!(palette(&app).text(), ">");
     press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-    type_text(&mut app, "open a/b");
-    match &app.mode {
-        Mode::CmdLine(state) => assert_eq!(state.text(), "open a/b"),
-        other => panic!("expected the command line, got {other:?}"),
-    }
+    assert!(matches!(app.mode, Mode::Normal));
 }
 
 #[test]
 fn vsplit_command_adds_and_focuses_center_pane() {
     let mut app = App::new_default();
     let before = app.ws.active_tab().focus;
-    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    open_actions(&mut app);
     type_text(&mut app, "vsplit");
     press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
 
@@ -465,7 +483,7 @@ fn close_file_and_next_tab_commands_reach_the_editor() {
         .unwrap();
     app.execute("editor.open", vec![b.path.to_string_lossy().into_owned()])
         .unwrap();
-    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    open_actions(&mut app);
     type_text(&mut app, "close");
     press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     let text = screen(&mut app);
@@ -561,127 +579,77 @@ fn panel_visibility_is_per_tab() {
     assert!(app.ws.active_tab().docks.files);
 }
 
-fn drawer(app: &App) -> &crate::modes::CmdLineState {
-    match &app.mode {
-        Mode::CmdLine(state) => state,
-        other => panic!("no command drawer: {other:?}"),
-    }
-}
-
 #[test]
-fn the_drawer_lists_commands_by_category_and_a_pick_runs_on_the_second_enter() {
+fn the_palette_lists_every_action_with_its_key_and_one_enter_runs_it() {
     let mut app = App::new_default();
-    press(
-        &mut app,
-        KeyCode::Char('a'),
-        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
-    );
-    let all = drawer(&app).suggestions.len();
-    assert_eq!(drawer(&app).category, 0);
+    open_actions(&mut app);
+    let all = palette(&app).rows.len();
     assert!(all > 50, "every action is listed: {all}");
-
-    // PgDn moves through the categories; Session holds the split commands.
-    let session = crate::drawer::names()
+    let split = palette(&app)
+        .rows
         .iter()
-        .position(|n| *n == "Session")
-        .unwrap();
-    for _ in 0..session {
-        press(&mut app, KeyCode::PageDown, KeyModifiers::NONE);
-    }
-    let st = drawer(&app);
-    assert_eq!(st.category, session);
-    assert!(st.suggestions.len() < all);
-    assert!(st
-        .suggestions
-        .iter()
-        .all(|s| crate::drawer::of(&s.id) == session));
-    let at = st
-        .suggestions
-        .iter()
-        .position(|s| s.id == "pane.split_right")
-        .expect("split right is in Session");
-    for _ in 0..at {
-        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
-    }
-
-    // The first Enter only picks it; Esc drops the pick; Enter, Enter runs it.
-    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-    assert_eq!(drawer(&app).armed.as_ref().unwrap().id, "pane.split_right");
-    assert_eq!(
-        app.ws.active_tab().layout.pane_ids().len(),
-        1,
-        "not run yet"
-    );
+        .find(|r| r.label == "Split right")
+        .expect("split right is listed")
+        .clone();
+    assert_eq!(split.key, "Ctrl+Alt+\\");
+    type_text(&mut app, "split right");
+    assert_eq!(palette(&app).rows[0].label, "Split right");
     draw(&mut app);
-    assert!(screen(&mut app).contains("Enter runs:"));
-    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-    assert!(
-        drawer(&app).armed.is_none(),
-        "Esc drops the pick, the drawer stays"
-    );
-    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    let text = screen(&mut app);
+    assert!(text.contains("Actions"), "{text}");
+    assert!(text.contains("Split right"), "{text}");
     press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     assert!(matches!(app.mode, Mode::Normal));
     assert_eq!(app.ws.active_tab().layout.pane_ids().len(), 2);
+    // What was run comes first next time.
+    open_actions(&mut app);
+    assert_eq!(palette(&app).rows[0].label, "Split right");
+    assert_eq!(palette(&app).rows[0].group, crate::palette::Group::Recent);
 }
 
 #[test]
-fn a_part_of_a_name_is_picked_and_a_whole_one_runs_at_once() {
+fn a_typed_name_runs_and_a_command_with_arguments_asks_for_them() {
     let mut app = App::new_default();
-    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    open_actions(&mut app);
     type_text(&mut app, "sessions");
     press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     assert!(matches!(app.mode, Mode::Normal), "typed in full: runs");
     assert!(app.find_center_pane(&PaneKind::Sessions).is_some());
 
-    app.execute("cmdline.open", Vec::new()).unwrap();
-    type_text(&mut app, "spli");
-    // Not a command yet: Enter takes the suggestion and waits.
-    let panes = app.ws.active_tab().layout.pane_ids().len();
+    // A command that needs an argument is filled in and asks for it; Enter then runs it.
+    open_actions(&mut app);
+    type_text(&mut app, "session load");
     press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-    let st = drawer(&app);
-    assert_eq!(st.text(), "split");
-    assert!(st.armed.is_some());
+    assert_eq!(palette(&app).text(), ">session load ");
     assert_eq!(
-        app.ws.active_tab().layout.pane_ids().len(),
-        panes,
-        "not run yet"
+        palette(&app).signature.as_deref(),
+        Some("session load <session>  Load session")
     );
+
+    // A whole command line after `>` runs as typed.
+    press(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+    type_text(&mut app, ">split");
+    let panes = app.ws.active_tab().layout.pane_ids().len();
     press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     assert_eq!(app.ws.active_tab().layout.pane_ids().len(), panes + 1);
 
-    // A category with no match says so; a click on a category shows it.
-    app.execute("cmdline.open", Vec::new()).unwrap();
-    press(&mut app, KeyCode::PageDown, KeyModifiers::NONE); // Editor
-    type_text(&mut app, "qui");
-    assert!(drawer(&app).suggestions.is_empty());
-    draw(&mut app);
-    assert!(screen(&mut app).contains("no Editor command matches"));
+    // `?` lists the prefixes; Enter on one puts it in the box.
+    open_actions(&mut app);
     press(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
-    draw(&mut app);
-    let sql = crate::drawer::names()
-        .iter()
-        .position(|n| *n == "SQL")
-        .unwrap();
-    let rect = app
-        .drawer_targets
-        .iter()
-        .find(|(_, t)| *t == crate::drawer::Target::Category(sql))
-        .map(|(r, _)| *r)
-        .unwrap();
-    click(&mut app, rect.x + 1, rect.y);
-    assert_eq!(drawer(&app).category, sql);
-    assert!(drawer(&app)
-        .suggestions
-        .iter()
-        .all(|s| s.id.starts_with("sql.")));
+    type_text(&mut app, "?");
+    let labels = palette_labels(&app);
+    assert!(labels.contains(&">".to_string()), "{labels:?}");
+    press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(palette(&app).text(), ">");
 }
 
 #[test]
 fn unknown_command_line_entry_reports_status() {
     let mut app = App::new_default();
-    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-    type_text(&mut app, "nope");
+    open_actions(&mut app);
+    type_text(&mut app, "nope zzz qqq");
+    assert!(palette(&app).rows.is_empty(), "{:?}", palette_labels(&app));
     press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     assert_eq!(
         app.status.as_ref().map(|(m, _)| m.as_str()),
@@ -750,7 +718,7 @@ fn session_restores_open_file_with_its_cursor() {
 #[test]
 fn run_in_terminal_shows_the_dock_and_types_the_command() {
     let mut app = App::new_default();
-    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    open_actions(&mut app);
     type_text(&mut app, "term run echo hi");
     press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     assert_eq!(app.focus, Focus::Dock(DockKind::Terminal));
@@ -769,7 +737,7 @@ fn terminal_commands_reach_the_dock_while_it_is_hidden() {
     press(&mut app, KeyCode::F(12), KeyModifiers::ALT);
     press(&mut app, KeyCode::F(12), KeyModifiers::ALT);
     assert!(!app.ws.active_tab().docks.terminal, "the dock is hidden");
-    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    open_actions(&mut app);
     type_text(&mut app, "term new build");
     press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     assert!(
@@ -794,26 +762,16 @@ fn paste_goes_to_the_focused_terminal() {
 }
 
 #[test]
-fn esc_then_e_sends_esc_to_the_focused_pane() {
+fn esc_goes_straight_to_the_terminal() {
     let mut app = App::new_default();
     press(&mut app, KeyCode::F(12), KeyModifiers::ALT);
     press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-    type_text(&mut app, "run echo before");
-    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-    press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
-    assert!(matches!(app.mode, Mode::Menu));
-    press(&mut app, KeyCode::Char('e'), KeyModifiers::NONE);
-    assert!(matches!(app.mode, Mode::Normal), "the menu closed");
+    assert!(matches!(app.mode, Mode::Normal), "nothing opened");
     assert!(status_text(&app).is_none());
 }
 
 #[test]
-fn menu_context_keys_do_not_shadow_global_keys() {
-    let global = [
-        "/", "f", "g", "t", "a", "1", "h", "j", "k", "l", "s", "v", "e", "z", "w", "[", "]", "?",
-        "q",
-    ];
+fn menu_keys_are_single_letters() {
     use robotou_core::Pane;
     let editor = robotou_editor::EditorPane::new();
     let terminal = robotou_term::TerminalPane::new_detached();
@@ -828,11 +786,6 @@ fn menu_context_keys_do_not_shadow_global_keys() {
         .chain(crate::panes::sql::SqlPane::from_state(&serde_json::Value::Null).menu())
     {
         assert!(
-            !global.contains(&item.key.as_str()),
-            "context key {} shadows a global key",
-            item.key
-        );
-        assert!(
             item.key.len() == 1 && "bcdimnopruxy".contains(&item.key),
             "key {}",
             item.key
@@ -841,7 +794,7 @@ fn menu_context_keys_do_not_shadow_global_keys() {
 }
 
 #[test]
-fn editor_menu_save_is_b() {
+fn the_palette_runs_the_focused_editor_s_save() {
     let file = TempFile::new("menu.txt", "one\n");
     let mut app = App::new_default();
     app.execute(
@@ -850,9 +803,10 @@ fn editor_menu_save_is_b() {
     )
     .unwrap();
     press(&mut app, KeyCode::Char('X'), KeyModifiers::NONE);
-    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-    press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
-    press(&mut app, KeyCode::Char('b'), KeyModifiers::NONE);
+    // The focused editor's own `save`, found in the palette.
+    open_actions(&mut app);
+    type_text(&mut app, "save");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     assert_eq!(std::fs::read_to_string(&file.path).unwrap(), "Xone\n");
 }
 
@@ -861,13 +815,10 @@ fn terminal_menu_r_prefills_the_rename_command_line() {
     let mut app = App::new_default();
     app.execute("term.new", vec!["first".into()]).unwrap();
     press(&mut app, KeyCode::F(12), KeyModifiers::ALT);
-    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-    press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+    draw(&mut app);
+    press(&mut app, KeyCode::F(10), KeyModifiers::SHIFT);
     press(&mut app, KeyCode::Char('r'), KeyModifiers::NONE);
-    match &app.mode {
-        Mode::CmdLine(state) => assert_eq!(state.text(), "rename "),
-        other => panic!("expected the command line, got {other:?}"),
-    }
+    assert_eq!(palette(&app).text(), ">rename ");
     type_text(&mut app, "logs");
     press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     assert!(status_text(&app).is_none());
@@ -922,7 +873,7 @@ fn editor_find_goto_and_replace_keys_reach_the_pane() {
 }
 
 #[test]
-fn find_command_from_the_command_line_and_menu_key_i() {
+fn find_command_from_the_palette_and_ctrl_f() {
     let file = TempFile::new("cmd.txt", "one two\n");
     let mut app = App::new_default();
     app.execute(
@@ -930,7 +881,7 @@ fn find_command_from_the_command_line_and_menu_key_i() {
         vec![file.path.to_string_lossy().into_owned()],
     )
     .unwrap();
-    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    open_actions(&mut app);
     type_text(&mut app, "find two");
     press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     assert!(
@@ -938,14 +889,12 @@ fn find_command_from_the_command_line_and_menu_key_i() {
         "editor find runs and selects the match"
     );
 
-    // Esc closes the bar, a second Esc drops the selected match, a third opens the command
-    // line, where `/` opens the menu.
+    // Esc closes the bar, a second Esc drops the selected match; Ctrl+F opens find again.
     press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
     press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-    press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
-    press(&mut app, KeyCode::Char('i'), KeyModifiers::NONE);
-    assert!(screen(&mut app).contains("Find:"), "menu key i opens find");
+    assert!(!screen(&mut app).contains("Find:"));
+    press(&mut app, KeyCode::Char('f'), KeyModifiers::CONTROL);
+    assert!(screen(&mut app).contains("Find:"), "Ctrl+F opens find");
 }
 
 /// A temp git repository with one commit, removed when dropped. Tests that use it return early
@@ -996,14 +945,15 @@ impl Drop for GitFixture {
 #[test]
 fn git_commit_without_a_message_says_so() {
     let mut app = App::new_default();
-    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    open_actions(&mut app);
     type_text(&mut app, "git commit");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    // It needs a message: the palette asks for it, and without one says so.
+    assert_eq!(bar_text(&app), ">git commit ");
     press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     assert_eq!(status_text(&app), Some("commit message required"));
     // `commit` alone is git's or SQL's: from the editor it is not guessed.
-    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-    type_text(&mut app, "commit");
-    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    app.run_cmdline("commit");
     assert_eq!(
         status_text(&app),
         Some("unknown command: commit — did you mean git commit or sql commit?")
@@ -1015,10 +965,7 @@ fn ctrl_k_prefills_the_commit_command_line() {
     let mut app = App::new_default();
     app.execute("panel.toggle_git", Vec::new()).unwrap();
     press(&mut app, KeyCode::Char('k'), KeyModifiers::CONTROL);
-    match &app.mode {
-        Mode::CmdLine(state) => assert_eq!(state.text(), "commit "),
-        other => panic!("expected the command line, got {other:?}"),
-    }
+    assert_eq!(palette(&app).text(), ">commit ");
 }
 
 #[test]
@@ -1397,14 +1344,27 @@ fn double_clicking_a_file_in_the_tree_opens_it() {
 }
 
 #[test]
-fn a_click_closes_the_menu_without_running_anything() {
+fn a_click_outside_closes_the_palette_and_one_on_a_row_runs_it() {
     let mut app = App::new_default();
+    open_actions(&mut app);
     draw(&mut app);
-    app.mode = Mode::Menu;
     let focus = app.focus;
-    click(&mut app, 50, 15);
+    let (area, _) = app.palette_targets;
+    click(&mut app, area.x + 1, area.bottom() + 2);
     assert!(matches!(app.mode, Mode::Normal));
     assert_eq!(app.focus, focus);
+
+    open_actions(&mut app);
+    type_text(&mut app, "split right");
+    draw(&mut app);
+    // Inside the box but not on a row: it stays.
+    let (area, targets) = app.palette_targets.clone();
+    click(&mut app, area.x + 2, area.y + 1);
+    assert!(matches!(app.mode, Mode::Palette(_)));
+    let (row, _) = targets[0];
+    click(&mut app, row.x + 2, row.y);
+    assert!(matches!(app.mode, Mode::Normal));
+    assert_eq!(app.ws.active_tab().layout.pane_ids().len(), 2);
 }
 
 // The web tab: a browser pane on a local fixture server. Nothing reaches the internet.
@@ -1456,7 +1416,7 @@ fn slash_web_searches_with_the_configured_engine() {
         vec![format!("[browser]\nsearch_url = \"{base}/search?q={{}}\"")],
     )
     .expect("configure");
-    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    open_actions(&mut app);
     type_text(&mut app, "web rust");
     press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     wait_for(&mut app, |app| screen(app).contains("results for rust"));
@@ -1582,64 +1542,13 @@ fn screen_rows(app: &mut App) -> (Vec<String>, (u16, u16)) {
 }
 
 #[test]
-fn the_command_bar_takes_several_lines_and_grows_upward() {
+fn pasted_lines_join_into_one_line_in_the_palette() {
     let mut app = App::new_default();
-    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-    type_text(&mut app, "sql filter name = 'a'");
-    press(&mut app, KeyCode::Enter, KeyModifiers::ALT);
-    type_text(&mut app, "OR name = 'b'");
-    press(&mut app, KeyCode::Enter, KeyModifiers::SHIFT);
-    type_text(&mut app, "OR x");
-    let Mode::CmdLine(state) = &app.mode else {
-        panic!("still typing")
-    };
-    assert_eq!(state.text(), "sql filter name = 'a'\nOR name = 'b'\nOR x");
-    let (rows, cursor) = screen_rows(&mut app);
-    // The input row is 28, above the status bar.
-    assert!(
-        rows[26].ends_with("sql filter name = 'a'"),
-        "{:?}",
-        &rows[25..]
-    );
-    assert_eq!(rows[27].trim(), "OR name = 'b'");
-    assert!(rows[28].trim_start().starts_with("OR x"), "{}", rows[28]);
-    assert_eq!(cursor.1, 28);
-
-    // Up moves within the lines, then browses the history from the first.
-    press(&mut app, KeyCode::Up, KeyModifiers::NONE);
-    press(&mut app, KeyCode::Home, KeyModifiers::NONE);
-    let Mode::CmdLine(state) = &app.mode else {
-        panic!()
-    };
-    assert_eq!(state.cursor, 22, "start of the second line");
-    let (_, cursor) = screen_rows(&mut app);
-    assert_eq!(cursor.1, 27);
-    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-
-    // A long line wraps; the bar never takes more than a third of the screen.
-    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-    type_text(&mut app, &"word ".repeat(400));
-    let (rows, cursor) = screen_rows(&mut app);
-    assert_eq!(cursor.1, 28);
-    assert!(rows[19].contains("word"), "{}", rows[19]);
-    assert!(
-        !rows[18].contains("word word"),
-        "ten rows at most: {}",
-        rows[18]
-    );
-    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-
-    // A pasted text keeps its lines; the history keeps the whole entry.
-    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    open_actions(&mut app);
     app.handle_paste("nosuch one\r\ntwo");
-    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-    assert_eq!(app.history().last().unwrap(), "nosuch one\ntwo");
-    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-    press(&mut app, KeyCode::Up, KeyModifiers::NONE);
-    let Mode::CmdLine(state) = &app.mode else {
-        panic!()
-    };
-    assert_eq!(state.text(), "nosuch one\ntwo");
+    assert_eq!(palette(&app).text(), ">nosuch one  two");
+    let (_, cursor) = screen_rows(&mut app);
+    assert_eq!(cursor.1, 2, "the box is near the top");
 }
 
 #[test]
@@ -1663,100 +1572,46 @@ fn a_message_too_long_for_the_status_line_shows_in_full_above_it() {
 }
 
 #[test]
-fn arrows_choose_a_suggestion_and_enter_takes_it() {
+fn arrows_choose_a_row_and_enter_runs_it() {
     let mut app = App::new_default();
-    let state = |app: &App| match &app.mode {
-        Mode::CmdLine(st) => (st.text(), st.selected, st.suggestions.clone()),
-        other => panic!("no command line: {other:?}"),
+    open_actions(&mut app);
+    type_text(&mut app, "split");
+    let rows = palette(&app).rows.clone();
+    assert!(rows.len() >= 2, "{rows:?}");
+    assert_eq!(palette(&app).selected, 0);
+    // Down moves the highlight; the text stays as typed. Up from the first wraps to the last.
+    press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    assert_eq!(palette(&app).text(), ">split");
+    assert_eq!(palette(&app).selected, 1);
+    press(&mut app, KeyCode::Up, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Up, KeyModifiers::NONE);
+    assert_eq!(palette(&app).selected, rows.len() - 1, "wraps around");
+    // Tab puts the highlighted command in the box, to add arguments.
+    press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    let crate::palette::Action::Command { line, .. } = &rows[1].action else {
+        panic!("{:?}", rows[1]);
     };
-    // An earlier line, so Up could browse the history.
-    app.execute("cmdline.open", Vec::new()).unwrap();
-    type_text(&mut app, "nosuch earlier");
-    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-
-    app.execute("cmdline.open", Vec::new()).unwrap();
-    type_text(&mut app, "sess");
-    let (_, selected, suggestions) = state(&app);
-    assert!(suggestions.len() >= 2, "{suggestions:?}");
-    assert_eq!(selected, 0);
-    // Down moves the highlight; the line stays as typed. Up from the first wraps to the last.
-    press(&mut app, KeyCode::Down, KeyModifiers::NONE);
-    assert_eq!(state(&app).0, "sess");
-    assert_eq!(state(&app).1, 1);
-    press(&mut app, KeyCode::Up, KeyModifiers::NONE);
-    press(&mut app, KeyCode::Up, KeyModifiers::NONE);
-    assert_eq!(state(&app).1, suggestions.len() - 1, "wraps around");
-    press(&mut app, KeyCode::Down, KeyModifiers::NONE);
-    press(&mut app, KeyCode::Down, KeyModifiers::NONE);
-    // Enter takes the chosen one instead of running the line.
-    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-    let (text, _, _) = state(&app);
-    assert!(
-        text.trim_end() == suggestions[1].line,
-        "{text:?} is not {:?}",
-        suggestions[1].line
-    );
-
-    // With nothing suggested, Up still browses the history.
-    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-    app.execute("cmdline.open", Vec::new()).unwrap();
-    press(&mut app, KeyCode::Up, KeyModifiers::NONE);
-    assert_eq!(state(&app).0, "nosuch earlier");
+    let line = line.clone();
+    press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+    assert_eq!(palette(&app).text().trim_end(), format!(">{line}"));
 }
 
 #[test]
-fn the_command_bar_offers_the_tab_s_commands_first_and_keeps_a_history_per_tab() {
+fn the_palette_offers_the_tab_s_commands_first() {
     let mut app = App::new_default();
-    let open = |app: &mut App| {
-        press(app, KeyCode::Esc, KeyModifiers::NONE);
-    };
-    // Every candidate, in order; the bar shows the first few as they are typed.
-    let completions = |app: &mut App, typed: &str| app.completion_candidates(typed);
-
-    // The focused pane's actions come first, without its name; then one-word commands; then
-    // other panes' full names.
     app.execute("tab.goto", vec!["sql".into()]).unwrap();
-    let names = completions(&mut app, "s");
-    assert_eq!(&names[..3], ["save", "sort", "structure"], "{names:?}");
-    assert!(names.contains(&"split".to_string()), "{names:?}");
-    assert!(names.contains(&"session save".to_string()), "{names:?}");
-    assert!(
-        !names.contains(&"sql save".to_string()),
-        "no doubles: {names:?}"
-    );
     assert!(app.palette_items("")[0].id.0.starts_with("sql."));
     app.execute("tab.goto", vec!["code".into()]).unwrap();
-    let names = completions(&mut app, "s");
-    assert_eq!(&names[..2], ["save", "signature"], "{names:?}");
-    assert!(names.contains(&"sql save".to_string()), "{names:?}");
-    // After a pane's name, its actions.
-    let names = completions(&mut app, "sql ro");
-    assert_eq!(names, ["sql rollback", "sql rows"]);
     assert!(!app.palette_items("")[0].id.0.starts_with("sql."));
-
-    // Each tab browses its own lines.
-    open(&mut app);
-    type_text(&mut app, "nosuch code-line");
-    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-    app.execute("tab.goto", vec!["sql".into()]).unwrap();
-    open(&mut app);
-    type_text(&mut app, "nosuch sql-line");
-    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-    open(&mut app);
-    press(&mut app, KeyCode::Up, KeyModifiers::NONE);
-    press(&mut app, KeyCode::Up, KeyModifiers::NONE);
-    let Mode::CmdLine(state) = &app.mode else {
-        panic!()
-    };
-    assert_eq!(state.text(), "nosuch sql-line", "only this tab's");
-    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-    app.execute("tab.goto", vec!["code".into()]).unwrap();
-    open(&mut app);
-    press(&mut app, KeyCode::Up, KeyModifiers::NONE);
-    let Mode::CmdLine(state) = &app.mode else {
-        panic!()
-    };
-    assert_eq!(state.text(), "nosuch code-line");
+    // Names are searched too: `sql ro` finds both.
+    let ids: Vec<String> = app
+        .palette_items("sql ro")
+        .into_iter()
+        .map(|s| s.id.0)
+        .take(2)
+        .collect();
+    assert!(ids.contains(&"sql.rollback".to_string()), "{ids:?}");
 }
 
 #[test]
@@ -1778,11 +1633,11 @@ fn clicking_a_hint_does_what_its_key_does() {
         matches!(app.mode, Mode::Normal),
         "a click beside a hint does nothing"
     );
-    let menu = target(&app, &HintAction::Command("menu.open"));
-    click(&mut app, menu.x + 1, menu.y);
-    assert!(matches!(app.mode, Mode::Menu));
+    let search = target(&app, &HintAction::Command("goto.file"));
+    click(&mut app, search.x + 1, search.y);
+    assert_eq!(palette(&app).text(), "");
 
-    // In the menu, the hint to leave it is a key: Esc.
+    // In the palette, the hint to leave it is a key: Esc.
     draw(&mut app);
     let back = target(
         &app,
@@ -1792,9 +1647,9 @@ fn clicking_a_hint_does_what_its_key_does() {
     assert!(matches!(app.mode, Mode::Normal));
 
     draw(&mut app);
-    let palette = target(&app, &HintAction::Command("palette.open"));
-    click(&mut app, palette.x + palette.width - 1, palette.y);
-    assert!(matches!(app.mode, Mode::CmdLine(_)));
+    let actions = target(&app, &HintAction::Command("palette.open"));
+    click(&mut app, actions.x + actions.width - 1, actions.y);
+    assert_eq!(palette(&app).text(), ">");
 }
 
 fn right_click(app: &mut App, column: u16, row: u16) {
@@ -1850,7 +1705,7 @@ fn the_last_entry_opens_the_palette_and_shift_f10_opens_the_menu() {
     let area = menu.area(app.screen);
     // The palette entry is the last row inside the border.
     click(&mut app, area.x + 2, area.bottom() - 2);
-    assert!(matches!(app.mode, Mode::CmdLine(_)));
+    assert!(matches!(app.mode, Mode::Palette(_)));
 }
 
 #[test]
@@ -1894,9 +1749,7 @@ fn no_one_word_command_is_also_a_pane_action() {
 fn another_panes_action_is_not_guessed_and_the_full_names_are_suggested() {
     let mut app = App::new_default();
     app.focus = Focus::Center;
-    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-    type_text(&mut app, "run make");
-    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    app.run_cmdline("run make");
     let (message, _) = app.status.clone().expect("a status message");
     assert_eq!(
         message,
@@ -1904,60 +1757,45 @@ fn another_panes_action_is_not_guessed_and_the_full_names_are_suggested() {
     );
 }
 
-/// The labels of the suggestions shown for what is typed so far, and the signature.
+/// The labels of the palette's rows, and the signature.
 fn suggestions(app: &App) -> (Vec<String>, Option<String>) {
-    let Mode::CmdLine(state) = &app.mode else {
-        panic!("command line open")
-    };
-    (
-        state.suggestions.iter().map(|s| s.label.clone()).collect(),
-        state.signature.clone(),
-    )
+    (palette_labels(app), palette(app).signature.clone())
 }
 
 fn bar_text(app: &App) -> String {
-    let Mode::CmdLine(state) = &app.mode else {
-        panic!("command line open")
-    };
-    state.text()
+    palette(app).text()
 }
 
 #[test]
-fn the_command_bar_suggests_as_you_type_and_tab_takes_the_suggestion() {
+fn the_palette_finds_names_as_you_type_and_tab_fills_them_in() {
     let mut app = App::new_default();
     app.focus = Focus::Center;
-    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    open_actions(&mut app);
     type_text(&mut app, "spl");
-    let (names, _) = suggestions(&app);
-    assert_eq!(names, ["split"], "shown without pressing Tab");
-    let Mode::CmdLine(state) = &app.mode else {
-        panic!()
-    };
-    assert_eq!(state.ghost().as_deref(), Some("it"), "the rest, dimmed");
+    let rows = palette(&app).rows.clone();
+    assert!(rows[0].label.starts_with("Split"), "{rows:?}");
     let shown = screen(&mut app);
     assert!(shown.contains("Split"), "titles are shown:\n{shown}");
-    // Right takes the dimmed rest.
-    press(&mut app, KeyCode::Right, KeyModifiers::NONE);
-    assert_eq!(bar_text(&app), "split");
 
-    // Several suggestions: Tab takes the highlighted one, then moves on; Shift+Tab goes back.
+    // `git ` is a search among git's commands; Tab fills one in.
     press(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
-    type_text(&mut app, "git ");
-    let (names, _) = suggestions(&app);
-    assert_eq!(names, ["git commit", "git push"]);
-    press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
-    assert_eq!(bar_text(&app), "git commit");
-    press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
-    assert_eq!(bar_text(&app), "git push");
-    press(&mut app, KeyCode::BackTab, KeyModifiers::SHIFT);
-    assert_eq!(bar_text(&app), "git commit");
+    type_text(&mut app, ">git ");
+    let details: Vec<String> = palette(&app)
+        .rows
+        .iter()
+        .map(|r| r.detail.clone())
+        .collect();
+    assert!(
+        details.iter().any(|d| d.starts_with("git commit")),
+        "{details:?}"
+    );
+    assert!(palette(&app).signature.is_none());
 
-    // A single suggestion is taken with a space when the command takes arguments, and the
-    // arguments are shown.
+    // Tab on a command that takes arguments adds a space, and the arguments are shown.
     press(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
-    type_text(&mut app, "session l");
+    type_text(&mut app, ">session load");
     press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
-    assert_eq!(bar_text(&app), "session load ");
+    assert_eq!(bar_text(&app), ">session load ");
     let (_, signature) = suggestions(&app);
     assert_eq!(
         signature.as_deref(),
@@ -1967,20 +1805,20 @@ fn the_command_bar_suggests_as_you_type_and_tab_takes_the_suggestion() {
 }
 
 #[test]
-fn the_command_bar_completes_tab_names_and_project_files() {
+fn the_palette_completes_tab_names_and_project_files() {
     let fixture = Fixture::new();
     let mut app = App::new_with_root(&fixture.root());
     app.focus = Focus::Center;
-    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    open_actions(&mut app);
     type_text(&mut app, "tab s");
     let (names, _) = suggestions(&app);
     assert_eq!(names, ["sql", "settings"]);
     press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
-    assert_eq!(bar_text(&app), "tab sql");
+    assert_eq!(bar_text(&app), ">tab sql");
 
     // The files arrive from a worker thread; the list fills in when they do.
     press(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
-    type_text(&mut app, "open main.r");
+    type_text(&mut app, ">open main.r");
     let start = Instant::now();
     while suggestions(&app).0.is_empty() {
         assert!(start.elapsed() < Duration::from_secs(10), "no files");
@@ -1991,7 +1829,11 @@ fn the_command_bar_completes_tab_names_and_project_files() {
     assert_eq!(names[0], "src/main.rs", "{names:?}");
     assert_eq!(signature.as_deref(), Some("open <path>  Open file"));
     press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
-    assert_eq!(bar_text(&app), "open src/main.rs");
+    assert_eq!(bar_text(&app), ">open src/main.rs");
+    // Enter on a value runs the line.
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(matches!(app.mode, Mode::Normal));
+    assert!(screen(&mut app).contains("main.rs"));
 }
 
 #[test]
@@ -2032,11 +1874,8 @@ fn alt_o_opens_the_workspace_picker_and_open_folder_asks_for_one() {
     assert!(text.contains("Open a workspace"), "{text}");
     // Enter on the first row: the command line, ready for a folder next to this one.
     press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-    let Mode::CmdLine(line) = &app.mode else {
-        panic!("no command line");
-    };
-    let text: String = line.text.iter().collect();
-    assert!(text.starts_with("workspace open "), "{text}");
+    let text = bar_text(&app);
+    assert!(text.starts_with(">workspace open "), "{text}");
     assert!(text.ends_with('/'), "{text}");
 }
 
@@ -2138,16 +1977,14 @@ fn workspace_open_completes_folders_on_the_command_line() {
         vec![format!("workspace open {base}/nes")],
     )
     .unwrap();
-    let Mode::CmdLine(line) = &app.mode else {
-        panic!("no command line");
-    };
+    let labels = palette_labels(&app);
     assert!(
-        line.suggestions
-            .iter()
-            .any(|s| s.label == format!("{base}/nested-folder/")),
-        "{:?}",
-        line.suggestions
+        labels.contains(&format!("{base}/nested-folder/")),
+        "{labels:?}"
     );
+    // A folder typed by hand runs as typed; one chosen with the arrows runs as chosen.
+    press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    assert!(palette(&app).arrowed);
 }
 
 #[test]
@@ -2183,10 +2020,7 @@ fn u_in_the_files_panel_uploads_the_file_typed_on_the_command_line() {
     press(&mut app, KeyCode::Char('1'), KeyModifiers::ALT);
     assert_eq!(app.focus, Focus::Dock(DockKind::Files));
     press(&mut app, KeyCode::Char('u'), KeyModifiers::NONE);
-    match &app.mode {
-        Mode::CmdLine(state) => assert_eq!(state.text(), "upload "),
-        other => panic!("expected the command line, got {other:?}"),
-    }
+    assert_eq!(palette(&app).text(), ">upload ");
     type_text(&mut app, &source.display().to_string());
     press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     let uploaded = project.path().join("data.csv");

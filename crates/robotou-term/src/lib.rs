@@ -1010,7 +1010,6 @@ impl Pane for TerminalPane {
             ("Alt+W", "close"),
             ("Alt+←/→", "switch"),
             ("Shift+PgUp", "scroll"),
-            ("Esc e", "send Esc"),
         ]
         .into_iter()
         .map(|(key, label)| (key.to_string(), label.to_string()))

@@ -46,7 +46,7 @@ struct Recent {
 }
 
 /// A file of ours in the data folder; none in tests, which never touch the real one.
-fn data_file(name: &str) -> Option<PathBuf> {
+pub(crate) fn data_file(name: &str) -> Option<PathBuf> {
     if cfg!(test) {
         return None;
     }

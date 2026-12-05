@@ -982,7 +982,7 @@ impl SqlPane {
                 ));
                 if !edits.is_empty() {
                     message.push_str(&t!(
-                        " · {edits} unsaved: sql save (Esc p) or sql discard",
+                        " · {edits} unsaved: sql save or sql discard",
                         edits = edits.count()
                     ));
                 }
@@ -2110,9 +2110,6 @@ impl Pane for SqlPane {
         })
         .collect()
     }
-    fn bar_input(&self) -> Option<(&'static str, &'static str)> {
-        Some(("sql", "sql.run_text"))
-    }
     fn unsaved_files(&self) -> Vec<String> {
         let mut unsaved = Vec::new();
         if let Some(edits) = self.edits.as_ref().filter(|e| !e.is_empty()) {
@@ -2605,9 +2602,9 @@ impl Pane for SqlPane {
                     self.track_transaction(&result);
                     let command = self.tx_command.take().expect("checked");
                     self.message = match (command, result) {
-                        (TxCommand::Begin, Ok(_)) => t!(
-                            "Transaction begun: changes wait for sql commit (Esc o) or sql rollback (Esc n)."
-                        ),
+                        (TxCommand::Begin, Ok(_)) => {
+                            t!("Transaction begun: changes wait for sql commit or sql rollback.")
+                        }
                         (TxCommand::Commit, Ok(_)) => {
                             t!("Committed ({changes}).", changes = changes(ended))
                         }

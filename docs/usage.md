@@ -5,93 +5,81 @@
 A new workspace shows the files tree and the editor. Git, the terminal and the agent are
 hidden until you open them: click `git`, `term` or `agent` at the right of the tab bar, or use
 Alt+F12 for the terminal. Panes are separated by a line; the focused pane's title is highlighted.
-Pane numbers show while the shortcut menu is open, where 1-9 focuses a pane.
 
 | Action | Key / command |
 | --- | --- |
-| Command line / shortcut menu | Esc / Esc then `/` |
+| Search everywhere: files, recent places, actions | Ctrl+Shift+N (fallback Alt+N) |
+| Actions: every command, with its key | Ctrl+Shift+A (fallback Alt+A) |
 | Right-click menu of a pane (cut, copy, paste, go to definition, …; copy and paste in the terminal) | Right click, or Shift+F10 |
-| Command drawer, every action by category | Ctrl+Shift+A (fallback Alt+A) |
 | Workspace tabs | Alt+PgUp / Alt+PgDn |
 | Pane sub-tabs | Alt+Left / Alt+Right |
-| Open file | `open <path>` |
+| Open file | Ctrl+Shift+N, or `open <path>` |
 | Find / replace | Ctrl+F / Ctrl+R |
 | Save file | Ctrl+S |
 | Toggle terminal | Alt+F12 |
 | Open a folder, a host, a recent workspace or a session | Alt+O (`workspaces`), or the `≡` menu |
-| Open a folder | `workspace open <folder>` (Tab completes folders) |
+| Open a folder | `workspace open <folder>` (folders are offered as you type) |
 | What you changed: this file (unsaved edits, then since the last commit), or everything | Alt+D (`changes`); again on the diff for every file |
 | Save session | `session save [session]` |
 | Quit, ending its terminals | `quit` (editor: Ctrl+Shift+Q or Alt+Q) |
 | Quit, leaving its terminals running (`robotou` resumes) | `detach` (Ctrl+Alt+D) |
 | Show bindings | `keys` |
 
+Esc belongs to the focused pane and only cancels: it closes a popup, a search or a selection, and
+in the terminal it goes to the program. It never opens anything.
+
 The bottom of the screen has two rows. The last row is the **status bar**: the current mode on
 the left, then where you are (`code › hello.rs · Ln 2, Col 20`); on the right, the last message
 (on yellow, so it is not mistaken for the place) and the connection (`│ SSH deb@dev: connected …`;
 while a message shows, only its first part). The row above it is the **input row**: the keys of the
-current mode, each key in bold cyan before what it does, or the command line while it is open.
-Click a hint to do what its key does. When the row is too narrow, the focused pane's later hints
-are left out; `Esc command`, `Esc / shortcuts` and `all actions` (the command drawer on All) always
-stay.
+current mode, each key in bold cyan before what it does. Click a hint to do what its key does.
+When the row is too narrow, the focused pane's later hints are left out; `search` and
+`all actions` always stay. A message too long for the status bar, or of several lines, shows in
+full above the input row for as long as it lasts.
 
 | Mode | When | Keys shown |
 | --- | --- | --- |
-| `WORK` | Keys go to the focused pane: typing edits, the pane's shortcuts apply | The pane's own keys, then Esc command, Esc / shortcuts and all actions; with a full-screen program in the terminal (vim, htop, tmux) Esc goes to it, and the line says so |
-| `MENU` | The shortcut menu is open | a letter runs an entry, Esc goes back to work |
-| `COMMAND` | The command line and its drawer are open | Enter pick (again: run), PgUp/PgDn category, ↑↓ choose, Tab complete, Esc close; see below |
-| `GO TO FILE` | The go-to-file popup is open | Enter open, and the same list keys |
-| `PICK HOST` | The host picker is open | Enter connect (or choose its folder, from `remote open`); a typed `user@host` is a row too; the same list keys |
+| `WORK` | Keys go to the focused pane: typing edits, the pane's shortcuts apply | The pane's own keys, then search and all actions; with a full-screen program in the terminal (vim, htop, tmux) Esc goes to it, and the line says so |
+| `PALETTE` | The palette is open | Enter run, ↑↓ choose, Tab fill in, `?` what to type, Esc close |
+| `PICK HOST` | The host picker is open | Enter connect (or choose its folder, from `remote open`); a typed `user@host` is a row too; ↑↓ choose, type to filter |
 
 `WORK` is shown in cyan; the modes that take keys away from the pane are yellow.
 
-The command line can hold several lines: Alt+Enter (or Shift+Enter, where the terminal reports
-it) starts a new one, and a paste keeps its line breaks. It grows upward over the bottom of the
-panes as its text wraps or gains lines, up to a third of the screen. ↑/↓ move between its lines
-and, from the first or last line, through the history; Home/End go to the start or end of the
-line, Ctrl+Home/Ctrl+End of the whole text. A message too long for the status bar, or of several
-lines, shows in full above the input row for as long as it lasts.
+### The palette
 
-Commands are named `<pane> <action>`, such as `sql filter`, `term run` or `git commit`. A few
-that belong to no pane are one word (`open`, `split`, `quit`, `keys`); none of them is also a
-pane's action, so a bare word never means two things. The focused pane's actions work without
-its name: with the SQL pane focused, `close` is `sql close`, with the terminal focused `run make`
-is `term run make`. Another pane's action is always typed in full; typed bare, it is reported as
-unknown with the full names that have it (`run` from the editor: did you mean `term run` or
-`sql run`?). Sub-tabs of the focused pane are `subtab new`, `subtab close`, `subtab next` and
-`subtab prev`.
+One search box near the top of the screen finds commands, files and places, as Search
+Everywhere does in JetBrains IDEs and Quick Open in VS Code. What you type first says what to
+look for:
 
-**The command drawer.** Above the open command line, across the whole width, the drawer lists
-commands by category: a column on the left (All, Editor, SQL, Agent, Terminal, Git, Web, Debug,
-Remote, Session, Settings, Other), the chosen category's commands on the right with their
-arguments and titles, and at the bottom what the highlighted one does. PgUp/PgDn (or ←/→ on an
-empty line, or a click) switch the category; ↑↓ choose a row. With nothing typed it lists every
-command of the category (on All, the focused pane's category first); as you type it lists the
-matching ones in that category, the focused pane's actions first (without its name), then the
-one-word commands, then every other full name. When nothing in the category matches, it says so.
+| Typed | Finds |
+| --- | --- |
+| (nothing) | recent files and commands first, then the project's files, then actions that match |
+| `>` | actions: every command, its title and its key; what you ran lately first |
+| `:` | a line of the focused file: `:42` or `:42:7` |
+| `?` | these prefixes, as rows that fill them in |
 
-Enter on a command **picked** from the list does not run it at once: the first Enter fills it in
-and the drawer's bottom line says `⏎ Enter runs: split — Split down`; the second Enter runs it,
-Esc drops the pick. A command that takes arguments is filled in with a space and waits for them.
-A part of a name (`spli`) is picked the same way. A command typed out in full runs on the first
-Enter. A click on a row picks it; a click on the picked row runs it.
+Matching is fuzzy (`mrs` finds `src/main.rs`). Ctrl+Shift+N opens it on everything,
+Ctrl+Shift+A on actions; deleting the `>` turns one into the other. **Enter runs** the highlighted
+row at once: a file opens, an action runs. An action that needs an argument (`session load
+<session>`) is filled in and asks for it in the same box, with its arguments and title shown under
+the line and values offered as you type (project files for `open`, tab names for `tab`, folders
+for `workspace open`, hosts and their folders for `remote open`); Enter then runs it. ↑↓ (or
+PgUp/PgDn, or the wheel) choose a row, Tab puts the highlighted action in the box to add
+arguments, Ctrl+U clears, Esc closes. A click on a row runs it; a click outside closes the
+palette. The last 50 files and actions run from it are remembered (`palette.json` in the data
+folder) and come first.
 
-The highlighted suggestion's rest shows dimmed after the cursor; Right or End takes it, Tab
-takes the highlighted suggestion and further Tabs move through the others (Shift+Tab back). Once
-the command is known its arguments and title stay shown (`session load <session>  Load session`).
-`open` suggests project files (fuzzy, like go to file) and `tab` the tab names. On an empty line
-↑ recalls the history; ↓ goes into the list. Alt+Enter starts a new line.
+After `>` you can also type a whole command line, which runs as typed on Enter. Commands are named
+`<pane> <action>`, such as `sql filter`, `term run` or `git commit`. A few that belong to no pane
+are one word (`open`, `split`, `quit`, `keys`); none of them is also a pane's action, so a bare
+word never means two things. The focused pane's actions work without its name: with the SQL pane
+focused, `close` is `sql close`, with the terminal focused `run make` is `term run make`. Another
+pane's action is always typed in full; typed bare, it is reported as unknown with the full names
+that have it (`run` from the editor: did you mean `term run` or `sql run`?). Sub-tabs of the
+focused pane are `subtab new`, `subtab close`, `subtab next` and `subtab prev`.
 
-The command line follows the active tab. Each tab keeps its own history of the lines typed there (100 lines, for the session), so ↑ in the sql
-tab brings back what you ran there, not what you typed in the code tab.
-
-Some panes take plain text from the command line. With the SQL pane or the agent focused, Tab
-on an empty line switches to it: the prompt becomes `sql›` or `ask›`, and Enter runs the text as
-SQL statements on the active database (one after another, the draft left alone) or sends it to
-the agent as a prompt. Tab on an empty line again goes back to commands. Plain lines are kept in
-the tab's history and come back as plain text.
-
-Some terminals cannot distinguish every modified key; use the command drawer (Ctrl+Shift+A or Esc) when needed.
+Some terminals cannot tell Ctrl+Shift+letter from Ctrl+letter; Alt+N and Alt+A open the palette
+there.
 
 ### Workspaces
 
@@ -99,10 +87,10 @@ A workspace is a local folder or a folder on a host, as in a desktop editor. Ope
 `≡` menu at the left of the tab bar, the welcome page (shown when no file is open; its `Start`
 lines are clickable), or Alt+O, which lists:
 
-- **Open folder…**: the command line with `workspace open <folder>`, the folders completed as
+- **Open folder…**: the palette with `workspace open <folder>`, the folders completed as
   you type (`~` is your home folder);
 - **Connect to host…**: the host picker (see Remote hosts), or type `user@host` in it; the
-  command line then asks for the folder there (the profile's root, else `~/`), which opens as
+  palette then asks for the folder there (the profile's root, else `~/`), which opens as
   the workspace; Tab completes the host and then the folders there (listed over SFTP as you
   type). `~/…` and relative folders are in the home folder; a folder that is not there
   is reported, not opened. In a remote workspace **Open folder…** offers a folder on the same
@@ -125,7 +113,7 @@ workspace (the copy then goes over SFTP):
 - `u` (`files upload [--overwrite] <local file>`) copies a file of this machine into the selected
   folder, or the selected file's folder, and selects it;
 - `d` (`files download [--overwrite] [local path]`) copies the selected file to this machine: the
-  command line is filled in with `~/Downloads/<name>` (your home folder when there is no
+  palette is filled in with `~/Downloads/<name>` (your home folder when there is no
   Downloads); a folder given as the path takes the file's name.
 
 A file that is already there is not replaced unless `--overwrite` is given. One copy runs at a
@@ -141,8 +129,8 @@ click selects an item, a double click does what Enter does, and the wheel moves 
 A right click on a pane opens its menu at the pointer: in the editor cut, copy, paste, select all,
 go to definition, usages, rename, quick fix, format, comment, undo and redo (a right click outside
 the selection moves the cursor there first); in the terminal copy selection and paste, then its
-session entries; elsewhere the pane's Esc-menu entries. Every menu ends with `all actions…`, the
-command drawer. ↑↓ and Enter, an entry's letter, or a click run an entry; Esc or a click elsewhere
+session entries; elsewhere the pane's own entries. Every menu ends with `all actions…`, the
+palette on actions. ↑↓ and Enter, an entry's letter, or a click run an entry; Esc or a click elsewhere
 closes it. Shift+F10 opens it from the keyboard.
 
 ### Copy and paste
@@ -157,8 +145,8 @@ In the terminal pane, drag over text to select it; releasing the button copies i
 copies the word under the pointer, and a click clears the selection. When the program in it uses
 the mouse (vim, htop, tmux with `mouse on`), the drag goes to the program; hold Shift to select
 instead. Ctrl+Shift+C copies the selection and Ctrl+Shift+V pastes the clipboard; the program sees
-neither. Pasting with your terminal's own paste also works, and the shortcut menu has `y` copy
-selection and `p` paste.
+neither. Pasting with your terminal's own paste also works, and the right-click menu has copy
+selection and paste.
 
 A terminal sub-tab closes when its shell ends (`exit`, Ctrl+D), or with Alt+W. Closing the last one
 hides the terminal panel; showing it again starts a fresh shell.
@@ -288,7 +276,7 @@ setting is read at startup, so it takes effect after you restart robotou.
 The following are translated:
 - the status bar's mode name
 - the key hints
-- the command drawer: categories, command titles and what Enter does
+- the palette: its titles, headings and command titles
 - the menus
 - the welcome page
 - the Settings page and the provider wizard
@@ -351,7 +339,7 @@ connection is lost, is tried again by itself up to 3 times with a countdown (1 s
 it gives up, says so, and `ssh connect <host>` tries again. An unknown or changed host key, or a login that
 needs a password, shows `action needed` and is never retried.
 
-In a remote workspace the files tree and go-to-file list the project on the host over SFTP, with
+In a remote workspace the files tree and the palette list the project on the host over SFTP, with
 the same rules as locally (`.gitignore` applies, `.git` is hidden), loading folders as you expand
 them. Opening a file copies it into a local cache, `<data>/remote/<profile>/<root>/…`, and the
 editor works on that copy. Saving writes the copy, then sends it to the host: the new text goes to a
@@ -580,29 +568,29 @@ and switch to SQL. Paths are literal file paths; no SQLite URI parameters or rem
 | Move the focus: tree, draft, results | F6 |
 | Request writable mode | `sql writable`, then Enter to confirm or Esc to reject |
 | Reconnect read-only | `sql readonly` |
-| Run the selection, or the statement under the cursor | Ctrl+Enter / `sql run`, or Esc / `r` |
-| Run every statement (of the selection, or the draft) in turn | Ctrl+Shift+Enter / `sql run-all`, or Esc / `u` |
-| Cancel current operation | Esc / `sql cancel` |
+| Run the selection, or the statement under the cursor | Ctrl+Enter / `sql run`, or right click / `r` |
+| Run every statement (of the selection, or the draft) in turn | Ctrl+Shift+Enter / `sql run-all`, or right click / `u` |
+| Cancel current operation | Esc, or `sql cancel` |
 | Begin a transaction (writable mode) | `sql begin` (or `BEGIN` in the draft) |
-| Commit / roll back the open transaction | `sql commit` or Esc / `o` / `sql rollback` or Esc / `n` |
+| Commit / roll back the open transaction | `sql commit` or right click / `o` / `sql rollback` or right click / `n` |
 | Refresh tables and views | `sql tables` |
-| Statements run on this database, newest first; Enter adds one to the draft | `sql history [words]`, or Esc / `i` |
-| Show or hide the log of statements run this session | Alt+L / `sql log`, or Esc / `m` |
+| Statements run on this database, newest first; Enter adds one to the draft | `sql history [words]`, or right click / `i` |
+| Show or hide the log of statements run this session | Alt+L / `sql log`, or right click / `m` |
 | Table structure: columns, indexes, keys, triggers, checks, CREATE | Enter on a `sql tables` row, or `sql structure <table>` |
 | Inspect columns only (`pragma table_info`) | `sql columns <table>` |
-| Browse a table page by page | `v` on a `sql tables` row, or `sql go <table>`; in the menu (Esc /, or right click), "show all rows" opens the table selected in the tree or list (`sql rows`) |
+| Browse a table page by page | `v` on a `sql tables` row, or `sql go <table>`; in the right-click menu, "show all rows" opens the table selected in the tree or list (`sql rows`) |
 | Data view: next / previous page | `n` / `p` (results focused) |
 | Results: move the cell cursor | arrows (the columns shown follow it), or a click |
 | Data view: edit the selected cell (writable mode) | Enter or F2, type, Enter keeps / Esc drops; `sql null` sets NULL |
 | Data view: add a new row | `+` or Insert |
 | Data view: mark the selected row deleted (again: unmark) | Delete |
-| Data view: save the edits (shows the statements first) / drop them | `sql save` or Esc / `p`, Enter / `sql discard` |
+| Data view: save the edits (shows the statements first) / drop them | `sql save` or right click / `p`, Enter / `sql discard` |
 | Data view: filter (a WHERE expression; empty clears) | `f`, or `sql filter <expression>` |
 | Data view: sort (ascending, descending, off) | `s` (the selected column), a click on a header, or `sql sort [column [asc\|desc]]` |
 | Switch query / results focus | F6 |
 | Move through result rows / columns | arrows, PgUp/PgDn, Home/End, mouse wheel |
-| Copy the result as CSV, JSON, Markdown or INSERTs | `sql copy <csv\|json\|md\|sql> [table]`, or Esc / `y` |
-| Write the result to a new file | `sql export <csv\|json\|md\|sql> <new-path>`, or Esc / `x` |
+| Copy the result as CSV, JSON, Markdown or INSERTs | `sql copy <csv\|json\|md\|sql> [table]`, or right click / `y` |
+| Write the result to a new file | `sql export <csv\|json\|md\|sql> <new-path>`, or right click / `x` |
 | Save draft and connection path in the session | Ctrl+S / `session save` |
 
 The draft is highlighted as SQL: keywords, strings and `x'…'` blobs, quoted names, numbers,
@@ -748,7 +736,7 @@ and deleted rows struck through, also after paging, filtering or sorting. Views,
 bytes, blobs), cannot be edited; use UPDATE in the draft. A row needs its whole primary key (or
 rowid) to be edited.
 
-`sql save` (Esc / `p`) lists the UPDATE, DELETE and INSERT statements (a new row sets only the
+`sql save` (right click / `p`) lists the UPDATE, DELETE and INSERT statements (a new row sets only the
 cells given a value, the others take the column's default); Enter runs them inside
 `SAVEPOINT robotou_save` … `RELEASE robotou_save`. Each must change exactly one row: if one fails,
 or changes no row because someone else changed or deleted it since the page loaded, everything is
@@ -773,7 +761,7 @@ treat session files accordingly.
 
 ## 2FA codes (OTP tab)
 
-The `otp` tab (or `otp` on the command line) shows two-factor codes: TOTP (SHA1, SHA256 or
+The `otp` tab (or `otp` in the palette) shows two-factor codes: TOTP (SHA1, SHA256 or
 SHA512, 6 to 10 digits, any period), counter-based HOTP and Steam Guard codes.
 
 They are kept in one encrypted file, `<data dir>/otp/codes.json`, readable only by you. The
@@ -815,7 +803,7 @@ secret unencrypted.
 
 ## Mail
 
-The `mail` tab (or `mail` on the command line) reads and sends mail over IMAP and SMTP. Like the
+The `mail` tab (or `mail` in the palette) reads and sends mail over IMAP and SMTP. Like the
 `otp` tab, it belongs to you, not to a workspace: it is the same in a local and a remote
 workspace, and it connects from the machine robotou runs on.
 
