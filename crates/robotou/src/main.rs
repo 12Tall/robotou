@@ -139,15 +139,6 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String>
 }
 
 fn main() -> Result<()> {
-    // Run as the browser's Chromium watchdog: see `robotou_browser::chromium`.
-    let mut raw = std::env::args_os().skip(1);
-    if raw
-        .next()
-        .is_some_and(|a| a == robotou_browser::chromium::WATCHDOG_ARG)
-    {
-        robotou_browser::chromium::watchdog_main(raw.collect());
-    }
-    robotou_browser::chromium::use_watchdog();
     // Messages of the command line are in robotou's language too.
     persist::set_language(&persist::user_config_text());
     // `robotou server …`: the server that keeps terminals running (see `robotou_server`).
@@ -232,8 +223,6 @@ fn main() -> Result<()> {
             break Err(err.into());
         }
     };
-    // Chromium, if the browser started it, does not outlive robotou.
-    robotou_browser::chromium::shutdown();
     // The screen is the shell's again before saying anything.
     drop(guard);
     if detached && result.is_ok() {

@@ -58,11 +58,6 @@ fn setup() -> io::Result<Stdout> {
         EnableBracketedPaste,
         EnableMouseCapture
     )?;
-    // On the app's screen (a terminal that shows a query it does not know shows it where the
-    // first draw clears it), and before anything reads the keyboard, so the answers do not
-    // reach the event loop.
-    robotou_browser::probe_terminal();
-    tracing::info!("terminal answered: {:?}", robotou_browser::probed());
     if matches!(supports_keyboard_enhancement(), Ok(true)) {
         execute!(out, PushKeyboardEnhancementFlags(FLAGS))?;
         ENHANCED.store(true, Ordering::SeqCst);
@@ -94,7 +89,6 @@ pub fn install_panic_hook() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         restore();
-        robotou_browser::chromium::shutdown();
         tracing::error!("panic: {info}");
         previous(info);
     }));
