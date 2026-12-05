@@ -194,6 +194,12 @@ pub struct App {
     pub palette_symbols: Option<(PathBuf, Option<Vec<robotou_core::SymbolC>>)>,
     /// The panels `panel.hide_all` hid, to bring back.
     pub hidden_docks: Vec<DockKind>,
+    /// The last messages, oldest first, for the status row's message list.
+    pub messages: std::collections::VecDeque<crate::statusbar::Message>,
+    /// The git branch for the status row, asked for in the background.
+    pub git_badge: crate::statusbar::GitPoll,
+    /// Where each status-row item was drawn, for clicks.
+    pub status_targets: Vec<(Rect, crate::statusbar::StatusItem)>,
     /// Rectangles of the last render, for mouse hit testing.
     pub hitmap: HitMap,
     /// The clickable hints of the hint line, as last drawn.
@@ -290,6 +296,9 @@ impl App {
             palette_remote_dirs: None,
             palette_symbols: None,
             hidden_docks: Vec::new(),
+            messages: std::collections::VecDeque::new(),
+            git_badge: crate::statusbar::GitPoll::default(),
+            status_targets: Vec::new(),
             hitmap: HitMap::new(),
             hint_targets: Vec::new(),
             palette_targets: (Rect::default(), Vec::new()),
@@ -592,13 +601,15 @@ impl App {
 
     /// Shows a message in the status line.
     pub fn notify(&mut self, message: impl Into<String>) {
-        self.status = Some((message.into(), Instant::now()));
+        let message = message.into();
+        self.remember_message(&message);
+        self.status = Some((message, Instant::now()));
     }
 
     /// Periodic work: pane ticks, status expiry and autosave. Returns true when the screen
     /// needs a redraw.
     pub fn tick(&mut self) -> bool {
-        let mut dirty = false;
+        let mut dirty = self.poll_git_badge();
         let mut requests = Vec::new();
         for pane in self.panes.values_mut() {
             let mut ctx = Ctx::new();
@@ -1459,6 +1470,7 @@ impl App {
             }
             "lsp.status" => self.lsp_command(&args)?,
             "problems.open" => self.open_problems(),
+            "messages.show" => self.show_messages(),
             id if id.starts_with("debug.") => self.debug_command(id, &args),
             id if id.starts_with("sessions.") => self.sessions_command(id, &args)?,
             "nav.back" => self.nav_back(),
@@ -1482,6 +1494,7 @@ impl App {
     /// centre focus must be a leaf of the active layout.
     pub(crate) fn after_tab_change(&mut self) {
         self.zoomed = false;
+        self.refresh_git_badge();
         self.normalize_focus();
     }
 
@@ -1516,6 +1529,7 @@ impl App {
 
     /// The git panel refreshes when it gets focus, so the log and changes are current.
     fn refresh_git_on_focus(&mut self) {
+        self.refresh_git_badge();
         if self.focus == Focus::Dock(DockKind::Git) {
             let _ = self.run_git_command("git.refresh", Vec::new());
         }
@@ -1914,6 +1928,7 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("nav.back", "Navigate back"),
         CommandSpec::new("nav.forward", "Navigate forward"),
         CommandSpec::new("problems.open", "Show problems").slash("problems"),
+        CommandSpec::new("messages.show", "Show the last messages").slash("messages"),
         CommandSpec::new("debug.start", "Debug: start a program")
             .slash("debug")
             .args("<program> [args…]"),

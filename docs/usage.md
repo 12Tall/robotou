@@ -54,22 +54,36 @@ preset.
 Esc belongs to the focused pane and only cancels: it closes a popup, a search or a selection, and
 in the terminal it goes to the program. It never opens anything.
 
-The bottom of the screen has two rows. The last row is the **status bar**: the current mode on
-the left, then where you are (`code › hello.rs · Ln 2, Col 20`); on the right, the last message
-(on yellow, so it is not mistaken for the place) and the connection (`│ SSH deb@dev: connected …`;
-while a message shows, only its first part). The row above it is the **input row**: the keys of the
-current mode, each key in bold cyan before what it does. Click a hint to do what its key does.
-When the row is too narrow, the focused pane's later hints are left out; `search` and
-`all actions` always stay. A message too long for the status bar, or of several lines, shows in
-full above the input row for as long as it lasts.
+The bottom of the screen has two rows. The last row is the **status bar**, a row of items you can
+click, as in an IDE:
 
-| Mode | When | Keys shown |
+```
+ ⌂ local │  main ⇡1 │ ⊘ 2  ⚠ 5  code › hello.rs                        │ Ln 2, Col 20 │ Rust ✓
+```
+
+| Item | Shows | Click |
 | --- | --- | --- |
-| `WORK` | Keys go to the focused pane: typing edits, the pane's shortcuts apply | The pane's own keys, then search and all actions; with a full-screen program in the terminal (vim, htop, tmux) Esc goes to it, and the line says so |
-| `PALETTE` | The palette is open | Enter run, ↑↓ choose, Tab fill in, `?` what to type, Esc close |
-| `PICK HOST` | The host picker is open | Enter connect (or choose its folder, from `remote open`); a typed `user@host` is a row too; ↑↓ choose, type to filter |
+| Place | `⌂ local`, or `⇄` and the host with its connection (`deb@dev: connected · Linux …`; while a message shows, only its first part); unsent remote files (`1 not on host`) after it | local: recent workspaces; on a host: ports, terminal on the host, close the remote workspace |
+| Git | the branch, `⇡` commits ahead of its upstream and `⇣` behind; nothing outside a repository (asked every 5 s, 30 s on a host) | the git panel |
+| Problems | `⊘` errors and `⚠` warnings the language servers reported; red when there are errors | Problems |
+| Place in the workspace | `tab › pane`, and the pane's own status for panes other than the editor; a message replaces it, on yellow, while it lasts | the message: the last 50 messages, newest first (`messages`) |
+| Cursor | in an editor, `Ln, Col` and the problem under the cursor | go to a line (the palette on `:`) |
+| Language | the file's language and its server: `✓` running, `⟳` starting, `✗` failed | `lsp status` |
 
-`WORK` is shown in cyan; the modes that take keys away from the pane are yellow.
+While a message shows, `local` and zero problem counts give it their room. When the row is
+narrow the cursor and the language give way first. While the palette, a menu or
+a picker is open its name shows first, on yellow (`PALETTE`, `MENU`, `PICK HOST`).
+
+The row above it is the **input row**: the keys of what is open, each key in bold cyan before what
+it does. Click a hint to do what its key does. When the row is too narrow, the focused pane's later
+hints are left out; `search` and `all actions` always stay. A message too long for the status
+bar, or of several lines, shows in full above the input row for as long as it lasts.
+
+| Open | Keys shown |
+| --- | --- |
+| Nothing (keys go to the focused pane) | The pane's own keys, then search and all actions; with a full-screen program in the terminal (vim, htop, tmux) Esc goes to it, and the line says so |
+| The palette | Enter run, ↑↓ choose, Tab fill in, `?` what to type, Esc close |
+| The host picker | Enter connect (or choose its folder, from `remote open`); a typed `user@host` is a row too; ↑↓ choose, type to filter |
 
 ### The palette
 
@@ -322,7 +336,7 @@ from the system's own setting (Windows). Any other language falls back to Englis
 setting is read at startup, so it takes effect after you restart robotou.
 
 The following are translated:
-- the status bar's mode name
+- the status bar's items and the name of what is open
 - the key hints
 - the palette: its titles, headings and command titles
 - the menus
