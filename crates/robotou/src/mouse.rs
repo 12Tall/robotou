@@ -49,6 +49,11 @@ impl App {
     /// Handles a mouse event; `now` is the time of the event, taken as an argument so that
     /// double clicks can be tested.
     pub fn handle_mouse_at(&mut self, ev: MouseEvent, now: Instant) {
+        if ev.kind == MouseEventKind::Moved {
+            self.pointer_moved((ev.column, ev.row), now);
+        } else {
+            self.hide_tooltip();
+        }
         if ev.kind == MouseEventKind::Down(MouseButton::Left)
             && matches!(self.mode, Mode::Normal)
             && self.click_status(ev)

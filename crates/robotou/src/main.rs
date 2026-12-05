@@ -29,6 +29,7 @@ mod run;
 mod statusbar;
 mod term_sessions;
 mod term_setup;
+mod tooltip;
 mod ui;
 mod update;
 mod workspaces;

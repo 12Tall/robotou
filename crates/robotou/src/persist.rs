@@ -111,6 +111,13 @@ pub fn start(session_name: &str, fresh: bool) -> App {
         }
         Err(err) => Some(err),
     };
+    let tooltips_notice = match ui_tooltips(&config_text) {
+        Ok(on) => {
+            app.tooltips = on;
+            None
+        }
+        Err(err) => Some(err),
+    };
     let terminal_notice = match terminal_keep_running(&config_text) {
         Ok(keep) => {
             if keep.unwrap_or(true) && robotou_term::kept::available() {
@@ -138,6 +145,7 @@ pub fn start(session_name: &str, fresh: bool) -> App {
         .or(language_notice)
         .or(files_notice)
         .or(hints_notice)
+        .or(tooltips_notice)
         .or(terminal_notice)
         .or(update_notice)
     {
@@ -170,6 +178,17 @@ pub fn ui_hints(text: &str) -> Result<crate::hintbar::HintsMode, String> {
         Some(toml::Value::String(name)) => crate::hintbar::HintsMode::parse(name)
             .ok_or_else(|| t!("[ui] hints must be smart, always or off")),
         Some(_) => Err(t!("[ui] hints must be smart, always or off")),
+    }
+}
+
+/// `[ui] tooltips` of a `config.toml` text: whether resting the pointer shows tooltips (true
+/// when not set).
+pub fn ui_tooltips(text: &str) -> Result<bool, String> {
+    let value: toml::Table = toml::from_str(text).map_err(|e| e.to_string())?;
+    match value.get("ui").and_then(|ui| ui.get("tooltips")) {
+        None => Ok(true),
+        Some(toml::Value::Boolean(on)) => Ok(*on),
+        Some(_) => Err(t!("[ui] tooltips must be true or false")),
     }
 }
 

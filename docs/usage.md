@@ -150,6 +150,13 @@ one past the last or first file of the pane shown. The tabs are kept in the sess
 consoles and mail folders, messages and drafts open here. The numbered tabs of the top row are
 dragged the same way (their numbers follow their places).
 
+**Tooltips.** Resting the pointer for a moment on a toolbar button, a tab, a panel word of the
+top row, a divider, a hint or a status item shows what it is and what a click does, with its key.
+It goes when the pointer moves or a key is pressed; `[ui] tooltips = false` turns them off.
+
+**Right-click** opens the pane's menu (Shift+F10 from the keyboard). A pane without entries of its
+own offers its toolbar's actions; every menu ends with `all actions…`.
+
 **Toolbars.** Some panes have buttons at the right of their title row; a click runs the action
 in that pane, and a dimmed one does not apply now:
 
@@ -374,6 +381,7 @@ robotou's own text can be shown in English, Simplified Chinese (简体中文) or
 [ui]
 language = "auto"   # auto (default): the system's; or "en", "zh-CN", "ja"
 hints = "smart"     # the key hints row: smart (default, learns), always or off
+tooltips = true     # tooltips when the pointer rests on a button, tab or status item
 ```
 
 `auto` takes the language from `LC_ALL`, `LC_MESSAGES` or `LANG` (the first that is set), else

@@ -139,21 +139,35 @@ pub fn render(frame: &mut Frame, screen: Rect, menu: &ContextMenu) {
 }
 
 impl App {
-    /// Opens the focused pane's right-click menu with its corner at `at`. Nothing happens for a
-    /// pane without entries.
+    /// Opens the focused pane's right-click menu with its corner at `at`: its entries, or for a
+    /// pane without any its toolbar's actions (those that do not apply now dimmed), then `all
+    /// actions…`.
     pub fn open_context_menu(&mut self, at: (u16, u16)) {
-        let items = self
-            .panes
-            .get(&self.focused_id())
-            .map(|pane| pane.context_menu())
-            .unwrap_or_default();
-        if items.is_empty() {
+        let Some(pane) = self.panes.get(&self.focused_id()) else {
             return;
+        };
+        let mut items = pane.context_menu();
+        let mut dimmed = Vec::new();
+        if items.is_empty() {
+            for tool in pane.toolbar() {
+                let mut command = tool.command.clone();
+                for arg in &tool.args {
+                    command.push(' ');
+                    command.push_str(arg);
+                }
+                items.push(MenuItem {
+                    key: String::new(),
+                    label: tool.tip.clone(),
+                    command: command.as_str().into(),
+                });
+                dimmed.push(!tool.enabled);
+            }
         }
         self.mode = Mode::Context(ContextMenu {
             items,
             at,
             selected: 0,
+            dimmed,
             ..Default::default()
         });
     }
@@ -177,7 +191,12 @@ impl App {
     fn run_context_entry(&mut self, menu: &ContextMenu, index: usize) {
         self.mode = Mode::Normal;
         if menu.dimmed.get(index).copied().unwrap_or(false) {
-            self.notify(tr("not here: focus an editor"));
+            // The top row's editor entries, or a pane's action that does not apply now.
+            self.notify(if menu.bar.is_some() {
+                tr("not here: focus an editor")
+            } else {
+                tr("Not available now")
+            });
             return;
         }
         match menu.items.get(index) {

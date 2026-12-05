@@ -2503,3 +2503,86 @@ fn a_toolbar_button_runs_its_command_in_its_pane() {
         "no database, nothing running"
     );
 }
+
+#[test]
+fn resting_the_pointer_shows_a_tooltip_that_a_move_or_a_key_takes_away() {
+    let mut app = App::new_default();
+    draw(&mut app);
+    let files = app.docks.files;
+    let button = rect_of(&app, &Hit::Tool(files, 1));
+    let start = Instant::now();
+    let moved = |app: &mut App, x: u16, y: u16, at: Instant| {
+        app.handle_mouse_at(mouse(MouseEventKind::Moved, x, y), at);
+    };
+    moved(&mut app, button.x, button.y, start);
+    assert!(
+        !app.hover_tick(start + Duration::from_millis(300)),
+        "not yet"
+    );
+    assert!(app.hover_tick(start + Duration::from_millis(700)));
+    let shown = screen(&mut app);
+    assert!(shown.contains("Show or hide hidden files"), "{shown}");
+    // Another cell: it goes, and comes back only after resting again.
+    moved(
+        &mut app,
+        button.x + 1,
+        button.y,
+        start + Duration::from_millis(800),
+    );
+    assert!(app.redraw);
+    assert!(!screen(&mut app).contains("Show or hide hidden files"));
+    assert!(app.hover_tick(start + Duration::from_millis(1500)));
+    // A key takes it away.
+    press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    assert!(!screen(&mut app).contains("Show or hide hidden files"));
+
+    // A tab says how to use it; a disabled button says so.
+    let web = rect_of(&app, &Hit::Tab(1));
+    assert_eq!(
+        app.tooltip_at((web.x + 1, web.y)).unwrap(),
+        ["web", "Click shows it; drag it to move it"]
+    );
+    let toggle = app
+        .hitmap
+        .entries
+        .iter()
+        .find(|(_, h)| *h == Hit::DockToggle("git"))
+        .map(|(r, _)| *r)
+        .unwrap();
+    assert_eq!(
+        app.tooltip_at((toggle.x, toggle.y)).unwrap(),
+        ["Toggle git panel  (Alt+9)"]
+    );
+
+    // `[ui] tooltips = false`: none.
+    app.tooltips = false;
+    moved(&mut app, button.x, button.y, start);
+    assert!(!app.hover_tick(start + Duration::from_secs(5)));
+    assert!(crate::persist::ui_tooltips("[ui]\ntooltips = false\n") == Ok(false));
+    assert!(crate::persist::ui_tooltips("[ui]\ntooltips = 1\n").is_err());
+}
+
+#[test]
+fn every_pane_has_a_right_click_menu() {
+    let mut app = App::new_default();
+    // The debug panel has no entries of its own: its toolbar's actions, dimmed while nothing
+    // runs, then all actions.
+    app.execute("debug.open", Vec::new()).unwrap();
+    app.open_context_menu((5, 5));
+    let Mode::Context(menu) = &app.mode else {
+        panic!("no menu: {:?}", app.mode)
+    };
+    let labels: Vec<&str> = menu.items.iter().map(|i| i.label.as_str()).collect();
+    assert_eq!(labels[0], "Continue");
+    assert_eq!(menu.items.last().unwrap().label, "Stop debugging");
+    assert!(menu.dimmed.iter().all(|d| *d));
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    // The problems list has neither: all actions alone.
+    app.execute("problems.open", Vec::new()).unwrap();
+    app.open_context_menu((5, 5));
+    let Mode::Context(menu) = &app.mode else {
+        panic!("no menu")
+    };
+    assert!(menu.items.is_empty());
+    assert_eq!(menu.count(), 1);
+}

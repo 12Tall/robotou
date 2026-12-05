@@ -30,7 +30,7 @@ pub fn run(terminal: &mut Term, app: &mut App) -> Result<()> {
                 Event::Mouse(ev) => {
                     app.handle_mouse(ev);
                     // Pointer movement without a button changes nothing on screen.
-                    dirty |= ev.kind != MouseEventKind::Moved;
+                    dirty |= ev.kind != MouseEventKind::Moved || std::mem::take(&mut app.redraw);
                 }
                 Event::Resize(..) => dirty = true,
                 _ => {}
