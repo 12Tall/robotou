@@ -1,12 +1,15 @@
 //! The project file tree pane. The root is the working directory at first start and is kept
 //! in the session. Keys move the selection, expand and collapse directories, and open files
-//! through [`Ctx::open_file`].
+//! through [`Ctx::open_file`]. Files are copied in from this machine (upload) and out to it
+//! (download) through the tree's backend, so the same keys work on a remote workspace.
 
 pub mod icons;
 pub mod tree;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::sync::Arc;
 
 use ratatui::buffer::Buffer as Screen;
 use ratatui::crossterm::event::{
@@ -14,7 +17,11 @@ use ratatui::crossterm::event::{
 };
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
-use robotou_core::workspace_fs::{FileSystemBackend, LocalBackend};
+use robotou_core::cmdline::expand_home;
+use robotou_core::t;
+use robotou_core::workspace_fs::{
+    read_local, write_local, FileSystemBackend, LocalBackend, RelPath,
+};
 use robotou_core::{CommandId, Ctx, Handled, MenuItem, Pane, PaneEvent, PaneKind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -32,9 +39,19 @@ struct SavedState {
     selected: String,
 }
 
+/// The largest file copied in or out: it is held in memory on the way.
+const MAX_TRANSFER: u64 = 256 << 20;
+
+/// What a finished copy says, and the row to select (an uploaded file).
+type Copied = Result<(String, Option<PathBuf>), String>;
+
 /// The files pane: a lazily read directory tree with a selection.
 pub struct FilesPane {
     tree: Tree,
+    /// Where the tree's files are, for copying files in and out.
+    backend: Arc<dyn FileSystemBackend>,
+    /// A copy running on a worker thread.
+    transfer: Option<Receiver<Copied>>,
     /// Full path of the selected entry.
     selected: PathBuf,
     /// Index of the first visible row.
@@ -71,22 +88,17 @@ impl FilesPane {
     /// A pane showing the tree under `root`, with the root expanded and its first entry
     /// selected.
     pub fn new(root: &Path) -> Self {
-        FilesPane::with_tree(root, Tree::new(root))
+        FilesPane::with_backend(root, Arc::new(LocalBackend::new(root)))
     }
 
     /// A pane whose listings come from `backend` (a remote host's, say). The rows are named by
     /// local paths under `root`, which `backend` maps to its own files.
-    pub fn with_backend(
-        root: &Path,
-        backend: std::sync::Arc<dyn robotou_core::workspace_fs::FileSystemBackend>,
-    ) -> Self {
-        FilesPane::with_tree(root, Tree::with_backend(root, backend))
-    }
-
-    fn with_tree(root: &Path, tree: Tree) -> Self {
+    pub fn with_backend(root: &Path, backend: Arc<dyn FileSystemBackend>) -> Self {
         FilesPane {
             selected: root.to_path_buf(),
-            tree,
+            tree: Tree::with_backend(root, backend.clone()),
+            backend,
+            transfer: None,
             top: 0,
             page_height: 1,
             git_status: HashMap::new(),
@@ -322,15 +334,223 @@ impl FilesPane {
                 }
             }
             KeyCode::F(5) | KeyCode::Char('r') => self.refresh(),
+            KeyCode::Char('u') => self.upload_prompt(ctx),
+            KeyCode::Char('d') => self.download_prompt(ctx),
             _ => return Handled::No,
         }
         Handled::Yes
     }
 }
 
+impl FilesPane {
+    /// The folder an upload goes to: the selected folder, or the selected file's.
+    fn upload_dir(&self) -> PathBuf {
+        match self
+            .tree
+            .rows()
+            .into_iter()
+            .find(|r| r.path == self.selected)
+        {
+            Some(row) if !row.is_dir => row
+                .path
+                .parent()
+                .map_or_else(|| self.root().to_path_buf(), Path::to_path_buf),
+            _ => self.selected.clone(),
+        }
+    }
+
+    /// The selected row when it is a file.
+    fn selected_file(&self) -> Option<PathBuf> {
+        self.tree
+            .rows()
+            .into_iter()
+            .find(|r| r.path == self.selected && !r.is_dir)
+            .map(|r| r.path)
+    }
+
+    fn upload_prompt(&mut self, ctx: &mut Ctx) {
+        ctx.run("cmdline.prefill", vec!["files upload ".into()]);
+    }
+
+    fn download_prompt(&mut self, ctx: &mut Ctx) {
+        let Some(file) = self.selected_file() else {
+            ctx.notify(t!("select a file to download"));
+            return;
+        };
+        let name = file.file_name().unwrap_or_default();
+        let to = default_download_dir().join(name);
+        ctx.run(
+            "cmdline.prefill",
+            vec![format!("files download {}", to.display())],
+        );
+    }
+
+    /// Copies the local file `args` names into the upload folder.
+    fn upload(&mut self, args: &[String], ctx: &mut Ctx) {
+        let (overwrite, text) = overwrite_and_path(args);
+        if text.is_empty() {
+            ctx.notify(t!("usage: files upload [--overwrite] <local file>"));
+            return;
+        }
+        let source = expand_home(&text);
+        let Some(name) = source.file_name().map(|n| n.to_os_string()) else {
+            ctx.notify(t!("not a file: {path}", path = source.display()));
+            return;
+        };
+        let dir = self.upload_dir();
+        let target = dir.join(&name);
+        let rel = match RelPath::from_local(self.root(), &target) {
+            Ok(rel) => rel,
+            Err(e) => return ctx.notify(e.to_string()),
+        };
+        let name = name.to_string_lossy().into_owned();
+        let shown_dir = RelPath::from_local(self.root(), &dir)
+            .map_or_else(|_| dir.display().to_string(), |d| d.to_string());
+        let backend = self.backend.clone();
+        let say = name.clone();
+        self.start(ctx, t!("uploading {name}…", name), move || {
+            let data = read_local(&source, MAX_TRANSFER).map_err(|e| t!("not uploaded: {e}", e))?;
+            match backend.write_file(&rel, &data, overwrite) {
+                Ok(()) => Ok((
+                    t!("uploaded {name} to {dir}", name = say, dir = shown_dir),
+                    Some(target),
+                )),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(t!(
+                    "{name} is already in {dir}: files upload --overwrite replaces it",
+                    name = say,
+                    dir = shown_dir
+                )),
+                Err(e) => Err(t!("not uploaded: {e}", e)),
+            }
+        });
+    }
+
+    /// Copies the selected file to the local path `args` names (a folder takes the file's name),
+    /// or to the downloads folder.
+    fn download(&mut self, args: &[String], ctx: &mut Ctx) {
+        let Some(file) = self.selected_file() else {
+            ctx.notify(t!("select a file to download"));
+            return;
+        };
+        let rel = match RelPath::from_local(self.root(), &file) {
+            Ok(rel) => rel,
+            Err(e) => return ctx.notify(e.to_string()),
+        };
+        let name = file.file_name().unwrap_or_default().to_os_string();
+        let (overwrite, text) = overwrite_and_path(args);
+        let mut to = if text.is_empty() {
+            default_download_dir()
+        } else {
+            expand_home(&text)
+        };
+        if to.is_dir() {
+            to.push(&name);
+        }
+        let name = name.to_string_lossy().into_owned();
+        let backend = self.backend.clone();
+        self.start(ctx, t!("downloading {name}…", name), move || {
+            let data = backend
+                .read_file(&rel, MAX_TRANSFER)
+                .map_err(|e| t!("not downloaded: {e}", e))?;
+            let shown = to.display();
+            match write_local(&to, &data, overwrite) {
+                Ok(()) => Ok((t!("downloaded {name} to {path}", name, path = shown), None)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(t!(
+                    "{path} exists: files download --overwrite replaces it",
+                    path = shown
+                )),
+                Err(e) => Err(t!("not downloaded: {e}", e)),
+            }
+        });
+    }
+
+    /// Runs `copy` on a worker thread; one copy at a time.
+    fn start(
+        &mut self,
+        ctx: &mut Ctx,
+        starting: String,
+        copy: impl FnOnce() -> Copied + Send + 'static,
+    ) {
+        if self.transfer.is_some() {
+            ctx.notify(t!("a copy is still running"));
+            return;
+        }
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(copy());
+        });
+        self.transfer = Some(rx);
+        ctx.notify(starting);
+    }
+
+    /// Reports a copy that finished; an uploaded file is shown and selected.
+    fn poll_transfer(&mut self, ctx: &mut Ctx) -> bool {
+        let Some(rx) = &self.transfer else {
+            return false;
+        };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => Err(t!("the copy stopped unexpectedly")),
+        };
+        self.transfer = None;
+        match result {
+            Ok((message, select)) => {
+                if let Some(path) = select {
+                    if let Some(dir) = path.parent() {
+                        self.tree.set_expanded(dir, true);
+                    }
+                    self.restore_selection = Some(path);
+                    self.refresh();
+                }
+                ctx.notify(message);
+            }
+            Err(message) => ctx.notify(message),
+        }
+        true
+    }
+
+    /// Waits for a running copy and applies its listings; for tests.
+    #[cfg(test)]
+    fn wait_transfer(&mut self, ctx: &mut Ctx) {
+        for _ in 0..1000 {
+            if self.transfer.is_none() {
+                break;
+            }
+            self.poll_transfer(ctx);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(self.transfer.is_none(), "the copy did not finish");
+        self.wait_idle(std::time::Duration::from_secs(10));
+    }
+}
+
+/// `[--overwrite] <path…>`: whether to replace an existing file, and the path, its words joined
+/// again (the command line splits at spaces).
+fn overwrite_and_path(args: &[String]) -> (bool, String) {
+    let overwrite = args.first().is_some_and(|a| a == "--overwrite");
+    let rest = if overwrite { &args[1..] } else { args };
+    (overwrite, rest.join(" ").trim().to_string())
+}
+
+/// Where downloads go when no path is given: `~/Downloads`, or home when there is none.
+fn default_download_dir() -> PathBuf {
+    let downloads = expand_home("~/Downloads");
+    if downloads.is_dir() {
+        downloads
+    } else {
+        expand_home("~")
+    }
+}
+
 impl Pane for FilesPane {
     fn tick(&mut self) -> bool {
         self.poll_tree()
+    }
+
+    fn tick_ctx(&mut self, ctx: &mut Ctx) -> bool {
+        let copied = self.poll_transfer(ctx);
+        self.poll_tree() || copied
     }
 
     fn kind(&self) -> PaneKind {
@@ -422,11 +642,18 @@ impl Pane for FilesPane {
     }
 
     fn menu(&self) -> Vec<MenuItem> {
-        vec![MenuItem {
-            key: "r".to_string(),
-            label: "refresh".to_string(),
-            command: CommandId::from("files.refresh"),
-        }]
+        [
+            ("r", "refresh", "files.refresh"),
+            ("u", "upload a file here", "files.upload_prompt"),
+            ("d", "download the file", "files.download_prompt"),
+        ]
+        .into_iter()
+        .map(|(key, label, command)| MenuItem {
+            key: key.to_string(),
+            label: label.to_string(),
+            command: CommandId::from(command),
+        })
+        .collect()
     }
 
     fn hints(&self) -> Vec<(String, String)> {
@@ -434,6 +661,8 @@ impl Pane for FilesPane {
             ("Enter", "open"),
             ("→/←", "expand/collapse"),
             ("F5", "refresh"),
+            ("u", "upload"),
+            ("d", "download"),
         ]
         .into_iter()
         .map(|(key, label)| (key.to_string(), label.to_string()))
@@ -465,14 +694,16 @@ impl Pane for FilesPane {
         serde_json::to_value(saved).unwrap_or(Value::Null)
     }
 
-    fn run_command(&mut self, id: &str, _args: &[String], _ctx: &mut Ctx) -> bool {
+    fn run_command(&mut self, id: &str, args: &[String], ctx: &mut Ctx) -> bool {
         match id {
-            "files.refresh" => {
-                self.refresh();
-                true
-            }
-            _ => false,
+            "files.refresh" => self.refresh(),
+            "files.upload" => self.upload(args, ctx),
+            "files.download" => self.download(args, ctx),
+            "files.upload_prompt" => self.upload_prompt(ctx),
+            "files.download_prompt" => self.download_prompt(ctx),
+            _ => return false,
         }
+        true
     }
 }
 
@@ -815,5 +1046,119 @@ mod tests {
         assert_eq!(badge_of("README.md").symbol(), "U");
         assert_eq!(badge_of("src").symbol(), "●", "a folder holding changes");
         assert_eq!(badge_of(".gitignore").symbol(), " ", "clean");
+    }
+
+    fn notes(requests: &[Request]) -> Vec<String> {
+        requests
+            .iter()
+            .filter_map(|r| match r {
+                Request::Notify(text) => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Runs a files command and waits for its copy; returns what it said.
+    fn copy(pane: &mut FilesPane, id: &str, args: &[&str]) -> Vec<String> {
+        let mut ctx = Ctx::new();
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        assert!(pane.run_command(id, &args, &mut ctx));
+        pane.wait_transfer(&mut ctx);
+        notes(&ctx.take_requests())
+    }
+
+    #[test]
+    fn upload_copies_a_local_file_into_the_selected_folder_and_selects_it() {
+        let project = Project::new("upload");
+        let outside = Project::new("upload-src");
+        let source = outside.0.join("notes.txt");
+        std::fs::write(&source, "hello").unwrap();
+        let mut pane = ready(FilesPane::new(&project.0));
+        press(&mut pane, KeyCode::Down);
+        assert_eq!(selected_name(&pane), "src");
+        let said = copy(&mut pane, "files.upload", &[source.to_str().unwrap()]);
+        let uploaded = project.0.join("src").join("notes.txt");
+        assert_eq!(std::fs::read_to_string(&uploaded).unwrap(), "hello");
+        assert_eq!(said.last().unwrap(), "uploaded notes.txt to src");
+        assert_eq!(
+            pane.selected, uploaded,
+            "the new file is shown and selected"
+        );
+        // With a file selected, its folder; an existing file is kept unless asked.
+        std::fs::write(&source, "changed").unwrap();
+        let said = copy(&mut pane, "files.upload", &[source.to_str().unwrap()]);
+        assert!(said.last().unwrap().contains("--overwrite"), "{said:?}");
+        assert_eq!(std::fs::read_to_string(&uploaded).unwrap(), "hello");
+        copy(
+            &mut pane,
+            "files.upload",
+            &["--overwrite", source.to_str().unwrap()],
+        );
+        assert_eq!(std::fs::read_to_string(&uploaded).unwrap(), "changed");
+        // A folder or a missing file is not uploaded.
+        let said = copy(&mut pane, "files.upload", &[outside.0.to_str().unwrap()]);
+        assert!(said.last().unwrap().starts_with("not uploaded"), "{said:?}");
+        let said = copy(&mut pane, "files.upload", &[]);
+        assert!(said[0].starts_with("usage"), "{said:?}");
+    }
+
+    #[test]
+    fn download_copies_the_selected_file_to_a_local_path_or_folder() {
+        let project = Project::new("download");
+        let outside = Project::new("download-dst");
+        let outside = Project(outside.0.join("empty"));
+        std::fs::create_dir(&outside.0).unwrap();
+        std::fs::write(project.0.join("README.md"), "read me").unwrap();
+        let mut pane = ready(FilesPane::new(&project.0));
+        let said = copy(&mut pane, "files.download", &[outside.0.to_str().unwrap()]);
+        assert_eq!(said, ["select a file to download"], "the root is selected");
+        pane.selected = project.0.join("README.md");
+        // A folder takes the file's name.
+        copy(&mut pane, "files.download", &[outside.0.to_str().unwrap()]);
+        let copied = outside.0.join("README.md");
+        assert_eq!(std::fs::read_to_string(&copied).unwrap(), "read me");
+        std::fs::write(project.0.join("README.md"), "newer").unwrap();
+        let said = copy(&mut pane, "files.download", &[copied.to_str().unwrap()]);
+        assert!(said.last().unwrap().contains("--overwrite"), "{said:?}");
+        assert_eq!(std::fs::read_to_string(&copied).unwrap(), "read me");
+        let said = copy(
+            &mut pane,
+            "files.download",
+            &["--overwrite", copied.to_str().unwrap()],
+        );
+        assert!(said.last().unwrap().starts_with("downloaded README.md"));
+        assert_eq!(std::fs::read_to_string(&copied).unwrap(), "newer");
+        // A path with a space, as the command line splits it.
+        let spaced = outside.0.join("my copy.md");
+        let text = spaced.to_str().unwrap();
+        let (head, tail) = text.rsplit_once(' ').unwrap();
+        copy(&mut pane, "files.download", &[head, tail]);
+        assert_eq!(std::fs::read_to_string(&spaced).unwrap(), "newer");
+    }
+
+    #[test]
+    fn u_and_d_prefill_the_command_line() {
+        let project = Project::new("prompts");
+        let mut pane = ready(FilesPane::new(&project.0));
+        let prefill = |requests: Vec<Request>| match requests.as_slice() {
+            [Request::Run { command, args }] if command.as_str() == "cmdline.prefill" => {
+                args[0].clone()
+            }
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            prefill(press(&mut pane, KeyCode::Char('u'))),
+            "files upload "
+        );
+        assert_eq!(
+            notes(&press(&mut pane, KeyCode::Char('d'))),
+            ["select a file to download"]
+        );
+        pane.selected = project.0.join("README.md");
+        let line = prefill(press(&mut pane, KeyCode::Char('d')));
+        assert!(
+            line.starts_with("files download ") && line.ends_with("README.md"),
+            "{line}"
+        );
     }
 }

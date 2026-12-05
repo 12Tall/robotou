@@ -144,6 +144,76 @@ pub trait FileSystemBackend: Send + Sync {
     /// been visited, so a huge tree costs a bounded amount. Names that are not valid UTF-8 are
     /// left out.
     fn list_files(&self, cap: usize) -> io::Result<Vec<RelPath>>;
+
+    /// The contents of the regular file `path`; an error past `limit` bytes. For copying a file
+    /// out of the workspace (a download).
+    fn read_file(&self, path: &RelPath, _limit: u64) -> io::Result<Vec<u8>> {
+        Err(unsupported(path))
+    }
+
+    /// Writes `data` as the file `path`: a new file, unless `overwrite`, when one already there
+    /// is replaced ([`io::ErrorKind::AlreadyExists`] otherwise). For copying a file into the
+    /// workspace (an upload).
+    fn write_file(&self, path: &RelPath, _data: &[u8], _overwrite: bool) -> io::Result<()> {
+        Err(unsupported(path))
+    }
+}
+
+fn unsupported(path: &RelPath) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!("cannot copy files here: {path}"),
+    )
+}
+
+/// The contents of the regular file at `path` on this machine; an error past `limit` bytes,
+/// so a huge file is refused before it is read into memory.
+pub fn read_local(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    let meta = std::fs::metadata(path)?;
+    if !meta.is_file() {
+        return Err(io::Error::other(format!(
+            "not a regular file: {}",
+            path.display()
+        )));
+    }
+    if meta.len() > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            format!(
+                "{} is {} MiB, over the {} MiB limit",
+                path.display(),
+                meta.len().div_ceil(1 << 20),
+                limit >> 20
+            ),
+        ));
+    }
+    std::fs::read(path)
+}
+
+/// Writes `data` as the file at `path` on this machine: a new file, unless `overwrite`. A file
+/// replaced is replaced in one step (written beside it, then renamed over it), so it is never
+/// left half written.
+pub fn write_local(path: &Path, data: &[u8], overwrite: bool) -> io::Result<()> {
+    use std::io::Write as _;
+    if !overwrite {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)?;
+        return file.write_all(data).inspect_err(|_| {
+            let _ = std::fs::remove_file(path);
+        });
+    }
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
+        return Err(io::Error::other(format!("{} is a folder", path.display())));
+    }
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let temp = path.with_file_name(format!(".{name}.robotou-{}", std::process::id()));
+    let written = std::fs::write(&temp, data).and_then(|()| std::fs::rename(&temp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    written
 }
 
 /// The backend for a root on this machine. Listings apply `.gitignore` rules, even outside a
@@ -212,6 +282,14 @@ impl FileSystemBackend for LocalBackend {
             .filter(|entry| entry.depth() > 0 && entry.file_type().is_some_and(|t| t.is_file()))
             .filter_map(|entry| RelPath::from_local(&self.root, entry.path()).ok())
             .collect())
+    }
+
+    fn read_file(&self, path: &RelPath, limit: u64) -> io::Result<Vec<u8>> {
+        read_local(&path.to_local(&self.root), limit)
+    }
+
+    fn write_file(&self, path: &RelPath, data: &[u8], overwrite: bool) -> io::Result<()> {
+        write_local(&path.to_local(&self.root), data, overwrite)
     }
 }
 
@@ -312,5 +390,35 @@ mod tests {
             .list_files(10)
             .is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_files_are_read_within_a_limit_and_written_new_unless_overwriting() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LocalBackend::new(dir.path());
+        let file = RelPath::parse("a.txt").unwrap();
+        backend.write_file(&file, b"one", false).unwrap();
+        assert_eq!(backend.read_file(&file, 3).unwrap(), b"one");
+        assert_eq!(
+            backend.read_file(&file, 2).unwrap_err().kind(),
+            io::ErrorKind::FileTooLarge
+        );
+        assert_eq!(
+            backend.write_file(&file, b"two", false).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(backend.read_file(&file, 10).unwrap(), b"one", "kept");
+        backend.write_file(&file, b"two", true).unwrap();
+        assert_eq!(backend.read_file(&file, 10).unwrap(), b"two");
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            1,
+            "no temporary file left"
+        );
+        assert!(backend.read_file(&RelPath::root(), 10).is_err(), "a folder");
+        std::fs::create_dir(dir.path().join("d")).unwrap();
+        assert!(backend
+            .write_file(&RelPath::parse("d").unwrap(), b"x", true)
+            .is_err());
     }
 }

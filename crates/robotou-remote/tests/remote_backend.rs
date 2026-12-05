@@ -337,3 +337,26 @@ fn store_refuses_a_symlink_and_a_missing_directory() {
         .unwrap_err();
     assert!(matches!(err, StoreError::Failed(_)), "{err}");
 }
+
+#[test]
+#[ignore = "needs ROBOTOU_TEST_SFTP_SERVER"]
+fn uploads_and_downloads_copy_files_without_overwriting_by_accident() {
+    let tmp = project();
+    let remote = remote(tmp.path());
+    let file = rel("src/upload.bin");
+    let data: Vec<u8> = (0..=255u8).cycle().take(300_000).collect();
+    remote.write_file(&file, &data, false).unwrap();
+    assert_eq!(fs::read(tmp.path().join("src/upload.bin")).unwrap(), data);
+    assert_eq!(remote.read_file(&file, 1 << 20).unwrap(), data);
+    assert!(remote.read_file(&file, 1000).is_err(), "over the limit");
+    let err = remote.write_file(&file, b"other", false).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists, "{err}");
+    assert_eq!(fs::read(tmp.path().join("src/upload.bin")).unwrap(), data);
+    remote.write_file(&file, b"other", true).unwrap();
+    assert_eq!(
+        fs::read(tmp.path().join("src/upload.bin")).unwrap(),
+        b"other"
+    );
+    assert!(remote.read_file(&rel("src"), 1024).is_err(), "a folder");
+    assert!(leftovers(&tmp.path().join("src")).is_empty());
+}

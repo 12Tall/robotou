@@ -2,7 +2,7 @@
 //! the selected location. The app fills it with `PaneEvent::Locations`.
 
 use ratatui::buffer::Buffer;
-use ratatui::crossterm::event::{KeyCode, KeyEvent};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseEvent};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
@@ -11,7 +11,7 @@ use robotou_core::i18n::tr;
 use robotou_core::t;
 use robotou_core::{Ctx, Handled, Location, Pane, PaneEvent, PaneKind};
 
-use super::list::{render_rows, ListCursor};
+use super::list::{enter, render_rows, rows_from, ListCursor, ListMouse};
 
 /// The locations of the last find, with the text of their lines.
 #[derive(Default)]
@@ -100,6 +100,15 @@ impl Pane for UsagesPane {
         Handled::No
     }
 
+    fn handle_mouse(&mut self, ev: MouseEvent, ctx: &mut Ctx) -> Handled {
+        let rows = rows_from(0, self.items.len());
+        match self.cursor.mouse(&ev, ctx.double_click(), &rows) {
+            Some(ListMouse::Activate) => self.handle_key(enter(), ctx),
+            Some(ListMouse::Moved) => Handled::Yes,
+            None => Handled::No,
+        }
+    }
+
     fn handle_event(&mut self, ev: &PaneEvent, _ctx: &mut Ctx) {
         if let PaneEvent::Locations { title, items } = ev {
             self.heading = title.clone();
@@ -113,5 +122,63 @@ impl Pane for UsagesPane {
             .into_iter()
             .map(|(key, label)| (key.to_string(), label.to_string()))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::panes::list::{click_at, mouse_at};
+    use ratatui::crossterm::event::MouseEventKind;
+
+    fn runs(ctx: &mut Ctx) -> Vec<(String, Vec<String>)> {
+        ctx.take_requests()
+            .into_iter()
+            .filter_map(|r| match r {
+                robotou_core::Request::Run { command, args } => Some((command.to_string(), args)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn click_selects_double_click_jumps_and_the_wheel_moves() {
+        let mut pane = UsagesPane::new();
+        let at = |line| Location {
+            path: "/p/a.rs".into(),
+            range: robotou_core::LspRange {
+                start: robotou_core::LspPos { line, col: 0 },
+                end: robotou_core::LspPos { line, col: 1 },
+            },
+        };
+        let items = (0..5).map(|l| (at(l), String::new())).collect();
+        pane.handle_event(
+            &PaneEvent::Locations {
+                title: "refs".into(),
+                items,
+            },
+            &mut Ctx::new(),
+        );
+        let mut ctx = Ctx::new();
+        assert_eq!(pane.handle_mouse(click_at(1), &mut ctx), Handled::Yes);
+        assert_eq!(pane.cursor.selected, 1);
+        assert!(runs(&mut ctx).is_empty(), "one click only selects");
+        ctx.set_double_click(true);
+        pane.handle_mouse(click_at(3), &mut ctx);
+        assert_eq!(
+            runs(&mut ctx),
+            [(
+                "lsp.jump".into(),
+                vec!["/p/a.rs".into(), "3".into(), "0".into()]
+            )]
+        );
+        ctx.set_double_click(false);
+        pane.handle_mouse(mouse_at(MouseEventKind::ScrollDown, 0), &mut ctx);
+        assert_eq!(pane.cursor.selected, 4);
+        assert_eq!(
+            pane.handle_mouse(click_at(9), &mut ctx),
+            Handled::No,
+            "below the list"
+        );
     }
 }

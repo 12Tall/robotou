@@ -1822,6 +1822,15 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("editor.find_prev", "Find previous"),
         CommandSpec::new("editor.goto_line", "Go to line").slash("editor go"),
         CommandSpec::new("files.refresh", "Refresh file tree"),
+        CommandSpec::new(
+            "files.upload",
+            "Files: upload a local file into the selected folder",
+        )
+        .slash("files upload")
+        .args("[--overwrite] <local file>"),
+        CommandSpec::new("files.download", "Files: download the selected file")
+            .slash("files download")
+            .args("[--overwrite] [local path]"),
         CommandSpec::new("palette.open", "All actions: the command drawer"),
         CommandSpec::new("cmdline.open", "Command line"),
         CommandSpec::new("menu.open", "Menu"),

@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use ratatui::buffer::Buffer;
-use ratatui::crossterm::event::{KeyCode, KeyEvent};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseEvent};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -15,7 +15,7 @@ use robotou_core::i18n::tr;
 use robotou_core::t;
 use robotou_core::{Ctx, Diagnostic, Handled, LspReply, Pane, PaneEvent, PaneKind, Severity};
 
-use super::list::{render_rows, ListCursor};
+use super::list::{enter, render_rows, ListCursor, ListMouse};
 
 /// Diagnostics of every file, by path.
 #[derive(Default)]
@@ -183,6 +183,23 @@ impl Pane for ProblemsPane {
         Handled::No
     }
 
+    fn handle_mouse(&mut self, ev: MouseEvent, ctx: &mut Ctx) -> Handled {
+        // The rows of the problems, past the file headers.
+        let rows = self
+            .rows()
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| matches!(row, Row::Problem(_)))
+            .map(|(at, _)| at)
+            .collect::<Vec<_>>();
+        match self.cursor.mouse(&ev, ctx.double_click(), &rows) {
+            Some(ListMouse::Activate) => self.handle_key(enter(), ctx),
+            Some(ListMouse::Moved) => Handled::Yes,
+            None => Handled::No,
+        }
+    }
+
     fn handle_event(&mut self, ev: &PaneEvent, _ctx: &mut Ctx) {
         if let PaneEvent::Lsp(reply) = ev {
             if let LspReply::Diagnostics { path, items, .. } = reply.as_ref() {
@@ -196,5 +213,61 @@ impl Pane for ProblemsPane {
             .into_iter()
             .map(|(key, label)| (key.to_string(), label.to_string()))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::panes::list::{click_at, mouse_at};
+    use ratatui::crossterm::event::MouseEventKind;
+
+    fn runs(ctx: &mut Ctx) -> Vec<(String, Vec<String>)> {
+        ctx.take_requests()
+            .into_iter()
+            .filter_map(|r| match r {
+                robotou_core::Request::Run { command, args } => Some((command.to_string(), args)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn clicks_skip_file_headers_and_a_double_click_jumps() {
+        let mut pane = ProblemsPane::from_state(&serde_json::Value::Null);
+        let diag = |line| Diagnostic {
+            range: robotou_core::LspRange {
+                start: robotou_core::LspPos { line, col: 2 },
+                end: robotou_core::LspPos { line, col: 3 },
+            },
+            severity: Severity::Error,
+            message: "bad".into(),
+            source: None,
+            code: None,
+        };
+        pane.set_file(Path::new("/p/a.rs"), &[diag(1), diag(2)]);
+        pane.set_file(Path::new("/p/b.rs"), &[diag(7)]);
+        // Rows: a.rs, its two problems, b.rs, its problem.
+        let mut ctx = Ctx::new();
+        assert_eq!(
+            pane.handle_mouse(click_at(3), &mut ctx),
+            Handled::No,
+            "a header"
+        );
+        pane.handle_mouse(click_at(4), &mut ctx);
+        assert_eq!(pane.cursor.selected, 2);
+        ctx.set_double_click(true);
+        pane.handle_mouse(click_at(2), &mut ctx);
+        assert_eq!(pane.cursor.selected, 1);
+        assert_eq!(
+            runs(&mut ctx),
+            [(
+                "lsp.jump".into(),
+                vec!["/p/a.rs".into(), "2".into(), "2".into()]
+            )]
+        );
+        ctx.set_double_click(false);
+        pane.handle_mouse(mouse_at(MouseEventKind::ScrollUp, 0), &mut ctx);
+        assert_eq!(pane.cursor.selected, 0);
     }
 }

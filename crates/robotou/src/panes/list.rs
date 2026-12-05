@@ -1,9 +1,12 @@
-//! Selection and scrolling shared by the list panes (Problems and Usages).
+//! Selection, scrolling and mouse handling shared by the list panes (Problems, Usages, Debug,
+//! Sessions, and the lists of the 2FA and Mail tabs).
 
 use std::path::{Path, PathBuf};
 
 use ratatui::buffer::Buffer;
-use ratatui::crossterm::event::{KeyCode, KeyEvent};
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
@@ -41,6 +44,81 @@ impl ListCursor {
     pub fn clamp(&mut self, count: usize) {
         self.selected = self.selected.min(count.saturating_sub(1));
     }
+}
+
+/// Items the wheel moves the selection by.
+pub const WHEEL_STEP: usize = 3;
+
+/// What the mouse did to a list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListMouse {
+    /// The selection moved: a click on an item, or the wheel.
+    Moved,
+    /// A double click on an item, now selected: do what Enter does.
+    Activate,
+}
+
+impl ListCursor {
+    /// A mouse event on a list drawn by [`render_rows`], with the row counted from the top of
+    /// the list's area. A click selects the item on that row, a double click also asks to
+    /// activate it; the wheel moves the selection by [`WHEEL_STEP`]. `item_rows` holds the row
+    /// of each item, in order, so headers and blank rows between them take no clicks. `None`
+    /// when the event did nothing to the list.
+    pub fn mouse(
+        &mut self,
+        ev: &MouseEvent,
+        double: bool,
+        item_rows: &[usize],
+    ) -> Option<ListMouse> {
+        let last = item_rows.len().checked_sub(1)?;
+        match ev.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                let row = self.top + usize::from(ev.row);
+                self.selected = item_rows.iter().position(|&r| r == row)?;
+                Some(if double {
+                    ListMouse::Activate
+                } else {
+                    ListMouse::Moved
+                })
+            }
+            MouseEventKind::ScrollUp => {
+                self.selected = self.selected.saturating_sub(WHEEL_STEP);
+                Some(ListMouse::Moved)
+            }
+            MouseEventKind::ScrollDown => {
+                self.selected = (self.selected + WHEEL_STEP).min(last);
+                Some(ListMouse::Moved)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The rows of `count` items drawn one per row from `first` on.
+pub fn rows_from(first: usize, count: usize) -> Vec<usize> {
+    (first..first + count).collect()
+}
+
+/// The Enter key, which a double click stands for.
+pub fn enter() -> KeyEvent {
+    KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
+}
+
+/// A mouse event at `row` of a pane, for tests.
+#[cfg(test)]
+pub fn mouse_at(kind: MouseEventKind, row: u16) -> MouseEvent {
+    MouseEvent {
+        kind,
+        column: 2,
+        row,
+        modifiers: KeyModifiers::NONE,
+    }
+}
+
+/// A left click at `row` of a pane, for tests.
+#[cfg(test)]
+pub fn click_at(row: u16) -> MouseEvent {
+    mouse_at(MouseEventKind::Down(MouseButton::Left), row)
 }
 
 /// Draws the rows of a list into `area`, scrolled so that `row` (the row of the selection) is
@@ -122,5 +200,48 @@ mod path_tests {
             .join("robotou-display-path-b")
             .join("x.rs");
         assert!(display_path(&other, Some(&root)).ends_with("robotou-display-path-b/x.rs"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use super::mouse_at as mouse;
+
+    #[test]
+    fn clicks_select_items_not_headers_and_the_wheel_moves() {
+        // A header at row 0, items at 1 and 2, a header at 3, an item at 4.
+        let rows = [1, 2, 4];
+        let mut c = ListCursor {
+            page: 10,
+            ..Default::default()
+        };
+        let click = MouseEventKind::Down(MouseButton::Left);
+        assert_eq!(
+            c.mouse(&mouse(click, 4), false, &rows),
+            Some(ListMouse::Moved)
+        );
+        assert_eq!(c.selected, 2);
+        assert_eq!(c.mouse(&mouse(click, 3), false, &rows), None, "a header");
+        assert_eq!(c.selected, 2);
+        assert_eq!(
+            c.mouse(&mouse(click, 1), true, &rows),
+            Some(ListMouse::Activate)
+        );
+        assert_eq!(c.selected, 0);
+        // Scrolled: the row clicked counts from the first row shown.
+        c.top = 2;
+        c.mouse(&mouse(click, 0), false, &rows);
+        assert_eq!(c.selected, 1);
+        c.mouse(&mouse(MouseEventKind::ScrollDown, 0), false, &rows);
+        assert_eq!(c.selected, 2, "clamped to the last item");
+        c.mouse(&mouse(MouseEventKind::ScrollUp, 0), false, &rows);
+        assert_eq!(c.selected, 0);
+        assert_eq!(c.mouse(&mouse(click, 0), false, &[]), None, "an empty list");
+        assert_eq!(
+            c.mouse(&mouse(MouseEventKind::Moved, 0), false, &rows),
+            None
+        );
     }
 }
