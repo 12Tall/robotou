@@ -1441,6 +1441,8 @@ impl App {
             },
             "remote.unforward" => self.remote_unforward(&args.join(" ")),
             "remote.forwards" => self.remote_list_forwards(),
+            "remote.server_install" => self.remote_server_install(),
+            "remote.server_remove" => self.remote_server_remove(),
             "remote.ports" => self.open_ports(),
             "ssh.connect" => match args.first() {
                 Some(destination) => self.ssh_connect(destination),
@@ -1881,6 +1883,16 @@ fn build_registry() -> CommandRegistry {
             .slash("remote unforward")
             .args("<local port>"),
         CommandSpec::new("remote.forwards", "Remote: list port forwards").slash("remote forwards"),
+        CommandSpec::new(
+            "remote.server_install",
+            "Remote: install the robotou server on the host, to keep its terminals",
+        )
+        .slash("remote server install"),
+        CommandSpec::new(
+            "remote.server_remove",
+            "Remote: remove the robotou server from the host",
+        )
+        .slash("remote server remove"),
         CommandSpec::new("ssh.connect", "SSH: connect to a host")
             .slash("ssh connect")
             .args("[alias or user@host]"),

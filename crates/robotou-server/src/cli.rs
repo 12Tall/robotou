@@ -13,7 +13,7 @@ pub const IDLE: Duration = Duration::from_secs(60);
 
 /// The usage text.
 pub fn usage() -> String {
-    t!("usage: robotou server run | attach <name> [--cwd <folder>] [--shell <program>] | list | kill <name> | stop | status")
+    t!("usage: robotou server run | attach <name> [--cwd <folder>] [--shell <program>] | list | kill <name> | stop | status | uninstall")
 }
 
 /// Runs `robotou server <args>`; the process's exit code.
@@ -111,8 +111,62 @@ fn run(args: &[String]) -> Result<i32, String> {
             }
             Err(e) => Err(e.to_string()),
         },
+        Some("uninstall") => uninstall(&place, &exe),
         _ => Err(usage()),
     }
+}
+
+/// `robotou server uninstall`: stops the server (its sessions end), removes its folder and, when
+/// this robotou is the one robotou installed on a host (`~/.robotou/bin`), this binary too.
+fn uninstall(place: &Place, exe: &std::path::Path) -> Result<i32, String> {
+    match Client::connect(place) {
+        Ok(mut client) => client.stop().map_err(|e| e.to_string())?,
+        Err(e) if no_server(&e) => {}
+        Err(e) => return Err(e.to_string()),
+    }
+    // The server lets go of its folder as it ends.
+    let since = std::time::Instant::now();
+    while Client::connect(place).is_ok() && since.elapsed() < std::time::Duration::from_secs(10) {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    match std::fs::remove_dir_all(place.dir()) {
+        Ok(()) => println!("{}", t!("removed {path}", path = place.dir().display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(t!(
+                "cannot remove {path}: {e}",
+                path = place.dir().display(),
+                e
+            ))
+        }
+    }
+    if installed_on_host(exe) {
+        // A running program's file can be removed on Unix; Windows refuses, and says so.
+        std::fs::remove_file(exe)
+            .map_err(|e| t!("cannot remove {path}: {e}", path = exe.display(), e))?;
+        println!("{}", t!("removed {path}", path = exe.display()));
+        // `~/.robotou/bin` and `~/.robotou`, when nothing else is in them.
+        if let Some(bin) = exe.parent() {
+            if std::fs::remove_dir(bin).is_ok() {
+                if let Some(dot) = bin.parent() {
+                    let _ = std::fs::remove_dir(dot);
+                }
+            }
+        }
+    }
+    Ok(0)
+}
+
+/// Whether `exe` is where robotou installs the server on a host: `<home>/.robotou/bin/robotou`.
+fn installed_on_host(exe: &std::path::Path) -> bool {
+    let name = exe.file_name().and_then(|n| n.to_str());
+    let bin = exe.parent();
+    let dot = bin.and_then(std::path::Path::parent);
+    matches!(name, Some("robotou" | "robotou.exe"))
+        && bin.and_then(|b| b.file_name()).is_some_and(|n| n == "bin")
+        && dot
+            .and_then(|d| d.file_name())
+            .is_some_and(|n| n == ".robotou")
 }
 
 /// A connection to a server that must be running already.
@@ -124,4 +178,48 @@ fn connect(place: &Place) -> Result<Client, String> {
             e.to_string()
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_host_install_removes_itself() {
+        assert!(installed_on_host(std::path::Path::new(
+            "/home/a/.robotou/bin/robotou"
+        )));
+        assert!(!installed_on_host(std::path::Path::new(
+            "/usr/local/bin/robotou"
+        )));
+        assert!(!installed_on_host(std::path::Path::new(
+            "/home/a/.cargo/bin/robotou"
+        )));
+    }
+
+    #[test]
+    fn uninstall_stops_the_server_and_removes_its_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let place = Place::at(dir.path().join("run"));
+        let thread = {
+            let place = place.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let thread = std::thread::spawn(move || {
+                crate::daemon::serve(&place, std::time::Duration::from_secs(600), move || {
+                    let _ = tx.send(());
+                })
+            });
+            rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+            thread
+        };
+        let exe = dir.path().join("robotou");
+        assert_eq!(uninstall(&place, &exe), Ok(0));
+        assert!(!place.dir().exists());
+        let start = std::time::Instant::now();
+        while !thread.is_finished() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(20));
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(uninstall(&place, &exe), Ok(0), "again: nothing to do");
+    }
 }

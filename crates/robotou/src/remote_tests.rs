@@ -3030,3 +3030,145 @@ fn host_sessions_are_told_apart_by_workspace_and_old_names() {
     assert!(!old_host_tmux_name("dev", "robotou-devbox"), "another host");
     assert!(!old_host_tmux_name("dev", "work"));
 }
+
+/// A host with neither tmux nor a robotou server, and one with the server robotou installs.
+fn probe_report(extra: &str) -> Result<RunOutput, SshError> {
+    Ok(RunOutput {
+        status: Some(0),
+        stdout: format!(
+            "robotou-probe-begin\nos=Linux\narch=x86_64\nhome=/home/deb\nshell=/bin/bash\n{extra}robotou-probe-end\n"
+        )
+        .into_bytes(),
+        stderr: String::new(),
+    })
+}
+
+fn message(app: &App) -> String {
+    app.status
+        .as_ref()
+        .map(|(m, _)| m.clone())
+        .unwrap_or_default()
+}
+
+fn wait_for_message(app: &mut App, needle: &str) {
+    let start = Instant::now();
+    while !message(app).contains(needle) {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "no {needle:?}; last: {:?}",
+            message(app)
+        );
+        app.tick();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+static INSTALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[test]
+fn a_host_without_a_keeper_is_offered_the_server_which_installs_on_the_second_ask() {
+    let (mut app, fake) = app_with(probe_report(""));
+    app.remote.deploy.install = |job, _, _, _| {
+        assert_eq!(job.destination, "deb@dev");
+        assert_eq!(job.home, "/home/deb");
+        assert_eq!(job.target, "x86_64-unknown-linux-gnu");
+        INSTALLS.fetch_add(1, Ordering::SeqCst);
+        Ok("/home/deb/.robotou/bin/robotou (abc1234)".into())
+    };
+    app.execute("ssh.connect", vec!["deb@dev".into()]).unwrap();
+    settle(&mut app);
+    assert!(
+        message(&app).contains("remote server install puts the server there"),
+        "{}",
+        message(&app)
+    );
+    // Once per host.
+    app.status = None;
+    app.tick();
+    assert_eq!(message(&app), "");
+
+    app.execute("remote.server_install", Vec::new()).unwrap();
+    let first = message(&app);
+    assert!(first.contains("run it again to confirm"), "{first}");
+    assert!(
+        first.contains("/home/deb/.robotou/bin/robotou") && first.contains("SHA-256"),
+        "{first}"
+    );
+    assert_eq!(
+        INSTALLS.load(Ordering::SeqCst),
+        0,
+        "nothing before the second ask"
+    );
+
+    let probes = fake.destinations.lock().unwrap().len();
+    app.execute("remote.server_install", Vec::new()).unwrap();
+    assert!(message(&app).contains("installing"), "{}", message(&app));
+    wait_for_message(&mut app, "installed the robotou server");
+    assert_eq!(INSTALLS.load(Ordering::SeqCst), 1);
+    settle(&mut app);
+    assert!(
+        fake.destinations.lock().unwrap().len() > probes,
+        "the host is probed again"
+    );
+}
+
+#[test]
+fn install_refuses_hosts_with_a_server_or_without_a_build_and_needs_a_connection() {
+    let (mut app, _) = app_with(probe_report(""));
+    app.execute("remote.server_install", Vec::new()).unwrap();
+    assert!(message(&app).contains("ssh connect"), "{}", message(&app));
+
+    let (mut app, _) = app_with(probe_report("server=/usr/local/bin/robotou\n"));
+    app.execute("ssh.connect", vec!["deb@dev".into()]).unwrap();
+    settle(&mut app);
+    app.execute("remote.server_install", Vec::new()).unwrap();
+    assert!(
+        message(&app).contains("has a robotou server already"),
+        "{}",
+        message(&app)
+    );
+    // Not one robotou put there: remove leaves it alone.
+    app.execute("remote.server_remove", Vec::new()).unwrap();
+    assert!(
+        message(&app).contains("robotou did not install"),
+        "{}",
+        message(&app)
+    );
+
+    let (mut app, _) = app_with(Ok(RunOutput {
+        status: Some(0),
+        stdout: b"robotou-probe-begin\nos=Linux\narch=riscv64\nhome=/home/deb\nrobotou-probe-end\n"
+            .to_vec(),
+        stderr: String::new(),
+    }));
+    app.execute("ssh.connect", vec!["deb@dev".into()]).unwrap();
+    settle(&mut app);
+    assert!(
+        !message(&app).contains("remote server install"),
+        "no offer without a build: {}",
+        message(&app)
+    );
+    app.execute("remote.server_install", Vec::new()).unwrap();
+    assert!(
+        message(&app).contains("no robotou build is published for Linux riscv64"),
+        "{}",
+        message(&app)
+    );
+}
+
+#[test]
+fn remove_asks_twice_then_runs_the_hosts_uninstall() {
+    let (mut app, fake) = app_with(probe_report("server=/home/deb/.robotou/bin/robotou\n"));
+    app.execute("ssh.connect", vec!["deb@dev".into()]).unwrap();
+    settle(&mut app);
+    app.execute("remote.server_remove", Vec::new()).unwrap();
+    assert!(
+        message(&app).contains("ending the terminals it keeps"),
+        "{}",
+        message(&app)
+    );
+    let before = fake.destinations.lock().unwrap().len();
+    app.execute("remote.server_remove", Vec::new()).unwrap();
+    wait_for_message(&mut app, "removed the robotou server from deb@dev");
+    assert!(fake.destinations.lock().unwrap().len() > before);
+}

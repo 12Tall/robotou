@@ -167,7 +167,7 @@ hides the terminal panel; showing it again starts a fresh shell.
 alike, so it can outlive robotou. The server is `robotou server`: robotou starts it when it first
 needs it, it keeps the shells (and what runs in them) with their screens, and it exits by itself a
 minute after its last shell ends. `robotou server list`, `kill <name>`, `stop` and `status` work
-from any terminal. Shells that robotou kept in tmux before (`tmux -L robotou`) stay there and are
+from any terminal; `robotou server uninstall` stops it and removes its files. Shells that robotou kept in tmux before (`tmux -L robotou`) stay there and are
 still reattached and listed:
 
 - `detach` (Ctrl+Alt+D) quits and leaves the shells running, here and on a host; what runs in
@@ -419,6 +419,13 @@ While a remote workspace is open:
   in it ends it for good. Without either it is a plain login shell, which ends with the
   connection. `remote close` closes the sub-tab and leaves the session running on the host (end
   it with `exit`, in the Sessions tab, or with `robotou server kill <name>` there);
+- `remote server install` puts robotou's terminal server on a host that has neither (robotou
+  suggests it once when you connect to one): it says what it will upload and where
+  (`~/.robotou/bin/robotou`, no root), and runs only when you give the command again within 30
+  seconds. It takes the newest nightly for the host (Linux x86_64 or macOS arm64), checks its
+  SHA-256 here and on the host and that it runs there, then reconnects so `ssh status` shows it.
+  `remote server remove` (also asked twice) stops that server, ending the terminals it keeps, and
+  deletes what install put there;
 - tmux takes Esc, like any full-screen program; robotou's shortcuts still work, and the hint line
   says so: Alt+F12 leaves the terminal panel, Ctrl+Shift+A opens the actions;
 - the git panel shows the repository on the host: log, changes, diffs, staging, commit and push
