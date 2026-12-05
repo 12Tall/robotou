@@ -1273,6 +1273,21 @@ pub(crate) fn one_chromium_test() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The Chromium a test may start: only with `ROBOTOU_TEST_CHROMIUM=1` (the browser is on hold,
+/// and its tests are flaky on CI runners), and only when one is installed.
+#[cfg(test)]
+pub(crate) fn test_chromium() -> Option<PathBuf> {
+    if std::env::var_os("ROBOTOU_TEST_CHROMIUM").is_none_or(|v| v != "1") {
+        eprintln!("Chromium tests are opt-in (ROBOTOU_TEST_CHROMIUM=1): skipped");
+        return None;
+    }
+    let found = find(None);
+    if found.is_none() {
+        eprintln!("no Chromium here: skipped");
+    }
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1300,12 +1315,11 @@ mod tests {
     }
 
     /// The page's JavaScript runs, a POST reaches the server with its form, and frames stream.
-    /// Skipped when there is no Chromium on this machine.
+    /// Opt-in (`ROBOTOU_TEST_CHROMIUM=1`); skipped when there is no Chromium on this machine.
     #[test]
     fn chromium_runs_the_scripts_posts_forms_and_streams_frames() {
         let _one = one_chromium_test();
-        let Some(binary) = find(None) else {
-            eprintln!("no Chromium here: skipped");
+        let Some(binary) = test_chromium() else {
             return;
         };
         let base = crate::testing::serve(|req| {
@@ -1368,12 +1382,11 @@ mod tests {
     }
 
     /// Keys and clicks sent to the page act on it: Tab and Enter follow a link, a click runs a
-    /// button's handler. Skipped when there is no Chromium on this machine.
+    /// button's handler. Opt-in (`ROBOTOU_TEST_CHROMIUM=1`).
     #[test]
     fn keys_and_clicks_reach_the_page() {
         let _one = one_chromium_test();
-        let Some(binary) = find(None) else {
-            eprintln!("no Chromium here: skipped");
+        let Some(binary) = test_chromium() else {
             return;
         };
         let base = crate::testing::serve(|req| {

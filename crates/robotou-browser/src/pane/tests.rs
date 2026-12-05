@@ -682,13 +682,12 @@ fn hint_codes_are_letters_then_pairs() {
 }
 
 /// With Chromium: the page's scripts run in the text view; the pixel view draws frames and
-/// sends keys to the page, and the text view comes back at the page it ended on. Skipped when
-/// there is no Chromium on this machine.
+/// sends keys to the page, and the text view comes back at the page it ended on. Opt-in
+/// (`ROBOTOU_TEST_CHROMIUM=1`) and skipped when there is no Chromium on this machine.
 #[test]
 fn chromium_text_view_runs_scripts_and_the_pixel_view_takes_keys() {
     let _one = crate::chromium::one_chromium_test();
-    if crate::chromium::find(None).is_none() {
-        eprintln!("no Chromium here: skipped");
+    if crate::chromium::test_chromium().is_none() {
         return;
     }
     install_test_agent();

@@ -49,7 +49,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --all-features
         env:
-          # The browser tests start Chrome on local pages only; Ubuntu 24.04 runners do not
+          # The browser tests (opt-in: ROBOTOU_TEST_CHROMIUM=1) start Chrome on local pages only;
+          # Ubuntu 24.04 runners do not
           # allow its sandbox (unprivileged user namespaces are restricted).
           ROBOTOU_CHROMIUM_NO_SANDBOX: "1"
 
