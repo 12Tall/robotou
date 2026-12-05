@@ -267,6 +267,8 @@ fn one_server_per_place_and_stop_ends_it() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(thread.join().unwrap().is_ok());
+    watchdog.step("the attached client hears the end");
+    while let Ok(Some(_)) = session.next() {}
     watchdog.step("open the pipe of a stopped server");
     match server.place.connect() {
         Err(_) => {}

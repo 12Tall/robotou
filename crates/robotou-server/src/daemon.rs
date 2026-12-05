@@ -295,6 +295,8 @@ pub struct Server {
     token: String,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     clients: AtomicUsize,
+    /// The connections of the clients, to hang up on when the server stops.
+    conns: Mutex<HashMap<u64, Arc<Conn>>>,
     next_id: AtomicU64,
     stop: AtomicBool,
 }
@@ -347,6 +349,7 @@ pub fn serve(place: &Place, idle: Duration, ready: impl FnOnce()) -> Result<(), 
         token,
         sessions: Mutex::new(HashMap::new()),
         clients: AtomicUsize::new(0),
+        conns: Mutex::new(HashMap::new()),
         next_id: AtomicU64::new(1),
         stop: AtomicBool::new(false),
     });
@@ -369,6 +372,16 @@ pub fn serve(place: &Place, idle: Duration, ready: impl FnOnce()) -> Result<(), 
     }
     for session in lock(&server.sessions).drain().map(|(_, s)| s) {
         session.kill();
+    }
+    // Clients still connected hear the end, and their threads let go of the connections: on
+    // Windows a pipe's name lasts while any of its instances is open.
+    for conn in lock(&server.conns).values() {
+        conn.hang_up();
+    }
+    drop(listener);
+    let since = Instant::now();
+    while server.clients.load(Ordering::Relaxed) > 0 && since.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(10));
     }
     #[cfg(unix)]
     let _ = std::fs::remove_file(place.socket_path());
@@ -479,6 +492,30 @@ impl Conn {
     fn reply(&self, reply: &Reply) -> io::Result<()> {
         self.send(&Frame::json(Kind::Reply, reply))
     }
+
+    /// Ends the connection under the threads that read and write it: their calls fail.
+    fn hang_up(&self) {
+        match &self.stream {
+            #[cfg(unix)]
+            Stream::UdSocket(s) => {
+                use std::os::fd::{AsFd as _, AsRawFd as _};
+                // SAFETY: the descriptor is open while `self` holds the stream.
+                unsafe {
+                    libc::shutdown(s.as_fd().as_raw_fd(), libc::SHUT_RDWR);
+                }
+            }
+            #[cfg(windows)]
+            Stream::NamedPipe(s) => {
+                use std::os::windows::io::{AsHandle as _, AsRawHandle as _};
+                // SAFETY: the handle is open while `self` holds the stream.
+                unsafe {
+                    windows_sys::Win32::System::Pipes::DisconnectNamedPipe(
+                        s.as_handle().as_raw_handle(),
+                    );
+                }
+            }
+        }
+    }
 }
 
 fn serve_client(server: &Arc<Server>, stream: Stream) {
@@ -487,11 +524,17 @@ fn serve_client(server: &Arc<Server>, stream: Stream) {
         stream,
         write: Mutex::new(()),
     });
-    if !welcome(server, &conn) {
+    let id = server.next_id.fetch_add(1, Ordering::Relaxed);
+    lock(&server.conns).insert(id, Arc::clone(&conn));
+    serve_conn(server, &conn, id);
+    lock(&server.conns).remove(&id);
+}
+
+fn serve_conn(server: &Arc<Server>, conn: &Arc<Conn>, id: u64) {
+    if !welcome(server, conn) {
         return;
     }
     let _ = conn.stream.set_recv_timeout(None);
-    let id = server.next_id.fetch_add(1, Ordering::Relaxed);
     let mut attached: Option<Arc<Session>> = None;
     while let Ok(Some(frame)) = read_frame(&mut &conn.stream) {
         match frame.kind {
@@ -505,7 +548,7 @@ fn serve_client(server: &Arc<Server>, stream: Stream) {
                     break;
                 };
                 let stop = request.op == Op::Stop;
-                if handle(server, &conn, id, &mut attached, request).is_err() {
+                if handle(server, conn, id, &mut attached, request).is_err() {
                     break;
                 }
                 if stop {
