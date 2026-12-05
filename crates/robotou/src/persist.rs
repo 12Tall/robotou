@@ -35,9 +35,13 @@ pub fn set_language(config_text: &str) -> Option<String> {
 /// unless `fresh`. A session that cannot be read starts fresh with a message.
 pub fn start(session_name: &str, fresh: bool) -> App {
     // First, so that every message from here on is in it.
-    let language_notice = set_language(&user_config_text());
+    let config_text = user_config_text();
+    let language_notice = set_language(&config_text);
     let mut notice: Option<String> = None;
-    let mut keymap = Keymap::defaults();
+    let (mut keymap, preset_notice) = preset_keymap(&config_text);
+    if preset_notice.is_some() {
+        notice = preset_notice;
+    }
     if let Some(path) = user_keymap_path().filter(|p| p.exists()) {
         let merged = fs::read_to_string(&path)
             .map_err(|e| e.to_string())
@@ -154,6 +158,32 @@ pub fn files_icons(text: &str) -> Result<Option<bool>, String> {
         None => Ok(None),
         Some(toml::Value::Boolean(on)) => Ok(Some(*on)),
         Some(_) => Err(t!("[files] icons must be true or false")),
+    }
+}
+
+/// The key table `[keys] preset` of `config.toml` names, and a notice when it names none known
+/// (the JetBrains table is used then).
+pub fn preset_keymap(config_toml: &str) -> (Keymap, Option<String>) {
+    let name = config_toml
+        .parse::<toml::Table>()
+        .ok()
+        .and_then(|table| {
+            table
+                .get("keys")?
+                .get("preset")?
+                .as_str()
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
+    match Keymap::preset(&name) {
+        Some(keymap) => (keymap, None),
+        None => (
+            Keymap::defaults(),
+            Some(t!(
+                "unknown key preset {name}: use jetbrains or vscode",
+                name
+            )),
+        ),
     }
 }
 

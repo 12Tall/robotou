@@ -305,6 +305,109 @@ impl Keymap {
         km
     }
 
+    /// The key table of a preset by its name in `[keys] preset`: `jetbrains` (the default) or
+    /// `vscode`. `None` for another name.
+    pub fn preset(name: &str) -> Option<Keymap> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "" | "jetbrains" | "intellij" => Some(Keymap::defaults()),
+            "vscode" | "vs code" | "code" => Some(Keymap::vscode()),
+            _ => None,
+        }
+    }
+
+    /// VS Code's keys over the built-in table: the JetBrains keys that mean something else
+    /// there are removed. The terminal keeps the shell's Ctrl+B, Ctrl+P and Ctrl+W.
+    pub fn vscode() -> Self {
+        let mut km = Keymap::defaults();
+        let global: &[&str] = &[
+            "ctrl+shift+a",
+            "alt+a",
+            "ctrl+shift+n",
+            "alt+n",
+            "ctrl+alt+shift+n",
+            "alt+shift+n",
+            "alt+1",
+            "alt+9",
+            "alt+6",
+            "alt+5",
+            "alt+0",
+            "ctrl+shift+f12",
+            "f2",
+            "shift+f2",
+            "alt+f12",
+        ];
+        for key in global {
+            km.unbind(key, None);
+        }
+        for key in [
+            "ctrl+e",
+            "ctrl+b",
+            "alt+f7",
+            "shift+f6",
+            "ctrl+alt+l",
+            "ctrl+r",
+            "ctrl+q",
+        ] {
+            km.unbind(key, Some("editor"));
+        }
+        for scope in ["sql", "settings"] {
+            km.unbind("ctrl+r", Some(scope));
+        }
+        let mut add = |key: &str, cmd: &str, when: Option<&str>| {
+            km.unbind(key, when);
+            km.push_parsed(key, cmd, when)
+                .expect("VS Code key table must parse");
+        };
+        for (key, cmd) in [
+            ("ctrl+p", "goto.file"),
+            ("alt+p", "goto.file"),
+            ("ctrl+shift+p", "palette.open"),
+            ("alt+shift+p", "palette.open"),
+            ("f1", "palette.open"),
+            ("ctrl+shift+o", "palette.open @"),
+            ("ctrl+`", "panel.toggle_terminal"),
+            // Alt+F12 stays the terminal's where Ctrl+` is not reported.
+            ("alt+f12", "panel.toggle_terminal"),
+            ("ctrl+b", "panel.toggle_files"),
+            ("ctrl+shift+e", "panel.toggle_files"),
+            ("ctrl+shift+g", "panel.toggle_git"),
+            ("ctrl+shift+m", "problems.open"),
+            ("f8", "problems.next"),
+            ("shift+f8", "problems.prev"),
+        ] {
+            add(key, cmd, None);
+        }
+        for (key, cmd) in [
+            ("f12", "lsp.goto_definition"),
+            ("shift+f12", "lsp.references"),
+            ("f2", "lsp.rename"),
+            ("ctrl+.", "lsp.code_action"),
+            ("shift+alt+f", "lsp.format"),
+            ("ctrl+k", "editor.hover"),
+            ("ctrl+h", "editor.replace"),
+            ("ctrl+w", "editor.close_tab"),
+            ("alt+left", "nav.back"),
+            ("alt+right", "nav.forward"),
+        ] {
+            add(key, cmd, Some("editor"));
+        }
+        for scope in ["sql", "settings"] {
+            add("ctrl+h", "editor.replace", Some(scope));
+        }
+        for key in ["ctrl+b", "ctrl+p", "ctrl+w"] {
+            add(key, "pane.key", Some("terminal"));
+        }
+        km
+    }
+
+    /// Removes the bindings of `key` with exactly the condition `when`.
+    pub fn unbind(&mut self, key: &str, when: Option<&str>) {
+        let chord = Chord::parse(key).expect("built-in key must parse");
+        let when = when.map(|w| When(w.to_string()));
+        self.bindings
+            .retain(|b| !(b.chord == chord && b.when == when));
+    }
+
     /// Adds a binding from its textual parts. `command` may carry arguments after a space.
     pub fn push_parsed(
         &mut self,
@@ -492,6 +595,63 @@ mod tests {
             km.lookup(&key, None).unwrap().command.as_str(),
             "session.save"
         );
+    }
+
+    #[test]
+    fn the_vscode_preset_replaces_the_jetbrains_keys() {
+        assert!(Keymap::preset("emacs").is_none());
+        assert_eq!(Keymap::preset(""), Some(Keymap::defaults()));
+        let km = Keymap::preset("vscode").unwrap();
+        let command = |key: &str, ctx: Option<&str>| {
+            let chord = Chord::parse(key).unwrap();
+            let event = KeyEvent::new(chord.code, chord.mods);
+            km.lookup(&event, ctx).map(|b| {
+                let mut text = b.command.as_str().to_string();
+                for arg in &b.args {
+                    text.push(' ');
+                    text.push_str(arg);
+                }
+                text
+            })
+        };
+        let e = Some("editor");
+        let t = Some("terminal");
+        assert_eq!(command("ctrl+p", e).as_deref(), Some("goto.file"));
+        assert_eq!(
+            command("ctrl+shift+p", None).as_deref(),
+            Some("palette.open")
+        );
+        assert_eq!(command("f1", None).as_deref(), Some("palette.open"));
+        assert_eq!(
+            command("ctrl+shift+o", e).as_deref(),
+            Some("palette.open @")
+        );
+        assert_eq!(command("f12", e).as_deref(), Some("lsp.goto_definition"));
+        assert_eq!(command("shift+f12", e).as_deref(), Some("lsp.references"));
+        assert_eq!(command("f2", e).as_deref(), Some("lsp.rename"));
+        assert_eq!(command("f2", None), None);
+        assert_eq!(command("f8", None).as_deref(), Some("problems.next"));
+        assert_eq!(command("ctrl+.", e).as_deref(), Some("lsp.code_action"));
+        assert_eq!(command("ctrl+b", e).as_deref(), Some("panel.toggle_files"));
+        assert_eq!(
+            command("ctrl+`", t).as_deref(),
+            Some("panel.toggle_terminal")
+        );
+        assert_eq!(command("ctrl+w", e).as_deref(), Some("editor.close_tab"));
+        assert_eq!(command("ctrl+h", e).as_deref(), Some("editor.replace"));
+        assert_eq!(command("alt+left", e).as_deref(), Some("nav.back"));
+        // JetBrains' meanings are gone.
+        assert_eq!(command("alt+f7", e), None);
+        assert_eq!(command("ctrl+shift+a", None), None);
+        assert_eq!(command("alt+1", None), None);
+        assert_eq!(command("ctrl+r", e), None);
+        // The shell keeps its keys.
+        for key in ["ctrl+b", "ctrl+p", "ctrl+w"] {
+            assert_eq!(command(key, t).as_deref(), Some("pane.key"), "{key}");
+        }
+        // Kept by both: find, line, save session, debug.
+        assert_eq!(command("ctrl+f", e).as_deref(), Some("editor.find"));
+        assert_eq!(command("f5", None).as_deref(), Some("debug.continue"));
     }
 
     #[test]
