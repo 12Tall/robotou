@@ -2036,3 +2036,24 @@ fn u_in_the_files_panel_uploads_the_file_typed_on_the_command_line() {
     }
     assert_eq!(std::fs::read_to_string(&uploaded).unwrap(), "a,b\n");
 }
+
+#[test]
+fn settings_are_found_in_the_palette_and_open_the_settings_tab() {
+    let mut app = App::new_default();
+    app.execute("goto.file", Vec::new()).unwrap();
+    type_text(&mut app, "keep running");
+    let rows = palette(&app).rows.clone();
+    let at = rows
+        .iter()
+        .position(|r| r.label == "terminal.keep_running")
+        .unwrap_or_else(|| panic!("{rows:?}"));
+    assert_eq!(rows[at].group, crate::palette::Group::Settings);
+    draw(&mut app);
+    assert!(screen(&mut app).contains("Settings"), "the heading");
+    for _ in 0..at {
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    }
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(matches!(app.mode, Mode::Normal));
+    assert_eq!(active_name(&app), "settings");
+}

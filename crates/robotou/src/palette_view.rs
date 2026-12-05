@@ -105,9 +105,12 @@ pub fn render(frame: &mut Frame, screen: Rect, state: &PaletteState) -> (Rect, V
     let mut targets = Vec::new();
     if items.is_empty() && !state.loading {
         let empty = match state.scope() {
-            Scope::Commands if !state.query().trim().is_empty() => tr("Enter runs what is typed"),
-            Scope::Line => tr("Type a line, or line:column"),
-            _ => tr("Nothing found"),
+            _ if state.notice.is_some() => state.notice.clone().unwrap_or_default(),
+            Scope::Commands if !state.query().trim().is_empty() => {
+                tr("Enter runs what is typed").to_string()
+            }
+            Scope::Line => tr("Type a line, or line:column").to_string(),
+            _ => tr("Nothing found").to_string(),
         };
         lines.push(Line::styled(format!(" {empty}"), dim));
     } else {

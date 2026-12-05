@@ -767,3 +767,50 @@ fn alt_enter_lists_actions_and_runs_the_edit_or_the_command() {
     assert_eq!(command["params"]["command"], "fixer.run");
     assert_eq!(command["params"]["arguments"], json!([1]));
 }
+
+#[test]
+fn at_in_the_palette_lists_the_file_s_symbols_and_enter_goes_there() {
+    let mut opts = FakeOpts::default();
+    opts.canned.insert(
+        "textDocument/documentSymbol".into(),
+        json!([
+            {"name": "main", "kind": 12, "range": range((0, 0), (0, 12)),
+             "selectionRange": range((0, 3), (0, 7))},
+            {"name": "helper", "kind": 12, "range": range((2, 0), (2, 14)),
+             "selectionRange": range((2, 3), (2, 9))},
+        ]),
+    );
+    let mut s = session(
+        "symbols",
+        opts,
+        &[("src/main.rs", "fn main() {}\n\nfn helper() {}\n")],
+    );
+    s.open("src/main.rs");
+    s.wait_for("textDocument/didOpen");
+    // Alt+Shift+N (the fallback of Ctrl+Alt+Shift+N) opens the palette on `@`.
+    s.press(KeyCode::Char('N'), KeyModifiers::ALT | KeyModifiers::SHIFT);
+    s.wait_for("textDocument/documentSymbol");
+    s.wait_until("the symbols", |app| match &app.mode {
+        crate::modes::Mode::Palette(st) => st.rows.len() == 2,
+        _ => false,
+    });
+    let text = s.screen_text();
+    assert!(text.contains("Go to symbol"), "{text}");
+    assert!(text.contains("helper"), "{text}");
+    for c in "help".chars() {
+        s.press(KeyCode::Char(c), KeyModifiers::NONE);
+    }
+    s.press(KeyCode::Enter, KeyModifiers::NONE);
+    s.wait_until("the jump", |app| !app.jumps_back.is_empty());
+    let text = s.screen_text();
+    assert!(text.contains("Ln 3, Col 4"), "{text}");
+}
+
+#[test]
+fn at_without_a_language_server_says_so() {
+    let mut s = session("symbols-none", FakeOpts::default(), &[("notes.txt", "x\n")]);
+    s.open("notes.txt");
+    s.app.execute("palette.open", vec!["@".into()]).unwrap();
+    let text = s.screen_text();
+    assert!(text.contains("no language server for this file"), "{text}");
+}

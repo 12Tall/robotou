@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::app::App;
 use crate::modes::{goto_matches, Mode};
+use robotou_core::{LspCall, LspCallKind, LspPos, PaneKind, SymbolC};
 
 /// The most rows of one kind (files, argument values) offered at once.
 pub const MAX_ROWS: usize = 50;
@@ -48,6 +49,8 @@ pub struct PaletteState {
     pub typed_wins: bool,
     /// The project's files are still being listed.
     pub loading: bool,
+    /// Said instead of rows: why there are none yet (no file open, no language server, …).
+    pub notice: Option<String>,
 }
 
 impl PaletteState {
@@ -76,6 +79,7 @@ impl PaletteState {
         match self.text.first() {
             Some('>') => Scope::Commands,
             Some(':') => Scope::Line,
+            Some('@') => Scope::Symbols,
             Some('?') => Scope::Help,
             _ => Scope::Everything,
         }
@@ -100,6 +104,8 @@ pub enum Scope {
     Commands,
     /// A line of the focused file (`:`).
     Line,
+    /// A symbol of the file in the editor (`@`).
+    Symbols,
     /// The prefixes (`?`).
     Help,
 }
@@ -111,6 +117,7 @@ impl Scope {
             Scope::Everything => "Search everywhere",
             Scope::Commands => "Actions",
             Scope::Line => "Go to line",
+            Scope::Symbols => "Go to symbol",
             Scope::Help => "Help",
         }
     }
@@ -122,6 +129,8 @@ pub enum Group {
     Recent,
     Files,
     Commands,
+    /// Settings in `config.toml`.
+    Settings,
     /// Values for the argument being typed.
     Values,
     /// The `:` and `?` rows.
@@ -135,6 +144,7 @@ impl Group {
             Group::Recent => "Recent",
             Group::Files => "Files",
             Group::Commands => "Actions",
+            Group::Settings => "Settings",
             Group::Values => "Values",
             Group::Other => "",
         }
@@ -159,6 +169,10 @@ pub enum Action {
     File(PathBuf),
     /// Goes to `line[:col]` in the focused editor.
     GotoLine(String),
+    /// Goes to a place in a file (a symbol).
+    Jump(PathBuf, LspPos),
+    /// Opens `config.toml` in the Settings tab at a setting: `(section, key)`.
+    Setting(&'static str, &'static str),
 }
 
 /// One row of the palette.
@@ -218,6 +232,7 @@ impl App {
         st.signature = None;
         st.typed_wins = false;
         st.loading = false;
+        st.notice = None;
         let query = st.query();
         match st.scope() {
             Scope::Help => st.rows = help_rows(),
@@ -234,6 +249,7 @@ impl App {
                 }
             }
             Scope::Commands => self.command_rows(st, &query),
+            Scope::Symbols => self.symbol_rows(st, &query),
             Scope::Everything => self.everything_rows(st, &query),
         }
     }
@@ -347,6 +363,98 @@ impl App {
             for spec in specs.iter().take(MAX_COMMANDS_AMONG_ALL) {
                 st.rows.push(self.command_row(spec, Group::Commands));
             }
+            for &(section, key, what) in SETTINGS {
+                let name = setting_name(section, key);
+                let hay = format!("{name} {}", tr(what)).to_lowercase();
+                if fuzzy_contains(&hay, &q) {
+                    st.rows.push(Row {
+                        group: Group::Settings,
+                        label: name,
+                        detail: tr(what).to_string(),
+                        key: String::new(),
+                        action: Action::Setting(section, key),
+                    });
+                }
+            }
+        }
+    }
+
+    /// The editor file `@` lists the symbols of: the focused editor's, else the last one's.
+    fn symbol_file(&self) -> Option<PathBuf> {
+        let id = match self.panes.get(&self.focused_id()) {
+            Some(pane) if pane.kind() == PaneKind::Editor => Some(self.focused_id()),
+            _ => self.last_editor,
+        }?;
+        self.panes.get(&id)?.location().map(|(path, _)| path)
+    }
+
+    /// Symbols (`@`): those of the file in the editor, from its language server, asked for the
+    /// first time they are needed.
+    fn symbol_rows(&mut self, st: &mut PaletteState, query: &str) {
+        let Some(path) = self.symbol_file() else {
+            st.notice = Some(tr("No file is open").to_string());
+            return;
+        };
+        let asked = self
+            .palette_symbols
+            .as_ref()
+            .is_some_and(|(asked, _)| *asked == path);
+        if !asked {
+            if let Some(why) = self.lsp_unavailable(&path) {
+                st.notice = Some(why);
+                return;
+            }
+            self.palette_symbols = Some((path.clone(), None));
+            self.lsp.call(LspCall {
+                path: path.clone(),
+                version: 0,
+                kind: LspCallKind::Symbols,
+            });
+        }
+        let Some((_, Some(symbols))) = &self.palette_symbols else {
+            st.notice = Some(tr("Asking the language server…").to_string());
+            return;
+        };
+        let names: Vec<String> = symbols.iter().map(|s| s.name.clone()).collect();
+        let order = fuzzy_order(&names, query.trim());
+        st.rows = order
+            .into_iter()
+            .map(|i| {
+                let symbol = &symbols[i];
+                let detail = if symbol.container.is_empty() {
+                    symbol.kind.clone()
+                } else {
+                    format!("{} · {}", symbol.kind, symbol.container)
+                };
+                Row {
+                    group: Group::Other,
+                    label: symbol.name.clone(),
+                    detail,
+                    key: format!(":{}", symbol.pos.line + 1),
+                    action: Action::Jump(path.clone(), symbol.pos),
+                }
+            })
+            .collect();
+        if st.rows.is_empty() && query.trim().is_empty() {
+            st.notice = Some(tr("The language server lists no symbols here").to_string());
+        }
+    }
+
+    /// The symbols of a file arrived from its language server.
+    pub(crate) fn palette_symbols_arrived(&mut self, path: PathBuf, items: Vec<SymbolC>) {
+        let wanted = self
+            .palette_symbols
+            .as_ref()
+            .is_some_and(|(asked, _)| *asked == path);
+        if !wanted {
+            return;
+        }
+        self.palette_symbols = Some((path, Some(items)));
+        if let Mode::Palette(mut st) = std::mem::take(&mut self.mode) {
+            if st.scope() == Scope::Symbols {
+                self.refresh_palette(&mut st);
+            }
+            self.mode = Mode::Palette(st);
         }
     }
 
@@ -562,6 +670,19 @@ impl App {
                 self.mode = Mode::Normal;
                 self.run_command("editor.goto_line", vec![place]);
             }
+            Action::Jump(path, pos) => {
+                self.mode = Mode::Normal;
+                let args = vec![
+                    path.to_string_lossy().into_owned(),
+                    pos.line.to_string(),
+                    pos.col.to_string(),
+                ];
+                self.run_command("lsp.jump", args);
+            }
+            Action::Setting(section, key) => {
+                self.mode = Mode::Normal;
+                self.open_setting(section, key);
+            }
         }
     }
 
@@ -693,6 +814,7 @@ impl App {
         if !matches!(self.mode, Mode::Palette(_)) {
             self.palette_files = None;
             self.palette_remote_dirs = None;
+            self.palette_symbols = None;
             return false;
         }
         // `|`, not `||`: both are polled.
@@ -719,13 +841,86 @@ impl App {
     }
 }
 
+/// The settings the palette finds: `(section, key, what it does)`. Each opens `config.toml` at
+/// its line, or at its section when the key is not set yet.
+pub const SETTINGS: &[(&str, &str, &str)] = &[
+    (
+        "ui",
+        "language",
+        "Language of robotou's text: auto, en, zh-CN, ja",
+    ),
+    (
+        "agent",
+        "provider",
+        "The agent's provider: claude, ollama, …",
+    ),
+    ("agent", "effort", "How hard the agent thinks: low to max"),
+    (
+        "agent",
+        "max_tool_rounds",
+        "Most tool rounds the agent takes for one reply",
+    ),
+    ("agent", "show_pages", "Show web pages the agent reads"),
+    ("browser", "search_url", "Address the web tab searches with"),
+    ("update", "check", "Look for a newer build once a day"),
+    ("update", "auto", "Install a newer build by itself"),
+    ("files", "icons", "Icons before names in the files tree"),
+    (
+        "terminal",
+        "keep_running",
+        "Keep shells running after robotou quits",
+    ),
+    ("vault", "remember", "Remember the 2FA and mail passphrase"),
+    (
+        "lsp",
+        "",
+        "Language servers: their commands, or enabled = false",
+    ),
+    ("remote", "hosts", "Remote hosts: id, destination, root"),
+];
+
+/// How a setting is written: `section.key`, or `[section]` for a whole section.
+fn setting_name(section: &str, key: &str) -> String {
+    if key.is_empty() {
+        format!("[{section}]")
+    } else {
+        format!("{section}.{key}")
+    }
+}
+
+/// Indexes of `names` matching `query` fuzzily, best first; all of them in order for none.
+fn fuzzy_order(names: &[String], query: &str) -> Vec<usize> {
+    if query.is_empty() {
+        return (0..names.len()).collect();
+    }
+    let paths: Vec<PathBuf> = names.iter().map(PathBuf::from).collect();
+    goto_matches(&paths, query)
+}
+
+impl App {
+    /// Opens `config.toml` in the Settings tab and finds the setting in it.
+    fn open_setting(&mut self, section: &str, key: &str) {
+        self.run_command("settings.config", Vec::new());
+        let needle = if key.is_empty() {
+            format!("[{section}")
+        } else {
+            key.to_string()
+        };
+        self.run_command("editor.find", vec![needle]);
+    }
+}
+
 /// The `?` rows: what each prefix looks for.
 fn help_rows() -> Vec<Row> {
     [
-        ("", "Files, recent places and actions"),
+        ("", "Files, recent places, actions and settings"),
         (
             ">",
             "Actions: every command, and command lines such as session save work",
+        ),
+        (
+            "@",
+            "Symbols of the file in the editor, from its language server",
         ),
         (":", "Go to line, as line or line:column"),
     ]

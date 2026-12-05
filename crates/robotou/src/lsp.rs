@@ -70,6 +70,7 @@ impl App {
             LspReply::Triggers { .. } => self.broadcast(&PaneEvent::Lsp(Arc::new(reply))),
             LspReply::WorkspaceEdit { edits } => self.apply_workspace_edit(edits),
             LspReply::Locations { kind, items, .. } => self.on_locations(kind, items),
+            LspReply::Symbols { path, items } => self.palette_symbols_arrived(path, items),
             LspReply::Status { message } | LspReply::Error { message } => self.notify(message),
         }
     }
@@ -167,23 +168,25 @@ impl App {
             call.kind,
             LspCallKind::Completion { .. } | LspCallKind::SignatureHelp { .. }
         );
-        let Some((language, root)) = self.lsp.key_for_path(&call.path) else {
+        match self.lsp_unavailable(&call.path) {
+            None => self.lsp.call(call),
             // Completion and signature help are asked for while typing: no server, no message.
-            if !auto {
-                self.notify(t!("no language server for this file"));
-            }
-            return;
+            Some(_) if auto => {}
+            Some(why) => self.notify(why),
+        }
+    }
+
+    /// Why no language server can answer about `path` now, or `None` when one can.
+    pub(crate) fn lsp_unavailable(&self, path: &Path) -> Option<String> {
+        let Some((language, root)) = self.lsp.key_for_path(path) else {
+            return Some(t!("no language server for this file"));
         };
         let live = self.lsp.status().iter().any(|server| {
             server.language == language
                 && server.root == root
                 && matches!(server.state, ServerState::Running | ServerState::Starting)
         });
-        if live {
-            self.lsp.call(call);
-        } else {
-            self.notify(t!("no {language} language server running", language));
-        }
+        (!live).then(|| t!("no {language} language server running", language))
     }
 
     /// Gives an editor that has just shown a file the diagnostics the servers last published.
