@@ -206,15 +206,18 @@ fn digest_in(text: &str) -> Option<String> {
 }
 
 /// The line that removes the server from a host: the installed robotou stops its server and
-/// deletes itself and its files (`robotou server uninstall`).
-pub fn uninstall_command(windows: bool) -> String {
+/// deletes itself and its files (`robotou server uninstall`). On Windows (`windows`, with the
+/// home folder `home` as SFTP names it) a running program cannot delete its own file, and `del`
+/// says nothing when it cannot either: the line deletes it after the server has ended, trying
+/// for up to about 30 s while the stopped server lets go of it, and fails when it stays.
+pub fn uninstall_command(home: &str, windows: bool) -> String {
     if windows {
-        // A running program cannot delete its own file there: `del` does, once it has ended.
-        let exe = crate::windows::server_path();
+        let exe = reported_path(home, true);
         let bin = exe.trim_end_matches(r"\robotou.exe");
         let dot = bin.trim_end_matches(r"\bin");
+        // The only `%` is the loop's, so `cmd` expands nothing else in the line.
         return format!(
-            r#"if exist "{exe}" (call "{exe}" server uninstall && del "{exe}" && (echo removed {exe}& rmdir "{bin}" 2>nul & rmdir "{dot}" 2>nul & exit /b 0)) else (echo no robotou server in {exe} 1>&2& exit /b 4)"#
+            r#"if exist "{exe}" (call "{exe}" server uninstall && ((for /l %i in (1,1,30) do @(if exist "{exe}" (del /f "{exe}" 2>nul & if exist "{exe}" ping -n 2 127.0.0.1 >nul))) & (if exist "{exe}" (echo cannot remove {exe} 1>&2& exit /b 1) else (echo removed {exe}& rmdir "{bin}" 2>nul & rmdir "{dot}" 2>nul & exit /b 0)))) else (echo no robotou server in {exe} 1>&2& exit /b 4)"#
         );
     }
     let script = format!(
@@ -282,10 +285,22 @@ mod tests {
     /// On Windows the server cannot delete its running file: the line does after it ends.
     #[test]
     fn the_windows_uninstall_line_deletes_the_program_after_it_ends() {
-        assert_eq!(
-            uninstall_command(true),
-            r#"if exist "%USERPROFILE%\.robotou\bin\robotou.exe" (call "%USERPROFILE%\.robotou\bin\robotou.exe" server uninstall && del "%USERPROFILE%\.robotou\bin\robotou.exe" && (echo removed %USERPROFILE%\.robotou\bin\robotou.exe& rmdir "%USERPROFILE%\.robotou\bin" 2>nul & rmdir "%USERPROFILE%\.robotou" 2>nul & exit /b 0)) else (echo no robotou server in %USERPROFILE%\.robotou\bin\robotou.exe 1>&2& exit /b 4)"#
+        let line = uninstall_command("/C:/Users/a", true);
+        let exe = r"C:\Users\a\.robotou\bin\robotou.exe";
+        assert!(
+            line.starts_with(&format!(
+                r#"if exist "{exe}" (call "{exe}" server uninstall && ((for /l %i in (1,1,30) do @(if exist "#
+            )),
+            "{line}"
         );
+        assert!(
+            line.contains(
+                r#"rmdir "C:\Users\a\.robotou\bin" 2>nul & rmdir "C:\Users\a\.robotou" 2>nul"#
+            ),
+            "{line}"
+        );
+        assert_eq!(line.matches('%').count(), 1, "only the loop's: {line}");
+        assert!(uninstall_command("/home/a", false).starts_with("sh -c "));
     }
 
     #[test]

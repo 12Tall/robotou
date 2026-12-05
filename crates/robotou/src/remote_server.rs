@@ -194,7 +194,7 @@ impl App {
             ));
         }
         let transport = Arc::clone(&self.remote.transport);
-        let line = deploy::uninstall_command(caps.is_windows());
+        let line = deploy::uninstall_command(&caps.home, caps.is_windows());
         let (tx, rx) = channel();
         {
             let destination = destination.clone();

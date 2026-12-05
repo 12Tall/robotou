@@ -237,7 +237,7 @@ fn a_windows_host_keeps_terminals_and_serves_files() {
     });
 
     // `remote server remove`.
-    let out = run(&robotou_remote::deploy::uninstall_command(true));
+    let out = run(&robotou_remote::deploy::uninstall_command(&caps.home, true));
     assert_eq!(out.status, Some(0), "uninstall: {}", text(&out));
     assert!(text(&out).contains("robotou.exe"), "{}", text(&out));
     assert_eq!(probe().server, None);
