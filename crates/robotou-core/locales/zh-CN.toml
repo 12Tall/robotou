@@ -1540,6 +1540,7 @@
 "{path} is not a regular file (symlinks are not edited here)" = "{path} 不是普通文件（此处不编辑符号链接）"
 "{path} is not a remote file" = "{path} 不是远程文件"
 "{path} is read-only" = "{path} 是只读的"
+"{path} moved on the host: close its open files and open them again from the new place" = "{path} 已在主机上移动：请关闭其已打开的文件，再从新位置打开"
 "{place} taken off the recent list" = "已将 {place} 从最近列表中移除"
 "{place}: click to open another workspace" = "{place}：点击打开其他工作区"
 "{program} did not finish within {timeout} (it must not ask for input)" = "{program} 未在 {timeout} 内完成（它不能请求输入）"

@@ -18,6 +18,9 @@ pub struct Hover {
     pub text: String,
     /// First visible wrapped line.
     pub scroll: usize,
+    /// Where the pointer rested to ask for it; `None` when asked from the keyboard (Ctrl+Q),
+    /// at the cursor.
+    pub at: Option<crate::buffer::Pos>,
 }
 
 /// Word for a severity in the status line.
@@ -99,6 +102,17 @@ impl EditorPane {
         ctx: &mut Ctx,
         kind: impl FnOnce(LspPos) -> LspCallKind,
     ) -> bool {
+        self.lsp_at(ctx, None, kind)
+    }
+
+    /// Asks the servers about `at` in the active file (the cursor when `None`). False without
+    /// a file.
+    pub(crate) fn lsp_at(
+        &mut self,
+        ctx: &mut Ctx,
+        at: Option<crate::buffer::Pos>,
+        kind: impl FnOnce(LspPos) -> LspCallKind,
+    ) -> bool {
         self.flush_lsp(ctx);
         let Some(buf) = self.buffers.get(self.active) else {
             return false;
@@ -106,16 +120,45 @@ impl EditorPane {
         let Some(path) = buf.path.clone() else {
             return false;
         };
+        let pos = at.map_or_else(
+            || cursor_lsp_pos(buf),
+            |(l, c)| LspPos::new(l as u32, c as u32),
+        );
         ctx.lsp(LspCall {
             path,
             version: buf.lsp_version(),
-            kind: kind(cursor_lsp_pos(buf)),
+            kind: kind(pos),
         });
         true
     }
 
+    /// The pointer rested on `pos`, a word of the active file: its documentation, shown there
+    /// and quietly nothing when there is none.
+    pub(crate) fn request_hover_at(&mut self, pos: crate::buffer::Pos, ctx: &mut Ctx) {
+        if self.hover.as_ref().is_some_and(|h| h.at.is_none()) {
+            // Ctrl+Q's popup stays.
+            return;
+        }
+        self.hover = None;
+        self.pointer_hover = Some(pos);
+        if !self.lsp_at(ctx, Some(pos), |pos| LspCallKind::Hover { pos }) {
+            self.pointer_hover = None;
+        }
+    }
+
+    /// The pointer left: a popup it asked for goes. True when one went.
+    pub(crate) fn leave_pointer_hover(&mut self) -> bool {
+        self.pointer_hover = None;
+        if self.hover.as_ref().is_some_and(|h| h.at.is_some()) {
+            self.hover = None;
+            return true;
+        }
+        false
+    }
+
     /// Ctrl+Q: documentation of the symbol under the cursor.
     pub(crate) fn request_hover(&mut self, ctx: &mut Ctx) {
+        self.pointer_hover = None;
         self.hover = None;
         if !self.lsp_at_cursor(ctx, |pos| LspCallKind::Hover { pos }) {
             ctx.notify(t!("no documentation"));
@@ -149,12 +192,16 @@ impl EditorPane {
                 }
             }
             LspReply::Hover { path, text, .. } => {
+                let at = self.pointer_hover.take();
                 if text.trim().is_empty() {
-                    ctx.notify(t!("no documentation"));
+                    if at.is_none() {
+                        ctx.notify(t!("no documentation"));
+                    }
                 } else if self.active_path() == Some(path.as_path()) {
                     self.hover = Some(Hover {
                         text: text.clone(),
                         scroll: 0,
+                        at,
                     });
                 }
             }

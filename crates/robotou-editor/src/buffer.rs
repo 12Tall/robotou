@@ -290,6 +290,18 @@ impl Buffer {
     /// The next message for the language servers, or `None` when there is nothing new to say.
     /// The first call gives the full text as the opening; later calls give the edits made since
     /// the previous call. Untitled and read-only buffers have nothing to say.
+    /// The file moved to `path`: its language follows the new name, and the next
+    /// [`Buffer::lsp_next`] opens it anew (the version keeps counting up).
+    pub fn set_path(&mut self, path: PathBuf) {
+        self.language = Language::from_path(&path);
+        self.path = Some(path);
+        self.lsp.opened = false;
+        self.lsp.pending.clear();
+        self.lsp.full = false;
+        self.highlight_cache = None;
+        self.diagnostics.clear();
+    }
+
     pub fn lsp_next(&mut self) -> Option<LspNext> {
         if self.path.is_none() || self.read_only {
             return None;

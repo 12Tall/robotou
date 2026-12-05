@@ -300,6 +300,9 @@ impl App {
         };
         let mut ctx = Ctx::new();
         ctx.set_double_click(double);
+        ctx.set_triple_click(
+            ev.kind == MouseEventKind::Down(MouseButton::Left) && self.clicks == 3,
+        );
         let handled = match self.panes.get_mut(&id) {
             Some(pane) => pane.handle_mouse(local, &mut ctx),
             None => Handled::No,
@@ -371,17 +374,18 @@ impl App {
     /// Notes a left press and reports whether it completes a double click. A third press in
     /// a row is a new click, not another double.
     fn register_click(&mut self, column: u16, row: u16, now: Instant) -> bool {
-        let double = matches!(
-            self.last_click,
-            Some((c, r, at))
-                if c == column && r == row && now.saturating_duration_since(at) <= DOUBLE_CLICK
-        );
-        self.last_click = if double {
-            None
-        } else {
-            Some((column, row, now))
+        let count = match self.last_click {
+            Some((c, r, at, n))
+                if c == column && r == row && now.saturating_duration_since(at) <= DOUBLE_CLICK =>
+            {
+                n + 1
+            }
+            _ => 1,
         };
-        double
+        // After a triple click the next press starts again.
+        self.last_click = (count < 3).then_some((column, row, now, count));
+        self.clicks = count;
+        count == 2
     }
 
     /// A click on a hint of the hint line does what its key does. Returns whether there was one.

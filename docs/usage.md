@@ -224,7 +224,9 @@ anything already there:
   file or folder onto a folder (or onto a file, for its folder) marks the folder green, and the
   drop puts the move on the command line: Enter moves, Esc leaves it.
 
-A file open in the editor keeps its old path when it is moved or renamed: close it first.
+A file open in the editor follows when it (or its folder) is moved or renamed, so a save goes to
+the new place. In a remote workspace open files are local copies, which do not follow: the status
+bar says to close and reopen them.
 Resting the pointer on an entry shows its path from the top and its git state.
 
 ### Lists and the mouse
@@ -594,7 +596,11 @@ Use `[lsp.<language>] command = [...]` to override a command, or `enabled = fals
 `lsp` shows server status; `lsp restart` restarts the server for the current file.
 Ctrl+Space completes, Ctrl+Q shows documentation, Ctrl+B jumps to a definition,
 Alt+F7 finds usages, Shift+F6 renames, and `editor format` formats.
-Ctrl+click opens URLs, not definitions. A completion that is a snippet (for example
+With the mouse: a double click selects a word and a triple click its line; Ctrl+click opens a
+URL, or else jumps to the definition of the name under the pointer (as Ctrl+B); resting the
+pointer on a name for a moment shows its documentation there, until the pointer moves or a key
+is pressed (`[ui] tooltips = false` turns that off with the tooltips). Completion also opens as
+you type a name, from its second letter. A completion that is a snippet (for example
 `answer(${1:x})`) inserts its text with the first field selected: type over it, Tab goes to the
 next field and Shift+Tab back, and the last Tab (or Esc, or moving out of the field) ends it.
 Completion and parameter help pop up on the characters each server declares (`.`, `(`, …).

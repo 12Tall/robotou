@@ -972,6 +972,7 @@ impl Pane for TerminalPane {
             PaneEvent::CloseSubTab => self.close_active(),
             PaneEvent::GitStatus(_)
             | PaneEvent::Lsp(_)
+            | PaneEvent::Moved { .. }
             | PaneEvent::Locations { .. }
             | PaneEvent::AgentSendExpanded { .. }
             | PaneEvent::AgentToolResult { .. }

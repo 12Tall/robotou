@@ -329,4 +329,13 @@ useful.
   locally and over SFTP, tested against `sftp-server`. Panes give tooltips for their own cells
   (`Pane::tooltip`); a files row shows its path and git state. Left out: the file size in the
   tooltip (the listing has no sizes), and an editor following a moved file.
+- UX-9.4b, editor: a triple click selects the line (the app counts presses: `Ctx::triple_click`;
+  the third press is no longer a plain click, and panes that ignore it see none); Ctrl+click on
+  a name asks for its definition (a URL still opens); resting the pointer 800 ms on a name asks
+  the language server and shows the answer there (`Pane::pointer_rest`/`pointer_left`; quiet
+  when there is nothing; Ctrl+Q's popup is not closed by the pointer). Completion as you type
+  was already there (from a name's second letter). A file moved in the files panel takes its
+  buffer along (`Request::Moved` → `PaneEvent::Moved`; the server closes the old document and
+  opens the new); a remote workspace's copies do not follow and say so. `files.*` commands now
+  reach the files panel from anywhere (palette, View menu), not only when it has focus.
 

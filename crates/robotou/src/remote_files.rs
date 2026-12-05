@@ -21,7 +21,7 @@ use std::sync::Arc;
 use robotou_core::i18n::tr;
 use robotou_core::t;
 use robotou_core::workspace_fs::RelPath;
-use robotou_core::PaneKind;
+use robotou_core::{PaneEvent, PaneKind};
 use robotou_remote::{Base, RemoteFiles, StoreError, Version};
 use serde::{Deserialize, Serialize};
 
@@ -449,6 +449,32 @@ impl App {
     }
 
     /// The editor saved `path`: when it is a remote copy, send it to the host.
+    /// The files panel moved or renamed `from` to `to`. Locally, editors follow it. On a host
+    /// the editor shows local copies, which keep their old place: say so for an open one.
+    pub(crate) fn moved(&mut self, from: PathBuf, to: PathBuf) {
+        if self.remote.workspace.is_none() {
+            self.broadcast(&PaneEvent::Moved { from, to });
+            return;
+        }
+        let Ok(rel) = robotou_core::workspace_fs::RelPath::from_local(&self.files_root(), &from)
+        else {
+            return;
+        };
+        let under = format!("{}/", rel.as_str());
+        let open = self.copies().is_some_and(|copies| {
+            copies
+                .entries
+                .keys()
+                .any(|key| key == rel.as_str() || key.starts_with(&under))
+        });
+        if open {
+            self.notify(t!(
+                "{path} moved on the host: close its open files and open them again from the new place",
+                path = rel.as_str()
+            ));
+        }
+    }
+
     pub(crate) fn remote_file_saved(&mut self, path: &Path) {
         let Some(copies) = self.copies() else {
             return;
