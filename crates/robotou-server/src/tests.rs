@@ -194,15 +194,69 @@ fn clients_without_the_token_or_of_another_version_are_refused() {
         .contains("version"));
 }
 
+/// Ends the test run, naming the step, when a test is stuck: a hang on one OS shows up as a
+/// failure that says where instead of a job that times out.
+struct Watchdog {
+    step: std::sync::Arc<std::sync::Mutex<&'static str>>,
+    done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Watchdog {
+    fn start(test: &'static str, limit: Duration) -> Watchdog {
+        let step = std::sync::Arc::new(std::sync::Mutex::new("start"));
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let step = std::sync::Arc::clone(&step);
+            let done = std::sync::Arc::clone(&done);
+            std::thread::spawn(move || {
+                let start = Instant::now();
+                while start.elapsed() < limit {
+                    if done.load(std::sync::atomic::Ordering::Relaxed) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                let step = *step.lock().unwrap_or_else(|e| e.into_inner());
+                // Past the test harness's capture of `eprintln!`, which would swallow it.
+                use std::io::Write as _;
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "{test}: stuck at '{step}' after {limit:?}"
+                );
+                std::process::exit(101);
+            });
+        }
+        Watchdog { step, done }
+    }
+
+    fn step(&self, step: &'static str) {
+        *self.step.lock().unwrap_or_else(|e| e.into_inner()) = step;
+    }
+}
+
+impl Drop for Watchdog {
+    fn drop(&mut self) {
+        self.done.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 #[test]
 fn one_server_per_place_and_stop_ends_it() {
+    let watchdog = Watchdog::start(
+        "one_server_per_place_and_stop_ends_it",
+        Duration::from_secs(60),
+    );
     let mut server = TestServer::start();
+    watchdog.step("a second server");
     assert!(matches!(
         serve(&server.place, Duration::from_secs(1), || {}),
         Err(ServeError::AlreadyRunning)
     ));
-    let _session = attach(&server, "s4");
+    watchdog.step("attach");
+    let session = attach(&server, "s4");
+    watchdog.step("stop");
     server.client().stop().unwrap();
+    watchdog.step("wait for the server");
     let thread = server.thread.take().unwrap();
     let start = Instant::now();
     while !thread.is_finished() {
@@ -213,7 +267,25 @@ fn one_server_per_place_and_stop_ends_it() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(thread.join().unwrap().is_ok());
-    assert!(Client::connect(&server.place).is_err(), "nobody answers");
+    watchdog.step("the attached client hears the end");
+    while let Ok(Some(_)) = session.next() {}
+    watchdog.step("open the pipe of a stopped server");
+    match server.place.connect() {
+        Err(_) => {}
+        Ok(_) => {
+            watchdog.step("the pipe of a stopped server opened");
+            panic!("the pipe of a stopped server opened");
+        }
+    }
+    watchdog.step("connect to a stopped server");
+    if Client::connect(&server.place).is_ok() {
+        watchdog.step("a stopped server answered");
+        panic!("a stopped server answered");
+    }
+    watchdog.step("drop the attached client");
+    drop(session);
+    watchdog.step("drop the test server");
+    drop(server);
 }
 
 #[test]
