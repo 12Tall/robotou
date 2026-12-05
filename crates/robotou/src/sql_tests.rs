@@ -7,9 +7,15 @@ use crate::{app::App, modes::Mode};
 #[test]
 fn sql_commands_switch_workspace_and_paste_edits_the_draft() {
     let mut app = App::new_default();
-    assert!(app.panes.values().any(|p| p.kind() == PaneKind::Sql));
+    // No console until a sql command needs one: then one opens as a tab of the code tab.
+    assert!(!app.panes.values().any(|p| p.kind() == PaneKind::Sql));
     app.execute("sql.prompt_connect", vec![]).unwrap();
-    assert_eq!(app.ws.active_tab().name, "sql");
+    assert_eq!(app.ws.active_tab().name, "code");
+    assert_eq!(app.panes[&app.focused_id()].kind(), PaneKind::Sql);
+    assert_eq!(
+        app.ws.active_tab().layout.stack_of(app.focused_id()).len(),
+        2
+    );
     let Mode::Palette(line) = &app.mode else {
         panic!("connect menu must open the palette")
     };
@@ -38,6 +44,15 @@ fn sql_commands_switch_workspace_and_paste_edits_the_draft() {
 #[test]
 fn old_sql_placeholders_upgrade_without_touching_disk() {
     let mut app = App::new_default();
+    // An older session: a SQL tab holding the SQL pane, saved as a placeholder.
+    let id = app.ws.alloc_pane_id();
+    app.ws
+        .tabs
+        .insert(1, robotou_core::workspace::Tab::new("sql", id));
+    app.panes.insert(
+        id,
+        crate::panes::make_pane(&PaneKind::Sql, &serde_json::Value::Null),
+    );
     let mut session = app.capture();
     let record = session
         .panes
@@ -47,6 +62,10 @@ fn old_sql_placeholders_upgrade_without_touching_disk() {
     record.kind = PaneKind::Placeholder("sql".into());
     record.state = json!({"path":"/not/a/real/database.sqlite", "draft":"DROP TABLE important;"});
     app = App::from_session(session, "test", Keymap::defaults());
+    // The SQL tab became a console tab of the code tab, behind the editor.
+    assert!(!app.ws.tabs.iter().any(|t| t.name == "sql"));
+    let code = &app.ws.tabs[0];
+    assert_eq!(code.layout.stack_of(code.focus).len(), 2);
     let sql = app
         .panes
         .values()
@@ -67,18 +86,35 @@ fn old_sql_placeholders_upgrade_without_touching_disk() {
 }
 
 #[test]
-fn recreating_sql_adds_a_pane_instead_of_destroying_an_editor() {
+fn sql_commands_from_another_tab_go_back_to_the_console_used_last() {
     let mut app = App::new_default();
-    app.execute("tab.goto", vec!["sql".into()]).unwrap();
-    let old = app.focused_id();
-    app.panes.insert(
-        old,
-        Box::new(robotou_editor::EditorPane::draft("keep me", "unsaved text")),
-    );
+    let editor = app.focused_id();
     app.execute("sql.focus", vec![]).unwrap();
+    let console = app.focused_id();
+    assert_eq!(app.panes[&console].kind(), PaneKind::Sql);
+    assert_eq!(
+        app.panes[&editor].kind(),
+        PaneKind::Editor,
+        "the editor stays"
+    );
+    app.execute("tab.goto", vec!["web".into()]).unwrap();
+    app.execute("sql.focus", vec![]).unwrap();
+    assert_eq!(app.ws.active_tab().name, "code");
+    assert_eq!(app.focused_id(), console, "no second console");
     assert_eq!(app.ws.active_tab().layout.pane_ids().len(), 2);
-    assert_eq!(app.panes[&old].kind(), PaneKind::Editor);
-    assert_eq!(app.panes[&app.focused_id()].kind(), PaneKind::Sql);
+}
+
+#[test]
+fn closing_a_console_with_a_draft_asks_once() {
+    let mut app = App::new_default();
+    app.execute("sql.focus", vec![]).unwrap();
+    let console = app.focused_id();
+    app.handle_paste("SELECT 1;");
+    let err = app.execute("pane.close", vec![]).unwrap_err();
+    assert!(err.to_string().contains("close it again"), "{err}");
+    assert!(app.panes.contains_key(&console));
+    app.execute("pane.close", vec![]).unwrap();
+    assert!(!app.panes.contains_key(&console));
 }
 
 /// Records the agent answers broadcast to it.
@@ -154,7 +190,7 @@ fn the_agent_queries_the_open_database_read_only_and_mentions_it() {
 
     let mut app = App::new_default();
     let (ok, text) = sql_query(&mut app, json!({"sql": "SELECT 1"}));
-    assert!(!ok && text.contains("no database is open"), "{text}");
+    assert!(!ok && text.contains("no SQL console is open"), "{text}");
 
     app.execute("sql.connect", vec![path.to_string_lossy().into_owned()])
         .unwrap();
@@ -292,7 +328,7 @@ fn sql_text_given_to_the_pane_runs_and_leaves_the_draft_alone() {
 }
 
 #[test]
-fn a_sqlite_file_opened_from_the_files_tree_goes_to_the_sql_tab() {
+fn a_sqlite_file_opened_from_the_files_tree_opens_a_console() {
     let dir = std::env::temp_dir().join(format!("robotou-sql-open-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();

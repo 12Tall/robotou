@@ -381,9 +381,7 @@ fn palette_after_tab_completion_screen() {
 fn alt_page_down_skips_hidden_tabs_when_wrapping() {
     let mut app = App::new_default();
     // Hide the web tab: paging steps over it.
-    app.ws.tabs[2].hidden = true;
-    press(&mut app, KeyCode::PageDown, KeyModifiers::ALT);
-    assert_eq!(active_name(&app), "sql");
+    app.ws.tabs[1].hidden = true;
     press(&mut app, KeyCode::PageDown, KeyModifiers::ALT);
     assert_eq!(active_name(&app), "otp", "web is hidden");
     for _ in 0..2 {
@@ -393,7 +391,7 @@ fn alt_page_down_skips_hidden_tabs_when_wrapping() {
     press(&mut app, KeyCode::PageDown, KeyModifiers::ALT);
     assert_eq!(active_name(&app), "code", "wraps after the last tab");
     press(&mut app, KeyCode::PageDown, KeyModifiers::ALT);
-    assert_eq!(active_name(&app), "sql");
+    assert_eq!(active_name(&app), "otp");
     press(&mut app, KeyCode::PageUp, KeyModifiers::ALT);
     assert_eq!(active_name(&app), "code");
     press(&mut app, KeyCode::PageUp, KeyModifiers::ALT);
@@ -705,7 +703,7 @@ fn session_round_trip_rebuilds_tabs_layouts_and_docks() {
         assert_eq!(a.docks, b.docks);
         assert_eq!(a.hidden, b.hidden);
     }
-    assert_eq!(back.ws.active_tab().name, "sql");
+    assert_eq!(back.ws.active_tab().name, "web");
     assert!(!back.ws.tabs[0].docks.agent);
     assert_eq!(back.docks, app.docks, "dock ids survive the round trip");
     assert_eq!(back.panes.len(), app.panes.len());
@@ -1122,11 +1120,11 @@ fn find_text(buf: &Buffer, needle: &str) -> Option<(u16, u16)> {
 fn clicking_a_tab_label_switches_tab() {
     let mut app = App::new_default();
     draw(&mut app);
-    let sql = rect_of(&app, &Hit::Tab(1));
-    click(&mut app, sql.x + 1, sql.y);
-    assert_eq!(active_name(&app), "sql");
+    let web = rect_of(&app, &Hit::Tab(1));
+    click(&mut app, web.x + 1, web.y);
+    assert_eq!(active_name(&app), "web");
     // Hidden tabs have no label, so they cannot be clicked.
-    assert!(!app.hitmap.entries.iter().any(|(_, h)| *h == Hit::Tab(6)));
+    assert!(!app.hitmap.entries.iter().any(|(_, h)| *h == Hit::Tab(5)));
 }
 
 #[test]
@@ -1627,10 +1625,10 @@ fn arrows_choose_a_row_and_enter_runs_it() {
 #[test]
 fn the_palette_offers_the_tab_s_commands_first() {
     let mut app = App::new_default();
-    app.execute("tab.goto", vec!["sql".into()]).unwrap();
-    assert!(app.palette_items("")[0].id.0.starts_with("sql."));
+    app.execute("tab.goto", vec!["settings".into()]).unwrap();
+    assert!(app.palette_items("")[0].id.0.starts_with("settings."));
     app.execute("tab.goto", vec!["code".into()]).unwrap();
-    assert!(!app.palette_items("")[0].id.0.starts_with("sql."));
+    assert!(!app.palette_items("")[0].id.0.starts_with("settings."));
     // Names are searched too: `sql ro` finds both.
     let ids: Vec<String> = app
         .palette_items("sql ro")
@@ -1837,11 +1835,11 @@ fn the_palette_completes_tab_names_and_project_files() {
     let mut app = App::new_with_root(&fixture.root());
     app.focus = Focus::Center;
     open_actions(&mut app);
-    type_text(&mut app, "tab s");
+    type_text(&mut app, "tab o");
     let (names, _) = suggestions(&app);
-    assert_eq!(names, ["sql", "settings"]);
+    assert_eq!(names, ["otp"]);
     press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
-    assert_eq!(bar_text(&app), ">tab sql");
+    assert_eq!(bar_text(&app), ">tab otp");
 
     // The files arrive from a worker thread; the list fills in when they do.
     press(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);

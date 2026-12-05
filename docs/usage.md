@@ -512,8 +512,8 @@ While a remote workspace is open:
   on the host in the project root under your login shell, with its PATH (`~/.cargo/bin` and the
   like). It is never run in a local shell: without a connection it is refused with the reason;
 - a SQLite database in the workspace opens from the files tree (Enter or a click: `.db`,
-  `.sqlite`, `.sqlite3`, `.db3` go to the SQL tab, not the editor), from the SQL tab's form (`+`
-  in its tree, or `sql new`), or with `sql connect <path>` / `sql create <path>` (relative to
+  `.sqlite`, `.sqlite3`, `.db3` go to a SQL console, not the editor), from the connection form
+  (`+ new connection` in the db panel, or `sql new`), or with `sql connect <path>` / `sql create <path>` (relative to
   the workspace, or under its root on the host): robotou fetches a copy into the cache
   (up to 512 MB) and opens it; after each write (with no transaction left open) the copy is
   sent back with the same conflict check as your saves. Connecting again uses the open copy;
@@ -642,16 +642,19 @@ Chats and attached context are saved in sessions; treat session files as potenti
 
 ## SQL (SQLite)
 
-The SQL workspace holds one database connection and one editable draft. Commands work from any tab
-and switch to SQL. Paths are literal file paths; no SQLite URI parameters or remote databases.
+SQL works in **consoles**: tabs of the code tab's main area, next to the open files, each with its
+database connections and one editable draft. `sql …` commands go to the focused console (or the
+db panel); from anywhere else to the console used last, which gets focus, and when there is none
+a new console opens. A `.db` opened from the files tree gets a console of its own. Closing a
+console whose draft is not empty asks once (close again to discard the draft). Paths are literal
+file paths; no SQLite URI parameters or remote databases. A session saved with the old SQL tab
+opens it as a console tab, with its drafts and connections.
 
 **The db panel** (`db` in the top row, Alt+8 in the JetBrains keys, View → Database panel) shows
 the databases and their tables in the left column, under files and git. With it focused,
 `sql connect <path>` adds a database to it. Enter on a table opens its rows as a console tab in
-the code tab's main area (`shop.db: people`), next to the open files; Enter on a database opens an
-empty console on it, and `+ new connection` opens the form in one. A console is the SQL pane
-without its tree: while it has focus, `sql …` commands go to it rather than to the SQL tab.
-(The SQL tab goes in a later step; until then both work.)
+the code tab's main area (`shop.db: people`); Enter on a database opens an empty console on it,
+and `+ new connection` opens the form in one. Below, "the SQL pane" is a console.
 
 | Action | Command / key |
 | --- | --- |

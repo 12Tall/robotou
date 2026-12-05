@@ -334,6 +334,8 @@ fn restore_parts(file: SessionFile) -> (Workspace, HashMap<PaneId, Box<dyn Pane>
     let (mut ws, records) = file.into_parts();
     // Tabs robotou no longer has (office); their panes go with the unused ones below.
     ws.drop_retired_tabs();
+    // The SQL tab became console tabs of the code tab, drafts and connections kept.
+    ws.fold_tab_into("sql", "code");
     let mut panes: HashMap<PaneId, Box<dyn Pane>> = HashMap::new();
     for record in &records {
         panes.insert(record.id, make_pane(&record.kind, &record.state));
