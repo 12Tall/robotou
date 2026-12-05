@@ -142,6 +142,12 @@ pane's action is always typed in full; typed bare, it is reported as unknown wit
 that have it (`run` from the editor: did you mean `term run` or `sql run`?). Sub-tabs of the
 focused pane are `subtab new`, `subtab close`, `subtab next` and `subtab prev`.
 
+A pane of the main area can hold other panes as tabs, one shown at a time: its header then lists
+them (`untitled │ untitled`), a click shows one, a middle click closes it. `stack new` opens an
+empty editor as a new tab of the focused pane; `stack next` and `stack prev` go through them, and
+Alt+←/→ go on to the next or previous one past the last or first file of the pane shown. The tabs
+are kept in the session. (SQL consoles and mail open here once they move to the side panels.)
+
 Some terminals cannot tell Ctrl+Shift+letter from Ctrl+letter; Alt+N and Alt+A open the palette
 there.
 

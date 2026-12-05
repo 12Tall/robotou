@@ -779,6 +779,62 @@ impl App {
         self.process_requests(ctx.take_requests());
     }
 
+    /// Alt+←/→: the focused pane's next or previous sub-tab; past its last or first one, the
+    /// next or previous pane of its stack in the main area.
+    fn step_subtab(&mut self, step: i32) {
+        let in_stack = self.focus == Focus::Center && {
+            let tab = self.ws.active_tab();
+            tab.layout.stack_of(tab.focus).len() > 1
+        };
+        if in_stack {
+            let (count, active) = self
+                .panes
+                .get(&self.focused_id())
+                .map_or((0, 0), |p| (p.sub_tab_count(), p.active_sub_tab()));
+            let at_end = if step > 0 {
+                active + 1 >= count
+            } else {
+                active == 0
+            };
+            if count <= 1 || at_end {
+                self.step_stack(step);
+                return;
+            }
+        }
+        self.send_subtab(PaneEvent::SubTab(step));
+    }
+
+    /// Shows and focuses the next (`step` 1) or previous (-1) pane of the focused stack, round.
+    fn step_stack(&mut self, step: i32) {
+        if self.focus != Focus::Center {
+            return;
+        }
+        let tab = self.ws.active_tab();
+        let stack = tab.layout.stack_of(tab.focus);
+        if stack.len() < 2 {
+            return;
+        }
+        let at = stack.iter().position(|p| *p == tab.focus).unwrap_or(0) as i32;
+        let next = stack[(at + step).rem_euclid(stack.len() as i32) as usize];
+        self.focus_pane(next);
+    }
+
+    /// Opens `pane` as a new tab of the focused stack of the main area (making one if that
+    /// pane stands alone), shows and focuses it. Returns its id.
+    pub(crate) fn open_in_stack(&mut self, pane: Box<dyn Pane>) -> PaneId {
+        let id = self.ws.alloc_pane_id();
+        self.panes.insert(id, pane);
+        let tab = self.ws.active_tab_mut();
+        let target = tab.focus;
+        if !tab.layout.stack_onto(target, id) {
+            // The focus is always in the tree; should it not be, the pane goes beside it.
+            let first = tab.layout.pane_ids()[0];
+            tab.layout.stack_onto(first, id);
+        }
+        self.focus_pane(id);
+        id
+    }
+
     fn send_subtab(&mut self, event: PaneEvent) {
         let id = self.focused_id();
         let mut ctx = Ctx::new();
@@ -1228,6 +1284,8 @@ impl App {
                     | "ssh.status"
                     | "subtab.prev"
                     | "subtab.next"
+                    | "stack.prev"
+                    | "stack.next"
                     | "subtab.new"
                     | "subtab.close"
             );
@@ -1278,8 +1336,16 @@ impl App {
             }
             "panel.toggle_agent" => self.toggle_dock(DockKind::Agent),
             "panel.hide_all" => self.hide_all_docks(),
-            "subtab.prev" => self.send_subtab(PaneEvent::SubTab(-1)),
-            "subtab.next" => self.send_subtab(PaneEvent::SubTab(1)),
+            "subtab.prev" => self.step_subtab(-1),
+            "subtab.next" => self.step_subtab(1),
+            "stack.prev" => self.step_stack(-1),
+            "stack.next" => self.step_stack(1),
+            "stack.new" => {
+                if self.focus != Focus::Center {
+                    bail!(t!("focus a pane of the main area first"));
+                }
+                self.open_in_stack(make_pane(&PaneKind::Editor, &Value::Null));
+            }
             "subtab.new" => self.send_subtab(PaneEvent::NewSubTab),
             "subtab.close" => self.send_subtab(PaneEvent::CloseSubTab),
             "pane.send_esc" => {
@@ -1538,7 +1604,9 @@ impl App {
             }
             None => {
                 self.focus = Focus::Center;
-                self.ws.active_tab_mut().focus = id;
+                let tab = self.ws.active_tab_mut();
+                tab.focus = id;
+                tab.layout.show(id);
             }
         }
         self.note_editor_focus();
@@ -1591,9 +1659,17 @@ impl App {
                     bail!(t!("cannot close the last pane"));
                 }
                 let index = ids.iter().position(|p| *p == id).unwrap_or(0);
+                let stack = tab.layout.stack_of(id);
                 tab.layout.remove(id);
                 let remaining = tab.layout.pane_ids();
                 tab.focus = remaining[index.saturating_sub(1).min(remaining.len() - 1)];
+                // Closing a tab of a stack focuses the tab shown in its place.
+                if stack.len() > 1 {
+                    let shown = tab.layout.rects(Rect::new(0, 0, 200, 100));
+                    if let Some((next, _)) = shown.into_iter().find(|(p, _)| stack.contains(p)) {
+                        tab.focus = next;
+                    }
+                }
                 self.panes.remove(&id);
             }
         }
@@ -1794,6 +1870,9 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("browser.home", "Browser: home page"),
         CommandSpec::new("browser.copy_url", "Browser: copy URL"),
         CommandSpec::new("browser.focus_address", "Browser: focus address bar"),
+        CommandSpec::new("stack.new", "New editor as a tab of the focused pane").slash("stack new"),
+        CommandSpec::new("stack.next", "Next tab of the pane stack").slash("stack next"),
+        CommandSpec::new("stack.prev", "Previous tab of the pane stack").slash("stack prev"),
         CommandSpec::new("subtab.prev", "Previous sub-tab").slash("subtab prev"),
         CommandSpec::new("subtab.next", "Next sub-tab").slash("subtab next"),
         CommandSpec::new("subtab.new", "New sub-tab").slash("subtab new"),

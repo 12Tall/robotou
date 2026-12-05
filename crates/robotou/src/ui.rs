@@ -7,7 +7,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph, Widget};
 use ratatui::Frame;
 use robotou_core::hitmap::contains;
-use robotou_core::{Hit, HitMap, Pane};
+use robotou_core::{Hit, HitMap, Pane, PaneId};
 
 use crate::app::{App, DockKind};
 use crate::hintbar::{self, HintAction};
@@ -49,14 +49,40 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
     app.screen = area;
     let r = regions(area, app.hint_row());
+    // The focused pane of the main area is the one its stack shows.
+    {
+        let tab = app.ws.active_tab_mut();
+        let focus = tab.focus;
+        tab.layout.show(focus);
+    }
     let rects = app.pane_rects(area);
     let focused = app.focused_id();
 
     let mut hits = HitMap::new();
     for &(id, rect) in &rects {
         hits.push(rect, Hit::Pane(id));
+        // A stack's panes as tabs in the header.
+        let stack = app.ws.active_tab().layout.stack_of(id);
+        let tabs: Vec<(PaneId, String)> = if stack.len() > 1 {
+            stack
+                .iter()
+                .filter_map(|p| app.panes.get(p).map(|pane| (*p, pane.title())))
+                .collect()
+        } else {
+            Vec::new()
+        };
         if let Some(pane) = app.panes.get_mut(&id) {
-            draw_pane(frame, rect, r.body, pane.as_mut(), None, id == focused);
+            let tab_hits = draw_pane(
+                frame,
+                rect,
+                r.body,
+                pane.as_mut(),
+                (id, &tabs),
+                id == focused,
+            );
+            for (rect, tab) in tab_hits {
+                hits.push(rect, Hit::StackTab(tab));
+            }
         }
     }
 
@@ -132,20 +158,20 @@ pub fn chrome(rect: Rect, body: Rect) -> Chrome {
     }
 }
 
+/// Draws a pane with its header: its title, or for a pane of a stack (`stack`: the pane shown
+/// and every pane's title, in tab order) one tab per pane. Returns where each tab is.
 fn draw_pane(
     frame: &mut Frame,
     rect: Rect,
     body: Rect,
     pane: &mut dyn Pane,
-    number: Option<usize>,
+    stack: (PaneId, &[(PaneId, String)]),
     focused: bool,
-) {
+) -> Vec<(Rect, PaneId)> {
     let parts = chrome(rect, body);
     let title = pane.title();
-    let label = match number {
-        Some(n) => format!(" {n} {title} "),
-        None => format!(" {title} "),
-    };
+    let label = format!(" {title} ");
+    let mut tab_hits = Vec::new();
     let line_style = if focused {
         Style::default().fg(Color::Cyan)
     } else {
@@ -161,8 +187,31 @@ fn draw_pane(
     };
     let buf = frame.buffer_mut();
     if parts.header.height > 0 {
-        let used = unicode_width::UnicodeWidthStr::width(label.as_str()) as u16;
-        let mut spans = vec![Span::styled(label, title_style)];
+        let (shown, tabs) = stack;
+        let mut spans = Vec::new();
+        let mut used: u16 = 0;
+        if tabs.is_empty() {
+            used = unicode_width::UnicodeWidthStr::width(label.as_str()) as u16;
+            spans.push(Span::styled(label, title_style));
+        } else {
+            let other = Style::default().fg(Color::Gray);
+            for (i, (id, title)) in tabs.iter().enumerate() {
+                if i > 0 {
+                    spans.push(Span::styled("│", line_style));
+                    used += 1;
+                }
+                let text = format!(" {title} ");
+                let width = unicode_width::UnicodeWidthStr::width(text.as_str()) as u16;
+                if used + width > parts.header.width {
+                    break;
+                }
+                let x = parts.header.x + used;
+                tab_hits.push((Rect::new(x, parts.header.y, width, 1), *id));
+                let style = if *id == shown { title_style } else { other };
+                spans.push(Span::styled(text, style));
+                used += width;
+            }
+        }
         let mut rule = parts.header.width.saturating_sub(used) as usize;
         let corner = parts.border.map(|_| {
             rule = rule.saturating_sub(1);
@@ -187,6 +236,7 @@ fn draw_pane(
         }
     }
     pane.render(parts.inner, buf, focused);
+    tab_hits
 }
 
 /// Adds one label followed by a space at column `x` of row `y`. Returns the column after it.

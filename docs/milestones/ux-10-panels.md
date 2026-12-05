@@ -66,3 +66,12 @@ lists the editor's files and the stack's other panes alike (`main.rs × │ app.
 
 Each with tests at the app level (keys, clicks, sessions) and screen snapshots at 100 and 200
 columns.
+
+## Done
+
+- UX-10.1: a layout leaf holds a stack of panes, saved as `stack` (older sessions load as
+  before). Changed from §2: the pane header is the stack's tab row (one tab per pane), and the
+  editor keeps its file strip under it, rather than files and panes mixing in one row; that
+  needs no change to how the editor draws its files. Alt+←/→ go on to the next pane past the
+  shown pane's last file; `stack new`, `stack next`, `stack prev`; a middle click closes a tab.
+  Closing a tab does not ask yet: a dirty console will (UX-10.2).

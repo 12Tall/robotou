@@ -42,6 +42,8 @@ pub enum Hit {
     MainMenu,
     /// A menu word of the top row (File, Edit, …), by its index.
     Menu(usize),
+    /// A tab of a stack of panes in the main area: the pane it shows.
+    StackTab(PaneId),
 }
 
 /// Rectangles in the order they were drawn. Later entries are on top of earlier ones.

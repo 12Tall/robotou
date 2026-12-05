@@ -117,7 +117,7 @@ impl App {
         let hit = self.hitmap.hit(ev.column, ev.row).cloned();
         let leaving = match &hit {
             Some(Hit::Tab(index)) => *index != self.ws.active,
-            Some(Hit::Pane(id)) => *id != self.focused_id(),
+            Some(Hit::Pane(id)) | Some(Hit::StackTab(id)) => *id != self.focused_id(),
             Some(Hit::DockToggle(_)) => true,
             _ => false,
         };
@@ -147,6 +147,7 @@ impl App {
                 }
             }
             Some(Hit::Pane(id)) => self.click_pane(id, ev, double),
+            Some(Hit::StackTab(id)) => self.focus_pane(id),
             None => {}
         }
     }
@@ -175,8 +176,17 @@ impl App {
     /// A middle press goes to the pane under it, which may close a sub-tab with it. It does not
     /// start a drag.
     fn mouse_middle(&mut self, ev: MouseEvent) {
-        let Some(Hit::Pane(id)) = self.hitmap.hit(ev.column, ev.row).cloned() else {
-            return;
+        let id = match self.hitmap.hit(ev.column, ev.row).cloned() {
+            Some(Hit::Pane(id)) => id,
+            // A stack's tab closes, as the close key closes the focused pane.
+            Some(Hit::StackTab(id)) => {
+                if id == self.focused_id() || self.allow_leave_focused() {
+                    self.focus_pane(id);
+                    self.run_command("pane.close", Vec::new());
+                }
+                return;
+            }
+            _ => return,
         };
         if id != self.focused_id() && !self.allow_leave_focused() {
             return;
