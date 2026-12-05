@@ -49,6 +49,7 @@ use robotou_core::t;
 
 const USAGE: &str = "usage: robotou [<folder>] [--session <name>] [--fresh] [--version]
        robotou update [--check] [--force]
+       robotou server run|attach|list|kill|stop|status
 
   <folder>          open this folder, with its own session (default: the last workspace)
   --session <name>  session to load and save
@@ -56,7 +57,9 @@ const USAGE: &str = "usage: robotou [<folder>] [--session <name>] [--fresh] [--v
   --version         print the version and exit
   update            install the newest build (the nightly release) over this one
     --check         only say whether there is a newer one
-    --force         install it even over a local build, or the same build";
+    --force         install it even over a local build, or the same build
+  server            the server that keeps terminals running (started when needed);
+                    `robotou server` alone lists its commands";
 
 /// Text shown by `robotou --version`: with the commit when a release built it,
 /// `robotou 0.1.0 (7248187)`.
@@ -146,6 +149,14 @@ fn main() -> Result<()> {
     robotou_browser::chromium::use_watchdog();
     // Messages of the command line are in robotou's language too.
     persist::set_language(&persist::user_config_text());
+    // `robotou server …`: the server that keeps terminals running (see `robotou_server`).
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "server") {
+        std::process::exit(robotou_server::cli::main(&args[1..]));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        robotou_term::kept::use_server(exe);
+    }
     let opts = match parse_args(std::env::args().skip(1)) {
         Ok(Parsed::Run(opts)) => opts,
         Ok(Parsed::Print(text)) => {

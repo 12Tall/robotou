@@ -25,17 +25,7 @@ pub fn clamp_size((rows, cols): Size) -> Size {
     (rows.max(1), cols.max(1))
 }
 
-/// The shell to start: `$SHELL` or `/bin/sh` on Unix, `%COMSPEC%` or PowerShell on Windows.
-pub fn default_shell() -> String {
-    if cfg!(windows) {
-        std::env::var("COMSPEC").unwrap_or_else(|_| "powershell.exe".into())
-    } else {
-        std::env::var("SHELL")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "/bin/sh".into())
-    }
-}
+pub use robotou_server::default_shell;
 
 /// A short name for a shell program, such as `bash` for `/usr/bin/bash`.
 pub fn shell_name(program: &str) -> String {
@@ -71,7 +61,8 @@ fn pty_size((rows, cols): Size) -> PtySize {
 /// The live part of a session: the PTY master, its writer and the child process.
 struct Pty {
     master: Box<dyn MasterPty + Send>,
-    writer: Box<dyn Write + Send>,
+    /// Shared with the reader, which answers the terminal queries the program sends.
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
     child: Box<dyn Child + Send + Sync>,
 }
 
@@ -140,11 +131,13 @@ impl TermSession {
             .take_writer()
             .with_context(|| t!("cannot write to the terminal"))?;
 
+        let writer = Arc::new(Mutex::new(writer));
         let parser = Arc::new(Mutex::new(new_parser(size)));
         let dirty = Arc::new(AtomicBool::new(true));
         let exited = Arc::new(AtomicBool::new(false));
         spawn_reader(
             reader,
+            Arc::clone(&writer),
             Arc::clone(&parser),
             Arc::clone(&dirty),
             Arc::clone(&exited),
@@ -270,8 +263,9 @@ impl TermSession {
                 if self.exited.load(Ordering::Relaxed) {
                     return;
                 }
-                let result = pty.writer.write_all(bytes);
-                let result = result.and_then(|()| pty.writer.flush());
+                let mut writer = pty.writer.lock().unwrap_or_else(PoisonError::into_inner);
+                let result = writer.write_all(bytes);
+                let result = result.and_then(|()| writer.flush());
                 if let Err(err) = result {
                     tracing::debug!("terminal write failed: {err}");
                 }
@@ -352,6 +346,7 @@ fn process_cwd(_pid: u32) -> Option<PathBuf> {
 /// Copies PTY output into the parser until the output ends, then marks the session exited.
 fn spawn_reader(
     mut reader: Box<dyn Read + Send>,
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
     parser: Arc<Mutex<vt100::Parser>>,
     dirty: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
@@ -362,7 +357,13 @@ fn spawn_reader(
             match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    lock(&parser).process(&buf[..n]);
+                    // This pane is the program's terminal: it answers the cursor position
+                    // query (the Windows console host sends one at start and waits for it).
+                    let (_, answers) = robotou_server::take_queries(&mut lock(&parser), &buf[..n]);
+                    if !answers.is_empty() {
+                        let mut writer = writer.lock().unwrap_or_else(PoisonError::into_inner);
+                        let _ = writer.write_all(&answers).and_then(|()| writer.flush());
+                    }
                     dirty.store(true, Ordering::Relaxed);
                 }
                 Err(err) if err.kind() == ErrorKind::Interrupted => continue,

@@ -52,7 +52,7 @@ struct SavedState {
 struct SavedSession {
     name: String,
     cwd: String,
-    /// The tmux session it is kept in (see [`kept`]), to reattach to.
+    /// The session it is kept in (see [`kept`]), to reattach to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     kept: Option<String>,
 }
@@ -65,8 +65,8 @@ struct SessionSpec {
     kept: Option<String>,
 }
 
-/// The directory a session's shell is in: asked of tmux for a kept one (the process robotou
-/// started is the tmux client, which stays where it began).
+/// The directory a session's shell is in: asked of its keeper for a kept one (the process
+/// robotou started is the attaching client, which stays where it began).
 fn session_cwd(session: &TermSession) -> PathBuf {
     session
         .kept
@@ -110,7 +110,8 @@ pub struct TerminalPane {
     asked_remote: bool,
     /// Every session was closed: the app is to hide the panel at the next tick.
     hide: bool,
-    /// New shells run in tmux, kept running by `detach` (see [`kept`]); the app turns it on.
+    /// New shells are kept (by the server or tmux), running on after `detach` (see [`kept`]);
+    /// the app turns it on.
     keep: bool,
 }
 
@@ -224,7 +225,7 @@ impl TerminalPane {
     }
 
     /// Appends a session and makes it the active one. With [`TerminalPane::keep`] its shell
-    /// runs in tmux: the session `kept` (reattached when it still runs), or a new one.
+    /// is kept: the session `kept` (reattached when it still runs), or a new one.
     fn add_session(
         &mut self,
         name: String,
@@ -250,16 +251,11 @@ impl TerminalPane {
         Ok(())
     }
 
-    /// A sub-tab `name` showing the kept tmux session `tmux_name` (made in `cwd` if not there).
+    /// A sub-tab `name` showing the kept session `tmux_name` (made in `cwd` if not there).
     fn spawn_kept(&self, name: &str, cwd: &Path, tmux_name: String) -> Result<TermSession, String> {
-        let args = kept::attach_args(&tmux_name, cwd, &default_shell());
-        let mut session =
-            TermSession::spawn_argv(name, cwd, self.size, "tmux", &args).map_err(|err| {
-                t!(
-                    "cannot start a shell in tmux: {err}",
-                    err = format!("{err:#}")
-                )
-            })?;
+        let (program, args) = kept::attach_command(&tmux_name, cwd, &default_shell());
+        let mut session = TermSession::spawn_argv(name, cwd, self.size, &program, &args)
+            .map_err(|err| t!("cannot start a kept shell: {err}", err = format!("{err:#}")))?;
         session.kept = Some(tmux_name);
         Ok(session)
     }
@@ -1134,7 +1130,7 @@ impl Pane for TerminalPane {
                 ),
                 _ => Err(t!("usage: {id} <name> <program> [args…]", id)),
             },
-            // The app found tmux and `[terminal] keep_running` on: new shells are kept.
+            // The app can keep shells and `[terminal] keep_running` is on: new shells are kept.
             "term.keep_running" => {
                 self.keep = args.first().is_some_and(|a| a == "on");
                 Ok(())

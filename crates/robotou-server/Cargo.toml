@@ -1,0 +1,25 @@
+[package]
+name = "robotou-server"
+version.workspace = true
+edition.workspace = true
+description = "robotou server: keeps terminal sessions running across robotou restarts and dropped connections"
+publish = false
+
+[dependencies]
+robotou-core = { path = "../robotou-core" }
+interprocess = "2.4"
+portable-pty.workspace = true
+vt100.workspace = true
+ratatui.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+getrandom = "0.2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_Pipes"] }
+
+[dev-dependencies]
+tempfile.workspace = true
