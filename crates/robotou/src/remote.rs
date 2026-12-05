@@ -53,8 +53,10 @@ pub struct RemoteWorkspace {
     pub key: String,
     /// The terminal sub-tabs opened on the host, the first by `remote terminal`.
     pub terminals: Vec<String>,
-    /// The root on the host.
+    /// The root on the host (SFTP form: `/C:/proj` on Windows).
     pub root: String,
+    /// A Windows host: terminals and files only (see `robotou_remote::windows`).
+    pub windows: bool,
     files: Arc<dyn RemoteFiles>,
     /// The local files and git panes, put aside while the remote ones are shown.
     local_panes: Vec<(robotou_core::PaneId, Box<dyn Pane>)>,
@@ -308,6 +310,18 @@ pub(crate) fn host_attach_line(
     root: &str,
 ) -> Option<String> {
     use robotou_remote::quote::{sh_command, sh_quote};
+    if caps.is_windows() {
+        // No tmux there: the server or nothing.
+        use robotou_remote::windows::{cmd_call, cmd_quote, native_path};
+        let dir = native_path(root);
+        return caps.server.as_ref().map(|server| {
+            format!(
+                "cd /d {} && {}",
+                cmd_quote(&dir),
+                cmd_call(server, &["server", "attach", name, "--cwd", &dir])
+            )
+        });
+    }
     let tmux = sh_command(&["tmux", "new-session", "-A", "-s", name, "-c", root]);
     match (&caps.server, &caps.tmux) {
         (Some(server), tmux_version) => {
@@ -331,6 +345,21 @@ pub(crate) fn host_attach_line(
 /// them; nothing when it keeps none.
 pub(crate) fn host_end_line(caps: &robotou_remote::Capabilities, names: &[String]) -> String {
     use robotou_remote::quote::sh_quote;
+    if caps.is_windows() {
+        let Some(server) = &caps.server else {
+            return String::new();
+        };
+        return names
+            .iter()
+            .map(|name| {
+                format!(
+                    "{} 2>nul",
+                    robotou_remote::windows::cmd_call(server, &["server", "kill", name])
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" & ");
+    }
     let mut line = String::new();
     for name in names {
         if caps.tmux.is_some() {
@@ -349,6 +378,15 @@ pub(crate) fn host_end_line(caps: &robotou_remote::Capabilities, names: &[String
 /// [`robotou_core::tmux::LIST_FORMAT`]: tmux's and the robotou server's.
 pub(crate) fn host_list_line(caps: &robotou_remote::Capabilities) -> String {
     use robotou_remote::quote::sh_quote;
+    if caps.is_windows() {
+        return match &caps.server {
+            Some(server) => format!(
+                "{} 2>nul",
+                robotou_remote::windows::cmd_call(server, &["server", "list"])
+            ),
+            None => "rem nothing kept".into(),
+        };
+    }
     let mut line = format!(
         "tmux list-sessions -F {} 2>/dev/null; ",
         sh_quote(robotou_core::tmux::LIST_FORMAT)
@@ -377,6 +415,13 @@ fn terminal_command(
     let session = host_tmux_name(&ws.key, &ws.root, extra);
     let (command, remote_command) = match host_attach_line(caps, &session, &ws.root) {
         Some(line) => ("term.open_relaunch", line),
+        None if caps.is_windows() => (
+            "term.open_command",
+            format!(
+                "cd /d {} && cmd",
+                robotou_remote::windows::cmd_quote(&robotou_remote::windows::native_path(&ws.root))
+            ),
+        ),
         None => (
             "term.open_command",
             format!("cd {} && exec \"${{SHELL:-sh}}\" -l", sh_quote(&ws.root)),
@@ -424,6 +469,29 @@ pub(crate) fn host_command(
     let mut full = vec![ssh.options.program.to_string_lossy().into_owned()];
     full.extend(ssh.args(destination, &command));
     full
+}
+
+/// Language servers for a Windows host's workspace: none yet; each start fails with the reason.
+fn no_lsp_spawner() -> robotou_lsp::Spawner {
+    Box::new(|_, _, _, _| {
+        Err(std::io::Error::other(t!(
+            "language servers do not run on Windows hosts yet"
+        )))
+    })
+}
+
+/// A folder typed for a Windows host, in the form [`host_folder`] takes: `C:\proj` is
+/// `/C:/proj`, `~\proj` is `~/proj`.
+pub(crate) fn windows_typed(typed: &str) -> String {
+    let typed = typed.trim().trim_matches('"').replace('\\', "/");
+    let drive = typed.len() >= 2
+        && typed.as_bytes()[1] == b':'
+        && typed.as_bytes()[0].is_ascii_alphabetic();
+    if drive {
+        robotou_remote::windows::sftp_path(&typed)
+    } else {
+        typed
+    }
 }
 
 /// A cache directory name for `key`: letters, digits, `-`, `_` and `.` kept, others `_`.
@@ -607,13 +675,25 @@ impl App {
             return;
         };
         let destination = conn.destination().to_string();
-        let root = host_folder(pending.root.as_deref().unwrap_or(""), &caps.home);
-        if let Err(err) = self.open_workspace(&destination, &pending.key, &root) {
+        let typed = pending.root.as_deref().unwrap_or("");
+        let windows = caps.is_windows();
+        let root = if windows {
+            host_folder(&windows_typed(typed), &caps.home)
+        } else {
+            host_folder(typed, &caps.home)
+        };
+        if let Err(err) = self.open_workspace(&destination, &pending.key, &root, windows) {
             self.notify(t!("remote workspace not opened: {err}", err));
         }
     }
 
-    fn open_workspace(&mut self, destination: &str, key: &str, root: &str) -> Result<(), String> {
+    fn open_workspace(
+        &mut self,
+        destination: &str,
+        key: &str,
+        root: &str,
+        windows: bool,
+    ) -> Result<(), String> {
         let base = self
             .remote
             .cache_base()
@@ -641,13 +721,19 @@ impl App {
             )
         })?;
         let tree = robotou_files::FilesPane::with_backend(&cache_root, files.clone());
-        let git_host = Arc::new(robotou_remote::git::SshGit::new(
-            Arc::clone(&self.remote.transport),
-            destination,
-            &cache_root,
-            root,
-        ));
-        let git = robotou_git::GitPane::with_host(&cache_root, git_host);
+        let git = if windows {
+            robotou_git::GitPane::unavailable(t!(
+                "git does not run on Windows hosts yet: use it in the remote terminal"
+            ))
+        } else {
+            let git_host = Arc::new(robotou_remote::git::SshGit::new(
+                Arc::clone(&self.remote.transport),
+                destination,
+                &cache_root,
+                root,
+            ));
+            robotou_git::GitPane::with_host(&cache_root, git_host)
+        };
         let previous = match self.remote.workspace.take() {
             // Switching between remote workspaces keeps the local panes put aside first.
             Some(ws) => {
@@ -662,10 +748,12 @@ impl App {
         self.panes.insert(self.docks.files, Box::new(tree));
         self.panes.insert(self.docks.git, Box::new(git));
         // Language servers for the workspace's files run on the host, behind ssh.
-        self.lsp.set_remote(
-            cache_root.clone(),
-            remote_lsp_spawner(self.remote.ssh.clone(), destination, root, &cache_root),
-        );
+        let spawner = if windows {
+            no_lsp_spawner()
+        } else {
+            remote_lsp_spawner(self.remote.ssh.clone(), destination, root, &cache_root)
+        };
+        self.lsp.set_remote(cache_root.clone(), spawner);
         let (copies, problem) = Copies::load(&cache_root);
         let kept = copies.not_on_host();
         crate::workspaces::remember(crate::workspaces::Place::Remote {
@@ -680,6 +768,7 @@ impl App {
             key: key.to_string(),
             terminals: Vec::new(),
             root: root.to_string(),
+            windows,
             files,
             local_panes: previous,
             copies,
@@ -1134,10 +1223,56 @@ mod tests {
             key: key.into(),
             terminals: Vec::new(),
             root: root.into(),
+            windows: false,
             files: Arc::new(NoFiles),
             local_panes: Vec::new(),
             copies: Copies::load(&cache).0,
         }
+    }
+
+    /// A Windows host keeps terminals with its robotou server alone, through `cmd` lines.
+    #[test]
+    fn windows_hosts_get_cmd_lines() {
+        let mut caps = robotou_remote::Capabilities {
+            os: "Windows".into(),
+            server: Some(r"C:\Users\me\.robotou\bin\robotou.exe".into()),
+            ..robotou_remote::Capabilities::default()
+        };
+        assert_eq!(
+            host_attach_line(&caps, "robotou-dev-p-1", "/C:/Users/me/my proj").as_deref(),
+            Some(
+                r#"cd /d "C:\Users\me\my proj" && call C:\Users\me\.robotou\bin\robotou.exe server attach robotou-dev-p-1 --cwd "C:\Users\me\my proj""#
+            )
+        );
+        assert_eq!(
+            host_end_line(&caps, &["a".into(), "b c".into()]),
+            r#"call C:\Users\me\.robotou\bin\robotou.exe server kill a 2>nul & call C:\Users\me\.robotou\bin\robotou.exe server kill "b c" 2>nul"#
+        );
+        assert_eq!(
+            host_list_line(&caps),
+            r"call C:\Users\me\.robotou\bin\robotou.exe server list 2>nul"
+        );
+        caps.server = None;
+        assert_eq!(host_attach_line(&caps, "s", "/C:/p"), None, "no tmux there");
+        assert_eq!(host_end_line(&caps, &["a".into()]), "");
+
+        let mut ws = workspace("dev", "/C:/Users/me/p");
+        ws.windows = true;
+        let ssh = robotou_remote::OpenSsh::new(robotou_remote::SshOptions::default());
+        let (command, args) = terminal_command(&ws, &caps, &ssh, None);
+        assert_eq!(command, "term.open_command");
+        assert_eq!(args.last().unwrap(), r"cd /d C:\Users\me\p && cmd");
+    }
+
+    #[test]
+    fn folders_typed_for_windows_hosts() {
+        let home = "/C:/Users/me";
+        let folder = |typed: &str| host_folder(&windows_typed(typed), home);
+        assert_eq!(folder(r"D:\work\app\"), "/D:/work/app");
+        assert_eq!(folder(r"~\src"), "/C:/Users/me/src");
+        assert_eq!(folder("src"), "/C:/Users/me/src");
+        assert_eq!(folder(""), "/C:/Users/me");
+        assert_eq!(folder("/C:/x"), "/C:/x");
     }
 
     #[test]

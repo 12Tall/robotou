@@ -143,8 +143,9 @@ fn uninstall(place: &Place, exe: &std::path::Path) -> Result<i32, String> {
             ))
         }
     }
-    if installed_on_host(exe) {
-        // A running program's file can be removed on Unix; Windows refuses, and says so.
+    // A running program's file can be removed on Unix; on Windows the line that ran this one
+    // removes it once it has ended (`robotou_remote::deploy::uninstall_command`).
+    if installed_on_host(exe) && !cfg!(windows) {
         std::fs::remove_file(exe)
             .map_err(|e| t!("cannot remove {path}: {e}", path = exe.display(), e))?;
         println!("{}", t!("removed {path}", path = exe.display()));

@@ -43,6 +43,19 @@ pub struct SessionsState {
 /// The line run on the host: ends `end` (exact names), then prints the host's clock and its
 /// kept terminals, tmux's and the robotou server's (nothing for one that is not there).
 fn host_line(end: &[String], caps: &Capabilities) -> String {
+    if caps.is_windows() {
+        // `cmd` has no Unix clock; PowerShell, on every Windows, has.
+        let clock = r#"powershell -NoProfile -NonInteractive -Command "[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()""#;
+        return [
+            crate::remote::host_end_line(caps, end),
+            clock.to_string(),
+            crate::remote::host_list_line(caps),
+        ]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" & ");
+    }
     format!(
         "{}date +%s; {}true",
         crate::remote::host_end_line(caps, end),
@@ -366,6 +379,25 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_windows_host_is_asked_through_cmd() {
+        let caps = Capabilities {
+            os: "Windows".into(),
+            server: Some(r"C:\r.exe".into()),
+            ..Capabilities::default()
+        };
+        let line = host_line(&["s".into()], &caps);
+        assert!(
+            line.starts_with(r"call C:\r.exe server kill s 2>nul & powershell "),
+            "{line}"
+        );
+        assert!(
+            line.ends_with(r" & call C:\r.exe server list 2>nul"),
+            "{line}"
+        );
+        assert!(!line.contains("date"), "{line}");
+    }
 
     #[test]
     fn the_host_is_asked_for_its_clock_and_sessions_after_ending_any() {

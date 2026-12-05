@@ -419,8 +419,8 @@ While a remote workspace is open:
 - `remote server install` puts robotou's terminal server on a host that has neither (robotou
   suggests it once when you connect to one): it says what it will upload and where
   (`~/.robotou/bin/robotou`, no root), and runs only when you give the command again within 30
-  seconds. It takes the newest nightly for the host (a static build for Linux x86_64 or arm64, or macOS
-  arm64), checks its
+  seconds. It takes the newest nightly for the host (a static build for Linux x86_64 or arm64,
+  macOS arm64, or Windows x86_64, see below), checks its
   SHA-256 here and on the host and that it runs there, then reconnects so `ssh status` shows it.
   `remote server remove` (also asked twice) stops that server, ending the terminals it keeps, and
   deletes what install put there;
@@ -450,6 +450,17 @@ While a remote workspace is open:
   approval preview of an edit to a file the agent has not read says so, since the host's text
   is fetched only when you approve;
 - `ssh disconnect`, or connecting to another host, closes the remote workspace.
+
+**Windows hosts** (OpenSSH Server for Windows, with its default shell `cmd`) open as terminal and
+files workspaces. robotou notices a host without `sh` and asks it again as Windows. Give the root as
+`C:\work\app`, `~\src` or a folder under your profile. The files tree, editing and saving,
+`remote server install` (`%USERPROFILE%\.robotou\bin\robotou.exe`, Windows x86_64) and
+`remote server remove` work as above. The terminal is kept by robotou's server (Windows has no
+tmux), or is a plain `cmd` without it. Git, language servers, the debugger and the agent's
+`search_text`, `git_*` and `run_command` say they do not work on Windows hosts yet; use the
+remote terminal for those. A host whose default shell is PowerShell is not supported yet.
+Installing over a server that is running there fails (Windows does not replace a running
+program): `remote server remove` first.
 
 ## Language servers
 

@@ -248,6 +248,9 @@ impl App {
             } else {
                 args.to_vec()
             };
+        if self.remote.workspace.as_ref().is_some_and(|ws| ws.windows) {
+            return self.notify(t!("the debugger does not run on Windows hosts yet"));
+        }
         let host = self
             .remote
             .workspace
