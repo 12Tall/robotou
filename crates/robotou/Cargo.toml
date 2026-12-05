@@ -21,6 +21,7 @@ robotou-files = { path = "../robotou-files" }
 robotou-git = { path = "../robotou-git" }
 robotou-lsp = { path = "../robotou-lsp" }
 robotou-term = { path = "../robotou-term" }
+robotou-server = { path = "../robotou-server" }
 robotou-otp = { path = "../robotou-otp" }
 robotou-mail = { path = "../robotou-mail" }
 robotou-sql = { path = "../robotou-sql" }

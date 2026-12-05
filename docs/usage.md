@@ -163,9 +163,12 @@ selection and `p` paste.
 A terminal sub-tab closes when its shell ends (`exit`, Ctrl+D), or with Alt+W. Closing the last one
 hides the terminal panel; showing it again starts a fresh shell.
 
-**Detach and resume.** Where tmux is installed, each local shell runs in a tmux session of
-robotou's own tmux server (`tmux -L robotou`, apart from yours; its status bar is off), so it can
-outlive robotou:
+**Detach and resume.** Each local shell runs in robotou's own server, on Linux, macOS and Windows
+alike, so it can outlive robotou. The server is `robotou server`: robotou starts it when it first
+needs it, it keeps the shells (and what runs in them) with their screens, and it exits by itself a
+minute after its last shell ends. `robotou server list`, `kill <name>`, `stop` and `status` work
+from any terminal. Shells that robotou kept in tmux before (`tmux -L robotou`) stay there and are
+still reattached and listed:
 
 - `detach` (Ctrl+Alt+D) quits and leaves the shells running, here and on a host; what runs in
   them goes on;
@@ -177,7 +180,7 @@ outlive robotou:
   never reattached under it.
 
 **Sessions** (`sessions`, or ≡ → Terminal sessions) is a tab listing the workspace's terminal
-sessions kept in tmux, here and, in a remote workspace, on its host. Each row shows whether a
+sessions kept here and, in a remote workspace, kept in tmux on its host. Each row shows whether a
 terminal shows it (green `here`; yellow `elsewhere`, another robotou or terminal; grey
 `detached`), how long it has been idle, the program in front, its name and its folder. It lists
 them again every 3 seconds while open (`r` at once). Enter shows the session in the terminal
@@ -186,9 +189,10 @@ sub-tab here too). On the host it also lists sessions left under the names robot
 each folder had its own (`robotou-<profile>`, `robotou-<profile>-2`), marked `old name`, so they
 can be ended.
 
-Scrollback is tmux's then (its copy mode), not the pane's. `[terminal] keep_running = false` in
-`config.toml` turns this off; without tmux (Windows, say) shells end with robotou, as do debug
-sessions and language servers.
+A kept shell scrolls back in the pane as any other; after a reattach the scrollback starts at the
+screen it shows again (a shell still in tmux uses tmux's copy mode instead). `[terminal]
+keep_running = false` in `config.toml` turns keeping off: shells then end with robotou, as do
+debug sessions and language servers.
 
 ## Configuration files
 

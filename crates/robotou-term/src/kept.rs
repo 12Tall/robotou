@@ -1,19 +1,45 @@
-//! Local terminals kept running in tmux: each shell sub-tab is a tmux session on robotou's own
-//! tmux server (`tmux -L robotou`, apart from the user's), so `detach` can leave it running and
-//! the next start reattaches to it; `quit` ends it. Without tmux, shells run directly and end
-//! with robotou, as before.
+//! Local terminals kept running apart from robotou, so `detach` can leave them running and the
+//! next start reattaches to them; `quit` ends them. They are kept by robotou's own server
+//! (`robotou server`, on every system) once the app has said where its executable is (see
+//! [`use_server`]); else by tmux on robotou's own tmux server (`tmux -L robotou`, apart from
+//! the user's). Sessions tmux keeps already stay with it. Without either, shells run directly
+//! and end with robotou, as before.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
 use robotou_core::tmux::{parse_list, TmuxSession, LIST_FORMAT};
+use robotou_server::{Client, Place};
 
 /// The socket name of robotou's tmux server.
 pub const SOCKET: &str = "robotou";
 
-/// Whether `tmux` runs here (checked once). Never on Windows.
+/// robotou's server: its place and the executable that runs it.
+struct Server {
+    place: Place,
+    exe: PathBuf,
+}
+
+static SERVER: OnceLock<Option<Server>> = OnceLock::new();
+
+/// Keeps new terminals in the server that `exe server run` starts. The app calls this at start;
+/// without it (as in tests, whose executable is no robotou) only tmux keeps terminals.
+pub fn use_server(exe: PathBuf) {
+    let _ = SERVER.set(Place::user().ok().map(|place| Server { place, exe }));
+}
+
+fn server() -> Option<&'static Server> {
+    SERVER.get().and_then(Option::as_ref)
+}
+
+/// Whether terminals can be kept here: by the server, or by tmux.
 pub fn available() -> bool {
+    server().is_some() || tmux_available()
+}
+
+/// Whether `tmux` runs here (checked once). Never on Windows.
+pub fn tmux_available() -> bool {
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
     *AVAILABLE.get_or_init(|| {
         cfg!(unix)
@@ -24,6 +50,36 @@ pub fn available() -> bool {
                 .status()
                 .is_ok_and(|s| s.success())
     })
+}
+
+/// The program and arguments that show the kept session `name` in a terminal, making it first
+/// (running `shell` in `cwd`) when it is not there: `robotou server attach`, or `tmux` for a
+/// session tmux keeps already (or when there is no server).
+pub fn attach_command(name: &str, cwd: &Path, shell: &str) -> (String, Vec<String>) {
+    match server() {
+        Some(server) if !in_tmux(name) => {
+            let args = [
+                "server",
+                "attach",
+                name,
+                "--cwd",
+                &cwd.to_string_lossy(),
+                "--shell",
+                shell,
+                "--dir",
+                &server.place.dir().to_string_lossy(),
+            ];
+            (
+                server.exe.to_string_lossy().into_owned(),
+                args.iter().map(|s| s.to_string()).collect(),
+            )
+        }
+        _ => ("tmux".to_string(), attach_args(name, cwd, shell)),
+    }
+}
+
+fn in_tmux(name: &str) -> bool {
+    tmux_available() && tmux_list().iter().any(|s| s.name == name)
 }
 
 /// A tmux session name for the `n`th kept shell of the workspace at `root`: workspaces get
@@ -82,7 +138,12 @@ pub fn attached(name: &str) -> bool {
 
 /// Ends the session `name` (and what runs in it). Nothing when it is gone already.
 pub fn end(name: &str) {
-    let _ = tmux(&["kill-session", "-t", &format!("={name}")]);
+    if let Some(mut client) = server().and_then(|s| Client::connect(&s.place).ok()) {
+        let _ = client.kill(name);
+    }
+    if tmux_available() {
+        let _ = tmux(&["kill-session", "-t", &format!("={name}")]);
+    }
 }
 
 /// The directory the shell of session `name` is in now.
@@ -90,8 +151,29 @@ pub fn current_dir(name: &str) -> Option<String> {
     session(name).map(|s| s.dir).filter(|dir| !dir.is_empty())
 }
 
-/// The kept sessions running here (every workspace's); none when tmux is not running.
+/// The kept sessions running here (every workspace's), the server's and tmux's; none when
+/// neither runs. Asking does not start the server.
 pub fn list() -> Vec<TmuxSession> {
+    let mut sessions: Vec<TmuxSession> = server()
+        .and_then(|s| Client::connect(&s.place).ok())
+        .and_then(|mut client| client.list().ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| TmuxSession {
+            name: s.name,
+            clients: s.clients,
+            activity: s.activity,
+            command: s.command,
+            dir: s.dir,
+        })
+        .collect();
+    if tmux_available() {
+        sessions.extend(tmux_list());
+    }
+    sessions
+}
+
+fn tmux_list() -> Vec<TmuxSession> {
     tmux(&["list-sessions", "-F", LIST_FORMAT])
         .map(|out| parse_list(&out))
         .unwrap_or_default()
@@ -137,5 +219,14 @@ mod tests {
             "-u -L robotou new-session -A -s robotou-x-1 -c /p"
         );
         assert!(args.join(" ").contains("status off"));
+    }
+
+    #[test]
+    fn without_the_server_sessions_are_kept_in_tmux_as_before() {
+        // Tests never register the server: their executable is no robotou.
+        let (program, args) = attach_command("robotou-x-1", Path::new("/p"), "/bin/sh");
+        assert_eq!(program, "tmux");
+        assert_eq!(args, attach_args("robotou-x-1", Path::new("/p"), "/bin/sh"));
+        assert_eq!(available(), tmux_available());
     }
 }

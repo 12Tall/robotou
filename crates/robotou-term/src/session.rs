@@ -25,17 +25,7 @@ pub fn clamp_size((rows, cols): Size) -> Size {
     (rows.max(1), cols.max(1))
 }
 
-/// The shell to start: `$SHELL` or `/bin/sh` on Unix, `%COMSPEC%` or PowerShell on Windows.
-pub fn default_shell() -> String {
-    if cfg!(windows) {
-        std::env::var("COMSPEC").unwrap_or_else(|_| "powershell.exe".into())
-    } else {
-        std::env::var("SHELL")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "/bin/sh".into())
-    }
-}
+pub use robotou_server::default_shell;
 
 /// A short name for a shell program, such as `bash` for `/usr/bin/bash`.
 pub fn shell_name(program: &str) -> String {

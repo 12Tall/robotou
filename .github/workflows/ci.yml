@@ -75,6 +75,8 @@ jobs:
         run: cargo test -p robotou-lsp --test real_servers -- --ignored
       - name: Terminal smoke test
         run: cargo test -p robotou --test pty_smoke -- --ignored
+      - name: Terminal server (kept shells)
+        run: cargo test -p robotou --test server -- --ignored
       - name: Real ssh client (no host needed)
         run: cargo test -p robotou-remote --test real_ssh -- --ignored --exact unresolvable_host_is_unreachable
       - name: Real debugger (gdb's DAP adapter)

@@ -1,0 +1,154 @@
+//! The real binary as the server that keeps terminals: `robotou server attach` in a pseudo
+//! terminal, as the terminal pane runs it, starts the server, shows a shell, and leaves it
+//! running when it is killed; the next attach shows its screen again. Ignored by default because
+//! it starts a detached server process; CI runs it on Linux, Windows and macOS with
+//! `cargo test -p robotou --test server -- --ignored`.
+
+use std::io::Read;
+use std::path::Path;
+use std::process::Command;
+use std::sync::mpsc::{channel, Receiver};
+use std::time::{Duration, Instant};
+
+use portable_pty::{native_pty_system, Child, CommandBuilder, PtySize};
+
+const TIMEOUT: Duration = Duration::from_secs(30);
+const EXE: &str = env!("CARGO_BIN_EXE_robotou");
+
+/// A shell and a line that makes it print `42` without `42` in the line itself.
+fn shell_and_sum() -> (&'static str, &'static str) {
+    if cfg!(windows) {
+        ("cmd.exe", "set /a 40+2\r")
+    } else {
+        ("/bin/sh", "echo $((40+2))\r")
+    }
+}
+
+/// `robotou server attach <name>` running in a PTY.
+struct Attach {
+    child: Box<dyn Child + Send + Sync>,
+    writer: Box<dyn std::io::Write + Send>,
+    output: Receiver<Vec<u8>>,
+    seen: Vec<u8>,
+    _master: Box<dyn portable_pty::MasterPty + Send>,
+}
+
+impl Attach {
+    fn start(dir: &Path, name: &str) -> Attach {
+        let pair = native_pty_system()
+            .openpty(PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .unwrap();
+        let mut cmd = CommandBuilder::new(EXE);
+        cmd.args(["server", "attach", name, "--shell", shell_and_sum().0]);
+        cmd.arg("--cwd");
+        cmd.arg(std::env::temp_dir());
+        cmd.arg("--dir");
+        cmd.arg(dir);
+        let child = pair.slave.spawn_command(cmd).unwrap();
+        drop(pair.slave);
+        let mut reader = pair.master.try_clone_reader().unwrap();
+        let (tx, output) = channel();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = reader.read(&mut buf) {
+                if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+        Attach {
+            child,
+            writer: pair.master.take_writer().unwrap(),
+            output,
+            seen: Vec::new(),
+            _master: pair.master,
+        }
+    }
+
+    fn send(&mut self, text: &str) {
+        self.writer.write_all(text.as_bytes()).unwrap();
+        self.writer.flush().unwrap();
+    }
+
+    fn wait_for(&mut self, needle: &str) {
+        let start = Instant::now();
+        while !String::from_utf8_lossy(&self.seen).contains(needle) {
+            let left = TIMEOUT.saturating_sub(start.elapsed());
+            match self.output.recv_timeout(left) {
+                Ok(bytes) => self.seen.extend_from_slice(&bytes),
+                Err(_) => panic!(
+                    "no {needle:?}; saw {:?}",
+                    String::from_utf8_lossy(&self.seen)
+                ),
+            }
+        }
+    }
+}
+
+impl Drop for Attach {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// `robotou server <args> --dir <dir>`: its exit code and output.
+fn server(dir: &Path, args: &[&str]) -> (i32, String) {
+    let out = Command::new(EXE)
+        .arg("server")
+        .args(args)
+        .arg("--dir")
+        .arg(dir)
+        .output()
+        .unwrap();
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+    )
+}
+
+fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !ok() {
+        assert!(start.elapsed() < TIMEOUT, "{what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+#[ignore = "starts a detached server process; run explicitly"]
+fn a_kept_shell_outlives_its_attach_and_shows_again() {
+    let dir = std::env::temp_dir().join(format!("robotou-server-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(server(&dir, &["status"]).0, 3, "no server yet");
+
+    let mut first = Attach::start(&dir, "kept-1");
+    first.send(shell_and_sum().1);
+    first.wait_for("42");
+    drop(first);
+
+    // The shell runs on, shown nowhere.
+    wait_until("the session is not listed unshown", || {
+        let (code, out) = server(&dir, &["list"]);
+        code == 0 && out.lines().any(|l| l.starts_with("kept-1\t0\t"))
+    });
+
+    let mut again = Attach::start(&dir, "kept-1");
+    again.wait_for("42");
+    drop(again);
+
+    assert_eq!(server(&dir, &["kill", "kept-1"]).0, 0);
+    wait_until("the killed session is still listed", || {
+        server(&dir, &["list"]).1.trim().is_empty()
+    });
+    assert_eq!(server(&dir, &["stop"]).0, 0);
+    wait_until("the server did not stop", || {
+        server(&dir, &["status"]).0 == 3
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1,0 +1,598 @@
+//! The server: it owns the sessions (a PTY, its program and a `vt100` screen each) and serves
+//! clients over a local socket. Sessions outlive the clients that show them.
+
+use std::collections::HashMap;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use interprocess::local_socket::{prelude::*, ListenerOptions, Stream};
+use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+
+use crate::place::Place;
+use crate::proto::{
+    read_frame, write_frame, Event, Frame, Hello, Kind, Op, Reply, Request, SessionInfo, Welcome,
+    MAX_BODY, VERSION,
+};
+
+/// Rows of scrollback each session keeps.
+const SCROLLBACK: usize = 10_000;
+/// Output a client may have queued before its session stops reading the PTY.
+const PENDING_LIMIT: usize = 4 << 20;
+/// How long a session waits for a stuck client before dropping it.
+const STUCK_CLIENT: Duration = Duration::from_secs(30);
+
+/// The default shell: `$SHELL` (else `/bin/sh`) on Unix, `%COMSPEC%` (else PowerShell) on
+/// Windows.
+pub fn default_shell() -> String {
+    if cfg!(windows) {
+        std::env::var("COMSPEC").unwrap_or_else(|_| "powershell.exe".into())
+    } else {
+        std::env::var("SHELL")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "/bin/sh".into())
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// What a session sends a client showing it.
+enum Out {
+    Bytes(Vec<u8>),
+    Exited(u32),
+}
+
+/// A client showing a session.
+struct Subscriber {
+    id: u64,
+    tx: Sender<Out>,
+    /// Bytes queued for it and not yet written to its socket.
+    pending: Arc<AtomicUsize>,
+}
+
+/// The screen and the clients showing it, under one lock so a new client's first screen and
+/// the output after it never overlap or leave a gap.
+struct Screen {
+    parser: vt100::Parser,
+    subscribers: Vec<Subscriber>,
+}
+
+/// One shell kept running.
+struct Session {
+    name: String,
+    cwd: PathBuf,
+    shell: String,
+    master: Mutex<Option<Box<dyn MasterPty + Send>>>,
+    writer: Mutex<Box<dyn Write + Send>>,
+    child: Mutex<Box<dyn Child + Send + Sync>>,
+    screen: Mutex<Screen>,
+    activity: AtomicU64,
+    /// Set by the reader at the end of the PTY's output.
+    drained: AtomicBool,
+}
+
+impl Session {
+    fn spawn(name: &str, cwd: &Path, shell: &str, rows: u16, cols: u16) -> io::Result<Session> {
+        let size = pty_size(rows, cols);
+        let pair = native_pty_system()
+            .openpty(size)
+            .map_err(io::Error::other)?;
+        let shell = if shell.is_empty() {
+            default_shell()
+        } else {
+            shell.to_string()
+        };
+        let mut cmd = CommandBuilder::new(&shell);
+        if cwd.is_dir() {
+            cmd.cwd(cwd);
+        }
+        cmd.env("TERM", "xterm-256color");
+        cmd.env_remove("TMUX");
+        let child = pair.slave.spawn_command(cmd).map_err(io::Error::other)?;
+        drop(pair.slave);
+        let writer = pair.master.take_writer().map_err(io::Error::other)?;
+        Ok(Session {
+            name: name.to_string(),
+            cwd: cwd.to_path_buf(),
+            shell,
+            master: Mutex::new(Some(pair.master)),
+            writer: Mutex::new(writer),
+            child: Mutex::new(child),
+            screen: Mutex::new(Screen {
+                parser: vt100::Parser::new(nonzero(size.rows), nonzero(size.cols), SCROLLBACK),
+                subscribers: Vec::new(),
+            }),
+            activity: AtomicU64::new(now_secs()),
+            drained: AtomicBool::new(false),
+        })
+    }
+
+    fn resize(&self, rows: u16, cols: u16) {
+        let size = pty_size(rows, cols);
+        if let Some(master) = lock(&self.master).as_ref() {
+            let _ = master.resize(size);
+        }
+        lock(&self.screen)
+            .parser
+            .set_size(nonzero(size.rows), nonzero(size.cols));
+    }
+
+    fn write(&self, bytes: &[u8]) {
+        let mut writer = lock(&self.writer);
+        let _ = writer.write_all(bytes).and_then(|()| writer.flush());
+    }
+
+    fn kill(&self) {
+        let _ = lock(&self.child).kill();
+    }
+
+    fn info(&self) -> SessionInfo {
+        let pid = lock(&self.child).process_id();
+        SessionInfo {
+            name: self.name.clone(),
+            clients: u32::try_from(lock(&self.screen).subscribers.len()).unwrap_or(u32::MAX),
+            activity: self.activity.load(Ordering::Relaxed),
+            command: front_command(self).unwrap_or_else(|| shell_name(&self.shell)),
+            dir: pid
+                .and_then(process_cwd)
+                .unwrap_or_else(|| self.cwd.clone())
+                .to_string_lossy()
+                .into_owned(),
+        }
+    }
+
+    /// Shows the session to a new client: its current screen first, then what comes after.
+    fn subscribe(&self, id: u64) -> (Receiver<Out>, Arc<AtomicUsize>) {
+        let (tx, rx) = channel();
+        let pending = Arc::new(AtomicUsize::new(0));
+        let mut screen = lock(&self.screen);
+        let first = screen.parser.screen().state_formatted().into_bytes();
+        pending.fetch_add(first.len(), Ordering::Relaxed);
+        let _ = tx.send(Out::Bytes(first));
+        screen.subscribers.push(Subscriber {
+            id,
+            tx,
+            pending: Arc::clone(&pending),
+        });
+        (rx, pending)
+    }
+
+    fn unsubscribe(&self, id: u64) {
+        lock(&self.screen).subscribers.retain(|s| s.id != id);
+    }
+}
+
+fn pty_size(rows: u16, cols: u16) -> PtySize {
+    PtySize {
+        rows: rows.clamp(2, 1000),
+        cols: cols.clamp(10, 1000),
+        pixel_width: 0,
+        pixel_height: 0,
+    }
+}
+
+fn nonzero(n: u16) -> std::num::NonZeroU16 {
+    std::num::NonZeroU16::new(n).unwrap_or(std::num::NonZeroU16::MIN)
+}
+
+fn shell_name(program: &str) -> String {
+    Path::new(program)
+        .file_stem()
+        .map_or_else(|| program.to_string(), |s| s.to_string_lossy().into_owned())
+}
+
+#[cfg(target_os = "linux")]
+fn process_cwd(pid: u32) -> Option<PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn process_cwd(_pid: u32) -> Option<PathBuf> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn front_command(session: &Session) -> Option<String> {
+    let leader = lock(&session.master).as_ref()?.process_group_leader()?;
+    let comm = std::fs::read_to_string(format!("/proc/{leader}/comm")).ok()?;
+    Some(comm.trim().to_string()).filter(|c| !c.is_empty())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn front_command(_session: &Session) -> Option<String> {
+    None
+}
+
+/// Copies the PTY's output into the screen and to the clients, holding back while a client is
+/// far behind (and dropping it when it stays stuck).
+fn read_output(session: Arc<Session>, mut reader: Box<dyn Read + Send>) {
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        session.activity.store(now_secs(), Ordering::Relaxed);
+        {
+            let mut screen = lock(&session.screen);
+            screen.parser.process(&buf[..n]);
+            screen.subscribers.retain(|s| {
+                s.pending.fetch_add(n, Ordering::Relaxed);
+                s.tx.send(Out::Bytes(buf[..n].to_vec())).is_ok()
+            });
+        }
+        let since = Instant::now();
+        loop {
+            let mut screen = lock(&session.screen);
+            let stuck = since.elapsed() > STUCK_CLIENT;
+            screen
+                .subscribers
+                .retain(|s| !(stuck && s.pending.load(Ordering::Relaxed) > PENDING_LIMIT));
+            let behind = screen
+                .subscribers
+                .iter()
+                .any(|s| s.pending.load(Ordering::Relaxed) > PENDING_LIMIT);
+            drop(screen);
+            if !behind {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    session.drained.store(true, Ordering::Relaxed);
+}
+
+/// The running server.
+pub struct Server {
+    place: Place,
+    token: String,
+    sessions: Mutex<HashMap<String, Arc<Session>>>,
+    clients: AtomicUsize,
+    next_id: AtomicU64,
+    stop: AtomicBool,
+}
+
+/// Why [`serve`] did not run.
+#[derive(Debug)]
+pub enum ServeError {
+    /// Another server holds this place.
+    AlreadyRunning,
+    Io(io::Error),
+}
+
+impl std::fmt::Display for ServeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ServeError::AlreadyRunning => write!(f, "a server is running here already"),
+            ServeError::Io(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl From<io::Error> for ServeError {
+    fn from(e: io::Error) -> Self {
+        ServeError::Io(e)
+    }
+}
+
+/// Runs a server at `place` until it is stopped, or until it has had no session and no client
+/// for `idle`. `ready` is called once it accepts connections.
+pub fn serve(place: &Place, idle: Duration, ready: impl FnOnce()) -> Result<(), ServeError> {
+    place.create_dir()?;
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(place.lock_path())?;
+    match lock_file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => return Err(ServeError::AlreadyRunning),
+        Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+    }
+    let token = place.write_new_token()?;
+    // Holding the lock, a socket file left behind is a dead server's: take its name over.
+    let listener = ListenerOptions::new()
+        .name(place.name()?)
+        .try_overwrite(true)
+        .create_sync()?;
+    let server = Arc::new(Server {
+        place: place.clone(),
+        token,
+        sessions: Mutex::new(HashMap::new()),
+        clients: AtomicUsize::new(0),
+        next_id: AtomicU64::new(1),
+        stop: AtomicBool::new(false),
+    });
+    {
+        let server = Arc::clone(&server);
+        std::thread::spawn(move || watch_idle(&server, idle));
+    }
+    ready();
+    for stream in listener.incoming() {
+        if server.stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let Ok(stream) = stream else { continue };
+        let server = Arc::clone(&server);
+        server.clients.fetch_add(1, Ordering::Relaxed);
+        std::thread::spawn(move || {
+            serve_client(&server, stream);
+            server.clients.fetch_sub(1, Ordering::Relaxed);
+        });
+    }
+    for session in lock(&server.sessions).drain().map(|(_, s)| s) {
+        session.kill();
+    }
+    #[cfg(unix)]
+    let _ = std::fs::remove_file(place.socket_path());
+    let _ = std::fs::remove_file(place.token_path());
+    drop(lock_file);
+    Ok(())
+}
+
+/// Stops the server once it has been idle for `idle`.
+fn watch_idle(server: &Arc<Server>, idle: Duration) {
+    let mut since = Instant::now();
+    while !server.stop.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(200));
+        let busy = server.clients.load(Ordering::Relaxed) > 0 || !lock(&server.sessions).is_empty();
+        if busy {
+            since = Instant::now();
+        } else if since.elapsed() >= idle {
+            server.shut_down();
+        }
+    }
+}
+
+impl Server {
+    /// Stops accepting: the accept loop is woken by a connection of its own.
+    fn shut_down(&self) {
+        if !self.stop.swap(true, Ordering::Relaxed) {
+            if let Ok(name) = self.place.name() {
+                let _ = Stream::connect(name);
+            }
+        }
+    }
+
+    fn start_session(
+        self: &Arc<Self>,
+        name: &str,
+        cwd: &str,
+        shell: &str,
+        rows: u16,
+        cols: u16,
+    ) -> io::Result<(Arc<Session>, bool)> {
+        let mut sessions = lock(&self.sessions);
+        if let Some(session) = sessions.get(name) {
+            return Ok((Arc::clone(session), false));
+        }
+        let session = Arc::new(Session::spawn(name, Path::new(cwd), shell, rows, cols)?);
+        let reader = lock(&session.master)
+            .as_ref()
+            .expect("a new session has its PTY")
+            .try_clone_reader()
+            .map_err(io::Error::other)?;
+        {
+            let session = Arc::clone(&session);
+            std::thread::spawn(move || read_output(session, reader));
+        }
+        {
+            let server = Arc::clone(self);
+            let session = Arc::clone(&session);
+            std::thread::spawn(move || watch_exit(&server, &session));
+        }
+        sessions.insert(name.to_string(), Arc::clone(&session));
+        Ok((session, true))
+    }
+}
+
+/// Waits for the session's program to end, then tells its clients and forgets it.
+fn watch_exit(server: &Server, session: &Arc<Session>) {
+    let code = loop {
+        if let Ok(Some(status)) = lock(&session.child).try_wait() {
+            break status.exit_code();
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    // The last output first: Unix ends the PTY's output by itself; a Windows pseudo console
+    // ends it once it is closed.
+    let since = Instant::now();
+    while !session.drained.load(Ordering::Relaxed) && since.elapsed() < Duration::from_millis(500) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    lock(&session.master).take();
+    let since = Instant::now();
+    while !session.drained.load(Ordering::Relaxed) && since.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    {
+        let mut sessions = lock(&server.sessions);
+        if sessions
+            .get(&session.name)
+            .is_some_and(|s| Arc::ptr_eq(s, session))
+        {
+            sessions.remove(&session.name);
+        }
+    }
+    for subscriber in lock(&session.screen).subscribers.drain(..) {
+        let _ = subscriber.tx.send(Out::Exited(code));
+    }
+}
+
+/// A client's connection, written by more than one thread.
+struct Conn {
+    stream: Stream,
+    write: Mutex<()>,
+}
+
+impl Conn {
+    fn send(&self, frame: &Frame) -> io::Result<()> {
+        let _guard = lock(&self.write);
+        write_frame(&mut &self.stream, frame)
+    }
+
+    fn reply(&self, reply: &Reply) -> io::Result<()> {
+        self.send(&Frame::json(Kind::Reply, reply))
+    }
+}
+
+fn serve_client(server: &Arc<Server>, stream: Stream) {
+    let _ = stream.set_recv_timeout(Some(Duration::from_secs(10)));
+    let conn = Arc::new(Conn {
+        stream,
+        write: Mutex::new(()),
+    });
+    if !welcome(server, &conn) {
+        return;
+    }
+    let _ = conn.stream.set_recv_timeout(None);
+    let id = server.next_id.fetch_add(1, Ordering::Relaxed);
+    let mut attached: Option<Arc<Session>> = None;
+    while let Ok(Some(frame)) = read_frame(&mut &conn.stream) {
+        match frame.kind {
+            Kind::Input => {
+                if let Some(session) = &attached {
+                    session.write(&frame.body);
+                }
+            }
+            Kind::Request => {
+                let Ok(request) = frame.parse::<Request>() else {
+                    break;
+                };
+                let stop = request.op == Op::Stop;
+                if handle(server, &conn, id, &mut attached, request).is_err() {
+                    break;
+                }
+                if stop {
+                    server.shut_down();
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    if let Some(session) = attached {
+        session.unsubscribe(id);
+    }
+}
+
+/// Checks the client's `Hello`. False when it is refused.
+fn welcome(server: &Server, conn: &Conn) -> bool {
+    let hello = match read_frame(&mut &conn.stream) {
+        Ok(Some(frame)) if frame.kind == Kind::Hello => frame.parse::<Hello>().ok(),
+        _ => None,
+    };
+    let error = match &hello {
+        None => Some("expected hello".to_string()),
+        Some(h) if h.version != VERSION => Some(format!(
+            "protocol version {} (this server speaks {VERSION})",
+            h.version
+        )),
+        Some(h) if h.token != server.token => Some("wrong token".to_string()),
+        Some(_) => None,
+    };
+    let refused = error.is_some();
+    let _ = conn.send(&Frame::json(
+        Kind::Welcome,
+        &Welcome {
+            version: VERSION,
+            server: env!("CARGO_PKG_VERSION").to_string(),
+            error,
+        },
+    ));
+    !refused
+}
+
+fn handle(
+    server: &Arc<Server>,
+    conn: &Arc<Conn>,
+    id: u64,
+    attached: &mut Option<Arc<Session>>,
+    request: Request,
+) -> io::Result<()> {
+    let rid = request.id;
+    match request.op {
+        Op::List => {
+            let mut list: Vec<SessionInfo> =
+                lock(&server.sessions).values().map(|s| s.info()).collect();
+            list.sort_by(|a, b| a.name.cmp(&b.name));
+            conn.reply(&Reply::ok(rid, list))
+        }
+        Op::Attach {
+            name,
+            cwd,
+            shell,
+            rows,
+            cols,
+        } => {
+            if attached.is_some() {
+                return conn.reply(&Reply::error(rid, "attached", "already attached"));
+            }
+            let (session, created) = match server.start_session(&name, &cwd, &shell, rows, cols) {
+                Ok(started) => started,
+                Err(e) => return conn.reply(&Reply::error(rid, "spawn", e.to_string())),
+            };
+            session.resize(rows, cols);
+            let (rx, pending) = session.subscribe(id);
+            conn.reply(&Reply::ok(rid, serde_json::json!({ "created": created })))?;
+            let conn = Arc::clone(conn);
+            std::thread::spawn(move || forward(&conn, &rx, &pending));
+            *attached = Some(session);
+            Ok(())
+        }
+        Op::Resize { rows, cols } => match attached {
+            Some(session) => {
+                session.resize(rows, cols);
+                conn.reply(&Reply::ok(rid, ()))
+            }
+            None => conn.reply(&Reply::error(rid, "detached", "no session attached")),
+        },
+        Op::Kill { name } => {
+            let session = lock(&server.sessions).get(&name).cloned();
+            match session {
+                Some(session) => {
+                    session.kill();
+                    conn.reply(&Reply::ok(rid, ()))
+                }
+                None => conn.reply(&Reply::error(rid, "missing", format!("no session {name}"))),
+            }
+        }
+        Op::Stop => conn.reply(&Reply::ok(rid, ())),
+    }
+}
+
+/// Writes a session's output to a client until the session ends or the client goes.
+fn forward(conn: &Conn, rx: &Receiver<Out>, pending: &AtomicUsize) {
+    for out in rx {
+        let sent = match out {
+            Out::Bytes(bytes) => {
+                let sent = bytes
+                    .chunks(MAX_BODY)
+                    .try_for_each(|chunk| conn.send(&Frame::new(Kind::Output, chunk.to_vec())));
+                pending.fetch_sub(bytes.len(), Ordering::Relaxed);
+                sent
+            }
+            Out::Exited(code) => {
+                let _ = conn.send(&Frame::json(Kind::Event, &Event::Exited { code }));
+                break;
+            }
+        };
+        if sent.is_err() {
+            break;
+        }
+    }
+}
