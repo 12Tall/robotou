@@ -258,9 +258,6 @@ base_url = "http://localhost:11434/v1"
 
 [browser]
 search_url = "https://www.bing.com/search?q={}"  # the default
-engine = "auto"       # auto (Chromium when found) | chromium | text
-# chromium = "/usr/bin/chromium"   # instead of looking for one
-graphics = "auto"     # pixel view: auto | kitty | sixel | iterm2 | octants | halfblocks
 
 [update]
 check = true          # look for a newer build once a day at start (release builds only)
@@ -879,63 +876,6 @@ through Bing's and DuckDuckGo's redirects are followed to their target directly,
 redirects need JavaScript. DuckDuckGo's HTML endpoint now answers text browsers with a picture
 challenge instead of results, which is why it is no longer the default.
 
-### Chromium: JavaScript and the pixel view
-
-When a Chromium is found, pages load in it, headless: their JavaScript runs, and the text view
-shows the page as the scripts left it, with links, forms, find and `@page` working as before.
-What is not a web page (a PDF, an image, plain text) is still fetched directly. Without Chromium,
-or with `[browser] engine = "text"`, the built-in engine loads pages and no JavaScript runs.
-
-robotou looks for Chrome, Chromium or Edge on `PATH` and in their usual install places, then for
-one Playwright downloaded (`npx playwright install chromium`); `[browser] chromium` names one
-instead. `engine = "chromium"` makes a missing Chromium an error instead of falling back to text.
-Chromium keeps its cookies and logins in robotou's cache folder (a profile of its own; a second
-robotou running at the same time gets a profile for that run only). It stops with robotou, also
-when the terminal is closed or robotou is killed. Where Chromium's sandbox is not available (some
-containers, and Ubuntu 24.04 for Chromium builds without an AppArmor profile, such as
-Playwright's), it does not start, and the error says so; `ROBOTOU_CHROMIUM_NO_SANDBOX=1` runs it
-without the sandbox, which is less safe on untrusted pages.
-
-**Pixel view** — Alt+P (or `p`, or `web pixels`) shows the page as Chromium draws it, and Alt+P
-again goes back to the text view at the page it ended on. In the pixel view, clicks, the wheel,
-typing, Enter, Tab, the arrows and Esc go to the page; Ctrl+L still opens the address bar, and
-the address shows where the page is as it follows links. Pages are laid out at least 1024 pixels
-wide, as on a desktop, and scaled to the pane.
-
-How the image is drawn depends on the terminal: what its environment says it is, else what it
-answers when robotou starts (whether it takes Kitty graphics or sixel, and its cell size in
-pixels; this also works over SSH, where the environment does not say):
-
-| Terminal | Drawn with |
-| --- | --- |
-| Kitty, Ghostty, WezTerm | Kitty graphics |
-| iTerm2 | iTerm2 images |
-| Windows Terminal, foot, Konsole, mlterm, contour | sixel |
-| Any other terminal that answers it has Kitty graphics or sixel | that |
-| GNOME Terminal and other VTE terminals from 0.80 (Debian 13, LMDE 7, Ubuntu 25.04…), also around tmux and over SSH | block octants: 2×4 dots a character, drawn by the terminal itself |
-| Anything else | coloured half blocks (`▀`), which work everywhere |
-
-Inside tmux, robotou turns on `allow-passthrough` for its own pane and asks the terminal around
-tmux what it is, over SSH too: a terminal with sixel gets its images through tmux (nothing to set
-up in tmux), and a VTE without it gets octants, with a note on entering the pixel view saying
-how to turn sixel on in GNOME Terminal for full resolution.
-
-GNOME Terminal and other VTE terminals (Linux Mint, Ubuntu, Debian) can show sixel images, but
-it is off until turned on: Preferences → your profile → Compatibility → *Enable SIXEL images*
-(or `gsettings set "org.gnome.Terminal.Legacy.Profile:/org/gnome/terminal/legacy/profiles:/:$(gsettings get org.gnome.Terminal.ProfilesList default | tr -d "'")/" enable-sixel true`),
-then open a new window. VTE does not tell programs that it has sixel, so also set
-`[browser] graphics = "sixel"`; this works over SSH too.
-
-When the guess is wrong for your terminal, set `[browser] graphics` (`octants` works in any
-terminal whose font has Unicode 16's block octants). The status line names the method in use.
-Octants are eight dots a character and half blocks two: enough to see the page's layout, but
-small text is only readable zoomed in, or in the text view (Alt+P).
-
-Alt+= and Alt+- zoom the page in the pixel view (as Ctrl+wheel does), Alt+0 goes back to 100%;
-`web scale in|out|reset` does the same from the command line. The page is laid out again at
-the zoom, so text gets bigger and stays sharp (narrow pages may switch to their phone layout). Images are made on a thread of their own, and sent a
-few times a second at most while the page moves, so keys never wait behind them.
-
-Without Chromium the browser does not execute JavaScript, and its cookies are in-memory only.
+The browser does not run JavaScript, and its cookies are in-memory only.
 Agent web tools do not share browser cookies. Restored POST history entries are fetched using
 GET, without saved form data.

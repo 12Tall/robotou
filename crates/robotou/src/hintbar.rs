@@ -135,7 +135,7 @@ pub fn english(app: &App) -> (Vec<Hint>, usize) {
         .filter(|p| p.wants_esc())
         .map(|p| p.esc_hint());
     let global = if let Some(label) = esc_hint {
-        // The pane takes Esc (a full-screen program, the page in the pixel view, something to
+        // The pane takes Esc (a full-screen program, something to
         // cancel); robotou's shortcuts still work.
         let mut global = vec![Hint {
             key: "Esc".into(),

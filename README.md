@@ -11,7 +11,7 @@ A terminal workspace (TUI) for coding, AI agents, SQL and office work, written i
 - Multi-file editor with syntax highlighting, find/replace, system clipboard and LSP integration.
 - Shell terminal tabs and a Git panel with log, diffs, stage/unstage, commit and push.
 - Multi-provider AI chats, context mentions and approval-gated editing, command and network tools.
-- Browser with page tabs, history, forms and Agent web tools; with a Chromium installed, pages run their JavaScript, and a pixel view shows them as Chromium draws them (Kitty, iTerm2, sixel or half blocks).
+- Text browser with page tabs, history, forms and Agent web tools (no JavaScript).
 - SQLite workspace with read-only-by-default connections, SQL editing, schema browsing and capped results.
 - 2FA codes (TOTP, HOTP, Steam) in an encrypted vault that is also an Ente Auth export; imports Ente's plain and encrypted exports.
 - Mail over IMAP and SMTP: several accounts in an encrypted vault, password or Microsoft/Google sign-in; read, write, reply, forward.

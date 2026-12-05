@@ -681,115 +681,13 @@ fn hint_codes_are_letters_then_pairs() {
     assert_eq!(many[9], "sa");
 }
 
-/// With Chromium: the page's scripts run in the text view; the pixel view draws frames and
-/// sends keys to the page, and the text view comes back at the page it ended on. Skipped when
-/// there is no Chromium on this machine.
+/// A `config.toml` from when the browser could use Chromium still loads; its keys are ignored.
 #[test]
-fn chromium_text_view_runs_scripts_and_the_pixel_view_takes_keys() {
-    let _one = crate::chromium::one_chromium_test();
-    if crate::chromium::find(None).is_none() {
-        eprintln!("no Chromium here: skipped");
-        return;
-    }
-    install_test_agent();
-    // The app-wide Chromium this test starts is stopped when it ends, passed or not.
-    struct Stop;
-    impl Drop for Stop {
-        fn drop(&mut self) {
-            crate::chromium::shutdown();
-        }
-    }
-    let _stop = Stop;
-    let base = serve(|req: &Req| {
-        if req.target.starts_with("/two") {
-            Reply::text(200, "<title>Two</title><h1>page two</h1>")
-        } else {
-            Reply::text(
-                200,
-                "<title>One</title><div id=app></div><script>document.getElementById('app')\
-                 .innerHTML = '<p>made by script</p><a href=\"/two\">next</a>'</script>",
-            )
-        }
-    });
-    let mut pane = BrowserPane::new();
-    pane.configure("[browser]\nengine = \"chromium\"\n")
+fn old_chromium_settings_are_ignored() {
+    let settings = Settings::default()
+        .with_config(
+            "[browser]\nengine = \"chromium\"\nchromium = \"/usr/bin/chromium\"\ngraphics = \"kitty\"\nhome = \"about:blank\"\n",
+        )
         .unwrap();
-    // Chromium's first start can take a while on a busy machine: not `open`, which allows 5 s.
-    let mut ctx = Ctx::new();
-    assert!(pane.run_command("browser.open", &[format!("{base}/one")], &mut ctx));
-    settle_long(&mut pane);
-    assert!(
-        screen(&mut pane).contains("made by script"),
-        "{}",
-        screen(&mut pane)
-    );
-
-    key(&mut pane, KeyCode::Char('p'), KeyModifiers::ALT);
-    assert!(pane.pixel_view());
-    // Frames come once the view is drawn.
-    let start = Instant::now();
-    loop {
-        draw(&mut pane, 80, 24);
-        if pane.pixels.as_ref().is_some_and(|v| v.shown_any()) {
-            break;
-        }
-        assert!(start.elapsed() < Duration::from_secs(10), "no frame drawn");
-        thread::sleep(Duration::from_millis(50));
-    }
-    // Alt+= zooms: the page is laid out again and frames come at the new zoom.
-    key(&mut pane, KeyCode::Char('='), KeyModifiers::ALT);
-    let method = pane.pixels.as_ref().unwrap().method();
-    assert!(method.ends_with("125%"), "{method}");
-    let start = Instant::now();
-    loop {
-        draw(&mut pane, 80, 24);
-        if pane.pixels.as_ref().is_some_and(|v| v.shown_any()) {
-            break;
-        }
-        assert!(
-            start.elapsed() < Duration::from_secs(10),
-            "no frame after zooming"
-        );
-        thread::sleep(Duration::from_millis(50));
-    }
-    key(&mut pane, KeyCode::Char('0'), KeyModifiers::ALT);
-    assert!(!pane.pixels.as_ref().unwrap().method().contains('%'));
-    press(&mut pane, KeyCode::Tab);
-    press(&mut pane, KeyCode::Enter);
-    let start = Instant::now();
-    while pane
-        .pixels
-        .as_ref()
-        .and_then(|v| v.page().url())
-        .is_none_or(|u| !u.path().starts_with("/two"))
-    {
-        assert!(
-            start.elapsed() < Duration::from_secs(10),
-            "the link was not followed"
-        );
-        thread::sleep(Duration::from_millis(50));
-    }
-    key(&mut pane, KeyCode::Char('p'), KeyModifiers::ALT);
-    assert!(!pane.pixel_view());
-    settle_long(&mut pane);
-    assert_eq!(url_of(&pane), format!("{base}/two"));
-    assert!(screen(&mut pane).contains("page two"));
-}
-
-/// Like `settle`, with time for Chromium.
-fn settle_long(pane: &mut BrowserPane) {
-    let start = Instant::now();
-    loop {
-        pane.tick();
-        if !pane.tabs().iter().any(PageTab::is_loading) {
-            return;
-        }
-        assert!(
-            start.elapsed() < Duration::from_secs(30),
-            "page did not load: {} · {:?}",
-            url_of(pane),
-            pane.status()
-        );
-        thread::sleep(Duration::from_millis(10));
-    }
+    assert_eq!(settings.home, "about:blank");
 }
