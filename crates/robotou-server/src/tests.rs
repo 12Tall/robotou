@@ -267,8 +267,19 @@ fn one_server_per_place_and_stop_ends_it() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(thread.join().unwrap().is_ok());
+    watchdog.step("open the pipe of a stopped server");
+    match server.place.connect() {
+        Err(_) => {}
+        Ok(_) => {
+            watchdog.step("the pipe of a stopped server opened");
+            panic!("the pipe of a stopped server opened");
+        }
+    }
     watchdog.step("connect to a stopped server");
-    assert!(Client::connect(&server.place).is_err(), "nobody answers");
+    if Client::connect(&server.place).is_ok() {
+        watchdog.step("a stopped server answered");
+        panic!("a stopped server answered");
+    }
     watchdog.step("drop the attached client");
     drop(session);
     watchdog.step("drop the test server");
