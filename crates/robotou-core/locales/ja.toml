@@ -171,6 +171,7 @@
 "cannot replace {exe}" = "{exe} を置き換えられません"
 "cannot run git {command}" = "git {command} を実行できません"
 "cannot run powershell" = "powershell を実行できません"
+"cannot read the zip archive" = "zip アーカイブを読めません"
 "cannot run tar to unpack the download" = "ダウンロードを展開する tar を実行できません"
 "cannot run {program}: {e}" = "{program} を実行できません：{e}"
 "cannot split here" = "ここでは分割できません"

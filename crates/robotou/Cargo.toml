@@ -43,6 +43,7 @@ tempfile.workspace = true
 ureq.workspace = true
 directories.workspace = true
 sha2.workspace = true
+zip.workspace = true
 toml_edit = "0.25.21"
 
 [dev-dependencies]

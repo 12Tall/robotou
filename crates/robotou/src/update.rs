@@ -327,20 +327,38 @@ fn unpack(release: &Release, bytes: &[u8], work: &Path) -> Result<()> {
 /// against the release's SHA-256, and the hex SHA-256 of the binary itself.
 pub fn binary_for_host(release: &Release) -> Result<(Vec<u8>, String)> {
     let bytes = download(release)?;
-    let work = tempfile::Builder::new()
-        .prefix("robotou-host-")
-        .tempdir()
-        .context(t!("cannot make a temporary folder"))?;
-    unpack(release, &bytes, work.path())?;
-    let name = if release.asset.contains("windows") {
-        "robotou.exe"
+    let binary = if release.asset.ends_with(".zip") {
+        // A Windows host's build: read here, since tar on Linux or macOS may not read a zip.
+        exe_in_zip(&bytes, "robotou.exe")?
     } else {
-        "robotou"
+        let work = tempfile::Builder::new()
+            .prefix("robotou-host-")
+            .tempdir()
+            .context(t!("cannot make a temporary folder"))?;
+        unpack(release, &bytes, work.path())?;
+        let file = find(work.path(), "robotou")
+            .with_context(|| t!("no {name} in the download", name = "robotou"))?;
+        std::fs::read(&file)?
     };
-    let file = find(work.path(), name).with_context(|| t!("no {name} in the download", name))?;
-    let binary = std::fs::read(&file)?;
     let digest = hex(&Sha256::digest(&binary));
     Ok((binary, digest))
+}
+
+/// The file `name` (in any folder) of the zip archive `bytes`.
+fn exe_in_zip(bytes: &[u8], name: &str) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
+        .context(t!("cannot read the zip archive"))?;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i)?;
+        let path = entry.name()?.replace('\\', "/");
+        if path.rsplit('/').next() == Some(name) {
+            let mut binary = Vec::new();
+            entry.read_to_end(&mut binary)?;
+            return Ok(binary);
+        }
+    }
+    bail!(t!("no {name} in the download", name))
 }
 
 /// Downloads `release`, checks it, and puts its binary in place of `exe`.
@@ -553,6 +571,30 @@ pub fn check_in_background(settings: UpdateSettings) -> Option<std::sync::mpsc::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Windows build is read from its zip here, whatever tar this machine has.
+    #[test]
+    fn a_windows_build_is_read_from_its_zip() {
+        use std::io::Write;
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut buf);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zip.start_file("robotou/README.md", options).unwrap();
+            zip.write_all(b"readme").unwrap();
+            zip.start_file("robotou/robotou.exe", options).unwrap();
+            zip.write_all(&b"MZ binary ".repeat(100)).unwrap();
+            zip.finish().unwrap();
+        }
+        let bytes = buf.into_inner();
+        assert_eq!(
+            exe_in_zip(&bytes, "robotou.exe").unwrap(),
+            b"MZ binary ".repeat(100)
+        );
+        assert!(exe_in_zip(&bytes, "robotou").is_err());
+        assert!(exe_in_zip(b"not a zip", "robotou.exe").is_err());
+    }
 
     /// The real nightly for a host: downloaded, checked, unpacked to its binary. Needs the
     /// network: `cargo test -p robotou -- --ignored the_nightly_for_a_linux_host`.

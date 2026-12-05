@@ -41,6 +41,7 @@ url = "2"
 rusqlite = { version = "0.39", features = ["bundled", "extra_check", "hooks", "limits"] }
 tempfile = "3"
 sha2 = "0.10"
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [profile.release]
 lto = "thin"
