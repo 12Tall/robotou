@@ -2328,3 +2328,53 @@ fn ui_hints_off_gives_the_hint_row_to_the_panes() {
     assert_eq!(without.hint.height, 0);
     assert_eq!(without.body.height, with.body.height + 1);
 }
+
+#[test]
+fn a_stack_of_panes_shows_tabs_that_keys_clicks_and_sessions_follow() {
+    let mut app = App::new_default();
+    let first = app.focused_id();
+    app.execute("stack.new", Vec::new()).unwrap();
+    let second = app.focused_id();
+    assert_ne!(first, second);
+    assert_eq!(app.ws.active_tab().layout.stack_of(first), [first, second]);
+    // The header lists both panes; the new one is shown, the first is a tab to click.
+    draw(&mut app);
+    let tab_of = |app: &App, id: robotou_core::PaneId| {
+        app.hitmap
+            .entries
+            .iter()
+            .find(|(_, hit)| *hit == Hit::StackTab(id))
+            .map(|(rect, _)| *rect)
+            .expect("a tab for the pane")
+    };
+    let at = tab_of(&app, first);
+    click(&mut app, at.x + 1, at.y);
+    assert_eq!(app.focused_id(), first);
+    // Alt+→ past the pane's last file goes to the next pane, and round.
+    app.execute("subtab.next", Vec::new()).unwrap();
+    assert_eq!(app.focused_id(), second);
+    app.execute("subtab.next", Vec::new()).unwrap();
+    assert_eq!(app.focused_id(), first);
+    app.execute("stack.prev", Vec::new()).unwrap();
+    assert_eq!(app.focused_id(), second);
+
+    // The stack survives a session.
+    let dir = std::env::temp_dir().join(format!("robotou-stack-test-{}", std::process::id()));
+    let path = dir.join("stack.json");
+    save_session(&path, &app.capture()).expect("save");
+    let loaded = load_session(&path).expect("load");
+    let _ = std::fs::remove_dir_all(&dir);
+    let back = App::from_session(loaded, "stack", Keymap::defaults());
+    assert_eq!(back.ws.tabs[0].layout, app.ws.tabs[0].layout);
+
+    // A middle click on a tab closes that pane; one left ends the stack.
+    draw(&mut app);
+    let at = tab_of(&app, second);
+    app.handle_mouse_at(
+        mouse(MouseEventKind::Down(MouseButton::Middle), at.x + 1, at.y),
+        Instant::now(),
+    );
+    assert_eq!(app.ws.active_tab().layout.stack_of(first), [first]);
+    assert_eq!(app.focused_id(), first);
+    assert!(!app.panes.contains_key(&second));
+}

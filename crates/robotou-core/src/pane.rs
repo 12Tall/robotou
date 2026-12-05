@@ -481,6 +481,11 @@ pub trait Pane {
     fn sub_tab_count(&self) -> usize {
         0
     }
+    /// Which sub-tab is shown, counted from 0. Alt+←/→ go on to the next pane of a stack past
+    /// the first or last one.
+    fn active_sub_tab(&self) -> usize {
+        0
+    }
     /// The selected text of the active editor buffer; `None` when nothing is selected or the
     /// pane is not an editor.
     fn selection_text(&self) -> Option<String> {

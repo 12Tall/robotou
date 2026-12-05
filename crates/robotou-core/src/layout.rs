@@ -36,10 +36,13 @@ pub const MAX_RATIO: f32 = 0.9;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum Layout {
-    /// A single pane.
+    /// A single pane, or a stack of panes shown one at a time as tabs.
     Leaf {
         /// The pane shown here.
         pane: PaneId,
+        /// Every pane of the stack, in tab order, `pane` among them; empty for a lone pane.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        stack: Vec<PaneId>,
     },
     /// Two children separated by a boundary.
     Split {
@@ -57,7 +60,10 @@ pub enum Layout {
 impl Layout {
     /// A tree holding one pane.
     pub fn leaf(pane: PaneId) -> Self {
-        Layout::Leaf { pane }
+        Layout::Leaf {
+            pane,
+            stack: Vec::new(),
+        }
     }
 
     /// Splits the leaf `target`, putting `new` beside it. Returns false if `target` is not
@@ -71,7 +77,7 @@ impl Layout {
 
     fn split_inner(&mut self, target: PaneId, dir: SplitDir, new: PaneId) -> bool {
         match self {
-            Layout::Leaf { pane } if *pane == target => {
+            Layout::Leaf { pane, .. } if *pane == target => {
                 *self = Layout::Split {
                     dir,
                     ratio: 0.5,
@@ -89,37 +95,132 @@ impl Layout {
 
     /// Removes the pane `id`; its sibling takes the place of the parent split. Returns false
     /// if `id` is missing or is the only pane (the tree never becomes empty).
+    /// A pane of a stack leaves the stack instead, and the tab after it (else before it) shows.
     pub fn remove(&mut self, id: PaneId) -> bool {
+        if self.leave_stack(id) {
+            return true;
+        }
         if let Layout::Leaf { .. } = self {
             return false;
         }
         self.remove_inner(id)
     }
 
+    /// Takes `id` out of the stack of two or more panes holding it.
+    fn leave_stack(&mut self, id: PaneId) -> bool {
+        match self {
+            Layout::Leaf { pane, stack } => {
+                let Some(at) = stack.iter().position(|p| *p == id) else {
+                    return false;
+                };
+                stack.remove(at);
+                if *pane == id {
+                    *pane = stack[at.min(stack.len() - 1)];
+                }
+                if stack.len() == 1 {
+                    stack.clear();
+                }
+                true
+            }
+            Layout::Split { a, b, .. } => a.leave_stack(id) || b.leave_stack(id),
+        }
+    }
+
+    /// The panes of the stack holding `id`, in tab order: just `id` for a lone pane, empty when
+    /// `id` is not in the tree.
+    pub fn stack_of(&self, id: PaneId) -> Vec<PaneId> {
+        match self {
+            Layout::Leaf { pane, stack } if stack.is_empty() => {
+                if *pane == id {
+                    vec![id]
+                } else {
+                    Vec::new()
+                }
+            }
+            Layout::Leaf { stack, .. } => {
+                if stack.contains(&id) {
+                    stack.clone()
+                } else {
+                    Vec::new()
+                }
+            }
+            Layout::Split { a, b, .. } => {
+                let found = a.stack_of(id);
+                if found.is_empty() {
+                    b.stack_of(id)
+                } else {
+                    found
+                }
+            }
+        }
+    }
+
+    /// Puts `new` into the stack of `target` (making one if `target` stands alone), right after
+    /// the tab shown there, and shows it. Returns false if `target` is not in the tree.
+    pub fn stack_onto(&mut self, target: PaneId, new: PaneId) -> bool {
+        match self {
+            Layout::Leaf { pane, stack } => {
+                if stack.is_empty() {
+                    if *pane != target {
+                        return false;
+                    }
+                    stack.push(*pane);
+                } else if !stack.contains(&target) {
+                    return false;
+                }
+                let at = stack
+                    .iter()
+                    .position(|p| p == pane)
+                    .map_or(stack.len(), |i| i + 1);
+                stack.insert(at, new);
+                *pane = new;
+                true
+            }
+            Layout::Split { a, b, .. } => a.stack_onto(target, new) || b.stack_onto(target, new),
+        }
+    }
+
+    /// Shows `id` in its stack. Returns false if `id` is not in the tree.
+    pub fn show(&mut self, id: PaneId) -> bool {
+        match self {
+            Layout::Leaf { pane, stack } => {
+                if *pane == id {
+                    return true;
+                }
+                if stack.contains(&id) {
+                    *pane = id;
+                    return true;
+                }
+                false
+            }
+            Layout::Split { a, b, .. } => a.show(id) || b.show(id),
+        }
+    }
+
     fn remove_inner(&mut self, id: PaneId) -> bool {
         let Layout::Split { a, b, .. } = self else {
             return false;
         };
-        if matches!(**a, Layout::Leaf { pane } if pane == id) {
+        if matches!(**a, Layout::Leaf { pane, .. } if pane == id) {
             *self = std::mem::replace(&mut **b, Layout::leaf(id));
             return true;
         }
-        if matches!(**b, Layout::Leaf { pane } if pane == id) {
+        if matches!(**b, Layout::Leaf { pane, .. } if pane == id) {
             *self = std::mem::replace(&mut **a, Layout::leaf(id));
             return true;
         }
         a.remove_inner(id) || b.remove_inner(id)
     }
 
-    /// True when `id` is a leaf of this tree.
+    /// True when `id` is a pane of this tree, shown or in a stack.
     pub fn contains(&self, id: PaneId) -> bool {
         match self {
-            Layout::Leaf { pane } => *pane == id,
+            Layout::Leaf { pane, stack } => *pane == id || stack.contains(&id),
             Layout::Split { a, b, .. } => a.contains(id) || b.contains(id),
         }
     }
 
-    /// All pane ids, left to right / top to bottom.
+    /// All pane ids, left to right / top to bottom, the panes of a stack in tab order.
     pub fn pane_ids(&self) -> Vec<PaneId> {
         let mut out = Vec::new();
         self.collect_ids(&mut out);
@@ -128,7 +229,8 @@ impl Layout {
 
     fn collect_ids(&self, out: &mut Vec<PaneId>) {
         match self {
-            Layout::Leaf { pane } => out.push(*pane),
+            Layout::Leaf { pane, stack } if stack.is_empty() => out.push(*pane),
+            Layout::Leaf { stack, .. } => out.extend(stack.iter().copied()),
             Layout::Split { a, b, .. } => {
                 a.collect_ids(out);
                 b.collect_ids(out);
@@ -145,7 +247,7 @@ impl Layout {
 
     fn collect_rects(&self, area: Rect, out: &mut Vec<(PaneId, Rect)>) {
         match self {
-            Layout::Leaf { pane } => out.push((*pane, area)),
+            Layout::Leaf { pane, .. } => out.push((*pane, area)),
             Layout::Split { dir, ratio, a, b } => {
                 let (ra, rb) = split_rect(area, *dir, *ratio);
                 a.collect_rects(ra, out);
@@ -334,6 +436,58 @@ mod tests {
 
     fn p(n: u64) -> PaneId {
         PaneId(n)
+    }
+
+    #[test]
+    fn a_stack_shows_one_pane_and_keeps_its_tab_order() {
+        let mut l = Layout::leaf(p(1));
+        assert!(l.split(p(1), SplitDir::Right, p(2)));
+        assert!(l.stack_onto(p(1), p(3)));
+        assert!(l.stack_onto(p(3), p(4)));
+        // Each new one comes after the shown tab and shows.
+        assert_eq!(l.stack_of(p(1)), [p(1), p(3), p(4)]);
+        assert_eq!(l.stack_of(p(2)), [p(2)]);
+        assert_eq!(l.pane_ids(), [p(1), p(3), p(4), p(2)]);
+        let shown: Vec<PaneId> = l
+            .rects(Rect::new(0, 0, 80, 20))
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(shown, [p(4), p(2)]);
+        assert!(l.contains(p(3)));
+        assert!(l.show(p(1)));
+        assert!(l.stack_onto(p(1), p(5)));
+        assert_eq!(l.stack_of(p(1)), [p(1), p(5), p(3), p(4)]);
+        // Closing the shown tab shows the one after it; the last one alone ends the stack.
+        assert!(l.remove(p(5)));
+        assert_eq!(l.rects(Rect::new(0, 0, 80, 20))[0].0, p(3));
+        assert!(l.remove(p(3)) && l.remove(p(4)));
+        assert_eq!(l, {
+            let mut m = Layout::leaf(p(1));
+            m.split(p(1), SplitDir::Right, p(2));
+            m
+        });
+        // A stack at the root can lose a tab, though a lone root pane cannot go.
+        let mut root = Layout::leaf(p(1));
+        assert!(root.stack_onto(p(1), p(2)));
+        assert!(root.remove(p(2)));
+        assert!(!root.remove(p(1)));
+        assert!(!root.stack_onto(p(9), p(3)));
+        assert!(!root.show(p(9)));
+    }
+
+    #[test]
+    fn a_stack_is_saved_and_an_older_leaf_loads_as_one_pane() {
+        let mut l = Layout::leaf(p(1));
+        l.stack_onto(p(1), p(2));
+        let text = serde_json::to_string(&l).unwrap();
+        assert_eq!(serde_json::from_str::<Layout>(&text).unwrap(), l);
+        let old: Layout = serde_json::from_str(r#"{"type":"leaf","pane":7}"#).unwrap();
+        assert_eq!(old, Layout::leaf(p(7)));
+        // A lone pane is saved as before.
+        assert!(!serde_json::to_string(&Layout::leaf(p(7)))
+            .unwrap()
+            .contains("stack"));
     }
 
     fn area() -> Rect {

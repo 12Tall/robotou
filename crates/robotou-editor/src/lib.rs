@@ -785,6 +785,9 @@ impl Pane for EditorPane {
     fn sub_tab_count(&self) -> usize {
         self.buffers.len()
     }
+    fn active_sub_tab(&self) -> usize {
+        self.active
+    }
 
     fn render(&mut self, area: Rect, screen: &mut Screen, focused: bool) {
         if self.buffers.get(self.active).is_none() {
