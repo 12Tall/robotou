@@ -1,0 +1,197 @@
+# UX-9: simpler keys, one command palette, mouse in every panel
+
+Status: design, 2026-12-05. Decisions the user made (plan inputs U-094 to U-097):
+
+- **Keys** follow JetBrains by default; VS Code is a preset to switch to.
+- **Commands**: one palette replaces the Esc command line, the Esc `/` shortcut menu, the
+  command drawer and the two-Enter pick. Esc only cancels.
+- **Mouse**: toolbars in each panel, tooltips (also by themselves, on hover), drag and drop,
+  everything clickable with a right-click menu, and completion as you type.
+
+## Today, and what is wrong with it
+
+Five ways in: Esc opens a typed command line (`<pane> <action>`, a picked command runs on the
+second Enter); Esc then `/` opens a shortcut menu; Ctrl+Shift+A opens a drawer of commands by
+category over the command line; Ctrl+Shift+N a go-to-file popup; a right-click menu. The input
+row names a mode (`WORK`, `MENU`, `COMMAND`, …) so it is clear where keys go. Esc means
+"command line" unless the pane wants it, so its meaning changes with the pane. The keys are
+mostly JetBrains' (Ctrl+B, Alt+F7, Shift+F6, Ctrl+Alt+L, Alt+Enter) but Alt+1…9 focus pane
+numbers that are only shown in the shortcut menu.
+
+A user coming from an IDE has to learn modes, two Enters and pane-prefixed names before doing
+anything. The IDEs have one search box and keys that mean the same everywhere.
+
+## 1. The palette (UX-9.2)
+
+One popup, centred near the top of the screen over the panes, as wide as 80% of the screen (at
+most 100 columns), an input line on top and up to 14 rows under it. It is the only way to find
+a command, a file or a place by typing.
+
+### Opening it
+
+| Key (JetBrains) | Opens with | Fallback where the terminal cannot tell the key apart |
+| --- | --- | --- |
+| Ctrl+Shift+A | `>` commands | Alt+A |
+| Ctrl+Shift+N | files | Alt+N |
+| Ctrl+E | recent files | |
+| Ctrl+Alt+Shift+N | `@` symbols of the file | Alt+Shift+N |
+| Ctrl+G (editor) | `:` line | |
+
+JetBrains' double Shift (Search Everywhere) cannot be detected in a terminal: terminals report no
+key releases, and Shift alone is not a key event. Deleting the prefix from any of the above gives
+everything; the `🔍` at the right of the tab bar opens it too.
+
+### What it searches
+
+| Prefix | Rows |
+| --- | --- |
+| (none) | everything: recent items first, then files, commands and settings, in groups with a heading |
+| `>` | commands |
+| `@` | symbols of the focused file (LSP `textDocument/documentSymbol`; without a server, says so) |
+| `:` | `:<line>[:<col>]` in the focused editor |
+| `?` | the prefixes, as rows that fill them in |
+
+Matching is fuzzy (nucleo, as go-to-file uses today). Ranking: the match score, then recency
+(the last 50 commands and files run from the palette, kept in `<data>/palette.json`), then the
+focused pane's commands before others. A command row shows its title (translated), its category
+dimmed, and its key at the right, as bound in the focused pane's context. A file row shows the
+name, then its folder dimmed. A settings row opens the Settings tab at that key.
+
+### Running
+
+- **Enter runs** the selected row. There is no second Enter.
+- A command that needs arguments asks for them in the same box: the prompt becomes the command's
+  title (`Save session as ›`), the existing completions are offered (session names, folders,
+  hosts, files), Enter runs, Esc goes back to the list. `[optional]` arguments may be left empty.
+- A whole command line still works after `>`: `>term run make`, `>session save work`,
+  `>git commit fix the build`. The command names stay what they are (`<pane> <action>`, the
+  focused pane's actions bare); they are the ids the keymap, the docs and user keymaps use.
+- Mouse: a click on a row runs it, the wheel scrolls, a click outside closes the palette.
+- Esc closes it. ↑↓, PgUp/PgDn choose; Tab fills the selected command into the line (to add
+  arguments).
+
+### What goes away
+
+The Esc command line, the Esc `/` shortcut menu and its pane numbers, the command drawer and its
+categories, the two-Enter pick, the go-to-file popup (now the palette without a prefix), and the
+`sql›` / `ask›` plain-text modes of the command line (the SQL pane and the agent have their own
+inputs). Per-tab command history becomes the palette's recent list. `keys` opens the palette on
+`>` with every command and its key.
+
+## 2. Keys (UX-9.3)
+
+### Esc
+
+Esc goes to the focused pane and only cancels: closes a popup, a search, a selection; in the
+terminal it is the program's. It never opens anything.
+
+### The JetBrains table (default)
+
+Kept as today: Ctrl+F/R find and replace, F3/Shift+F3, Ctrl+G line, Ctrl+B definition, Alt+F7
+usages, Ctrl+Q hover, Ctrl+Space completion, Shift+F6 rename, Ctrl+Alt+L format, Alt+Enter quick
+fix, Ctrl+Tab / Ctrl+Shift+Tab files, Ctrl+F4 close, Ctrl+Alt+←/→ back/forward, F2/Shift+F2
+problems, F5/Shift+F5/F9/F10/F11/Shift+F11 debug, Shift+F10 context menu, Alt+F12 terminal,
+Ctrl+Alt+S save session.
+
+Changed to JetBrains' meaning:
+
+| Key | Was | Becomes |
+| --- | --- | --- |
+| Alt+1 | focus pane 1 | files panel (show and focus; again hides) |
+| Alt+9 | focus pane 9 | git panel |
+| Alt+6 | focus pane 6 | Problems |
+| Alt+5 | focus pane 5 | Debug |
+| Alt+2…4, 7, 8 | focus pane n | unbound (free for the user) |
+| Ctrl+Shift+F12 | — | hide every panel (editor only); again brings them back |
+| Ctrl+E | — | recent files in the palette |
+| Esc | command line | the pane's own (cancel) |
+| Ctrl+Alt+Shift+N | — | symbols in the palette |
+
+robotou's own keys that JetBrains has no meaning for stay: Alt+O workspaces, Alt+D changes,
+Ctrl+Alt+D detach, Ctrl+Alt+P ports, Alt+PgUp/PgDn workspace tabs, Alt+←/→ sub-tabs, Alt+T/W new
+and close sub-tab, Alt+Shift+arrows focus, Ctrl+Alt+Shift+arrows resize, Ctrl+Alt+\ and
+Ctrl+Alt+- split. The agent has no JetBrains key; it gets Alt+0 (JetBrains' commit window, which
+robotou does not have).
+
+### The VS Code preset
+
+`[keys] preset = "vscode"` in `config.toml` (also in the Settings tab). It replaces the table
+above with: Ctrl+P files, Ctrl+Shift+P and F1 commands, Ctrl+Shift+O symbols, Ctrl+G line, F12
+definition, Shift+F12 usages, F2 rename, Ctrl+. quick fix, Shift+Alt+F format, Ctrl+K Ctrl+I
+hover (Ctrl+K then Ctrl+I), Ctrl+` terminal, Ctrl+B files panel, Ctrl+Shift+E files, Ctrl+Shift+G
+git, Ctrl+Shift+M problems, Ctrl+W close, Ctrl+Tab files, Alt+←/→ back/forward, F8/Shift+F8
+problems, F5/Shift+F5/F9/F10/F11/Shift+F11 debug (the same as JetBrains). Its fallbacks: Alt+P
+files, Alt+Shift+P commands. A user `keymap.toml` applies over either preset as today.
+
+### Keys the terminal may not report
+
+Ctrl+Shift+letter arrives as Ctrl+letter, and Ctrl+` / Ctrl+. as nothing, unless the terminal
+speaks the kitty keyboard protocol (robotou asks for it at start: kitty, WezTerm, foot, Ghostty,
+recent Konsole and Windows Terminal do). Every palette key has an Alt fallback in the table
+above; `keys` lists both. The hint row shows the fallback when the terminal did not take the
+protocol.
+
+### The bottom rows
+
+The mode label goes (there is one mode). The input row shows the focused pane's main keys and,
+always, `Ctrl+Shift+A actions` (or its fallback). Clicking a hint still does what it says.
+
+## 3. Mouse (UX-9.4)
+
+### Framework, shared by every panel
+
+- **Toolbar**: a pane may offer buttons (`Pane::toolbar() -> Vec<Tool>`: a short label or symbol,
+  a command with arguments, a tooltip). The app draws them at the right of the pane's title row
+  and turns clicks into the command. A button that does not apply now is dimmed.
+- **Tooltips**: the app keeps the pointer position from mouse-move events (robotou already asks
+  the terminal for them). When the pointer rests 600 ms on a hit-map entry that has a tooltip
+  (toolbar button, tab, hint, status item, gutter mark, diagnostic), a one- or two-line box
+  shows it near the pointer, with the command's key. It goes when the pointer moves or a key is
+  pressed. `[ui] tooltips = false` turns them off.
+- **Hover in code**: resting 800 ms on a word in the editor asks the language server for hover
+  and shows it as Ctrl+Q does; on a diagnostic, its message.
+- **Context menus**: every pane has a right-click menu (today some panes fall back to their Esc
+  menu, which goes away). Each ends with `All actions…` (the palette on `>`).
+- **Drag**: the app tracks a drag from mouse-down to mouse-up and gives the pane both ends:
+  panes use it for selection, moving rows and reordering tabs.
+
+### Per panel
+
+| Panel | Toolbar | Click / double-click | Drag | Hover |
+| --- | --- | --- | --- | --- |
+| Tab bar | `🔍` palette | click tab; middle-click close | reorder tabs | tab: workspace and folder |
+| Files | new file, new folder, refresh, collapse all | select / open or fold | file onto folder: move (asks) | full path, size |
+| Editor | — (file tabs carry `×`) | cursor; double word; triple line; Ctrl+click definition; gutter: breakpoint | select; reorder file tabs; scrollbar | LSP hover, diagnostic message, gutter marks |
+| Terminal | new, split, kill | sub-tab; click passes to programs that ask for the mouse | select | sub-tab: command and folder |
+| Git | refresh, commit, push, pull | file: diff; double: open; status letter: stage/unstage | — | commit: author, date, message |
+| SQL | run, run all, stop | tree item; result cell selects; header sorts | column width | cell: full value |
+| Agent | new chat, stop | tool cards: expand; Approve / Deny buttons | select text | — |
+| Problems, Usages, Sessions, Debug | Debug: continue, step over/in/out, stop | select / go | — | full text |
+| Web, OTP, Mail, Settings | Web: back, forward, reload; Mail: write, refresh | rows and links | — | link target |
+| Status bar | — | place: go to line (`:`); connection: ssh menu; message: last messages | — | full message |
+| Split dividers | — | — | resize | — |
+
+### Completion as you type
+
+In the editor, typing an identifier character opens completion by itself after 150 ms when the
+word has at least one character (as JetBrains does); the language server's trigger characters
+still open it at once. Enter or Tab takes the item; Esc closes it, and it stays closed until the
+word ends. `[editor] auto_complete = false` goes back to Ctrl+Space only. The palette completes
+as you type already.
+
+## Order of work and checks
+
+1. **UX-9.2 palette**, with the old entry points removed in the same PR so there is never two
+   ways. Tests: ranking, prefixes, argument prompt, `>` full lines, recent list, mouse rows,
+   snapshots of the popup.
+2. **UX-9.3 keys**: Esc, the JetBrains changes, the VS Code preset, `keys`, the hint row. Tests:
+   the tables parse, every palette command has a key or a fallback, preset switching, user
+   overrides over a preset.
+3. **UX-9.4a framework**: toolbar, tooltips, hover timing, drag tracking, context menus for every
+   pane. Tests on hit maps with synthetic mouse events and a fake clock.
+4. **UX-9.4b panels**, one PR per two or three panels, in the order: files, editor (including
+   completion as you type), terminal, git, SQL, agent, the list panes, the rest.
+5. docs/usage.md rewritten for each step; zh-CN and ja for every new text.
+
+Saved sessions, user keymaps (`[[bind]]`) and config files keep working: a binding to a command
+that went away (`menu.open`, `cmdline.open`) is reported once at start and skipped.
