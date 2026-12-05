@@ -301,3 +301,9 @@ useful.
 - UX-9.6b: the menu words with their entries' keys and dimmed entries, Alt+F/E/V/G/U/H, ←/→
   between menus, `≡` below 90 columns, tabs shrinking from the right. Help has Keys, What to type
   and Messages (no update or about command exists in the app yet).
+- UX-9.6c: the hint row follows the cursor (editor: selection, problem, name, unsaved; files tree:
+  file or folder) and learns in `<data>/hints.json`; `[ui] hints = "smart" | "always" | "off"` in
+  config.toml and the settings form. Panes write `>command` for a key bound in the keymap (quick
+  fix, definition, usages show the preset's key); the editor's own keys (save, copy, cut) stay
+  written out. Rename, delete and new file in the files tree are not hinted: the tree has no such
+  commands yet.

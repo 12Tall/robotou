@@ -26,12 +26,13 @@ pub struct Regions {
     pub hint: Rect,
 }
 
-/// Splits the screen into its four rows.
-pub fn regions(area: Rect) -> Regions {
+/// Splits the screen into its four rows; with `hint_row` false (`[ui] hints = "off"`) the hint
+/// row has no height and the panes get its line.
+pub fn regions(area: Rect, hint_row: bool) -> Regions {
     let [tabs, body, hint, status] = RLayout::vertical([
         Constraint::Length(1),
         Constraint::Min(0),
-        Constraint::Length(1),
+        Constraint::Length(u16::from(hint_row)),
         Constraint::Length(1),
     ])
     .areas(area);
@@ -47,7 +48,7 @@ pub fn regions(area: Rect) -> Regions {
 pub fn render(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
     app.screen = area;
-    let r = regions(area);
+    let r = regions(area, app.hint_row());
     let rects = app.pane_rects(area);
     let focused = app.focused_id();
 

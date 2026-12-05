@@ -1043,18 +1043,66 @@ impl Pane for EditorPane {
         .collect()
     }
 
+    /// What is under the cursor first (a selection, a problem, a name, unsaved text), then the
+    /// usual keys. `>command` keys show the key the command is bound to.
     fn hints(&self) -> Vec<(String, String)> {
-        [
-            ("Ctrl+S", "save"),
+        let mut out: Vec<(String, String)> = Vec::new();
+        fn add(out: &mut Vec<(String, String)>, key: &str, label: &str) {
+            if !out.iter().any(|(_, l)| l == label) {
+                out.push((key.to_string(), label.to_string()));
+            }
+        }
+        if let Some(buffer) = self.active_buffer() {
+            let (line, col) = buffer.cursor;
+            if buffer.has_selection() {
+                add(&mut out, "Ctrl+C", "copy");
+                add(&mut out, "Ctrl+X", "cut");
+                add(&mut out, "Ctrl+/", "comment");
+            }
+            let here = robotou_core::LspPos {
+                line: line as u32,
+                col: col as u32,
+            };
+            let problem = buffer.diagnostics.iter().find(|d| {
+                // An empty range marks its line's place: the cursor on that line counts.
+                let empty = d.range.start == d.range.end;
+                d.range.start <= here
+                    && (here < d.range.end || empty && here.line == d.range.start.line)
+            });
+            if let Some(problem) = problem {
+                add(&mut out, ">lsp.code_action", "quick fix");
+                let kind = match problem.severity {
+                    robotou_core::Severity::Error => "error",
+                    _ => "warning",
+                };
+                let first = problem.message.lines().next().unwrap_or_default();
+                let text: String = first.chars().take(60).collect();
+                out.push((kind.to_string(), text));
+            }
+            let on_name = buffer
+                .line_text(line)
+                .chars()
+                .nth(col)
+                .is_some_and(|c| c.is_alphanumeric() || c == '_');
+            if on_name && buffer.language.is_some() && buffer.path.is_some() {
+                add(&mut out, ">lsp.goto_definition", "definition");
+                add(&mut out, ">lsp.references", "usages");
+            }
+            if buffer.dirty() && !buffer.read_only {
+                // The editor's own key, as are the usual ones below.
+                add(&mut out, "Ctrl+S", "save");
+            }
+        }
+        for (key, label) in [
             ("Ctrl+Z", "undo"),
             ("Ctrl+D", "dup"),
             ("Ctrl+/", "comment"),
             ("Ctrl+F", "find"),
             ("Alt+←/→", "files"),
-        ]
-        .into_iter()
-        .map(|(key, label)| (key.to_string(), label.to_string()))
-        .collect()
+        ] {
+            add(&mut out, key, label);
+        }
+        out
     }
 
     fn save_state(&self) -> Value {
@@ -1379,6 +1427,45 @@ mod tests {
         assert_eq!(back.buffers().len(), 1);
         assert_eq!(back.active_buffer().unwrap().name(), "a.txt");
         assert_eq!(back.active_buffer().unwrap().cursor, (0, 0));
+    }
+
+    #[test]
+    fn hints_follow_what_is_under_the_cursor() {
+        let dir = tempfile_dir("hints");
+        let file = dir.join("main.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+        let mut pane = EditorPane::new();
+        pane.open(&file).unwrap();
+        let labels = |pane: &EditorPane| -> Vec<String> {
+            pane.hints().into_iter().map(|(_, label)| label).collect()
+        };
+        // On a name of a saved file: definition and usages first, no save.
+        let shown = labels(&pane);
+        assert_eq!(shown[..2], ["definition", "usages"], "{shown:?}");
+        assert!(!shown.contains(&"save".to_string()));
+        // A problem under the cursor: quick fix and its message.
+        pane.set_diagnostics(vec![robotou_core::Diagnostic {
+            range: robotou_core::LspRange {
+                start: robotou_core::LspPos { line: 0, col: 0 },
+                end: robotou_core::LspPos { line: 0, col: 2 },
+            },
+            severity: robotou_core::Severity::Error,
+            message: "boom\nmore".into(),
+            source: None,
+            code: None,
+        }]);
+        let hints = pane.hints();
+        assert_eq!(hints[0], (">lsp.code_action".into(), "quick fix".into()));
+        assert_eq!(hints[1], ("error".into(), "boom".into()));
+        pane.set_diagnostics(Vec::new());
+        // A selection: copy, cut and comment first; unsaved: save, by the command's key.
+        press(&mut pane, KeyCode::Right, KeyModifiers::SHIFT);
+        assert_eq!(labels(&pane)[..3], ["copy", "cut", "comment"]);
+        press(&mut pane, KeyCode::Char('x'), KeyModifiers::NONE);
+        assert!(pane
+            .hints()
+            .contains(&("Ctrl+S".to_string(), "save".to_string())));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

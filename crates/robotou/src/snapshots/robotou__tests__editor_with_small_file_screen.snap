@@ -31,5 +31,5 @@ expression: screen(&mut app)
 "                           │                                                                        "
 "                           │                                                                        "
 "                           │                                                                        "
-"  Ctrl+S save  Ctrl+Z undo  Ctrl+D dup  Ctrl+Shift+N search  Ctrl+Shift+A all actions               "
+"  Ctrl+Z undo  Ctrl+D dup  Ctrl+/ comment  Ctrl+Shift+N search  Ctrl+Shift+A all actions            "
 " ⌂ local │ ⊘ 0  ⚠ 0  code › hello.rs                                          │ Ln 2, Col 20 │ Rust "

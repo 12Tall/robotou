@@ -681,18 +681,33 @@ impl Pane for FilesPane {
         .collect()
     }
 
+    /// For the selected entry: a file opens and downloads, a folder expands and takes uploads.
     fn hints(&self) -> Vec<(String, String)> {
-        [
-            ("Enter", "open"),
-            ("→/←", "expand/collapse"),
-            ("F5", "refresh"),
-            ("u", "upload"),
-            ("d", "download"),
-            ("h", "hidden files"),
-        ]
-        .into_iter()
-        .map(|(key, label)| (key.to_string(), label.to_string()))
-        .collect()
+        let on_folder = self
+            .tree
+            .rows()
+            .into_iter()
+            .find(|row| row.path == self.selected)
+            .is_none_or(|row| row.is_dir);
+        let here: &[(&str, &str)] = if on_folder {
+            &[
+                ("Enter", "expand/collapse"),
+                ("u", "upload here"),
+                ("F5", "refresh"),
+                ("h", "hidden files"),
+            ]
+        } else {
+            &[
+                ("Enter", "open"),
+                ("d", "download"),
+                ("u", "upload"),
+                ("F5", "refresh"),
+                ("h", "hidden files"),
+            ]
+        };
+        here.iter()
+            .map(|(key, label)| (key.to_string(), label.to_string()))
+            .collect()
     }
 
     fn save_state(&self) -> Value {

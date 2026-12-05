@@ -7,6 +7,7 @@ Settings   changes apply after restarting robotou
 
  Appearance and language
  language               ‹ auto › (default)            Language of robotou's text: auto, en, zh-CN, ja
+ hints                  ‹ smart › (default)           Key hints row: smart (learns), always or off
  Keys
  preset                 ‹ jetbrains › (default)       Key preset: jetbrains (default) or vscode
  Agent
@@ -25,5 +26,4 @@ Settings   changes apply after restarting robotou
  Web
  search_url             https://www.bing.com/search?… Address the web tab searches with
  Vault
- remember               [x] on (default)              Remember the 2FA and mail passphrase
 Changes are saved to config.toml as you make them.  ·  ↑↓ choose · Enter/Space change · ←→ pick · Del default · c config.toml · k keymap.tom

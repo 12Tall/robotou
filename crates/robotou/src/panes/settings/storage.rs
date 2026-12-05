@@ -37,6 +37,7 @@ impl FileKind {
                     .map_err(anyhow::Error::msg)?;
                 robotou_remote::hosts::profiles_from_toml(text).map_err(anyhow::Error::msg)?;
                 crate::persist::files_icons(text).map_err(anyhow::Error::msg)?;
+                crate::persist::ui_hints(text).map_err(anyhow::Error::msg)?;
                 robotou_core::i18n::setting_from_toml(text).map_err(anyhow::Error::msg)?;
                 crate::update::settings_from_toml(text).map_err(anyhow::Error::msg)?;
                 if let (_, Some(err)) = crate::persist::preset_keymap(text) {

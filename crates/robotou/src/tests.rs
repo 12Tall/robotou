@@ -1660,7 +1660,7 @@ fn clicking_a_hint_does_what_its_key_does() {
         matches!(app.mode, Mode::Normal),
         "a click beside a hint does nothing"
     );
-    let search = target(&app, &HintAction::Command("goto.file"));
+    let search = target(&app, &HintAction::Command("goto.file".into()));
     click(&mut app, search.x + 1, search.y);
     assert_eq!(palette(&app).text(), "");
 
@@ -1674,7 +1674,7 @@ fn clicking_a_hint_does_what_its_key_does() {
     assert!(matches!(app.mode, Mode::Normal));
 
     draw(&mut app);
-    let actions = target(&app, &HintAction::Command("palette.open"));
+    let actions = target(&app, &HintAction::Command("palette.open".into()));
     click(&mut app, actions.x + actions.width - 1, actions.y);
     assert_eq!(palette(&app).text(), ">");
 }
@@ -2268,4 +2268,63 @@ fn the_git_item_names_the_branch() {
     }
     let (rows, _) = screen_rows(&mut app);
     assert!(rows[29].contains(" topic"), "{}", rows[29]);
+}
+
+#[test]
+fn hints_show_the_bound_key_and_known_ones_give_their_place() {
+    use crate::hintbar::{english, HintAction, KNOWN, KNOWN_GLOBAL};
+    let file = TempFile::new("hint.rs", "fn main() {}\n");
+    let mut app = App::new_default();
+    open_actions(&mut app);
+    type_text(&mut app, &format!("open {}", file.path.display()));
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    let find = |app: &App, label: &str| english(app).0.into_iter().find(|hint| hint.label == label);
+    // `>editor.save` shows the key the preset binds, and a click runs the command.
+    // On a name, `>lsp.goto_definition` shows the key the preset binds; a click runs it.
+    let definition = find(&app, "definition").expect("definition is hinted on a name");
+    assert_eq!(definition.key, "Ctrl+B");
+    assert_eq!(
+        definition.action,
+        HintAction::Command("lsp.goto_definition".into())
+    );
+    // Pressing a hint's key counts; after KNOWN uses it leaves the row.
+    for _ in 0..KNOWN {
+        assert!(find(&app, "undo").is_some());
+        press(&mut app, KeyCode::Char('z'), KeyModifiers::CONTROL);
+    }
+    assert!(find(&app, "undo").is_none(), "a known key leaves the row");
+    assert_eq!(app.hint_learning.count("undo"), KNOWN);
+    // Search leaves after KNOWN_GLOBAL uses of its key.
+    for _ in 0..KNOWN_GLOBAL {
+        assert!(find(&app, "search").is_some());
+        press(
+            &mut app,
+            KeyCode::Char('N'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        );
+        app.mode = Mode::Normal;
+    }
+    assert!(find(&app, "search").is_none());
+    // "always" keeps every hint and learns nothing.
+    app.hint_learning.mode = crate::hintbar::HintsMode::Always;
+    assert!(find(&app, "undo").is_some() && find(&app, "search").is_some());
+}
+
+#[test]
+fn ui_hints_off_gives_the_hint_row_to_the_panes() {
+    use crate::hintbar::HintsMode;
+    use crate::persist::ui_hints;
+    assert_eq!(ui_hints(""), Ok(HintsMode::Smart));
+    assert_eq!(ui_hints("[ui]\nhints = \"off\"\n"), Ok(HintsMode::Off));
+    assert_eq!(
+        ui_hints("[ui]\nhints = \"always\"\n"),
+        Ok(HintsMode::Always)
+    );
+    assert!(ui_hints("[ui]\nhints = \"loud\"\n").is_err());
+    let area = Rect::new(0, 0, 100, 30);
+    let with = crate::ui::regions(area, true);
+    let without = crate::ui::regions(area, false);
+    assert_eq!(with.hint.height, 1);
+    assert_eq!(without.hint.height, 0);
+    assert_eq!(without.body.height, with.body.height + 1);
 }
