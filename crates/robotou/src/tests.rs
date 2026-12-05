@@ -384,9 +384,7 @@ fn alt_page_down_skips_hidden_tabs_when_wrapping() {
     app.ws.tabs[1].hidden = true;
     press(&mut app, KeyCode::PageDown, KeyModifiers::ALT);
     assert_eq!(active_name(&app), "otp", "web is hidden");
-    for _ in 0..2 {
-        press(&mut app, KeyCode::PageDown, KeyModifiers::ALT);
-    }
+    press(&mut app, KeyCode::PageDown, KeyModifiers::ALT);
     assert_eq!(active_name(&app), "settings");
     press(&mut app, KeyCode::PageDown, KeyModifiers::ALT);
     assert_eq!(active_name(&app), "code", "wraps after the last tab");
@@ -2081,12 +2079,52 @@ fn workspace_open_completes_folders_on_the_command_line() {
 }
 
 #[test]
-fn mail_is_a_top_tab_and_mail_lock_works_from_any_tab() {
+fn mail_is_a_panel_whose_folders_and_messages_open_as_tabs_of_the_code_tab() {
     let mut app = App::new_default();
+    assert!(!app.ws.tabs.iter().any(|t| t.name == "mail"));
+    // `mail`, `tab mail` and Alt+7 show the panel and focus it.
     app.execute("mail.open", Vec::new()).unwrap();
-    assert_eq!(active_name(&app), "mail");
-    assert_eq!(app.panes[&app.focused_id()].kind(), PaneKind::Mail);
-    app.execute("tab.goto", vec!["code".into()]).unwrap();
+    assert_eq!(app.focus, Focus::Dock(DockKind::Mail));
+    assert_eq!(app.panes[&app.focused_id()].kind(), PaneKind::MailPanel);
+    press(&mut app, KeyCode::Char('7'), KeyModifiers::ALT);
+    assert!(!app.ws.active_tab().docks.mail, "Alt+7 hides it again");
+    app.execute("tab.goto", vec!["mail".into()]).unwrap();
+    assert!(app.ws.active_tab().docks.mail);
+    app.execute("tab.goto", vec!["sql".into()]).unwrap();
+    assert_eq!(app.focus, Focus::Dock(DockKind::Db));
+
+    // What the panel asks for opens as a tab of the code tab; the same folder again goes to it.
+    app.execute("tab.goto", vec!["web".into()]).unwrap();
+    let folder = vec!["me@example.com".to_string(), "INBOX".to_string()];
+    app.execute("mail.open_folder", folder.clone()).unwrap();
+    assert_eq!(active_name(&app), "code");
+    let tab = app.focused_id();
+    assert_eq!(app.panes[&tab].kind(), PaneKind::Mail);
+    assert_eq!(app.panes[&tab].title(), "me@example.com (locked)");
+    let message = vec!["me@example.com".into(), "INBOX".into(), "7".into()];
+    app.execute("mail.open_message", message).unwrap();
+    let stack = app.ws.active_tab().layout.stack_of(app.focused_id());
+    assert_eq!(stack.len(), 3, "editor, folder, message");
+    app.execute("mail.open_folder", folder).unwrap();
+    assert_eq!(app.focused_id(), tab);
+    assert_eq!(app.ws.active_tab().layout.stack_of(tab).len(), 3);
+    assert!(app
+        .execute(
+            "mail.open_message",
+            vec!["x".into(), "INBOX".into(), "seven".into()]
+        )
+        .is_err());
+
+    // Saved and restored with the session.
+    let back = App::from_session(app.capture(), "test", Keymap::defaults());
+    let states: Vec<_> = back
+        .panes
+        .values()
+        .filter(|p| p.kind() == PaneKind::Mail)
+        .map(|p| p.save_state()["part"].clone())
+        .collect();
+    assert_eq!(states.len(), 2, "{states:?}");
+
     app.execute("mail.lock", Vec::new()).unwrap();
 }
 

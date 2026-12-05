@@ -349,6 +349,11 @@ impl SqlPane {
                 .map(|d| d.join(robotou_sql::connections::FILE_NAME));
         }
         pane.load_saved();
+        // A console restored from a session is still a console: the panel has the tree.
+        if pane.console.is_some() {
+            pane.tree.open = false;
+            pane.tree.focus = false;
+        }
         pane
     }
 

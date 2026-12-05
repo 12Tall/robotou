@@ -332,8 +332,19 @@ pub fn check_openable(file: &SessionFile, name: &str) -> anyhow::Result<()> {
 /// their kind, so their ids survive the round trip. Missing panes are replaced, orphans dropped.
 fn restore_parts(file: SessionFile) -> (Workspace, HashMap<PaneId, Box<dyn Pane>>, DockPanes) {
     let (mut ws, records) = file.into_parts();
-    // Tabs robotou no longer has (office); their panes go with the unused ones below.
+    // Tabs robotou no longer has (office, mail); their panes go with the unused ones below.
+    // The mail tab became the mail panel: the code tab shows it instead.
+    let had_mail = ws.tabs.iter().any(|t| t.name.eq_ignore_ascii_case("mail"));
     ws.drop_retired_tabs();
+    if had_mail {
+        if let Some(code) = ws
+            .tabs
+            .iter_mut()
+            .find(|t| t.name.eq_ignore_ascii_case("code"))
+        {
+            code.docks.mail = true;
+        }
+    }
     // The SQL tab became console tabs of the code tab, drafts and connections kept.
     ws.fold_tab_into("sql", "code");
     let mut panes: HashMap<PaneId, Box<dyn Pane>> = HashMap::new();
@@ -344,15 +355,12 @@ fn restore_parts(file: SessionFile) -> (Workspace, HashMap<PaneId, Box<dyn Pane>
     if let Some(id) = ws.ensure_default_tab("otp") {
         panes.insert(id, make_pane(&PaneKind::Otp, &serde_json::Value::Null));
     }
-    // And before the mail tab existed.
-    if let Some(id) = ws.ensure_default_tab("mail") {
-        panes.insert(id, make_pane(&PaneKind::Mail, &serde_json::Value::Null));
-    }
 
     let docks = DockPanes {
         files: dock_id(&records, DockKind::Files, &mut ws, &mut panes),
         git: dock_id(&records, DockKind::Git, &mut ws, &mut panes),
         db: dock_id(&records, DockKind::Db, &mut ws, &mut panes),
+        mail: dock_id(&records, DockKind::Mail, &mut ws, &mut panes),
         terminal: dock_id(&records, DockKind::Terminal, &mut ws, &mut panes),
         agent: dock_id(&records, DockKind::Agent, &mut ws, &mut panes),
     };

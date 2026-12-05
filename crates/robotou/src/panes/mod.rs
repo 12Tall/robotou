@@ -37,6 +37,7 @@ pub fn make_pane(kind: &PaneKind, state: &Value) -> Box<dyn robotou_core::Pane> 
         PaneKind::Browser => return Box::new(BrowserPane::from_state(state)),
         PaneKind::Sql => return Box::new(sql::SqlPane::from_state(state)),
         PaneKind::SqlPanel => return Box::new(sql::SqlPane::panel(state)),
+        PaneKind::MailPanel => return Box::new(mail::MailPane::panel()),
         PaneKind::Settings => return Box::new(settings::SettingsPane::new()),
         PaneKind::Placeholder(name) if name == "settings" => {
             return Box::new(settings::SettingsPane::new());
@@ -49,7 +50,7 @@ pub fn make_pane(kind: &PaneKind, state: &Value) -> Box<dyn robotou_core::Pane> 
         PaneKind::Debug => return Box::new(debug::DebugPane::from_state(state)),
         PaneKind::Sessions => return Box::new(sessions::SessionsPane::new()),
         PaneKind::Otp => return Box::new(otp::OtpPane::new()),
-        PaneKind::Mail => return Box::new(mail::MailPane::new()),
+        PaneKind::Mail => return Box::new(mail::MailPane::from_state(state)),
         PaneKind::Usages => return Box::new(UsagesPane::from_state(state)),
         PaneKind::Placeholder(name) if name == "keys" => ("keys".into(), saved_lines(state)),
         PaneKind::Placeholder(name) if name == "empty" => {

@@ -15,6 +15,8 @@ pub struct DockVisibility {
     pub git: bool,
     /// The db panel (left, under git).
     pub db: bool,
+    /// The mail panel (left, at the bottom).
+    pub mail: bool,
     /// Terminal (bottom of the centre column).
     pub terminal: bool,
     /// Agent (right).
@@ -29,6 +31,7 @@ impl Default for DockVisibility {
             files: true,
             git: false,
             db: false,
+            mail: false,
             terminal: false,
             agent: false,
         }
@@ -36,10 +39,11 @@ impl Default for DockVisibility {
 }
 
 /// The default tabs, in order.
-pub const DEFAULT_TABS: [&str; 5] = ["code", "web", "otp", "mail", "settings"];
+pub const DEFAULT_TABS: [&str; 4] = ["code", "web", "otp", "settings"];
 
 /// Tabs older sessions may hold that robotou no longer has: dropped when a session loads.
-pub const RETIRED_TABS: [&str; 1] = ["office"];
+/// (The mail tab became the mail panel: a session that had it shows the panel.)
+pub const RETIRED_TABS: [&str; 2] = ["office", "mail"];
 
 /// One workspace tab: a name, a centre split tree and the docks it shows.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -263,6 +267,7 @@ impl Workspace {
             files: false,
             git: false,
             db: false,
+            mail: false,
             terminal: false,
             agent: false,
         };
@@ -373,10 +378,10 @@ mod tests {
     fn default_tabs_have_spec_names() {
         let ws = Workspace::default_tabs();
         let names: Vec<&str> = ws.tabs.iter().map(|t| t.name.as_str()).collect();
-        assert_eq!(names, ["code", "web", "otp", "mail", "settings"]);
+        assert_eq!(names, ["code", "web", "otp", "settings"]);
         assert!(ws.tabs.iter().all(|t| !t.hidden));
         assert_eq!(ws.active, 0);
-        assert_eq!(ws.pane_ids().len(), 5);
+        assert_eq!(ws.pane_ids().len(), 4);
     }
 
     #[test]
@@ -384,15 +389,17 @@ mod tests {
         let mut ws = Workspace::default_tabs();
         ws.tabs.insert(2, Tab::new("office", PaneId(90)));
         ws.tabs.push(Tab::new("Office", PaneId(91)));
+        // The mail tab became the mail panel: it goes too.
+        ws.tabs.insert(5, Tab::new("mail", PaneId(92)));
         ws.active = 3; // otp, after the first office
         ws.drop_retired_tabs();
         let names: Vec<&str> = ws.tabs.iter().map(|t| t.name.as_str()).collect();
-        assert_eq!(names, ["code", "web", "otp", "mail", "settings"]);
+        assert_eq!(names, ["code", "web", "otp", "settings"]);
         assert_eq!(ws.active_tab().name, "otp", "the active tab stays");
 
         let mut on_office = Workspace::default_tabs();
         on_office.tabs.push(Tab::new("office", PaneId(90)));
-        on_office.active = 5;
+        on_office.active = 4;
         on_office.drop_retired_tabs();
         assert_eq!(on_office.active_tab().name, "code");
 
@@ -412,7 +419,6 @@ mod tests {
         assert_eq!(ws.active_tab().name, "web");
         assert!(ws.next_tab());
         assert!(ws.next_tab());
-        assert!(ws.next_tab());
         assert_eq!(ws.active_tab().name, "settings");
         // extra is hidden, so next wraps to code.
         assert!(ws.next_tab());
@@ -429,26 +435,25 @@ mod tests {
         hidden.hidden = true;
         ws.tabs.push(hidden);
         assert_eq!(ws.tab_number(0), Some(1));
+        assert_eq!(ws.tab_number(3), Some(4));
+        assert_eq!(ws.tab_number(4), None);
+        ws.tabs[4].hidden = false;
         assert_eq!(ws.tab_number(4), Some(5));
-        assert_eq!(ws.tab_number(5), None);
-        ws.tabs[5].hidden = false;
-        assert_eq!(ws.tab_number(5), Some(6));
     }
 
     #[test]
-    fn an_older_session_gets_the_otp_and_mail_tabs_in_their_places() {
+    fn an_older_session_gets_the_otp_tab_in_its_place() {
         let mut ws = Workspace::default_tabs();
         assert_eq!(ws.ensure_default_tab("otp"), None, "already there");
-        ws.tabs.retain(|t| t.name != "otp" && t.name != "mail");
+        ws.tabs.retain(|t| t.name != "otp");
         ws.active = 2; // settings
         let id = ws.ensure_default_tab("otp").unwrap();
-        let mail = ws.ensure_default_tab("mail").unwrap();
         let names: Vec<&str> = ws.tabs.iter().map(|t| t.name.as_str()).collect();
-        assert_eq!(names, ["code", "web", "otp", "mail", "settings"]);
+        assert_eq!(names, ["code", "web", "otp", "settings"]);
         assert_eq!(ws.active_tab().name, "settings", "the active tab stays");
         assert_eq!(ws.tabs[2].layout.pane_ids(), [id]);
-        assert_eq!(ws.tabs[3].layout.pane_ids(), [mail]);
-        assert!(!ws.tabs[2].docks.files && !ws.tabs[3].docks.files);
+        assert!(!ws.tabs[2].docks.files);
+        assert_eq!(ws.ensure_default_tab("mail"), None, "a panel now");
         assert_eq!(ws.ensure_default_tab("nope"), None);
     }
 
@@ -463,7 +468,7 @@ mod tests {
         ws.active = 2; // web
         assert!(ws.fold_tab_into("sql", "code"));
         let names: Vec<&str> = ws.tabs.iter().map(|t| t.name.as_str()).collect();
-        assert_eq!(names, ["code", "web", "otp", "mail", "settings"]);
+        assert_eq!(names, ["code", "web", "otp", "settings"]);
         assert_eq!(ws.active_tab().name, "web", "the active tab stays");
         // The code tab still shows its editor; the SQL panes are its next tabs, in order.
         assert_eq!(

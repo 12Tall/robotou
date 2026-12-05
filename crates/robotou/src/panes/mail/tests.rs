@@ -406,3 +406,133 @@ fn without_a_client_id_microsoft_uses_thunderbirds_and_a_pasted_address_finishes
         other => panic!("{other:?}"),
     }
 }
+
+/// Another mail pane on `p`'s vault, opened by the key `p` unlocked: the panel or a tab.
+fn sibling(p: &MailPane, part: Option<serde_json::Value>) -> MailPane {
+    let mut q = MailPane::with(p.path.clone(), Cost::MIN, Clipboard::internal_only())
+        .sharing(p.keyring.clone(), None);
+    q.open_url = no_browser;
+    match part {
+        Some(state) => q.set_part(&state),
+        None => q.part = Part::Panel,
+    }
+    wait(&mut q, "the shared key", |q| {
+        matches!(q.state, State::Open(_))
+    });
+    q
+}
+
+/// The commands a key asked the app to run.
+fn asked(p: &mut MailPane, code: KeyCode) -> Vec<(String, Vec<String>)> {
+    let mut ctx = Ctx::new();
+    p.handle_key(key(code), &mut ctx);
+    ctx.take_requests()
+        .into_iter()
+        .filter_map(|r| match r {
+            robotou_core::pane::Request::Run { command, args } => Some((command.0, args)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn ask(command: &str, args: &[&str]) -> Vec<(String, Vec<String>)> {
+    vec![(
+        command.to_string(),
+        args.iter().map(|a| a.to_string()).collect(),
+    )]
+}
+
+#[test]
+fn the_panel_opens_folders_and_they_open_messages_and_drafts_as_tabs() {
+    let dir = tempfile::tempdir().unwrap();
+    let (imap, _) = fake_imap(imap_answers);
+    let (smtp, _) = fake_smtp("PLAIN", true);
+    let mut p = opened(dir.path());
+    press(&mut p, KeyCode::Char('A'));
+    typed(&mut p, "me@example.com");
+    press(&mut p, KeyCode::Tab);
+    let f = form(&mut p);
+    f.set(IMAP_HOST, "127.0.0.1");
+    f.set(IMAP_PORT, &imap.port.to_string());
+    f.choose(IMAP_SECURITY, PLAIN);
+    f.set(SMTP_HOST, "127.0.0.1");
+    f.set(SMTP_PORT, &smtp.port.to_string());
+    f.choose(SMTP_SECURITY, PLAIN);
+    f.set(PASSWORD, "pw-secret");
+    ctrl(&mut p, 's');
+    wait(&mut p, "the inbox", |p| text(p).contains("Lunch"));
+
+    // The panel: the account and its folders, opened by the key the first pane unlocked.
+    let mut panel = sibling(&p, None);
+    assert_eq!(panel.kind(), PaneKind::MailPanel);
+    wait(&mut panel, "the folders", |q| text(q).contains("Trash"));
+    let shown = text(&panel);
+    assert!(shown.contains("▾ me@example.com"), "{shown}");
+    assert!(shown.contains("+ add account"), "{shown}");
+    press(&mut panel, KeyCode::Down);
+    assert_eq!(
+        asked(&mut panel, KeyCode::Enter),
+        ask("mail.open_folder", &["me@example.com", "INBOX"])
+    );
+    assert_eq!(
+        asked(&mut panel, KeyCode::Char('c')),
+        ask("mail.compose", &["me@example.com"])
+    );
+    // Left goes up to the account; Enter there folds it.
+    press(&mut panel, KeyCode::Left);
+    press(&mut panel, KeyCode::Enter);
+    assert!(!text(&panel).contains("Trash"));
+    assert!(text(&panel).contains("▸ me@example.com"));
+
+    // A folder tab lists the folder; Enter and r ask for tabs of their own.
+    let state =
+        serde_json::json!({"part": "folder", "account": "me@example.com", "folder": "INBOX"});
+    let mut folder = sibling(&p, Some(state.clone()));
+    wait(&mut folder, "the folder", |q| text(q).contains("Lunch"));
+    assert_eq!(folder.title(), "me@example.com: INBOX (1)");
+    assert_eq!(folder.save_state(), state);
+    assert_eq!(
+        asked(&mut folder, KeyCode::Enter),
+        ask("mail.open_message", &["me@example.com", "INBOX", "7"])
+    );
+    assert_eq!(
+        asked(&mut folder, KeyCode::Char('r')),
+        ask("mail.compose", &["me@example.com", "INBOX", "7", "reply"])
+    );
+
+    // A message tab fetches and shows its message; Esc is not its to take.
+    let mut message = sibling(
+        &p,
+        Some(
+            serde_json::json!({"part": "message", "account": "me@example.com", "folder": "INBOX", "uid": 7}),
+        ),
+    );
+    wait(&mut message, "the message", |q| text(q).contains("Noon?"));
+    assert_eq!(message.title(), "Lunch");
+    assert!(!message.wants_esc());
+    assert_eq!(press(&mut message, KeyCode::Esc), Handled::No);
+    assert!(text(&message).contains("Noon?"));
+
+    // A reply tab fetches the message answered and starts the draft.
+    let mut reply = sibling(
+        &p,
+        Some(
+            serde_json::json!({"part": "compose", "account": "me@example.com", "answer": ["INBOX", 7, "reply"]}),
+        ),
+    );
+    wait(&mut reply, "the draft", |q| text(q).contains("Re: Lunch"));
+    assert!(text(&reply).contains("> Noon?"), "{}", text(&reply));
+
+    // Removed in the panel: the vault on disk loses it, and the other pane follows.
+    press(&mut panel, KeyCode::Home);
+    press(&mut panel, KeyCode::Char('X'));
+    press(&mut panel, KeyCode::Char('y'));
+    assert!(
+        text(&panel).contains("removed me@example.com"),
+        "{}",
+        text(&panel)
+    );
+    wait(&mut p, "the account to go", |p| {
+        text(p).contains("No accounts yet")
+    });
+}
