@@ -194,6 +194,16 @@ impl RemoteBackend {
 
     /// Lists `dir` with the client, applying the ignore rules and refreshing `dir`'s own.
     fn list(&self, client: &mut Client, dir: &str) -> Result<Vec<Entry>, SftpError> {
+        self.list_with(client, dir, false)
+    }
+
+    /// The entries of `dir`; with `all`, those the ignore rules exclude too.
+    fn list_with(
+        &self,
+        client: &mut Client,
+        dir: &str,
+        all: bool,
+    ) -> Result<Vec<Entry>, SftpError> {
         let entries = client.read_dir(&self.remote_path(dir))?;
         let own = match entries
             .iter()
@@ -208,7 +218,7 @@ impl RemoteBackend {
         Ok(entries
             .into_iter()
             .filter(|e| e.name != ".git")
-            .filter(|e| !ignored(&rules, &join(dir, &e.name), e.attrs.is_dir()))
+            .filter(|e| all || !ignored(&rules, &join(dir, &e.name), e.attrs.is_dir()))
             .collect())
     }
 
@@ -267,6 +277,20 @@ impl FileSystemBackend for RemoteBackend {
         let dir = if dir.is_root() { "" } else { dir.as_str() };
         let entries = self
             .with_session(|client| self.list(client, dir))
+            .map_err(to_io)?;
+        Ok(entries
+            .into_iter()
+            .map(|Entry { name, attrs }| DirEntry {
+                name,
+                is_dir: attrs.is_dir(),
+            })
+            .collect())
+    }
+
+    fn list_dir_all(&self, dir: &RelPath) -> io::Result<Vec<DirEntry>> {
+        let dir = if dir.is_root() { "" } else { dir.as_str() };
+        let entries = self
+            .with_session(|client| self.list_with(client, dir, true))
             .map_err(to_io)?;
         Ok(entries
             .into_iter()

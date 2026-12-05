@@ -79,6 +79,7 @@ fn entries(app: &App, index: usize) -> Vec<(&'static str, &'static str, Applies)
             ("Problems", "problems.open", Always),
             ("Debug", "debug.open", Always),
             ("Hide all panels", "panel.hide_all", Always),
+            ("Show hidden files", "files.toggle_hidden", Always),
             ("Split right", "pane.split_right", Always),
             ("Split down", "pane.split_down", Always),
             ("Zoom", "pane.zoom", Always),

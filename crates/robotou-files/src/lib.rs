@@ -37,6 +37,9 @@ struct SavedState {
     expanded: Vec<String>,
     #[serde(default)]
     selected: String,
+    /// Whether files `.gitignore` excludes are shown.
+    #[serde(default)]
+    show_hidden: bool,
 }
 
 /// The largest file copied in or out: it is held in memory on the way.
@@ -172,6 +175,7 @@ impl FilesPane {
             root
         };
         let mut pane = FilesPane::new(&root);
+        pane.tree.set_show_ignored(saved.show_hidden);
         for rel in &saved.expanded {
             pane.tree.set_expanded(&root.join(rel), true);
         }
@@ -184,6 +188,17 @@ impl FilesPane {
     /// The root directory of the tree.
     pub fn root(&self) -> &Path {
         self.tree.root_path()
+    }
+
+    /// Shows or hides the files `.gitignore` excludes (`.git` stays hidden).
+    pub fn toggle_hidden(&mut self, ctx: &mut Ctx) {
+        let on = !self.tree.show_ignored();
+        self.tree.set_show_ignored(on);
+        ctx.notify(if on {
+            t!("Hidden files shown: what .gitignore leaves out is listed (h hides them)")
+        } else {
+            t!("Hidden files hidden (h shows them)")
+        });
     }
 
     /// Re-reads the directories that were read, keeping what is expanded. The listings arrive
@@ -336,6 +351,7 @@ impl FilesPane {
             KeyCode::F(5) | KeyCode::Char('r') => self.refresh(),
             KeyCode::Char('u') => self.upload_prompt(ctx),
             KeyCode::Char('d') => self.download_prompt(ctx),
+            KeyCode::Char('h') => self.toggle_hidden(ctx),
             _ => return Handled::No,
         }
         Handled::Yes
@@ -646,6 +662,15 @@ impl Pane for FilesPane {
             ("r", "refresh", "files.refresh"),
             ("u", "upload a file here", "files.upload_prompt"),
             ("d", "download the file", "files.download_prompt"),
+            (
+                "h",
+                if self.tree.show_ignored() {
+                    "hide hidden files"
+                } else {
+                    "show hidden files"
+                },
+                "files.toggle_hidden",
+            ),
         ]
         .into_iter()
         .map(|(key, label, command)| MenuItem {
@@ -663,6 +688,7 @@ impl Pane for FilesPane {
             ("F5", "refresh"),
             ("u", "upload"),
             ("d", "download"),
+            ("h", "hidden files"),
         ]
         .into_iter()
         .map(|(key, label)| (key.to_string(), label.to_string()))
@@ -690,6 +716,7 @@ impl Pane for FilesPane {
             } else {
                 relative(&self.selected)
             },
+            show_hidden: self.tree.show_ignored(),
         };
         serde_json::to_value(saved).unwrap_or(Value::Null)
     }
@@ -701,6 +728,7 @@ impl Pane for FilesPane {
             "files.download" => self.download(args, ctx),
             "files.upload_prompt" => self.upload_prompt(ctx),
             "files.download_prompt" => self.download_prompt(ctx),
+            "files.toggle_hidden" => self.toggle_hidden(ctx),
             _ => return false,
         }
         true
@@ -1160,5 +1188,30 @@ mod tests {
             line.starts_with("files download ") && line.ends_with("README.md"),
             "{line}"
         );
+    }
+
+    #[test]
+    fn h_shows_what_gitignore_leaves_out_and_the_session_keeps_it() {
+        let project = Project::new("hidden");
+        let names = |pane: &FilesPane| -> Vec<String> {
+            pane.tree.rows().into_iter().map(|r| r.name).collect()
+        };
+        let mut pane = ready(FilesPane::new(&project.0));
+        assert!(!names(&pane).contains(&"target".to_string()));
+        press(&mut pane, KeyCode::Char('h'));
+        assert!(
+            names(&pane).contains(&"target".to_string()),
+            "{:?}",
+            names(&pane)
+        );
+        assert!(!names(&pane).contains(&".git".to_string()));
+        // Saved and restored with the session.
+        let state = pane.save_state();
+        assert_eq!(state["show_hidden"], serde_json::json!(true));
+        let back = ready(FilesPane::from_state(&state));
+        assert!(names(&back).contains(&"target".to_string()));
+        // Again hides them.
+        press(&mut pane, KeyCode::Char('h'));
+        assert!(!names(&pane).contains(&"target".to_string()));
     }
 }
