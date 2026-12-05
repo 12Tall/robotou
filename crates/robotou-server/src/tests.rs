@@ -217,7 +217,12 @@ impl Watchdog {
                     std::thread::sleep(Duration::from_millis(50));
                 }
                 let step = *step.lock().unwrap_or_else(|e| e.into_inner());
-                eprintln!("{test}: stuck at '{step}' after {limit:?}");
+                // Past the test harness's capture of `eprintln!`, which would swallow it.
+                use std::io::Write as _;
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "{test}: stuck at '{step}' after {limit:?}"
+                );
                 std::process::exit(101);
             });
         }
