@@ -19,6 +19,7 @@ mod palette;
 mod palette_view;
 mod panes;
 mod persist;
+mod plugins;
 mod ports;
 mod remember;
 mod remote;
@@ -42,6 +43,8 @@ mod debug_tests;
 mod i18n_tests;
 #[cfg(test)]
 mod lsp_tests;
+#[cfg(test)]
+mod plugin_tests;
 #[cfg(test)]
 mod remote_tests;
 #[cfg(test)]

@@ -894,7 +894,14 @@ closed.
 
 The draft reuses editor selection, undo/redo, clipboard, find/replace and go-to-line. It is not a file;
 Ctrl+S saves the session. Use `--` or `/* ... */` for SQL comments (the generic editor's Ctrl+/ comment
-shortcut is disabled here). Bound parameters are not supported yet.
+shortcut is disabled here).
+
+A statement with parameters (`?`, `?1`, `:name`, `@name`, `$name`) asks for their values when it
+runs: a form with one field each (Tab moves, Enter runs it, Esc leaves it unrun), filled with what
+was given for the same name last time. `null` is NULL, `42` and `1.5` are numbers, `'text'` in
+single quotes is always text (`'42'`, `'null'`; `''` for a quote in it), and anything else is the
+text as typed. In a run of several statements, the run waits at that statement and goes on after
+it. The agent's `sql_query` takes no parameters.
 
 When a statement from the draft fails, the place SQLite names is underlined in red (the name in
 `no such table: t` when SQLite gives no place), and the error shows in the status line while the
@@ -1156,3 +1163,55 @@ challenge instead of results, which is why it is no longer the default.
 The browser does not run JavaScript, and its cookies are in-memory only.
 Agent web tools do not share browser cookies. Restored POST history entries are fetched using
 GET, without saved form data.
+
+## Plugins
+
+A plugin is a program robotou starts and talks to: it adds commands, and can show text. It is a
+folder under `plugins/` in the config folder (beside `config.toml`) with a `plugin.toml`:
+
+```toml
+name = "ticket"                       # the folder's name: lowercase letters, digits and -
+version = "0.1.0"
+description = "Open the ticket named in the branch"
+command = ["python3", "ticket.py"]    # run in the plugin's folder; ./x is a file in it
+permissions = ["read-files"]          # what it asks robotou for (see below)
+
+[[commands]]
+id = "open"                           # plugin.ticket.open, typed as `ticket open`
+title = "Open the branch's ticket"
+
+[[commands]]
+id = "find"
+title = "Find a ticket"
+args = "<words>"
+```
+
+`plugin list` shows the plugins found, whether each is enabled, what it asks for, its commands
+and its log (`logs/plugins/<name>.log` in robotou's data folder: what it writes on its standard
+error, and when it started and ended). A plugin runs only once **enabled**: `plugin enable
+<name>` says what it runs and what it asks for, and enables it when run again. A plugin is a
+program running **as you, not in a sandbox**: robotou's permissions gate what robotou does for it,
+not what the program can do by itself, so enable only plugins you trust. When a plugin asks for
+other permissions than those it was enabled with, it is not run until it is enabled again.
+`plugin disable <name>` stops it and takes its commands away; `plugin reload [name]` reads the
+folders again and restarts.
+
+Its commands are in the palette (`ticket: Open the branch's ticket`), on the command line
+(`ticket open`) and can be bound to keys in `keymap.toml` (`plugin.ticket.open`). A plugin starts
+on its first command and stops when robotou quits. If it ends by itself, robotou says so and
+starts it again on the next command after 1 s, then 2, 4… up to a minute; after 5 ends within 5
+minutes it waits for `plugin reload`. Settings for it go in `config.toml` under
+`[plugins.<name>]`; it receives them when it starts.
+
+**The protocol.** JSON-RPC 2.0 on the program's standard input and output, one JSON object per
+line (as MCP servers over stdio); other lines are logged and ignored. robotou sends:
+
+- `initialize {robotou_version, workspace: {root, remote, windows}, settings}`, answered with
+  `{}` before anything else is sent (`remote` is the host of a remote workspace, else null);
+- `command/run {id, args}` for its commands, answered with `{}` or an error, which is shown;
+- `shutdown` (a notification) when it is to stop; its input is closed after.
+
+A plugin can send `ui/notify {text}` (shown in the status line) and `ui/show {title, text,
+markdown}` (a read-only tab in the editor). Reading and changing files, the editor, running
+programs, picking from a list and hearing events (saving, changes) come in later steps; until
+then they are answered with an error.

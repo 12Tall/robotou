@@ -15,8 +15,8 @@ pub mod structure;
 mod worker;
 
 pub use database::{
-    Cell, Database, OpenMode, QueryResult, MAX_CELL_BYTES, MAX_RESULT_BYTES, MAX_ROWS,
-    REFUSED_WRITE,
+    Cell, Database, NeedsParameters, OpenMode, Param, QueryResult, MAX_CELL_BYTES,
+    MAX_RESULT_BYTES, MAX_ROWS, REFUSED_WRITE,
 };
 pub use worker::{Event, Worker};
 

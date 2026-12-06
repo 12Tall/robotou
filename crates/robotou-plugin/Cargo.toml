@@ -1,0 +1,15 @@
+[package]
+name = "robotou-plugin"
+description = "Plugins for robotou: programs it starts and talks to over JSON-RPC on stdio"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
