@@ -156,6 +156,17 @@ the same for local and remote workspaces, and cannot touch the host beyond its p
   per line** (MCP's stdio framing), not LSP's `Content-Length` headers. `initialize` is
   answered with `{}`. Requests of later steps are answered with an error until built.
   Documented in usage.md ("Plugins").
+- **M9-3**: agent tools. A plugin declares its tools in `plugin.toml` (`[[tools]] name,
+  description, input_schema`); the agent sees them as `plugin__<plugin>__<tool>` once the plugin
+  is enabled, and calling one starts it. MCP servers are `[mcp.<name>] command, env, enabled` of
+  config.toml, started with robotou (in the workspace folder) through the same host as plugins:
+  `initialize` (protocol `2025-06-18`), `notifications/initialized`, `tools/list` (again on
+  `notifications/tools/list_changed`); their tools are `mcp__<name>__<tool>`. Both are called with
+  `tools/call` and answer MCP's `{content, isError}` (text parts kept, others named). Every such
+  tool needs the user's approval (a server's `readOnlyHint` is not trusted); the card shows who
+  gives it and its arguments. They run on this machine in a remote workspace too. A call the
+  program had not answered when it ended or was stopped is answered with an error. The schema
+  check now knows `number` and `null` and leaves other types to the tool. Only stdio MCP servers.
 
 ## Decided with the user (2026-12-06)
 

@@ -12,4 +12,4 @@ pub mod manifest;
 
 pub use grants::{Grants, Standing};
 pub use host::{Backoff, Incoming, Plugin};
-pub use manifest::{discover, CommandDecl, Found, Manifest, Permission};
+pub use manifest::{discover, CommandDecl, Found, Manifest, Permission, ToolDecl};

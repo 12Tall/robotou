@@ -1,7 +1,8 @@
 //! A small validator for the tool input schemas robotou defines. It understands `type`
-//! (`object`, `string`, `integer`, `boolean`, `array`), `properties`, `required`, `items` and
-//! `additionalProperties: false`. Anything else in a schema is ignored, so this is not a full
-//! JSON Schema implementation and is only meant for the schemas in [`crate::tools`].
+//! (`object`, `string`, `integer`, `number`, `boolean`, `null`, `array`), `properties`,
+//! `required`, `items` and `additionalProperties: false`. Anything else in a schema is ignored
+//! (so are other types), so this is not a full JSON Schema implementation: tools from plugins
+//! and MCP servers check their own input too.
 
 use serde_json::Value;
 
@@ -41,7 +42,17 @@ fn check(schema: &Value, value: &Value, path: &str) -> Result<(), String> {
                 None => Ok(()),
             }
         }
-        other => Err(format!("{path}: unsupported schema type '{other}'")),
+        "number" => match value {
+            Value::Number(_) => Ok(()),
+            _ => Err(mismatch(path, "number", value)),
+        },
+        "null" => match value {
+            Value::Null => Ok(()),
+            _ => Err(mismatch(path, "null", value)),
+        },
+        // A type this validator does not know, in a schema from a plugin or an MCP server: not
+        // checked here; the tool checks its own input.
+        _ => Ok(()),
     }
 }
 
@@ -169,10 +180,16 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_type_is_reported() {
-        let s = json!({"type": "number"});
-        assert!(validate(&s, &json!(1))
+    fn numbers_and_null_are_checked_and_other_types_are_left_to_the_tool() {
+        let number = json!({"type": "number"});
+        assert!(validate(&number, &json!(1.5)).is_ok());
+        assert!(validate(&number, &json!(2)).is_ok());
+        assert!(validate(&number, &json!("2"))
             .unwrap_err()
-            .contains("unsupported schema type"));
+            .contains("expected number"));
+        assert!(validate(&json!({"type": "null"}), &json!(null)).is_ok());
+        assert!(validate(&json!({"type": "null"}), &json!(0)).is_err());
+        // A schema from an MCP server may use what this validator does not know.
+        assert!(validate(&json!({"type": "date-ish"}), &json!("x")).is_ok());
     }
 }

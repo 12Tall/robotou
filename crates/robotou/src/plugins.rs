@@ -5,6 +5,11 @@
 //!
 //! What a plugin may ask robotou in this step: `ui/notify` and `ui/show`. Files, the editor,
 //! processes and events come with M9-4; they are refused until then.
+//!
+//! The agent's tools from outside (M9-3): those a plugin declares (`[[tools]]`, named
+//! `plugin__<plugin>__<tool>`) and those of the MCP servers of config.toml (`[mcp.<name>]`,
+//! started with robotou, `mcp__<name>__<tool>`), both called with `tools/call`. The agent asks
+//! the user before each of them, as for `run_command`.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -27,15 +32,42 @@ const STOP_GRACE: Duration = Duration::from_secs(2);
 enum Asked {
     Initialize,
     Command(String),
+    /// An MCP server's tools.
+    ToolsList,
+    /// A tool of the agent's chat `chat_id`, its call `call_id`.
+    Tool {
+        chat_id: u64,
+        call_id: String,
+    },
+}
+
+/// Asked before `initialize` was answered, sent after it.
+enum Queued {
+    Command(String, Vec<String>),
+    Tool {
+        chat_id: u64,
+        call_id: String,
+        tool: String,
+        input: Value,
+    },
 }
 
 struct Running {
     plugin: Plugin,
     asked: HashMap<u64, Asked>,
-    /// Commands asked before `initialize` was answered, sent after it.
-    queued: Vec<(String, Vec<String>)>,
+    queued: Vec<Queued>,
     ready: bool,
+    /// An MCP server (else a plugin).
+    mcp: bool,
 }
+
+/// The key of a running MCP server; plugins are keyed by their name, which has no `:`.
+fn mcp_key(name: &str) -> String {
+    format!("mcp:{name}")
+}
+
+/// The MCP protocol version robotou speaks.
+const MCP_VERSION: &str = "2025-06-18";
 
 /// The plugins of this robotou.
 #[derive(Default)]
@@ -54,6 +86,12 @@ pub struct Plugins {
     confirming: Option<(String, Instant)>,
     /// Command ids registered for plugins, to take away on reload.
     registered: Vec<String>,
+    /// Tool sources set for plugins (`plugin:<name>`), to take away on reload.
+    tool_sources: Vec<String>,
+    /// The MCP servers of config.toml.
+    mcp: Vec<Manifest>,
+    /// Why `[mcp]` of config.toml was not read.
+    mcp_problem: Option<String>,
 }
 
 impl Plugins {
@@ -66,6 +104,10 @@ impl Plugins {
             ..Plugins::default()
         };
         plugins.settings = settings_from_toml(config_text);
+        match mcp_from_toml(config_text) {
+            Ok(mcp) => plugins.mcp = mcp,
+            Err(why) => plugins.mcp_problem = Some(why),
+        }
         plugins.rescan();
         plugins
     }
@@ -97,24 +139,125 @@ impl Plugins {
             .collect()
     }
 
-    fn log_path(&self, name: &str) -> PathBuf {
-        self.logs.join(format!("{name}.log"))
+    /// The log of the plugin or MCP server running as `key`.
+    fn log_path(&self, key: &str) -> PathBuf {
+        let file = match key.strip_prefix("mcp:") {
+            Some(name) => format!("mcp-{name}"),
+            None => key.to_string(),
+        };
+        self.logs.join(format!("{file}.log"))
     }
 
-    /// Stops the plugin `name` if it runs.
-    fn stop(&mut self, name: &str) {
-        if let Some(running) = self.running.remove(name) {
-            running.plugin.stop(STOP_GRACE);
-        }
+    /// Stops what runs as `key`. Returns the agent's tool calls it had not answered.
+    fn stop(&mut self, key: &str) -> Vec<(u64, String)> {
+        let Some(running) = self.running.remove(key) else {
+            return Vec::new();
+        };
+        let open = open_tool_calls(&running);
+        running.plugin.stop(STOP_GRACE);
+        open
     }
 
-    /// Stops every plugin (robotou is quitting).
+    /// Stops every plugin and MCP server (robotou is quitting).
     pub fn stop_all(&mut self) {
-        let names: Vec<String> = self.running.keys().cloned().collect();
-        for name in names {
-            self.stop(&name);
+        let keys: Vec<String> = self.running.keys().cloned().collect();
+        for key in keys {
+            self.stop(&key);
         }
     }
+}
+
+/// The agent's tool calls a plugin has not answered, asked or still queued.
+fn open_tool_calls(running: &Running) -> Vec<(u64, String)> {
+    let asked = running.asked.values().filter_map(|a| match a {
+        Asked::Tool { chat_id, call_id } => Some((*chat_id, call_id.clone())),
+        _ => None,
+    });
+    let queued = running.queued.iter().filter_map(|q| match q {
+        Queued::Tool {
+            chat_id, call_id, ..
+        } => Some((*chat_id, call_id.clone())),
+        Queued::Command(..) => None,
+    });
+    asked.chain(queued).collect()
+}
+
+/// The MCP servers of config.toml: `[mcp.<name>]` with `command = [...]`, optional `env` (a
+/// table of strings) and `enabled` (true unless false).
+fn mcp_from_toml(text: &str) -> Result<Vec<Manifest>, String> {
+    let Ok(table) = text.parse::<toml::Table>() else {
+        return Ok(Vec::new());
+    };
+    let Some(mcp) = table.get("mcp") else {
+        return Ok(Vec::new());
+    };
+    let mcp = mcp
+        .as_table()
+        .ok_or("[mcp] must hold [mcp.<name>] tables")?;
+    let mut servers = Vec::new();
+    for (name, entry) in mcp {
+        let entry = entry
+            .as_table()
+            .ok_or_else(|| format!("[mcp.{name}] must be a table"))?;
+        if entry.get("enabled").and_then(toml::Value::as_bool) == Some(false) {
+            continue;
+        }
+        let mut manifest = Manifest::parse(&format!(
+            "name = {}\ncommand = {}\n",
+            toml::Value::String(name.clone()),
+            entry
+                .get("command")
+                .cloned()
+                .unwrap_or(toml::Value::Array(Vec::new()))
+        ))
+        .map_err(|e| format!("[mcp.{name}]: {e:#}"))?;
+        if let Some(env) = entry.get("env") {
+            let env = env
+                .as_table()
+                .ok_or_else(|| format!("[mcp.{name}] env must be a table"))?;
+            for (key, value) in env {
+                let value = value
+                    .as_str()
+                    .ok_or_else(|| format!("[mcp.{name}] env.{key} must be a string"))?;
+                manifest.env.insert(key.clone(), value.to_string());
+            }
+        }
+        servers.push(manifest);
+    }
+    Ok(servers)
+}
+
+/// The text of a `tools/call` result (`{content: [{type: "text", text}], isError}`), and
+/// whether it worked.
+fn tool_result_text(result: &Value) -> (bool, String) {
+    let ok = !result
+        .get("isError")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let parts: Vec<String> = result
+        .get("content")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|item| match item.get("type").and_then(Value::as_str) {
+            Some("text") => item
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            Some(other) => format!("[{other} content not shown]"),
+            None => item.to_string(),
+        })
+        .collect();
+    let text = if parts.is_empty() {
+        match result.get("structuredContent") {
+            Some(structured) => structured.to_string(),
+            None => "(no content)".to_string(),
+        }
+    } else {
+        parts.join("\n")
+    };
+    (ok, text)
 }
 
 /// `[plugins.<name>]` tables of config.toml, as JSON.
@@ -136,6 +279,31 @@ impl App {
     pub(crate) fn load_plugins(&mut self, plugins: Plugins) {
         self.plugins = plugins;
         self.register_plugin_commands();
+        if let Some(why) = self.plugins.mcp_problem.take() {
+            self.notify(t!("MCP servers not started: {why}", why));
+        }
+        // The user's MCP servers start with robotou: the agent needs their tools listed.
+        for manifest in self.plugins.mcp.clone() {
+            if let Err(err) = self.start_process(&manifest, true) {
+                self.notify(t!(
+                    "MCP server {name} did not start: {err}",
+                    name = manifest.name,
+                    err = format!("{err:#}")
+                ));
+            }
+        }
+    }
+
+    /// Stops what runs as `key` and answers the agent's calls it held.
+    fn stop_plugin(&mut self, key: &str) {
+        for (chat_id, call_id) in self.plugins.stop(key) {
+            self.answer_agent(
+                chat_id,
+                call_id,
+                false,
+                format!("{key} was stopped before it answered"),
+            );
+        }
     }
 
     /// The registry holds the commands of the enabled plugins, and no others.
@@ -158,6 +326,30 @@ impl App {
                 }
                 self.registry.register(spec);
                 self.plugins.registered.push(id);
+            }
+        }
+        // The agent's tools of the enabled plugins.
+        for source in std::mem::take(&mut self.plugins.tool_sources) {
+            robotou_agent::tools::set_extra(&source, Vec::new());
+        }
+        for manifest in self.plugins.enabled() {
+            let defs: Vec<_> = manifest
+                .tools
+                .iter()
+                .filter_map(|tool| {
+                    robotou_agent::tools::extra_def(
+                        "plugin",
+                        &manifest.name,
+                        &tool.name,
+                        &tool.description,
+                        tool.schema_json(),
+                    )
+                })
+                .collect();
+            if !defs.is_empty() {
+                let source = format!("plugin:{}", manifest.name);
+                robotou_agent::tools::set_extra(&source, defs);
+                self.plugins.tool_sources.push(source);
             }
         }
     }
@@ -186,7 +378,7 @@ impl App {
                     .as_mut()
                     .context(t!("plugins are not loaded"))?
                     .disable(name)?;
-                self.plugins.stop(name);
+                self.stop_plugin(name);
                 self.register_plugin_commands();
                 if !was {
                     bail!(t!("plugin {name} is not enabled", name));
@@ -197,19 +389,32 @@ impl App {
             "plugins.reload" => {
                 let only = args.first().cloned();
                 let names: Vec<String> = match &only {
-                    Some(name) => vec![name.clone()],
-                    None => self.plugins.running.keys().cloned().collect(),
+                    // The plugin of that name, and the MCP server.
+                    Some(name) => vec![name.clone(), mcp_key(name)],
+                    // Plugins; the MCP servers keep running.
+                    None => self
+                        .plugins
+                        .running
+                        .iter()
+                        .filter(|(_, r)| !r.mcp)
+                        .map(|(k, _)| k.clone())
+                        .collect(),
                 };
                 for name in &names {
-                    self.plugins.stop(name);
+                    self.stop_plugin(name);
                 }
                 match &only {
                     Some(name) => {
-                        if let Some(b) = self.plugins.backoff.get_mut(name) {
-                            b.reset();
+                        for key in [name.clone(), mcp_key(name)] {
+                            if let Some(b) = self.plugins.backoff.get_mut(&key) {
+                                b.reset();
+                            }
                         }
                     }
-                    None => self.plugins.backoff.clear(),
+                    None => self
+                        .plugins
+                        .backoff
+                        .retain(|key, _| key.starts_with("mcp:")),
                 }
                 self.plugins.rescan();
                 self.register_plugin_commands();
@@ -316,6 +521,29 @@ impl App {
             ));
             text.push('\n');
         }
+        if !self.plugins.mcp.is_empty() {
+            text.push_str(&format!("## {}\n\n", t!("MCP servers (config.toml)")));
+            for m in &self.plugins.mcp {
+                let state = if self.plugins.running.contains_key(&mcp_key(&m.name)) {
+                    t!("running")
+                } else {
+                    t!("not running")
+                };
+                let tools = robotou_agent::tools::all()
+                    .iter()
+                    .filter(|d| d.name.starts_with(&format!("mcp__{}__", m.name)))
+                    .count();
+                text.push_str(&format!(
+                    "- {}: `{}`, {state}, {}; {}: `{}`\n",
+                    m.name,
+                    m.command.join(" "),
+                    t!("{tools} tool(s)", tools),
+                    t!("log"),
+                    self.plugins.log_path(&mcp_key(&m.name)).display()
+                ));
+            }
+            text.push('\n');
+        }
         for found in &self.plugins.found {
             let folder = found.dir.file_name().unwrap_or_default().to_string_lossy();
             match &found.manifest {
@@ -357,6 +585,15 @@ impl App {
                         t!("log"),
                         self.plugins.log_path(&m.name).display()
                     ));
+                    for tool in &m.tools {
+                        text.push_str(&format!(
+                            "- {} `plugin__{}__{}`: {}\n",
+                            t!("agent tool"),
+                            m.name,
+                            tool.name,
+                            tool.description
+                        ));
+                    }
                     for c in &m.commands {
                         text.push_str(&format!(
                             "- `{} {}{}` {}\n",
@@ -397,10 +634,12 @@ impl App {
         if !manifest.commands.iter().any(|c| c.id == command) {
             bail!(t!("plugin {name} has no command {command}", name, command));
         }
-        self.start_plugin(&manifest)?;
+        self.start_process(&manifest, false)?;
         let running = self.plugins.running.get_mut(name).expect("started");
         if !running.ready {
-            running.queued.push((command.to_string(), args));
+            running
+                .queued
+                .push(Queued::Command(command.to_string(), args));
             return Ok(());
         }
         let id = running
@@ -412,65 +651,155 @@ impl App {
         Ok(())
     }
 
-    /// Starts the plugin unless it runs, and sends it `initialize`.
-    fn start_plugin(&mut self, manifest: &Manifest) -> anyhow::Result<()> {
+    /// Starts the plugin (or, with `mcp`, the MCP server) of `manifest` unless it runs, and
+    /// sends it `initialize`.
+    fn start_process(&mut self, manifest: &Manifest, mcp: bool) -> anyhow::Result<()> {
         let name = manifest.name.clone();
-        if self.plugins.running.contains_key(&name) {
+        let key = if mcp { mcp_key(&name) } else { name.clone() };
+        if self.plugins.running.contains_key(&key) {
             return Ok(());
         }
+        let what = if mcp {
+            t!("MCP server {name}", name)
+        } else {
+            t!("plugin {name}", name)
+        };
         let now = Instant::now();
-        let backoff = self.plugins.backoff.entry(name.clone()).or_default();
+        let backoff = self.plugins.backoff.entry(key.clone()).or_default();
         if backoff.given_up(now) {
             bail!(t!(
-                "plugin {name} keeps ending; see its log, then plugin reload {name}",
+                "{what} keeps ending; see its log, then plugin reload {name}",
+                what,
                 name
             ));
         }
         let wait = backoff.wait(now);
         if !wait.is_zero() {
             bail!(t!(
-                "plugin {name} ended a moment ago; it can start again in {seconds} s",
-                name,
+                "{what} ended a moment ago; it can start again in {seconds} s",
+                what,
                 seconds = wait.as_secs().max(1)
             ));
         }
-        let dir = self
-            .plugins
-            .manifest(&name)
-            .map(|(_, d)| d.to_path_buf())
-            .context(t!("no plugin named {name}", name))?;
-        let mut plugin = Plugin::start(manifest, &dir, &self.plugins.log_path(&name))?;
-        let workspace = match &self.remote.workspace {
-            Some(ws) => json!({
-                "root": ws.root,
-                "remote": ws.destination,
-                "windows": ws.windows,
-            }),
-            None => json!({
-                "root": self.files_root().to_string_lossy(),
-                "remote": Value::Null,
-                "windows": cfg!(windows),
-            }),
+        // A plugin runs in its folder; an MCP server in the workspace, as other tools do.
+        let dir = if mcp {
+            self.files_root()
+        } else {
+            self.plugins
+                .manifest(&name)
+                .map(|(_, d)| d.to_path_buf())
+                .context(t!("no plugin named {name}", name))?
         };
-        let id = plugin.call(
-            "initialize",
+        let mut plugin = Plugin::start(manifest, &dir, &self.plugins.log_path(&key))?;
+        let params = if mcp {
+            json!({
+                "protocolVersion": MCP_VERSION,
+                "capabilities": {},
+                "clientInfo": {"name": "robotou", "version": env!("CARGO_PKG_VERSION")},
+            })
+        } else {
+            let workspace = match &self.remote.workspace {
+                Some(ws) => json!({
+                    "root": ws.root,
+                    "remote": ws.destination,
+                    "windows": ws.windows,
+                }),
+                None => json!({
+                    "root": self.files_root().to_string_lossy(),
+                    "remote": Value::Null,
+                    "windows": cfg!(windows),
+                }),
+            };
             json!({
                 "robotou_version": env!("CARGO_PKG_VERSION"),
                 "workspace": workspace,
                 "settings": self.plugins.settings.get(&name).cloned().unwrap_or(json!({})),
-            }),
-        )?;
+            })
+        };
+        let id = plugin.call("initialize", params)?;
         let mut asked = HashMap::new();
         asked.insert(id, Asked::Initialize);
         self.plugins.running.insert(
-            name,
+            key,
             Running {
                 plugin,
                 asked,
                 queued: Vec::new(),
                 ready: false,
+                mcp,
             },
         );
+        Ok(())
+    }
+
+    /// Runs the agent's tool `name` (`plugin__<plugin>__<tool>` or `mcp__<server>__<tool>`) in
+    /// the plugin or server that gives it; the answer goes to the agent when it comes.
+    pub(crate) fn run_external_tool(
+        &mut self,
+        chat_id: u64,
+        call_id: String,
+        name: &str,
+        input: Value,
+    ) {
+        if let Err(err) = self.start_external_tool(chat_id, call_id.clone(), name, input) {
+            self.answer_agent(chat_id, call_id, false, format!("{err:#}"));
+        }
+    }
+
+    fn start_external_tool(
+        &mut self,
+        chat_id: u64,
+        call_id: String,
+        name: &str,
+        input: Value,
+    ) -> anyhow::Result<()> {
+        let (prefix, rest) = name.split_once("__").context("not a tool of a plugin")?;
+        let (source, tool) = rest.split_once("__").context("not a tool of a plugin")?;
+        let (manifest, mcp) = match prefix {
+            "mcp" => (
+                self.plugins
+                    .mcp
+                    .iter()
+                    .find(|m| m.name == source)
+                    .cloned()
+                    .with_context(|| t!("no MCP server named {name}", name = source))?,
+                true,
+            ),
+            _ => {
+                let manifest = self
+                    .plugins
+                    .manifest(source)
+                    .map(|(m, _)| m.clone())
+                    .with_context(|| t!("no plugin named {name}", name = source))?;
+                if self.plugins.standing(&manifest) != Standing::Enabled {
+                    bail!(t!(
+                        "plugin {name} is not enabled: plugin enable {name}",
+                        name = source
+                    ));
+                }
+                (manifest, false)
+            }
+        };
+        self.start_process(&manifest, mcp)?;
+        let key = if mcp {
+            mcp_key(source)
+        } else {
+            source.to_string()
+        };
+        let running = self.plugins.running.get_mut(&key).expect("started");
+        if !running.ready {
+            running.queued.push(Queued::Tool {
+                chat_id,
+                call_id,
+                tool: tool.to_string(),
+                input,
+            });
+            return Ok(());
+        }
+        let id = running
+            .plugin
+            .call("tools/call", json!({"name": tool, "arguments": input}))?;
+        running.asked.insert(id, Asked::Tool { chat_id, call_id });
         Ok(())
     }
 
@@ -495,19 +824,41 @@ impl App {
     fn plugin_message(&mut self, name: &str, message: Incoming) {
         match message {
             Incoming::Exited { code } => {
-                self.plugins.running.remove(name);
+                let open = self
+                    .plugins
+                    .running
+                    .remove(name)
+                    .map(|r| open_tool_calls(&r))
+                    .unwrap_or_default();
+                for (chat_id, call_id) in open {
+                    self.answer_agent(
+                        chat_id,
+                        call_id,
+                        false,
+                        format!("{name} ended before it answered"),
+                    );
+                }
                 self.plugins
                     .backoff
                     .entry(name.to_string())
                     .or_default()
                     .ended(Instant::now());
                 let code = code.map_or_else(|| "-".to_string(), |c| c.to_string());
-                self.notify(t!(
-                    "plugin {name} ended (exit code {code}); its log: {log}",
-                    name,
-                    code,
-                    log = self.plugins.log_path(name).display()
-                ));
+                let log = self.plugins.log_path(name).display().to_string();
+                self.notify(match name.strip_prefix("mcp:") {
+                    Some(server) => t!(
+                        "MCP server {name} ended (exit code {code}); its log: {log}",
+                        name = server,
+                        code,
+                        log
+                    ),
+                    None => t!(
+                        "plugin {name} ended (exit code {code}); its log: {log}",
+                        name,
+                        code,
+                        log
+                    ),
+                });
             }
             Incoming::Response { id, result } => {
                 let Some(running) = self.plugins.running.get_mut(name) else {
@@ -517,33 +868,105 @@ impl App {
                     Some(Asked::Initialize) => match result {
                         Ok(_) => {
                             running.ready = true;
-                            for (command, args) in std::mem::take(&mut running.queued) {
-                                match running
+                            if running.mcp {
+                                let _ = running
                                     .plugin
-                                    .call("command/run", json!({"id": command, "args": args}))
-                                {
-                                    Ok(id) => {
-                                        running.asked.insert(id, Asked::Command(command));
-                                    }
-                                    Err(e) => {
-                                        let e = format!("{e:#}");
-                                        self.notify(e);
-                                        return;
-                                    }
+                                    .notify("notifications/initialized", json!({}));
+                                if let Ok(id) = running.plugin.call("tools/list", json!({})) {
+                                    running.asked.insert(id, Asked::ToolsList);
                                 }
+                            }
+                            let mut failed = Vec::new();
+                            for queued in std::mem::take(&mut running.queued) {
+                                match queued {
+                                    Queued::Command(command, args) => {
+                                        if let Ok(id) = running.plugin.call(
+                                            "command/run",
+                                            json!({"id": command, "args": args}),
+                                        ) {
+                                            running.asked.insert(id, Asked::Command(command));
+                                        }
+                                    }
+                                    Queued::Tool {
+                                        chat_id,
+                                        call_id,
+                                        tool,
+                                        input,
+                                    } => match running.plugin.call(
+                                        "tools/call",
+                                        json!({"name": tool, "arguments": input}),
+                                    ) {
+                                        Ok(id) => {
+                                            running
+                                                .asked
+                                                .insert(id, Asked::Tool { chat_id, call_id });
+                                        }
+                                        Err(e) => failed.push((chat_id, call_id, format!("{e:#}"))),
+                                    },
+                                }
+                            }
+                            for (chat_id, call_id, err) in failed {
+                                self.answer_agent(chat_id, call_id, false, err);
                             }
                         }
                         Err(err) => {
-                            self.plugins.stop(name);
-                            self.notify(t!("plugin {name} did not start: {err}", name, err));
+                            self.stop_plugin(name);
+                            self.notify(t!("{name} did not start: {err}", name, err));
                         }
                     },
+                    Some(Asked::ToolsList) => {
+                        let server = name.strip_prefix("mcp:").unwrap_or(name).to_string();
+                        let defs: Vec<_> = result
+                            .ok()
+                            .as_ref()
+                            .and_then(|r| r.get("tools"))
+                            .and_then(Value::as_array)
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|tool| {
+                                robotou_agent::tools::extra_def(
+                                    "mcp",
+                                    &server,
+                                    tool.get("name")?.as_str()?,
+                                    tool.get("description")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or(""),
+                                    tool.get("inputSchema").cloned().unwrap_or(Value::Null),
+                                )
+                            })
+                            .collect();
+                        robotou_agent::tools::set_extra(name, defs);
+                    }
+                    Some(Asked::Tool { chat_id, call_id }) => {
+                        let (ok, text) = match result {
+                            Ok(result) => tool_result_text(&result),
+                            Err(err) => (false, err),
+                        };
+                        self.answer_agent(chat_id, call_id, ok, text);
+                    }
                     Some(Asked::Command(command)) => {
                         if let Err(err) = result {
                             self.notify(t!("{name} {command} failed: {err}", name, command, err));
                         }
                     }
                     None => {}
+                }
+            }
+            Incoming::Request { id, method, .. } if name.starts_with("mcp:") => {
+                // An MCP server: its list of tools changed, or it checks robotou is there.
+                if method == "notifications/tools/list_changed" {
+                    if let Some(running) = self.plugins.running.get_mut(name) {
+                        if let Ok(asked) = running.plugin.call("tools/list", json!({})) {
+                            running.asked.insert(asked, Asked::ToolsList);
+                        }
+                    }
+                }
+                let answer = match method.as_str() {
+                    "ping" => Ok(json!({})),
+                    other => Err(format!("robotou does not offer {other}")),
+                };
+                if let (Some(id), Some(running)) = (id, self.plugins.running.get_mut(name)) {
+                    let _ = running.plugin.respond(id, answer);
                 }
             }
             Incoming::Request { id, method, params } => {

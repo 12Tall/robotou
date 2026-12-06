@@ -66,7 +66,8 @@ fn log_line(log: &Mutex<Option<std::fs::File>>, line: &str) {
 }
 
 impl Plugin {
-    /// Starts the plugin of `manifest` in its folder `dir`, appending what it says on its
+    /// Starts the plugin of `manifest` in `dir` (its folder; an MCP server's, the workspace),
+    /// appending what it says on its
     /// standard error (and lines that are not messages) to `log`.
     pub fn start(manifest: &Manifest, dir: &Path, log: &Path) -> Result<Plugin> {
         if let Some(parent) = log.parent() {
@@ -86,6 +87,7 @@ impl Plugin {
         let mut command = Command::new(program(manifest, dir));
         command
             .args(&manifest.command[1..])
+            .envs(&manifest.env)
             .current_dir(dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
