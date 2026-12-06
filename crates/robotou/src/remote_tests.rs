@@ -941,8 +941,34 @@ fn the_agent_reads_and_edits_files_on_the_host() {
         "{text}"
     );
     assert!(!local.join("src").exists());
+    // Diagnostics are the language servers' (on the host) for the workspace's files, not those
+    // a local project reported before.
+    let problem = |message: &str| robotou_core::Diagnostic {
+        range: robotou_core::LspRange::new(
+            robotou_core::LspPos::new(0, 0),
+            robotou_core::LspPos::new(0, 1),
+        ),
+        severity: robotou_core::Severity::Error,
+        message: message.into(),
+        source: None,
+        code: None,
+    };
+    let cache_root = app.files_root();
+    app.problems
+        .insert(cache_root.join("src/lib.rs"), vec![problem("on-the-host")]);
+    app.problems.insert(
+        local.join("old.rs"),
+        vec![problem("from-the-local-project")],
+    );
     let (ok, text) = agent_call(&mut app, "get_diagnostics", serde_json::json!({}));
-    assert!(ok && text.contains("remote"), "{text}");
+    assert!(ok, "{text}");
+    assert_eq!(text, "src/lib.rs:1:1: error: on-the-host");
+    let (ok, text) = agent_call(
+        &mut app,
+        "get_diagnostics",
+        serde_json::json!({"path": "src/new.rs"}),
+    );
+    assert!(ok && text == "no problems", "{text}");
     // Paths out of the project are refused as locally.
     let (ok, text) = agent_call(&mut app, "read_file", serde_json::json!({"path": "../x"}));
     assert!(!ok && text.contains("outside the project"), "{text}");

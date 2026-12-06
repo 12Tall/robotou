@@ -8,7 +8,8 @@
 //! - `list_dir` and `search_text` run on the host, through its robotou server;
 //! - `git_status` and `git_diff` run git on the host, through the server;
 //! - `run_command` runs on the host as a kept job, in the root under the login shell;
-//! - `get_diagnostics` has nothing: language servers do not check remote files yet (M7.5).
+//! - `get_diagnostics` lists what the language servers on the host report for the files open in
+//!   the editor, as locally.
 //!
 //! The web tools are not about the project and run as usual.
 
@@ -110,19 +111,39 @@ impl App {
             "list_dir" => self.remote_list_dir(chat_id, call_id, input),
             "search_text" => self.remote_search(chat_id, call_id, input),
             "git_status" | "git_diff" => self.remote_git(chat_id, call_id, name, input),
-            "get_diagnostics" => self.answer_agent(
-                chat_id,
-                call_id,
-                true,
-                "no diagnostics: language servers do not check the files of a remote workspace \
-                 yet"
-                .into(),
-            ),
+            "get_diagnostics" => {
+                let (ok, text) = self.remote_diagnostics(input);
+                self.answer_agent(chat_id, call_id, ok, text)
+            }
             "run_command" => self.remote_command(chat_id, call_id, input),
             "job_output" => self.remote_job_output(chat_id, call_id, input),
             _ => return false,
         }
         true
+    }
+
+    /// What the language servers on the host report for the workspace's files (all of them, or
+    /// the agent's `path`), as locally: they check the files open in the editor.
+    fn remote_diagnostics(&self, input: &Value) -> (bool, String) {
+        let root = self.files_root();
+        let only = match input.get("path").and_then(Value::as_str) {
+            Some(path) => match self.remote_target(path, false) {
+                Ok((_, local)) => Some(local),
+                Err(e) => return (false, e),
+            },
+            None => None,
+        };
+        // Only the workspace's: what a local project reported before stays out.
+        let problems = self
+            .problems
+            .iter()
+            .filter(|(path, _)| path.starts_with(&root))
+            .map(|(path, items)| (path.clone(), items.clone()))
+            .collect();
+        (
+            true,
+            crate::agent_tools::diagnostics_text(&root, &problems, only.as_deref()),
+        )
     }
 
     fn remote_file_tool(&mut self, chat_id: u64, call_id: String, name: &str, input: &Value) {
