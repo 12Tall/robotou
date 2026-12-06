@@ -14,7 +14,7 @@ use crate::app::App;
 use crate::modes::Mode;
 use crate::ui;
 
-const REPORT: &str = "robotou-probe-begin\nos=Linux\narch=x86_64\nhome=/home/deb\nshell=/bin/bash\ntmux=tmux 3.5a\ngit=/usr/bin/git\nserver=/home/deb/.robotou/bin/robotou\nrobotou-probe-end\n";
+const REPORT: &str = "robotou-probe-begin\nos=Linux\narch=x86_64\nhome=/home/deb\nshell=/bin/bash\ngit=/usr/bin/git\nserver=/home/deb/.robotou/bin/robotou\nrobotou-probe-end\n";
 
 /// Answers every run with `answer` and records the destinations.
 struct FakeSsh {
@@ -100,7 +100,7 @@ fn ssh_connect_shows_the_connection_whatever_has_focus_and_disconnect_clears_it(
     settle(&mut app);
     let line = status_line(&mut app);
     assert!(
-        line.contains("SSH deb@dev: connected · Linux x86_64 · robotou server · tmux 3.5a · git"),
+        line.contains("SSH deb@dev: connected · Linux x86_64 · robotou server · git"),
         "{line}"
     );
     assert_eq!(*fake.destinations.lock().unwrap(), ["deb@dev"]);
@@ -1007,7 +1007,8 @@ fn the_status_bar_names_the_mode_and_the_input_row_shows_its_keys() {
 
 #[test]
 fn remote_terminal_opens_on_the_host_and_closes_with_the_workspace() {
-    new_host("terminal");
+    let host = new_host("terminal");
+    *host.link.lock().unwrap() = Some(unreachable_link());
     let mut app = remote_workspace_app(&scratch("local-t"), &scratch("cache-t"));
     let terminal = app.docks.terminal;
     app.execute("remote.terminal", Vec::new()).unwrap();
@@ -1032,7 +1033,8 @@ fn remote_terminal_opens_on_the_host_and_closes_with_the_workspace() {
 
 #[test]
 fn in_a_remote_workspace_the_terminal_panel_is_on_the_host_and_closes() {
-    new_host("follow");
+    let host = new_host("follow");
+    *host.link.lock().unwrap() = Some(unreachable_link());
     let mut app = remote_workspace_app(&scratch("local-follow"), &scratch("cache-follow"));
     let terminal = app.docks.terminal;
     let has = |app: &App, name: &str| app.panes[&terminal].recent_output_in(name, 1).is_some();
@@ -1124,7 +1126,8 @@ fn the_git_panel_follows_the_remote_workspace_and_sessions_keep_the_local_one() 
 
 #[test]
 fn run_in_a_remote_workspace_goes_to_the_host_never_to_a_local_shell() {
-    new_host("run");
+    let host = new_host("run");
+    *host.link.lock().unwrap() = Some(unreachable_link());
     let mut app = remote_workspace_app(&scratch("local-run"), &scratch("cache-run"));
     let terminal = app.docks.terminal;
     app.execute("term.run", vec!["cargo".into(), "test".into()])
@@ -2613,57 +2616,43 @@ fn remote_open_completes_hosts_then_folders_on_the_host() {
     );
 }
 
-/// Answers like a reachable host with tmux and records each command run there.
-struct RecordingSsh {
-    commands: Mutex<Vec<String>>,
-}
-
-impl Transport for RecordingSsh {
-    fn run(
-        &self,
-        _destination: &str,
-        remote_command: &str,
-        _timeout: Duration,
-        _cancel: &AtomicBool,
-    ) -> Result<RunOutput, SshError> {
-        self.commands.lock().unwrap().push(remote_command.into());
-        probe_ok()
-    }
-}
-
 /// A remote workspace with two terminals on the host (`dev (remote)` and `dev (remote) 2`).
-fn workspace_with_two_terminals(tag: &str) -> (App, Arc<RecordingSsh>) {
-    new_host(tag);
-    let ssh = Arc::new(RecordingSsh {
-        commands: Mutex::new(Vec::new()),
-    });
-    let mut app = remote_workspace_app_with(
+#[cfg(unix)]
+fn workspace_with_two_terminals(tag: &str) -> (App, robotou_server::Client) {
+    let (_link, client, run) = host_with_server(tag);
+    let cwd = run.to_string_lossy().into_owned();
+    for extra in [None, Some("2")] {
+        let name = crate::remote::host_tmux_name("dev", "/home/deb/p", extra);
+        // Kept by the server once made; the app's sub-tabs show them.
+        client.attach(&name, &cwd, "sh", 24, 80).unwrap().detach();
+    }
+    let mut app = remote_workspace_app(
         &scratch(&format!("local-{tag}")),
         &scratch(&format!("cache-{tag}")),
-        ssh.clone(),
     );
     app.execute("remote.terminal", Vec::new()).unwrap();
     app.execute("remote.terminal_new", vec!["2".into()])
         .unwrap();
-    (app, ssh)
+    (app, client)
 }
 
-fn kills(ssh: &RecordingSsh) -> Vec<String> {
-    ssh.commands
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|c| c.contains("kill-session"))
-        .cloned()
-        .collect()
+/// The names of the server's sessions.
+#[cfg(unix)]
+fn host_sessions_of(client: &robotou_server::Client) -> Vec<String> {
+    client.list().unwrap().into_iter().map(|s| s.name).collect()
 }
 
+#[cfg(unix)]
 #[test]
 fn detach_leaves_the_hosts_terminals_running_and_remembers_them() {
-    let (mut app, ssh) = workspace_with_two_terminals("detach");
+    let (mut app, client) = workspace_with_two_terminals("detach");
     app.execute("app.detach", Vec::new()).unwrap();
     assert!(app.quit && app.detached);
-    assert!(kills(&ssh).is_empty(), "nothing ended on the host");
+    assert_eq!(
+        host_sessions_of(&client).len(),
+        2,
+        "nothing ended on the host"
+    );
     let reopen = app.capture().reopen.expect("the workspace is remembered");
     assert_eq!(reopen.target, "dev");
     assert_eq!(reopen.root, "/home/deb/p");
@@ -2690,24 +2679,14 @@ fn two_workspaces_on_one_host_never_share_a_terminal() {
     assert!(host_tmux_name("dev", "/", None).starts_with("robotou-dev-root-"));
 }
 
+#[cfg(unix)]
 #[test]
 fn quit_ends_the_hosts_terminals() {
-    let (mut app, ssh) = workspace_with_two_terminals("quit-ends");
+    let (mut app, client) = workspace_with_two_terminals("quit-ends");
+    assert_eq!(host_sessions_of(&client).len(), 2);
     app.execute("app.quit", Vec::new()).unwrap();
     assert!(app.quit && !app.detached);
-    let kills = kills(&ssh);
-    assert_eq!(kills.len(), 1, "{kills:?}");
-    let (first, second) = (
-        crate::remote::host_tmux_name("dev", "/home/deb/p", None),
-        crate::remote::host_tmux_name("dev", "/home/deb/p", Some("2")),
-    );
-    assert_eq!(
-        kills[0],
-        format!(
-            "tmux kill-session -t ={first} 2>/dev/null; {server} server kill {first} 2>/dev/null; tmux kill-session -t ={second} 2>/dev/null; {server} server kill {second} 2>/dev/null; ",
-            server = "/home/deb/.robotou/bin/robotou"
-        )
-    );
+    wait_for_no_sessions(&client);
     let reopen = app
         .capture()
         .reopen
@@ -2715,16 +2694,19 @@ fn quit_ends_the_hosts_terminals() {
     assert!(reopen.terminals.is_empty(), "nothing to reattach");
 }
 
+#[cfg(unix)]
 #[test]
 fn resuming_reattaches_the_terminals_left_on_the_host() {
-    new_host("resume");
+    let (_link, client, run) = host_with_server("resume");
+    let cwd = run.to_string_lossy().into_owned();
+    for extra in [None, Some("2")] {
+        let name = crate::remote::host_tmux_name("dev", "/home/deb/p", extra);
+        client.attach(&name, &cwd, "sh", 24, 80).unwrap().detach();
+    }
     let mut app = App::new_with_root(&scratch("local-resume"));
-    let (fake_app, _) = app_with(probe_ok());
+    let (fake_app, fake) = app_with(probe_ok());
     app.remote.hosts = fake_app.remote.hosts.clone();
-    let ssh = Arc::new(RecordingSsh {
-        commands: Mutex::new(Vec::new()),
-    });
-    app.remote.transport = ssh.clone();
+    app.remote.transport = fake;
     app.remote.open_files = open_host_files;
     app.remote.cache_base = Some(scratch("cache-resume"));
     app.remote.reopen_terminals = vec!["".into(), "2".into()];
@@ -2740,7 +2722,21 @@ fn resuming_reattaches_the_terminals_left_on_the_host() {
     }
     // Quit after a resume ends them on the host too.
     app.execute("app.quit", Vec::new()).unwrap();
-    assert_eq!(kills(&ssh).len(), 1, "{:?}", ssh.commands.lock().unwrap());
+    wait_for_no_sessions(&client);
+}
+
+/// Waits until the server keeps no session (an ended one goes once its shell has exited).
+#[cfg(unix)]
+fn wait_for_no_sessions(client: &robotou_server::Client) {
+    let start = Instant::now();
+    while !host_sessions_of(client).is_empty() {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            host_sessions_of(client)
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// The SQL tab's status line.
@@ -2968,50 +2964,52 @@ impl Transport for SessionsSsh {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn the_sessions_tab_lists_the_workspaces_host_terminals_and_ends_one_after_asking() {
     use crate::remote::host_tmux_name;
-    new_host("sessions-tab");
+    let (_link, client, run) = host_with_server("sessions-tab");
+    let cwd = run.to_string_lossy().into_owned();
     let first = host_tmux_name("dev", "/home/deb/p", None);
     let second = host_tmux_name("dev", "/home/deb/p", Some("2"));
     let other_folder = host_tmux_name("dev", "/home/deb/q", None);
-    let line =
-        |clients: u32, name: &str| format!("{clients}\t1700000000\tbash\t{name}\t/home/deb/p\n");
-    let ssh = Arc::new(SessionsSsh {
-        commands: Mutex::new(Vec::new()),
-        sessions: [
-            line(1, &first),
-            line(2, &second),
-            line(0, &other_folder),
-            line(1, "robotou-dev"),
-            line(0, "someone-elses"),
-        ]
-        .concat(),
-    });
-    let mut app = remote_workspace_app_with(
+    for name in [
+        &first,
+        &second,
+        &other_folder,
+        "robotou-dev",
+        "someone-elses",
+    ] {
+        client.attach(name, &cwd, "sh", 24, 80).unwrap().detach();
+    }
+    let mut app = remote_workspace_app(
         &scratch("local-sessions-tab"),
         &scratch("cache-sessions-tab"),
-        ssh.clone(),
     );
     app.execute("remote.terminal", Vec::new()).unwrap();
     app.execute("remote.terminal_new", vec!["2".into()])
         .unwrap();
     app.execute("sessions.open", Vec::new()).unwrap();
-    wait_until(&mut app, "the host's sessions were never listed", |app| {
-        screen_text_sized(app, 220, 50).contains(&second)
-    });
-    let screen = screen_text_sized(&mut app, 220, 50);
-    let row = |name: &str| {
+    let row_of = |screen: &str, name: &str| {
         screen
             .lines()
             .find(|l| l.contains(&format!(" {name} ")))
-            .unwrap_or_else(|| panic!("no row for {name}:\n{screen}"))
-            .to_string()
+            .map(str::to_string)
     };
-    assert!(row(&first).contains("● here "), "{screen}");
-    assert!(row(&second).contains("● here + 1 more"), "{screen}");
-    assert!(row(&second).contains(" 10m  bash"), "{screen}");
-    assert!(row("robotou-dev").contains("old name"), "{screen}");
+    wait_until(
+        &mut app,
+        "the host's sessions were never listed as shown",
+        |app| {
+            let screen = screen_text_sized(app, 220, 50);
+            row_of(&screen, &second).is_some_and(|r| r.contains("● here "))
+                && row_of(&screen, &first).is_some_and(|r| r.contains("● here "))
+        },
+    );
+    let screen = screen_text_sized(&mut app, 400, 50);
+    assert!(
+        row_of(&screen, "robotou-dev").is_some_and(|r| r.contains("old name")),
+        "{screen}"
+    );
     assert!(
         !screen.contains(&other_folder) && !screen.contains("someone-elses"),
         "another folder's and others' sessions are left out:\n{screen}"
@@ -3025,12 +3023,8 @@ fn the_sessions_tab_lists_the_workspaces_host_terminals_and_ends_one_after_askin
         app.remote.workspace.as_ref().unwrap().terminals,
         ["dev (remote)"]
     );
-    wait_until(&mut app, "the host was never asked to end it", |_| {
-        ssh.commands
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|c| c.starts_with(&format!("tmux kill-session -t ={second} ")))
+    wait_until(&mut app, "the host never ended it", |_| {
+        !host_sessions_of(&client).contains(&second)
     });
 }
 

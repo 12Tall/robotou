@@ -427,7 +427,7 @@ mod tests {
     use std::sync::Mutex;
     use std::time::Instant;
 
-    const REPORT: &str = "robotou-probe-begin\nos=Linux\narch=x86_64\nhome=/home/deb\nshell=/bin/bash\ntmux=tmux 3.5a\ngit=/usr/bin/git\nrobotou-probe-end\n";
+    const REPORT: &str = "robotou-probe-begin\nos=Linux\narch=x86_64\nhome=/home/deb\nshell=/bin/bash\ngit=/usr/bin/git\nrobotou-probe-end\n";
 
     /// Answers each run with the next scripted result; a run with `hold` waits until it is
     /// released or cancelled.
@@ -504,10 +504,7 @@ mod tests {
             panic!("{:?}", conn.state());
         };
         assert_eq!(caps.os, "Linux");
-        assert_eq!(
-            conn.state().label(),
-            "connected · Linux x86_64 · tmux 3.5a · git"
-        );
+        assert_eq!(conn.state().label(), "connected · Linux x86_64 · git");
         let runs = fake.runs.lock().unwrap();
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].0, "deb@dev");

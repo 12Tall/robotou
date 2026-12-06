@@ -19,6 +19,10 @@ pub fn info() -> HostInfo {
         shell: crate::daemon::default_shell(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         tools: which_all(TOOLS),
+        now: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
     }
 }
 
