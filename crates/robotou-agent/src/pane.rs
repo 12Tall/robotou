@@ -7,7 +7,7 @@
 
 mod draw;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, TryRecvError};
@@ -17,6 +17,7 @@ use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
+use robotou_core::clipboard::{copied_note, Clipboard};
 use robotou_core::t;
 use robotou_core::tabstrip::{Click, Strip, TabInfo};
 use robotou_core::{Ctx, Handled, MenuItem, Pane, PaneEvent, PaneKind};
@@ -78,6 +79,48 @@ enum CardAction {
     Approve(String),
     ApproveAll(String),
     Reject(String),
+    /// The line of a tool call: shows or hides its arguments and result.
+    Expand(String),
+}
+
+/// Text selected in the message view with the mouse: from where the drag started to where it
+/// is, as (line of the view, display column). The line counts from the top of the whole view,
+/// so scrolling keeps it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Selection {
+    chat_id: u64,
+    anchor: (usize, usize),
+    head: (usize, usize),
+}
+
+impl Selection {
+    /// The start and the end (not included), in reading order.
+    fn ordered(self) -> ((usize, usize), (usize, usize)) {
+        if self.head < self.anchor {
+            (self.head, self.anchor)
+        } else {
+            (self.anchor, self.head)
+        }
+    }
+}
+
+/// The message view at the last render: its first row in the pane, how many rows it has, the
+/// line shown at the top, and the text of every line.
+#[derive(Debug, Default)]
+struct Shown {
+    top: u16,
+    rows: u16,
+    start: usize,
+    text: Vec<String>,
+}
+
+impl Shown {
+    /// The line of the view at pane row `row`, if the view shows one there.
+    fn line_at(&self, row: u16) -> Option<usize> {
+        let offset = row.checked_sub(self.top).filter(|&r| r < self.rows)?;
+        let line = self.start + usize::from(offset);
+        (line < self.text.len()).then_some(line)
+    }
 }
 
 /// The agent pane.
@@ -105,8 +148,13 @@ pub struct AgentPane {
     next_chat_id: u64,
     /// Tool rounds one user message may take (`[agent] max_tool_rounds`).
     max_tool_rounds: u32,
-    /// Buttons of the approval cards on screen, at the last render.
+    /// Buttons of the approval cards and lines of tool calls on screen, at the last render.
     hits: Vec<Hit>,
+    /// Tool calls whose arguments and result are shown (a click on their line).
+    expanded: BTreeSet<String>,
+    selection: Option<Selection>,
+    shown: Shown,
+    clipboard: Clipboard,
 }
 
 impl AgentPane {
@@ -180,6 +228,15 @@ impl AgentPane {
             next_chat_id: 0,
             max_tool_rounds: DEFAULT_MAX_TOOL_ROUNDS,
             hits: Vec::new(),
+            expanded: BTreeSet::new(),
+            selection: None,
+            shown: Shown::default(),
+            // Tests run in parallel and must not share the clipboard.
+            clipboard: if cfg!(test) {
+                Clipboard::internal_only()
+            } else {
+                Clipboard::new()
+            },
         }
     }
 
@@ -302,6 +359,63 @@ impl AgentPane {
         let count = self.chats.len() as i64;
         if count > 0 {
             self.active = (self.active as i64 + i64::from(delta)).rem_euclid(count) as usize;
+        }
+    }
+
+    /// A press on a card's button or a tool call's line: does what it says. False when there
+    /// is none under the pointer.
+    fn click(&mut self, ev: MouseEvent, ctx: &mut Ctx) -> bool {
+        let hit = self
+            .hits
+            .iter()
+            .find(|h| h.row == ev.row && ev.column >= h.x0 && ev.column < h.x1)
+            .map(|h| h.action.clone());
+        let Some(hit) = hit else {
+            return false;
+        };
+        match hit {
+            CardAction::Approve(id) => self.approve_call(Some(&id), false, ctx),
+            CardAction::ApproveAll(id) => self.approve_call(Some(&id), true, ctx),
+            CardAction::Reject(id) => self.reject_call(Some(&id), None, ctx),
+            CardAction::Expand(id) => {
+                if !self.expanded.remove(&id) {
+                    self.expanded.insert(id);
+                }
+            }
+        }
+        true
+    }
+
+    /// The text selected in the active chat's messages, lines joined with newlines.
+    fn selected_text(&self) -> Option<String> {
+        let selection = self
+            .selection
+            .filter(|s| s.chat_id == self.active_chat().id && s.anchor != s.head)?;
+        let ((l0, c0), (l1, c1)) = selection.ordered();
+        let lines: Vec<String> = (l0..=l1.min(self.shown.text.len().checked_sub(1)?))
+            .map(|line| {
+                let from = if line == l0 { c0 } else { 0 };
+                let to = if line == l1 { c1 } else { usize::MAX };
+                draw::columns(&self.shown.text[line], from, to)
+                    .trim_end()
+                    .to_string()
+            })
+            .collect();
+        Some(lines.join("\n"))
+    }
+
+    /// Copies the selected text; says so, or that nothing is selected.
+    fn copy_selection(&mut self, ctx: &mut Ctx) {
+        match self.selected_text() {
+            Some(text) => {
+                let copied = self.clipboard.set(&text);
+                ctx.notify(t!(
+                    "Copied {count} characters{note}",
+                    count = text.chars().count(),
+                    note = copied_note(copied)
+                ));
+            }
+            None => ctx.notify(t!("Drag over the messages to select text first")),
         }
     }
 
@@ -624,6 +738,10 @@ impl AgentPane {
 
     /// Handles a key in the input box or the view.
     fn key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
+        if key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL {
+            self.copy_selection(ctx);
+            return Handled::Yes;
+        }
         if let Some(handled) = self.card_key(key, ctx) {
             return handled;
         }
@@ -862,6 +980,10 @@ impl AgentPane {
                 self.cycle_provider();
                 Ok(())
             }
+            "agent.copy" => {
+                self.copy_selection(ctx);
+                Ok(())
+            }
             "agent.configure" => {
                 let root = PathBuf::from(args.first().map_or("", String::as_str));
                 let text = args.get(1).map_or("", String::as_str);
@@ -947,20 +1069,56 @@ impl Pane for AgentPane {
             }
             return Handled::No;
         }
-        if ev.kind == MouseEventKind::Down(MouseButton::Left) {
-            let hit = self
-                .hits
-                .iter()
-                .find(|h| h.row == ev.row && ev.column >= h.x0 && ev.column < h.x1)
-                .map(|h| h.action.clone());
-            if let Some(action) = hit {
-                match action {
-                    CardAction::Approve(id) => self.approve_call(Some(&id), false, ctx),
-                    CardAction::ApproveAll(id) => self.approve_call(Some(&id), true, ctx),
-                    CardAction::Reject(id) => self.reject_call(Some(&id), None, ctx),
+        match ev.kind {
+            // A card's button does its action; a tool call's line shows or hides its arguments
+            // and result.
+            MouseEventKind::Down(MouseButton::Left) if self.click(ev, ctx) => {
+                self.selection = None;
+                return Handled::Yes;
+            }
+            // Elsewhere in the messages a press starts a selection that dragging extends; a
+            // triple click selects the line.
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.selection = None;
+                let Some(line) = self.shown.line_at(ev.row) else {
+                    return Handled::No;
+                };
+                let chat_id = self.active_chat().id;
+                let at = (line, usize::from(ev.column));
+                self.selection = Some(if ctx.triple_click() {
+                    Selection {
+                        chat_id,
+                        anchor: (line, 0),
+                        head: (line, usize::MAX),
+                    }
+                } else {
+                    Selection {
+                        chat_id,
+                        anchor: at,
+                        head: at,
+                    }
+                });
+                return Handled::Yes;
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                let Some(selection) = self.selection.as_mut() else {
+                    return Handled::No;
+                };
+                // Above or below the view: its first or last row.
+                let last = self.shown.top + self.shown.rows.max(1) - 1;
+                let row = ev.row.clamp(self.shown.top, last);
+                if let Some(line) = self.shown.line_at(row) {
+                    selection.head = (line, usize::from(ev.column));
                 }
                 return Handled::Yes;
             }
+            MouseEventKind::Up(MouseButton::Left) => {
+                if self.selection.is_some_and(|s| s.anchor == s.head) {
+                    self.selection = None;
+                }
+                return Handled::Yes;
+            }
+            _ => {}
         }
         match ev.kind {
             MouseEventKind::ScrollUp => {
@@ -1018,6 +1176,37 @@ impl Pane for AgentPane {
             | PaneEvent::Debug(_)
             | PaneEvent::Sessions(_) => {}
         }
+    }
+
+    fn context_menu(&self) -> Vec<MenuItem> {
+        let mut items = Vec::new();
+        if self.selected_text().is_some() {
+            items.push(MenuItem {
+                key: "v".to_string(),
+                label: "copy selection".to_string(),
+                command: "agent.copy".into(),
+            });
+        }
+        items.extend(self.menu());
+        items
+    }
+
+    fn tooltip(&self, column: u16, row: u16) -> Option<Vec<String>> {
+        let hit = self
+            .hits
+            .iter()
+            .find(|h| h.row == row && column >= h.x0 && column < h.x1)?;
+        match &hit.action {
+            CardAction::Expand(id) if self.expanded.contains(id) => {
+                Some(vec![t!("Click hides the arguments and the result")])
+            }
+            CardAction::Expand(_) => Some(vec![t!("Click shows the arguments and the result")]),
+            _ => None,
+        }
+    }
+
+    fn selection_text(&self) -> Option<String> {
+        self.selected_text()
     }
 
     fn menu(&self) -> Vec<MenuItem> {

@@ -1446,3 +1446,143 @@ fn approve_all_lets_later_read_page_calls_skip_the_card() {
     );
     assert!(pane.chats()[0].approve_all.contains("read_page"));
 }
+
+/// A mouse event at `(column, row)` of the pane; `triple` marks a third press in a row.
+fn mouse(pane: &mut AgentPane, kind: MouseEventKind, column: u16, row: u16, triple: bool) -> Ctx {
+    let mut ctx = Ctx::new();
+    ctx.set_triple_click(triple);
+    pane.handle_mouse(
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut ctx,
+    );
+    ctx
+}
+
+/// The row of the first screen line containing `needle`.
+fn row_of(shown: &str, needle: &str) -> u16 {
+    shown
+        .lines()
+        .position(|l| l.contains(needle))
+        .unwrap_or_else(|| panic!("{needle:?} is not on screen:\n{shown}")) as u16
+}
+
+#[test]
+fn a_tool_line_shows_its_arguments_and_result_on_a_click() {
+    let fake = Fake::new();
+    fake.push(tool_turn(vec![(
+        "t1",
+        "read_file",
+        json!({"path": "a.rs"}),
+    )]));
+    fake.push(Reply::text(&["done"]));
+    let mut pane = fake_pane(&fake);
+    send(&mut pane, "read");
+    serve_tools(&mut pane, |_, _| (true, "fn main() {}\nsecond line".into()));
+    wait_idle(&mut pane);
+    let shown = screen(&mut pane, 60, 16);
+    assert!(!shown.contains("path: a.rs"), "folded at first:\n{shown}");
+    let row = row_of(&shown, "read_file");
+    let left = MouseEventKind::Down(MouseButton::Left);
+    assert!(pane.tooltip(4, row).unwrap()[0].contains("shows"));
+
+    mouse(&mut pane, left, 4, row, false);
+    mouse(
+        &mut pane,
+        MouseEventKind::Up(MouseButton::Left),
+        4,
+        row,
+        false,
+    );
+    let shown = screen(&mut pane, 60, 16);
+    assert!(
+        shown.contains("    path: a.rs")
+            && shown.contains("    → fn main() {}")
+            && shown.contains("      second line"),
+        "the arguments, then the result:\n{shown}"
+    );
+    assert!(pane.selection_text().is_none(), "a click selects nothing");
+    assert!(pane.tooltip(4, row).unwrap()[0].contains("hides"));
+    mouse(&mut pane, left, 4, row, false);
+    assert!(
+        !screen(&mut pane, 60, 16).contains("path: a.rs"),
+        "a second click folds it"
+    );
+}
+
+#[test]
+fn dragging_over_the_messages_selects_text_that_ctrl_c_copies() {
+    let fake = Fake::new();
+    fake.push(Reply::text(&["first line of the reply"]));
+    let mut pane = fake_pane(&fake);
+    send(&mut pane, "hello there");
+    wait_idle(&mut pane);
+    let shown = screen(&mut pane, 60, 14);
+    let you = row_of(&shown, "you › hello there");
+    let reply = row_of(&shown, "first line");
+    let left = MouseEventKind::Down(MouseButton::Left);
+    let drag = MouseEventKind::Drag(MouseButton::Left);
+
+    // From "hello" to the end of "first", across lines.
+    let x = "you › ".chars().count() as u16;
+    mouse(&mut pane, left, x, you, false);
+    mouse(&mut pane, drag, 7, reply, false);
+    mouse(
+        &mut pane,
+        MouseEventKind::Up(MouseButton::Left),
+        7,
+        reply,
+        false,
+    );
+    let text = pane
+        .selection_text()
+        .unwrap_or_else(|| panic!("nothing selected from ({x}, {you}) to (7, {reply}):\n{shown}"));
+    assert!(
+        text.starts_with("hello there") && text.ends_with("◆ first"),
+        "{text:?}"
+    );
+    let shown_after = {
+        let area = Rect::new(0, 0, 60, 14);
+        let mut buf = Buffer::empty(area);
+        pane.render(area, &mut buf, true);
+        buf
+    };
+    assert!(
+        shown_after[(x, you)]
+            .style()
+            .add_modifier
+            .contains(ratatui::style::Modifier::REVERSED),
+        "the selection is drawn reversed"
+    );
+    assert_eq!(pane.context_menu()[0].command, "agent.copy".into());
+    let mut ctx = press(&mut pane, KeyCode::Char('c'), KeyModifiers::CONTROL);
+    assert!(
+        ctx.take_requests()
+            .iter()
+            .any(|r| matches!(r, Request::Notify(m) if m.starts_with("Copied"))),
+        "Ctrl+C copies"
+    );
+
+    // A triple click takes a whole line; a plain click drops the selection.
+    mouse(&mut pane, left, 2, reply, true);
+    assert_eq!(pane.selection_text().unwrap(), "◆ first line of the reply");
+    mouse(&mut pane, left, 2, reply, false);
+    mouse(
+        &mut pane,
+        MouseEventKind::Up(MouseButton::Left),
+        2,
+        reply,
+        false,
+    );
+    assert!(pane.selection_text().is_none());
+    assert_ne!(pane.context_menu()[0].command, "agent.copy".into());
+    let mut ctx = press(&mut pane, KeyCode::Char('c'), KeyModifiers::CONTROL);
+    assert!(ctx
+        .take_requests()
+        .iter()
+        .any(|r| matches!(r, Request::Notify(m) if m.starts_with("Drag"))));
+}

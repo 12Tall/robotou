@@ -699,6 +699,12 @@ Mentions attach `@file path`, `@selection`, `@problems`, `@terminal`, `@page` or
 database, the SQL draft and the first 50 rows of your last result).
 Read-only local tools run automatically; edits, shell commands and network tools require approval.
 Review the diff or exact command before approving. `agent log` shows the current chat's tool log.
+
+With the mouse: the buttons of a card approve, reject or approve the tool for the chat. A click
+on a tool call's line (`✓ read_file a.rs · …`, or an approved or rejected call) shows its
+arguments and its result under it, at most 20 lines; another click hides them. Dragging over
+the messages selects text and a triple click selects a line; Ctrl+C, `agent copy` or right
+click / `v` copies it, and a click drops it.
 Chats and attached context are saved in sessions; treat session files as potentially sensitive.
 
 ## SQL (SQLite)

@@ -2145,6 +2145,11 @@ fn build_registry() -> CommandRegistry {
             .args("<low|medium|high|xhigh|max>"),
         CommandSpec::new("agent.cancel", "Agent: stop reply"),
         CommandSpec::new("agent.cycle_provider", "Agent: next provider"),
+        CommandSpec::new(
+            "agent.copy",
+            "Agent: copy the text selected in the messages",
+        )
+        .slash("agent copy"),
         CommandSpec::new("agent.log", "Agent: action log of this chat").slash("agent log"),
         CommandSpec::new("agent.compare", "Agent: same task on every provider")
             .slash("agent compare")
