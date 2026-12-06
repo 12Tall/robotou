@@ -1,6 +1,6 @@
 # M8 — One server per host
 
-Status: design, waiting for the user to read it (2026-12-06; kept jobs and session management added the same day). Follows [M7.6](m7.6-server.md).
+Status: design accepted by the user (2026-12-06), with kept jobs and session management; M8-2 next. Follows [M7.6](m7.6-server.md).
 
 ## Why
 
@@ -246,11 +246,11 @@ list and print jobs from a plain SSH login.
 Each step is its own PR and keeps remote workspaces working: until M8-6 a host without the server
 still uses the M7 paths.
 
-## Open points (proposals, not yet decided)
+## Further decisions (accepted by the user, 2026-12-06)
 
-1. Local tasks and agent commands also run as kept jobs through the local server (proposed), so
+1. Local tasks and agent commands also run as kept jobs through the local server, so
    the Sessions tab works the same here and on hosts; files, git and language servers stay
    in-process locally as decided.
-2. The client accepts a server of the **same protocol version** (proposed), not only the exact
+2. The client accepts a server of the **same protocol version**, not only the exact
    same robotou version; any mismatch offers the upgrade.
 3. Watching is per workspace root and can be turned off in settings for very large trees.
