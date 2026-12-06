@@ -377,4 +377,9 @@ useful.
   list's width whole as the tooltip (Problems, Usages, Debug, Sessions; the panes build their
   rows in one function for drawing and the tooltip). Clicks, double clicks and the wheel were
   already there.
+- UX-9.4b, web and mail: resting on a link shows its target and that Ctrl+click opens it in a
+  new page tab; the address row's back, forward and reload say what they do. The mail panel
+  has a toolbar: write (from the selected account) and read the folders again (`mail.write`,
+  `mail.refresh`, taken by the panel). The status bar's clicks and tooltips and the dividers'
+  drag were already there; with this every row of the mouse table is done.
 

@@ -1040,6 +1040,9 @@ as needed.
 TLS uses the same certificate roots as robotou's web requests and always checks the server's
 certificate. An unencrypted connection is only allowed to this machine (a local bridge).
 
+The panel's title row has two buttons: `✎` writes a message from the selected account (as `c`)
+and `⟳` reads the folders again (as `g`); they are dimmed while the vault is locked.
+
 ### Reading and writing
 
 In a folder tab:
@@ -1073,6 +1076,8 @@ addresses are not written into the message.
 `web <query>` searches; `web go <url>` opens a URL. Ctrl+L focuses the address bar.
 `t` creates a page tab, `x` closes it, `[` / `]` switches tabs, `b` goes back, `B` forward,
 and `/` searches within the page. Follow numbered links with their number and Enter.
+With the mouse, a click follows a link, Ctrl+click or a middle click opens it in a new page tab
+in the background, and resting the pointer on a link shows where it goes.
 
 Searches go to Bing unless `[browser] search_url` names another engine (`{}` is the query). Links
 through Bing's and DuckDuckGo's redirects are followed to their target directly, since those

@@ -478,6 +478,22 @@ fn the_panel_opens_folders_and_they_open_messages_and_drafts_as_tabs() {
         asked(&mut panel, KeyCode::Char('c')),
         ask("mail.compose", &["me@example.com"])
     );
+    // The panel's toolbar writes from the selected account; folder tabs have none.
+    let tools = panel.toolbar();
+    assert_eq!(tools.len(), 2);
+    assert!(tools.iter().all(|t| t.enabled));
+    let mut ctx = Ctx::new();
+    assert!(panel.run_command("mail.write", &[], &mut ctx));
+    let runs: Vec<_> = ctx
+        .take_requests()
+        .into_iter()
+        .filter_map(|r| match r {
+            robotou_core::pane::Request::Run { command, args } => Some((command.0, args)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(runs, ask("mail.compose", &["me@example.com"]));
+    assert!(panel.run_command("mail.refresh", &[], &mut Ctx::new()));
     // Left goes up to the account; Enter there folds it.
     press(&mut panel, KeyCode::Left);
     press(&mut panel, KeyCode::Enter);
@@ -490,6 +506,8 @@ fn the_panel_opens_folders_and_they_open_messages_and_drafts_as_tabs() {
     let mut folder = sibling(&p, Some(state.clone()));
     wait(&mut folder, "the folder", |q| text(q).contains("Lunch"));
     assert_eq!(folder.title(), "me@example.com: INBOX (1)");
+    assert!(folder.toolbar().is_empty());
+    assert!(!folder.run_command("mail.write", &[], &mut Ctx::new()));
     assert_eq!(folder.save_state(), state);
     assert_eq!(
         asked(&mut folder, KeyCode::Enter),
