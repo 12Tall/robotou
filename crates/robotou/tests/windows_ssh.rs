@@ -283,6 +283,27 @@ fn a_windows_host_keeps_terminals_and_serves_files() {
                 String::from_utf8_lossy(&out.stdout)
             );
         }
+
+        // A program talking over its standard streams, as language servers and gdb do (M8-4b).
+        {
+            use std::io::{Read as _, Write as _};
+            let link = files.host_link().expect("the server's connection");
+            let echo: Vec<String> = ["findstr", "^"].map(String::from).to_vec();
+            let mut started =
+                robotou_remote::server_process::start_on_host(&link, &echo, &project, true)
+                    .unwrap();
+            started
+                .stdin
+                .write_all(b"Content-Length: 2\r\n\r\n{}\n")
+                .unwrap();
+            drop(started.stdin);
+            let mut out = Vec::new();
+            started.stdout.read_to_end(&mut out).unwrap();
+            assert!(
+                String::from_utf8_lossy(&out).contains("Content-Length: 2"),
+                "{out:?}"
+            );
+        }
     }
 
     // Ended as `quit` ends a remote workspace's terminals.

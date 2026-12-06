@@ -439,6 +439,68 @@ mod tests {
     }
 
     #[test]
+    fn a_stdio_program_runs_on_the_host_as_a_language_server_would() {
+        use std::io::{Read as _, Write as _};
+        let run = tempfile::tempdir().unwrap();
+        let place = Place::at(run.path().join("run"));
+        let _server = Server::start(&place);
+        let link = HostLink::new(move || Client::connect(&place).map(Link::client));
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_string_lossy().replace('\\', "/");
+        let root = if root.starts_with('/') {
+            root
+        } else {
+            format!("/{root}")
+        };
+        let windows = cfg!(windows);
+        let echo: Vec<String> = if windows {
+            ["findstr", "^"].map(String::from).to_vec()
+        } else {
+            ["cat"].map(String::from).to_vec()
+        };
+        let mut started =
+            crate::server_process::start_on_host(&link, &echo, &root, windows).unwrap();
+        started
+            .stdin
+            .write_all(b"Content-Length: 2\r\n\r\n{}\n")
+            .unwrap();
+        drop(started.stdin);
+        let mut out = Vec::new();
+        started.stdout.read_to_end(&mut out).unwrap();
+        assert!(
+            String::from_utf8_lossy(&out).contains("Content-Length: 2"),
+            "{out:?}"
+        );
+        let since = std::time::Instant::now();
+        while !started.process.ended().unwrap() {
+            assert!(since.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // One that does not end is stopped by kill.
+        let slow: Vec<String> = if windows {
+            ["ping", "-n", "30", "127.0.0.1"].map(String::from).to_vec()
+        } else {
+            ["sleep", "30"].map(String::from).to_vec()
+        };
+        let mut started =
+            crate::server_process::start_on_host(&link, &slow, &root, windows).unwrap();
+        started.process.kill();
+        let mut out = Vec::new();
+        let since = std::time::Instant::now();
+        started.stdout.read_to_end(&mut out).unwrap();
+        assert!(since.elapsed() < Duration::from_secs(10));
+        assert!(started.process.ended().unwrap());
+
+        // A program that is not there says so.
+        let missing = ["robotou-no-such-server".to_string()];
+        let e = crate::server_process::start_on_host(&link, &missing, &root, true)
+            .err()
+            .unwrap();
+        assert_eq!(e.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
     fn windows_roots_lose_their_sftp_slash() {
         assert_eq!(host_root("/C:/Users/me/p"), "C:/Users/me/p");
         assert_eq!(host_root("/home/me/p"), "/home/me/p");

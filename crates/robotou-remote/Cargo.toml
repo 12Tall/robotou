@@ -9,6 +9,7 @@ publish = false
 ignore.workspace = true
 robotou-core = { path = "../robotou-core" }
 robotou-git = { path = "../robotou-git" }
+robotou-lsp = { path = "../robotou-lsp" }
 robotou-server = { path = "../robotou-server" }
 directories.workspace = true
 serde.workspace = true
@@ -17,3 +18,5 @@ thiserror.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+serde_json.workspace = true
+url.workspace = true

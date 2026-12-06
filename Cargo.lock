@@ -2994,11 +2994,14 @@ dependencies = [
  "ignore",
  "robotou-core",
  "robotou-git",
+ "robotou-lsp",
  "robotou-server",
  "serde",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "toml",
+ "url",
 ]
 
 [[package]]

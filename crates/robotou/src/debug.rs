@@ -248,7 +248,13 @@ impl App {
             } else {
                 args.to_vec()
             };
-        if self.remote.workspace.as_ref().is_some_and(|ws| ws.windows) {
+        // With the host's server, gdb is started there on the files' connection.
+        let link = self
+            .remote
+            .workspace
+            .as_ref()
+            .and_then(|ws| ws.files().host_link().map(|link| (link, ws.windows)));
+        if link.is_none() && self.remote.workspace.as_ref().is_some_and(|ws| ws.windows) {
             return self.notify(t!("the debugger does not run on Windows hosts yet"));
         }
         let host = self
@@ -284,7 +290,19 @@ impl App {
             "args": &words[1..],
             "cwd": root,
         });
-        let client = match (self.debug.spawn)(&argv, &root, map) {
+        let started = match (&link, &host) {
+            (Some((link, windows)), Some((_, host_root))) => {
+                robotou_remote::server_process::start_on_host(
+                    link,
+                    &self.debug.adapter,
+                    host_root,
+                    *windows,
+                )
+                .map(|started| robotou_dap::DapClient::over(started, map))
+            }
+            _ => (self.debug.spawn)(&argv, &root, map),
+        };
+        let client = match started {
             Ok(client) => client,
             Err(err) => {
                 return self.notify(t!(

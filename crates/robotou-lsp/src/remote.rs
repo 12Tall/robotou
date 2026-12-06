@@ -16,16 +16,47 @@ pub struct UriMap {
     remote_uri: String,
     local_path: String,
     remote_path: String,
+    /// Other spellings of the host root a Windows host's programs use (`file:///c%3A/p`,
+    /// `C:\p`, …), taken back too: URIs, and paths with their separator.
+    remote_uris_also: Vec<String>,
+    remote_paths_also: Vec<(String, char)>,
 }
 
 impl UriMap {
-    /// The map between the local directory `local_root` and the host's POSIX `remote_root`.
+    /// The map between the local directory `local_root` and the host's `remote_root`: a POSIX
+    /// path, or a Windows one as SFTP names it (`/C:/p`), which the host is sent as `C:/p`.
     pub fn new(local_root: &Path, remote_root: &str) -> Option<UriMap> {
         let local_uri = path_to_uri(local_root)?.trim_end_matches('/').to_string();
         // Built by hand rather than from a local path, so a POSIX host path works from any client.
         let mut url = url::Url::parse("file:///").ok()?;
         url.set_path(remote_root);
         let remote_uri = url.to_string().trim_end_matches('/').to_string();
+        let remote_root = remote_root.trim_end_matches('/');
+        let b = remote_root.as_bytes();
+        let drive = b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':';
+        let (mut remote_uris_also, mut remote_paths_also) = (Vec::new(), Vec::new());
+        let remote_path = if drive {
+            let letter = remote_root[1..2].to_string();
+            let rest = &remote_root[3..];
+            let tail = remote_uri
+                .strip_prefix(&format!("file:///{letter}:"))
+                .unwrap_or_default()
+                .to_string();
+            for l in [letter.to_ascii_uppercase(), letter.to_ascii_lowercase()] {
+                for colon in [":", "%3A", "%3a"] {
+                    let uri = format!("file:///{l}{colon}{tail}");
+                    if uri != remote_uri && !remote_uris_also.contains(&uri) {
+                        remote_uris_also.push(uri);
+                    }
+                }
+                remote_paths_also.push((format!("{l}:{}", rest.replace('/', "\\")), '\\'));
+                remote_paths_also.push((format!("{l}:{rest}"), '/'));
+            }
+            remote_root[1..].to_string()
+        } else {
+            remote_root.to_string()
+        };
+        remote_paths_also.retain(|(p, _)| *p != remote_path);
         Some(UriMap {
             local_uri,
             remote_uri,
@@ -33,7 +64,9 @@ impl UriMap {
                 .to_string_lossy()
                 .trim_end_matches(['/', '\\'])
                 .to_string(),
-            remote_path: remote_root.trim_end_matches('/').to_string(),
+            remote_path,
+            remote_uris_also,
+            remote_paths_also,
         })
     }
 
@@ -52,13 +85,17 @@ impl UriMap {
     /// A message from the server: host names become cache names.
     pub fn to_local(&self, message: Value) -> Value {
         let sep = std::path::MAIN_SEPARATOR;
-        rewrite(
-            message,
-            &[
-                Pair::uri(&self.remote_uri, &self.local_uri),
-                Pair::path(&self.remote_path, &self.local_path, ('/', sep)),
-            ],
-        )
+        let mut pairs = vec![
+            Pair::uri(&self.remote_uri, &self.local_uri),
+            Pair::path(&self.remote_path, &self.local_path, ('/', sep)),
+        ];
+        for uri in &self.remote_uris_also {
+            pairs.push(Pair::uri(uri, &self.local_uri));
+        }
+        for (path, from) in &self.remote_paths_also {
+            pairs.push(Pair::path(path, &self.local_path, (*from, sep)));
+        }
+        rewrite(message, &pairs)
     }
 }
 
@@ -154,6 +191,44 @@ mod tests {
         assert_eq!(remote["other"], local["other"]);
         assert_eq!(remote["text"], local["text"]);
         assert_eq!(map.to_local(remote), local);
+    }
+
+    #[test]
+    fn a_windows_host_root_is_sent_with_its_drive_and_taken_back_in_any_spelling() {
+        let map = UriMap::new(Path::new("/cache/w/C:/work/p"), "/C:/work/p").unwrap();
+        let out = map.to_remote(json!({
+            "rootUri": "file:///cache/w/C:/work/p",
+            "program": "/cache/w/C:/work/p/target/app.exe",
+        }));
+        assert_eq!(out["rootUri"], "file:///C:/work/p");
+        assert_eq!(out["program"], "C:/work/p/target/app.exe");
+        for uri in [
+            "file:///C:/work/p/src/a.rs",
+            "file:///c:/work/p/src/a.rs",
+            "file:///c%3A/work/p/src/a.rs",
+        ] {
+            assert_eq!(
+                map.to_local(json!(uri)),
+                json!("file:///cache/w/C:/work/p/src/a.rs"),
+                "{uri}"
+            );
+        }
+        for path in [
+            r"C:\work\p\src\a.rs",
+            "c:/work/p/src/a.rs",
+            "C:/work/p/src/a.rs",
+        ] {
+            assert_eq!(
+                map.to_local(json!(path)),
+                json!("/cache/w/C:/work/p/src/a.rs"),
+                "{path}"
+            );
+        }
+        // A sibling is left alone.
+        assert_eq!(
+            map.to_local(json!("file:///c:/work/px/a.rs")),
+            json!("file:///c:/work/px/a.rs")
+        );
     }
 
     #[test]

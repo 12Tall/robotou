@@ -463,6 +463,28 @@ fn remote_lsp_spawner(
     })
 }
 
+/// Language servers for a workspace whose host has robotou's server: started there, on the
+/// connection the files use (Windows hosts too).
+fn server_lsp_spawner(
+    link: Arc<robotou_remote::HostLink>,
+    root: &str,
+    windows: bool,
+    cache_root: &Path,
+) -> robotou_lsp::Spawner {
+    let root = root.to_string();
+    let map = robotou_lsp::UriMap::new(cache_root, &root).map(Arc::new);
+    Box::new(move |id, argv, _cwd, events| {
+        let started = robotou_remote::server_process::start_on_host(&link, argv, &root, windows)?;
+        Ok(robotou_lsp::Client::over(
+            id,
+            started,
+            &argv[0],
+            events,
+            map.clone(),
+        ))
+    })
+}
+
 /// The command line that runs `argv` on `destination` in `root`, through the login shell so the
 /// user's PATH finds the program: `ssh <host> -- cd <root> && exec "$SHELL" -lc '<argv>'`, with
 /// the usual non-interactive options and no terminal. Language servers and the debugger use it.
@@ -776,7 +798,9 @@ impl App {
         self.panes.insert(self.docks.files, Box::new(tree));
         self.panes.insert(self.docks.git, Box::new(git));
         // Language servers for the workspace's files run on the host, behind ssh.
-        let spawner = if windows {
+        let spawner = if let Some(link) = files.host_link() {
+            server_lsp_spawner(link, root, windows, &cache_root)
+        } else if windows {
             no_lsp_spawner()
         } else {
             remote_lsp_spawner(self.remote.ssh.clone(), destination, root, &cache_root)

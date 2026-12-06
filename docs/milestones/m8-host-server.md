@@ -285,3 +285,15 @@ come in M8-5b. `Client::run` runs one to its end with a timeout. Git runs as `gi
 agent's `run_command` runs as `sh -c 'exec "${SHELL:-sh}" -lc "$1"'` in the root. On Windows
 hosts `run_command` is still refused: `cmd` does not take an argument list the way the server
 passes it, which needs its own design.
+
+### As built in M8-4b
+
+Language servers and the debug adapter are started with `spawn` on the files' connection: on a
+Unix host under the login shell (`sh -c 'exec "${SHELL:-sh}" -lc "$1"'`, so `~/.cargo/bin` and
+the like are found), on Windows directly, retried as `<name>.cmd`. The LSP and DAP clients take
+any started program (`robotou_lsp::process::{Process, Started}`): a local child, or the
+server's channels read and written as streams. Stopping one sends `signal kill` to it and what
+it started. `UriMap` sends a Windows root as `C:/p` and takes back `file:///c%3A/p`, `c:`,
+`C:\p` and the like. Real-host CI checks the stdio round trip on Linux and Windows hosts
+over `ssh`; `real_tools` (CI acceptance job) runs real rust-analyzer (Linux, Windows) and gdb's
+DAP adapter (Linux) through an in-process server.
