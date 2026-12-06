@@ -3032,9 +3032,10 @@ static PORTS: Mutex<String> = Mutex::new(String::new());
 #[cfg(unix)]
 #[test]
 fn the_ports_popup_lists_the_hosts_ports_and_forwards_and_stops_them() {
-    let open_here = free_port();
+    // Held first: a free port asked for before could be given again here.
     let held = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let taken = held.local_addr().unwrap().port();
+    let open_here = free_port();
     let (mut app, _) = app_with(probe_ok());
     {
         *PORTS.lock().unwrap() = format!(

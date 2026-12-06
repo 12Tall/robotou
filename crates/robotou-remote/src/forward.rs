@@ -123,6 +123,15 @@ impl Forward {
                 address = format!("{LOOPBACK}:{}", rule.local)
             )
         })?;
+        Forward::on(listener, link, rule)
+    }
+
+    /// The same on `listener`, which has the rule's local port already.
+    pub fn on(
+        listener: TcpListener,
+        link: Arc<crate::HostLink>,
+        rule: ForwardRule,
+    ) -> Result<Forward, String> {
         let tunnel = Tunnel::start(listener, link, rule.host.clone(), rule.remote)
             .map_err(|e| e.to_string())?;
         Ok(Forward {
