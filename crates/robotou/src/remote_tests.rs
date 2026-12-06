@@ -14,7 +14,7 @@ use crate::app::App;
 use crate::modes::Mode;
 use crate::ui;
 
-const REPORT: &str = "robotou-probe-begin\nos=Linux\narch=x86_64\nhome=/home/deb\nshell=/bin/bash\ntmux=tmux 3.5a\ngit=/usr/bin/git\nrobotou-probe-end\n";
+const REPORT: &str = "robotou-probe-begin\nos=Linux\narch=x86_64\nhome=/home/deb\nshell=/bin/bash\ntmux=tmux 3.5a\ngit=/usr/bin/git\nserver=/home/deb/.robotou/bin/robotou\nrobotou-probe-end\n";
 
 /// Answers every run with `answer` and records the destinations.
 struct FakeSsh {
@@ -100,7 +100,7 @@ fn ssh_connect_shows_the_connection_whatever_has_focus_and_disconnect_clears_it(
     settle(&mut app);
     let line = status_line(&mut app);
     assert!(
-        line.contains("SSH deb@dev: connected · Linux x86_64 · tmux 3.5a · git"),
+        line.contains("SSH deb@dev: connected · Linux x86_64 · robotou server · tmux 3.5a · git"),
         "{line}"
     );
     assert_eq!(*fake.destinations.lock().unwrap(), ["deb@dev"]);
@@ -181,10 +181,8 @@ thread_local! {
 
 /// Records the root asked for and fails, so no workspace opens.
 fn record_root(
-    _ssh: &robotou_remote::OpenSsh,
-    _destination: &str,
+    _link: Option<Arc<robotou_remote::HostLink>>,
     root: &str,
-    _server: Option<&str>,
 ) -> Result<Arc<dyn robotou_remote::RemoteFiles>, String> {
     ASKED_ROOT.with(|r| *r.borrow_mut() = Some(root.to_string()));
     Err("recorded".into())
@@ -475,10 +473,8 @@ fn new_host(name: &str) -> Arc<DirFiles> {
 }
 
 fn open_host_files(
-    _ssh: &robotou_remote::OpenSsh,
-    _destination: &str,
+    _link: Option<Arc<robotou_remote::HostLink>>,
     root: &str,
-    _server: Option<&str>,
 ) -> Result<Arc<dyn robotou_remote::RemoteFiles>, String> {
     assert_eq!(root, "/home/deb/p", "the profile's root is opened");
     let host = HOST
@@ -1211,7 +1207,9 @@ fn mvp_gate_on_a_real_host() {
     std::fs::write(local.join("notes.txt"), "local notes\n").unwrap();
     let mut app = App::new_with_root(&local);
     app.remote.transport = Arc::new(robotou_remote::OpenSsh::default());
-    app.remote.open_files = crate::remote::open_over_ssh;
+    app.remote.open_files = crate::remote::open_on_server;
+    // The real server, over the test host\'s ssh.
+    app.remote.linker = None;
     app.remote.cache_base = Some(scratch("mvp-cache"));
     app.remote.hosts = robotou_remote::hosts::profiles_from_toml(&format!(
         "[[remote.hosts]]\nid = 'mvp'\ndestination = '{host}'\nroot = '{root}'\n"
@@ -1496,7 +1494,9 @@ fn remote_language_server_on_a_real_host() {
     let mut app = App::new_with_root(&local);
     app.lsp = robotou_lsp::LspManager::new(robotou_lsp::LspConfig::defaults(), local.clone());
     app.remote.transport = Arc::new(robotou_remote::OpenSsh::default());
-    app.remote.open_files = crate::remote::open_over_ssh;
+    app.remote.open_files = crate::remote::open_on_server;
+    // The real server, over the test host\'s ssh.
+    app.remote.linker = None;
     app.remote.cache_base = Some(scratch("lsp-cache"));
     app.remote.hosts = robotou_remote::hosts::profiles_from_toml(&format!(
         "[[remote.hosts]]\nid = 'lsp'\ndestination = '{host}'\nroot = '{root}'\n"
@@ -1689,7 +1689,9 @@ fn offline_forwarding_and_language_servers_survive_an_outage_on_a_real_host() {
         app.lsp = robotou_lsp::LspManager::new(robotou_lsp::LspConfig::defaults(), local.clone());
         app.remote.ssh = ssh.clone();
         app.remote.transport = Arc::new(ssh.clone());
-        app.remote.open_files = crate::remote::open_over_ssh;
+        app.remote.open_files = crate::remote::open_on_server;
+        // The real server, over the test host\'s ssh.
+        app.remote.linker = None;
         app.remote.cache_base = Some(cache.clone());
         app.remote.hosts = robotou_remote::hosts::profiles_from_toml(&format!(
             "[[remote.hosts]]\nid = 'gate'\ndestination = 'gate-host'\nroot = '{root}'\n\
@@ -2115,7 +2117,9 @@ fn remote_debugging_on_a_real_host() {
     let local = scratch("debug-local");
     let mut app = App::new_with_root(&local);
     app.remote.transport = Arc::new(robotou_remote::OpenSsh::default());
-    app.remote.open_files = crate::remote::open_over_ssh;
+    app.remote.open_files = crate::remote::open_on_server;
+    // The real server, over the test host\'s ssh.
+    app.remote.linker = None;
     app.remote.cache_base = Some(scratch("debug-cache"));
     app.remote.hosts = robotou_remote::hosts::profiles_from_toml(&format!(
         "[[remote.hosts]]\nid = 'dbg'\ndestination = '{host}'\nroot = '{root}'\n"
@@ -2290,7 +2294,9 @@ fn a_long_running_remote_workspace_does_not_leak_on_a_real_host() {
     let mut app = App::new_with_root(&local);
     app.remote.ssh = link.ssh.clone();
     app.remote.transport = Arc::new(link.ssh.clone());
-    app.remote.open_files = crate::remote::open_over_ssh;
+    app.remote.open_files = crate::remote::open_on_server;
+    // The real server, over the test host\'s ssh.
+    app.remote.linker = None;
     app.remote.cache_base = Some(scratch("soak-cache"));
     app.remote.hosts = robotou_remote::hosts::profiles_from_toml(&format!(
         "[[remote.hosts]]\nid = 'soak'\ndestination = 'gate-host'\nroot = '{root}'\n\
@@ -2418,7 +2424,9 @@ fn remote_performance_on_a_real_host() {
     );
     let mut app = App::new_with_root(&scratch("perf-local"));
     app.remote.transport = Arc::new(robotou_remote::OpenSsh::default());
-    app.remote.open_files = crate::remote::open_over_ssh;
+    app.remote.open_files = crate::remote::open_on_server;
+    // The real server, over the test host\'s ssh.
+    app.remote.linker = None;
     app.remote.cache_base = Some(scratch("perf-cache"));
     app.remote.hosts = robotou_remote::hosts::profiles_from_toml(&format!(
         "[[remote.hosts]]\nid = 'perf'\ndestination = '{host}'\nroot = '{root}'\n"
@@ -2690,7 +2698,8 @@ fn quit_ends_the_hosts_terminals() {
     assert_eq!(
         kills[0],
         format!(
-            "tmux kill-session -t ={first} 2>/dev/null; tmux kill-session -t ={second} 2>/dev/null; "
+            "tmux kill-session -t ={first} 2>/dev/null; {server} server kill {first} 2>/dev/null; tmux kill-session -t ={second} 2>/dev/null; {server} server kill {second} 2>/dev/null; ",
+            server = "/home/deb/.robotou/bin/robotou"
         )
     );
     let reopen = app
@@ -3074,7 +3083,7 @@ fn wait_for_message(app: &mut App, needle: &str) {
 static INSTALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[test]
-fn a_host_without_a_keeper_is_offered_the_server_which_installs_on_the_second_ask() {
+fn a_host_without_a_server_is_offered_it_which_installs_on_the_second_ask() {
     let (mut app, fake) = app_with(probe_report(""));
     app.remote.deploy.install = |job, _, _, _| {
         assert_eq!(job.destination, "deb@dev");
@@ -3086,7 +3095,7 @@ fn a_host_without_a_keeper_is_offered_the_server_which_installs_on_the_second_as
     app.execute("ssh.connect", vec!["deb@dev".into()]).unwrap();
     settle(&mut app);
     assert!(
-        message(&app).contains("remote server install puts the server there"),
+        message(&app).contains("remote server install puts it there"),
         "{}",
         message(&app)
     );
@@ -3121,7 +3130,7 @@ fn a_host_without_a_keeper_is_offered_the_server_which_installs_on_the_second_as
 }
 
 #[test]
-fn install_refuses_hosts_with_a_server_or_without_a_build_and_needs_a_connection() {
+fn install_upgrades_a_server_refuses_hosts_without_a_build_and_needs_a_connection() {
     let (mut app, _) = app_with(probe_report(""));
     app.execute("remote.server_install", Vec::new()).unwrap();
     assert!(message(&app).contains("ssh connect"), "{}", message(&app));
@@ -3131,7 +3140,8 @@ fn install_refuses_hosts_with_a_server_or_without_a_build_and_needs_a_connection
     settle(&mut app);
     app.execute("remote.server_install", Vec::new()).unwrap();
     assert!(
-        message(&app).contains("has a robotou server already"),
+        message(&app).contains("upgrades the robotou server on deb@dev")
+            && message(&app).contains("run it again to confirm"),
         "{}",
         message(&app)
     );
@@ -3152,7 +3162,8 @@ fn install_refuses_hosts_with_a_server_or_without_a_build_and_needs_a_connection
     app.execute("ssh.connect", vec!["deb@dev".into()]).unwrap();
     settle(&mut app);
     assert!(
-        !message(&app).contains("remote server install"),
+        message(&app).contains("build robotou there")
+            && !message(&app).contains("remote server install"),
         "no offer without a build: {}",
         message(&app)
     );

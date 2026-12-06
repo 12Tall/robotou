@@ -21,32 +21,38 @@ use crate::app::App;
 use crate::modes::{HostChoice, HostPickerState, Mode};
 use crate::remote_files::Copies;
 
-/// Opens the files of `root` on `destination`, through the host's robotou server at `server`
-/// when it has one; replaced in tests.
+/// Opens the files of `root` through the host's robotou server (`link`, the connection's);
+/// replaced in tests, whose connections have no link.
 pub type OpenFiles = fn(
-    ssh: &robotou_remote::OpenSsh,
-    destination: &str,
+    link: Option<Arc<robotou_remote::HostLink>>,
     root: &str,
-    server: Option<&str>,
 ) -> Result<Arc<dyn RemoteFiles>, String>;
 
-/// Through the host's server (`robotou server stdio`) when it has one that answers; over SFTP
-/// otherwise (a host without robotou, or with one from before M8).
-pub(crate) fn open_over_ssh(
-    ssh: &robotou_remote::OpenSsh,
-    destination: &str,
+/// The files of `root` through the host's server: the only way a workspace opens (M8-6).
+pub(crate) fn open_on_server(
+    link: Option<Arc<robotou_remote::HostLink>>,
     root: &str,
-    server: Option<&str>,
 ) -> Result<Arc<dyn RemoteFiles>, String> {
-    if let Some(server) = server {
-        if let Ok(files) =
-            robotou_remote::ServerFiles::connect(ssh.clone(), destination, server, root)
-        {
-            return Ok(Arc::new(files));
-        }
-    }
-    let backend = robotou_remote::RemoteBackend::over_ssh(ssh.clone(), destination, root)?;
-    Ok(Arc::new(backend))
+    let link = link.ok_or_else(|| t!("no connection to the host's robotou server"))?;
+    Ok(Arc::new(robotou_remote::ServerFiles::on(link, root)))
+}
+
+/// Connects to the robotou server the probe found on a host, over `ssh` (`server stdio`).
+fn ssh_linker(ssh: robotou_remote::OpenSsh) -> robotou_remote::connection::Linker {
+    Arc::new(move |destination, caps| {
+        let server = caps
+            .server
+            .as_deref()
+            .ok_or_else(|| std::io::Error::other("no robotou server on the host"))?;
+        let link = Arc::new(robotou_remote::HostLink::over_ssh(
+            ssh.clone(),
+            destination,
+            server,
+            caps.is_windows(),
+        ));
+        link.client()?;
+        Ok(Some(link))
+    })
 }
 
 /// A workspace to open once the connection is up.
@@ -93,6 +99,9 @@ pub struct RemoteState {
     pub transport: Arc<dyn Transport>,
     /// How a workspace's files are reached; a fake in tests.
     pub open_files: OpenFiles,
+    /// How a connection reaches the host's robotou server once the probe found it; `None`:
+    /// `server stdio` over [`RemoteState::ssh`].
+    pub linker: Option<robotou_remote::connection::Linker>,
     /// How a host's folders are listed for completion; a fake in tests.
     pub open_dir_lister: crate::remote_dirs::OpenDirLister,
     /// Terminals on the host to reattach once the workspace opens (by the extra part of their
@@ -129,9 +138,15 @@ impl RemoteState {
             transport: Arc::new(robotou_remote::OpenSsh::default()),
             open_files: if cfg!(test) {
                 // A test never reaches a real host or the real data directory by accident.
-                |_, _, _, _| Err("this test did not set RemoteState::open_files".into())
+                |_, _| Err("this test did not set RemoteState::open_files".into())
             } else {
-                open_over_ssh
+                open_on_server
+            },
+            linker: if cfg!(test) {
+                // Tests' hosts have no server to link to; their files come from `open_files`.
+                Some(Arc::new(|_, _| Ok(None)))
+            } else {
+                None
             },
             reopen_terminals: Vec::new(),
             open_dir_lister: if cfg!(test) {
@@ -722,7 +737,13 @@ impl App {
         }
         self.remote.pending_open = None;
         self.stop_forwards();
-        let mut conn = Connection::new(destination, Arc::clone(&self.remote.transport));
+        let mut conn = Connection::new(destination, Arc::clone(&self.remote.transport))
+            .with_linker(
+                self.remote
+                    .linker
+                    .clone()
+                    .unwrap_or_else(|| ssh_linker(self.remote.ssh.clone())),
+            );
         conn.connect();
         // The status line shows the connection from now on, so no separate message.
         self.remote.connection = Some(conn);
@@ -749,12 +770,22 @@ impl App {
         let Some(conn) = self.remote.connection.as_ref() else {
             return;
         };
-        let ConnectionState::Connected(caps) = conn.state() else {
-            return;
+        let caps = match conn.state() {
+            ConnectionState::Connected(caps) => caps,
+            // The workspace needs the host's server: say how to get it there.
+            ConnectionState::NoServer(_) | ConnectionState::OldServer { .. } => {
+                if self.remote.pending_open.take().is_some() {
+                    let why = conn.state().label();
+                    self.notify(t!("remote workspace not opened: {why}", why));
+                }
+                return;
+            }
+            _ => return,
         };
         let Some(pending) = self.remote.pending_open.take() else {
             return;
         };
+        let link = conn.link();
         let destination = conn.destination().to_string();
         let typed = pending.root.as_deref().unwrap_or("");
         let windows = caps.is_windows();
@@ -763,14 +794,7 @@ impl App {
         } else {
             host_folder(typed, &caps.home)
         };
-        let server = caps.server.clone();
-        if let Err(err) = self.open_workspace(
-            &destination,
-            &pending.key,
-            &root,
-            windows,
-            server.as_deref(),
-        ) {
+        if let Err(err) = self.open_workspace(&destination, &pending.key, &root, windows, link) {
             self.notify(t!("remote workspace not opened: {err}", err));
         }
     }
@@ -781,7 +805,7 @@ impl App {
         key: &str,
         root: &str,
         windows: bool,
-        server: Option<&str>,
+        link: Option<Arc<robotou_remote::HostLink>>,
     ) -> Result<(), String> {
         let base = self
             .remote
@@ -789,7 +813,7 @@ impl App {
             .ok_or_else(|| t!("no data directory for the remote cache"))?;
         private_dir(&base)
             .map_err(|e| t!("cannot create {base}: {e}", base = base.display(), e))?;
-        let files = (self.remote.open_files)(&self.remote.ssh, destination, root, server)?;
+        let files = (self.remote.open_files)(link, root)?;
         // A mistyped folder is said so, not opened as an empty tree.
         files
             .list_dir(&robotou_core::workspace_fs::RelPath::root())

@@ -523,18 +523,20 @@ accept key or agent login without a prompt. Host key checking is never turned of
 | Show the connection | `ssh status` |
 
 While connected, the status line shows the host and what it has, e.g.
-`SSH dev: connected · Linux x86_64 · tmux 3.5a · git · sftp`. An unreachable host, or one whose
+`SSH dev: connected · Linux x86_64 · robotou server · git`. A host without robotou's server
+shows `no robotou server: remote server install`, and one whose server is too old for this
+robotou says so; a workspace does not open on either until `remote server install` puts the
+right server there. An unreachable host, or one whose
 connection is lost, is tried again by itself up to 3 times with a countdown (1 s, 2 s, 4 s); then
 it gives up, says so, and `ssh connect <host>` tries again. An unknown or changed host key, or a login that
 needs a password, shows `action needed` and is never retried.
 
 In a remote workspace the files tree and the palette list the project on the host, with the same
 rules as locally (`.gitignore` applies, `.git` is hidden), loading folders as you expand them.
-When the host has robotou's server (see `remote server install`), the files go through it, over one
-`ssh <host> -- robotou server stdio` connection: the host applies the rules itself (its global git
-excludes too), checks a save and replaces the file in one place, and the agent's `search_text`
-runs the local search there. A host without it, or with an older robotou, is reached
-over SFTP as before. Opening a file copies it into a local cache, `<data>/remote/<profile>/<root>/…`, and the
+The files go through the host's robotou server (see `remote server install`), over the
+connection's `ssh <host> -- robotou server stdio`: the host applies the rules itself (its global
+git excludes too), checks a save and replaces the file in one place, and the agent's
+`search_text` runs the local search there. Opening a file copies it into a local cache, `<data>/remote/<profile>/<root>/…`, and the
 editor works on that copy. Saving writes the copy, then sends it to the host: the new text goes to a
 temporary file next to the original, which is then renamed over it, so the host's file is never
 half written, and it keeps its permissions. The status line says `saved to the host: <file>`.
@@ -604,10 +606,12 @@ While a remote workspace is open:
   connection. `remote close` closes the sub-tab and leaves the session running on the host (end
   it with `exit`, in the Sessions tab, or with `robotou server kill <name>` there;
   `robotou server interrupt <name>` types Ctrl+C into it);
-- `remote server install` puts robotou's terminal server on a host that has neither (robotou
-  suggests it once when you connect to one): it says what it will upload and where
-  (`~/.robotou/bin/robotou`, no root), and runs only when you give the command again within 30
-  seconds. It takes the newest nightly for the host (a static build for Linux x86_64 or arm64,
+- `remote server install` puts robotou's server on a host that has none, or upgrades one too old
+  for this robotou (robotou suggests it once when you connect to such a host; a remote workspace
+  needs the server): it says what it will upload and where (`~/.robotou/bin/robotou`, no root),
+  and runs only when you give the command again within 30 seconds. An upgrade then stops the
+  server running, so its terminals end; kept jobs go on. For a platform without a published
+  build, build robotou on the host and put it on the `PATH` or in `~/.robotou/bin`. It takes the newest nightly for the host (a static build for Linux x86_64 or arm64,
   or Windows x86_64, see below), checks its
   SHA-256 here and on the host and that it runs there, then reconnects so `ssh status` shows it.
   `remote server remove` (also asked twice) stops that server, ending the terminals it keeps, and

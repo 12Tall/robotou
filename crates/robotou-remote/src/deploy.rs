@@ -109,12 +109,34 @@ pub fn install(
         let _ = client.remove(&temp);
         return Err(why);
     }
-    if !client.rename_replaces() {
+    let mut aside = None;
+    if windows {
+        // Windows neither overwrites nor deletes an `.exe` that runs (the server being
+        // upgraded, or a kept job's keeper), but renames it: the old one is moved aside, and
+        // removed by a later install once nothing runs it.
+        for entry in client.read_dir(&dir).unwrap_or_default() {
+            if entry.name.starts_with(robotou_server::cli::REPLACED_PREFIX) {
+                let _ = client.remove(&format!("{dir}/{}", entry.name));
+            }
+        }
+        if client.stat(&path).is_ok() {
+            let old = format!("{dir}/{}{nanos}.exe", robotou_server::cli::REPLACED_PREFIX);
+            if let Err(e) = client.rename(&path, &old) {
+                let _ = client.remove(&temp);
+                return Err(t!("cannot move the old {path} aside: {e}", path, e));
+            }
+            aside = Some(old);
+        }
+    } else if !client.rename_replaces() {
         // Plain SFTP v3 does not rename over a file; this server's rename is not atomic then.
         let _ = client.remove(&path);
     }
     if let Err(e) = client.rename(&temp, &path) {
         let _ = client.remove(&temp);
+        if let Some(old) = aside {
+            // The installed server stays as it was.
+            let _ = client.rename(&old, &path);
+        }
         return Err(t!("cannot move the upload to {path}: {e}", path, e));
     }
     Ok(reported_path(home, windows))
