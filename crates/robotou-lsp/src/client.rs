@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::Path;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -80,7 +80,7 @@ pub struct Client {
     outgoing: Option<Sender<Value>>,
     next_id: i64,
     pending: HashMap<i64, PendingKind>,
-    child: Option<Child>,
+    child: Option<Box<dyn crate::process::Process>>,
 }
 
 impl Client {
@@ -104,28 +104,31 @@ impl Client {
         events: Sender<(ClientId, Incoming)>,
         map: Option<std::sync::Arc<crate::remote::UriMap>>,
     ) -> io::Result<Client> {
-        let mut child = spawn_process(argv, cwd)?;
-        let program = argv[0].clone();
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| io::Error::other("no stdin"))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| io::Error::other("no stdout"))?;
-        if let Some(stderr) = child.stderr.take() {
+        let started = crate::process::start_local(argv, cwd)?;
+        Ok(Client::over(id, started, &argv[0], events, map))
+    }
+
+    /// A client of the server `started` (here or on a host); `program` names it in the log.
+    pub fn over(
+        id: ClientId,
+        started: crate::process::Started,
+        program: &str,
+        events: Sender<(ClientId, Incoming)>,
+        map: Option<std::sync::Arc<crate::remote::UriMap>>,
+    ) -> Client {
+        let crate::process::Started {
+            stdout,
+            stdin,
+            stderr,
+            process,
+        } = started;
+        if let Some(stderr) = stderr {
+            let program = program.to_string();
             thread::spawn(move || forward_stderr(&program, stderr));
         }
-        let mut client = Client::from_io_mapped(
-            id,
-            Box::new(stdout),
-            Box::new(StdinWriter(stdin)),
-            events,
-            map,
-        );
-        client.child = Some(child);
-        Ok(client)
+        let mut client = Client::from_io_mapped(id, stdout, stdin, events, map);
+        client.child = Some(process);
+        client
     }
 
     /// A client over any reader and writer, without a process. Used by tests and by callers that
@@ -208,14 +211,13 @@ impl Client {
         };
         let started = Instant::now();
         loop {
-            match child.try_wait() {
-                Ok(Some(_)) => return,
-                Ok(None) if started.elapsed() < grace => thread::sleep(Duration::from_millis(20)),
+            match child.ended() {
+                Ok(true) => return,
+                Ok(false) if started.elapsed() < grace => thread::sleep(Duration::from_millis(20)),
                 _ => break,
             }
         }
-        let _ = child.kill();
-        let _ = child.wait();
+        child.kill();
     }
 
     fn send(&self, message: Value) -> bool {
@@ -228,8 +230,7 @@ impl Client {
 impl Drop for Client {
     fn drop(&mut self) {
         if let Some(child) = self.child.as_mut() {
-            let _ = child.kill();
-            let _ = child.wait();
+            child.kill();
         }
     }
 }
@@ -257,19 +258,6 @@ pub fn spawn_process(argv: &[String], cwd: &Path) -> io::Result<Child> {
             attempt(&format!("{program}.cmd")).map_err(|_| err)
         }
         other => other,
-    }
-}
-
-/// Owns the child's stdin so that dropping the writer closes the pipe.
-struct StdinWriter(ChildStdin);
-
-impl Write for StdinWriter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.write(buf)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.0.flush()
     }
 }
 

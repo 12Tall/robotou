@@ -11,6 +11,7 @@ pub mod hosts;
 pub mod probe;
 pub mod quote;
 pub mod server_files;
+pub mod server_process;
 pub mod sftp;
 pub mod ssh;
 pub mod windows;

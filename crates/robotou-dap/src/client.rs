@@ -8,7 +8,6 @@
 
 use std::io::{self, BufReader, Read, Write};
 use std::path::Path;
-use std::process::{Child, ChildStdin};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -16,6 +15,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use robotou_lsp::framing::{read_message, write_message};
+use robotou_lsp::process::{start_local, Process, Started};
 use robotou_lsp::UriMap;
 use serde_json::{json, Value};
 
@@ -45,25 +45,32 @@ pub struct DapClient {
     outgoing: Option<Sender<Value>>,
     incoming: Receiver<Incoming>,
     seq: Arc<AtomicI64>,
-    child: Option<Child>,
+    child: Option<Box<dyn Process>>,
     stderr: Arc<Mutex<String>>,
 }
 
 impl DapClient {
     /// Starts `argv` in `cwd` and talks to it over its stdio.
     pub fn spawn(argv: &[String], cwd: &Path, map: Option<Arc<UriMap>>) -> io::Result<DapClient> {
-        let mut child = robotou_lsp::client::spawn_process(argv, cwd)?;
-        let stdin = child.stdin.take().expect("piped stdin");
-        let stdout = child.stdout.take().expect("piped stdout");
+        Ok(DapClient::over(start_local(argv, cwd)?, map))
+    }
+
+    /// Talks to the adapter `started` (here or on a host) over its stdio.
+    pub fn over(started: Started, map: Option<Arc<UriMap>>) -> DapClient {
+        let Started {
+            stdout,
+            stdin,
+            stderr,
+            process,
+        } = started;
         let stderr_tail = Arc::new(Mutex::new(String::new()));
-        if let Some(stderr) = child.stderr.take() {
+        if let Some(stderr) = stderr {
             let tail = Arc::clone(&stderr_tail);
             thread::spawn(move || keep_tail(stderr, &tail));
         }
-        let mut client =
-            DapClient::connect(BufReader::new(stdout), StdinWriter(stdin), map, stderr_tail);
-        client.child = Some(child);
-        Ok(client)
+        let mut client = DapClient::connect(BufReader::new(stdout), stdin, map, stderr_tail);
+        client.child = Some(process);
+        client
     }
 
     /// Talks to an adapter over `reader` and `writer` (tests use in-memory pipes).
@@ -147,35 +154,21 @@ impl DapClient {
         };
         let started = Instant::now();
         loop {
-            match child.try_wait() {
-                Ok(Some(_)) => return,
-                Ok(None) if started.elapsed() < grace => thread::sleep(Duration::from_millis(20)),
+            match child.ended() {
+                Ok(true) => return,
+                Ok(false) if started.elapsed() < grace => thread::sleep(Duration::from_millis(20)),
                 _ => break,
             }
         }
-        let _ = child.kill();
-        let _ = child.wait();
+        child.kill();
     }
 }
 
 impl Drop for DapClient {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            child.kill();
         }
-    }
-}
-
-/// Owns the child's stdin so that dropping the writer closes the pipe.
-struct StdinWriter(ChildStdin);
-
-impl Write for StdinWriter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.write(buf)
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        self.0.flush()
     }
 }
 

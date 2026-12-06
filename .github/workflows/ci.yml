@@ -96,6 +96,8 @@ jobs:
       - run: npm install --global pyright@1.1.390
       - name: Real language servers
         run: cargo test -p robotou-lsp --test real_servers -- --ignored
+      - name: A real language server through robotou's server
+        run: cargo test -p robotou-remote --test real_tools -- --ignored --exact rust_analyzer_answers_through_the_server
       - name: Terminal smoke test
         run: cargo test -p robotou --test pty_smoke -- --ignored
       - name: Terminal server (kept shells)
@@ -109,6 +111,7 @@ jobs:
           gdb --version | head -1
           cargo test -p robotou-dap --test gdb -- --ignored
           cargo test -p robotou --bin robotou the_app_debugs_a_real_program_with_gdb -- --ignored
+          cargo test -p robotou-remote --test real_tools -- --ignored --exact gdb_answers_through_the_server
 
   sshd:
     name: SSH servers (containers)

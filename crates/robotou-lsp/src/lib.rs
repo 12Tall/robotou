@@ -10,6 +10,7 @@ pub mod config;
 pub mod convert;
 pub mod framing;
 pub mod manager;
+pub mod process;
 pub mod remote;
 pub mod translate;
 

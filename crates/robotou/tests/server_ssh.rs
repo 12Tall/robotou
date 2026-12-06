@@ -298,6 +298,26 @@ fn files_through_the_server(transport: &OpenSsh, server: &str) {
             String::from_utf8_lossy(&out.stdout)
         );
     }
+
+    // A program talking over its standard streams, as language servers and gdb do (M8-4b).
+    {
+        use std::io::{Read as _, Write as _};
+        let link = files.host_link().expect("the server's connection");
+        let echo: Vec<String> = ["cat"].map(String::from).to_vec();
+        let mut started =
+            robotou_remote::server_process::start_on_host(&link, &echo, root, false).unwrap();
+        started
+            .stdin
+            .write_all(b"Content-Length: 2\r\n\r\n{}\n")
+            .unwrap();
+        drop(started.stdin);
+        let mut out = Vec::new();
+        started.stdout.read_to_end(&mut out).unwrap();
+        assert!(
+            String::from_utf8_lossy(&out).contains("Content-Length: 2"),
+            "{out:?}"
+        );
+    }
     ssh(&format!("rm -rf {root}"), b"");
 }
 

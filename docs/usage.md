@@ -601,10 +601,10 @@ files workspaces. robotou notices a host without `sh` and asks it again as Windo
 `C:\work\app`, `~\src` or a folder under your profile. The files tree, editing and saving,
 `remote server install` (`%USERPROFILE%\.robotou\bin\robotou.exe`, Windows x86_64) and
 `remote server remove` work as above. The terminal is kept by robotou's server (Windows has no
-tmux), or is a plain `cmd` without it. With the server, the files go through it, and the git panel, the agent's
-`search_text`, `git_status` and `git_diff` work too. Language servers, the debugger, the
-agent's `run_command` (and, without the server, git) say they do not work on Windows hosts yet;
-use the remote terminal for those. A host whose default shell is PowerShell is not supported yet.
+tmux), or is a plain `cmd` without it. With the server, the files go through it, and the git panel, language servers (found on the
+host's PATH, `<name>.cmd` too), the debugger, and the agent's `search_text`, `git_status` and
+`git_diff` work too. The agent's `run_command` (and, without the server, git, language servers
+and the debugger) say they do not work on Windows hosts yet; use the remote terminal for those. A host whose default shell is PowerShell is not supported yet.
 Installing over a server that is running there fails (Windows does not replace a running
 program): `remote server remove` first.
 
