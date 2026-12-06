@@ -2304,6 +2304,23 @@ fn summary_line(m: &Summary, now: i64, width: u16, opening: bool) -> Line<'stati
 }
 
 impl Pane for MailPane {
+    fn toolbar(&self) -> Vec<robotou_core::Tool> {
+        use robotou_core::Tool;
+        if self.part != Part::Panel {
+            return Vec::new();
+        }
+        let open = matches!(self.state, State::Open(_));
+        vec![
+            Tool::new(
+                "✎",
+                "mail.write",
+                "Write a message from the selected account",
+            )
+            .enabled(open),
+            Tool::new("⟳", "mail.refresh", "Read the folders again").enabled(open),
+        ]
+    }
+
     fn kind(&self) -> PaneKind {
         if self.part == Part::Panel {
             PaneKind::MailPanel
@@ -2461,7 +2478,17 @@ impl Pane for MailPane {
         }
     }
 
-    fn run_command(&mut self, id: &str, args: &[String], _ctx: &mut Ctx) -> bool {
+    fn run_command(&mut self, id: &str, args: &[String], ctx: &mut Ctx) -> bool {
+        // The panel's toolbar: the keys that write and read the folders again.
+        let panel_key = match id {
+            "mail.write" => Some('c'),
+            "mail.refresh" => Some('g'),
+            _ => None,
+        };
+        if let Some(c) = panel_key.filter(|_| self.part == Part::Panel) {
+            self.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE), ctx);
+            return true;
+        }
         match id {
             "mail.paste" => {
                 self.paste(args.first().map(String::as_str).unwrap_or_default());

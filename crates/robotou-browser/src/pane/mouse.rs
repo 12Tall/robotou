@@ -104,6 +104,32 @@ fn page_mouse(p: &mut BrowserPane, ev: MouseEvent, row: usize, ctx: &mut Ctx) {
     }
 }
 
+/// The tooltip at `(column, row)` of the pane: where the link there goes, and that Ctrl+click
+/// opens it in a new page tab; the address row's buttons say what they do.
+pub(super) fn tooltip(p: &BrowserPane, column: u16, row: u16) -> Option<Vec<String>> {
+    use robotou_core::t;
+    match row {
+        0 => None,
+        1 => match column {
+            1 => Some(vec![t!("Back")]),
+            3 => Some(vec![t!("Forward")]),
+            5 => Some(vec![t!("Reload")]),
+            _ => None,
+        },
+        _ => match item_at(p, usize::from(row) - 2, column)? {
+            SpanRef::Link(n) => {
+                let doc = p.active_tab().doc.as_ref()?;
+                let link = doc.links.iter().find(|l| l.n == n)?;
+                Some(vec![
+                    link.href.to_string(),
+                    t!("Ctrl+click opens it in a new page tab"),
+                ])
+            }
+            _ => None,
+        },
+    }
+}
+
 /// The link or field drawn under the cell `row` (within the page) and `column` (within the pane).
 fn item_at(p: &BrowserPane, row: usize, column: u16) -> Option<SpanRef> {
     let tab = p.active_tab();

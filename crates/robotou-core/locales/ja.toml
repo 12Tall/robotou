@@ -1612,3 +1612,6 @@
 "Copied {count} characters{note}" = "{count} 文字をコピーしました{note}"
 "Drag over the messages to select text first" = "先にメッセージ上をドラッグしてテキストを選択してください"
 "… {more} more lines" = "… 残り {more} 行"
+"Ctrl+click opens it in a new page tab" = "Ctrl+クリックで新しいページタブに開く"
+"Read the folders again" = "フォルダーを読み込み直す"
+"Write a message from the selected account" = "選択したアカウントでメッセージを書く"

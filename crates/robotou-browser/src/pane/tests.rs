@@ -288,6 +288,13 @@ fn clicking_a_link_follows_it_and_ctrl_click_opens_a_tab() {
         row: 2 + line as u16,
         modifiers,
     };
+    let tip = pane.tooltip(col as u16, 2 + line as u16).unwrap();
+    assert!(tip[0].ends_with("/two"), "the link's target: {tip:?}");
+    assert!(
+        pane.tooltip(0, 2 + line as u16 + 40).is_none(),
+        "nothing there"
+    );
+    assert_eq!(pane.tooltip(5, 1).unwrap(), ["Reload"]);
     pane.handle_mouse(click(KeyModifiers::CONTROL), &mut Ctx::new());
     assert_eq!(pane.tabs().len(), 2, "ctrl+click opens in the background");
     settle(&mut pane);

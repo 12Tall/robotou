@@ -811,6 +811,10 @@ impl Pane for BrowserPane {
         mouse::handle(self, ev, ctx)
     }
 
+    fn tooltip(&self, column: u16, row: u16) -> Option<Vec<String>> {
+        mouse::tooltip(self, column, row)
+    }
+
     fn handle_event(&mut self, ev: &PaneEvent, _ctx: &mut Ctx) {
         match ev {
             PaneEvent::SubTab(step) => self.step_tab(*step),
