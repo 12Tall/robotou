@@ -227,7 +227,8 @@ mod tests {
         pane.render(area, &mut Buffer::empty(area), true);
         assert!(pane.tooltip(2, 0).is_none(), "a row that fits has none");
         let tip = pane.tooltip(2, 1).unwrap();
-        assert_eq!(tip.concat(), format!("/p/a.rs:2:1 {long}"));
+        let place = crate::panes::list::display_path(std::path::Path::new("/p/a.rs"), None);
+        assert_eq!(tip.concat(), format!("{place}:2:1 {long}"));
         assert!(pane.tooltip(2, 2).is_none(), "below the list");
 
         let mut ctx = Ctx::new();
