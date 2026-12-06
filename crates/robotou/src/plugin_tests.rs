@@ -78,11 +78,16 @@ fn fake_plugin() {
             }
             // As an MCP server.
             Some("notifications/initialized") => {}
-            Some("tools/list") => say(json!({"jsonrpc": "2.0", "id": id, "result": {"tools": [
+            // In two pages.
+            Some("tools/list") if params["cursor"] == "page-2" => {
+                say(json!({"jsonrpc": "2.0", "id": id, "result": {"tools": [
+                    {"name": "fail", "description": "Fails"}]}}))
+            }
+            Some("tools/list") => say(json!({"jsonrpc": "2.0", "id": id, "result": {
+                "nextCursor": "page-2", "tools": [
                 {"name": "add", "description": "Adds two numbers",
                  "inputSchema": {"type": "object", "properties": {
-                     "a": {"type": "number"}, "b": {"type": "number"}}, "required": ["a", "b"]}},
-                {"name": "fail", "description": "Fails"}
+                     "a": {"type": "number"}, "b": {"type": "number"}}, "required": ["a", "b"]}}
             ]}})),
             Some("tools/call") => {
                 let args = &params["arguments"];
@@ -361,6 +366,10 @@ fn the_agent_gets_the_tools_of_enabled_plugins_and_mcp_servers() {
         .unwrap();
     assert_eq!(add.risk, robotou_agent::types::Risk::Exec, "always asked");
     assert_eq!(add.schema["required"], json!(["a", "b"]));
+    assert!(
+        tool_names().contains(&"mcp__calc__fail".to_string()),
+        "the second page's tool is listed too"
+    );
     let (ok, text) = tool_call(&mut app, "mcp__calc__add", json!({"a": 2, "b": 3.5}));
     assert!(ok && text == "sum 5.5", "{text}");
     let (ok, text) = tool_call(&mut app, "mcp__calc__fail", json!({}));
@@ -652,5 +661,22 @@ fn a_plugin_asks_the_user_to_pick_in_the_palette() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("no plugin is asking"), "{err}");
+    // The plugin ends while it asks: the question goes with it.
+    ask(
+        &mut app,
+        "picky",
+        "ui/pick",
+        json!({"title": "Still there?", "items": ["yes"]}),
+    );
+    let until = Instant::now() + Duration::from_secs(20);
+    while app.plugins.picking.is_none() {
+        app.tick();
+        assert!(Instant::now() < until, "never asked");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    app.execute("plugin.picky.crash", Vec::new()).unwrap();
+    wait_status(&mut app, "plugin picky ended");
+    assert!(app.plugins.picking.is_none());
+    assert!(matches!(app.mode, crate::modes::Mode::Normal));
     app.plugins.stop_all();
 }

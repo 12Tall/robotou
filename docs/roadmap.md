@@ -70,8 +70,9 @@ servers. The Sessions tab manages a workspace's terminals and jobs here and on t
       placeholders, choices, mirrors; only snippet items are parsed (plain `$` text stays).
 - [x] Run and document real-server LSP acceptance: pyright diagnostics and rust-analyzer hover run in
       CI on Linux/Windows/macOS ([merged run](https://github.com/12Tall/robotou/actions/runs/46326330491)); see README "Local checks".
-- [ ] Verify configured Agent providers against real endpoints without committing credentials or logs.
-      The check exists (`live_providers`, see [acceptance](acceptance.md)); it needs a run with real keys.
+- [x] Verify configured Agent providers against real endpoints without committing credentials or logs.
+      DeepSeek (`kind = "openai"`; `deepseek-flash` and `deepseek-v4-pro`) passed `live_providers`
+      (see [acceptance](acceptance.md)) on 2026-12-07. The presets have not been run: no keys.
 - [x] Record Linux/Windows/macOS interactive smoke tests: a scripted PTY run of the real binary (open,
       edit, save, quit) in CI ([merged run](https://github.com/12Tall/robotou/actions/runs/46326330491)). Human visual acceptance is still tracked under M6.
 - [x] Add a credential-store/keyring design: [ADR 0002](architecture/adr-0002-credential-store.md)
@@ -83,8 +84,9 @@ servers. The Sessions tab manages a workspace's terminals and jobs here and on t
       session's office tab is dropped when it loads.
 - [ ] ~~Chromium browser mode~~ (#76): removed on 2026-12-05 to focus on the terminal and the
       backend; the browser is text only (no JavaScript, no pixel view).
-- [ ] Plugin system: define extension API and permissions before implementation. Proposal:
-      [M9](milestones/m9-plugins.md), decided with the user (2026-12-06); being built.
+- [x] Plugin system: [M9](milestones/m9-plugins.md), decided with the user and built on 2026-12-06
+      (#175, #180, #182, #184, #185): commands, files, editor, programs, events, and agent tools
+      from plugins and MCP servers.
 
 ### Current limits to revisit only if needed
 
