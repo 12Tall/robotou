@@ -243,8 +243,10 @@ pointer on a change says what kind it is; on a commit, its hash, author, age and
 ### Lists and the mouse
 
 In the list panes (Problems, Usages, Debug, Sessions, the 2FA tab's list and the mail panel and
-folder tabs) a
-click selects an item, a double click does what Enter does, and the wheel moves the selection.
+folder tabs) a click selects an item, a double click does what Enter does, and the wheel moves
+the selection. A right click selects the item under the pointer before its menu opens: in
+Problems and Usages `open`, in Sessions `show`, `end…` and `refresh`. In Problems, Usages,
+Debug and Sessions, resting the pointer on a row cut at the pane's edge shows all of it.
 
 ### Right-click menu
 

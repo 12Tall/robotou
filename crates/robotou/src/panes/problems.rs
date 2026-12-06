@@ -15,7 +15,7 @@ use robotou_core::i18n::tr;
 use robotou_core::t;
 use robotou_core::{Ctx, Diagnostic, Handled, LspReply, Pane, PaneEvent, PaneKind, Severity};
 
-use super::list::{enter, render_rows, ListCursor, ListMouse};
+use super::list::{enter, menu_item, render_rows, row_tip, ListCursor, ListMouse, OPEN};
 
 /// Diagnostics of every file, by path.
 #[derive(Default)]
@@ -81,6 +81,35 @@ impl ProblemsPane {
             })
     }
 
+    /// The drawn lines of `rows`: a file heading, or a problem's place, severity and message.
+    fn lines(&self, rows: Vec<Row<'_>>) -> Vec<Line<'static>> {
+        rows.into_iter()
+            .map(|row| match row {
+                Row::File(path) => Line::styled(
+                    super::list::display_path(path, self.root.as_deref()),
+                    Style::default().add_modifier(Modifier::BOLD),
+                ),
+                Row::Problem(diag) => {
+                    let (word, color) = severity_word(diag.severity);
+                    let head = format!(
+                        "  {}:{} ",
+                        diag.range.start.line + 1,
+                        diag.range.start.col + 1
+                    );
+                    let tail = match &diag.source {
+                        Some(source) => format!(" {} [{source}]", diag.message),
+                        None => format!(" {}", diag.message),
+                    };
+                    Line::from(vec![
+                        Span::raw(head),
+                        Span::styled(word, Style::default().fg(color)),
+                        Span::raw(tail),
+                    ])
+                }
+            })
+            .collect()
+    }
+
     /// Stores the diagnostics of one file; an empty list removes the file.
     fn set_file(&mut self, path: &Path, items: &[Diagnostic]) {
         if items.is_empty() {
@@ -132,32 +161,7 @@ impl Pane for ProblemsPane {
             return;
         }
         let (rows, selected_row) = self.rows();
-        let lines: Vec<Line<'static>> = rows
-            .into_iter()
-            .map(|row| match row {
-                Row::File(path) => Line::styled(
-                    super::list::display_path(path, self.root.as_deref()),
-                    Style::default().add_modifier(Modifier::BOLD),
-                ),
-                Row::Problem(diag) => {
-                    let (word, color) = severity_word(diag.severity);
-                    let head = format!(
-                        "  {}:{} ",
-                        diag.range.start.line + 1,
-                        diag.range.start.col + 1
-                    );
-                    let tail = match &diag.source {
-                        Some(source) => format!(" {} [{source}]", diag.message),
-                        None => format!(" {}", diag.message),
-                    };
-                    Line::from(vec![
-                        Span::raw(head),
-                        Span::styled(word, Style::default().fg(color)),
-                        Span::raw(tail),
-                    ])
-                }
-            })
-            .collect();
+        let lines = self.lines(rows);
         render_rows(area, screen, lines, selected_row, &mut self.cursor);
     }
 
@@ -181,6 +185,25 @@ impl Pane for ProblemsPane {
             return Handled::Yes;
         }
         Handled::No
+    }
+
+    fn context_menu(&self) -> Vec<robotou_core::MenuItem> {
+        vec![menu_item("o", "open", OPEN)]
+    }
+
+    fn run_command(&mut self, id: &str, _args: &[String], ctx: &mut Ctx) -> bool {
+        if id == OPEN {
+            self.handle_key(enter(), ctx);
+            return true;
+        }
+        false
+    }
+
+    fn tooltip(&self, _column: u16, row: u16) -> Option<Vec<String>> {
+        if self.files.is_empty() {
+            return None;
+        }
+        row_tip(&self.lines(self.rows().0), &self.cursor, row)
     }
 
     fn handle_mouse(&mut self, ev: MouseEvent, ctx: &mut Ctx) -> Handled {

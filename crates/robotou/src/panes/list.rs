@@ -21,6 +21,8 @@ pub struct ListCursor {
     pub top: usize,
     /// Rows shown at the last render.
     pub page: usize,
+    /// Columns of the list at the last render: a row wider than this is cut.
+    pub width: u16,
 }
 
 impl ListCursor {
@@ -81,6 +83,12 @@ impl ListCursor {
                     ListMouse::Moved
                 })
             }
+            // A right press selects the item the right-click menu then works on.
+            MouseEventKind::Down(MouseButton::Right) => {
+                let row = self.top + usize::from(ev.row);
+                self.selected = item_rows.iter().position(|&r| r == row)?;
+                Some(ListMouse::Moved)
+            }
             MouseEventKind::ScrollUp => {
                 self.selected = self.selected.saturating_sub(WHEEL_STEP);
                 Some(ListMouse::Moved)
@@ -91,6 +99,19 @@ impl ListCursor {
             }
             _ => None,
         }
+    }
+}
+
+/// The command of a list's right-click menu that does what Enter does on the selected item
+/// (the right press selected it).
+pub const OPEN: &str = "list.open";
+
+/// A right-click menu entry: `key`, `label`, `command`.
+pub fn menu_item(key: &str, label: &str, command: &str) -> robotou_core::MenuItem {
+    robotou_core::MenuItem {
+        key: key.into(),
+        label: label.into(),
+        command: command.into(),
     }
 }
 
@@ -132,6 +153,7 @@ pub fn render_rows(
 ) {
     let page = area.height.max(1) as usize;
     cursor.page = page;
+    cursor.width = area.width;
     if row < cursor.top {
         cursor.top = row;
     } else if row >= cursor.top + page {
@@ -151,6 +173,38 @@ pub fn render_rows(
         })
         .collect();
     Paragraph::new(visible).render(area, screen);
+}
+
+/// Widest line of a row's tooltip, and most lines.
+const TIP_WIDTH: usize = 80;
+const TIP_LINES: usize = 6;
+
+/// The tooltip of the row at `row` of a list drawn by [`render_rows`] from `rows`: the row's
+/// whole text when it was cut at the list's width, in lines of at most [`TIP_WIDTH`] columns.
+pub fn row_tip(rows: &[Line<'_>], cursor: &ListCursor, row: u16) -> Option<Vec<String>> {
+    use unicode_width::UnicodeWidthChar;
+    let line = rows.get(cursor.top + usize::from(row))?;
+    let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+    let text = text.trim();
+    if cursor.width == 0 || line.width() <= usize::from(cursor.width) || text.is_empty() {
+        return None;
+    }
+    let mut lines = vec![String::new()];
+    let mut used = 0;
+    for c in text.chars() {
+        let w = c.width().unwrap_or(0);
+        if used + w > TIP_WIDTH {
+            if lines.len() == TIP_LINES {
+                lines.last_mut()?.push('…');
+                break;
+            }
+            lines.push(String::new());
+            used = 0;
+        }
+        lines.last_mut()?.push(c);
+        used += w;
+    }
+    Some(lines)
 }
 
 /// Reads the `root` the app stores in a list pane's state.

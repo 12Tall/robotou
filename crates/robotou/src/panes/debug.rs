@@ -14,7 +14,7 @@ use ratatui::widgets::{Paragraph, Widget};
 use robotou_core::i18n::tr;
 use robotou_core::{Ctx, DebugView, Handled, Pane, PaneEvent, PaneKind};
 
-use super::list::{display_path, enter, render_rows, ListCursor, ListMouse};
+use super::list::{display_path, enter, render_rows, row_tip, ListCursor, ListMouse};
 
 /// Output lines shown at the bottom of the pane.
 const OUTPUT_SHOWN: usize = 12;
@@ -183,6 +183,11 @@ impl Pane for DebugPane {
         let selected_row = actionable[self.cursor.selected];
         let lines = rows.into_iter().map(|(l, _)| l).collect();
         render_rows(area, screen, lines, selected_row, &mut self.cursor);
+    }
+
+    fn tooltip(&self, _column: u16, row: u16) -> Option<Vec<String>> {
+        let lines: Vec<Line> = self.rows().into_iter().map(|(l, _)| l).collect();
+        row_tip(&lines, &self.cursor, row)
     }
 
     fn handle_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
