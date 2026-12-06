@@ -7,7 +7,6 @@
 //! (path rules, numbering, listing, searching, marker parsing) need no app and are unit tested.
 
 use std::collections::BTreeMap;
-use std::ffi::OsStr;
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -86,24 +85,31 @@ pub fn resolve(root: &Path, rel: &str, writing: bool) -> Result<PathBuf, String>
     if !path.starts_with(&root) {
         return Err(outside());
     }
+    // The part that is there. A link is there even when its target is not: writing to it would
+    // make the target, wherever that is.
     let mut existing = path.as_path();
-    while !existing.exists() {
+    while fs::symlink_metadata(existing).is_err() {
         match existing.parent() {
             Some(parent) => existing = parent,
             None => break,
         }
     }
-    if let Ok(real) = fs::canonicalize(existing) {
-        if !real.starts_with(&root) {
-            return Err(outside());
-        }
-    }
+    let real = match fs::canonicalize(existing) {
+        Ok(real) if real.starts_with(&root) => real,
+        Ok(_) => return Err(outside()),
+        // The root itself may not be there.
+        Err(_) if !existing.starts_with(&root) || existing == root => existing.to_path_buf(),
+        Err(e) => return Err(format!("{rel}: {e}")),
+    };
     if writing {
-        let inside = path.strip_prefix(&root).unwrap_or(&path);
-        if inside
-            .components()
-            .any(|c| c.as_os_str() == OsStr::new(".git"))
-        {
+        // By the name given and by where links lead; `.GIT` is the same folder on some systems.
+        let in_git = |p: &Path| {
+            p.strip_prefix(&root)
+                .unwrap_or(Path::new(""))
+                .components()
+                .any(|c| c.as_os_str().eq_ignore_ascii_case(".git"))
+        };
+        if in_git(&path) || in_git(&real) {
             return Err(format!(
                 "{rel}: the .git directory is not written by the agent"
             ));
@@ -1264,6 +1270,30 @@ mod tests {
         assert!(resolve(&root, "out/file.txt", true).is_err());
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_file_not_there_yet_is_refused() {
+        let root = dir("dangling");
+        let outside = dir("dangling-target");
+        std::os::unix::fs::symlink(outside.join("new.txt"), root.join("new.txt")).unwrap();
+        std::os::unix::fs::symlink(outside.join("sub"), root.join("sub")).unwrap();
+        assert!(resolve(&root, "new.txt", true).is_err());
+        assert!(resolve(&root, "sub/new.txt", true).is_err());
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_internals_are_refused_under_other_names() {
+        let root = dir("git-names");
+        fs::create_dir_all(root.join(".git/hooks")).unwrap();
+        std::os::unix::fs::symlink(".git", root.join("g")).unwrap();
+        assert!(resolve(&root, "g/hooks/pre-commit", true).is_err());
+        assert!(resolve(&root, ".GIT/hooks/pre-commit", true).is_err());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

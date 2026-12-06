@@ -5,17 +5,30 @@
 //! program writes to its standard error. Nothing here blocks the caller: answers and the
 //! plugin's own requests come back through [`Plugin::poll`].
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
 
 use crate::manifest::Manifest;
+
+/// The longest line read from a plugin; the rest of a longer one is left out, so it is no message.
+const MAX_LINE: usize = 16 * 1024 * 1024;
+
+/// The most characters of a line written to the log.
+const MAX_LOG_LINE: usize = 4_000;
+
+/// Messages kept for a plugin that does not read them, and from one not yet polled. Past it,
+/// sending fails, and the plugin waits.
+const QUEUE: usize = 256;
+
+/// How long a program may go on after closing its output: robotou cannot hear it any more.
+const SILENT_GRACE: Duration = Duration::from_secs(5);
 
 /// What came from a plugin.
 #[derive(Debug, Clone, PartialEq)]
@@ -40,7 +53,8 @@ pub enum Incoming {
 pub struct Plugin {
     name: String,
     child: Arc<Mutex<Child>>,
-    stdin: Option<ChildStdin>,
+    /// To the thread that writes its standard input, which is closed when this is dropped.
+    stdin: Option<SyncSender<String>>,
     incoming: Receiver<Incoming>,
     next_id: u64,
     log: Arc<Mutex<Option<std::fs::File>>>,
@@ -61,7 +75,61 @@ fn program(manifest: &Manifest, dir: &Path) -> PathBuf {
 
 fn log_line(log: &Mutex<Option<std::fs::File>>, line: &str) {
     if let Some(file) = log.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        let line: String = line.chars().take(MAX_LOG_LINE).collect();
         let _ = writeln!(file, "{line}");
+    }
+}
+
+/// The next line of `reader`, without its end, at most [`MAX_LINE`] bytes of it. `None` at the end.
+fn read_line(reader: &mut impl BufRead) -> Option<String> {
+    let mut line = Vec::new();
+    let limit = MAX_LINE as u64;
+    if reader.take(limit).read_until(b'\n', &mut line).ok()? == 0 {
+        return None;
+    }
+    if line.last() != Some(&b'\n') && line.len() == MAX_LINE {
+        skip_line(reader).ok()?;
+    }
+    Some(
+        String::from_utf8_lossy(&line)
+            .trim_end_matches(['\r', '\n'])
+            .to_string(),
+    )
+}
+
+/// Reads to the end of the line, keeping nothing.
+fn skip_line(reader: &mut impl BufRead) -> io::Result<()> {
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let end = buf.iter().position(|b| *b == b'\n');
+        let used = end.map_or(buf.len(), |at| at + 1);
+        reader.consume(used);
+        if end.is_some() {
+            return Ok(());
+        }
+    }
+}
+
+/// Waits for `child` without holding its lock, and ends it when it goes on past `grace`.
+fn wait_or_kill(child: &Mutex<Child>, grace: Duration) -> Option<i32> {
+    let until = Instant::now() + grace;
+    loop {
+        {
+            let mut child = child.lock().unwrap_or_else(|e| e.into_inner());
+            match child.try_wait() {
+                Ok(Some(status)) => return status.code(),
+                Ok(None) if Instant::now() < until => {}
+                Ok(None) => {
+                    let _ = child.kill();
+                    return child.wait().ok().and_then(|status| status.code());
+                }
+                Err(_) => return None,
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -101,27 +169,39 @@ impl Plugin {
         let mut child = command
             .spawn()
             .with_context(|| format!("cannot start {}", manifest.command[0]))?;
-        let stdin = child.stdin.take();
+        let mut input = child.stdin.take().context("no stdin")?;
         let stdout = child.stdout.take().context("no stdout")?;
         let stderr = child.stderr.take().context("no stderr")?;
         let child = Arc::new(Mutex::new(child));
-        let (tx, incoming) = channel();
+        let (tx, incoming) = sync_channel(QUEUE);
+
+        // On a thread: a plugin that does not read its input must not hold robotou up.
+        let (stdin, lines) = sync_channel::<String>(QUEUE);
+        std::thread::spawn(move || {
+            for line in lines {
+                if input
+                    .write_all(line.as_bytes())
+                    .and_then(|()| input.flush())
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
 
         let err_log = Arc::clone(&log);
         std::thread::spawn(move || {
-            for line in BufReader::new(stderr).lines() {
-                match line {
-                    Ok(line) => log_line(&err_log, &line),
-                    Err(_) => break,
-                }
+            let mut stderr = BufReader::new(stderr);
+            while let Some(line) = read_line(&mut stderr) {
+                log_line(&err_log, &line);
             }
         });
 
         let out_log = Arc::clone(&log);
         let waited = Arc::clone(&child);
         std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                let Ok(line) = line else { break };
+            let mut stdout = BufReader::new(stdout);
+            while let Some(line) = read_line(&mut stdout) {
                 match parse(&line) {
                     Some(message) => {
                         if tx.send(message).is_err() {
@@ -132,12 +212,7 @@ impl Plugin {
                     None => log_line(&out_log, &format!("(not a message) {line}")),
                 }
             }
-            let code = waited
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .wait()
-                .ok()
-                .and_then(|status| status.code());
+            let code = wait_or_kill(&waited, SILENT_GRACE);
             log_line(
                 &out_log,
                 &format!(
@@ -151,7 +226,7 @@ impl Plugin {
         Ok(Plugin {
             name: manifest.name.clone(),
             child,
-            stdin,
+            stdin: Some(stdin),
             incoming,
             next_id: 1,
             log,
@@ -170,10 +245,10 @@ impl Plugin {
             .with_context(|| format!("plugin {} has ended", self.name))?;
         let mut line = serde_json::to_string(message)?;
         line.push('\n');
-        stdin
-            .write_all(line.as_bytes())
-            .and_then(|()| stdin.flush())
-            .with_context(|| format!("plugin {} has ended", self.name))
+        stdin.try_send(line).map_err(|e| match e {
+            TrySendError::Full(_) => anyhow!("plugin {} does not read its messages", self.name),
+            TrySendError::Disconnected(_) => anyhow!("plugin {} has ended", self.name),
+        })
     }
 
     /// Asks the plugin `method`; the answer comes as [`Incoming::Response`] with the id returned.
@@ -235,21 +310,7 @@ impl Plugin {
         log_line(&self.log, "--- stopping");
         let child = Arc::clone(&self.child);
         std::thread::spawn(move || {
-            let until = Instant::now() + grace;
-            while Instant::now() < until {
-                let done = child
-                    .try_lock()
-                    .map(|mut c| matches!(c.try_wait(), Ok(Some(_))))
-                    // The reader is waiting on it: it is ending.
-                    .unwrap_or(false);
-                if done {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            if let Ok(mut child) = child.try_lock() {
-                let _ = child.kill();
-            }
+            wait_or_kill(&child, grace);
         });
     }
 }
@@ -486,6 +547,50 @@ pub(crate) mod tests {
             assert!(Instant::now() < until, "still running");
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn a_line_without_end_is_cut_and_the_next_is_whole() {
+        let mut text = vec![b'x'; MAX_LINE + 10];
+        text.extend_from_slice(b"\n\xff ok\r\nlast");
+        let mut reader = BufReader::new(text.as_slice());
+        assert_eq!(read_line(&mut reader).unwrap().len(), MAX_LINE);
+        assert_eq!(read_line(&mut reader).unwrap(), "\u{fffd} ok");
+        assert_eq!(read_line(&mut reader).unwrap(), "last");
+        assert_eq!(read_line(&mut reader), None);
+    }
+
+    /// A plugin run by `sh`.
+    #[cfg(unix)]
+    fn sh(script: &str, dir: &Path) -> Plugin {
+        let mut m = fake_manifest();
+        m.command = vec!["sh".into(), "-c".into(), script.into()];
+        Plugin::start(&m, dir, &dir.join("log")).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_ends_a_plugin_that_closed_its_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugin = sh("echo $$ > pid; exec >&- 2>&-; exec sleep 60", dir.path());
+        std::thread::sleep(Duration::from_millis(300));
+        let pid = std::fs::read_to_string(dir.path().join("pid")).unwrap();
+        plugin.stop(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_secs(2));
+        let alive = Path::new("/proc").join(pid.trim()).join("stat");
+        let state = std::fs::read_to_string(alive).unwrap_or_default();
+        assert!(state.is_empty() || state.contains(") Z "), "{state}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_plugin_that_does_not_read_holds_nothing_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut plugin = sh("exec sleep 8", dir.path());
+        let started = Instant::now();
+        let _ = plugin.call("echo", json!("x".repeat(1 << 20)));
+        assert!(started.elapsed() < Duration::from_secs(2), "it blocked");
+        plugin.stop(Duration::ZERO);
     }
 
     #[test]

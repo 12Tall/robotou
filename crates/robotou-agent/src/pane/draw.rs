@@ -445,8 +445,41 @@ struct Card {
     buttons: Vec<(usize, usize, usize, CardAction)>,
 }
 
-/// Draws the approval card of call `call_id`: the diff or command in `preview`, cut to
-/// [`CARD_LINES`] lines, then the buttons. Keys work on the same card.
+/// `text` as it is to be approved, in rows of `width` cells: nothing is cut off at the side.
+/// Characters that take no room or turn the text's direction are shown as `U+FFFD`, since they
+/// could make it read as something else.
+fn card_rows(text: &str, width: usize) -> Vec<String> {
+    let mut rows = Vec::new();
+    let mut row = String::new();
+    let mut used = 0;
+    let shown = text.chars().flat_map(|c| match c {
+        '\t' => [Some(' '); 4],
+        '\u{200b}'
+        | '\u{200e}'
+        | '\u{200f}'
+        | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{2069}'
+        | '\u{feff}' => [Some('\u{fffd}'), None, None, None],
+        c if c.is_control() => [Some('\u{fffd}'), None, None, None],
+        c => [Some(c), None, None, None],
+    });
+    for c in shown.flatten() {
+        let w = c.width().unwrap_or(0);
+        if used + w > width && !row.is_empty() {
+            row.push_str(&" ".repeat(width.saturating_sub(used)));
+            rows.push(std::mem::take(&mut row));
+            used = 0;
+        }
+        row.push(c);
+        used += w;
+    }
+    row.push_str(&" ".repeat(width.saturating_sub(used)));
+    rows.push(row);
+    rows
+}
+
+/// Draws the approval card of call `call_id`: the diff or command in `preview`, wrapped, and cut to
+/// [`CARD_LINES`] rows, then the buttons. Keys work on the same card.
 fn approval_card(label: &str, preview: &[String], width: usize, call_id: &str) -> Card {
     let box_w = width.clamp(20, CARD_WIDTH);
     let inner = box_w - 4;
@@ -467,20 +500,28 @@ fn approval_card(label: &str, preview: &[String], width: usize, call_id: &str) -
     if preview.is_empty() {
         lines.push(body("…", dim()));
     }
-    for line in preview.iter().take(CARD_LINES) {
+    let mut left = CARD_LINES;
+    let mut more = 0;
+    for line in preview {
         let style = match line.chars().next() {
             Some('+') => Style::default().fg(Color::Green),
             Some('-') => Style::default().fg(Color::Red),
             Some('@') => Style::default().fg(Color::Cyan).add_modifier(Modifier::DIM),
             _ => Style::default(),
         };
-        lines.push(body(line, style));
+        let rows = card_rows(line, inner);
+        more += rows.len().saturating_sub(left);
+        for row in rows.into_iter().take(left) {
+            left -= 1;
+            lines.push(Line::from(vec![
+                Span::styled("│ ", border),
+                Span::styled(row, style),
+                Span::styled(" │", border),
+            ]));
+        }
     }
-    if preview.len() > CARD_LINES {
-        lines.push(body(
-            &format!("(+{} more lines)", preview.len() - CARD_LINES),
-            dim(),
-        ));
+    if more > 0 {
+        lines.push(body(&format!("(+{more} more lines)"), dim()));
     }
     let row = lines.len();
     let mut spans = vec![Span::styled("│ ", border)];
@@ -647,6 +688,26 @@ mod tests {
         assert_eq!(row_of(&rows, 4), 1, "the start of a continuation row");
         assert_eq!(row_of(&rows, 6), 1, "the end of the wrapped line");
         assert_eq!(row_of(&rows, 8), 2, "on the second logical line");
+    }
+
+    #[test]
+    fn a_card_shows_long_lines_whole_and_hidden_characters() {
+        let command = format!("echo hi{}; rm -rf x\u{202e}y 日本", " ".repeat(120));
+        let card = approval_card("run", std::slice::from_ref(&command), 60, "c1");
+        let text: Vec<String> = card
+            .lines
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        let all = text.join("\n");
+        assert!(all.contains("; rm -rf x\u{fffd}y 日本"), "{all}");
+        let width = |line: &Line| line.spans.iter().map(Span::width).sum::<usize>();
+        for line in &card.lines {
+            assert_eq!(width(line), width(&card.lines[0]), "{all}");
+        }
+        let long = approval_card("run", &["x".repeat(56 * (CARD_LINES + 3))], 60, "c1");
+        let note = &long.lines[CARD_LINES + 1];
+        assert!(note.spans[1].content.contains("(+3 more lines)"));
     }
 
     #[test]

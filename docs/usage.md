@@ -1234,7 +1234,7 @@ same requests work in a remote workspace, where they go to the host:
 | `editor/open {path, line?}` | `{}` | — |
 | `files/write {path, text}` | `{}` | `write-files` |
 | `editor/edit {path, old, new}` | `{}`: `old` must occur once | `write-files` |
-| `process/run {command, timeout_secs?}` | `{ok, text}`: runs out of sight in the workspace's folder | `run`, or `run:<program>` for that program alone, with no `;`, `&`, `\|`, `$`, `<`, `>` and the like |
+| `process/run {command, timeout_secs?}` | `{ok, text}`: runs out of sight in the workspace's folder | `run`, or `run:<program>` for that program alone, with no `;`, `&`, `\|`, `$`, `<`, `>` and the like (a program such as `git` can itself start others, so this is no sandbox) |
 
 A plugin that lists `events = ["saved", "changed", "workspace"]` in `plugin.toml` is told of
 them, and started on the first one: `event/saved {path}` (a file saved in the editor),
