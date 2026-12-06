@@ -362,6 +362,48 @@ impl FileSystemBackend for LocalBackend {
     }
 }
 
+/// Whether `path` (under `root` by its text, which is canonical) stays in `root` where links lead;
+/// with `writing`, also outside `.git`. `shown` names it in the error, which is of the kind
+/// `PermissionDenied` when the path is refused.
+pub fn check_inside(root: &Path, path: &Path, shown: &str, writing: bool) -> io::Result<()> {
+    let refused = |why: String| Err(io::Error::new(io::ErrorKind::PermissionDenied, why));
+    let outside = || refused(format!("{shown} is outside the project"));
+    if !path.starts_with(root) {
+        return outside();
+    }
+    // The part that is there. A link is there even when its target is not: writing to it would
+    // make the target, wherever that is.
+    let mut existing = path;
+    while std::fs::symlink_metadata(existing).is_err() {
+        match existing.parent() {
+            Some(parent) => existing = parent,
+            None => break,
+        }
+    }
+    let real = match std::fs::canonicalize(existing) {
+        Ok(real) if real.starts_with(root) => real,
+        Ok(_) => return outside(),
+        // The root itself may not be there.
+        Err(_) if !existing.starts_with(root) || existing == root => existing.to_path_buf(),
+        Err(e) => return refused(format!("{shown}: {e}")),
+    };
+    if writing {
+        // By the name given and by where links lead; `.GIT` is the same folder on some systems.
+        let in_git = |p: &Path| {
+            p.strip_prefix(root)
+                .unwrap_or(Path::new(""))
+                .components()
+                .any(|c| c.as_os_str().eq_ignore_ascii_case(".git"))
+        };
+        if in_git(path) || in_git(&real) {
+            return refused(format!(
+                "{shown}: the .git directory is not written by the agent"
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

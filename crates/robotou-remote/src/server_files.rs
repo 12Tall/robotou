@@ -260,6 +260,26 @@ impl FileSystemBackend for ServerFiles {
     }
 }
 
+/// For a server that cannot say where links lead: refuses `path` when it or a folder above it is
+/// one, as `is_link` tells.
+fn no_links(path: &RelPath, is_link: impl Fn(&RelPath) -> io::Result<bool>) -> io::Result<()> {
+    let text = path.as_str();
+    let ends = text.match_indices('/').map(|(at, _)| at);
+    for end in ends.chain([text.len()]).filter(|end| *end > 0) {
+        let part = RelPath::parse(&text[..end]).map_err(io::Error::other)?;
+        if is_link(&part)? {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "{text}: {part} is a symbolic link on the host, and the robotou server there \
+                     is too old to say where it leads: remote server install upgrades it"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl RemoteFiles for ServerFiles {
     fn fetch(&self, path: &RelPath, limit: u64) -> io::Result<Fetched> {
         let target = self.path(path);
@@ -290,6 +310,21 @@ impl RemoteFiles for ServerFiles {
             }),
             Ok(Err(why)) => Err(StoreError::Conflict(why)),
             Err(e) => Err(StoreError::Failed(e)),
+        }
+    }
+
+    fn check_inside(&self, path: &RelPath, writing: bool) -> io::Result<()> {
+        match self
+            .link
+            .with(|c| c.fs_inside(&self.root, path.as_str(), writing))
+        {
+            // An older server.
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => no_links(path, |rel| {
+                let at = self.path(rel);
+                let stat = self.link.with(|c| c.fs_stat(&at))?;
+                Ok(stat.is_some_and(|s| s.is_symlink))
+            }),
+            other => other,
         }
     }
 
@@ -379,6 +414,57 @@ mod tests {
         while watch.next(Duration::from_millis(100)).is_ok() {
             assert!(start.elapsed() < Duration::from_secs(10), "still watching");
         }
+    }
+
+    #[test]
+    fn an_older_servers_links_are_refused() {
+        let asked = std::cell::RefCell::new(Vec::new());
+        let check = |path: &str, link: &str| {
+            asked.borrow_mut().clear();
+            no_links(&RelPath::parse(path).unwrap(), |rel| {
+                asked.borrow_mut().push(rel.as_str().to_string());
+                Ok(rel.as_str() == link)
+            })
+        };
+        assert!(check("a/b/c.txt", "").is_ok());
+        assert_eq!(*asked.borrow(), ["a", "a/b", "a/b/c.txt"]);
+        assert!(check("", "").is_ok());
+        for link in ["a", "a/b", "a/b/c.txt"] {
+            let e = check("a/b/c.txt", link).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_that_leave_the_workspace_are_refused_by_the_server() {
+        use std::os::unix::fs::symlink;
+        let run = tempfile::tempdir().unwrap();
+        let place = Place::at(run.path().join("run"));
+        let _server = Server::start(&place);
+        let project = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = project.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        symlink(outside.path(), root.join("out")).unwrap();
+        symlink("src", root.join("in")).unwrap();
+        symlink(".git", root.join("g")).unwrap();
+        let link = HostLink::new(move || Client::connect(&place).map(Link::client));
+        let files = ServerFiles::new(link, &root.to_string_lossy());
+        let check = |path: &str, writing| {
+            files
+                .check_inside(&RelPath::parse(path).unwrap(), writing)
+                .map_err(|e| e.kind())
+        };
+        let denied = Err(io::ErrorKind::PermissionDenied);
+        assert_eq!(check("", false), Ok(()));
+        assert_eq!(check("src/new.rs", true), Ok(()));
+        assert_eq!(check("in/new.rs", true), Ok(()), "a link in the workspace");
+        assert_eq!(check("out/secret", false), denied);
+        assert_eq!(check("out/new", true), denied);
+        assert_eq!(check("g/config", false), Ok(()));
+        assert_eq!(check("g/config", true), denied);
     }
 
     #[test]

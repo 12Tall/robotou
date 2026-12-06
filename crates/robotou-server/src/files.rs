@@ -119,6 +119,14 @@ pub fn rename(from: &str, to: &str) -> io::Result<()> {
     fs::rename(from, to)
 }
 
+/// Whether `path` under `root` stays there where links lead, for the agent and plugins; with
+/// `writing`, also outside `.git`. A `denied` error when not.
+pub fn inside(root: &str, path: &str, writing: bool) -> io::Result<()> {
+    let root = fs::canonicalize(root)?;
+    let target = rel(path)?.to_local(&root);
+    robotou_core::workspace_fs::check_inside(&root, &target, path, writing)
+}
+
 /// The agent's search in `dir` under `root`.
 pub fn search(root: &str, dir: &str, pattern: &str, max: usize) -> Result<String, String> {
     let root = Path::new(root);

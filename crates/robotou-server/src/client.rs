@@ -569,6 +569,17 @@ impl Client {
         self.typed(Op::FsStat { path: path.into() })
     }
 
+    /// Whether `path` stays in `root` where links lead (and outside `.git` with `writing`);
+    /// `PermissionDenied` when not, `Unsupported` from a server that cannot tell.
+    pub fn fs_inside(&self, root: &str, path: &str, writing: bool) -> io::Result<()> {
+        self.request(Op::FsInside {
+            root: root.into(),
+            path: path.into(),
+            writing,
+        })
+        .map(drop)
+    }
+
     /// Makes the folder `path`; `AlreadyExists` when something is there.
     pub fn fs_mkdir(&self, path: &str) -> io::Result<()> {
         self.request(Op::FsMkdir { path: path.into() }).map(drop)

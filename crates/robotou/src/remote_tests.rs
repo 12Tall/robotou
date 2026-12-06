@@ -397,6 +397,23 @@ impl robotou_core::workspace_fs::FileSystemBackend for DirFiles {
 }
 
 impl robotou_remote::RemoteFiles for DirFiles {
+    fn check_inside(
+        &self,
+        path: &robotou_core::workspace_fs::RelPath,
+        writing: bool,
+    ) -> std::io::Result<()> {
+        if self.offline.load(Ordering::SeqCst) {
+            return Err(std::io::ErrorKind::ConnectionAborted.into());
+        }
+        let root = self.root.canonicalize()?;
+        robotou_core::workspace_fs::check_inside(
+            &root,
+            &path.to_local(&root),
+            path.as_str(),
+            writing,
+        )
+    }
+
     fn host_link(&self) -> Option<Arc<robotou_remote::HostLink>> {
         self.link.lock().unwrap().clone()
     }
@@ -950,6 +967,33 @@ fn fake_plugins_reloaded(home: &std::path::Path) -> crate::plugins::Plugins {
         &home.join("data"),
         "[plugins.works]\nwho = \"Ada\"\n",
     )
+}
+
+#[cfg(unix)]
+#[test]
+fn the_agent_does_not_follow_the_hosts_links_out_of_the_workspace() {
+    let host = new_host("links");
+    let outside = scratch("links-outside");
+    std::fs::write(outside.join("secret"), "top secret").unwrap();
+    std::os::unix::fs::symlink(&outside, host.root.join("out")).unwrap();
+    let mut app = remote_workspace_app(&scratch("local-links"), &scratch("cache-links"));
+    for (tool, input) in [
+        ("read_file", serde_json::json!({"path": "out/secret"})),
+        ("open_in_editor", serde_json::json!({"path": "out/secret"})),
+        ("list_dir", serde_json::json!({"path": "out"})),
+        (
+            "write_file",
+            serde_json::json!({"path": "out/new", "content": "x"}),
+        ),
+    ] {
+        let (ok, text) = agent_call(&mut app, tool, input);
+        assert!(
+            !ok && text.contains("outside the project"),
+            "{tool}: {text}"
+        );
+    }
+    assert!(!outside.join("new").exists());
+    assert!(host.fetches.lock().unwrap().is_empty(), "nothing was read");
 }
 
 #[test]

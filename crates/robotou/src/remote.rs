@@ -97,6 +97,8 @@ pub struct RemoteState {
     pub connection: Option<Connection>,
     /// The open remote workspace.
     pub workspace: Option<RemoteWorkspace>,
+    /// Calls of the agent and plugins whose paths the host is checking, oldest first.
+    pub path_checks: std::collections::VecDeque<crate::agent_remote::PathCheck>,
     pending_open: Option<PendingOpen>,
     /// Port forwards of the current connection.
     pub forwards: Vec<robotou_remote::forward::Forward>,
@@ -157,6 +159,7 @@ impl RemoteState {
             }),
             connection: None,
             workspace: None,
+            path_checks: Default::default(),
             pending_open: None,
             forwards: Vec::new(),
             ssh: robotou_remote::OpenSsh::default(),
@@ -1131,6 +1134,13 @@ mod tests {
             }
         }
         impl RemoteFiles for NoFiles {
+            fn check_inside(
+                &self,
+                _: &robotou_core::workspace_fs::RelPath,
+                _: bool,
+            ) -> std::io::Result<()> {
+                Ok(())
+            }
             fn fetch(
                 &self,
                 _: &robotou_core::workspace_fs::RelPath,

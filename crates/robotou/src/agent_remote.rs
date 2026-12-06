@@ -52,6 +52,16 @@ impl HostAccess {
     }
 }
 
+/// A call of the agent or a plugin, waiting for the host to check its path.
+pub struct PathCheck {
+    files: Arc<dyn robotou_remote::RemoteFiles>,
+    answer: std::sync::mpsc::Receiver<std::io::Result<()>>,
+    chat_id: u64,
+    call_id: String,
+    name: String,
+    input: Value,
+}
+
 impl App {
     pub(crate) fn host_access(&self) -> Option<HostAccess> {
         let ws = self.remote.workspace.as_ref()?;
@@ -88,8 +98,98 @@ impl App {
     }
 
     /// Runs an agent tool on the remote workspace. Returns false for tools that are not about
-    /// the project, which run as usual.
+    /// the project, which run as usual. One that names a path waits for the host to say that the
+    /// path stays in the workspace: only the host knows where its links lead.
     pub(crate) fn run_remote_agent_tool(
+        &mut self,
+        chat_id: u64,
+        call_id: String,
+        name: &str,
+        input: &Value,
+    ) -> bool {
+        let names_path = matches!(
+            name,
+            "read_file"
+                | "write_file"
+                | "edit_file"
+                | "open_in_editor"
+                | "list_dir"
+                | "search_text"
+        );
+        let path = str_arg(input, "path").unwrap_or("").trim().to_string();
+        if !names_path || path.is_empty() || path == "." {
+            return self.run_checked_remote_tool(chat_id, call_id, name, input);
+        }
+        let writing = matches!(name, "write_file" | "edit_file");
+        let rel = match self.remote_target(&path, writing) {
+            Ok((rel, _)) => rel,
+            Err(e) => {
+                self.answer_agent(chat_id, call_id, false, e);
+                return true;
+            }
+        };
+        let Some(ws) = self.remote.workspace.as_ref() else {
+            return false;
+        };
+        let files = ws.files();
+        let (tx, answer) = std::sync::mpsc::channel();
+        let asked = Arc::clone(&files);
+        std::thread::spawn(move || {
+            let _ = tx.send(asked.check_inside(&rel, writing));
+        });
+        self.remote.path_checks.push_back(PathCheck {
+            files,
+            answer,
+            chat_id,
+            call_id,
+            name: name.to_string(),
+            input: input.clone(),
+        });
+        true
+    }
+
+    /// Runs the calls whose paths the host has checked, in the order they were made (an edit may
+    /// follow the write of the same file). Called from `tick`.
+    pub(crate) fn poll_path_checks(&mut self) -> bool {
+        use std::sync::mpsc::TryRecvError;
+        let mut changed = false;
+        while let Some(check) = self.remote.path_checks.front() {
+            let answer = match check.answer.try_recv() {
+                Ok(answer) => answer,
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => Err(std::io::Error::other("the check ended")),
+            };
+            let Some(check) = self.remote.path_checks.pop_front() else {
+                break;
+            };
+            changed = true;
+            let same = self
+                .remote
+                .workspace
+                .as_ref()
+                .is_some_and(|ws| Arc::ptr_eq(&ws.files(), &check.files));
+            let refused = match answer {
+                _ if !same => Some("the remote workspace was closed".to_string()),
+                // Offline, only copies made before are worked on.
+                Err(e) if !crate::remote_files::connection_lost(e.kind()) => Some(e.to_string()),
+                _ => None,
+            };
+            match refused {
+                Some(why) => self.answer_agent(check.chat_id, check.call_id, false, why),
+                None => {
+                    self.run_checked_remote_tool(
+                        check.chat_id,
+                        check.call_id,
+                        &check.name,
+                        &check.input,
+                    );
+                }
+            }
+        }
+        changed
+    }
+
+    fn run_checked_remote_tool(
         &mut self,
         chat_id: u64,
         call_id: String,
