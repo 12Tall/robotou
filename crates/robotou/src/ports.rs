@@ -44,8 +44,11 @@ pub struct Listening {
 /// What Enter does on a row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PortAction {
-    /// Forward this rule (`8080`, `8080:3000`, …).
+    /// Forward this rule as typed (`8080`, `8080:3000`, …).
     Forward(String),
+    /// Forward the host's port to the same port here, or the next free one when something here
+    /// holds it: chosen when Enter is pressed, so a port taken since the list was made is not.
+    ForwardPort(u16),
     /// Stop the forward from this local port.
     Stop(u16),
 }
@@ -120,20 +123,16 @@ pub fn rows(state: &PortsState, forwards: &[(ForwardRule, String)]) -> Vec<(Stri
         } else {
             format!("  {}", l.program)
         };
-        // The same port here, or the next free one when something here holds it.
+        // The same port here, or the next free one when something here holds it (chosen again
+        // on Enter).
         let local = free_here(l.port);
-        let spec = if local == l.port {
-            l.port.to_string()
-        } else {
-            format!("{local}:{}", l.port)
-        };
         rows.push((
             format!(
                 "  {:<6}{program}  · {}",
                 l.port,
                 t!("Enter forwards to localhost:{local}", local)
             ),
-            PortAction::Forward(spec),
+            PortAction::ForwardPort(l.port),
         ));
     }
     let mut rows: Vec<_> = rows
@@ -272,6 +271,16 @@ impl App {
                             self.remote_forward(spec);
                             ForwardRule::parse(spec).ok().map(|r| r.local)
                         }
+                        PortAction::ForwardPort(port) => {
+                            let local = free_here(*port);
+                            let spec = if local == *port {
+                                port.to_string()
+                            } else {
+                                format!("{local}:{port}")
+                            };
+                            self.remote_forward(&spec);
+                            Some(local)
+                        }
                         PortAction::Stop(port) => {
                             self.remote_unforward(&port.to_string());
                             None
@@ -387,7 +396,7 @@ mod tests {
             "{rows:?}"
         );
         assert_eq!(rows[0].1, PortAction::Stop(3000));
-        assert_eq!(rows[1].1, PortAction::Forward("5432".into()));
+        assert_eq!(rows[1].1, PortAction::ForwardPort(5432));
 
         let typed = PortsState {
             query: "8080:3000".into(),
@@ -405,6 +414,6 @@ mod tests {
             ..PortsState::default()
         };
         let rows = super::rows(&filtered, &[]);
-        assert_eq!(rows[0].1, PortAction::Forward("5432".into()));
+        assert_eq!(rows[0].1, PortAction::ForwardPort(5432));
     }
 }
