@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
-use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -60,6 +60,12 @@ pub struct SessionsState {
     notices_asked: Option<Instant>,
     /// A job's output on its way to a file, to open.
     output: Option<Receiver<Result<std::path::PathBuf, String>>>,
+    /// Each running job's processor time at the listing before, and when that came.
+    samples: HashMap<String, (Instant, u64)>,
+    /// Jobs of the workspace that ended while the tab was not in front.
+    unseen: usize,
+    /// What the actions on their own threads have to say, for the status line.
+    told: Option<(Sender<String>, Receiver<String>)>,
 }
 
 /// The line run on the host: ends `end` (exact names), then prints the host's clock and its
@@ -140,6 +146,35 @@ impl App {
             "sessions.others" => {
                 self.sessions.others = !self.sessions.others;
                 self.refresh_sessions();
+            }
+            "sessions.interrupt" => {
+                let (place, name) = target()?;
+                self.interrupt_session(place, &name)?;
+            }
+            "sessions.detach" => {
+                let (place, name) = target()?;
+                self.detach_session(place, &name)?;
+            }
+            "sessions.restart" => {
+                let id = args.first().context(t!("which program?"))?;
+                self.restart_attached(id)?;
+            }
+            "sessions.job_rename" => {
+                let job = args.first().context(t!("which job?"))?.clone();
+                let name = args[1..].join(" ");
+                if name.trim().is_empty() {
+                    bail!(t!("usage: sessions rename <job> <name>"));
+                }
+                let (link, _) = self
+                    .host_jobs_link()
+                    .context(t!("jobs are kept only on a host with robotou's server"))?;
+                let tell = self.teller();
+                std::thread::spawn(move || {
+                    if let Err(e) = link.with(|c| c.job_rename(&job, &name)) {
+                        let _ = tell.send(t!("cannot rename job {job}: {e}", job, e));
+                    }
+                });
+                self.list_again_soon();
             }
             "sessions.job_show"
             | "sessions.job_interrupt"
@@ -252,7 +287,7 @@ impl App {
     /// Takes a listing that arrived and shows it; lists again every few seconds while the tab
     /// is open. True when the tab changed.
     pub(crate) fn poll_sessions(&mut self) -> bool {
-        let told = self.poll_job_output() | self.poll_job_notices();
+        let told = self.poll_job_output() | self.poll_job_notices() | self.poll_told();
         let Some(id) = self.find_center_pane(&PaneKind::Sessions) else {
             self.sessions.pending = None;
             return told;
@@ -277,7 +312,11 @@ impl App {
             self.note_job_ends(jobs);
             self.sessions.jobs = jobs.clone();
         }
-        let view = self.sessions_view(listing);
+        if self.sessions_in_front() {
+            self.sessions.unseen = 0;
+        }
+        let mut view = self.sessions_view(listing);
+        self.fill_usage(&mut view);
         self.deliver(id, &PaneEvent::Sessions(Arc::new(view)));
         if std::mem::take(&mut self.sessions.again) {
             self.refresh_sessions();
@@ -360,7 +399,209 @@ impl App {
             None => {}
         }
         view.attached = self.attached_rows();
+        view.unseen = self.sessions.unseen;
         view
+    }
+
+    /// Whether the Sessions tab is what the user looks at.
+    fn sessions_in_front(&self) -> bool {
+        self.find_center_pane(&PaneKind::Sessions)
+            .is_some_and(|id| self.focus == Focus::Center && self.ws.active_tab().focus == id)
+    }
+
+    /// Puts each running job's memory and processor share (from its processor time now and at
+    /// the listing before) into the view's rows.
+    fn fill_usage(&mut self, view: &mut SessionsView) {
+        let now = Instant::now();
+        let mut samples = HashMap::new();
+        let usage: HashMap<&str, robotou_server::process::Usage> = self
+            .sessions
+            .jobs
+            .iter()
+            .filter_map(|job| Some((job.id.as_str(), job.usage?)))
+            .collect();
+        for row in view.jobs.iter_mut().flatten() {
+            let Some(usage) = usage.get(row.id.as_str()) else {
+                continue;
+            };
+            row.memory = Some(usage.memory);
+            if let Some((at, cpu_ms)) = self.sessions.samples.get(&row.id) {
+                let wall = now.duration_since(*at).as_millis() as u64;
+                let used = usage.cpu_ms.saturating_sub(*cpu_ms);
+                if let Some(share) = (used * 100).checked_div(wall) {
+                    row.cpu = Some(u32::try_from(share).unwrap_or(u32::MAX));
+                }
+            }
+            samples.insert(row.id.clone(), (now, usage.cpu_ms));
+        }
+        self.sessions.samples = samples;
+    }
+
+    /// Where an action on a thread of its own says how it went.
+    fn teller(&mut self) -> Sender<String> {
+        self.sessions.told.get_or_insert_with(channel).0.clone()
+    }
+
+    /// Shows what the actions said. True when one did.
+    fn poll_told(&mut self) -> bool {
+        let said: Vec<String> = match &self.sessions.told {
+            Some((_, rx)) => rx.try_iter().collect(),
+            None => return false,
+        };
+        let any = !said.is_empty();
+        for text in said {
+            self.notify(text);
+        }
+        any
+    }
+
+    /// The next listing soon, to show a change made.
+    fn list_again_soon(&mut self) {
+        self.sessions.asked = Some(Instant::now() - EVERY + Duration::from_millis(300));
+    }
+
+    /// `sessions.interrupt`: Ctrl+C typed into a terminal session, here or on the host.
+    fn interrupt_session(&mut self, place: SessionPlace, name: &str) -> anyhow::Result<()> {
+        let name = name.to_string();
+        match place {
+            SessionPlace::Local => {
+                let interrupted = name.clone();
+                std::thread::spawn(move || kept::interrupt(&interrupted));
+                self.notify(t!("interrupted {name}", name));
+            }
+            SessionPlace::Host => {
+                let link = self.host_jobs_link().map(|(link, _)| link);
+                let tmux = self.host_tmux_line(&format!(
+                    "tmux send-keys -t {} C-c",
+                    sh_quote(&format!("={name}"))
+                ));
+                if link.is_none() && tmux.is_none() {
+                    bail!(t!("not connected to the host"));
+                }
+                let transport = Arc::clone(&self.remote.transport);
+                let tell = self.teller();
+                std::thread::spawn(move || {
+                    let by_server = link.map(|link| link.with(|c| c.interrupt(&name)));
+                    let result = match (by_server, tmux) {
+                        (Some(Ok(())), _) => Ok(()),
+                        // A tmux session (or an older server): tmux types it.
+                        (_, Some((destination, line))) => {
+                            let cancel = AtomicBool::new(false);
+                            transport
+                                .run(&destination, &line, Duration::from_secs(10), &cancel)
+                                .map(drop)
+                                .map_err(|e| e.to_string())
+                        }
+                        (Some(Err(e)), None) => Err(e.to_string()),
+                        (None, None) => Err(t!("not connected to the host")),
+                    };
+                    let _ = tell.send(match result {
+                        Ok(()) => t!("interrupted {name}", name),
+                        Err(e) => t!("cannot interrupt {name}: {e}", name, e),
+                    });
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// `sessions.detach`: the session is shown here only (or, not shown here, nowhere); a
+    /// robotou showing it is told and does not show it again on its own. With the host's
+    /// server a session shown here stays shown; elsewhere one shown here is refused, as it
+    /// would go too.
+    fn detach_session(&mut self, place: SessionPlace, name: &str) -> anyhow::Result<()> {
+        let name = name.to_string();
+        let shown_here = match place {
+            SessionPlace::Local => self.local_sessions_shown().contains_key(&name),
+            SessionPlace::Host => self.host_sessions_shown().contains_key(&name),
+        };
+        let refuse = || {
+            anyhow::anyhow!(t!(
+                "{name} is shown here, and would be detached here too: close its sub-tab instead",
+                name = name.clone()
+            ))
+        };
+        match place {
+            SessionPlace::Local => {
+                if shown_here {
+                    return Err(refuse());
+                }
+                let detached = name.clone();
+                std::thread::spawn(move || kept::detach(&detached));
+                self.notify(t!(
+                    "detached the other terminals showing {name}",
+                    name = name.clone()
+                ));
+            }
+            SessionPlace::Host => match self.host_jobs_link() {
+                Some((link, _)) => {
+                    let detached = name.clone();
+                    let tell = self.teller();
+                    std::thread::spawn(move || {
+                        let _ = tell.send(match link.with(|c| c.detach_others(&detached)) {
+                            Ok(0) => t!("no other terminal showed {name}", name = detached),
+                            Ok(n) => {
+                                t!("{name}: other terminals detached ({n})", n, name = detached)
+                            }
+                            Err(e) => t!("cannot detach {name}: {e}", name = detached, e),
+                        });
+                    });
+                }
+                None => {
+                    if shown_here {
+                        return Err(refuse());
+                    }
+                    let (destination, line) = self
+                        .host_tmux_line(&format!(
+                            "tmux detach-client -s {}",
+                            sh_quote(&format!("={name}"))
+                        ))
+                        .context(t!("not connected to the host"))?;
+                    let transport = Arc::clone(&self.remote.transport);
+                    let tell = self.teller();
+                    let detached = name.clone();
+                    std::thread::spawn(move || {
+                        let cancel = AtomicBool::new(false);
+                        let ran =
+                            transport.run(&destination, &line, Duration::from_secs(10), &cancel);
+                        let _ = tell.send(match ran {
+                            Ok(_) => t!(
+                                "detached the other terminals showing {name}",
+                                name = detached
+                            ),
+                            Err(e) => t!("cannot detach {name}: {e}", name = detached, e),
+                        });
+                    });
+                }
+            },
+        }
+        self.list_again_soon();
+        Ok(())
+    }
+
+    /// The host and `line` to run there, when it is connected and has tmux.
+    fn host_tmux_line(&self, line: &str) -> Option<(String, String)> {
+        let ws = self.remote.workspace.as_ref()?;
+        match self.remote.connection.as_ref().map(|c| c.state()) {
+            Some(ConnectionState::Connected(caps)) if caps.tmux.is_some() && !caps.is_windows() => {
+                Some((ws.destination.clone(), format!("{line} 2>/dev/null; true")))
+            }
+            _ => None,
+        }
+    }
+
+    /// `sessions.restart <id>`: starts an attached program again (a language server).
+    fn restart_attached(&mut self, id: &str) -> anyhow::Result<()> {
+        let Some(("lsp", rest)) = id.split_once('\t') else {
+            bail!(t!("only a language server can be restarted from here"));
+        };
+        let (language, root) = rest
+            .split_once('\t')
+            .context(t!("only a language server can be restarted from here"))?;
+        self.lsp.restart(language, std::path::Path::new(root));
+        self.notify(t!("restarting the {language} server", language));
+        self.list_again_soon();
+        Ok(())
     }
 
     /// The host's server link and the workspace's root (its jobs' workspace), when its files go
@@ -383,6 +624,11 @@ impl App {
             .map(|server| AttachedRow {
                 kind: t!("language server"),
                 what: format!("{} · {}", server.language, server.root.display()),
+                restart: Some(format!(
+                    "lsp\t{}\t{}",
+                    server.language,
+                    server.root.display()
+                )),
                 state: match server.state {
                     robotou_lsp::ServerState::Starting => t!("starting"),
                     robotou_lsp::ServerState::Running => t!("running"),
@@ -396,6 +642,7 @@ impl App {
                 kind: t!("debugger"),
                 what: self.debug.adapter.join(" "),
                 state: t!("running"),
+                restart: None,
             });
         }
         let now = Instant::now();
@@ -403,6 +650,7 @@ impl App {
             kind: t!("port forward"),
             what: f.rule.label(),
             state: f.state().label(now),
+            restart: None,
         }));
         rows
     }
@@ -427,12 +675,10 @@ impl App {
         if ended.is_empty() {
             return;
         }
-        let in_front = self
-            .find_center_pane(&PaneKind::Sessions)
-            .is_some_and(|id| self.focus == Focus::Center && self.ws.active_tab().focus == id);
-        if in_front {
+        if self.sessions_in_front() {
             return;
         }
+        self.sessions.unseen += ended.len();
         let failed = ended.iter().filter(|j| j.code != Some(0)).count();
         let text = match (ended.as_slice(), failed) {
             ([job], _) => t!(
@@ -531,14 +777,21 @@ impl App {
                 return Ok(());
             }
             "sessions.job_interrupt" => {
+                let tell = self.teller();
                 std::thread::spawn(move || {
-                    let _ = link.with(|c| c.job_signal(&job, Signal::Interrupt));
+                    if let Err(e) = link.with(|c| c.job_signal(&job, Signal::Interrupt)) {
+                        let _ = tell.send(t!("cannot interrupt job {job}: {e}", job, e));
+                    }
                 });
             }
             "sessions.job_end" => {
                 // Asked to end, then made to after 5 s.
+                let tell = self.teller();
                 std::thread::spawn(move || {
-                    let _ = link.with(|c| c.job_signal(&job, Signal::Terminate));
+                    if let Err(e) = link.with(|c| c.job_signal(&job, Signal::Terminate)) {
+                        let _ = tell.send(t!("cannot end job {job}: {e}", job, e));
+                        return;
+                    }
                     std::thread::sleep(Duration::from_secs(5));
                     let _ = link.with(|c| c.job_signal(&job, Signal::Kill));
                 });
@@ -551,8 +804,9 @@ impl App {
                     .find(|j| j.id == job)
                     .cloned()
                     .context(t!("no job {job}", job))?;
+                let tell = self.teller();
                 std::thread::spawn(move || {
-                    let _ = link.with(|c| {
+                    let started = link.with(|c| {
                         c.job_start(
                             &info.argv,
                             &info.cwd,
@@ -560,6 +814,10 @@ impl App {
                             &info.name,
                             &info.workspace,
                         )
+                    });
+                    let _ = tell.send(match started {
+                        Ok(id) => t!("started {name} again as job {id}", name = info.name, id),
+                        Err(e) => t!("cannot start {name} again: {e}", name = info.name, e),
                     });
                 });
             }
@@ -578,16 +836,19 @@ impl App {
                 } else {
                     vec![job]
                 };
+                let tell = self.teller();
                 std::thread::spawn(move || {
                     for job in finished {
-                        let _ = link.with(|c| c.job_forget(&job));
+                        if let Err(e) = link.with(|c| c.job_forget(&job)) {
+                            let _ = tell.send(t!("cannot forget job {job}: {e}", job, e));
+                        }
                     }
                 });
             }
             _ => {}
         }
         // The change shows in the next listing; ask for one soon.
-        self.sessions.asked = Some(Instant::now() - EVERY + Duration::from_millis(300));
+        self.list_again_soon();
         Ok(())
     }
 
@@ -699,6 +960,8 @@ fn job_row(job: &JobInfo, now: u64, root: Option<&str>) -> JobRow {
         age: now.saturating_sub(job.started),
         duration: end.saturating_sub(job.started),
         output: job.written,
+        cpu: None,
+        memory: None,
         other: root.is_some_and(|root| root != job.workspace),
     }
 }
@@ -777,6 +1040,7 @@ mod tests {
             trimmed: 0,
             keeper: None,
             written: 4096,
+            usage: None,
         }
     }
 

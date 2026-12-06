@@ -2319,6 +2319,9 @@ fn build_registry() -> CommandRegistry {
             "Sessions: the workspace's terminal sessions and kept jobs, here and on the host",
         )
         .slash("sessions"),
+        CommandSpec::new("sessions.job_rename", "Sessions: rename a kept job")
+            .slash("sessions rename")
+            .args("<job> <name>"),
         CommandSpec::new("otp.open", "2FA codes: the OTP tab (Ente-compatible vault)").slash("otp"),
         CommandSpec::new("otp.lock", "2FA codes: lock the vault"),
         CommandSpec::new("mail.open", "Mail: the mail panel (IMAP/SMTP accounts)").slash("mail"),

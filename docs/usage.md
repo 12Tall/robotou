@@ -306,15 +306,22 @@ terminal shows it (green `here`; yellow `elsewhere`, another robotou or terminal
 `detached`), how long it has been idle, the program in front, its name and its folder. It lists
 them again every 3 seconds while open (`r` at once). Enter shows the session in the terminal
 panel; `x` asks `End this session?` with its name and folder, and only `y` ends it (closing its
-sub-tab here too). On the host it also lists sessions left under the names robotou used before
-each folder had its own (`robotou-<profile>`, `robotou-<profile>-2`), marked `old name`, so they
-can be ended.
+sub-tab here too). `i` types Ctrl+C into a session (shown or not). `d` detaches the other
+terminals showing it (another robotou, or a terminal attached by hand): it keeps running. A
+robotou that was showing a host session says `another robotou took this terminal` instead of
+reconnecting (its Sessions tab shows it again); one showing a local kept shell closes that
+sub-tab. On a host with robotou's server, a session shown here
+stays shown; elsewhere one shown here is refused, as it would be detached here too. On the host
+it also lists sessions left under the names robotou used before each folder had its own
+(`robotou-<profile>`, `robotou-<profile>-2`), marked `old name`, so they can be ended.
 
 On a host with robotou's server the tab also lists the workspace's **kept jobs** (the agent's
 commands, and any started with the server's `job_start`), newest first: a mark (green: running;
 red ✗: failed; grey ✓: exited 0), how it stands (`running`, `exited 0`, `failed 2`, or what ended
 it, such as `ended: host restarted`), how long it ran, when it started, how much it wrote, its
-name, command and folder. On a job:
+name, command and folder; while it runs, also its share of a processor since the last listing
+(`150%` is one and a half processors busy) and the memory it and what it started use (on Linux
+and Windows hosts). On a job:
 
 - Enter reads its whole output into an editor tab (a file under robotou's remote cache, with a
   first line saying how the job stands; a note says where output was cut past 16 MiB), to search,
@@ -322,17 +329,23 @@ name, command and folder. On a job:
 - `x` asks `End this job?`; `y` asks it to end (SIGTERM, Ctrl+Break on Windows) and makes it end
   5 seconds later, with whatever it started;
 - `i` interrupts it (SIGINT / Ctrl+C), `a` runs the same command again in the same folder with the
-  same environment, `c` copies its command;
+  same environment, `c` copies its command, `n` renames it (`sessions rename <job> <name>` is
+  put on the command line; the command stays);
 - `f` forgets a finished job (its output goes); `F` forgets every finished job of the workspace.
+
+`s` sorts the jobs: newest first, by name, running first, by CPU, by memory, by output, longest
+first. `/` filters every group: the rows holding what is typed (any case) are shown; Enter keeps
+the filter and gives the keys back, Esc clears it.
 
 `o` lists the jobs of the host's other workspaces too, marked `another workspace`, so nothing is
 left running unseen (`F` still forgets only this workspace's). A job of the workspace seen running
 that ends while the tab is not in front is told on the status line: `job ended: cargo test
-(failed 101)`, or `3 jobs ended (1 failed)`; while the tab is closed robotou looks every 10
+(failed 101)`, or `3 jobs ended (1 failed)`, and the tab's title counts them (`Sessions •2`)
+until it is looked at; while the tab is closed robotou looks every 10
 seconds as long as one it saw is running. Under the jobs, **Attached while connected** lists what
 runs for the workspace only while robotou is connected: language servers, the debugger and port
-forwards, with how each stands; `c` copies one, and each is stopped with its own command
-(`lsp`, `debug`, `ports`).
+forwards, with how each stands; `c` copies one, `R` restarts a language server, and each is
+stopped with its own command (`lsp`, `debug`, `ports`).
 
 A kept shell scrolls back in the pane as any other; after a reattach the scrollback starts at the
 screen it shows again (a shell still in tmux uses tmux's copy mode instead). `[terminal]
@@ -589,7 +602,8 @@ While a remote workspace is open:
   and `remote terminal` later, even after `detach`, reattaches to it; `quit` ends it. Typing `exit`
   in it ends it for good. Without either it is a plain login shell, which ends with the
   connection. `remote close` closes the sub-tab and leaves the session running on the host (end
-  it with `exit`, in the Sessions tab, or with `robotou server kill <name>` there);
+  it with `exit`, in the Sessions tab, or with `robotou server kill <name>` there;
+  `robotou server interrupt <name>` types Ctrl+C into it);
 - `remote server install` puts robotou's terminal server on a host that has neither (robotou
   suggests it once when you connect to one): it says what it will upload and where
   (`~/.robotou/bin/robotou`, no root), and runs only when you give the command again within 30

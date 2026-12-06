@@ -3328,3 +3328,147 @@ fn the_sessions_tab_lists_shows_ends_and_forgets_the_hosts_jobs() {
         "another workspace's job stays"
     );
 }
+
+/// A host with an in-process robotou server behind its files: the server's link and a client
+/// of it.
+#[cfg(unix)]
+fn host_with_server(
+    name: &str,
+) -> (
+    Arc<robotou_remote::HostLink>,
+    robotou_server::Client,
+    PathBuf,
+) {
+    use robotou_remote::server_files::Link;
+    let host = new_host(name);
+    let run = scratch(&format!("{name}-server"));
+    let place = robotou_server::Place::at(run.join("run"));
+    let (ready, started) = std::sync::mpsc::channel();
+    let at = place.clone();
+    std::thread::spawn(move || {
+        robotou_server::daemon::serve(&at, Duration::from_secs(600), move || {
+            let _ = ready.send(());
+        })
+    });
+    started.recv_timeout(Duration::from_secs(10)).unwrap();
+    let dial = place.clone();
+    let link = Arc::new(robotou_remote::HostLink::new(move || {
+        robotou_server::Client::connect(&dial).map(Link::client)
+    }));
+    *host.link.lock().unwrap() = Some(link.clone());
+    let client = robotou_server::Client::connect(&place).unwrap();
+    (link, client, run)
+}
+
+/// The rest of the Sessions tab (M8-5d) against a real server: a busy job's processor and
+/// memory, renaming it, the tab's mark for an end it did not show, and a host terminal
+/// interrupted and taken from another viewer.
+#[cfg(unix)]
+#[test]
+fn the_sessions_tab_shows_use_renames_marks_interrupts_and_detaches() {
+    let (_link, client, run) = host_with_server("sessions-5d");
+    let cwd = run.to_string_lossy().into_owned();
+    let mine = "/home/deb/p";
+    let start = |line: &str, name: &str| {
+        let argv = ["sh", "-c", line].map(String::from);
+        client
+            .job_start(&argv, &cwd, &Default::default(), name, mine)
+            .unwrap()
+    };
+    let spin = start("while :; do :; done", "spinner");
+    let ssh = Arc::new(SessionsSsh {
+        commands: Mutex::new(Vec::new()),
+        sessions: String::new(),
+    });
+    let mut app = remote_workspace_app_with(
+        &scratch("local-sessions-5d"),
+        &scratch("cache-sessions-5d"),
+        ssh,
+    );
+    app.execute("sessions.open", Vec::new()).unwrap();
+    if cfg!(target_os = "linux") {
+        // Two listings: the share needs the time used between them.
+        wait_until(&mut app, "the spinner's use was never shown", |app| {
+            let screen = screen_text_sized(app, 220, 50);
+            screen
+                .lines()
+                .find(|l| l.contains("spinner"))
+                .is_some_and(|l| l.contains("% ") && l.contains("MiB"))
+        });
+    }
+    app.execute(
+        "sessions.job_rename",
+        vec![spin.clone(), "busy".into(), "loop".into()],
+    )
+    .unwrap();
+    wait_until(&mut app, "the new name was never listed", |app| {
+        screen_text_sized(app, 220, 50).contains("busy loop")
+    });
+    assert_eq!(client.jobs(Some(mine)).unwrap()[0].name, "busy loop");
+
+    // It ends while another pane has the keys: the tab is marked until it is looked at.
+    app.focus = crate::app::Focus::Dock(crate::app::DockKind::Terminal);
+    app.execute("sessions.job_end", vec![spin.clone()]).unwrap();
+    wait_until(&mut app, "the tab was never marked", |app| {
+        screen_text_sized(app, 220, 50).contains("Sessions •1")
+    });
+    app.focus = crate::app::Focus::Center;
+    app.execute("sessions.refresh", Vec::new()).unwrap();
+    wait_until(&mut app, "the mark never went", |app| {
+        !screen_text_sized(app, 220, 50).contains("Sessions •")
+    });
+
+    // A host terminal: interrupted (the shell is back long before its `sleep 60` would end),
+    // and taken from another viewer, who is told.
+    let tmp = std::env::temp_dir().to_string_lossy().into_owned();
+    let other =
+        robotou_server::Client::connect(&robotou_server::Place::at(run.join("run"))).unwrap();
+    let shown = other.attach("hs-shell", &tmp, "/bin/sh", 24, 80).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    {
+        let shown = shown.clone();
+        std::thread::spawn(move || {
+            while let Ok(Some(incoming)) = shown.next() {
+                let detached = matches!(incoming, robotou_server::Incoming::Detached);
+                if tx.send(incoming).is_err() || detached {
+                    return;
+                }
+            }
+        });
+    }
+    let mut seen = String::new();
+    let mut read_until = |what: &str| {
+        let since = Instant::now();
+        while !seen.contains(what) {
+            let left = Duration::from_secs(10).saturating_sub(since.elapsed());
+            match rx.recv_timeout(left) {
+                Ok(robotou_server::Incoming::Output(bytes)) => {
+                    seen.push_str(&String::from_utf8_lossy(&bytes));
+                }
+                Ok(robotou_server::Incoming::Detached) => seen.push_str("<detached>"),
+                other => panic!("no {what:?}: {other:?}; saw {seen:?}"),
+            }
+        }
+    };
+    shown.input(b"sleep 60\r").unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    app.execute("sessions.interrupt", vec!["host".into(), "hs-shell".into()])
+        .unwrap();
+    // (Typed before the Ctrl+C arrives, a line would be dropped with the sleep.)
+    read_until("^C");
+    shown.input(b"echo back-$((6*7))\r").unwrap();
+    read_until("back-42");
+    app.execute("sessions.detach", vec!["host".into(), "hs-shell".into()])
+        .unwrap();
+    read_until("<detached>");
+    wait_until(&mut app, "the detach was never told", |app| {
+        status_line(app).contains("hs-shell: other terminals detached (1)")
+    });
+    let listed = client.list().unwrap();
+    assert!(
+        listed
+            .iter()
+            .any(|s| s.name == "hs-shell" && s.clients == 0),
+        "it runs on, shown nowhere: {listed:?}"
+    );
+}

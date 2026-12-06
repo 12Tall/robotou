@@ -53,11 +53,15 @@ fn now_secs() -> u64 {
 enum Out {
     Bytes(Vec<u8>),
     Exited(u32),
+    /// Another client took the session for itself.
+    Detached,
 }
 
 /// A client showing a session.
 struct Subscriber {
     id: u64,
+    /// The connection it shows the session on.
+    conn: usize,
     tx: Sender<Out>,
     /// Bytes queued for it and not yet written to its socket.
     pending: Arc<AtomicUsize>,
@@ -155,7 +159,7 @@ impl Session {
     }
 
     /// Shows the session to a new client: its current screen first, then what comes after.
-    fn subscribe(&self, id: u64) -> (Receiver<Out>, Arc<AtomicUsize>) {
+    fn subscribe(&self, id: u64, conn: usize) -> (Receiver<Out>, Arc<AtomicUsize>) {
         let (tx, rx) = channel();
         let pending = Arc::new(AtomicUsize::new(0));
         let mut screen = lock(&self.screen);
@@ -164,6 +168,7 @@ impl Session {
         let _ = tx.send(Out::Bytes(first));
         screen.subscribers.push(Subscriber {
             id,
+            conn,
             tx,
             pending: Arc::clone(&pending),
         });
@@ -172,6 +177,21 @@ impl Session {
 
     fn unsubscribe(&self, id: u64) {
         lock(&self.screen).subscribers.retain(|s| s.id != id);
+    }
+
+    /// Stops showing the session on every connection but `conn`; how many were showing it.
+    fn detach_others(&self, conn: usize) -> usize {
+        let mut screen = lock(&self.screen);
+        let mut detached = 0;
+        screen.subscribers.retain(|s| {
+            if s.conn == conn {
+                return true;
+            }
+            let _ = s.tx.send(Out::Detached);
+            detached += 1;
+            false
+        });
+        detached
     }
 }
 
@@ -490,6 +510,11 @@ fn watch_exit(server: &Server, session: &Arc<Session>) {
     }
 }
 
+/// What tells a connection apart while it lasts.
+fn conn_id(conn: &Arc<Conn>) -> usize {
+    Arc::as_ptr(conn) as usize
+}
+
 /// A client's connection, written by more than one thread.
 struct Conn {
     /// The server's place, for its jobs.
@@ -695,8 +720,31 @@ fn serve_conn(server: &Arc<Server>, conn: &Arc<Conn>) {
                 }
             }
             Kind::Request => {
-                let Ok(request) = frame.parse::<Request>() else {
-                    break;
+                let request = match frame.parse::<Request>() {
+                    Ok(request) => request,
+                    // A request this server does not know (from a newer robotou): answered,
+                    // so the connection and what else it carries go on.
+                    Err(e) => match frame
+                        .parse::<serde_json::Value>()
+                        .ok()
+                        .and_then(|v| v.get("id").and_then(serde_json::Value::as_u64))
+                    {
+                        Some(id) => {
+                            let message = format!(
+                                "the robotou server on this machine ({}) does not know this \
+                                 request; upgrade it: {e}",
+                                env!("CARGO_PKG_VERSION")
+                            );
+                            if conn
+                                .reply(&Reply::error(id, "unsupported", message))
+                                .is_err()
+                            {
+                                break;
+                            }
+                            continue;
+                        }
+                        None => break,
+                    },
                 };
                 match request.op {
                     Op::Bye => break,
@@ -774,7 +822,7 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
             session.resize(rows, cols);
             let channel = conn.next_channel.fetch_add(1, Ordering::Relaxed);
             let subscriber = server.next_id.fetch_add(1, Ordering::Relaxed);
-            let (rx, pending) = session.subscribe(subscriber);
+            let (rx, pending) = session.subscribe(subscriber, conn_id(conn));
             let window = Arc::new(Window::default());
             let (keys, typed) = channel_of_keys();
             {
@@ -944,6 +992,25 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
             }
             _ => conn.reply(&Reply::error(rid, "missing", "no such program")),
         },
+        Op::Interrupt { name } => match lock(&server.sessions).get(&name).cloned() {
+            Some(session) => {
+                session.write(b"\x03");
+                conn.reply(&Reply::ok(rid, ()))
+            }
+            None => conn.reply(&Reply::error(rid, "missing", format!("no session {name}"))),
+        },
+        Op::Detach { name } => match lock(&server.sessions).get(&name).cloned() {
+            Some(session) => {
+                let detached = session.detach_others(conn_id(conn));
+                conn.reply(&Reply::ok(rid, serde_json::json!({ "detached": detached })))
+            }
+            None => conn.reply(&Reply::error(rid, "missing", format!("no session {name}"))),
+        },
+        Op::JobRename { job: id, name } => {
+            let place = conn.place.clone();
+            in_background(conn, rid, move || crate::jobs::rename(&place, &id, &name));
+            Ok(())
+        }
         Op::Kill { name } => {
             let session = lock(&server.sessions).get(&name).cloned();
             match session {
@@ -1335,6 +1402,17 @@ fn forward(conn: &Conn, channel: u32, rx: &Receiver<Out>, pending: &AtomicUsize,
                     }
                     return;
                 }
+            }
+            Out::Detached => {
+                if let Some(chan) = lock(&conn.channels).remove(&channel) {
+                    chan.end();
+                }
+                let how = Closed {
+                    error: Some(crate::proto::DETACHED.into()),
+                    ..Closed::default()
+                };
+                let _ = conn.send(&Frame::close(channel, &how));
+                return;
             }
             Out::Exited(code) => {
                 lock(&conn.channels).remove(&channel);

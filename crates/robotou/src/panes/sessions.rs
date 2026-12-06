@@ -51,12 +51,69 @@ enum Confirm {
     Job(JobRow),
 }
 
+/// The order of the jobs (`s` goes to the next).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum JobSort {
+    #[default]
+    Newest,
+    Name,
+    Running,
+    Cpu,
+    Memory,
+    Output,
+    Duration,
+}
+
+impl JobSort {
+    fn next(self) -> JobSort {
+        match self {
+            JobSort::Newest => JobSort::Name,
+            JobSort::Name => JobSort::Running,
+            JobSort::Running => JobSort::Cpu,
+            JobSort::Cpu => JobSort::Memory,
+            JobSort::Memory => JobSort::Output,
+            JobSort::Output => JobSort::Duration,
+            JobSort::Duration => JobSort::Newest,
+        }
+    }
+
+    fn word(self) -> String {
+        match self {
+            JobSort::Newest => t!("newest first"),
+            JobSort::Name => t!("by name"),
+            JobSort::Running => t!("running first"),
+            JobSort::Cpu => t!("by CPU"),
+            JobSort::Memory => t!("by memory"),
+            JobSort::Output => t!("by output"),
+            JobSort::Duration => t!("longest first"),
+        }
+    }
+
+    /// Puts `jobs` (listed newest first) in this order; ties keep the newest first.
+    fn apply(self, jobs: &mut [&JobRow]) {
+        match self {
+            JobSort::Newest => {}
+            JobSort::Name => jobs.sort_by_key(|j| j.name.to_lowercase()),
+            JobSort::Running => jobs.sort_by_key(|j| !j.running),
+            JobSort::Cpu => jobs.sort_by_key(|j| std::cmp::Reverse(j.cpu)),
+            JobSort::Memory => jobs.sort_by_key(|j| std::cmp::Reverse(j.memory)),
+            JobSort::Output => jobs.sort_by_key(|j| std::cmp::Reverse(j.output)),
+            JobSort::Duration => jobs.sort_by_key(|j| std::cmp::Reverse(j.duration)),
+        }
+    }
+}
+
 /// The Sessions tab.
 pub struct SessionsPane {
     view: Arc<SessionsView>,
     cursor: ListCursor,
     confirm: Option<Confirm>,
     clipboard: Clipboard,
+    /// Only rows holding this text (any case) are shown.
+    filter: String,
+    /// Keys go to the filter (after `/`, until Enter or Esc).
+    filtering: bool,
+    sort: JobSort,
 }
 
 impl Default for SessionsPane {
@@ -76,24 +133,89 @@ impl SessionsPane {
             cursor: ListCursor::default(),
             confirm: None,
             clipboard,
+            filter: String::new(),
+            filtering: false,
+            sort: JobSort::default(),
         }
+    }
+
+    /// Whether a row with these texts passes the filter.
+    fn passes(&self, texts: &[&str]) -> bool {
+        if self.filter.is_empty() {
+            return true;
+        }
+        let wanted = self.filter.to_lowercase();
+        texts.iter().any(|t| t.to_lowercase().contains(&wanted))
+    }
+
+    /// The sessions at `place` that pass the filter.
+    fn sessions_at(&self, place: SessionPlace) -> Vec<&SessionRow> {
+        self.view
+            .rows
+            .iter()
+            .filter(|r| r.place == place)
+            .filter(|r| self.passes(&[&r.session.name, &r.session.command, &r.session.dir]))
+            .collect()
+    }
+
+    /// The jobs that pass the filter, in the chosen order.
+    fn jobs(&self) -> Vec<&JobRow> {
+        let mut jobs: Vec<&JobRow> = self
+            .view
+            .jobs
+            .iter()
+            .flatten()
+            .filter(|j| self.passes(&[&j.name, &j.command, &j.dir, &j.state]))
+            .collect();
+        self.sort.apply(&mut jobs);
+        jobs
+    }
+
+    /// The attached programs that pass the filter.
+    fn attached(&self) -> Vec<&AttachedRow> {
+        self.view
+            .attached
+            .iter()
+            .filter(|r| self.passes(&[&r.kind, &r.what, &r.state]))
+            .collect()
+    }
+
+    /// A key while the filter is being typed.
+    fn type_filter(&mut self, key: &KeyEvent) {
+        match key.code {
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.filter.push(c);
+            }
+            KeyCode::Backspace => {
+                self.filter.pop();
+            }
+            KeyCode::Enter => self.filtering = false,
+            KeyCode::Esc => {
+                self.filter.clear();
+                self.filtering = false;
+            }
+            _ => return,
+        }
+        self.cursor.selected = 0;
     }
 
     /// The rows in the order drawn: sessions here, on the host, the host's jobs, then what is
     /// attached.
     fn items(&self) -> Vec<Item> {
         let sessions = |place| {
-            self.view
-                .rows
-                .iter()
-                .filter(move |r| r.place == place)
+            self.sessions_at(place)
+                .into_iter()
                 .cloned()
                 .map(Item::Session)
         };
         sessions(SessionPlace::Local)
             .chain(sessions(SessionPlace::Host))
-            .chain(self.view.jobs.iter().flatten().cloned().map(Item::Job))
-            .chain(self.view.attached.iter().cloned().map(Item::Attached))
+            .chain(self.jobs().into_iter().cloned().map(Item::Job))
+            .chain(self.attached().into_iter().cloned().map(Item::Attached))
             .collect()
     }
 
@@ -109,6 +231,13 @@ impl SessionsPane {
         let mut at = Vec::new();
         if let Some(confirm) = &self.confirm {
             confirm_lines(confirm, &mut lines);
+        }
+        if self.filtering || !self.filter.is_empty() {
+            let cursor = if self.filtering { "▏" } else { "" };
+            lines.push(Line::styled(
+                format!("/ {}{cursor}", self.filter),
+                Style::default().fg(Color::Yellow),
+            ));
         }
         let groups = [
             (
@@ -130,8 +259,7 @@ impl SessionsPane {
                 lines.push(Line::raw(""));
             }
             lines.push(Line::styled(heading.clone(), bold));
-            let rows: Vec<&SessionRow> =
-                self.view.rows.iter().filter(|r| r.place == place).collect();
+            let rows = self.sessions_at(place);
             if let Some(note) = note {
                 lines.push(Line::styled(format!("  {note}"), dim));
             } else if rows.is_empty() {
@@ -147,13 +275,17 @@ impl SessionsPane {
                 lines.push(session_line(row, width));
             }
         }
-        if let Some(jobs) = &self.view.jobs {
+        if self.view.jobs.is_some() {
+            let jobs = self.jobs();
             lines.push(Line::raw(""));
-            let heading = if self.view.others {
+            let mut heading = if self.view.others {
                 t!("Jobs on the host · all workspaces")
             } else {
                 t!("Jobs on the host")
             };
+            if self.sort != JobSort::Newest {
+                heading = format!("{heading} · {}", self.sort.word());
+            }
             lines.push(Line::styled(heading, bold));
             if let Some(note) = &self.view.jobs_note {
                 lines.push(Line::styled(format!("  {note}"), dim));
@@ -171,10 +303,11 @@ impl SessionsPane {
                 lines.push(job_line(job, width));
             }
         }
-        if !self.view.attached.is_empty() {
+        let attached = self.attached();
+        if !attached.is_empty() {
             lines.push(Line::raw(""));
             lines.push(Line::styled(tr("Attached while connected"), bold));
-            for row in &self.view.attached {
+            for row in attached {
                 at.push(lines.len());
                 lines.push(attached_line(row));
             }
@@ -334,6 +467,15 @@ fn job_line(job: &JobRow, width: usize) -> Line<'static> {
             dim,
         ),
         Span::styled(format!("{:>9}  ", short_size(job.output)), dim),
+        // What it uses, while it runs.
+        Span::styled(
+            format!(
+                "{:>5} {:>9}  ",
+                job.cpu.map(|c| format!("{c}%")).unwrap_or_default(),
+                job.memory.map(short_size).unwrap_or_default()
+            ),
+            Style::default().fg(Color::Magenta),
+        ),
         Span::raw(format!("{}  ", pad(&job.name, width))),
     ];
     // Before the command and folder, which can be long.
@@ -368,7 +510,11 @@ impl Pane for SessionsPane {
     }
 
     fn title(&self) -> String {
-        t!("Sessions")
+        // A mark for jobs that ended unseen.
+        match self.view.unseen {
+            0 => t!("Sessions"),
+            n => format!("{} •{n}", t!("Sessions")),
+        }
     }
 
     fn save_state(&self) -> serde_json::Value {
@@ -394,6 +540,10 @@ impl Pane for SessionsPane {
     fn handle_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
         if let Some(confirm) = self.confirm.take() {
             self.answer(confirm, &key, ctx);
+            return Handled::Yes;
+        }
+        if self.filtering {
+            self.type_filter(&key);
             return Handled::Yes;
         }
         let count = self.items().len();
@@ -425,9 +575,46 @@ impl Pane for SessionsPane {
                     ctx.notify(t!("{name} has ended: f forgets it", name = job.name))
                 }
                 Some(Item::Attached(_)) => ctx.notify(tr(
-                    "it ends with the connection; its own command stops it (lsp, debug, ports)",
+                    "it ends with the connection; R restarts a language server, and each has its own command (lsp, debug, ports)",
                 )),
                 None => {}
+            },
+            KeyCode::Char('/') => {
+                self.filtering = true;
+                self.cursor.selected = 0;
+            }
+            KeyCode::Esc if !self.filter.is_empty() => {
+                self.filter.clear();
+                self.cursor.selected = 0;
+            }
+            KeyCode::Char('s') => {
+                self.sort = self.sort.next();
+                ctx.notify(t!("jobs: {order}", order = self.sort.word()));
+            }
+            KeyCode::Char(c @ ('i' | 'd')) if matches!(self.selected(), Some(Item::Session(_))) => {
+                if let Some(Item::Session(row)) = self.selected() {
+                    let command = if c == 'i' {
+                        "sessions.interrupt"
+                    } else {
+                        "sessions.detach"
+                    };
+                    ctx.run(command, vec![row.place.word().into(), row.session.name]);
+                }
+            }
+            KeyCode::Char('R') => match self.selected() {
+                Some(Item::Attached(AttachedRow {
+                    restart: Some(id), ..
+                })) => ctx.run("sessions.restart", vec![id]),
+                _ => ctx.notify(tr(
+                    "R restarts a language server: choose one under Attached",
+                )),
+            },
+            KeyCode::Char('n') => match self.selected() {
+                Some(Item::Job(job)) => ctx.run(
+                    "cmdline.prefill",
+                    vec!["sessions rename".into(), job.id, String::new()],
+                ),
+                _ => ctx.notify(tr("that is for a job: choose one under Jobs on the host")),
             },
             KeyCode::Char(c @ ('i' | 'a' | 'c' | 'f')) => return self.on_job(c, ctx),
             KeyCode::Char('F') => ctx.run("sessions.job_forget", vec!["--finished".into()]),
@@ -443,15 +630,31 @@ impl Pane for SessionsPane {
             menu_item("o", "show", OPEN),
             menu_item("x", "end…", "list.end"),
         ];
-        if let Some(Item::Job(job)) = self.selected() {
-            if job.running {
-                menu.push(menu_item("i", "interrupt", "list.key_i"));
-            } else {
-                menu.push(menu_item("f", "forget", "list.key_f"));
+        match self.selected() {
+            Some(Item::Job(job)) => {
+                if job.running {
+                    menu.push(menu_item("i", "interrupt", "list.key_i"));
+                } else {
+                    menu.push(menu_item("f", "forget", "list.key_f"));
+                }
+                menu.push(menu_item("a", "run again", "list.key_a"));
+                menu.push(menu_item("n", "rename…", "list.key_n"));
+                menu.push(menu_item("c", "copy command", "list.key_c"));
             }
-            menu.push(menu_item("a", "run again", "list.key_a"));
-            menu.push(menu_item("c", "copy command", "list.key_c"));
+            Some(Item::Session(_)) => {
+                menu.push(menu_item("i", "interrupt (Ctrl+C)", "list.key_i"));
+                menu.push(menu_item("d", "detach other terminals", "list.key_d"));
+            }
+            Some(Item::Attached(row)) => {
+                if row.restart.is_some() {
+                    menu.push(menu_item("R", "restart", "list.key_R"));
+                }
+                menu.push(menu_item("c", "copy", "list.key_c"));
+            }
+            None => {}
         }
+        menu.push(menu_item("/", "filter…", "list.key_/"));
+        menu.push(menu_item("s", "sort jobs", "list.key_s"));
         menu.push(menu_item(
             "F",
             "forget this workspace's finished jobs",
@@ -529,14 +732,31 @@ impl Pane for SessionsPane {
     }
 
     fn hints(&self) -> Vec<(String, String)> {
+        if self.filtering {
+            return [("Enter", "keep filter"), ("Esc", "clear")]
+                .iter()
+                .map(|(key, label)| (key.to_string(), label.to_string()))
+                .collect();
+        }
         let keys: &[(&str, &str)] = match (&self.confirm, self.selected()) {
             (Some(_), _) => &[("y", "end it"), ("other", "keep")],
+            (None, Some(Item::Session(_))) => &[
+                ("Enter", "show"),
+                ("x", "end…"),
+                ("i", "interrupt"),
+                ("d", "detach others"),
+                ("/", "filter"),
+                ("r", "refresh"),
+            ],
+            (None, Some(Item::Attached(_))) => &[("R", "restart"), ("c", "copy"), ("/", "filter")],
             (None, Some(Item::Job(job))) if job.running => &[
                 ("Enter", "output"),
                 ("x", "end…"),
                 ("i", "interrupt"),
                 ("a", "run again"),
-                ("c", "copy"),
+                ("n", "rename"),
+                ("s", "sort"),
+                ("/", "filter"),
                 ("o", "all workspaces"),
             ],
             (None, Some(Item::Job(_))) => &[
@@ -544,8 +764,9 @@ impl Pane for SessionsPane {
                 ("a", "run again"),
                 ("f", "forget"),
                 ("F", "forget finished"),
-                ("c", "copy"),
-                ("o", "all workspaces"),
+                ("n", "rename"),
+                ("s", "sort"),
+                ("/", "filter"),
             ],
             _ => &[
                 ("Enter", "show"),
@@ -721,6 +942,8 @@ mod tests {
             age: 60,
             duration: 30,
             output: 2048,
+            cpu: running.then_some(12),
+            memory: running.then_some(3 * 1024 * 1024),
             other: false,
         }
     }
@@ -733,6 +956,7 @@ mod tests {
                 kind: "language server".into(),
                 what: "rust · /srv/p".into(),
                 state: "running".into(),
+                restart: Some("lsp\trust\t/srv/p".into()),
             }],
             ..(*pane.view).clone()
         };
@@ -835,6 +1059,112 @@ mod tests {
         assert_eq!(
             runs(&mut ctx),
             [("sessions.job_interrupt".into(), vec!["j1".to_string()])]
+        );
+    }
+
+    fn texts(pane: &SessionsPane) -> Vec<String> {
+        pane.lines()
+            .0
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn a_running_job_shows_what_it_uses_and_the_tab_marks_unseen_ends() {
+        let mut pane = with_jobs();
+        let text = texts(&pane);
+        let (_, at) = pane.lines();
+        assert!(
+            text[at[2]].contains("12%") && text[at[2]].contains("3.0 MiB"),
+            "{text:?}"
+        );
+        assert!(!text[at[3]].contains('%'), "an ended one uses nothing");
+        assert_eq!(pane.title(), "Sessions");
+        let view = SessionsView {
+            unseen: 2,
+            ..(*pane.view).clone()
+        };
+        pane.handle_event(&PaneEvent::Sessions(Arc::new(view)), &mut Ctx::new());
+        assert_eq!(pane.title(), "Sessions •2");
+    }
+
+    #[test]
+    fn typing_after_a_slash_filters_every_group_and_esc_clears_it() {
+        let mut pane = with_jobs();
+        let mut ctx = Ctx::new();
+        pane.handle_key(key(KeyCode::Char('/')), &mut ctx);
+        for c in "J2".chars() {
+            pane.handle_key(key(KeyCode::Char(c)), &mut ctx);
+        }
+        // Keys go to the filter, not to the rows' actions.
+        assert!(runs(&mut ctx).is_empty());
+        assert_eq!(pane.items().len(), 1);
+        assert!(matches!(&pane.items()[0], Item::Job(j) if j.id == "j2"));
+        assert!(texts(&pane).iter().any(|l| l == "/ J2▏"));
+        pane.handle_key(key(KeyCode::Enter), &mut ctx);
+        assert!(texts(&pane).iter().any(|l| l == "/ J2"));
+        // Now keys act on the rows again.
+        pane.handle_key(key(KeyCode::Char('a')), &mut ctx);
+        assert_eq!(
+            runs(&mut ctx),
+            [("sessions.job_again".into(), vec!["j2".to_string()])]
+        );
+        pane.handle_key(key(KeyCode::Esc), &mut ctx);
+        assert_eq!(pane.items().len(), 5);
+    }
+
+    #[test]
+    fn s_sorts_the_jobs_and_says_how() {
+        let mut pane = with_jobs();
+        let mut ctx = Ctx::new();
+        let ids = |pane: &SessionsPane| -> Vec<String> {
+            pane.jobs().iter().map(|j| j.id.clone()).collect()
+        };
+        assert_eq!(ids(&pane), ["j1", "j2"]);
+        let mut view = (*pane.view).clone();
+        view.jobs.as_mut().unwrap()[1].output = 1 << 20;
+        pane.handle_event(&PaneEvent::Sessions(Arc::new(view)), &mut ctx);
+        // Name, running first, CPU, memory, then output.
+        for _ in 0..5 {
+            pane.handle_key(key(KeyCode::Char('s')), &mut ctx);
+        }
+        assert_eq!(pane.sort, JobSort::Output);
+        assert_eq!(ids(&pane), ["j2", "j1"]);
+        assert!(texts(&pane)
+            .iter()
+            .any(|l| l == "Jobs on the host · by output"));
+        pane.handle_key(key(KeyCode::Char('s')), &mut ctx);
+        pane.handle_key(key(KeyCode::Char('s')), &mut ctx);
+        assert_eq!(pane.sort, JobSort::Newest);
+    }
+
+    #[test]
+    fn a_session_is_interrupted_or_detached_a_job_renamed_and_a_server_restarted() {
+        let mut pane = with_jobs();
+        let mut ctx = Ctx::new();
+        pane.cursor.selected = 0;
+        pane.handle_key(key(KeyCode::Char('i')), &mut ctx);
+        pane.handle_key(key(KeyCode::Char('d')), &mut ctx);
+        pane.cursor.selected = 2;
+        pane.handle_key(key(KeyCode::Char('n')), &mut ctx);
+        pane.cursor.selected = 4;
+        pane.handle_key(key(KeyCode::Char('R')), &mut ctx);
+        let session = || vec!["local".to_string(), "robotou-12345678-1".to_string()];
+        assert_eq!(
+            runs(&mut ctx),
+            [
+                ("sessions.interrupt".into(), session()),
+                ("sessions.detach".into(), session()),
+                (
+                    "cmdline.prefill".into(),
+                    vec!["sessions rename".into(), "j1".into(), String::new()]
+                ),
+                (
+                    "sessions.restart".into(),
+                    vec!["lsp\trust\t/srv/p".to_string()]
+                ),
+            ]
         );
     }
 }
