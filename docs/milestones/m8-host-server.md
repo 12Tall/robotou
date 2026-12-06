@@ -471,3 +471,15 @@ terminal, restarting an attached program, a mark on the tab) is M8-5d.
 - **`[files] watch`** (on unless set false; also in the settings form) decides it for the trees
   made after start, local and remote, per workspace root.
 
+### Acceptance on a real host (2026-12-06)
+
+The M8 gate in `tests/pty_ssh.rs` passed twice on the loopback host (the development machine
+over its VPN address, approved by the user): `remote server install` from the UI put the nightly
+(e4f2a48) in `~/.robotou/bin`, and through it the files tree followed a file made on the host, a
+save, a conflicting save, a failed save and `remote push` behaved as before, the git panel showed
+the host's commit, a loop in the remote terminal kept counting while its connection was killed
+and the terminal came back to the same session (one connection, one session, one loop),
+`term run` ran in the root and the Sessions tab ended the terminal; `remote server remove` left
+nothing on the host. The M7 real-host tests in that file (tmux, SFTP, `ssh -tt`) were replaced by
+it.
+

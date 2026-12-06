@@ -76,15 +76,20 @@ impl App {
 
     /// Waits until the screen shows `text`; on timeout fails with the screen as it is.
     pub fn wait_for(&self, text: &str) {
+        self.wait_for_within(text, TIMEOUT);
+    }
+
+    /// [`App::wait_for`] with a timeout of its own, for something slow (a download).
+    pub fn wait_for_within(&self, text: &str, timeout: Duration) {
         let start = Instant::now();
-        while start.elapsed() < TIMEOUT {
+        while start.elapsed() < timeout {
             if self.contents().contains(text) {
                 return;
             }
             thread::sleep(Duration::from_millis(50));
         }
         panic!(
-            "screen did not show {text:?} within {TIMEOUT:?}:\n{}",
+            "screen did not show {text:?} within {timeout:?}:\n{}",
             self.contents()
         );
     }
