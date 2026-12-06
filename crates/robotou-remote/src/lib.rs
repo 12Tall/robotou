@@ -10,6 +10,7 @@ pub mod git;
 pub mod hosts;
 pub mod probe;
 pub mod quote;
+pub mod server_files;
 pub mod sftp;
 pub mod ssh;
 pub mod windows;
@@ -18,5 +19,6 @@ pub use backend::{Base, Fetched, RemoteBackend, RemoteFiles, StoreError, Version
 pub use connection::{Connection, ConnectionState};
 pub use hosts::HostProfile;
 pub use probe::Capabilities;
+pub use server_files::{HostLink, ServerFiles};
 pub use sftp::{Sftp, SftpClient, SftpError};
 pub use ssh::{OpenSsh, RunOutput, SshError, SshOptions, Transport};

@@ -517,3 +517,89 @@ fn keys_a_program_does_not_read_do_not_hold_up_another_session() {
     );
     client.kill("stuffed").unwrap();
 }
+
+#[test]
+fn files_go_both_ways_through_the_server_with_their_checks() {
+    use crate::proto::WriteBase;
+    let server = TestServer::start();
+    let client = server.client();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_string_lossy().into_owned();
+    let at = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+    std::fs::write(dir.path().join(".gitignore"), "build/\n").unwrap();
+    std::fs::create_dir(dir.path().join("build")).unwrap();
+
+    // Bigger than the window, so the upload and the download wait for credit on the way.
+    let big: Vec<u8> = (0..1_500_000u32).map(|i| (i % 251) as u8).collect();
+    let v1 = client
+        .fs_write(&at("big.bin"), WriteBase::New, &big)
+        .unwrap()
+        .unwrap();
+    assert_eq!(v1.size, big.len() as u64);
+    let (back, mtime) = client.fs_read(&at("big.bin"), 2_000_000).unwrap();
+    assert!(back == big && mtime == v1.mtime);
+    assert_eq!(
+        client.fs_read(&at("big.bin"), 1000).unwrap_err().kind(),
+        std::io::ErrorKind::FileTooLarge
+    );
+
+    // A save over another version is a conflict and changes nothing.
+    let conflict = client
+        .fs_write(&at("big.bin"), WriteBase::New, b"other")
+        .unwrap();
+    assert!(conflict.is_err(), "{conflict:?}");
+    let v2 = client
+        .fs_write(&at("big.bin"), WriteBase::Version(v1), b"small")
+        .unwrap()
+        .unwrap();
+    assert!(client
+        .fs_write(&at("big.bin"), WriteBase::Version(v1), b"late")
+        .unwrap()
+        .is_err());
+    assert_eq!(client.fs_read(&at("big.bin"), 100).unwrap().0, b"small");
+    assert_eq!(
+        client.fs_stat(&at("big.bin")).unwrap().unwrap().size,
+        v2.size
+    );
+    assert_eq!(client.fs_stat(&at("nothing")).unwrap(), None);
+    // An empty file is a file too.
+    client
+        .fs_write(&at("empty"), WriteBase::New, b"")
+        .unwrap()
+        .unwrap();
+
+    // Listings by the workspace's rules; folders and renames never replace.
+    let mut names: Vec<_> = client
+        .fs_list(&root, "", false)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    names.sort();
+    assert_eq!(names, [".gitignore", "big.bin", "empty"]);
+    client.fs_mkdir(&at("src")).unwrap();
+    assert_eq!(
+        client.fs_mkdir(&at("src")).unwrap_err().kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+    client.fs_rename(&at("empty"), &at("src/empty")).unwrap();
+    assert_eq!(
+        client
+            .fs_rename(&at("big.bin"), &at("src"))
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+    let mut files = client.fs_walk(&root, 100).unwrap();
+    files.sort();
+    assert_eq!(files, [".gitignore", "big.bin", "src/empty"]);
+    let found = client.fs_search(&root, "", "^small$", 10).unwrap();
+    assert!(found.starts_with("big.bin:1:"), "{found}");
+    // No temporary files were left beside the saved ones.
+    let left = std::fs::read_dir(dir.path())
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains(".robotou-"))
+        .count();
+    assert_eq!(left, 0);
+}

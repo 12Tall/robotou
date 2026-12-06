@@ -22,6 +22,7 @@ pub mod pane;
 pub mod path_complete;
 pub mod session;
 pub mod tabstrip;
+pub mod text_search;
 pub mod theme;
 pub mod tmux;
 pub mod workspace;

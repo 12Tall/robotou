@@ -109,16 +109,15 @@ impl App {
     ) -> bool {
         let windows = self.remote.workspace.as_ref().is_some_and(|ws| ws.windows);
         match name {
-            "search_text" | "git_status" | "git_diff" | "run_command" if windows => self
-                .answer_agent(
-                    chat_id,
-                    call_id,
-                    false,
-                    format!(
-                        "{name} does not work on a Windows host yet: only the file tools \
-                         (read_file, write_file, edit_file, list_dir) do"
-                    ),
+            "git_status" | "git_diff" | "run_command" if windows => self.answer_agent(
+                chat_id,
+                call_id,
+                false,
+                format!(
+                    "{name} does not work on a Windows host yet: only the file tools \
+                         (read_file, write_file, edit_file, list_dir, search_text) do"
                 ),
+            ),
             "read_file" | "write_file" | "edit_file" | "open_in_editor" => {
                 self.remote_file_tool(chat_id, call_id, name, input)
             }
@@ -311,10 +310,30 @@ impl App {
                 Err(e) => return self.answer_agent(chat_id, call_id, false, e),
             }
         };
+        let Some(ws) = self.remote.workspace.as_ref() else {
+            return;
+        };
+        let (files, windows) = (ws.files(), ws.windows);
+        let rel =
+            RelPath::parse(if dir == "." { "" } else { &dir }).unwrap_or_else(|_| RelPath::root());
         let Some(host) = self.host_access() else {
             return;
         };
         self.spawn_job(chat_id, call_id, move || {
+            // Through the host's robotou server: the same search as on this machine.
+            if let Some(found) = files.search(&rel, &pattern, max) {
+                return match found {
+                    Ok(text) => (true, text),
+                    Err(e) => (false, format!("search on the host failed: {e}")),
+                };
+            }
+            if windows {
+                return (
+                    false,
+                    "search_text needs robotou's server on a Windows host (remote server install)"
+                        .into(),
+                );
+            }
             let (pattern, dir) = (sh_quote(&pattern), sh_quote(&dir));
             // git grep honours .gitignore as the local search does; plain grep where there is no
             // repository. Both read extended regular expressions.

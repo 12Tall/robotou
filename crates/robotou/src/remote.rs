@@ -21,18 +21,30 @@ use crate::app::App;
 use crate::modes::{HostChoice, HostPickerState, Mode};
 use crate::remote_files::Copies;
 
-/// Opens the files of `root` on `destination`; replaced in tests.
+/// Opens the files of `root` on `destination`, through the host's robotou server at `server`
+/// when it has one; replaced in tests.
 pub type OpenFiles = fn(
     ssh: &robotou_remote::OpenSsh,
     destination: &str,
     root: &str,
+    server: Option<&str>,
 ) -> Result<Arc<dyn RemoteFiles>, String>;
 
+/// Through the host's server (`robotou server stdio`) when it has one that answers; over SFTP
+/// otherwise (a host without robotou, or with one from before M8).
 pub(crate) fn open_over_ssh(
     ssh: &robotou_remote::OpenSsh,
     destination: &str,
     root: &str,
+    server: Option<&str>,
 ) -> Result<Arc<dyn RemoteFiles>, String> {
+    if let Some(server) = server {
+        if let Ok(files) =
+            robotou_remote::ServerFiles::connect(ssh.clone(), destination, server, root)
+        {
+            return Ok(Arc::new(files));
+        }
+    }
     let backend = robotou_remote::RemoteBackend::over_ssh(ssh.clone(), destination, root)?;
     Ok(Arc::new(backend))
 }
@@ -117,7 +129,7 @@ impl RemoteState {
             transport: Arc::new(robotou_remote::OpenSsh::default()),
             open_files: if cfg!(test) {
                 // A test never reaches a real host or the real data directory by accident.
-                |_, _, _| Err("this test did not set RemoteState::open_files".into())
+                |_, _, _, _| Err("this test did not set RemoteState::open_files".into())
             } else {
                 open_over_ssh
             },
@@ -682,7 +694,14 @@ impl App {
         } else {
             host_folder(typed, &caps.home)
         };
-        if let Err(err) = self.open_workspace(&destination, &pending.key, &root, windows) {
+        let server = caps.server.clone();
+        if let Err(err) = self.open_workspace(
+            &destination,
+            &pending.key,
+            &root,
+            windows,
+            server.as_deref(),
+        ) {
             self.notify(t!("remote workspace not opened: {err}", err));
         }
     }
@@ -693,6 +712,7 @@ impl App {
         key: &str,
         root: &str,
         windows: bool,
+        server: Option<&str>,
     ) -> Result<(), String> {
         let base = self
             .remote
@@ -700,7 +720,7 @@ impl App {
             .ok_or_else(|| t!("no data directory for the remote cache"))?;
         private_dir(&base)
             .map_err(|e| t!("cannot create {base}: {e}", base = base.display(), e))?;
-        let files = (self.remote.open_files)(&self.remote.ssh, destination, root)?;
+        let files = (self.remote.open_files)(&self.remote.ssh, destination, root, server)?;
         // A mistyped folder is said so, not opened as an empty tree.
         files
             .list_dir(&robotou_core::workspace_fs::RelPath::root())

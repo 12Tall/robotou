@@ -1,6 +1,6 @@
 //! A Windows SSH host (M7.6-5): the probe, files over SFTP, the terminal server installed, a
-//! shell kept across a dropped connection, ended, and the server removed, all through OpenSSH
-//! for Windows and `cmd`. Ignored by default; CI's "SSH server (Windows)" job installs OpenSSH
+//! shell kept across a dropped connection, files through the server (M8-3), ended, and the
+//! server removed, all through OpenSSH for Windows and `cmd`. Ignored by default; CI's "SSH server (Windows)" job installs OpenSSH
 //! Server on the runner and runs it against `localhost`:
 //!
 //! ```powershell
@@ -225,6 +225,37 @@ fn a_windows_host_keeps_terminals_and_serves_files() {
     let mut again = Attach::start(&attach);
     again.wait_for("1042");
     again.drop_connection();
+
+    // The project's files through the server (`server stdio` over `ssh`, run by `cmd`): drive
+    // paths, a conflict-checked save and the search, which SFTP could not do here.
+    {
+        use robotou_core::workspace_fs::{FileSystemBackend, RelPath};
+        use robotou_remote::{Base, RemoteFiles, ServerFiles, StoreError};
+        let files = ServerFiles::connect(transport(), HOST, &server, &project).unwrap();
+        let names: Vec<String> = files
+            .list_dir(&RelPath::root())
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert!(names.iter().any(|n| n == "hello.txt"), "{names:?}");
+        let hello = RelPath::parse("hello.txt").unwrap();
+        let fetched = files.fetch(&hello, 1 << 20).unwrap();
+        assert_eq!(fetched.data, b"hi there\n");
+        files
+            .store(&hello, b"hi again\n", Base::Version(fetched.version))
+            .unwrap();
+        assert!(matches!(
+            files.store(&hello, b"late\n", Base::Version(fetched.version)),
+            Err(StoreError::Conflict(_))
+        ));
+        assert_eq!(files.fetch(&hello, 1 << 20).unwrap().data, b"hi again\n");
+        let found = files
+            .search(&RelPath::root(), "again", 10)
+            .expect("the server searches")
+            .unwrap();
+        assert!(found.starts_with("hello.txt:1:"), "{found}");
+    }
 
     // Ended as `quit` ends a remote workspace's terminals.
     let out = run(&format!(

@@ -1,6 +1,6 @@
 # M8 — One server per host
 
-Status: design accepted by the user (2026-12-06), with kept jobs and session management. M8-2 built. Follows [M7.6](m7.6-server.md).
+Status: design accepted by the user (2026-12-06), with kept jobs and session management. M8-2 built; M8-3 files built (watching follows in M8-3b). Follows [M7.6](m7.6-server.md).
 
 ## Why
 
@@ -79,6 +79,15 @@ connection carries many streams:
 | `Credit` (new, 9) | channel id and a 4-byte count: the reader takes that much more |
 | `Close` (new, 10) | channel id, then JSON `{ code?, error? }`: how it ended |
 | `Event` | JSON: file changes from watches (M8-3); a terminal's end is now its channel's `Close` |
+
+As built in M8-3: the file operations are `fs_list`, `fs_walk`, `fs_stat`, `fs_read`,
+`fs_write`, `fs_mkdir`, `fs_rename` and `fs_search` (paths are the host's own, `C:/p` on Windows).
+`fs_read` opens a channel that carries the file, its reply giving `size` and `mtime`; `fs_write`
+opens one the client sends the file on and closes, and the server's `Close` carries the result
+(`result`: the new version, or `{ "conflict": why }`). Listings, walks and searches run on a thread
+each, so a slow one holds up nothing else. A save sent again after its answer was lost finds its
+own bytes there and is not a conflict. robotou opens a host's files through the server when its
+probe found one that answers `server stdio`, and over SFTP otherwise.
 
 As built in M8-2: the server opens every channel and names it in its reply (`{ "channel": N }`),
 and the client registers a channel when it reads that reply, so the data right behind it has
@@ -242,7 +251,8 @@ list and print jobs from a plain SSH login.
 | --- | --- |
 | M8-1 | this design, read by the user |
 | M8-2 | protocol v2: channels, credit, `server stdio`, `info`; v1 daemon replaced as above; local terminals on v2. Tests over an in-process pipe on Linux and Windows CI |
-| M8-3 | files, conflict-checked save, `walk`, `search`, `watch` over the server; the files tree, go to file, editor cache and agent file tools use them |
+| M8-3 | files, conflict-checked save, `walk`, `search` over the server; the files tree, go to file, editor cache and agent file tools use them |
+| M8-3b | `watch`: the files tree follows changes on the host (and, the same way, local trees) |
 | M8-4 | processes: git, tasks, agent shell, language servers and gdb through `spawn`; git and language servers on Windows hosts |
 | M8-5 | terminals and port forwards on the same connection; one connection state per host in the status bar |
 | M8-5b | kept jobs: keepers, output files, reattach from a position; tasks, agent commands and git as jobs; tested by dropping the connection and restarting the server mid-job |

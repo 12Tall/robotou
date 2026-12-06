@@ -491,9 +491,13 @@ connection is lost, is tried again by itself up to 3 times with a countdown (1 s
 it gives up, says so, and `ssh connect <host>` tries again. An unknown or changed host key, or a login that
 needs a password, shows `action needed` and is never retried.
 
-In a remote workspace the files tree and the palette list the project on the host over SFTP, with
-the same rules as locally (`.gitignore` applies, `.git` is hidden), loading folders as you expand
-them. Opening a file copies it into a local cache, `<data>/remote/<profile>/<root>/…`, and the
+In a remote workspace the files tree and the palette list the project on the host, with the same
+rules as locally (`.gitignore` applies, `.git` is hidden), loading folders as you expand them.
+When the host has robotou's server (see `remote server install`), the files go through it, over one
+`ssh <host> -- robotou server stdio` connection: the host applies the rules itself (its global git
+excludes too), checks a save and replaces the file in one place, and the agent's `search_text`
+runs the local search there. A host without it, or with an older robotou, is reached
+over SFTP as before. Opening a file copies it into a local cache, `<data>/remote/<profile>/<root>/…`, and the
 editor works on that copy. Saving writes the copy, then sends it to the host: the new text goes to a
 temporary file next to the original, which is then renamed over it, so the host's file is never
 half written, and it keeps its permissions. The status line says `saved to the host: <file>`.
@@ -515,8 +519,9 @@ half written, and it keeps its permissions. The status line says `saved to the h
 - `remote diff` shows the host's current text against yours in a read-only tab, without
   changing either, to decide a conflict before `remote overwrite` or `remote revert`.
 - Not handled yet: saving through a symbolic link on the host is refused, and a replaced file
-  gets your user as owner. SFTP cannot check and replace in one step, so a change on the host in
-  the few milliseconds between the last check and the rename can still be overwritten.
+  gets your user as owner. The last check and the rename are separate steps (over SFTP even
+  separate requests), so a change on the host in the moment between them can still be
+  overwritten.
 - Copies of remote files are not reopened from a session.
 - **Language servers run on the host:** for a remote workspace robotou starts the configured
   server (e.g. `rust-analyzer`) with `ssh <host> -- cd <root> && exec "$SHELL" -lc <server>`, so
@@ -595,9 +600,9 @@ files workspaces. robotou notices a host without `sh` and asks it again as Windo
 `C:\work\app`, `~\src` or a folder under your profile. The files tree, editing and saving,
 `remote server install` (`%USERPROFILE%\.robotou\bin\robotou.exe`, Windows x86_64) and
 `remote server remove` work as above. The terminal is kept by robotou's server (Windows has no
-tmux), or is a plain `cmd` without it. Git, language servers, the debugger and the agent's
-`search_text`, `git_*` and `run_command` say they do not work on Windows hosts yet; use the
-remote terminal for those. A host whose default shell is PowerShell is not supported yet.
+tmux), or is a plain `cmd` without it. With the server, the files go through it and the agent's
+`search_text` works too. Git, language servers, the debugger and the agent's `git_*` and
+`run_command` say they do not work on Windows hosts yet; use the remote terminal for those. A host whose default shell is PowerShell is not supported yet.
 Installing over a server that is running there fails (Windows does not replace a running
 program): `remote server remove` first.
 

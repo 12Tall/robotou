@@ -1,0 +1,395 @@
+//! A remote workspace's files through the robotou server on its host (M8-3): one
+//! `ssh -T host -- robotou server stdio` connection, kept and shared by every request, instead
+//! of SFTP. Listings use the host's own copy of the workspace rules (global git excludes
+//! included), saves are checked and renamed on the host, and searches run there.
+//!
+//! A host whose robotou does not answer `server stdio` (one from before M8) keeps using
+//! [`crate::RemoteBackend`].
+
+use std::io;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, MutexGuard};
+
+use robotou_core::t;
+use robotou_core::workspace_fs::{DirEntry, FileSystemBackend, RelPath};
+use robotou_server::proto::{FileVersion, WriteBase};
+use robotou_server::Client;
+
+use crate::backend::{Base, Fetched, RemoteFiles, StoreError, Version};
+use crate::ssh::OpenSsh;
+
+/// One connection to a host's server: the client and the `ssh` behind it.
+pub struct Link {
+    pub client: Client,
+    child: Option<Child>,
+}
+
+impl Link {
+    /// A connection that is only the client (tests, or a server on this machine).
+    pub fn client(client: Client) -> Link {
+        Link {
+            client,
+            child: None,
+        }
+    }
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+type Opener = Box<dyn Fn() -> io::Result<Link> + Send + Sync>;
+
+/// The connection to a host's server, made when first needed and made again when it ended.
+pub struct HostLink {
+    open: Opener,
+    link: Mutex<Option<Link>>,
+}
+
+impl HostLink {
+    /// A link whose connections `open` makes.
+    pub fn new(open: impl Fn() -> io::Result<Link> + Send + Sync + 'static) -> HostLink {
+        HostLink {
+            open: Box::new(open),
+            link: Mutex::new(None),
+        }
+    }
+
+    /// A link to the server `server` (its path on the host) on `destination`, through `ssh`.
+    pub fn over_ssh(ssh: OpenSsh, destination: &str, server: &str, windows: bool) -> HostLink {
+        let destination = destination.to_string();
+        let line = if windows {
+            crate::windows::cmd_call(server, &["server", "stdio"])
+        } else {
+            crate::quote::sh_command(&[server, "server", "stdio"])
+        };
+        HostLink::new(move || {
+            crate::ssh::check_destination(&destination)
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            let mut command = Command::new(&ssh.options.program);
+            command
+                .args(ssh.args(&destination, &line))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt as _;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                command.creation_flags(CREATE_NO_WINDOW);
+            }
+            let mut child = command.spawn()?;
+            let stdin = child.stdin.take().expect("piped stdin");
+            let stdout = child.stdout.take().expect("piped stdout");
+            match Client::over(stdout, stdin) {
+                Ok(client) => Ok(Link {
+                    client,
+                    child: Some(child),
+                }),
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    Err(e)
+                }
+            }
+        })
+    }
+
+    fn link(&self) -> MutexGuard<'_, Option<Link>> {
+        self.link.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The client of the connection, made now when there is none or it ended; and whether it
+    /// was made now.
+    pub fn client(&self) -> io::Result<(Client, bool)> {
+        let mut link = self.link();
+        if let Some(current) = link.as_ref() {
+            if !current.client.is_closed() {
+                return Ok((current.client.clone(), false));
+            }
+        }
+        *link = None;
+        let fresh = (self.open)()?;
+        let client = fresh.client.clone();
+        *link = Some(fresh);
+        Ok((client, true))
+    }
+
+    /// Runs `op` on the connection. When an older connection turns out to have ended, `op` is
+    /// tried once more on a new one; a new connection that fails is not tried again. The
+    /// connection is not held while `op` runs, so requests of several threads share it.
+    pub fn with<T>(&self, op: impl Fn(&Client) -> io::Result<T>) -> io::Result<T> {
+        let (client, fresh) = self.client()?;
+        match op(&client) {
+            Err(e) if e.kind() == io::ErrorKind::ConnectionAborted && !fresh => {
+                let (client, _) = self.client()?;
+                op(&client)
+            }
+            other => other,
+        }
+    }
+}
+
+/// The files of one root folder on a host, through its server.
+pub struct ServerFiles {
+    link: HostLink,
+    /// The root as the host names it (`/home/me/p`, or `C:/p` on Windows).
+    root: String,
+}
+
+impl ServerFiles {
+    /// The files of `root` (as SFTP names it: `/C:/p` on Windows) through `link`.
+    pub fn new(link: HostLink, root: &str) -> ServerFiles {
+        ServerFiles {
+            link,
+            root: host_root(root),
+        }
+    }
+
+    /// The files of `root` on `destination` through the server at `server` there, connected
+    /// now, so a host whose robotou cannot serve them is known at once.
+    pub fn connect(
+        ssh: OpenSsh,
+        destination: &str,
+        server: &str,
+        root: &str,
+    ) -> io::Result<ServerFiles> {
+        let windows = is_drive_path(root);
+        let files = ServerFiles::new(HostLink::over_ssh(ssh, destination, server, windows), root);
+        files.link.client()?;
+        Ok(files)
+    }
+
+    /// The host path of a workspace path.
+    fn path(&self, rel: &RelPath) -> String {
+        if rel.is_root() {
+            self.root.clone()
+        } else {
+            format!("{}/{}", self.root.trim_end_matches('/'), rel.as_str())
+        }
+    }
+}
+
+/// `/C:/p` (SFTP's name for a Windows path): a drive letter after the slash.
+fn is_drive_path(root: &str) -> bool {
+    let b = root.as_bytes();
+    b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':'
+}
+
+/// The root as the host's server takes it: `/C:/p` becomes `C:/p`.
+fn host_root(root: &str) -> String {
+    if is_drive_path(root) {
+        root[1..].to_string()
+    } else {
+        root.to_string()
+    }
+}
+
+fn entries(list: Vec<robotou_server::proto::FileEntry>) -> Vec<DirEntry> {
+    list.into_iter()
+        .map(|e| DirEntry {
+            name: e.name,
+            is_dir: e.is_dir,
+        })
+        .collect()
+}
+
+impl FileSystemBackend for ServerFiles {
+    fn list_dir(&self, dir: &RelPath) -> io::Result<Vec<DirEntry>> {
+        self.link
+            .with(|c| c.fs_list(&self.root, dir.as_str(), false))
+            .map(entries)
+    }
+
+    fn list_dir_all(&self, dir: &RelPath) -> io::Result<Vec<DirEntry>> {
+        self.link
+            .with(|c| c.fs_list(&self.root, dir.as_str(), true))
+            .map(entries)
+    }
+
+    fn list_files(&self, cap: usize) -> io::Result<Vec<RelPath>> {
+        let files = self.link.with(|c| c.fs_walk(&self.root, cap))?;
+        Ok(files
+            .iter()
+            .filter_map(|f| RelPath::parse(f).ok())
+            .collect())
+    }
+
+    fn read_file(&self, path: &RelPath, limit: u64) -> io::Result<Vec<u8>> {
+        self.fetch(path, limit).map(|fetched| fetched.data)
+    }
+
+    fn write_file(&self, path: &RelPath, data: &[u8], overwrite: bool) -> io::Result<()> {
+        let base = if overwrite { Base::Any } else { Base::New };
+        match self.store(path, data, base) {
+            Ok(_) => Ok(()),
+            Err(StoreError::Conflict(_)) => Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                t!("{path} already exists on the host", path = path.as_str()),
+            )),
+            Err(StoreError::Failed(err)) => Err(err),
+        }
+    }
+
+    fn create_dir(&self, path: &RelPath) -> io::Result<()> {
+        let target = self.path(path);
+        self.link.with(|c| c.fs_mkdir(&target))
+    }
+
+    fn rename(&self, from: &RelPath, to: &RelPath) -> io::Result<()> {
+        let (source, target) = (self.path(from), self.path(to));
+        self.link.with(|c| c.fs_rename(&source, &target))
+    }
+}
+
+impl RemoteFiles for ServerFiles {
+    fn fetch(&self, path: &RelPath, limit: u64) -> io::Result<Fetched> {
+        let target = self.path(path);
+        let (data, mtime) = self.link.with(|c| c.fs_read(&target, limit))?;
+        Ok(Fetched {
+            version: Version::of(&data, mtime),
+            data,
+        })
+    }
+
+    fn store(&self, path: &RelPath, data: &[u8], base: Base) -> Result<Version, StoreError> {
+        let target = self.path(path);
+        let base = match base {
+            Base::New => WriteBase::New,
+            Base::Any => WriteBase::Any,
+            Base::Version(v) => WriteBase::Version(FileVersion {
+                size: v.size,
+                mtime: v.mtime,
+                hash: v.hash,
+            }),
+        };
+        // Sent again after a lost answer, a write finds its own bytes there: not a conflict.
+        match self.link.with(|c| c.fs_write(&target, base, data)) {
+            Ok(Ok(v)) => Ok(Version {
+                size: v.size,
+                mtime: v.mtime,
+                hash: v.hash,
+            }),
+            Ok(Err(why)) => Err(StoreError::Conflict(why)),
+            Err(e) => Err(StoreError::Failed(e)),
+        }
+    }
+
+    fn search(&self, dir: &RelPath, pattern: &str, max: usize) -> Option<io::Result<String>> {
+        Some(
+            self.link
+                .with(|c| c.fs_search(&self.root, dir.as_str(), pattern, max)),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use robotou_server::Place;
+    use std::time::Duration;
+
+    /// A server on a place of its own; stopped when dropped.
+    struct Server {
+        place: Place,
+    }
+
+    impl Server {
+        fn start(place: &Place) -> Server {
+            let (ready, started) = std::sync::mpsc::channel();
+            let at = place.clone();
+            std::thread::spawn(move || {
+                robotou_server::daemon::serve(&at, Duration::from_secs(600), move || {
+                    let _ = ready.send(());
+                })
+            });
+            started.recv_timeout(Duration::from_secs(10)).unwrap();
+            Server {
+                place: place.clone(),
+            }
+        }
+    }
+
+    impl Drop for Server {
+        fn drop(&mut self) {
+            if let Ok(client) = Client::connect(&self.place) {
+                let _ = client.stop();
+            }
+            let since = std::time::Instant::now();
+            while robotou_server::daemon::holds(&self.place)
+                && since.elapsed() < Duration::from_secs(10)
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
+    #[test]
+    fn a_workspace_through_the_server_lists_fetches_saves_and_searches() {
+        let run = tempfile::tempdir().unwrap();
+        let place = Place::at(run.path().join("run"));
+        let server = Server::start(&place);
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(project.path().join("a.txt"), "hello\n").unwrap();
+        let link = {
+            let place = place.clone();
+            HostLink::new(move || Client::connect(&place).map(Link::client))
+        };
+        let files = ServerFiles::new(link, &project.path().to_string_lossy());
+        let a = RelPath::parse("a.txt").unwrap();
+
+        let names: Vec<_> = files
+            .list_dir(&RelPath::root())
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(names, ["a.txt"]);
+        let fetched = files.fetch(&a, 1000).unwrap();
+        assert_eq!(fetched.data, b"hello\n");
+        assert_eq!(
+            fetched.version,
+            Version::of(b"hello\n", fetched.version.mtime)
+        );
+
+        // The host changes it: a save over the fetched version is a conflict.
+        std::fs::write(project.path().join("a.txt"), "theirs\n").unwrap();
+        assert!(matches!(
+            files.store(&a, b"mine\n", Base::Version(fetched.version)),
+            Err(StoreError::Conflict(_))
+        ));
+        let now = files.fetch(&a, 1000).unwrap();
+        let saved = files
+            .store(&a, b"mine\n", Base::Version(now.version))
+            .unwrap();
+        assert_eq!(saved, Version::of(b"mine\n", saved.mtime));
+        let found = files
+            .search(&RelPath::root(), "^mine$", 5)
+            .unwrap()
+            .unwrap();
+        assert!(found.starts_with("a.txt:1:"), "{found}");
+
+        // The server goes and comes back: the next request makes a new connection.
+        drop(server);
+        let _server = Server::start(&place);
+        assert_eq!(files.fetch(&a, 1000).unwrap().data, b"mine\n");
+        let b = RelPath::parse("b.txt").unwrap();
+        files.write_file(&b, b"new", false).unwrap();
+        assert_eq!(
+            files.write_file(&b, b"again", false).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+    }
+
+    #[test]
+    fn windows_roots_lose_their_sftp_slash() {
+        assert_eq!(host_root("/C:/Users/me/p"), "C:/Users/me/p");
+        assert_eq!(host_root("/home/me/p"), "/home/me/p");
+        assert!(is_drive_path("/d:/x") && !is_drive_path("/dx/y"));
+    }
+}
