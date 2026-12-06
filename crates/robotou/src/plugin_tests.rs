@@ -737,3 +737,37 @@ fn a_plugin_asks_the_user_to_pick_in_the_palette() {
     assert!(matches!(app.mode, crate::modes::Mode::Normal));
     app.plugins.stop_all();
 }
+
+#[test]
+fn mcp_test_tries_a_server_as_config_toml_has_it_now() {
+    let (mut app, home) = app_with("greet", "");
+    let missing = home.path().join("no-such-program");
+    let missing = toml::Value::String(missing.to_string_lossy().into_owned());
+    // Added after robotou started; one that is off is tested too.
+    std::fs::write(
+        home.path().join("config/config.toml"),
+        format!(
+            "[mcp.later]\ncommand = {}\nenabled = false\n[mcp.gone]\ncommand = [{missing}]\n",
+            fake_command()
+        ),
+    )
+    .unwrap();
+    app.execute("plugins.test_mcp", vec!["later".into()])
+        .unwrap();
+    let err = app
+        .execute("plugins.test_mcp", vec!["gone".into()])
+        .unwrap_err();
+    assert!(err.to_string().contains("later is being tested"), "{err}");
+    // Both pages of its tools.
+    wait_status(&mut app, "MCP server later works; tools: 2 (add, fail)");
+    assert!(app.plugins_running().is_empty(), "only tried");
+    assert!(!tool_names().iter().any(|n| n.starts_with("mcp__later__")));
+
+    app.execute("plugins.test_mcp", vec!["gone".into()])
+        .unwrap();
+    wait_status(&mut app, "MCP server gone does not work: cannot start");
+    let err = app
+        .execute("plugins.test_mcp", vec!["other".into()])
+        .unwrap_err();
+    assert!(err.to_string().contains("no MCP server named other"));
+}
