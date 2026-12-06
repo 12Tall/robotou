@@ -381,6 +381,8 @@ struct DirFiles {
     fetches: Mutex<Vec<String>>,
     /// While set, saving fails as if the host were unreachable.
     offline: AtomicBool,
+    /// The host's robotou server, when the test has one.
+    link: Mutex<Option<Arc<robotou_remote::HostLink>>>,
 }
 
 impl robotou_core::workspace_fs::FileSystemBackend for DirFiles {
@@ -397,6 +399,10 @@ impl robotou_core::workspace_fs::FileSystemBackend for DirFiles {
 }
 
 impl robotou_remote::RemoteFiles for DirFiles {
+    fn host_link(&self) -> Option<Arc<robotou_remote::HostLink>> {
+        self.link.lock().unwrap().clone()
+    }
+
     fn fetch(
         &self,
         path: &robotou_core::workspace_fs::RelPath,
@@ -462,6 +468,7 @@ fn new_host(name: &str) -> Arc<DirFiles> {
         root,
         fetches: Mutex::new(Vec::new()),
         offline: AtomicBool::new(false),
+        link: Mutex::new(None),
     });
     HOST.with(|h| *h.borrow_mut() = Some(host.clone()));
     host
@@ -3172,4 +3179,152 @@ fn remove_asks_twice_then_runs_the_hosts_uninstall() {
     app.execute("remote.server_remove", Vec::new()).unwrap();
     wait_for_message(&mut app, "removed the robotou server from deb@dev");
     assert!(fake.destinations.lock().unwrap().len() > before);
+}
+
+/// The Sessions tab lists the workspace's kept jobs through the host's server (others' with
+/// `o`), shows a job's output in an editor tab, runs one again, ends one, forgets the finished
+/// ones, and tells a job's end on the status line while the tab is not in front.
+#[cfg(unix)]
+#[test]
+fn the_sessions_tab_lists_shows_ends_and_forgets_the_hosts_jobs() {
+    use robotou_remote::server_files::Link;
+    use robotou_server::jobs::JobState;
+    let host = new_host("jobs-tab");
+    let run = scratch("jobs-tab-server");
+    let place = robotou_server::Place::at(run.join("run"));
+    let (ready, started) = std::sync::mpsc::channel();
+    let at = place.clone();
+    std::thread::spawn(move || {
+        robotou_server::daemon::serve(&at, Duration::from_secs(600), move || {
+            let _ = ready.send(());
+        })
+    });
+    started.recv_timeout(Duration::from_secs(10)).unwrap();
+    let dial = place.clone();
+    let link = Arc::new(robotou_remote::HostLink::new(move || {
+        robotou_server::Client::connect(&dial).map(Link::client)
+    }));
+    *host.link.lock().unwrap() = Some(link.clone());
+    let (client, _) = link.client().unwrap();
+    let cwd = run.to_string_lossy().into_owned();
+    let start = |line: &str, name: &str, workspace: &str| {
+        let argv = ["sh", "-c", line].map(String::from);
+        client
+            .job_start(&argv, &cwd, &Default::default(), name, workspace)
+            .unwrap()
+    };
+    let mine = "/home/deb/p";
+    let failed = start("echo job-output-$((6*7)); exit 3", "check-build", mine);
+    start("true", "elsewhere-job", "/home/deb/q");
+    let ssh = Arc::new(SessionsSsh {
+        commands: Mutex::new(Vec::new()),
+        sessions: String::new(),
+    });
+    let mut app =
+        remote_workspace_app_with(&scratch("local-jobs-tab"), &scratch("cache-jobs-tab"), ssh);
+    app.execute("sessions.open", Vec::new()).unwrap();
+    wait_until(&mut app, "the job was never listed as failed", |app| {
+        let screen = screen_text_sized(app, 220, 50);
+        screen.contains("failed 3") && screen.contains("check-build")
+    });
+    let screen = screen_text_sized(&mut app, 220, 50);
+    assert!(screen.contains("Jobs on the host"), "{screen}");
+    assert!(!screen.contains("elsewhere-job"), "{screen}");
+    app.execute("sessions.others", Vec::new()).unwrap();
+    wait_until(
+        &mut app,
+        "other workspaces' jobs were never listed",
+        |app| {
+            let screen = screen_text_sized(app, 220, 50);
+            screen.contains("elsewhere-job") && screen.contains("another workspace")
+        },
+    );
+
+    // A job of the workspace that ends while the tab is not in front is told.
+    let slow = start("sleep 4", "slow-one", mine);
+    wait_until(&mut app, "the running job was never listed", |app| {
+        app.sessions.running.contains(&slow)
+    });
+    app.focus = crate::app::Focus::Dock(crate::app::DockKind::Terminal);
+    wait_until(&mut app, "its end was never told", |app| {
+        status_line(app).contains("job ended: slow-one (exited 0)")
+    });
+
+    // Run again: the same command once more, in the workspace.
+    app.execute("sessions.job_again", vec![failed.clone()])
+        .unwrap();
+    let mine_now = || client.jobs(Some(mine)).unwrap();
+    let since = Instant::now();
+    while mine_now().len() < 3 {
+        assert!(
+            since.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            mine_now()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        mine_now()
+            .iter()
+            .filter(|j| j.name == "check-build")
+            .count(),
+        2
+    );
+
+    // Its output opens in an editor tab, with how it stands first.
+    app.execute("sessions.job_show", vec![failed.clone()])
+        .unwrap();
+    wait_until(&mut app, "the output was never shown", |app| {
+        screen_text_sized(app, 220, 50).contains("job-output-42")
+    });
+    let shown = std::fs::read_to_string(
+        app.remote
+            .cache_base
+            .clone()
+            .unwrap()
+            .join(format!("jobs/{failed}.log")),
+    )
+    .unwrap();
+    assert!(shown.starts_with("# check-build · failed 3 · "), "{shown}");
+
+    // Ending one stops it; the finished ones are then forgotten together.
+    let long = start("sleep 60", "long-one", mine);
+    app.execute("sessions.job_end", vec![long.clone()]).unwrap();
+    let ended = || {
+        mine_now()
+            .iter()
+            .all(|j| matches!(j.state, JobState::Ended | JobState::Lost))
+    };
+    let since = Instant::now();
+    while !ended() {
+        assert!(
+            since.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            mine_now()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    app.execute("sessions.refresh", Vec::new()).unwrap();
+    wait_until(&mut app, "the ended job was never listed", |app| {
+        app.sessions
+            .jobs
+            .iter()
+            .any(|j| j.id == long && j.state == JobState::Ended)
+    });
+    app.execute("sessions.job_forget", vec!["--finished".into()])
+        .unwrap();
+    let since = Instant::now();
+    while !mine_now().is_empty() {
+        assert!(
+            since.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            mine_now()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        client.jobs(None).unwrap().len(),
+        1,
+        "another workspace's job stays"
+    );
 }

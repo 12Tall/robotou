@@ -245,7 +245,7 @@ pointer on a change says what kind it is; on a commit, its hash, author, age and
 In the list panes (Problems, Usages, Debug, Sessions, the 2FA tab's list and the mail panel and
 folder tabs) a click selects an item, a double click does what Enter does, and the wheel moves
 the selection. A right click selects the item under the pointer before its menu opens: in
-Problems and Usages `open`, in Sessions `show`, `end…` and `refresh`. In Problems, Usages,
+Problems and Usages `open`, in Sessions `show`, `end…`, the job actions and `refresh`. In Problems, Usages,
 Debug and Sessions, resting the pointer on a row cut at the pane's edge shows all of it.
 
 ### Right-click menu
@@ -309,6 +309,30 @@ panel; `x` asks `End this session?` with its name and folder, and only `y` ends 
 sub-tab here too). On the host it also lists sessions left under the names robotou used before
 each folder had its own (`robotou-<profile>`, `robotou-<profile>-2`), marked `old name`, so they
 can be ended.
+
+On a host with robotou's server the tab also lists the workspace's **kept jobs** (the agent's
+commands, and any started with the server's `job_start`), newest first: a mark (green: running;
+red ✗: failed; grey ✓: exited 0), how it stands (`running`, `exited 0`, `failed 2`, or what ended
+it, such as `ended: host restarted`), how long it ran, when it started, how much it wrote, its
+name, command and folder. On a job:
+
+- Enter reads its whole output into an editor tab (a file under robotou's remote cache, with a
+  first line saying how the job stands; a note says where output was cut past 16 MiB), to search,
+  copy or save;
+- `x` asks `End this job?`; `y` asks it to end (SIGTERM, Ctrl+Break on Windows) and makes it end
+  5 seconds later, with whatever it started;
+- `i` interrupts it (SIGINT / Ctrl+C), `a` runs the same command again in the same folder with the
+  same environment, `c` copies its command;
+- `f` forgets a finished job (its output goes); `F` forgets every finished job of the workspace.
+
+`o` lists the jobs of the host's other workspaces too, marked `another workspace`, so nothing is
+left running unseen (`F` still forgets only this workspace's). A job of the workspace seen running
+that ends while the tab is not in front is told on the status line: `job ended: cargo test
+(failed 101)`, or `3 jobs ended (1 failed)`; while the tab is closed robotou looks every 10
+seconds as long as one it saw is running. Under the jobs, **Attached while connected** lists what
+runs for the workspace only while robotou is connected: language servers, the debugger and port
+forwards, with how each stands; `c` copies one, and each is stopped with its own command
+(`lsp`, `debug`, `ports`).
 
 A kept shell scrolls back in the pane as any other; after a reattach the scrollback starts at the
 screen it shows again (a shell still in tmux uses tmux's copy mode instead). `[terminal]
