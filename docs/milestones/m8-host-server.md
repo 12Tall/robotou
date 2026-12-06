@@ -367,8 +367,9 @@ terminal, restarting an attached program, a mark on the tab) is M8-5d.
   robotou shows memory as it is and the processor share from the processor time used between
   two listings. Rows of terminals show no use: they are the user's shells, and what runs in them
   is better seen there.
-- **Rename.** `job_rename{job, name}` changes the name people see; the keeper keeps it when it
-  writes the job's start and end. A terminal is not renamed: its name is what reattaches it.
+- **Rename.** `job_rename{job, name}` changes the name people see. It is kept in a `name` file
+  of its own, read over `job.json`'s, so a keeper writing the job at the same moment cannot undo
+  it (it did, once, on a CI runner). A terminal is not renamed: its name is what reattaches it.
 - **Interrupt.** `interrupt{name}` types Ctrl+C into a terminal session (and `robotou server
   interrupt <name>`); tmux sessions get `send-keys C-c`.
 - **Detach others.** `detach{name}` stops showing a session on every connection but the

@@ -102,9 +102,16 @@ fn job_dir(place: &Place, id: &str) -> io::Result<PathBuf> {
 }
 
 /// Reads a job's `job.json`.
+/// Reads a job's `job.json`, with the name given by [`rename`] (kept in `name`, a file only
+/// `rename` writes, so a keeper writing the job meanwhile cannot undo it).
 fn read_info(dir: &Path) -> io::Result<JobInfo> {
     let text = fs::read(dir.join("job.json"))?;
-    serde_json::from_slice(&text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    let mut info: JobInfo =
+        serde_json::from_slice(&text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    if let Ok(name) = fs::read_to_string(dir.join("name")) {
+        info.name = name;
+    }
+    Ok(info)
 }
 
 /// Writes a job's `job.json` whole (a new file renamed over the old), so a reader never sees
@@ -282,9 +289,10 @@ pub fn rename(place: &Place, id: &str, name: &str) -> io::Result<()> {
         ));
     }
     let dir = job_dir(place, id)?;
-    let mut info = read_info(&dir)?;
-    info.name = name.to_string();
-    write_info(&dir, &info)
+    read_info(&dir)?;
+    let temp = dir.join("name.new");
+    fs::write(&temp, name)?;
+    fs::rename(&temp, dir.join("name"))
 }
 
 /// Forgets the ended job `id` (its output too).
@@ -395,10 +403,9 @@ pub fn keep(place: &Place, id: &str) {
     };
     info.keeper = Some(std::process::id());
     let ended = |mut info: JobInfo, code: Option<u32>, error: Option<String>| {
-        // `trimmed` may have moved meanwhile, and the job been renamed.
+        // `trimmed` may have moved meanwhile.
         if let Ok(now_info) = read_info(&dir) {
             info.trimmed = now_info.trimmed;
-            info.name = now_info.name;
         }
         info.state = JobState::Ended;
         info.code = code;
@@ -415,9 +422,6 @@ pub fn keep(place: &Place, id: &str) {
         }
     };
     info.state = JobState::Running;
-    if let Ok(now_info) = read_info(&dir) {
-        info.name = now_info.name;
-    }
     if write_info(&dir, &info).is_err() {
         process.signal(Signal::Kill);
         return;
