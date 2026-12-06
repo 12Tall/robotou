@@ -734,6 +734,7 @@ impl App {
         dirty |= self.poll_lsp();
         dirty |= self.poll_debug();
         dirty |= self.poll_sessions();
+        dirty |= self.poll_path_checks();
         dirty |= self.poll_agent_jobs();
         if self
             .status

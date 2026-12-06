@@ -83,6 +83,10 @@ pub trait RemoteFiles: FileSystemBackend {
     /// one step, so the host's file is never left half written. Returns the new version.
     fn store(&self, path: &RelPath, data: &[u8], base: Base) -> Result<Version, StoreError>;
 
+    /// Whether the agent or a plugin may use `path`: it stays in the workspace where the host's
+    /// links lead and, with `writing`, outside `.git`. `PermissionDenied` when not.
+    fn check_inside(&self, path: &RelPath, writing: bool) -> io::Result<()>;
+
     /// The agent's `search_text` in `dir`, run on the host by its robotou server; `None` when
     /// these files have no server behind them (tests' fakes).
     fn search(&self, _dir: &RelPath, _pattern: &str, _max: usize) -> Option<io::Result<String>> {

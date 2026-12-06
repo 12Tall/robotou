@@ -882,6 +882,16 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
             in_background(conn, rid, move || crate::files::stat(&path));
             Ok(())
         }
+        Op::FsInside {
+            root,
+            path,
+            writing,
+        } => {
+            in_background(conn, rid, move || {
+                crate::files::inside(&root, &path, writing)
+            });
+            Ok(())
+        }
         Op::FsMkdir { path } => {
             in_background(conn, rid, move || crate::files::mkdir(&path));
             Ok(())

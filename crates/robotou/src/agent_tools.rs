@@ -81,40 +81,8 @@ pub fn resolve(root: &Path, rel: &str, writing: bool) -> Result<PathBuf, String>
         root.join(rel)
     };
     let path = lexical(&joined);
-    let outside = || format!("{rel} is outside the project");
-    if !path.starts_with(&root) {
-        return Err(outside());
-    }
-    // The part that is there. A link is there even when its target is not: writing to it would
-    // make the target, wherever that is.
-    let mut existing = path.as_path();
-    while fs::symlink_metadata(existing).is_err() {
-        match existing.parent() {
-            Some(parent) => existing = parent,
-            None => break,
-        }
-    }
-    let real = match fs::canonicalize(existing) {
-        Ok(real) if real.starts_with(&root) => real,
-        Ok(_) => return Err(outside()),
-        // The root itself may not be there.
-        Err(_) if !existing.starts_with(&root) || existing == root => existing.to_path_buf(),
-        Err(e) => return Err(format!("{rel}: {e}")),
-    };
-    if writing {
-        // By the name given and by where links lead; `.GIT` is the same folder on some systems.
-        let in_git = |p: &Path| {
-            p.strip_prefix(&root)
-                .unwrap_or(Path::new(""))
-                .components()
-                .any(|c| c.as_os_str().eq_ignore_ascii_case(".git"))
-        };
-        if in_git(&path) || in_git(&real) {
-            return Err(format!(
-                "{rel}: the .git directory is not written by the agent"
-            ));
-        }
-    }
+    robotou_core::workspace_fs::check_inside(&root, &path, rel, writing)
+        .map_err(|e| e.to_string())?;
     Ok(path)
 }
 

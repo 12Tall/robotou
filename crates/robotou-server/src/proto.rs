@@ -289,6 +289,13 @@ pub enum Op {
     FsWatch { root: String },
     /// What `path` is ([`FileStat`]), not following a link; `null` when nothing is there.
     FsStat { path: String },
+    /// Whether `path` (relative to `root`) stays in `root` where links lead and, with `writing`,
+    /// outside `.git`: a `denied` error when not. Asked before the agent or a plugin uses it.
+    FsInside {
+        root: String,
+        path: String,
+        writing: bool,
+    },
     /// The regular file `path` on a new channel, refused past `limit` bytes. The reply is
     /// [`Opened`] with the file's `size` and `mtime`; the data follows, then a `Close`.
     FsRead { path: String, limit: u64 },
