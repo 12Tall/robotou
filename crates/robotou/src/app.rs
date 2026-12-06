@@ -2316,7 +2316,7 @@ fn build_registry() -> CommandRegistry {
         .slash("ports"),
         CommandSpec::new(
             "sessions.open",
-            "Sessions: the workspace's terminal sessions here and on the host",
+            "Sessions: the workspace's terminal sessions and kept jobs, here and on the host",
         )
         .slash("sessions"),
         CommandSpec::new("otp.open", "2FA codes: the OTP tab (Ente-compatible vault)").slash("otp"),

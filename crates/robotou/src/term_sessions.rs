@@ -1,6 +1,9 @@
 //! The Sessions tab's data and actions: the workspace's terminal sessions kept in tmux, here (its
 //! kept shells) and on its host (its terminals there, and any left under robotou's old names),
-//! listed off the UI thread every few seconds while the tab is open.
+//! its kept jobs on the host (M8-5c: shown, interrupted, ended, run again, forgotten) and what
+//! runs for it while connected; listed off the UI thread every few seconds while the tab is
+//! open. A job of the workspace that ends while the tab is not in front is told on the status
+//! line.
 
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
@@ -10,10 +13,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context as _};
 use robotou_core::t;
-use robotou_core::tmux::{parse_list, SessionPlace, SessionRow, SessionsView, TmuxSession};
+use robotou_core::tmux::{
+    parse_list, AttachedRow, JobRow, SessionPlace, SessionRow, SessionsView, TmuxSession,
+};
 use robotou_core::{PaneEvent, PaneKind};
 use robotou_remote::quote::sh_quote;
 use robotou_remote::{Capabilities, ConnectionState};
+use robotou_server::jobs::{JobInfo, JobState};
 use robotou_term::kept;
 
 use crate::app::{App, DockKind, Focus};
@@ -27,7 +33,12 @@ struct Listing {
     local: Result<Vec<TmuxSession>, String>,
     now: u64,
     host: Option<Result<(u64, Vec<TmuxSession>), String>>,
+    /// The host's kept jobs; `None` when it has no robotou server.
+    jobs: Option<Result<Vec<JobInfo>, String>>,
 }
+
+/// How often the workspace's jobs are looked at for ends to tell, when the tab is not open.
+const NOTICE_EVERY: Duration = Duration::from_secs(10);
 
 /// The listing on its way, and when the last one was asked for.
 #[derive(Default)]
@@ -38,6 +49,17 @@ pub struct SessionsState {
     again: bool,
     /// Host sessions to end before the next listing.
     end_on_host: Vec<String>,
+    /// Jobs of other workspaces are listed too.
+    others: bool,
+    /// The jobs of the last listing, for `run again`.
+    pub(crate) jobs: Vec<JobInfo>,
+    /// The workspace's jobs seen running, to tell when they end.
+    pub(crate) running: std::collections::HashSet<String>,
+    /// A look at the jobs for ends, on its way, and when the last was asked for.
+    notices: Option<Receiver<Vec<JobInfo>>>,
+    notices_asked: Option<Instant>,
+    /// A job's output on its way to a file, to open.
+    output: Option<Receiver<Result<std::path::PathBuf, String>>>,
 }
 
 /// The line run on the host: ends `end` (exact names), then prints the host's clock and its
@@ -115,6 +137,18 @@ impl App {
                 let (place, name) = target()?;
                 self.end_session(place, &name);
             }
+            "sessions.others" => {
+                self.sessions.others = !self.sessions.others;
+                self.refresh_sessions();
+            }
+            "sessions.job_show"
+            | "sessions.job_interrupt"
+            | "sessions.job_end"
+            | "sessions.job_again"
+            | "sessions.job_forget" => {
+                let job = args.first().context(t!("which job?"))?.clone();
+                self.job_action(id, &job)?;
+            }
             other => bail!(t!("unknown command: {other}", other)),
         }
         Ok(())
@@ -173,6 +207,8 @@ impl App {
         };
         let end = std::mem::take(&mut self.sessions.end_on_host);
         let transport = Arc::clone(&self.remote.transport);
+        let jobs_of = self.host_jobs_link();
+        let others = self.sessions.others;
         let (tx, rx) = channel();
         std::thread::spawn(move || {
             let local = if !kept::available() {
@@ -199,10 +235,15 @@ impl App {
                     .map_err(|e| e.to_string())?;
                 parse_host(&String::from_utf8_lossy(&out.stdout))
             });
+            let jobs = jobs_of.map(|(link, root)| {
+                let workspace = (!others).then_some(root.as_str());
+                link.with(|c| c.jobs(workspace)).map_err(|e| e.to_string())
+            });
             let _ = tx.send(Listing {
                 local,
                 now: now_here(),
                 host,
+                jobs,
             });
         });
         self.sessions.pending = Some(rx);
@@ -211,26 +252,31 @@ impl App {
     /// Takes a listing that arrived and shows it; lists again every few seconds while the tab
     /// is open. True when the tab changed.
     pub(crate) fn poll_sessions(&mut self) -> bool {
+        let told = self.poll_job_output() | self.poll_job_notices();
         let Some(id) = self.find_center_pane(&PaneKind::Sessions) else {
             self.sessions.pending = None;
-            return false;
+            return told;
         };
         let listing = match self.sessions.pending.as_ref().map(Receiver::try_recv) {
             Some(Ok(listing)) => listing,
-            Some(Err(TryRecvError::Empty)) => return false,
+            Some(Err(TryRecvError::Empty)) => return told,
             Some(Err(TryRecvError::Disconnected)) => {
                 self.sessions.pending = None;
-                return false;
+                return told;
             }
             None => {
                 let due = self.sessions.asked.is_none_or(|at| at.elapsed() >= EVERY);
                 if due {
                     self.refresh_sessions();
                 }
-                return false;
+                return told;
             }
         };
         self.sessions.pending = None;
+        if let Some(Ok(jobs)) = &listing.jobs {
+            self.note_job_ends(jobs);
+            self.sessions.jobs = jobs.clone();
+        }
         let view = self.sessions_view(listing);
         self.deliver(id, &PaneEvent::Sessions(Arc::new(view)));
         if std::mem::take(&mut self.sessions.again) {
@@ -242,6 +288,10 @@ impl App {
     /// What the tab shows of a listing: the workspace's sessions, each with the sub-tab that
     /// shows it here.
     fn sessions_view(&self, listing: Listing) -> SessionsView {
+        let host_now = match &listing.host {
+            Some(Ok((now, _))) => *now,
+            _ => listing.now,
+        };
         let local_shown = self.local_sessions_shown();
         let host_shown = self.host_sessions_shown();
         let mut view = SessionsView {
@@ -293,7 +343,252 @@ impl App {
                 None => view.host_note = Some("listing…".into()),
             }
         }
+        view.others = self.sessions.others;
+        match listing.jobs {
+            Some(Ok(jobs)) => {
+                let root = self.remote.workspace.as_ref().map(|ws| ws.root.clone());
+                view.jobs = Some(
+                    jobs.iter()
+                        .map(|job| job_row(job, host_now, root.as_deref()))
+                        .collect(),
+                );
+            }
+            Some(Err(why)) => {
+                view.jobs = Some(Vec::new());
+                view.jobs_note = Some(why);
+            }
+            None => {}
+        }
+        view.attached = self.attached_rows();
         view
+    }
+
+    /// The host's server link and the workspace's root (its jobs' workspace), when its files go
+    /// through the server.
+    fn host_jobs_link(&self) -> Option<(Arc<robotou_remote::HostLink>, String)> {
+        let ws = self.remote.workspace.as_ref()?;
+        Some((ws.files().host_link()?, ws.root.clone()))
+    }
+
+    /// What runs for this robotou while connected to the workspace's host: language servers,
+    /// the debugger, forwards. Nothing in a local workspace.
+    fn attached_rows(&self) -> Vec<AttachedRow> {
+        if self.remote.workspace.is_none() {
+            return Vec::new();
+        }
+        let mut rows: Vec<AttachedRow> = self
+            .lsp
+            .status()
+            .into_iter()
+            .map(|server| AttachedRow {
+                kind: t!("language server"),
+                what: format!("{} · {}", server.language, server.root.display()),
+                state: match server.state {
+                    robotou_lsp::ServerState::Starting => t!("starting"),
+                    robotou_lsp::ServerState::Running => t!("running"),
+                    robotou_lsp::ServerState::Failed(why) => t!("failed: {why}", why),
+                    robotou_lsp::ServerState::Stopped => t!("stopped"),
+                },
+            })
+            .collect();
+        if self.debug.session.is_some() {
+            rows.push(AttachedRow {
+                kind: t!("debugger"),
+                what: self.debug.adapter.join(" "),
+                state: t!("running"),
+            });
+        }
+        let now = Instant::now();
+        rows.extend(self.remote.forwards.iter().map(|f| AttachedRow {
+            kind: t!("port forward"),
+            what: f.rule.label(),
+            state: f.state().label(now),
+        }));
+        rows
+    }
+
+    /// Tells the workspace's jobs that were seen running and have ended now, unless the tab is
+    /// in front (its rows say so).
+    fn note_job_ends(&mut self, jobs: &[JobInfo]) {
+        let Some(root) = self.remote.workspace.as_ref().map(|ws| ws.root.clone()) else {
+            return;
+        };
+        let mine = jobs.iter().filter(|j| j.workspace == root);
+        let mut ended = Vec::new();
+        let mut running = std::collections::HashSet::new();
+        for job in mine {
+            if matches!(job.state, JobState::Starting | JobState::Running) {
+                running.insert(job.id.clone());
+            } else if self.sessions.running.contains(&job.id) {
+                ended.push(job);
+            }
+        }
+        self.sessions.running = running;
+        if ended.is_empty() {
+            return;
+        }
+        let in_front = self
+            .find_center_pane(&PaneKind::Sessions)
+            .is_some_and(|id| self.focus == Focus::Center && self.ws.active_tab().focus == id);
+        if in_front {
+            return;
+        }
+        let failed = ended.iter().filter(|j| j.code != Some(0)).count();
+        let text = match (ended.as_slice(), failed) {
+            ([job], _) => t!(
+                "job ended: {name} ({state})",
+                name = job.name,
+                state = job_state(job)
+            ),
+            (_, 0) => t!("{n} jobs ended", n = ended.len()),
+            (_, failed) => t!("{n} jobs ended ({failed} failed)", n = ended.len(), failed),
+        };
+        self.notify(text);
+    }
+
+    /// Looks at the workspace's jobs every [`NOTICE_EVERY`] while some run and the tab is not
+    /// open (it lists them itself), to tell their ends. True when a look came back.
+    fn poll_job_notices(&mut self) -> bool {
+        if let Some(rx) = &self.sessions.notices {
+            match rx.try_recv() {
+                Ok(jobs) => {
+                    self.sessions.notices = None;
+                    self.note_job_ends(&jobs);
+                    return true;
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => self.sessions.notices = None,
+            }
+            return false;
+        }
+        if self.sessions.running.is_empty()
+            || self.find_center_pane(&PaneKind::Sessions).is_some()
+            || self
+                .sessions
+                .notices_asked
+                .is_some_and(|at| at.elapsed() < NOTICE_EVERY)
+        {
+            return false;
+        }
+        let Some((link, root)) = self.host_jobs_link() else {
+            return false;
+        };
+        self.sessions.notices_asked = Some(Instant::now());
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            if let Ok(jobs) = link.with(|c| c.jobs(Some(&root))) {
+                let _ = tx.send(jobs);
+            }
+        });
+        self.sessions.notices = Some(rx);
+        false
+    }
+
+    /// Opens a job's output that has arrived in a file. True when it (or why not) arrived.
+    fn poll_job_output(&mut self) -> bool {
+        let Some(rx) = &self.sessions.output else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(Ok(path)) => {
+                self.sessions.output = None;
+                self.open_file(path);
+                true
+            }
+            Ok(Err(why)) => {
+                self.sessions.output = None;
+                self.notify(why);
+                true
+            }
+            Err(TryRecvError::Empty) => false,
+            Err(TryRecvError::Disconnected) => {
+                self.sessions.output = None;
+                false
+            }
+        }
+    }
+
+    /// `sessions.job_*`: on the host, off the UI thread; the list is asked for again after.
+    fn job_action(&mut self, id: &str, job: &str) -> anyhow::Result<()> {
+        use robotou_server::proto::Signal;
+        let (link, _) = self
+            .host_jobs_link()
+            .context(t!("jobs are kept only on a host with robotou's server"))?;
+        let job = job.to_string();
+        match id {
+            "sessions.job_show" => {
+                let dir = self
+                    .remote
+                    .cache_base()
+                    .context(t!("no data directory for the remote cache"))?
+                    .join("jobs");
+                self.notify(t!("reading the output of job {job}…", job = job.clone()));
+                let (tx, rx) = channel();
+                std::thread::spawn(move || {
+                    let _ = tx.send(job_output_file(&link, &job, &dir));
+                });
+                self.sessions.output = Some(rx);
+                return Ok(());
+            }
+            "sessions.job_interrupt" => {
+                std::thread::spawn(move || {
+                    let _ = link.with(|c| c.job_signal(&job, Signal::Interrupt));
+                });
+            }
+            "sessions.job_end" => {
+                // Asked to end, then made to after 5 s.
+                std::thread::spawn(move || {
+                    let _ = link.with(|c| c.job_signal(&job, Signal::Terminate));
+                    std::thread::sleep(Duration::from_secs(5));
+                    let _ = link.with(|c| c.job_signal(&job, Signal::Kill));
+                });
+            }
+            "sessions.job_again" => {
+                let info = self
+                    .sessions
+                    .jobs
+                    .iter()
+                    .find(|j| j.id == job)
+                    .cloned()
+                    .context(t!("no job {job}", job))?;
+                std::thread::spawn(move || {
+                    let _ = link.with(|c| {
+                        c.job_start(
+                            &info.argv,
+                            &info.cwd,
+                            &info.env,
+                            &info.name,
+                            &info.workspace,
+                        )
+                    });
+                });
+            }
+            "sessions.job_forget" => {
+                // Every finished job of this workspace (only: others' are forgotten one at a
+                // time, from their rows).
+                let root = self.remote.workspace.as_ref().map(|ws| ws.root.clone());
+                let finished: Vec<String> = if job == "--finished" {
+                    self.sessions
+                        .jobs
+                        .iter()
+                        .filter(|j| Some(&j.workspace) == root.as_ref())
+                        .filter(|j| matches!(j.state, JobState::Ended | JobState::Lost))
+                        .map(|j| j.id.clone())
+                        .collect()
+                } else {
+                    vec![job]
+                };
+                std::thread::spawn(move || {
+                    for job in finished {
+                        let _ = link.with(|c| c.job_forget(&job));
+                    }
+                });
+            }
+            _ => {}
+        }
+        // The change shows in the next listing; ask for one soon.
+        self.sessions.asked = Some(Instant::now() - EVERY + Duration::from_millis(300));
+        Ok(())
     }
 
     /// Shows the terminal panel and focuses it.
@@ -376,9 +671,136 @@ impl App {
     }
 }
 
+/// How a job stands, for people: `running`, `exited 0`, `failed 2`, or what ended it.
+fn job_state(job: &JobInfo) -> String {
+    match (job.state, job.code, &job.error) {
+        (JobState::Starting | JobState::Running, _, _) => t!("running"),
+        (_, Some(0), _) => t!("exited 0"),
+        (_, Some(code), _) => t!("failed {code}", code),
+        (_, None, Some(why)) => why.clone(),
+        (_, None, None) => t!("ended"),
+    }
+}
+
+/// A job as the tab shows it; `now` is the host's clock.
+fn job_row(job: &JobInfo, now: u64, root: Option<&str>) -> JobRow {
+    let running = matches!(job.state, JobState::Starting | JobState::Running);
+    let end = job.ended.unwrap_or(now);
+    JobRow {
+        id: job.id.clone(),
+        name: job.name.clone(),
+        command: robotou_remote::quote::sh_command(
+            &job.argv.iter().map(String::as_str).collect::<Vec<_>>(),
+        ),
+        dir: job.cwd.clone(),
+        state: job_state(job),
+        running,
+        failed: !running && job.code != Some(0),
+        age: now.saturating_sub(job.started),
+        duration: end.saturating_sub(job.started),
+        output: job.written,
+        other: root.is_some_and(|root| root != job.workspace),
+    }
+}
+
+/// Job `job`'s output, read whole from the host into `<dir>/<id>.log` (in robotou's own remote
+/// cache, private to the user), after a line saying how it stands.
+fn job_output_file(
+    link: &robotou_remote::HostLink,
+    job: &str,
+    dir: &std::path::Path,
+) -> Result<std::path::PathBuf, String> {
+    let (bytes, start, info) = link
+        .with(|c| {
+            let (channel, start) = c.job_attach(job, 0, false)?;
+            let mut out = Vec::new();
+            loop {
+                match channel.recv()? {
+                    Some(robotou_server::ChannelEvent::Data(bytes)) => {
+                        out.extend_from_slice(&bytes)
+                    }
+                    Some(robotou_server::ChannelEvent::Closed(how)) => {
+                        let info: Option<JobInfo> =
+                            how.result.and_then(|v| serde_json::from_value(v).ok());
+                        return Ok((out, start, info));
+                    }
+                    None => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::ConnectionAborted,
+                            "the server went",
+                        ))
+                    }
+                }
+            }
+        })
+        .map_err(|e| t!("cannot read job {job}: {e}", job, e))?;
+    crate::remote::private_dir(dir).map_err(|e| e.to_string())?;
+    let path = dir.join(format!("{job}.log"));
+    let mut text = Vec::new();
+    if let Some(info) = &info {
+        text.extend_from_slice(
+            format!("# {} · {} · {}\n", info.name, job_state(info), info.cwd).as_bytes(),
+        );
+    }
+    if start > 0 {
+        text.extend_from_slice(
+            t!(
+                "… output trimmed: the first {n} bytes are gone …",
+                n = start
+            )
+            .as_bytes(),
+        );
+        text.push(b'\n');
+    }
+    text.extend_from_slice(&bytes);
+    std::fs::write(&path, text).map_err(|e| e.to_string())?;
+    Ok(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn info(state: JobState, code: Option<u32>, error: Option<&str>) -> JobInfo {
+        JobInfo {
+            id: "j1".into(),
+            name: "agent: make".into(),
+            workspace: "/srv/p".into(),
+            argv: vec!["sh".into(), "-c".into(), "make it".into()],
+            cwd: "/srv/p".into(),
+            env: Default::default(),
+            started: 1000,
+            state,
+            code,
+            error: error.map(Into::into),
+            ended: code.map(|_| 1030),
+            trimmed: 0,
+            keeper: None,
+            written: 4096,
+        }
+    }
+
+    #[test]
+    fn a_job_reads_as_how_it_stands() {
+        let running = job_row(&info(JobState::Running, None, None), 1100, Some("/srv/p"));
+        assert!(running.running && !running.failed && !running.other);
+        assert_eq!(
+            (running.state.as_str(), running.duration, running.age),
+            ("running", 100, 100)
+        );
+        assert_eq!(running.command, "sh -c 'make it'");
+        let failed = job_row(&info(JobState::Ended, Some(2), None), 1100, Some("/other"));
+        assert!(failed.failed && failed.other);
+        assert_eq!((failed.state.as_str(), failed.duration), ("failed 2", 30));
+        let ok = job_row(&info(JobState::Ended, Some(0), None), 1100, None);
+        assert!(!ok.failed && ok.state == "exited 0");
+        let lost = job_row(
+            &info(JobState::Lost, None, Some("ended: host restarted")),
+            1100,
+            None,
+        );
+        assert!(lost.failed && lost.state == "ended: host restarted");
+    }
 
     #[test]
     fn a_windows_host_is_asked_through_cmd() {

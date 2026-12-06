@@ -242,7 +242,7 @@ impl RemoteState {
             .map(|(_, pane)| pane.save_state())
     }
 
-    fn cache_base(&self) -> Option<PathBuf> {
+    pub(crate) fn cache_base(&self) -> Option<PathBuf> {
         self.cache_base
             .clone()
             .or_else(|| robotou_core::config::data_dir().map(|d| d.join("remote")))
@@ -601,7 +601,7 @@ fn safe_name(key: &str) -> String {
 /// (`0775` here). A directory already there is tightened too. Everything below is then out of
 /// other users' reach, whatever its own mode. On Windows the per-user data directory is
 /// private already.
-fn private_dir(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn private_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     #[cfg(unix)]
     {

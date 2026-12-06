@@ -258,7 +258,8 @@ list and print jobs from a plain SSH login.
 | M8-5 | terminals on the same connection |
 | M8-5f | port forwards on the same connection. (One connection state per host in the status bar comes with M8-6, when the probe connection goes) |
 | M8-5b | kept jobs: keepers, output files, reattach from a position; the agent's commands as jobs, `job_output`; tested by dropping the connection and restarting the server mid-job. (Remembering jobs in the session and showing them in a pane come with the Sessions tab, M8-5c; `/run` is already kept by the terminal; git stays a plain command, see below) |
-| M8-5c | session management: the Sessions tab with terminals, jobs and attached programs, the actions above, other workspaces, notices; `server jobs` / `server logs` |
+| M8-5c | session management: the Sessions tab with terminals, jobs and attached programs; the job actions (show, interrupt, end, run again, copy, forget), other workspaces, notices. (`server jobs` / `logs` came with M8-5b; CPU and memory, filter and sort, rename and detach others follow in M8-5d) |
+| M8-5d | the rest of the Sessions tab: `jobs.stats` (CPU, memory), filtering and sorting, rename, detach others, interrupting a terminal, restarting an attached program, a mark on the tab |
 | M8-6 | the server required: open offers install or upgrade; SFTP, the `sh`/`cmd` probes, remote tmux and the remote quoting code removed; docs and the sshd-container CI test on the new path |
 
 Each step is its own PR and keeps remote workspaces working: until M8-6 a host without the server
@@ -340,3 +341,20 @@ running.
 Git stays a plain command through `spawn`: its runs are short, one at a time per workspace, and
 a git run cut by the connection is simply run again; a kept git job would need the lock rule
 above for little gain.
+
+### As built in M8-5c
+
+The Sessions tab lists, under the terminal sessions, the workspace's kept jobs (`job_list` with
+its root; `o` lists all of the host's, marked `another workspace`) and what is attached while
+connected (language servers with their state, the debugger, port forwards with theirs). On a job
+Enter reads its whole output into `<data>/remote/jobs/<id>.log` (private to the user) and opens
+it in an editor tab, with a first line saying how it stands; `x` asks and then sends SIGTERM and,
+5 s later, SIGKILL (Ctrl+Break and the job object on Windows); `i` interrupts; `a` starts the
+same argv, folder, environment, name and workspace again; `c` copies the command; `f` forgets
+one finished job and `F` the workspace's finished ones (never another workspace's at once).
+The server is what remembers jobs: a robotou started again lists the same ones. Which jobs it
+has seen running, robotou keeps in memory only: when one of those has ended and the tab is not
+in front, the status line says so (`job ended: <name> (<state>)`, or a count with the failed
+ones); ends while robotou was closed are not told. With the tab closed robotou looks every 10 s while such a job runs. The rest of
+the design above (CPU and memory, filter and sort, rename, detach others, interrupting a
+terminal, restarting an attached program, a mark on the tab) is M8-5d.

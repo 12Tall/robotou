@@ -94,6 +94,57 @@ pub struct SessionsView {
     pub host_heading: Option<String>,
     pub host_note: Option<String>,
     pub rows: Vec<SessionRow>,
+    /// The kept jobs on the host (M8-5b), newest first; `None` when the host has no robotou
+    /// server (or no remote workspace is open).
+    pub jobs: Option<Vec<JobRow>>,
+    /// Why the jobs could not be listed.
+    pub jobs_note: Option<String>,
+    /// Jobs of other workspaces on the host are listed too.
+    pub others: bool,
+    /// What runs for this robotou and ends with its connection.
+    pub attached: Vec<AttachedRow>,
+}
+
+/// A kept job of the Sessions tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobRow {
+    pub id: String,
+    pub name: String,
+    /// The command line, for copying.
+    pub command: String,
+    pub dir: String,
+    /// `running`, `exited 0`, `failed 2`, `stopped by signal 9`, `ended: …`.
+    pub state: String,
+    pub running: bool,
+    /// Ended other than with code 0.
+    pub failed: bool,
+    /// Seconds since it started.
+    pub age: u64,
+    /// How long it ran (so far).
+    pub duration: u64,
+    /// Bytes of output written.
+    pub output: u64,
+    /// Another workspace's job (listed with `others`).
+    pub other: bool,
+}
+
+/// A program robotou keeps for the workspace while connected (a language server, the
+/// debugger, a port forward).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachedRow {
+    /// `language server`, `debugger`, `port forward`.
+    pub kind: String,
+    pub what: String,
+    pub state: String,
+}
+
+/// A size for a person: `512 B`, `3.4 KiB`, `12 MiB`.
+pub fn short_size(bytes: u64) -> String {
+    match bytes {
+        0..1024 => format!("{bytes} B"),
+        1024..1_048_576 => format!("{:.1} KiB", bytes as f64 / 1024.0),
+        _ => format!("{:.1} MiB", bytes as f64 / 1_048_576.0),
+    }
 }
 
 /// A duration for a person: `12s`, `5m`, `3h`, `2d`.
