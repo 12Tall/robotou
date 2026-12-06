@@ -1753,7 +1753,7 @@ impl App {
             },
             "remote.unforward" => self.remote_unforward(&args.join(" ")),
             "remote.forwards" => self.remote_list_forwards(),
-            "remote.server_install" => self.remote_server_install(),
+            "remote.server_install" => self.remote_server_install(args.first().map(String::as_str)),
             "remote.server_remove" => self.remote_server_remove(),
             "remote.ports" => self.open_ports(),
             "ssh.connect" => match args.first() {
