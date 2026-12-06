@@ -2,7 +2,7 @@
 # trixie: its glibc runs robotou as the CI runner builds it (the server test uploads it).
 FROM debian:trixie-slim
 RUN apt-get update \
- && apt-get install -y --no-install-recommends openssh-server tmux git \
+ && apt-get install -y --no-install-recommends openssh-server git \
  && rm -rf /var/lib/apt/lists/* \
  && useradd --create-home --shell /bin/bash robotou \
  && mkdir -p /run/sshd

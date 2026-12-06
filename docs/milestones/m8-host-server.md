@@ -443,3 +443,11 @@ terminal, restarting an attached program, a mark on the tab) is M8-5d.
   made there, the sub-tabs attach to them, and quit, detach and end are checked by asking the
   server what still runs.
 
+### As built in M8-6c
+
+- The container tests (`sshd`) connect as the app does, through the ssh linker; their hosts
+  have no robotou server, so they check `NoServer` with the probe's facts. `server_ssh`
+  installs this build's server on one, connects to it the same way and works through it, then
+  sees `NoServer` after removing it. tmux is gone from the test image.
+- README: how to run both container tests, and that SFTP remains only for the install upload.
+

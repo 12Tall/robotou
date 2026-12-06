@@ -138,7 +138,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/sshd"
           ci/sshd/start.sh "$RUNNER_TEMP/sshd"
-      - name: Wrong-host, refusal, stale-result and SFTP tests
+      - name: Wrong-host, refusal, stale-result, no-server and SFTP tests
         run: cargo test -p robotou-remote --test sshd -- --ignored
         env:
           ROBOTOU_TEST_SSHD_CONFIG: ${{ runner.temp }}/sshd/ssh_config
