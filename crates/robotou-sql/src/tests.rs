@@ -913,3 +913,81 @@ fn the_worker_says_where_sqlite_found_an_error() {
     assert_eq!(worker.error_offset(), None);
     worker.close().join().unwrap();
 }
+
+#[test]
+fn typed_values_become_parameters() {
+    assert_eq!(Param::parse("NULL"), Param::Null);
+    assert_eq!(Param::parse(" null "), Param::Null);
+    assert_eq!(Param::parse("42"), Param::Integer(42));
+    assert_eq!(Param::parse("-7"), Param::Integer(-7));
+    assert_eq!(Param::parse("1.5"), Param::Real(1.5));
+    assert_eq!(Param::parse("2e3"), Param::Real(2000.0));
+    assert_eq!(Param::parse("'42'"), Param::Text("42".into()));
+    assert_eq!(Param::parse("'it''s'"), Param::Text("it's".into()));
+    assert_eq!(Param::parse("'null'"), Param::Text("null".into()));
+    assert_eq!(
+        Param::parse("Ada Lovelace"),
+        Param::Text("Ada Lovelace".into())
+    );
+    assert_eq!(Param::parse("inf"), Param::Text("inf".into()));
+    assert_eq!(Param::parse(""), Param::Text(String::new()));
+}
+
+#[test]
+fn a_statement_with_parameters_asks_for_them_and_runs_with_them() {
+    let f = Fixture::new();
+    f.create();
+    let db = f.db(OpenMode::ReadWrite);
+    run(&db, "CREATE TABLE t(id INTEGER, name TEXT)").unwrap();
+    let insert = "INSERT INTO t VALUES (?, :name)";
+    let err = run(&db, insert).unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<NeedsParameters>(),
+        Some(&NeedsParameters(vec!["?1".into(), ":name".into()]))
+    );
+    assert_eq!(
+        run(&db, "SELECT count(*) FROM t").unwrap().rows[0][0],
+        Cell::Integer(0)
+    );
+    let token = || Arc::new(AtomicBool::new(false));
+    let values = [Param::Integer(1), Param::Text("it's".into())];
+    db.execute_with(insert, Some(&values), token()).unwrap();
+    // A name used twice is one parameter.
+    let select = "SELECT name FROM t WHERE id = :id OR id = :id + 0";
+    let found = db
+        .execute_with(select, Some(&[Param::Integer(1)]), token())
+        .unwrap();
+    assert_eq!(found.rows.len(), 1);
+    assert!(db
+        .execute_with(select, Some(&[]), token())
+        .unwrap_err()
+        .to_string()
+        .contains("1 parameter(s), 0 value(s)"));
+    // The agent's read-only path cannot be asked for values.
+    let err = db
+        .execute_read_only("SELECT ?", 10, token())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("not supported"), "{err}");
+}
+
+#[test]
+fn the_worker_answers_a_statement_without_values_with_its_parameters() {
+    let f = Fixture::new();
+    f.create();
+    let mut worker = Worker::open(f.path(), OpenMode::ReadWrite).unwrap();
+    assert!(matches!(event(&mut worker), Event::Opened(Ok(()))));
+    worker.execute("SELECT :a, ?".into()).unwrap();
+    match event(&mut worker) {
+        Event::Parameters(names) => assert_eq!(names, [":a", "?2"]),
+        other => panic!("{other:?}"),
+    }
+    assert!(!worker.is_busy(), "free again");
+    worker
+        .execute_with("SELECT :a, ?".into(), vec![Param::Integer(1), Param::Null])
+        .unwrap();
+    match event(&mut worker) {
+        Event::Finished(Ok(result)) => assert_eq!(result.rows.len(), 1),
+        other => panic!("{other:?}"),
+    }
+}

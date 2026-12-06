@@ -7,7 +7,7 @@ use std::sync::{
 
 use anyhow::{bail, Result};
 
-use crate::{Database, OpenMode, QueryResult};
+use crate::{Database, NeedsParameters, OpenMode, Param, QueryResult};
 
 #[derive(Debug)]
 pub enum Event {
@@ -17,6 +17,9 @@ pub enum Event {
     /// that may have changed them. Not a request of the caller: the worker is not busy for it.
     Schema(std::result::Result<QueryResult, String>),
     Finished(std::result::Result<QueryResult, String>),
+    /// The statement was not run: it has parameters, named here in order, and no values were
+    /// given ([`Worker::execute_with`] runs it with them). The worker is free again.
+    Parameters(Vec<String>),
 }
 
 struct Query {
@@ -26,6 +29,8 @@ struct Query {
     read_only_rows: Option<usize>,
     /// Read the schema again after the statement ([`Event::Schema`]).
     refresh_schema: bool,
+    /// Values for the statement's parameters; `None` asks for them ([`Event::Parameters`]).
+    params: Option<Vec<Param>>,
 }
 
 const NO_OFFSET: usize = usize::MAX;
@@ -110,9 +115,23 @@ impl Worker {
                         Some(rows) => {
                             db.execute_read_only(&query.sql, rows, query.cancelled.clone())
                         }
-                        None => db.execute(&query.sql, query.cancelled.clone()),
+                        None => db.execute_with(
+                            &query.sql,
+                            query.params.as_deref(),
+                            query.cancelled.clone(),
+                        ),
+                    };
+                    if let Some(NeedsParameters(names)) = result
+                        .as_ref()
+                        .err()
+                        .and_then(|e| e.downcast_ref::<NeedsParameters>())
+                    {
+                        if outgoing.send(Event::Parameters(names.clone())).is_err() {
+                            break;
+                        }
+                        continue;
                     }
-                    .map_err(|e| {
+                    let result = result.map_err(|e| {
                         let (message, at) = describe(&e);
                         offset.store(at.unwrap_or(NO_OFFSET), Ordering::Release);
                         message
@@ -149,18 +168,24 @@ impl Worker {
     /// reads it again ([`Event::Schema`]).
     pub fn execute(&mut self, sql: String) -> Result<()> {
         let refresh = crate::complete::changes_schema(&sql);
-        self.send(sql, None, refresh)
+        self.send(sql, None, refresh, None)
+    }
+
+    /// Like [`Worker::execute`], with values for the statement's parameters, in order.
+    pub fn execute_with(&mut self, sql: String, params: Vec<Param>) -> Result<()> {
+        let refresh = crate::complete::changes_schema(&sql);
+        self.send(sql, None, refresh, Some(params))
     }
 
     /// Like [`Worker::execute`], and reads the schema again whatever the statement is (another
     /// connection may have changed it).
     pub fn execute_and_read_schema(&mut self, sql: String) -> Result<()> {
-        self.send(sql, None, true)
+        self.send(sql, None, true, None)
     }
 
     /// Like [`Worker::execute`], through [`crate::Database::execute_read_only`].
     pub fn execute_read_only(&mut self, sql: String, max_rows: usize) -> Result<()> {
-        self.send(sql, Some(max_rows), false)
+        self.send(sql, Some(max_rows), false, None)
     }
 
     fn send(
@@ -168,6 +193,7 @@ impl Worker {
         sql: String,
         read_only_rows: Option<usize>,
         refresh_schema: bool,
+        params: Option<Vec<Param>>,
     ) -> Result<()> {
         if !self.ready {
             bail!("database is not ready");
@@ -181,6 +207,7 @@ impl Worker {
             cancelled: cancelled.clone(),
             read_only_rows,
             refresh_schema,
+            params,
         })?;
         self.active = Some(cancelled);
         Ok(())
@@ -222,7 +249,7 @@ impl Worker {
                 match &event {
                     Event::Opened(result) => self.ready = result.is_ok(),
                     Event::Schema(_) => {}
-                    Event::Finished(_) => self.active = None,
+                    Event::Finished(_) | Event::Parameters(_) => self.active = None,
                 }
                 Some(event)
             }
