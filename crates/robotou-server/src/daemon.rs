@@ -507,6 +507,12 @@ fn watch_exit(server: &Server, session: &Arc<Session>) {
             sessions.remove(&session.name);
         }
     }
+    // Ended because the server stops: its clients are hung up and see a lost connection (for
+    // a relaunch), not a program that ended by itself.
+    if server.stop.load(Ordering::Relaxed) {
+        lock(&session.screen).subscribers.clear();
+        return;
+    }
     for subscriber in lock(&session.screen).subscribers.drain(..) {
         let _ = subscriber.tx.send(Out::Exited(code));
     }
