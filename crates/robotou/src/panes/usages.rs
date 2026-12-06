@@ -11,7 +11,7 @@ use robotou_core::i18n::tr;
 use robotou_core::t;
 use robotou_core::{Ctx, Handled, Location, Pane, PaneEvent, PaneKind};
 
-use super::list::{enter, render_rows, rows_from, ListCursor, ListMouse};
+use super::list::{enter, menu_item, render_rows, row_tip, rows_from, ListCursor, ListMouse, OPEN};
 
 /// The locations of the last find, with the text of their lines.
 #[derive(Default)]
@@ -40,6 +40,29 @@ impl UsagesPane {
     }
 }
 
+impl UsagesPane {
+    /// One row per place: where, then the line there.
+    fn lines(&self) -> Vec<Line<'static>> {
+        self.items
+            .iter()
+            .map(|(loc, preview)| {
+                Line::from(vec![
+                    Span::styled(
+                        format!(
+                            "{}:{}:{} ",
+                            super::list::display_path(&loc.path, self.root.as_deref()),
+                            loc.range.start.line + 1,
+                            loc.range.start.col + 1
+                        ),
+                        Style::default().fg(Color::Cyan),
+                    ),
+                    Span::raw(preview.trim().to_string()),
+                ])
+            })
+            .collect()
+    }
+}
+
 impl Pane for UsagesPane {
     fn kind(&self) -> PaneKind {
         PaneKind::Usages
@@ -59,25 +82,24 @@ impl Pane for UsagesPane {
             return;
         }
         let selected = self.cursor.selected;
-        let lines: Vec<Line<'static>> = self
-            .items
-            .iter()
-            .map(|(loc, preview)| {
-                Line::from(vec![
-                    Span::styled(
-                        format!(
-                            "{}:{}:{} ",
-                            super::list::display_path(&loc.path, self.root.as_deref()),
-                            loc.range.start.line + 1,
-                            loc.range.start.col + 1
-                        ),
-                        Style::default().fg(Color::Cyan),
-                    ),
-                    Span::raw(preview.trim().to_string()),
-                ])
-            })
-            .collect();
+        let lines = self.lines();
         render_rows(area, screen, lines, selected, &mut self.cursor);
+    }
+
+    fn context_menu(&self) -> Vec<robotou_core::MenuItem> {
+        vec![menu_item("o", "open", OPEN)]
+    }
+
+    fn run_command(&mut self, id: &str, _args: &[String], ctx: &mut Ctx) -> bool {
+        if id == OPEN {
+            self.handle_key(enter(), ctx);
+            return true;
+        }
+        false
+    }
+
+    fn tooltip(&self, _column: u16, row: u16) -> Option<Vec<String>> {
+        row_tip(&self.lines(), &self.cursor, row)
     }
 
     fn handle_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
@@ -129,7 +151,7 @@ impl Pane for UsagesPane {
 mod tests {
     use super::*;
     use crate::panes::list::{click_at, mouse_at};
-    use ratatui::crossterm::event::MouseEventKind;
+    use ratatui::crossterm::event::{MouseButton, MouseEventKind};
 
     fn runs(ctx: &mut Ctx) -> Vec<(String, Vec<String>)> {
         ctx.take_requests()
@@ -179,6 +201,48 @@ mod tests {
             pane.handle_mouse(click_at(9), &mut ctx),
             Handled::No,
             "below the list"
+        );
+    }
+
+    #[test]
+    fn a_right_press_selects_the_menu_opens_it_and_a_cut_row_shows_whole() {
+        let mut pane = UsagesPane::new();
+        let at = |line| Location {
+            path: "/p/a.rs".into(),
+            range: robotou_core::LspRange {
+                start: robotou_core::LspPos { line, col: 0 },
+                end: robotou_core::LspPos { line, col: 1 },
+            },
+        };
+        let long = format!("let x = {};", "y".repeat(60));
+        let items = vec![(at(0), "short".to_string()), (at(1), long.clone())];
+        pane.handle_event(
+            &PaneEvent::Locations {
+                title: "refs".into(),
+                items,
+            },
+            &mut Ctx::new(),
+        );
+        let area = Rect::new(0, 0, 30, 5);
+        pane.render(area, &mut Buffer::empty(area), true);
+        assert!(pane.tooltip(2, 0).is_none(), "a row that fits has none");
+        let tip = pane.tooltip(2, 1).unwrap();
+        let place = crate::panes::list::display_path(std::path::Path::new("/p/a.rs"), None);
+        assert_eq!(tip.concat(), format!("{place}:2:1 {long}"));
+        assert!(pane.tooltip(2, 2).is_none(), "below the list");
+
+        let mut ctx = Ctx::new();
+        let right = mouse_at(MouseEventKind::Down(MouseButton::Right), 1);
+        assert_eq!(pane.handle_mouse(right, &mut ctx), Handled::Yes);
+        assert_eq!(pane.cursor.selected, 1);
+        assert_eq!(pane.context_menu()[0].command, OPEN.into());
+        assert!(pane.run_command(OPEN, &[], &mut ctx));
+        assert_eq!(
+            runs(&mut ctx),
+            [(
+                "lsp.jump".into(),
+                vec!["/p/a.rs".into(), "1".into(), "0".into()]
+            )]
         );
     }
 }

@@ -2577,14 +2577,15 @@ fn every_pane_has_a_right_click_menu() {
     assert_eq!(menu.items.last().unwrap().label, "Stop debugging");
     assert!(menu.dimmed.iter().all(|d| *d));
     press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-    // The problems list has neither: all actions alone.
+    // The problems list opens the selected problem, then all actions.
     app.execute("problems.open", Vec::new()).unwrap();
     app.open_context_menu((5, 5));
     let Mode::Context(menu) = &app.mode else {
         panic!("no menu")
     };
-    assert!(menu.items.is_empty());
-    assert_eq!(menu.count(), 1);
+    let labels: Vec<&str> = menu.items.iter().map(|i| i.label.as_str()).collect();
+    assert_eq!(labels, ["open"]);
+    assert_eq!(menu.count(), 2);
 }
 
 #[test]

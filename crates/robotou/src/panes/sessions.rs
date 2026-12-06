@@ -16,7 +16,7 @@ use robotou_core::t;
 use robotou_core::tmux::{short_duration, SessionPlace, SessionRow, SessionsView};
 use robotou_core::{Ctx, Handled, Pane, PaneEvent, PaneKind};
 
-use super::list::{enter, render_rows, ListCursor, ListMouse};
+use super::list::{enter, menu_item, render_rows, row_tip, ListCursor, ListMouse, OPEN};
 
 /// The Sessions tab.
 #[derive(Default)]
@@ -222,6 +222,30 @@ impl Pane for SessionsPane {
             _ => return Handled::No,
         }
         Handled::Yes
+    }
+
+    fn context_menu(&self) -> Vec<robotou_core::MenuItem> {
+        vec![
+            menu_item("o", "show", OPEN),
+            menu_item("x", "end…", "list.end"),
+            menu_item("r", "refresh", "sessions.refresh"),
+        ]
+    }
+
+    fn run_command(&mut self, id: &str, _args: &[String], ctx: &mut Ctx) -> bool {
+        if id == OPEN {
+            self.handle_key(enter(), ctx);
+            return true;
+        }
+        if id == "list.end" {
+            self.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), ctx);
+            return true;
+        }
+        false
+    }
+
+    fn tooltip(&self, _column: u16, row: u16) -> Option<Vec<String>> {
+        row_tip(&self.lines().0, &self.cursor, row)
     }
 
     fn handle_mouse(&mut self, ev: MouseEvent, ctx: &mut Ctx) -> Handled {

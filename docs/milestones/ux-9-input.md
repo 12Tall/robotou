@@ -370,4 +370,11 @@ useful.
   scrolling) that dragging extends; a triple click takes the line; it is drawn reversed.
   Ctrl+C, `agent copy` and the right-click menu's `copy selection` copy it. The card buttons
   (Approve, Reject, Approve all) took clicks already. Tooltips on tool lines.
+- UX-9.4b, list panes: `ListCursor::mouse` selects on a right press too, so every list (also
+  the 2FA and mail lists) has its menu act on the row under the pointer. Problems and Usages
+  offer `open`, Sessions `show`, `end…` and `refresh` (`list.open`, `list.end`, taken by the
+  focused pane); Debug keeps its toolbar's actions. `list::row_tip` gives a row cut at the
+  list's width whole as the tooltip (Problems, Usages, Debug, Sessions; the panes build their
+  rows in one function for drawing and the tooltip). Clicks, double clicks and the wheel were
+  already there.
 
