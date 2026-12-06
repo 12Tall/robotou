@@ -214,7 +214,10 @@ fn the_m8_gate_on_a_real_host() {
     app.wait_gone("1 not on host");
     let after_push = on_host(&host, &format!("cat '{file}'"));
     // Nothing unsaved: a change made on the host shows in the open file by itself.
-    on_host(&host, &format!("printf 'followed-from-host-5e1\\n' > '{file}'"));
+    on_host(
+        &host,
+        &format!("printf 'followed-from-host-5e1\\n' > '{file}'"),
+    );
     app.wait_for("followed-from-host-5e1");
 
     // 4. The git panel shows the host's repository.
