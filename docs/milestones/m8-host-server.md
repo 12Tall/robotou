@@ -1,0 +1,256 @@
+# M8 — One server per host
+
+Status: design accepted by the user (2026-12-06), with kept jobs and session management; M8-2 next. Follows [M7.6](m7.6-server.md).
+
+## Why
+
+A remote workspace today talks to its host in five different ways, each its own `ssh` process:
+
+| What | How now |
+| --- | --- |
+| Files, the tree, go to file | SFTP v3 over `ssh -s host sftp` |
+| Search (agent `search_text`) | `git grep` / `grep` through `ssh host -- sh -c …` |
+| Git, tasks, agent shell | `ssh host -- sh -c 'cd … && …'`, quoted for `sh` (or `cmd` on Windows) |
+| Language servers, gdb | `ssh host -- <server>` with stdio |
+| Terminals | `ssh -tt host -- … robotou server attach NAME` (or tmux) |
+| Port forwards | `ssh -N -L …` per forward |
+| What the host has | a `sh` probe script (a `cmd` one on Windows) |
+
+That means every feature has its own quoting, its own failure modes and its own reconnect,
+Windows hosts get no git or language servers (nothing there speaks `sh`), and the files tree
+cannot notice changes made on the host.
+
+M8 puts all of it on **one connection to the robotou server on the host**. The server already
+runs there for terminals (M7.6); it learns files, search, processes and forwards.
+
+## Decided with the user (2026-12-06)
+
+| Question | Decision |
+| --- | --- |
+| What goes through the server | Everything: files, search, processes (git, tasks, agent shell, language servers, gdb), terminals, port forwards, host information |
+| A host without the server | **Required.** robotou offers to install it (the M7.6-4 flow, asked twice); without it the host does not open as a workspace. SFTP, the `sh`/`cmd` probes and remote tmux go away |
+| Local workspaces | Stay in-process, as now. Only local terminals use the local server, as today |
+
+## Shape
+
+```mermaid
+flowchart LR
+    subgraph client[robotou]
+      F[files / search] --> C
+      P[git · tasks · agent · LSP · gdb] --> C
+      T[terminals] --> C
+      W[port forwards] --> C
+      C[host connection<br/>one per workspace]
+    end
+    C -->|"ssh -T host -- robotou server stdio"| S["server stdio<br/>(relay)"]
+    subgraph host[SSH host]
+      S -->|local socket| D[(daemon)]
+      D --> FS[files, search, watch]
+      D --> PR[processes]
+      D --> TS[terminal sessions]
+      D --> TCP[127.0.0.1 ports]
+    end
+```
+
+- **`robotou server stdio`** (new): run by `ssh -T` (no PTY, so bytes pass untouched). It starts
+  the daemon if needed, does the daemon's token handshake itself, then relays frames between its
+  stdin/stdout and the daemon until either side ends. Over SSH the user is already the host's user;
+  the client sends no token.
+- **The daemon** gains the operations below. Terminal sessions keep surviving dropped connections
+  as now, and so do **kept jobs** (tasks, the agent's commands, git; see [Kept jobs](#kept-jobs)).
+  What only makes sense with robotou attached (language servers, gdb, forwards, watches) ends with
+  the connection; robotou starts it again after it reconnects, as it does today.
+- **The client** is one `HostConnection` per remote workspace in `robotou-remote`: it owns the
+  `ssh` process, the connection state (the M7.1 state machine, generations, keep-alive) and the
+  channels. Files, git, LSP, DAP, the agent, terminals and forwards ask it instead of starting
+  `ssh` themselves. Worker threads and channels, no async runtime (ADR 0001 still holds).
+- `ssh` stays the only transport: `~/.ssh/config`, `known_hosts`, agent, ProxyJump as before.
+
+## Protocol version 2
+
+Frames stay as in M7.6 (length, kind, body, 1 MiB at most). Version 2 adds **channels**, so one
+connection carries many streams:
+
+| Kind | Body |
+| --- | --- |
+| `Hello` / `Welcome` | as v1; `version: 2`; `Welcome` also carries the host information (below) |
+| `Request` / `Reply` | as v1, JSON with `id` |
+| `Data` (new) | 4-byte channel id, then raw bytes: terminal output and input, process stdin/stdout/stderr (a 1-byte stream tag), forwarded TCP bytes, file contents |
+| `Credit` (new) | channel id and a byte count: the reader may be sent that much more |
+| `Close` (new) | channel id and how it ended (exit code, signal, error) |
+| `Event` | JSON: file changes from watches, a session's end |
+
+**Flow control.** Each channel has a window (256 KiB to start); a sender stops when it has used
+its credit, and the reader grants more as it consumes. A big file read or a chatty language
+server therefore cannot hold up a terminal's keystrokes. A `Data` body is at most 64 KiB, so
+frames of different channels interleave.
+
+### Operations
+
+| Group | Operations | Replaces |
+| --- | --- | --- |
+| Host | `info` → OS, arch, home, shell, robotou version, which of `git`, `gdb`, language servers are on the PATH | the `sh` / `cmd` probes |
+| Files | `stat`, `list` (one folder), `walk` (all files, `.gitignore` honoured on the host with the `ignore` crate, capped), `read` (into a channel), `write` (from a channel, to a temporary name, then renamed), `mkdir`, `rename`, `remove`, `realpath` | SFTP |
+| Conflict-checked save | `write` with `base: { size, mtime, hash }`: the host compares and renames in one step, so the check and the write cannot be split by another writer | stat-then-upload |
+| Search | `search { root, pattern, regex, case, globs, limit }`: the same engine as the local search, run on the host | `git grep` / `grep` over `sh` |
+| Watch | `watch { root }` → `Event { changed: [paths] }` (debounced; `notify` crate) | nothing: the tree refreshes when the host changes |
+| Processes | `spawn { argv, cwd, env, pty: none\|{rows, cols}, keep, workspace, name }` → a channel with stdin, stdout, stderr; `signal`, `resize` | `ssh host -- sh -c …` |
+| Jobs | `jobs.list { workspace? }`, `jobs.attach { id, from }`, `jobs.rename`, `jobs.forget`, `jobs.stats` | nothing |
+| Terminals | `attach`, `list`, `kill`, as v1 but on a channel | `ssh -tt … server attach` |
+| Forwards | `connect { port }` → a channel joined to `127.0.0.1:port` on the host | `ssh -N -L` |
+
+Processes take an **argument vector, never a shell line**, so there is no quoting for `sh` or
+`cmd` any more; a task that is a shell line is given to the host's shell explicitly
+(`["sh", "-c", line]` or `["cmd", "/c", line]`, from `info`).
+
+Paths are the host's own (POSIX, or `C:\…` on Windows). The client keeps confining what it asks
+for to the workspace root, as today; the server runs as the user and does not add a sandbox.
+
+## Kept jobs
+
+Decided with the user (2026-12-06): work started on the host keeps running when the connection
+breaks, as terminals already do.
+
+**What keeps running.** Each `spawn` says `keep`. Kept: tasks (build, test, run), the agent's
+shell commands, git. Ended with the connection: language servers, gdb, forwards and watches,
+whose state belongs to the attached robotou; they are started again after a reconnect.
+
+**Who owns a job: a small keeper per job.** `spawn` with `keep` makes the daemon start
+`robotou server keep <id>`, which starts the program, writes its output and its end, and lives
+until the program ends. The daemon only keeps the list and serves clients. So a job survives the
+connection, robotou quitting **and the server being restarted or upgraded**. (Terminals can move
+to keepers later, with the same gain.)
+
+- Unix: the keeper calls `setsid`, so SSH hanging up does not reach the job; it runs the program
+  in its own process group, so ending the job ends its children. Windows: a job object (not
+  killed when its handle closes) does the same.
+- The keeper writes to `<run>/jobs/<id>/`: `job.json` (argv, folder, workspace, name, started,
+  state, exit code, ended) and `out`, the output with each byte at a running position. `out` is
+  kept to 16 MiB; past that the oldest part is dropped and the position of the first kept byte
+  is recorded, so a reader knows something is missing.
+- Input reaches a job only while a client is attached; nothing is queued.
+
+**Coming back.** robotou keeps its jobs' ids and how far it has read each in the workspace's
+session (so it also works after robotou restarts). After connecting it calls `jobs.list`, then
+`jobs.attach { id, from }` for each: the missed output is sent, then the live output; a gap from
+trimming is shown as `… output trimmed …`. While disconnected the tasks pane shows the job as
+`running on the host · disconnected`.
+
+- An agent command cut off by the connection returns `the connection broke; job <id> keeps
+  running` to the agent, which can read it later with a new `job_output` tool.
+- Git runs one command at a time per workspace; a git job left from before waits to finish
+  before the next starts (no `index.lock` races).
+
+**Ending.** A finished job is kept until robotou has read its end and the user forgets it, or for
+7 days. The daemon does not stop on its idle timer while jobs run or have unread ends; keepers do
+not need it to be running.
+
+**Limits.** Jobs do not survive a reboot of the host; robotou shows them as `ended: host
+restarted` with the output that was written. Caps (settings): 32 running jobs per user, 16 MiB of
+output each, 512 MiB of job output in all, 7 days.
+
+## Session management
+
+Decided with the user (2026-12-06): full session management for each workspace.
+
+The **Sessions** tab becomes the place for everything robotou keeps for the workspace, here and
+on its host. The server tags every terminal session and job with the workspace it belongs to (the
+key the terminals already use: profile, folder and a hash of the root), so it can list them per
+workspace.
+
+**Rows**, in three groups:
+
+| Group | What | Columns |
+| --- | --- | --- |
+| Terminals | kept shells | where shown (`here`, `elsewhere`, `detached`), name, program in front, folder, idle |
+| Jobs | tasks, agent commands, git | state (`running`, `exited 0`, `failed 2`, `killed`, `ended: host restarted`), name, command, folder, started, duration, output size |
+| Attached | language servers, gdb, port forwards (end with the connection) | state, what, since |
+
+Each row also shows CPU and memory (from `jobs.stats`, every 3 seconds while the tab is open).
+Rows can be filtered by typing, sorted by any column, and a switch shows the sessions and jobs
+of **other workspaces on the same host**, and those whose workspace is gone, so nothing is
+left running unseen.
+
+**Actions** (keys, right-click menu, toolbar and `sessions …` commands):
+
+| Action | Terminals | Jobs | Attached |
+| --- | --- | --- | --- |
+| Show | in the terminal panel | its output, live, in an output view (search, copy, save to a file) | its log |
+| Rename | ✓ | ✓ | |
+| Interrupt (Ctrl+C) | ✓ | ✓ (SIGINT / Ctrl+Break) | |
+| End (asked) | ✓ | SIGTERM, then SIGKILL after 5 s (the job object on Windows) | restarts it |
+| Run again | | same command, folder and environment | |
+| Copy command | | ✓ | ✓ |
+| Detach others | ✓ (other robotous or terminals showing it) | ✓ | |
+| Forget | | a finished job (`forget finished` for all) | |
+
+**Telling you.** A job that ends while you are elsewhere (another tab, another workspace,
+disconnected) is a status message and a mark on the Sessions tab; after a reconnect: `2 jobs
+ended while away (1 failed)`.
+
+**On the host without robotou.** `robotou server jobs` and `robotou server logs <id> [--follow]`
+list and print jobs from a plain SSH login.
+
+## Versions and installing
+
+- `info` reports the server's robotou version. A server that speaks another protocol version
+  does not open the workspace: robotou says so and offers `remote server install`, which now also
+  **upgrades** (same checks as M7.6-4: chosen asset, SHA-256 here and on the host, a second ask).
+  An upgrade with running terminal sessions says how many will end, and asks again.
+- A host with no server gets the same offer when it is first opened. Declining leaves the host
+  listed but not opened.
+- Hosts the release does not cover (not Linux x86_64/arm64 or Windows x86_64): the user builds
+  robotou there and puts it on the PATH or in `~/.robotou/bin`; the message says so.
+- A v1 daemon already running on a host (from M7.6) is replaced when it has no sessions; with
+  sessions, robotou lists them and offers to end them (`server stop`) first.
+
+## What stays the same
+
+- Editing goes through the local cache (ADR 0001, revised): open fetches, save stores in the
+  background, the offline queue and the conflict view work as in M7.2/M7.5.
+- The language-server URI mapping, debugger mapping and terminal pane are unchanged; only how
+  their bytes travel changes.
+- Local workspaces, local terminals (server or tmux fallback) are untouched.
+
+## Gains
+
+- Windows hosts become full workspaces: git, tasks and language servers run there through
+  `spawn`, with no `sh`.
+- One `ssh` process per host instead of one per file session, git call, server and forward: fewer
+  logins, one reconnect, one status.
+- The files tree follows changes made on the host (builds, `git checkout` in a terminal).
+- Search runs on the host with the same rules as the local one.
+- No quoting layer to get wrong.
+
+## Costs and risks
+
+- Hosts where installing a binary in the home folder is not allowed can no longer be opened.
+- The server grows from terminals to a file and process service: more code on the host side and
+  a larger security surface (still no network port, still the user's own rights).
+- One connection means one place for head-of-line problems; the credit windows are there for
+  that, and need a test with a busy stream next to a terminal.
+
+## Plan
+
+| Step | Done when |
+| --- | --- |
+| M8-1 | this design, read by the user |
+| M8-2 | protocol v2: channels, credit, `server stdio`, `info`; v1 daemon replaced as above; local terminals on v2. Tests over an in-process pipe on Linux and Windows CI |
+| M8-3 | files, conflict-checked save, `walk`, `search`, `watch` over the server; the files tree, go to file, editor cache and agent file tools use them |
+| M8-4 | processes: git, tasks, agent shell, language servers and gdb through `spawn`; git and language servers on Windows hosts |
+| M8-5 | terminals and port forwards on the same connection; one connection state per host in the status bar |
+| M8-5b | kept jobs: keepers, output files, reattach from a position; tasks, agent commands and git as jobs; tested by dropping the connection and restarting the server mid-job |
+| M8-5c | session management: the Sessions tab with terminals, jobs and attached programs, the actions above, other workspaces, notices; `server jobs` / `server logs` |
+| M8-6 | the server required: open offers install or upgrade; SFTP, the `sh`/`cmd` probes, remote tmux and the remote quoting code removed; docs and the sshd-container CI test on the new path |
+
+Each step is its own PR and keeps remote workspaces working: until M8-6 a host without the server
+still uses the M7 paths.
+
+## Further decisions (accepted by the user, 2026-12-06)
+
+1. Local tasks and agent commands also run as kept jobs through the local server, so
+   the Sessions tab works the same here and on hosts; files, git and language servers stay
+   in-process locally as decided.
+2. The client accepts a server of the **same protocol version**, not only the exact
+   same robotou version; any mismatch offers the upgrade.
+3. Watching is per workspace root and can be turned off in settings for very large trees.
