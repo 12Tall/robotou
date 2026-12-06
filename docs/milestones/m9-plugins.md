@@ -1,8 +1,8 @@
 # M9 — Plugins (proposal)
 
-Status: **proposal, waiting for the user's decisions** (the questions at the end). Nothing is
-built. Follows the roadmap item "Plugin system: define extension API and permissions before
-implementation".
+Status: **design decided by the user (2026-12-06)**: all five questions as recommended (see
+"Decided with the user" at the end). Being built step by step (M9-2 onward). Follows the roadmap
+item "Plugin system: define extension API and permissions before implementation".
 
 ## Why
 
@@ -145,15 +145,12 @@ the same for local and remote workspaces, and cannot touch the host beyond its p
 | M9-4 | files, editor and process requests with their permissions, in local and remote workspaces; events (`saved`, `changed`, `workspace`) |
 | M9-5 | Settings' Plugins section, `ui/pick`, a sample plugin in `examples/plugins/` (Python), docs; acceptance with the sample in a local and a remote workspace |
 
-## Decisions needed from the user
+## Decided with the user (2026-12-06)
 
-1. **Isolation**: plugins as programs (any language, isolated crashes, run as you, permissions are
-   a guard not a sandbox), or WebAssembly (sandboxed, harder to write, heavier)? Recommended:
-   programs first, WebAssembly later if needed.
-2. **MCP**: should the agent take MCP servers as tool providers in M9 (M9-3)? Recommended: yes.
-3. **Scope of v1**: commands, text views, files, editor edits, processes, agent tools and events,
-   without panes of their own. Anything to add or drop?
-4. **Remote workspaces**: plugins run on this machine and reach the host through robotou.
-   Recommended as written.
-5. **Distribution**: folders you put in place (or clone) in v1, no download or registry.
-   Recommended as written.
+| Question | Decision |
+| --- | --- |
+| Isolation | **Programs** speaking JSON-RPC over stdio; permissions are a guard, not a sandbox (said so in the docs). WebAssembly may come later behind the same protocol |
+| MCP | **Yes**: the agent takes MCP servers (`[mcp.<name>]`) as tool providers (M9-3) |
+| Scope of v1 | Commands, text views, files, editor edits, processes, agent tools and events; **no panes of their own** |
+| Remote workspaces | Plugins run **on this machine** and reach the host through robotou |
+| Distribution | **Folders** you put in place (or clone); no download or registry in v1 |
