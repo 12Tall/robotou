@@ -42,7 +42,7 @@ Start with `sql demo`.
 
 - [x] The tree shows the demo database with its tables; folding, unfolding and clicks work.
 - [x] The draft is highlighted; completion pops up after `FROM ` and after `u.`.
-- [ ] Ctrl+Enter runs the statement under the cursor; a bad column is underlined in red and F2
+- [x] Ctrl+Enter runs the statement under the cursor; a bad column is underlined in red and F2
       jumps to it.
 - [x] Results: the cell cursor moves with the arrows, the columns shown follow it, long text is cut
       with `…`, NULL and `"NULL"` look different.
@@ -69,7 +69,7 @@ Start with `sql demo`.
 
 | Date | OS | Terminal (version) | Result / issues |
 | --- | --- | --- | --- |
-| | | | |
+| 2026-12-06 | Debian 13, Linux 6.12, x86_64 | tmux 3.5a, xterm-256color, driven by Claude (keys and SGR mouse sent with `send-keys`, screens read with `capture-pane -e`); **not** a human look | Fixed: F2 did not reach the SQL draft's error (`problems.next` was not passed on); below 60 columns the top row cut the last panel word (`a` of agent): the words now shrink to letters. Checked: alignment and the 🔑/⚡ tree rows, resize to 60×20, clicks and unfolding in the tree, Ctrl+Enter, the red underline, Alt+8, Alt+B, a multi-line bracketed paste keeping its indent, quit restores the alternate screen, mouse modes and cursor. Not checked: colours on light and dark themes, other terminals, Windows. |
 
 ## Agent providers against real endpoints
 

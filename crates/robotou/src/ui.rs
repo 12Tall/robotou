@@ -365,6 +365,16 @@ fn render_tab_bar(frame: &mut Frame, area: Rect, app: &App) -> Vec<(Rect, Hit)> 
             }
         }
     }
+    // Still too wide: the panel words shrink to their first letter, from the right (their
+    // tooltips name them), and a word that does not fit even so is left out rather than cut.
+    for at in (0..docks.len()).rev() {
+        if width_of(&tabs, &docks) <= area.width as usize {
+            break;
+        }
+        let first: String = docks[at].0.trim().chars().take(1).collect();
+        docks[at].0 = format!(" {first} ");
+    }
+    while width_of(&tabs, &docks) > area.width as usize && docks.pop().is_some() {}
     let used = width_of(&tabs, &docks);
     let pad = (area.width as usize).saturating_sub(used);
 
