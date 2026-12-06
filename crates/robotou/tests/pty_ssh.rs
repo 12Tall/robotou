@@ -1,21 +1,27 @@
-//! The M7.1 gate through the real UI: connect to a real host with `ssh connect`, see the
-//! connection and its capabilities on the status line, then `ssh disconnect`. It needs
-//! `ROBOTOU_TEST_SSH_HOST`, a destination with non-interactive key login that is already in
-//! `known_hosts`, so it is not run in CI:
+//! The remote gates through the real UI, against a real host. They need `ROBOTOU_TEST_SSH_HOST`,
+//! a destination with non-interactive key login that is already in `known_hosts`, so they are
+//! not run in CI:
 //!
 //! `ROBOTOU_TEST_SSH_HOST=user@host cargo test -p robotou --test pty_ssh -- --ignored`
+//!
+//! The M8 gate installs robotou's server on the host from the UI and removes it at the end, so
+//! the host must not have one installed by robotou (`~/.robotou/bin/robotou`) when it starts.
 
 mod common;
 
 use std::fs;
+use std::time::{Duration, Instant};
 
 use common::{scratch_dir, App};
+
+fn host() -> String {
+    std::env::var("ROBOTOU_TEST_SSH_HOST").expect("set ROBOTOU_TEST_SSH_HOST to run this test")
+}
 
 #[test]
 #[ignore = "needs ROBOTOU_TEST_SSH_HOST and a real host"]
 fn connect_and_disconnect_a_real_host_from_the_ui() {
-    let host =
-        std::env::var("ROBOTOU_TEST_SSH_HOST").expect("set ROBOTOU_TEST_SSH_HOST to run this test");
+    let host = host();
     let project = scratch_dir("ssh-project");
     let home = scratch_dir("ssh-home");
     fs::write(project.join("local.txt"), "").unwrap();
@@ -26,6 +32,7 @@ fn connect_and_disconnect_a_real_host_from_the_ui() {
     app.send(b"\x1ba");
     app.send(format!("ssh connect {host}").as_bytes());
     app.send(b"\r");
+    // With or without robotou's server on the host, the login worked.
     app.wait_for(&format!("SSH {host}: connected"));
     let connected = app.contents();
 
@@ -68,52 +75,116 @@ fn on_host(host: &str, command: &str) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-/// The M7.2 gate through the real UI: open a profile's root on the host as the workspace,
-/// open a file from go-to-file (fetched over SFTP), edit and save it and find the change on the
-/// host; then a change made on the host meanwhile stops a save, and a save that fails (the
-/// directory made read-only) keeps the text and is sent by `remote push` once it can be. The
-/// host root is `~/robotou-remote-test/m7-2-gate`, made and removed here.
+/// Waits up to `limit` for `done`, failing with `what` and the screen.
+fn wait_until(app: &App, what: &str, limit: Duration, mut done: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        assert!(
+            start.elapsed() < limit,
+            "{what} within {limit:?}:\n{}",
+            app.contents()
+        );
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+/// The local `ssh` clients carrying a host's server connection (`… robotou server stdio`).
+fn server_connections(host: &str) -> Vec<u32> {
+    let out = std::process::Command::new("pgrep")
+        .args(["-f", &format!("^ssh .*{host}.*server stdio")])
+        .output()
+        .expect("run pgrep");
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.trim().parse().ok())
+        .collect()
+}
+
+/// The M8 gate through the real UI, in order, since every step uses the host's one server:
+///
+/// 1. connecting to a host without robotou's server says so; `remote server install` (asked
+///    twice) downloads the nightly, puts it in `~/.robotou/bin` and reconnects through it;
+/// 2. a workspace on the host: its files tree follows a file made on the host, with no refresh;
+/// 3. a file opened from go-to-file is edited and saved to the host; a change made on the host
+///    meanwhile stops a save; a save that fails keeps the text, and `remote push` sends it;
+/// 4. the git panel shows the host's repository;
+/// 5. a loop in the remote terminal keeps running while the connection is lost (its `ssh`
+///    killed), and the terminal shows the same session again, not a second one;
+/// 6. `term run` runs in the workspace root on the host;
+/// 7. the Sessions tab lists the terminal as shown here and ends it after asking;
+/// 8. `remote server remove` (asked twice) takes the server off the host again.
+///
+/// The folder is `~/robotou-remote-test/m8-gate`, made and removed here.
 #[test]
-#[ignore = "needs ROBOTOU_TEST_SSH_HOST and a real host"]
-fn edit_and_save_a_remote_file_from_the_ui() {
-    let host =
-        std::env::var("ROBOTOU_TEST_SSH_HOST").expect("set ROBOTOU_TEST_SSH_HOST to run this test");
+#[ignore = "needs ROBOTOU_TEST_SSH_HOST and a real host without robotou's server"]
+fn the_m8_gate_on_a_real_host() {
+    let host = host();
+    let installed = on_host(&host, "test -e ~/.robotou && echo yes || echo no");
+    assert_eq!(
+        installed.trim(),
+        "no",
+        "{host} already has ~/.robotou: this gate installs and removes it itself"
+    );
     let home_on_host = on_host(&host, "printf %s \"$HOME\"");
-    let root = format!("{home_on_host}/robotou-remote-test/m7-2-gate");
+    let root = format!("{home_on_host}/robotou-remote-test/m8-gate");
     let file = format!("{root}/src/on-host.txt");
+    let bin = format!("{home_on_host}/.robotou/bin/robotou");
     on_host(
         &host,
         &format!(
-            "chmod -R u+w '{root}' 2>/dev/null; rm -rf '{root}' && mkdir -p '{root}/src' && printf 'remote-marker-7f3\n' > '{file}'"
+            "chmod -R u+w '{root}' 2>/dev/null; rm -rf '{root}' && mkdir -p '{root}/src' && \
+             cd '{root}' && git init -q && printf 'remote-marker-7f3\\n' > '{file}' && \
+             git add -A && git -c user.name=t -c user.email=t@t.invalid commit -q -m 'host-commit-c41'"
         ),
     );
+    let ours = |host: &str| -> Vec<String> {
+        on_host(host, &format!("'{bin}' server list 2>/dev/null || true"))
+            .lines()
+            .filter_map(|l| l.split('\t').nth(3))
+            .filter(|name| name.starts_with("robotou-m8gate"))
+            .map(str::to_string)
+            .collect()
+    };
 
-    let project = scratch_dir("ssh-ws-project");
-    let home = scratch_dir("ssh-ws-home");
+    let project = scratch_dir("ssh-m8-project");
+    let home = scratch_dir("ssh-m8-home");
     fs::write(project.join("local.txt"), "").unwrap();
     fs::create_dir_all(home.join("config")).unwrap();
     fs::write(
         home.join("config").join("config.toml"),
-        format!("[[remote.hosts]]\nid = \"gate\"\ndestination = \"{host}\"\nroot = \"{root}\"\n"),
+        format!("[[remote.hosts]]\nid = \"m8gate\"\ndestination = \"{host}\"\nroot = \"{root}\"\n"),
     )
     .unwrap();
-    let session = format!("pty-ssh-ws-{}", std::process::id());
+    let name = format!("pty-ssh-m8-{}", std::process::id());
     let command = |app: &mut App, line: &str| {
         app.send(b"\x1ba");
         app.send(line.as_bytes());
         app.send(b"\r");
     };
-
-    let mut app = App::start(&project, &home, &session, true);
+    let mut app = App::start(&project, &home, &name, true);
     app.wait_for("local.txt");
-    command(&mut app, "remote open gate");
-    app.wait_for("m7-2-gate");
-    app.wait_gone("local.txt");
 
-    // Open from go-to-file, edit, save: the host has it.
+    // 1. No server: said so; install it.
+    command(&mut app, &format!("ssh connect {host}"));
+    app.wait_for("no robotou server");
+    command(&mut app, "remote server install");
+    app.wait_for("it again to confirm");
+    command(&mut app, "remote server install");
+    app.wait_for_within("robotou server · git", Duration::from_secs(300));
+    let after_install = on_host(&host, &format!("'{bin}' --version"));
+
+    // 2. A workspace on the host; the tree follows the host.
+    command(&mut app, "remote open m8gate");
+    app.wait_for("m8-gate");
+    app.wait_gone("local.txt");
+    app.wait_for("src");
+    on_host(&host, &format!("touch '{root}/made-on-host.txt'"));
+    app.wait_for("made-on-host.txt");
+
+    // 3. Open, edit, save; a change on the host stops a save; a failed save is kept and pushed.
     app.send(b"\x1bn");
     app.wait_for("Search everywhere");
-    app.send(b"on-host");
+    app.send(b"on-host.txt");
     app.wait_gone("loading");
     app.send(b"\r");
     app.wait_for("remote-marker-7f3");
@@ -122,9 +193,7 @@ fn edit_and_save_a_remote_file_from_the_ui() {
     app.send(b"\x13");
     app.wait_for("saved to the host: src/on-host.txt");
     let after_save = on_host(&host, &format!("cat '{file}'"));
-
-    // Someone changes the file on the host; saving again is refused and nothing is overwritten.
-    on_host(&host, &format!("printf 'changed-on-host\n' > '{file}'"));
+    on_host(&host, &format!("printf 'changed-on-host\\n' > '{file}'"));
     app.send(b"x");
     app.send(b"\x13");
     app.wait_for("NOT saved to the host");
@@ -132,8 +201,6 @@ fn edit_and_save_a_remote_file_from_the_ui() {
     command(&mut app, "remote revert");
     app.wait_for("took the host's file");
     app.wait_for("changed-on-host");
-
-    // A save that fails on the host (its directory read-only) keeps the text here.
     on_host(&host, &format!("chmod a-w '{root}/src'"));
     app.send(b"offline-");
     app.send(b"\x13");
@@ -146,16 +213,100 @@ fn edit_and_save_a_remote_file_from_the_ui() {
     app.wait_gone("1 not on host");
     let after_push = on_host(&host, &format!("cat '{file}'"));
 
+    // 4. The git panel shows the host's repository.
+    let head = on_host(
+        &host,
+        &format!("cd '{root}' && git rev-parse --short=7 HEAD"),
+    );
+    command(&mut app, "git");
+    app.wait_for(&format!("{} [HEAD]", head.trim()));
+
+    // 5. A loop in the remote terminal survives a lost connection.
+    let ticks = |host: &str| -> u64 {
+        on_host(host, &format!("cat '{root}/ticks' 2>/dev/null || echo 0"))
+            .trim()
+            .parse()
+            .unwrap_or(0)
+    };
+    command(&mut app, "remote terminal");
+    app.wait_for("m8gate (remote)");
+    app.wait_for("m8-gate$");
+    app.send(b"i=0; while :; do i=$((i+1)); echo $i > ticks; echo tick-$i; sleep 0.3; done\r");
+    app.wait_for("tick-3");
+    let sessions_before = ours(&host);
+    let connections = server_connections(&host);
+    for pid in &connections {
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
+            .status();
+    }
+    let at_loss = ticks(&host);
+    std::thread::sleep(Duration::from_millis(1500));
+    let while_away = ticks(&host);
+    let after = ticks(&host) + 3;
+    app.wait_for(&format!("tick-{after}"));
+    let sessions_after = ours(&host);
+    let (a, b) = (ticks(&host), {
+        std::thread::sleep(Duration::from_millis(1500));
+        ticks(&host)
+    });
+    app.send(b"\x03");
+
+    // 6. `term run` runs in the root on the host.
+    command(&mut app, "term run pwd > here.txt");
+    wait_until(
+        &app,
+        "term run never wrote here.txt",
+        Duration::from_secs(20),
+        || {
+            !on_host(&host, &format!("cat '{root}/here.txt' 2>/dev/null || true"))
+                .trim()
+                .is_empty()
+        },
+    );
+    let here = on_host(&host, &format!("cat '{root}/here.txt'"));
+    app.send(b"\x1b[24;3~");
+
+    // 7. The Sessions tab lists the terminal as shown here, and x then y ends it there.
+    command(&mut app, "sessions");
+    app.wait_for("● here");
+    let listed = app.contents();
+    app.send(b"x");
+    app.wait_for("y ends it");
+    app.send(b"y");
+    wait_until(
+        &app,
+        "the Sessions tab never ended the terminal",
+        Duration::from_secs(20),
+        || ours(&host).is_empty(),
+    );
+
+    // 8. Take the server off the host again.
     command(&mut app, "remote close");
     app.wait_for("local.txt");
+    command(&mut app, "remote server remove");
+    app.wait_for("it again to confirm");
+    command(&mut app, "remote server remove");
+    wait_until(
+        &app,
+        "remote server remove never removed it",
+        Duration::from_secs(60),
+        || on_host(&host, "test -e ~/.robotou && echo yes || echo no").trim() == "no",
+    );
     app.send(b"\x1bq");
     let succeeded = app.wait_exit();
     let screen = app.contents();
     drop(app);
-    on_host(&host, &format!("chmod -R u+w '{root}' && rm -r '{root}'"));
+    on_host(&host, &format!("chmod -R u+w '{root}' && rm -rf '{root}'"));
     let _ = fs::remove_dir_all(&project);
     let _ = fs::remove_dir_all(&home);
 
+    eprintln!(
+        "installed: {}; ticks: at loss {at_loss}, 1.5 s later {while_away}; after {a} -> {b}; \
+         sessions {sessions_before:?} -> {sessions_after:?}; connections killed {connections:?}",
+        after_install.trim()
+    );
+    assert!(after_install.contains("robotou"), "{after_install}");
     assert_eq!(
         after_save, "saved-remote-marker-7f3\n",
         "the save reached the host"
@@ -172,478 +323,19 @@ fn edit_and_save_a_remote_file_from_the_ui() {
         after_push, "offline-changed-on-host\n",
         "push sent the kept text"
     );
-    assert!(succeeded, "robotou exited with an error:\n{screen}");
-}
-
-/// The local `ssh` clients of the remote terminal for `session`: the command lines that start
-/// with `ssh` and ask for a terminal. On a loopback host the tmux processes on the host side run
-/// here too; they start with `tmux` or a shell, so they are not counted.
-fn terminal_clients(session: &str) -> Vec<u32> {
-    let out = std::process::Command::new("pgrep")
-        .args(["-f", &format!("^ssh .*-tt .*{session}")])
-        .output()
-        .expect("run pgrep");
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|l| l.trim().parse().ok())
-        .collect()
-}
-
-/// The M7.3 gate through the real UI: a command started in the remote terminal keeps running
-/// while the connection is lost, and the terminal reattaches to the same tmux session by itself,
-/// without a second session, pane or client. The connection is lost by killing the local `ssh`
-/// client, as a dropped network would end it. The host root is
-/// `~/robotou-remote-test/m7-3-gate` and the tmux session `robotou-m73gate`, both made and
-/// removed here.
-#[test]
-#[ignore = "needs ROBOTOU_TEST_SSH_HOST and a real host with tmux"]
-fn a_remote_command_survives_a_lost_connection_and_the_terminal_reattaches() {
-    let host =
-        std::env::var("ROBOTOU_TEST_SSH_HOST").expect("set ROBOTOU_TEST_SSH_HOST to run this test");
-    let session = "robotou-m73gate";
-    let home_on_host = on_host(&host, "printf %s \"$HOME\"");
-    let root = format!("{home_on_host}/robotou-remote-test/m7-3-gate");
-    on_host(
-        &host,
-        &format!("tmux kill-session -t {session} 2>/dev/null; rm -rf '{root}'; mkdir -p '{root}'"),
-    );
-    let ticks = |host: &str| -> u64 {
-        on_host(host, &format!("cat '{root}/ticks' 2>/dev/null || echo 0"))
-            .trim()
-            .parse()
-            .unwrap_or(0)
-    };
-
-    let project = scratch_dir("ssh-m73-project");
-    let home = scratch_dir("ssh-m73-home");
-    fs::write(project.join("local.txt"), "").unwrap();
-    fs::create_dir_all(home.join("config")).unwrap();
-    fs::write(
-        home.join("config").join("config.toml"),
-        format!(
-            "[[remote.hosts]]\nid = \"m73gate\"\ndestination = \"{host}\"\nroot = \"{root}\"\n"
-        ),
-    )
-    .unwrap();
-    let name = format!("pty-ssh-m73-{}", std::process::id());
-    let command = |app: &mut App, line: &str| {
-        app.send(b"\x1ba");
-        app.send(line.as_bytes());
-        app.send(b"\r");
-    };
-
-    let mut app = App::start(&project, &home, &name, true);
-    app.wait_for("local.txt");
-    command(&mut app, "remote open m73gate");
-    app.wait_for("m7-3-gate");
-    command(&mut app, "remote terminal");
-    app.wait_for("m73gate (remote)");
-    // The shell in tmux starts in the workspace root.
-    app.wait_for("m7-3-gate$");
-    app.send(b"i=0; while :; do i=$((i+1)); echo $i > ticks; echo tick-$i; sleep 0.3; done\r");
-    app.wait_for("tick-3");
-    let clients_before = terminal_clients(session);
-
-    // Lose the connection.
-    for pid in &clients_before {
-        let _ = std::process::Command::new("kill")
-            .args(["-KILL", &pid.to_string()])
-            .status();
-    }
-    app.wait_for("connection lost");
-    let at_loss = ticks(&host);
-    std::thread::sleep(std::time::Duration::from_millis(1500));
-    let while_away = ticks(&host);
-
-    // The terminal reattaches by itself and shows the same loop still counting.
-    let after = ticks(&host) + 3;
-    app.wait_for(&format!("tick-{after}"));
-    let clients_after = terminal_clients(session);
-    let sessions = on_host(
-        &host,
-        &format!("tmux list-sessions -F '#S' | grep -cx {session}"),
-    );
-    let panes = on_host(&host, &format!("tmux list-panes -t {session} | wc -l"));
-    let (a, b) = (ticks(&host), {
-        std::thread::sleep(std::time::Duration::from_millis(1500));
-        ticks(&host)
-    });
-
-    // In tmux, Esc belongs to the program, and the hint line says so; Alt+F12 leaves the
-    // terminal panel. Stop the loop, go back to local; tmux keeps the session on the host.
-    app.wait_for("Esc goes to the program");
-    app.send(b"\x03");
-    app.send(b"\x1b[24;3~");
-    app.wait_gone("Esc goes to the program");
-    command(&mut app, "remote close");
-    app.wait_for("local.txt");
-    let kept = on_host(
-        &host,
-        &format!("tmux has-session -t {session} && echo kept || echo gone"),
-    );
-    app.send(b"\x1bq");
-    let succeeded = app.wait_exit();
-    let screen = app.contents();
-    drop(app);
-    let clients_at_end = terminal_clients(session);
-    on_host(
-        &host,
-        &format!("tmux kill-session -t {session} 2>/dev/null; rm -rf '{root}'"),
-    );
-    let _ = fs::remove_dir_all(&project);
-    let _ = fs::remove_dir_all(&home);
-
-    eprintln!(
-        "ticks: at loss {at_loss}, 1.5 s later {while_away}; after reattach {a} -> {b} in 1.5 s; \
-         clients {clients_before:?} -> {clients_after:?}"
-    );
-    assert_eq!(clients_before.len(), 1, "one ssh client for the terminal");
+    assert_eq!(connections.len(), 1, "one connection to the host's server");
     assert!(
         while_away > at_loss,
-        "the command kept running while disconnected"
+        "the loop kept running while disconnected"
     );
+    assert_eq!(sessions_before.len(), 1, "{sessions_before:?}");
     assert_eq!(
-        clients_after.len(),
-        1,
-        "one client after reattaching, not two"
-    );
-    assert_ne!(
-        clients_after, clients_before,
-        "a new client, since the old one was killed"
-    );
-    assert_eq!(
-        sessions.trim(),
-        "1",
-        "the same tmux session, not a second one"
-    );
-    assert_eq!(
-        panes.trim(),
-        "1",
-        "one pane: the command was not started twice"
+        sessions_after, sessions_before,
+        "the same session, not a second one"
     );
     // One loop counts about 5 in 1.5 s; two would count about 10.
     assert!((3..=7).contains(&(b - a)), "one loop running: {a} -> {b}");
-    assert_eq!(
-        kept.trim(),
-        "kept",
-        "closing the workspace leaves tmux running on the host"
-    );
-    assert!(
-        clients_at_end.is_empty(),
-        "no ssh client left after quitting"
-    );
-    assert!(succeeded, "robotou exited with an error:\n{screen}");
-}
-
-/// Remote git through the real UI: the git panel of a remote workspace shows the repository on
-/// the host (its log and changes), and a changed file is marked in the files tree. The host
-/// root is `~/robotou-remote-test/m7-4-git`, made and removed here.
-#[test]
-#[ignore = "needs ROBOTOU_TEST_SSH_HOST and a real host with git"]
-fn the_git_panel_shows_the_hosts_repository() {
-    let host =
-        std::env::var("ROBOTOU_TEST_SSH_HOST").expect("set ROBOTOU_TEST_SSH_HOST to run this test");
-    let home_on_host = on_host(&host, "printf %s \"$HOME\"");
-    let root = format!("{home_on_host}/robotou-remote-test/m7-4-git");
-    on_host(
-        &host,
-        &format!(
-            "rm -rf '{root}' && mkdir -p '{root}' && cd '{root}' && git init -q && \
-             git -c user.name=t -c user.email=t@t.invalid commit -q --allow-empty -m 'host-commit-c41' && \
-             printf 'x\\n' > host-change.txt"
-        ),
-    );
-    let project = scratch_dir("ssh-git-project");
-    let home = scratch_dir("ssh-git-home");
-    fs::write(project.join("local.txt"), "").unwrap();
-    fs::create_dir_all(home.join("config")).unwrap();
-    fs::write(
-        home.join("config").join("config.toml"),
-        format!(
-            "[[remote.hosts]]\nid = \"gitgate\"\ndestination = \"{host}\"\nroot = \"{root}\"\n"
-        ),
-    )
-    .unwrap();
-    let session = format!("pty-ssh-git-{}", std::process::id());
-    let command = |app: &mut App, line: &str| {
-        app.send(b"\x1ba");
-        app.send(line.as_bytes());
-        app.send(b"\r");
-    };
-
-    let mut app = App::start(&project, &home, &session, true);
-    app.wait_for("local.txt");
-    command(&mut app, "remote open gitgate");
-    app.wait_for("host-change.txt");
-    let head = on_host(
-        &host,
-        &format!("cd '{root}' && git rev-parse --short=7 HEAD"),
-    );
-    command(&mut app, "git");
-    app.wait_for(&format!("{} [HEAD]", head.trim()));
-    app.wait_for("1 changes");
-    let shown = app.contents();
-    command(&mut app, "remote close");
-    app.wait_for("local.txt");
-    app.send(b"\x1bq");
-    let succeeded = app.wait_exit();
-    let screen = app.contents();
-    drop(app);
-    on_host(&host, &format!("rm -rf '{root}'"));
-    let _ = fs::remove_dir_all(&project);
-    let _ = fs::remove_dir_all(&home);
-    assert!(shown.contains(head.trim()), "the host's log is shown");
-    assert!(succeeded, "robotou exited with an error:\n{screen}");
-}
-
-/// Tasks on the host through the real UI: in a remote workspace `term run cargo test` runs on the
-/// host, in the project root, under the login shell (where `~/.cargo/bin` is on the PATH, unlike
-/// a plain `ssh host cmd`). The project is `~/robotou-remote-test/m7-4-run`, made and removed here.
-#[test]
-#[ignore = "needs ROBOTOU_TEST_SSH_HOST and a real host with tmux and cargo"]
-fn run_builds_and_tests_on_the_host() {
-    let host =
-        std::env::var("ROBOTOU_TEST_SSH_HOST").expect("set ROBOTOU_TEST_SSH_HOST to run this test");
-    let home_on_host = on_host(&host, "printf %s \"$HOME\"");
-    let root = format!("{home_on_host}/robotou-remote-test/m7-4-run");
-    let session = "robotou-m74run";
-    on_host(
-        &host,
-        &format!(
-            "tmux kill-session -t {session} 2>/dev/null; rm -rf '{root}' && \
-             mkdir -p '{home_on_host}/robotou-remote-test' && \
-             \"$HOME/.cargo/bin/cargo\" new -q --vcs none '{root}'"
-        ),
-    );
-    let project = scratch_dir("ssh-run-project");
-    let home = scratch_dir("ssh-run-home");
-    fs::write(project.join("local.txt"), "").unwrap();
-    fs::create_dir_all(home.join("config")).unwrap();
-    fs::write(
-        home.join("config").join("config.toml"),
-        format!("[[remote.hosts]]\nid = \"m74run\"\ndestination = \"{host}\"\nroot = \"{root}\"\n"),
-    )
-    .unwrap();
-    let name = format!("pty-ssh-run-{}", std::process::id());
-    let command = |app: &mut App, line: &str| {
-        app.send(b"\x1ba");
-        app.send(line.as_bytes());
-        app.send(b"\r");
-    };
-
-    let mut app = App::start(&project, &home, &name, true);
-    app.wait_for("local.txt");
-    command(&mut app, "remote open m74run");
-    app.wait_for("Cargo.toml");
-    command(
-        &mut app,
-        "term run cargo test -q > test.log 2>&1; echo $? > test.code",
-    );
-    let start = std::time::Instant::now();
-    let code = loop {
-        let code = on_host(
-            &host,
-            &format!("cat '{root}/test.code' 2>/dev/null || true"),
-        );
-        if !code.trim().is_empty() {
-            break code;
-        }
-        assert!(
-            start.elapsed() < std::time::Duration::from_secs(180),
-            "cargo test never finished on the host:\n{}",
-            app.contents()
-        );
-        std::thread::sleep(std::time::Duration::from_millis(500));
-    };
-    let log = on_host(&host, &format!("cat '{root}/test.log'"));
-    app.send(b"\x1b[24;3~");
-    command(&mut app, "remote close");
-    app.wait_for("local.txt");
-    app.send(b"\x1bq");
-    let succeeded = app.wait_exit();
-    let screen = app.contents();
-    drop(app);
-    on_host(
-        &host,
-        &format!("tmux kill-session -t {session} 2>/dev/null; rm -rf '{root}'"),
-    );
-    let _ = fs::remove_dir_all(&project);
-    let _ = fs::remove_dir_all(&home);
-    assert_eq!(code.trim(), "0", "cargo test failed on the host:\n{log}");
-    assert!(log.contains("test result: ok"), "{log}");
-    assert!(
-        !project.join("test.log").exists(),
-        "nothing ran in the local project"
-    );
-    assert!(succeeded, "robotou exited with an error:\n{screen}");
-}
-
-/// Two robotous open one host at two folders: each one's terminal is its own, in its own folder,
-/// never the other's (they used to share the tmux session `robotou-<profile>`). The folders are
-/// `~/robotou-remote-test/two-terms-{a,b}`, made and removed here.
-#[test]
-#[ignore = "needs ROBOTOU_TEST_SSH_HOST and a real host with tmux"]
-fn two_workspaces_on_one_host_have_terminals_of_their_own() {
-    let host =
-        std::env::var("ROBOTOU_TEST_SSH_HOST").expect("set ROBOTOU_TEST_SSH_HOST to run this test");
-    let home_on_host = on_host(&host, "printf %s \"$HOME\"");
-    let base = format!("{home_on_host}/robotou-remote-test");
-    let roots = [format!("{base}/two-terms-a"), format!("{base}/two-terms-b")];
-    on_host(
-        &host,
-        &format!(
-            "rm -rf '{0}' '{1}' && mkdir -p '{0}' '{1}' && touch '{0}/a.txt' '{1}/b.txt'",
-            roots[0], roots[1]
-        ),
-    );
-    let home = scratch_dir("ssh-two-terms-home");
-    fs::create_dir_all(home.join("config")).unwrap();
-    fs::write(
-        home.join("config").join("config.toml"),
-        format!(
-            "[[remote.hosts]]\nid = \"twoterms\"\ndestination = \"{host}\"\nroot = \"{base}\"\n"
-        ),
-    )
-    .unwrap();
-    let command = |app: &mut App, line: &str| {
-        app.send(b"\x1ba");
-        app.send(line.as_bytes());
-        app.send(b"\r");
-    };
-    let mut apps = Vec::new();
-    let mut projects = Vec::new();
-    for (i, (root, file)) in roots.iter().zip(["a.txt", "b.txt"]).enumerate() {
-        let project = scratch_dir(&format!("ssh-two-terms-project-{i}"));
-        fs::write(project.join("local.txt"), "").unwrap();
-        let name = format!("pty-ssh-two-terms-{i}-{}", std::process::id());
-        let mut app = App::start(&project, &home, &name, true);
-        app.wait_for("local.txt");
-        command(&mut app, &format!("remote open twoterms {root}"));
-        app.wait_for(file);
-        apps.push(app);
-        projects.push(project);
-    }
-    // Both are open at once; each writes where its own shell is.
-    for app in &mut apps {
-        command(app, "term run pwd > here.txt");
-    }
-    let start = std::time::Instant::now();
-    let read = |root: &str| on_host(&host, &format!("cat '{root}/here.txt' 2>/dev/null || true"));
-    while roots.iter().any(|root| read(root).trim().is_empty()) {
-        if start.elapsed() > std::time::Duration::from_secs(30) {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(300));
-    }
-    let here: Vec<String> = roots.iter().map(|root| read(root)).collect();
-    let sessions = on_host(
-        &host,
-        "tmux list-sessions -F '#{session_name}' 2>/dev/null | grep '^robotou-twoterms' || true",
-    );
-    let mut screens = Vec::new();
-    for mut app in apps {
-        app.send(b"\x1b[24;3~");
-        app.send(b"\x1bq");
-        app.wait_exit();
-        screens.push(app.contents());
-    }
-    let left = on_host(
-        &host,
-        "tmux list-sessions -F '#{session_name}' 2>/dev/null | grep '^robotou-twoterms' || true",
-    );
-    on_host(&host, &format!("rm -rf '{}' '{}'", roots[0], roots[1]));
-    for project in projects {
-        let _ = fs::remove_dir_all(project);
-    }
-    let _ = fs::remove_dir_all(&home);
-    for (root, here) in roots.iter().zip(&here) {
-        assert_eq!(
-            here.trim(),
-            root,
-            "each shell is in its own folder\n{screens:#?}"
-        );
-    }
-    assert_eq!(sessions.lines().count(), 2, "two tmux sessions: {sessions}");
-    assert!(left.trim().is_empty(), "quit ends them: {left}");
-}
-
-/// The Sessions tab on a real host: a terminal opened on the host is listed as shown here, and
-/// `x` then `y` ends it there. The folder is `~/robotou-remote-test/sessions-tab`, made and
-/// removed here.
-#[test]
-#[ignore = "needs ROBOTOU_TEST_SSH_HOST and a real host with tmux"]
-fn the_sessions_tab_shows_and_ends_a_terminal_on_the_host() {
-    let host =
-        std::env::var("ROBOTOU_TEST_SSH_HOST").expect("set ROBOTOU_TEST_SSH_HOST to run this test");
-    let home_on_host = on_host(&host, "printf %s \"$HOME\"");
-    let base = format!("{home_on_host}/robotou-remote-test");
-    let root = format!("{base}/sessions-tab");
-    on_host(
-        &host,
-        &format!("rm -rf '{root}' && mkdir -p '{root}' && touch '{root}/tab.txt'"),
-    );
-    let project = scratch_dir("ssh-sessions-tab-project");
-    let home = scratch_dir("ssh-sessions-tab-home");
-    fs::write(project.join("local.txt"), "").unwrap();
-    fs::create_dir_all(home.join("config")).unwrap();
-    fs::write(
-        home.join("config").join("config.toml"),
-        format!(
-            "[[remote.hosts]]\nid = \"sesstab\"\ndestination = \"{host}\"\nroot = \"{base}\"\n"
-        ),
-    )
-    .unwrap();
-    let command = |app: &mut App, line: &str| {
-        app.send(b"\x1ba");
-        app.send(line.as_bytes());
-        app.send(b"\r");
-    };
-    let ours = || {
-        on_host(
-            &host,
-            "tmux list-sessions -F '#{session_name}' 2>/dev/null | grep '^robotou-sesstab' || true",
-        )
-    };
-    let name = format!("pty-ssh-sessions-tab-{}", std::process::id());
-    let mut app = App::start(&project, &home, &name, true);
-    app.wait_for("local.txt");
-    command(&mut app, &format!("remote open sesstab {root}"));
-    app.wait_for("tab.txt");
-    command(&mut app, "remote terminal");
-    let start = std::time::Instant::now();
-    while ours().trim().is_empty() {
-        assert!(
-            start.elapsed() < std::time::Duration::from_secs(20),
-            "the terminal never started on the host:\n{}",
-            app.contents()
-        );
-        std::thread::sleep(std::time::Duration::from_millis(300));
-    }
-    let session = ours().trim().to_string();
-    app.send(b"\x1b[24;3~");
-    command(&mut app, "sessions");
-    app.wait_for("● here");
-    let listed = app.contents();
-    app.send(b"x");
-    app.wait_for("y ends it");
-    let asked = app.contents();
-    app.send(b"y");
-    let start = std::time::Instant::now();
-    while !ours().trim().is_empty() && start.elapsed() < std::time::Duration::from_secs(20) {
-        std::thread::sleep(std::time::Duration::from_millis(300));
-    }
-    let left = ours();
-    app.send(b"\x1bq");
-    let succeeded = app.wait_exit();
-    let screen = app.contents();
-    drop(app);
-    on_host(&host, &format!("rm -rf '{root}'"));
-    let _ = fs::remove_dir_all(&project);
-    let _ = fs::remove_dir_all(&home);
+    assert_eq!(here.trim(), root, "term run ran in the root");
     assert!(listed.contains("● here"), "listed as shown here:\n{listed}");
-    // The tab is narrow here: the question names the session on a line of its own.
-    let cut = &session[..session.len().min(30)];
-    assert!(asked.contains(cut), "{session} asked about:\n{asked}");
-    assert!(left.trim().is_empty(), "x, y ends it on the host: {left}");
     assert!(succeeded, "robotou exited with an error:\n{screen}");
 }

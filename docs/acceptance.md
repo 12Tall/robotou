@@ -89,3 +89,21 @@ ROBOTOU_LIVE_PROVIDERS=claude,openai,gemini,openrouter \
 `config.toml` can be named too. Each run costs a few hundred tokens per provider. Small local models
 sometimes answer without calling the tool; that is a model limit, not a robotou failure, so retry
 or pick a model that supports tool calls.
+
+## Remote workspaces on a real host
+
+`crates/robotou/tests/pty_ssh.rs` drives the real binary in a terminal against a host you name,
+which must take non-interactive key login and already be in `known_hosts`. Its M8 gate installs
+robotou's server on the host from the UI (`remote server install`, the newest nightly), opens a
+workspace there and checks that the files tree follows the host, saving with its conflict check,
+the git panel, a terminal that keeps running while the connection is lost and shows the same
+session after, `term run`, and ending a terminal from the Sessions tab; then
+`remote server remove` takes the server off again. The host must not have `~/.robotou` when it
+starts. Its folder is `~/robotou-remote-test/m8-gate`, made and removed by the test. It is ignored
+by default and never runs in CI (the `sshd` containers and `server_ssh` cover the same paths
+there).
+
+```sh
+ROBOTOU_TEST_SSH_HOST=user@host cargo test -p robotou --test pty_ssh -- --ignored --nocapture
+```
+

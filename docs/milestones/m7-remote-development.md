@@ -1,5 +1,10 @@
 # Milestone 7: Remote Development
 
+> Since M8 (2026-12-06) remote workspaces go through robotou's server on the host: the tmux,
+> SFTP and `ssh -tt` paths below are gone, and the real-host gates named here were replaced by
+> the M8 gate in `tests/pty_ssh.rs` (see [M8](m8-host-server.md) and
+> [acceptance](../acceptance.md#remote-workspaces-on-a-real-host)). This page is the record of M7.
+
 Status: **Phase 0 done; M7.1 in progress.** No remote access is implemented yet. The master specification is
 [m7-remote-development-plan.md](m7-remote-development-plan.md); the architecture decision is
 [ADR 0001](../architecture/adr-0001-remote-transport.md) (accepted 2026-11-30).
