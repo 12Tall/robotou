@@ -8,10 +8,12 @@
 //! - `list_dir` and `search_text` run on the host, through its robotou server;
 //! - `git_status` and `git_diff` run git on the host, through the server;
 //! - `run_command` runs on the host as a kept job, in the root under the login shell;
-//! - `get_diagnostics` has nothing: language servers do not check remote files yet (M7.5).
+//! - `get_diagnostics` lists what the language servers on the host report for the files open in
+//!   the editor, as locally.
 //!
 //! The web tools are not about the project and run as usual.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -94,7 +96,6 @@ impl App {
         name: &str,
         input: &Value,
     ) -> bool {
-        let windows = self.remote.workspace.as_ref().is_some_and(|ws| ws.windows);
         let served = self
             .remote
             .workspace
@@ -104,35 +105,45 @@ impl App {
             "search_text" | "git_status" | "git_diff" | "run_command" | "job_output" if !served => {
                 self.answer_agent(chat_id, call_id, false, NO_SERVER.into())
             }
-            "run_command" if windows => self.answer_agent(
-                chat_id,
-                call_id,
-                false,
-                format!(
-                    "{name} does not work on a Windows host yet: the file tools \
-                         (read_file, write_file, edit_file, list_dir, search_text), git_status \
-                         and git_diff do"
-                ),
-            ),
             "read_file" | "write_file" | "edit_file" | "open_in_editor" => {
                 self.remote_file_tool(chat_id, call_id, name, input)
             }
             "list_dir" => self.remote_list_dir(chat_id, call_id, input),
             "search_text" => self.remote_search(chat_id, call_id, input),
             "git_status" | "git_diff" => self.remote_git(chat_id, call_id, name, input),
-            "get_diagnostics" => self.answer_agent(
-                chat_id,
-                call_id,
-                true,
-                "no diagnostics: language servers do not check the files of a remote workspace \
-                 yet"
-                .into(),
-            ),
+            "get_diagnostics" => {
+                let (ok, text) = self.remote_diagnostics(input);
+                self.answer_agent(chat_id, call_id, ok, text)
+            }
             "run_command" => self.remote_command(chat_id, call_id, input),
             "job_output" => self.remote_job_output(chat_id, call_id, input),
             _ => return false,
         }
         true
+    }
+
+    /// What the language servers on the host report for the workspace's files (all of them, or
+    /// the agent's `path`), as locally: they check the files open in the editor.
+    fn remote_diagnostics(&self, input: &Value) -> (bool, String) {
+        let root = self.files_root();
+        let only = match input.get("path").and_then(Value::as_str) {
+            Some(path) => match self.remote_target(path, false) {
+                Ok((_, local)) => Some(local),
+                Err(e) => return (false, e),
+            },
+            None => None,
+        };
+        // Only the workspace's: what a local project reported before stays out.
+        let problems = self
+            .problems
+            .iter()
+            .filter(|(path, _)| path.starts_with(&root))
+            .map(|(path, items)| (path.clone(), items.clone()))
+            .collect();
+        (
+            true,
+            crate::agent_tools::diagnostics_text(&root, &problems, only.as_deref()),
+        )
     }
 
     fn remote_file_tool(&mut self, chat_id: u64, call_id: String, name: &str, input: &Value) {
@@ -398,6 +409,7 @@ impl App {
             Err(e) => return self.answer_agent(chat_id, call_id, false, e),
         };
         let timeout = command_timeout(input);
+        let windows = self.remote.workspace.as_ref().is_some_and(|ws| ws.windows);
         let Some(host) = self.host_access() else {
             return;
         };
@@ -405,7 +417,7 @@ impl App {
             return self.answer_agent(chat_id, call_id, false, NO_SERVER.into());
         };
         self.spawn_job(chat_id, call_id, move || {
-            command_on_server(&link, &host.root, &command, timeout)
+            command_on_server(&link, &host.root, &command, windows, timeout)
         });
     }
 
@@ -441,17 +453,23 @@ fn read_job(
     }
 }
 
-/// The agent's `run_command` on a Unix host through its robotou server: a kept job (M8-5b), in
-/// the login shell so the user's PATH applies, in the workspace root. When the connection
-/// breaks it keeps running, and the agent is told its id for `job_output`; at the timeout it
-/// is stopped with what it started.
-fn command_on_server(
-    link: &robotou_remote::HostLink,
-    root: &str,
-    command: &str,
-    timeout: std::time::Duration,
-) -> (bool, String) {
-    let argv: Vec<String> = [
+/// The variable that carries the agent's command to `cmd` on a Windows host.
+const WINDOWS_COMMAND_VAR: &str = "ROBOTOU_AGENT_COMMAND";
+
+/// How the agent's `command` is started on a host: on Unix in the login shell, so the user's
+/// PATH applies; on Windows in `cmd`, as in its terminal. `cmd` does not take its command line
+/// apart the way programs are given their arguments, so a command with quotes would arrive
+/// mangled as an argument: it comes in a variable instead, which `cmd` expands before it reads
+/// the line, so quotes, `&&` and redirections work as typed.
+fn agent_argv(command: &str, windows: bool) -> (Vec<String>, BTreeMap<String, String>) {
+    if windows {
+        let argv = ["cmd", "/c", &format!("%{WINDOWS_COMMAND_VAR}%")]
+            .map(String::from)
+            .to_vec();
+        let env = BTreeMap::from([(WINDOWS_COMMAND_VAR.to_string(), command.to_string())]);
+        return (argv, env);
+    }
+    let argv = [
         "sh",
         "-c",
         "exec \"${SHELL:-sh}\" -lc \"$1\"",
@@ -460,11 +478,27 @@ fn command_on_server(
     ]
     .map(String::from)
     .to_vec();
+    (argv, BTreeMap::new())
+}
+
+/// The agent's `run_command` on a host through its robotou server: a kept job (M8-5b), started
+/// as [`agent_argv`] says, in the workspace root. When the connection breaks it keeps running,
+/// and the agent is told its id for `job_output`; at the timeout it is stopped with what it
+/// started.
+fn command_on_server(
+    link: &robotou_remote::HostLink,
+    root: &str,
+    command: &str,
+    windows: bool,
+    timeout: std::time::Duration,
+) -> (bool, String) {
+    let (argv, env) = agent_argv(command, windows);
+    let cwd = robotou_remote::server_files::host_root(root);
     let name = format!("agent: {command}");
     // Started once: a retry on a new connection would start it twice.
     let job = match link
         .client()
-        .and_then(|(c, _)| c.job_start(&argv, root, &Default::default(), &name, root))
+        .and_then(|(c, _)| c.job_start(&argv, &cwd, &env, &name, root))
     {
         Ok(job) => job,
         Err(e) => return (false, format!("not run on the host: {e}")),
@@ -555,6 +589,7 @@ mod tests {
             &link,
             &root,
             "echo hello-$((6*7)); exit 4",
+            false,
             std::time::Duration::from_secs(20),
         );
         assert!(ok, "{text}");
@@ -568,6 +603,7 @@ mod tests {
             &link,
             &root,
             "sleep 30",
+            false,
             std::time::Duration::from_millis(500),
         );
         assert!(!ok && text.contains("timed out"), "{text}");
@@ -581,5 +617,29 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(30));
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    /// The agent's command reaches `cmd` as typed, quotes, `&&` and redirection included, run
+    /// the way the host's server starts a job's program.
+    #[test]
+    fn an_agent_command_reaches_cmd_as_typed() {
+        let dir = tempfile::tempdir().unwrap();
+        let command = r#"echo "two  spaces" > "out file.txt" && type "out file.txt" && exit /b 3"#;
+        let (argv, env) = agent_argv(command, true);
+        let out = std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .envs(&env)
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(3), "{stdout}");
+        assert!(stdout.contains(r#""two  spaces""#), "{stdout}");
+        assert!(dir.path().join("out file.txt").exists());
     }
 }

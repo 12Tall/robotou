@@ -1516,6 +1516,7 @@ impl App {
                     | "remote.push"
                     | "remote.overwrite"
                     | "remote.revert"
+                    | "files.changed"
                     | "remote.diff"
                     | "remote.forward"
                     | "remote.ports"
@@ -1731,6 +1732,7 @@ impl App {
             "remote.push" => self.remote_push(),
             "remote.overwrite" => self.remote_overwrite(),
             "remote.revert" => self.remote_revert(),
+            "files.changed" => self.files_changed(&args),
             "remote.diff" => self.remote_diff(),
             "remote.forward" => match args.first() {
                 Some(spec) => self.remote_forward(spec),
@@ -1860,6 +1862,61 @@ impl App {
             }
         }
         self.note_editor_focus();
+    }
+
+    /// `files.changed`, from the files tree's watch: these paths changed (`*`: anything may
+    /// have). Open files follow (here from disk, in a remote workspace from the host), and the
+    /// git panel and the tree's badges refresh.
+    fn files_changed(&mut self, args: &[String]) {
+        let all = args.iter().any(|a| a == "*");
+        let paths: Vec<PathBuf> = args
+            .iter()
+            .filter(|a| *a != "*")
+            .map(PathBuf::from)
+            .collect();
+        if all || paths.iter().any(|p| moves_git(p)) {
+            self.refresh_git_badge();
+            let _ = self.run_git_command("git.refresh", Vec::new());
+        }
+        let open: Vec<PathBuf> = self
+            .panes
+            .values()
+            .flat_map(|p| p.open_file_paths())
+            .collect();
+        let touched: Vec<PathBuf> = open
+            .into_iter()
+            .filter(|o| {
+                all || paths
+                    .iter()
+                    .any(|p| p == o || robotou_core::same_file(p, o))
+            })
+            .collect();
+        if touched.is_empty() {
+            return;
+        }
+        if self.remote.workspace.is_some() {
+            for path in touched {
+                self.remote_follow_host(&path);
+            }
+            return;
+        }
+        let args: Vec<String> = touched
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        let editors: Vec<_> = self
+            .panes
+            .iter()
+            .filter(|(_, p)| p.kind() == PaneKind::Editor)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in editors {
+            let mut ctx = Ctx::new();
+            if let Some(pane) = self.panes.get_mut(&id) {
+                pane.run_command("editor.follow_disk", &args, &mut ctx);
+            }
+            self.process_requests(ctx.take_requests());
+        }
     }
 
     /// The git panel refreshes when it gets focus, so the log and changes are current.
@@ -2400,4 +2457,18 @@ fn is_sqlite(path: &std::path::Path) -> bool {
         // only when it does not exist.
         Err(_) => named && !path.is_file(),
     }
+}
+
+/// Whether a change at `path` can change what the git panel shows: anything in the work tree,
+/// and in `.git` a commit or a checkout (`HEAD`, `refs`, `packed-refs`), not git's own index,
+/// which `git status` itself rewrites (following it would refresh for ever).
+pub(crate) fn moves_git(path: &std::path::Path) -> bool {
+    let mut parts = path.components().map(|c| c.as_os_str().to_string_lossy());
+    if !parts.any(|c| c == ".git") {
+        return true;
+    }
+    matches!(
+        parts.next().as_deref(),
+        Some("HEAD" | "refs" | "packed-refs" | "ORIG_HEAD" | "MERGE_HEAD")
+    )
 }

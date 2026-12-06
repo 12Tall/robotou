@@ -641,9 +641,12 @@ impl App {
                     &cache_root,
                     root,
                 ));
+                // The editor's change marks for the workspace's files, from git on the host.
+                robotou_git::use_marks_host(Some((cache_root.clone(), git_host.clone())));
                 robotou_git::GitPane::with_host(&cache_root, git_host)
             }
             None => {
+                robotou_git::use_marks_host(None);
                 robotou_git::GitPane::unavailable(t!("no connection to the host's robotou server"))
             }
         };
@@ -681,6 +684,12 @@ impl App {
         // New terminals are on the host from now on.
         self.run_on_terminal("term.remote_mode", &["on".into()]);
         self.tell_sql_panes(true);
+        // The agent is told where its tools work, and in which shell its commands run.
+        let os = if windows { "windows" } else { "unix" };
+        let _ = self.run_agent_command(
+            "agent.remote_mode",
+            vec![format!("{destination}:{root}"), os.to_string()],
+        );
         self.remote.workspace = Some(RemoteWorkspace {
             destination: destination.to_string(),
             key: key.to_string(),
@@ -1014,8 +1023,10 @@ impl App {
         match self.remote.workspace.take() {
             Some(ws) => {
                 self.tell_sql_panes(false);
+                let _ = self.run_agent_command("agent.remote_mode", Vec::new());
                 self.close_remote_terminals(&ws.terminals);
                 self.lsp.clear_remote();
+                robotou_git::use_marks_host(None);
                 self.stop_host_debugging();
                 self.stop_forwards();
                 for (id, pane) in ws.local_panes {

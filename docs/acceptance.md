@@ -96,6 +96,7 @@ or pick a model that supports tool calls.
 which must take non-interactive key login and already be in `known_hosts`. Its M8 gate installs
 robotou's server on the host from the UI (`remote server install`, the newest nightly), opens a
 workspace there and checks that the files tree follows the host, saving with its conflict check,
+an open file following a change made on the host,
 the git panel, a terminal that keeps running while the connection is lost and shows the same
 session after, `term run`, and ending a terminal from the Sessions tab; then
 `remote server remove` takes the server off again. The host must not have `~/.robotou` when it

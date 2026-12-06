@@ -202,7 +202,11 @@ workspace; `robotou --session <name>` with a named session. The recent list is k
 again. The tree follows what changes on disk by itself: a file made, removed or renamed in a
 folder it has read shows within a second or so, here and in a remote workspace (where the host's
 robotou server watches); a build writing thousands of files reads the open folders again at most
-once a second. `[files] watch = false` turns this off for a very large tree (`r` then reads it
+once a second. Open files follow too: one changed on disk (or on the host) is read again in
+the editor when it has no unsaved changes, cursor kept; with unsaved changes it is left alone and
+the status bar says so once (in a remote workspace, saving then finds the host's change and asks).
+The git panel and the tree's change marks refresh with what changed (git's own index excepted,
+which `git status` rewrites). `[files] watch = false` turns this off for a very large tree (`r` then reads it
 again by hand). If the watch stops, the connection to a host dropping say, it is tried again
 after 10 seconds (then less and less often while it keeps failing, up to every 5 minutes) and the
 tree read again once it runs. `h` (`files hidden`, or View → Show hidden files) shows the hidden files too, what
@@ -623,7 +627,7 @@ While a remote workspace is open:
 - the git panel shows the repository on the host: log, changes, diffs, staging, commit and push
   all run there (started by robotou's server on the host; never prompting), and changed files are
   coloured and badged (M, A, U, D; ● on a folder holding changes) in the files tree. A repository whose top level is above the workspace root works
-  too. The editor's change marks in the gutter are not shown for remote files yet;
+  too. The editor's change marks in the gutter come from git on the host as well;
 - `term run <command>` types the command into the remote terminal (opening it when needed), so it runs
   on the host in the project root under your login shell, with its PATH (`~/.cargo/bin` and the
   like). It is never run in a local shell: without a connection it is refused with the reason;
@@ -634,7 +638,8 @@ While a remote workspace is open:
   (up to 512 MB) and opens it; after each write (with no transaction left open) the copy is
   sent back with the same conflict check as your saves. Connecting again uses the open copy;
 - new panes start in the local project;
-- the agent works on the host: `read_file` copies the host's file into the cache (as opening it
+- the agent works on the host, and is told so (the host and its root instead of the cache, and
+  the host's shell): `read_file` copies the host's file into the cache (as opening it
   does); `write_file` and `edit_file` write that copy and save it to the host with the same
   conflict check as your saves, and the agent is told whether the host has it; `list_dir`,
   `search_text` (the same search as locally), `git_status` and `git_diff` run on the host,
@@ -644,7 +649,8 @@ While a remote workspace is open:
   later (whether it still runs, its exit code, the last lines); a timeout stops it and what it
   started. On the host, `robotou server jobs` lists the jobs and `robotou server logs <job>
   [--follow]` shows one's output; jobs are kept 7 days after they end, with up to 16 MiB of
-  output each (the oldest part goes first), and do not survive a reboot of the host. `get_diagnostics` has nothing yet: language servers do not check remote files. The
+  output each (the oldest part goes first), and do not survive a reboot of the host. `get_diagnostics` lists what the language servers on the host report for the files open in
+  the editor, as locally. The
   approval preview of an edit to a file the agent has not read says so, since the host's text
   is fetched only when you approve;
 - `ssh disconnect`, or connecting to another host, closes the remote workspace.
@@ -656,8 +662,8 @@ files workspaces. robotou notices a host without `sh` and asks it again as Windo
 `remote server remove` work as above. The terminal is kept by robotou's server (Windows has no
 tmux). The files go through the server, and the git panel, language servers (found on the
 host's PATH, `<name>.cmd` too), the debugger, and the agent's `search_text`, `git_status` and
-`git_diff` work too. The agent's `run_command` says it does not work on Windows hosts yet; use
-the remote terminal for that. A host whose default shell is PowerShell is not supported yet.
+`git_diff` work too, and the agent's `run_command` runs its command in `cmd` there (the agent is
+told so). A host whose default shell is PowerShell is not supported yet.
 Upgrading a server that is running there moves the old `robotou.exe` aside (Windows renames a
 running program but does not replace it); the next install or `remote server remove` deletes
 it.

@@ -806,7 +806,20 @@ impl Pane for FilesPane {
 
     fn tick_ctx(&mut self, ctx: &mut Ctx) -> bool {
         let copied = self.poll_transfer(ctx);
-        self.poll_tree() || copied
+        let changed = self.poll_tree();
+        // What the watch saw, for the editor's open files and the git panel (`*`: anything).
+        if let Some(seen) = self.tree.take_seen() {
+            let args = if seen.all {
+                vec!["*".to_string()]
+            } else {
+                seen.paths
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect()
+            };
+            ctx.run("files.changed", args);
+        }
+        changed || copied
     }
 
     fn kind(&self) -> PaneKind {

@@ -714,6 +714,53 @@ fn a_change_on_the_host_is_a_conflict_and_nothing_is_overwritten() {
     );
 }
 
+/// The host's watch saw an open copy change (M8-3b): shown when nothing is unsaved here; with
+/// unsaved changes left alone, and saving finds the host's change.
+#[test]
+fn an_open_copy_follows_the_host_unless_it_has_unsaved_changes() {
+    let host = new_host("follow");
+    let mut app = remote_workspace_app(&scratch("local-fol"), &scratch("cache-fol"));
+    let copy = app.files_root().join("src").join("main.rs");
+    app.open_file(copy.clone());
+    let first = editor_text(&mut app, &copy);
+    let changed = |app: &mut App| {
+        app.execute("files.changed", vec![copy.to_string_lossy().into_owned()])
+            .unwrap();
+        settle_files(app);
+    };
+
+    // Nothing changed on the host (robotou's own save, say): the text stays.
+    changed(&mut app);
+    assert_eq!(editor_text(&mut app, &copy), first);
+
+    // Changed there: shown here, and the copy is the host's file again.
+    std::fs::write(host.root.join("src/main.rs"), "fn theirs() {}\n").unwrap();
+    changed(&mut app);
+    assert_eq!(editor_text(&mut app, &copy), "fn theirs() {}\n");
+    assert_eq!(
+        state_of(&app, "src/main.rs"),
+        Some(crate::remote_files::CopyState::OnHost)
+    );
+
+    // With unsaved changes here it is left alone, and saving finds the host's change.
+    app.execute("editor.insert_text", vec!["// mine\n".into()])
+        .unwrap();
+    std::fs::write(host.root.join("src/main.rs"), "fn third() {}\n").unwrap();
+    changed(&mut app);
+    assert_eq!(editor_text(&mut app, &copy), "// mine\nfn theirs() {}\n");
+    app.execute("editor.save", Vec::new()).unwrap();
+    settle_files(&mut app);
+    assert_eq!(
+        std::fs::read_to_string(host.root.join("src/main.rs")).unwrap(),
+        "fn third() {}\n",
+        "the host's change is kept"
+    );
+    assert!(matches!(
+        state_of(&app, "src/main.rs"),
+        Some(crate::remote_files::CopyState::Conflict { .. })
+    ));
+}
+
 #[test]
 fn overwrite_replaces_the_hosts_file_after_a_conflict() {
     let host = new_host("overwrite");
@@ -894,8 +941,34 @@ fn the_agent_reads_and_edits_files_on_the_host() {
         "{text}"
     );
     assert!(!local.join("src").exists());
+    // Diagnostics are the language servers' (on the host) for the workspace's files, not those
+    // a local project reported before.
+    let problem = |message: &str| robotou_core::Diagnostic {
+        range: robotou_core::LspRange::new(
+            robotou_core::LspPos::new(0, 0),
+            robotou_core::LspPos::new(0, 1),
+        ),
+        severity: robotou_core::Severity::Error,
+        message: message.into(),
+        source: None,
+        code: None,
+    };
+    let cache_root = app.files_root();
+    app.problems
+        .insert(cache_root.join("src/lib.rs"), vec![problem("on-the-host")]);
+    app.problems.insert(
+        local.join("old.rs"),
+        vec![problem("from-the-local-project")],
+    );
     let (ok, text) = agent_call(&mut app, "get_diagnostics", serde_json::json!({}));
-    assert!(ok && text.contains("remote"), "{text}");
+    assert!(ok, "{text}");
+    assert_eq!(text, "src/lib.rs:1:1: error: on-the-host");
+    let (ok, text) = agent_call(
+        &mut app,
+        "get_diagnostics",
+        serde_json::json!({"path": "src/new.rs"}),
+    );
+    assert!(ok && text == "no problems", "{text}");
     // Paths out of the project are refused as locally.
     let (ok, text) = agent_call(&mut app, "read_file", serde_json::json!({"path": "../x"}));
     assert!(!ok && text.contains("outside the project"), "{text}");

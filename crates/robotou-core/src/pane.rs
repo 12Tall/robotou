@@ -608,6 +608,10 @@ pub trait Pane {
     fn recent_output(&self, _lines: usize) -> Option<String> {
         None
     }
+    /// The files open in this pane (an editor's buffers).
+    fn open_file_paths(&self) -> Vec<std::path::PathBuf> {
+        Vec::new()
+    }
     /// The text of an open file of this editor pane, unsaved text included. `None` when the file
     /// is not open here or the pane is not an editor.
     fn open_file_text(&self, _path: &std::path::Path) -> Option<String> {
