@@ -156,6 +156,14 @@ fn the_m8_gate_on_a_real_host() {
         format!("[[remote.hosts]]\nid = \"m8gate\"\ndestination = \"{host}\"\nroot = \"{root}\"\n"),
     )
     .unwrap();
+    // The sample plugin (M9), run here by python3.
+    let sample =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/plugins/todos");
+    let plugin = home.join("config").join("plugins").join("todos");
+    fs::create_dir_all(&plugin).unwrap();
+    for file in ["plugin.toml", "todos.py"] {
+        fs::copy(sample.join(file), plugin.join(file)).unwrap();
+    }
     let name = format!("pty-ssh-m8-{}", std::process::id());
     let command = |app: &mut App, line: &str| {
         app.send(b"\x1ba");
@@ -301,6 +309,19 @@ fn the_m8_gate_on_a_real_host() {
         Duration::from_secs(20),
         || ours(&host).is_empty(),
     );
+
+    // 7b. The sample plugin, running here, finds a TODO in the host's files through the server.
+    on_host(
+        &host,
+        &format!("printf '// TODO: host-todo-9b4\\n' > '{root}/src/todo.rs'"),
+    );
+    command(&mut app, "plugin enable todos");
+    app.wait_for("plugin enable todos runs");
+    command(&mut app, "plugin enable todos");
+    app.wait_for("plugin todos enabled");
+    command(&mut app, "todos list");
+    // Its page: what it found on the host (the line is cut at the pane's edge).
+    app.wait_for("src/todo.rs:1: // TODO");
 
     // 8. Take the server off the host again.
     command(&mut app, "remote close");

@@ -573,6 +573,20 @@ impl App {
                         st.typed_wins = !typed.is_empty();
                         crate::workspaces::folder_completions(typed, MAX_ROWS)
                     }
+                    "plugins.picked" => match &self.plugins.picking {
+                        Some(picking) => {
+                            st.signature = Some(picking.title.clone());
+                            let typed = typed.to_lowercase();
+                            picking
+                                .items
+                                .iter()
+                                .filter(|i| i.to_lowercase().contains(&typed))
+                                .take(MAX_ROWS)
+                                .cloned()
+                                .collect()
+                        }
+                        None => Vec::new(),
+                    },
                     "tab.goto" => self
                         .ws
                         .tabs

@@ -536,3 +536,121 @@ fn a_plugin_reads_writes_and_runs_as_its_permissions_allow() {
     );
     app.plugins.stop_all();
 }
+
+/// A Python 3 to run the sample plugin with, if this machine has one.
+fn python() -> Option<&'static str> {
+    ["python3", "python"].into_iter().find(|p| {
+        std::process::Command::new(p)
+            .args(["-c", "import sys; assert sys.version_info >= (3, 8)"])
+            .output()
+            .is_ok_and(|o| o.status.success())
+    })
+}
+
+#[test]
+fn the_sample_plugin_lists_todos_and_answers_the_agent() {
+    let Some(python) = python() else {
+        eprintln!("no Python 3: the sample plugin is not tried");
+        return;
+    };
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    let folder = root.join("config/plugins/todos");
+    std::fs::create_dir_all(&folder).unwrap();
+    let sample =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/plugins/todos");
+    std::fs::copy(sample.join("todos.py"), folder.join("todos.py")).unwrap();
+    let manifest = std::fs::read_to_string(sample.join("plugin.toml"))
+        .unwrap()
+        .replace(
+            "command = [\"python3\", \"todos.py\"]",
+            &format!("command = [\"{python}\", \"todos.py\"]"),
+        );
+    std::fs::write(folder.join("plugin.toml"), manifest).unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("src/lib.rs"),
+        "fn a() {}\n// TODO: sample-todo-41\n",
+    )
+    .unwrap();
+    let mut app = App::new_with_root(root);
+    app.load_plugins(Plugins::at(&root.join("config"), &root.join("data"), ""));
+    app.execute("plugins.enable", vec!["todos".into()]).unwrap();
+    app.execute("plugins.enable", vec!["todos".into()]).unwrap();
+    assert!(tool_names().contains(&"plugin__todos__find_todos".to_string()));
+
+    // Its command shows a page of them.
+    app.execute("plugin.todos.list", Vec::new()).unwrap();
+    let until = Instant::now() + Duration::from_secs(20);
+    loop {
+        app.tick();
+        let shown = crate::tests::screen(&mut app);
+        if shown.contains("src/lib.rs:2: // TODO: sample-todo-41") {
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "no page of TODOs: {shown}\n{}",
+            status(&app)
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Its tool answers the agent.
+    let (ok, text) = tool_call(&mut app, "plugin__todos__find_todos", json!({"dir": "src"}));
+    assert!(
+        ok && text.contains("src/lib.rs:2: // TODO: sample-todo-41"),
+        "{text}"
+    );
+
+    // It hears a save.
+    let lib = root.join("src/lib.rs");
+    app.process_requests(vec![robotou_core::Request::FileSaved(lib)]);
+    wait_status(&mut app, "todos: src/lib.rs: 1 TODO(s) left");
+    app.plugins.stop_all();
+}
+
+#[test]
+fn a_plugin_asks_the_user_to_pick_in_the_palette() {
+    let (mut app, _home) = app_with("picky", "");
+    app.execute("plugins.enable", vec!["picky".into()]).unwrap();
+    app.execute("plugins.enable", vec!["picky".into()]).unwrap();
+    let items = json!({"title": "Which branch?", "items": ["main", "feature x"]});
+    ask(&mut app, "picky", "ui/pick", items.clone());
+    let until = Instant::now() + Duration::from_secs(20);
+    while !matches!(app.mode, crate::modes::Mode::Palette(_)) {
+        app.tick();
+        assert!(Instant::now() < until, "the palette never opened");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let crate::modes::Mode::Palette(st) = &app.mode else {
+        unreachable!()
+    };
+    let labels: Vec<&str> = st.rows.iter().map(|r| r.label.as_str()).collect();
+    assert_eq!(labels, ["main", "feature x"]);
+    assert_eq!(st.signature.as_deref(), Some("Which branch?"));
+    // Chosen (as Enter on its row runs it): the plugin hears which.
+    app.mode = crate::modes::Mode::Normal;
+    app.execute("plugins.picked", vec!["feature x".into()])
+        .unwrap();
+    wait_status(
+        &mut app,
+        &format!("ok 101 {}", json!({"choice": "feature x", "index": 1})),
+    );
+    // Closed without a choice: null.
+    ask(&mut app, "picky", "ui/pick", items);
+    let until = Instant::now() + Duration::from_secs(20);
+    while app.plugins.picking.is_none() {
+        app.tick();
+        assert!(Instant::now() < until, "never asked");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    app.mode = crate::modes::Mode::Normal;
+    wait_status(&mut app, &format!("ok 102 {}", json!({"choice": null})));
+    let err = app
+        .execute("plugins.picked", vec!["main".into()])
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("no plugin is asking"), "{err}");
+    app.plugins.stop_all();
+}

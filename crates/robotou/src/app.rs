@@ -2381,6 +2381,9 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("plugins.reload", "Plugins: read again, restart")
             .slash("plugin reload")
             .args("[name]"),
+        CommandSpec::new("plugins.picked", "Plugins: answer a plugin's question")
+            .slash("plugin pick")
+            .args("<choice>"),
         CommandSpec::new("session.save", "Save session")
             .slash("session save")
             .args("[session]"),

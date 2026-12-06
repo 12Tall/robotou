@@ -839,6 +839,38 @@ fn rows(table: &toml::Table, text: &str) -> Vec<Row> {
         }));
     }
 
+    out.push(Row::Heading("Plugins"));
+    out.push(Row::Button(
+        "Plugins: list, enable, disable…",
+        String::new(),
+        Button::Command("plugins.list"),
+    ));
+    if let Some(toml::Value::Table(mcp)) = table.get("mcp") {
+        for name in mcp.keys() {
+            let enabled_path = path(&["mcp", name, "enabled"]);
+            let enabled = lookup(table, &enabled_path);
+            out.push(Row::Field(Field {
+                path: enabled_path,
+                label: format!("MCP {name}"),
+                help: "MCP server on: started with robotou, its tools offered to the agent",
+                control: Control::Toggle,
+                default: "true".into(),
+                value: enabled.map(shown),
+                on: enabled.and_then(toml::Value::as_bool).unwrap_or(true),
+            }));
+            let command_path = path(&["mcp", name, "command"]);
+            out.push(Row::Field(Field {
+                value: lookup(table, &command_path).map(shown),
+                path: command_path,
+                label: format!("  {}", tr("command")),
+                help: "Its command and arguments",
+                control: Control::Words,
+                default: String::new(),
+                on: false,
+            }));
+        }
+    }
+
     out.push(Row::Heading("Remote hosts"));
     let hosts = lookup(table, &path(&["remote", "hosts"]))
         .and_then(toml::Value::as_array)
@@ -1043,6 +1075,24 @@ mod tests {
             panic!()
         };
         assert!(names.iter().any(|n| n == "claude") && names.iter().any(|n| n == "ollama"));
+    }
+
+    #[test]
+    fn mcp_servers_are_switched_on_and_off_and_plugins_listed() {
+        let text = "[mcp.github]\ncommand = [\"github-mcp\", \"stdio\"]\n";
+        let form = Form::new(text);
+        let server = field(&form, "MCP github");
+        assert!(
+            server.on && server.value.is_none(),
+            "on unless switched off"
+        );
+        let out = apply(text, &Change::Set(server.path.clone(), Value::from(false))).unwrap();
+        assert!(out.contains("enabled = false"), "{out}");
+        assert!(!field(&Form::new(&out), "MCP github").on);
+        assert!(form
+            .rows
+            .iter()
+            .any(|row| matches!(row, Row::Button(_, _, Button::Command("plugins.list")))));
     }
 
     #[test]
