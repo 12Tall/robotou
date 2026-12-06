@@ -8,6 +8,7 @@
 
 pub mod grants;
 pub mod host;
+pub mod http;
 pub mod manifest;
 
 pub use grants::{Grants, Standing};

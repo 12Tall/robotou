@@ -502,6 +502,7 @@
 "The files tree follows changes on disk and on the host" = "ファイルツリーがディスクとホスト上の変更に追従する"
 "id destination root, then Enter" = "id destination root を入力して Enter"
 "Install a newer build by itself" = "新しいビルドを自動でインストール"
+"Its address" = "アドレス"
 "Its command and arguments" = "コマンドと引数"
 "Keep shells running after robotou quits" = "robotou 終了後もシェルを動かし続ける"
 "Key hints row: smart (learns), always or off" = "キーヒント行：smart（学習する）、always、off"

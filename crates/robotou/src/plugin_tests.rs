@@ -362,6 +362,47 @@ fn tool_names() -> Vec<String> {
 }
 
 #[test]
+fn the_agent_uses_the_tools_of_an_mcp_server_over_http() {
+    let (url, seen) = robotou_plugin::http::testing::serve(|r| {
+        let result = match r.body["method"].as_str() {
+            Some("initialize") => json!({"protocolVersion": "2025-06-18"}),
+            Some("tools/list") => json!({"tools": [{"name": "greet"}]}),
+            Some("tools/call") => json!({"content": [{"type": "text", "text":
+                format!("hello {}", r.body["params"]["arguments"]["who"])}]}),
+            _ => return (202, String::new(), String::new()),
+        };
+        let answer = json!({"jsonrpc": "2.0", "id": r.body["id"], "result": result});
+        let kind = "Content-Type: application/json\r\n".to_string();
+        (200, kind, answer.to_string())
+    });
+    let keys = tempfile::tempdir().unwrap();
+    let file = keys.path().join("key");
+    std::fs::write(&file, "k-77\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let file = toml::Value::String(file.to_string_lossy().into_owned());
+    let config = format!("\n[mcp.webby]\nurl = \"{url}?q=hidden\"\napi_key_file = {file}\n");
+    let (mut app, _home) = app_with("greet-http", &config);
+    let until = Instant::now() + Duration::from_secs(20);
+    while !tool_names().contains(&"mcp__webby__greet".to_string()) {
+        app.tick();
+        assert!(Instant::now() < until, "no tools; status: {}", status(&app));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let (ok, text) = tool_call(&mut app, "mcp__webby__greet", json!({"who": "Ada"}));
+    assert!(ok && text == "hello \"Ada\"", "{text}");
+    let seen = seen.lock().unwrap();
+    assert!(seen
+        .iter()
+        .all(|r| r.head.contains("authorization: bearer k-77")));
+    drop(seen);
+    app.plugins.stop_all();
+}
+
+#[test]
 fn the_agent_gets_the_tools_of_enabled_plugins_and_mcp_servers() {
     let mcp = format!(
         "\n[mcp.calc]\ncommand = {}\nenv = {{ CALC_MODE = \"exact\" }}\n",

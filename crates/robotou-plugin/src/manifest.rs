@@ -117,6 +117,8 @@ pub struct Manifest {
     pub tools: Vec<ToolDecl>,
     /// Added to its environment (an MCP server's `env`; none for a plugin).
     pub env: std::collections::BTreeMap<String, String>,
+    /// The address of an MCP server reached over HTTP, which has no `command`.
+    pub url: Option<String>,
 }
 
 /// A plugin name or a command id: lowercase letters, digits and `-`, starting with a letter.
@@ -183,6 +185,7 @@ impl Manifest {
             events: raw.events,
             tools: raw.tools,
             env: Default::default(),
+            url: None,
         })
     }
 
