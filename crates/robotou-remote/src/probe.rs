@@ -25,8 +25,6 @@ pub struct Capabilities {
     pub home: String,
     /// The login shell, `$SHELL`.
     pub shell: String,
-    /// tmux's `tmux -V` text when tmux is on the non-interactive PATH.
-    pub tmux: Option<String>,
     /// The path of a robotou on the host that has the terminal server (`robotou server`):
     /// `~/.robotou/bin/robotou`, else one on the non-interactive PATH.
     pub server: Option<String>,
@@ -43,16 +41,12 @@ impl Capabilities {
         self.os == "Windows"
     }
 
-    /// A one-line summary for the status line, e.g. `Linux x86_64 · tmux 3.5a · git · sftp`.
+    /// A one-line summary for the status line, e.g. `Linux x86_64 · robotou server · git · sftp`.
     pub fn summary(&self) -> String {
         let mut parts = vec![format!("{} {}", self.os, self.arch)];
         if self.server.is_some() {
             parts.push("robotou server".into());
         }
-        parts.push(match &self.tmux {
-            Some(version) => version.clone(),
-            None => t!("no tmux"),
-        });
         parts.push(if self.git.is_some() {
             "git".into()
         } else {
@@ -77,7 +71,6 @@ echo "os=$(uname -s)"
 echo "arch=$(uname -m)"
 echo "home=$HOME"
 echo "shell=$SHELL"
-if command -v tmux >/dev/null 2>&1; then echo "tmux=$(tmux -V)"; fi
 if command -v git >/dev/null 2>&1; then echo "git=$(command -v git)"; fi
 for p in "$HOME/.robotou/bin/robotou" "$(command -v robotou 2>/dev/null)"; do
   if [ -n "$p" ] && [ -x "$p" ]; then
@@ -123,7 +116,6 @@ pub fn parse(stdout: &str) -> Result<Capabilities, String> {
             "arch" => caps.arch = value,
             "home" => caps.home = value,
             "shell" => caps.shell = value,
-            "tmux" => caps.tmux = Some(value),
             "server" => caps.server = Some(value),
             "git" => caps.git = Some(value),
             "sftp" => caps.sftp_server = Some(value),
@@ -180,7 +172,7 @@ fn run_one(
 mod tests {
     use super::*;
 
-    const REPORT: &str = "Welcome to dev!\nrobotou-probe-begin\nhostname=dev\nos=Linux\narch=x86_64\nhome=/home/deb\nshell=/usr/bin/fish\ntmux=tmux 3.5a\nserver=/home/deb/.robotou/bin/robotou\ngit=/usr/bin/git\nsftp=/usr/lib/openssh/sftp-server\nrobotou-probe-end\n";
+    const REPORT: &str = "Welcome to dev!\nrobotou-probe-begin\nhostname=dev\nos=Linux\narch=x86_64\nhome=/home/deb\nshell=/usr/bin/fish\nserver=/home/deb/.robotou/bin/robotou\ngit=/usr/bin/git\nsftp=/usr/lib/openssh/sftp-server\nrobotou-probe-end\n";
 
     #[test]
     fn parses_a_report_and_ignores_a_banner() {
@@ -188,23 +180,19 @@ mod tests {
         assert_eq!(caps.os, "Linux");
         assert_eq!(caps.hostname, "dev");
         assert_eq!(caps.shell, "/usr/bin/fish");
-        assert_eq!(caps.tmux.as_deref(), Some("tmux 3.5a"));
         assert_eq!(
             caps.server.as_deref(),
             Some("/home/deb/.robotou/bin/robotou")
         );
-        assert_eq!(
-            caps.summary(),
-            "Linux x86_64 · robotou server · tmux 3.5a · git · sftp"
-        );
+        assert_eq!(caps.summary(), "Linux x86_64 · robotou server · git · sftp");
     }
 
     #[test]
     fn missing_tools_are_none_and_bad_reports_are_errors() {
         let bare = "robotou-probe-begin\r\nos=Linux\r\narch=armv7l\r\nhome=/root\r\nshell=/bin/ash\r\nrobotou-probe-end\r\n";
         let caps = parse(bare).unwrap();
-        assert_eq!(caps.tmux, None);
-        assert_eq!(caps.summary(), "Linux armv7l · no tmux · no git");
+        assert_eq!(caps.server, None);
+        assert_eq!(caps.summary(), "Linux armv7l · no git");
         assert!(parse("Welcome\n").is_err());
         assert!(parse("robotou-probe-begin\nos=Linux\n").is_err(), "cut off");
         assert!(

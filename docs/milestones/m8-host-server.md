@@ -424,3 +424,22 @@ terminal, restarting an attached program, a mark on the tab) is M8-5d.
   the server joined the `server_ssh` container test. App tests give the workspace or the
   connection a link that is never dialled where they only need one to exist.
 
+### As built in M8-6b2
+
+- **Host terminals only through the server.** `remote terminal` (and `term new`, `term run`,
+  resuming) always shows the server's session on the workspace's link; the ssh `-tt` line
+  with tmux, `server attach` or a plain login shell is gone, and so is tmux in the probe and
+  the status line. Sessions an older robotou left in tmux are not shown any more (the user
+  attaches to them by hand).
+- **The Sessions tab** lists, ends, interrupts and detaches host sessions through the link
+  (`list`, `kill`, `interrupt`, `detach_others`); the host's clock for idle times comes from
+  `info`, which now reports `now` (0 from an older v2 server: this machine's clock is used).
+  An old-named session is shown through the server, not restarted.
+- **`quit`** ends the workspace's host terminals with `kill` on the link.
+- What stays on ssh lines is only the bootstrap of M8-6b1 (probe, install upload,
+  `server stdio`) and `remote server remove` / the stop after an upgrade, which run the
+  installed binary. The quoting module stays for those lines.
+- Tests: the app's terminal tests run against an in-process server (Unix): the sessions are
+  made there, the sub-tabs attach to them, and quit, detach and end are checked by asking the
+  server what still runs.
+

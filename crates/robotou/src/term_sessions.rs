@@ -6,7 +6,6 @@
 //! line.
 
 use std::collections::HashMap;
-use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -14,11 +13,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{bail, Context as _};
 use robotou_core::t;
 use robotou_core::tmux::{
-    parse_list, AttachedRow, JobRow, SessionPlace, SessionRow, SessionsView, TmuxSession,
+    AttachedRow, JobRow, SessionPlace, SessionRow, SessionsView, TmuxSession,
 };
 use robotou_core::{PaneEvent, PaneKind};
-use robotou_remote::quote::sh_quote;
-use robotou_remote::{Capabilities, ConnectionState};
 use robotou_server::jobs::{JobInfo, JobState};
 use robotou_term::kept;
 
@@ -68,39 +65,34 @@ pub struct SessionsState {
     told: Option<(Sender<String>, Receiver<String>)>,
 }
 
-/// The line run on the host: ends `end` (exact names), then prints the host's clock and its
-/// kept terminals, tmux's and the robotou server's (nothing for one that is not there).
-fn host_line(end: &[String], caps: &Capabilities) -> String {
-    if caps.is_windows() {
-        // `cmd` has no Unix clock; PowerShell, on every Windows, has.
-        let clock = r#"powershell -NoProfile -NonInteractive -Command "[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()""#;
-        return [
-            crate::remote::host_end_line(caps, end),
-            clock.to_string(),
-            crate::remote::host_list_line(caps),
-        ]
-        .into_iter()
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join(" & ");
-    }
-    format!(
-        "{}date +%s; {}true",
-        crate::remote::host_end_line(caps, end),
-        crate::remote::host_list_line(caps)
-    )
-}
-
-/// Reads the host's answer to [`host_line`]: its clock, then its sessions.
-fn parse_host(text: &str) -> Result<(u64, Vec<TmuxSession>), String> {
-    let (first, rest) = text.split_once('\n').unwrap_or((text, ""));
-    let now = first.trim().parse().map_err(|_| {
-        t!(
-            "unexpected answer from the host: {first}",
-            first = first.trim()
-        )
-    })?;
-    Ok((now, parse_list(rest)))
+/// On the host, through its server: ends `end` (exact names), then its clock (this machine's
+/// when it does not say) and its kept terminals.
+fn host_sessions(
+    link: &robotou_remote::HostLink,
+    end: &[String],
+) -> std::io::Result<(u64, Vec<TmuxSession>)> {
+    link.with(|c| {
+        for name in end {
+            // Gone already is as good as ended.
+            let _ = c.kill(name);
+        }
+        let now = match c.info()?.now {
+            0 => now_here(),
+            now => now,
+        };
+        let sessions = c
+            .list()?
+            .into_iter()
+            .map(|s| TmuxSession {
+                name: s.name,
+                clients: s.clients,
+                activity: s.activity,
+                command: s.command,
+                dir: s.dir,
+            })
+            .collect();
+        Ok((now, sessions))
+    })
 }
 
 fn now_here() -> u64 {
@@ -231,17 +223,13 @@ impl App {
             .panes
             .get(&self.docks.terminal)
             .and_then(|pane| pane.kept_prefix());
+        // The host's terminals, in a remote workspace: `None` inside when it has no link.
         let host = self
             .remote
             .workspace
             .as_ref()
-            .map(|ws| ws.destination.clone());
-        let caps = match self.remote.connection.as_ref().map(|c| c.state()) {
-            Some(ConnectionState::Connected(caps)) => Some(caps.clone()),
-            _ => None,
-        };
+            .map(|ws| ws.files().host_link());
         let end = std::mem::take(&mut self.sessions.end_on_host);
-        let transport = Arc::clone(&self.remote.transport);
         let jobs_of = self.host_jobs_link();
         let others = self.sessions.others;
         let (tx, rx) = channel();
@@ -255,20 +243,9 @@ impl App {
                     .filter(|s| !prefix.is_empty() && s.name.starts_with(&prefix))
                     .collect())
             };
-            let host = host.map(|destination| {
-                let Some(caps) = caps else {
-                    return Err(t!("not connected to the host"));
-                };
-                let cancel = AtomicBool::new(false);
-                let out = transport
-                    .run(
-                        &destination,
-                        &host_line(&end, &caps),
-                        Duration::from_secs(10),
-                        &cancel,
-                    )
-                    .map_err(|e| e.to_string())?;
-                parse_host(&String::from_utf8_lossy(&out.stdout))
+            let host = host.map(|link| {
+                let link = link.ok_or_else(|| t!("no connection to the host's robotou server"))?;
+                host_sessions(&link, &end).map_err(|e| e.to_string())
             });
             let jobs = jobs_of.map(|(link, root)| {
                 let workspace = (!others).then_some(root.as_str());
@@ -470,32 +447,12 @@ impl App {
                 self.notify(t!("interrupted {name}", name));
             }
             SessionPlace::Host => {
-                let link = self.host_jobs_link().map(|(link, _)| link);
-                let tmux = self.host_tmux_line(&format!(
-                    "tmux send-keys -t {} C-c",
-                    sh_quote(&format!("={name}"))
-                ));
-                if link.is_none() && tmux.is_none() {
-                    bail!(t!("not connected to the host"));
-                }
-                let transport = Arc::clone(&self.remote.transport);
+                let (link, _) = self
+                    .host_jobs_link()
+                    .context(t!("no connection to the host's robotou server"))?;
                 let tell = self.teller();
                 std::thread::spawn(move || {
-                    let by_server = link.map(|link| link.with(|c| c.interrupt(&name)));
-                    let result = match (by_server, tmux) {
-                        (Some(Ok(())), _) => Ok(()),
-                        // A tmux session (or an older server): tmux types it.
-                        (_, Some((destination, line))) => {
-                            let cancel = AtomicBool::new(false);
-                            transport
-                                .run(&destination, &line, Duration::from_secs(10), &cancel)
-                                .map(drop)
-                                .map_err(|e| e.to_string())
-                        }
-                        (Some(Err(e)), None) => Err(e.to_string()),
-                        (None, None) => Err(t!("not connected to the host")),
-                    };
-                    let _ = tell.send(match result {
+                    let _ = tell.send(match link.with(|c| c.interrupt(&name)) {
                         Ok(()) => t!("interrupted {name}", name),
                         Err(e) => t!("cannot interrupt {name}: {e}", name, e),
                     });
@@ -533,61 +490,25 @@ impl App {
                     name = name.clone()
                 ));
             }
-            SessionPlace::Host => match self.host_jobs_link() {
-                Some((link, _)) => {
-                    let detached = name.clone();
-                    let tell = self.teller();
-                    std::thread::spawn(move || {
-                        let _ = tell.send(match link.with(|c| c.detach_others(&detached)) {
-                            Ok(0) => t!("no other terminal showed {name}", name = detached),
-                            Ok(n) => {
-                                t!("{name}: other terminals detached ({n})", n, name = detached)
-                            }
-                            Err(e) => t!("cannot detach {name}: {e}", name = detached, e),
-                        });
+            SessionPlace::Host => {
+                let (link, _) = self
+                    .host_jobs_link()
+                    .context(t!("no connection to the host's robotou server"))?;
+                let detached = name.clone();
+                let tell = self.teller();
+                std::thread::spawn(move || {
+                    let _ = tell.send(match link.with(|c| c.detach_others(&detached)) {
+                        Ok(0) => t!("no other terminal showed {name}", name = detached),
+                        Ok(n) => {
+                            t!("{name}: other terminals detached ({n})", n, name = detached)
+                        }
+                        Err(e) => t!("cannot detach {name}: {e}", name = detached, e),
                     });
-                }
-                None => {
-                    if shown_here {
-                        return Err(refuse());
-                    }
-                    let (destination, line) = self
-                        .host_tmux_line(&format!(
-                            "tmux detach-client -s {}",
-                            sh_quote(&format!("={name}"))
-                        ))
-                        .context(t!("not connected to the host"))?;
-                    let transport = Arc::clone(&self.remote.transport);
-                    let tell = self.teller();
-                    let detached = name.clone();
-                    std::thread::spawn(move || {
-                        let cancel = AtomicBool::new(false);
-                        let ran =
-                            transport.run(&destination, &line, Duration::from_secs(10), &cancel);
-                        let _ = tell.send(match ran {
-                            Ok(_) => t!(
-                                "detached the other terminals showing {name}",
-                                name = detached
-                            ),
-                            Err(e) => t!("cannot detach {name}: {e}", name = detached, e),
-                        });
-                    });
-                }
-            },
+                });
+            }
         }
         self.list_again_soon();
         Ok(())
-    }
-
-    /// The host and `line` to run there, when it is connected and has tmux.
-    fn host_tmux_line(&self, line: &str) -> Option<(String, String)> {
-        let ws = self.remote.workspace.as_ref()?;
-        match self.remote.connection.as_ref().map(|c| c.state()) {
-            Some(ConnectionState::Connected(caps)) if caps.tmux.is_some() && !caps.is_windows() => {
-                Some((ws.destination.clone(), format!("{line} 2>/dev/null; true")))
-            }
-            _ => None,
-        }
     }
 
     /// `sessions.restart <id>`: starts an attached program again (a language server).
@@ -878,19 +799,19 @@ impl App {
                     self.open_remote_terminal_named(extra, true)
                         .map_err(anyhow::Error::msg)?;
                 } else {
-                    // Under an old name: attached as it is, not started again if it ends.
-                    let destination = ws.destination.clone();
-                    let attach = format!("tmux attach -t {}", sh_quote(&format!("={name}")));
-                    let mut args = vec![
+                    // Under an old name: shown as it is through the server, not started again
+                    // if it ends.
+                    let dir = if ws.windows {
+                        robotou_remote::windows::native_path(&root)
+                    } else {
+                        root.clone()
+                    };
+                    let args = [
                         format!("{name} (host)"),
-                        self.remote
-                            .ssh
-                            .options
-                            .program
-                            .to_string_lossy()
-                            .into_owned(),
+                        robotou_term::session::HOST_PROGRAM.to_string(),
+                        name.to_string(),
+                        dir,
                     ];
-                    args.extend(self.remote.ssh.terminal_args(&destination, &attach));
                     self.run_on_terminal("term.open_command", &args);
                 }
             }
@@ -1063,61 +984,5 @@ mod tests {
             None,
         );
         assert!(lost.failed && lost.state == "ended: host restarted");
-    }
-
-    #[test]
-    fn a_windows_host_is_asked_through_cmd() {
-        let caps = Capabilities {
-            os: "Windows".into(),
-            server: Some(r"C:\r.exe".into()),
-            ..Capabilities::default()
-        };
-        let line = host_line(&["s".into()], &caps);
-        assert!(
-            line.starts_with(r"call C:\r.exe server kill s 2>nul & powershell "),
-            "{line}"
-        );
-        assert!(
-            line.ends_with(r" & call C:\r.exe server list 2>nul"),
-            "{line}"
-        );
-        assert!(!line.contains("date"), "{line}");
-    }
-
-    #[test]
-    fn the_host_is_asked_for_its_clock_and_sessions_after_ending_any() {
-        let tmux = Capabilities {
-            tmux: Some("tmux 3.5a".into()),
-            ..Default::default()
-        };
-        let line = host_line(&["robotou-dev".into()], &tmux);
-        assert!(
-            line.starts_with("tmux kill-session -t =robotou-dev 2>/dev/null; date +%s; "),
-            "{line}"
-        );
-        assert!(
-            line.contains("tmux list-sessions -F '#{session_attached}"),
-            "{line}"
-        );
-        assert!(!line.contains("server"), "{line}");
-        let both = Capabilities {
-            server: Some("/home/deb/.robotou/bin/robotou".into()),
-            ..tmux
-        };
-        let line = host_line(&["robotou-dev".into()], &both);
-        assert!(
-            line.contains("/home/deb/.robotou/bin/robotou server kill robotou-dev 2>/dev/null; "),
-            "{line}"
-        );
-        assert!(
-            line.ends_with("/home/deb/.robotou/bin/robotou server list 2>/dev/null; true"),
-            "{line}"
-        );
-        let (now, list) =
-            parse_host("1700000100\n1\t1700000000\tbash\trobotou-dev-p-00aa11bb\t/home/deb/p\n")
-                .unwrap();
-        assert_eq!(now, 1_700_000_100);
-        assert_eq!(list[0].name, "robotou-dev-p-00aa11bb");
-        assert!(parse_host("").is_err());
     }
 }

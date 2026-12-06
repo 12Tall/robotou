@@ -301,7 +301,7 @@ before (`tmux -L robotou`) stay there and are still reattached and listed:
   never reattached under it.
 
 **Sessions** (`sessions`, or File → Terminal sessions) is a tab listing the workspace's terminal
-sessions kept here and, in a remote workspace, kept in tmux on its host. Each row shows whether a
+sessions kept here and, in a remote workspace, kept by robotou's server on its host. Each row shows whether a
 terminal shows it (green `here`; yellow `elsewhere`, another robotou or terminal; grey
 `detached`), how long it has been idle, the program in front, its name and its folder. It lists
 them again every 3 seconds while open (`r` at once). Enter shows the session in the terminal
@@ -587,20 +587,17 @@ While a remote workspace is open:
 
 - sessions keep the local project, so the next start opens it as before;
 - the terminal panel is on the host: showing it (Alt+F12) opens a terminal there, and Alt+T or
-  `term new [name]` opens another (`<profile> (remote) 2`, … each its own tmux session). Local
+  `term new [name]` opens another (`<profile> (remote) 2`, … each its own kept session). Local
   sessions restored from the last run stay until closed; no new local shell starts;
-- `remote terminal` opens a sub-tab `<profile> (remote)` in the terminal panel. When the host
-  has robotou with its terminal server (`~/.robotou/bin/robotou`, or `robotou` on its PATH), or
-  tmux, it is the workspace's own kept session, `robotou-<profile>-<folder>-<hash of the root>`
-  (two folders on one host never share one), in robotou's server there (a session tmux keeps
-  already stays in tmux); `ssh status` shows `robotou server` when the host has it. When the
-  workspace's files go through that server, the terminal is shown on the same connection (no
-  extra `ssh`). What runs in
-  it keeps running if the connection drops, the sub-tab shows `(reconnecting in Ns)` and reattaches by itself (up to 3 tries, 1 s doubling;
-  then it shows `(ended)` and the session keeps running on the host),
-  and `remote terminal` later, even after `detach`, reattaches to it; `quit` ends it. Typing `exit`
-  in it ends it for good. Without either it is a plain login shell, which ends with the
-  connection. `remote close` closes the sub-tab and leaves the session running on the host (end
+- `remote terminal` opens a sub-tab `<profile> (remote)` in the terminal panel: the workspace's
+  own session, `robotou-<profile>-<folder>-<hash of the root>` (two folders on one host never
+  share one), kept by robotou's server on the host and shown on the workspace's connection (no
+  extra `ssh`). What runs in it keeps running if the connection drops, the sub-tab shows
+  `(reconnecting in Ns)` and reattaches by itself (up to 3 tries, 1 s doubling; then it shows
+  `(ended)` and the session keeps running on the host), and `remote terminal` later, even after
+  `detach`, reattaches to it; `quit` ends it. Typing `exit` in it ends it for good. Sessions an
+  older robotou left in tmux on the host are not shown any more: attach to them there by hand
+  (`tmux attach`). `remote close` closes the sub-tab and leaves the session running on the host (end
   it with `exit`, in the Sessions tab, or with `robotou server kill <name>` there;
   `robotou server interrupt <name>` types Ctrl+C into it);
 - `remote server install` puts robotou's server on a host that has none, or upgrades one too old
@@ -613,11 +610,10 @@ While a remote workspace is open:
   SHA-256 here and on the host and that it runs there, then reconnects so `ssh status` shows it.
   `remote server remove` (also asked twice) stops that server, ending the terminals it keeps, and
   deletes what install put there;
-- tmux takes Esc, like any full-screen program; robotou's shortcuts still work, and the hint line
+- a full-screen program in it takes Esc; robotou's shortcuts still work, and the hint line
   says so: Alt+F12 leaves the terminal panel, Ctrl+Shift+A opens the actions;
 - the git panel shows the repository on the host: log, changes, diffs, staging, commit and push
-  all run there (started by robotou's server on the host when it has one, otherwise
-  `ssh <host> -- cd <dir> && git …`; never prompting), and changed files are
+  all run there (started by robotou's server on the host; never prompting), and changed files are
   coloured and badged (M, A, U, D; ● on a folder holding changes) in the files tree. A repository whose top level is above the workspace root works
   too. The editor's change marks in the gutter are not shown for remote files yet;
 - `term run <command>` types the command into the remote terminal (opening it when needed), so it runs

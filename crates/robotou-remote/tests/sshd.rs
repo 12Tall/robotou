@@ -66,7 +66,7 @@ fn each_host_answers_as_itself() {
         unreachable!()
     };
     assert_eq!(caps.home, "/home/robotou");
-    assert!(caps.tmux.is_some() && caps.git.is_some(), "{caps:?}");
+    assert!(caps.git.is_some(), "{caps:?}");
 }
 
 #[test]

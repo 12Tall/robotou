@@ -338,7 +338,7 @@ impl TerminalPane {
                 return Ok(());
             }
             // An ended one (it gave up reconnecting, say) is started afresh in its place, which
-            // with tmux on the host reattaches to the session still running there.
+            // on a host shows the session its server still runs there.
             self.sessions.remove(index);
         }
         let mut session = if self.detached {

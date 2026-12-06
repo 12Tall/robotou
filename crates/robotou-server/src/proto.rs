@@ -221,6 +221,9 @@ pub struct HostInfo {
     /// name, with where they are.
     #[serde(default)]
     pub tools: BTreeMap<String, String>,
+    /// The host's clock, in seconds since the epoch; 0 from a server that does not say.
+    #[serde(default)]
+    pub now: u64,
 }
 
 /// What a client asks for.
