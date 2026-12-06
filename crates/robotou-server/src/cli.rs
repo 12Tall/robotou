@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use robotou_core::t;
 
-use crate::client::{no_server, Client};
+use crate::client::{no_server, other_version, Client};
 use crate::place::Place;
 
 /// How long a server with nothing to do waits before it exits.
@@ -13,7 +13,7 @@ pub const IDLE: Duration = Duration::from_secs(60);
 
 /// The usage text.
 pub fn usage() -> String {
-    t!("usage: robotou server run | attach <name> [--cwd <folder>] [--shell <program>] | list | kill <name> | stop | status | uninstall")
+    t!("usage: robotou server run | attach <name> [--cwd <folder>] [--shell <program>] | stdio | list | kill <name> | stop | status | uninstall")
 }
 
 /// Runs `robotou server <args>`; the process's exit code.
@@ -79,6 +79,12 @@ fn run(args: &[String]) -> Result<i32, String> {
                 Err(e) => Err(e.to_string()),
             }
         }
+        Some("stdio") => {
+            crate::stdio::relay(&place, &exe, std::io::stdin(), std::io::stdout())
+                .map_err(|e| e.to_string())?;
+            // The copy from standard input may still be waiting on it.
+            std::process::exit(0)
+        }
         Some("list") => {
             // The columns of `robotou_core::tmux::LIST_FORMAT`, so one reader reads both.
             for s in connect(&place)?.list().map_err(|e| e.to_string())? {
@@ -95,12 +101,17 @@ fn run(args: &[String]) -> Result<i32, String> {
             Ok(0)
         }
         Some("stop") => match Client::connect(&place) {
-            Ok(mut client) => client.stop().map(|()| 0).map_err(|e| e.to_string()),
+            Ok(client) => client.stop().map(|()| 0).map_err(|e| e.to_string()),
             Err(e) if no_server(&e) => Ok(0),
+            Err(e) if other_version(&e).is_some_and(|v| v < crate::proto::VERSION) => {
+                crate::legacy::stop(&place)
+                    .map(|()| 0)
+                    .map_err(|e| e.to_string())
+            }
             Err(e) => Err(e.to_string()),
         },
         Some("status") => match Client::connect(&place) {
-            Ok(mut client) => {
+            Ok(client) => {
                 let n = client.list().map_err(|e| e.to_string())?.len();
                 println!("{}", t!("running: {n} sessions", n));
                 Ok(0)
@@ -108,6 +119,11 @@ fn run(args: &[String]) -> Result<i32, String> {
             Err(e) if no_server(&e) => {
                 println!("{}", t!("not running"));
                 Ok(3)
+            }
+            Err(e) if other_version(&e).is_some_and(|v| v < crate::proto::VERSION) => {
+                let n = crate::legacy::sessions(&place).map_err(|e| e.to_string())?;
+                println!("{}", t!("an older server is running: {n} sessions", n));
+                Ok(0)
             }
             Err(e) => Err(e.to_string()),
         },
@@ -122,8 +138,11 @@ fn uninstall(place: &Place, exe: &std::path::Path) -> Result<i32, String> {
     // Only a running server is asked: with none, nothing waits on a pipe.
     if crate::daemon::holds(place) {
         match Client::connect(place) {
-            Ok(mut client) => client.stop().map_err(|e| e.to_string())?,
+            Ok(client) => client.stop().map_err(|e| e.to_string())?,
             Err(e) if no_server(&e) => {}
+            Err(e) if other_version(&e).is_some() => {
+                crate::legacy::stop(place).map_err(|e| e.to_string())?;
+            }
             Err(e) => return Err(e.to_string()),
         }
     }

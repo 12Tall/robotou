@@ -1,19 +1,30 @@
 //! The wire format between robotou and its server: length-prefixed frames of one kind each.
 //!
 //! A frame is a 4-byte big-endian length (of what follows), a kind byte and a body of at most
-//! [`MAX_BODY`] bytes. Control frames carry JSON; [`Kind::Input`] and [`Kind::Output`] carry the
-//! terminal's bytes as they are.
+//! [`MAX_BODY`] bytes. Control frames carry JSON. Version 2 carries many streams on one
+//! connection as **channels**: the server opens one for each terminal it shows (and, later, each
+//! file read, process and forward), names it in its reply, and both ends then send [`Kind::Data`]
+//! on it. A sender may have at most [`WINDOW`] bytes on a channel that the reader has not handed
+//! back with [`Kind::Credit`], so one busy channel never holds up the others. See
+//! `docs/milestones/m8-host-server.md`.
 
+use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// The protocol version both ends must speak.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// The largest body a frame may carry. A bigger one ends the connection.
 pub const MAX_BODY: usize = 1 << 20;
+
+/// The most bytes one [`Kind::Data`] frame carries, so frames of different channels interleave.
+pub const CHUNK: usize = 64 * 1024;
+
+/// The bytes a sender may have on a channel that the reader has not handed back yet.
+pub const WINDOW: u64 = 256 * 1024;
 
 /// What a frame is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,12 +38,12 @@ pub enum Kind {
     Request = 3,
     /// Server → client: [`Reply`].
     Reply = 4,
-    /// Client → server: keys for the attached session.
-    Input = 5,
-    /// Server → client: what the attached session printed.
-    Output = 6,
-    /// Server → client: [`Event`].
-    Event = 7,
+    /// Either way: bytes on a channel (see [`Frame::data`]).
+    Data = 8,
+    /// Either way: the reader of a channel takes this many more bytes (see [`Frame::credit`]).
+    Credit = 9,
+    /// Either way: a channel ended (see [`Frame::close`]).
+    Close = 10,
 }
 
 impl Kind {
@@ -42,9 +53,9 @@ impl Kind {
             2 => Kind::Welcome,
             3 => Kind::Request,
             4 => Kind::Reply,
-            5 => Kind::Input,
-            6 => Kind::Output,
-            7 => Kind::Event,
+            8 => Kind::Data,
+            9 => Kind::Credit,
+            10 => Kind::Close,
             _ => return None,
         })
     }
@@ -76,6 +87,54 @@ impl Frame {
     /// The body read as JSON of type `T`.
     pub fn parse<T: for<'de> Deserialize<'de>>(&self) -> io::Result<T> {
         serde_json::from_slice(&self.body).map_err(|e| invalid(format!("bad {:?}: {e}", self.kind)))
+    }
+
+    /// `bytes` on `channel`: its 4-byte id, then the bytes.
+    pub fn data(channel: u32, bytes: &[u8]) -> Frame {
+        let mut body = Vec::with_capacity(4 + bytes.len());
+        body.extend_from_slice(&channel.to_be_bytes());
+        body.extend_from_slice(bytes);
+        Frame::new(Kind::Data, body)
+    }
+
+    /// The reader of `channel` takes `bytes` more: the id, then a 4-byte count.
+    pub fn credit(channel: u32, bytes: u32) -> Frame {
+        let mut body = channel.to_be_bytes().to_vec();
+        body.extend_from_slice(&bytes.to_be_bytes());
+        Frame::new(Kind::Credit, body)
+    }
+
+    /// `channel` ended, as `how` says: the id, then [`Closed`] as JSON.
+    pub fn close(channel: u32, how: &Closed) -> Frame {
+        let mut body = channel.to_be_bytes().to_vec();
+        body.extend(serde_json::to_vec(how).expect("protocol values serialize"));
+        Frame::new(Kind::Close, body)
+    }
+
+    /// The channel of a `Data`, `Credit` or `Close` frame, and the rest of its body.
+    pub fn channel(&self) -> io::Result<(u32, &[u8])> {
+        match self.body.split_first_chunk::<4>() {
+            Some((id, rest)) => Ok((u32::from_be_bytes(*id), rest)),
+            None => Err(invalid(format!("a {:?} without a channel", self.kind))),
+        }
+    }
+
+    /// A `Credit` frame's channel and count.
+    pub fn parse_credit(&self) -> io::Result<(u32, u32)> {
+        let (channel, rest) = self.channel()?;
+        let count = <[u8; 4]>::try_from(rest).map_err(|_| invalid("a bad credit".into()))?;
+        Ok((channel, u32::from_be_bytes(count)))
+    }
+
+    /// A `Close` frame's channel and how it ended.
+    pub fn parse_close(&self) -> io::Result<(u32, Closed)> {
+        let (channel, rest) = self.channel()?;
+        let how = if rest.is_empty() {
+            Closed::default()
+        } else {
+            serde_json::from_slice(rest).map_err(|e| invalid(format!("bad Close: {e}")))?
+        };
+        Ok((channel, how))
     }
 }
 
@@ -120,7 +179,9 @@ pub fn read_frame(input: &mut impl Read) -> io::Result<Option<Frame>> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hello {
     pub version: u32,
-    /// The hex token from the server's token file.
+    /// The hex token from the server's token file. Empty from a client behind
+    /// `robotou server stdio`, which puts the token in on its way to the server.
+    #[serde(default)]
     pub token: String,
 }
 
@@ -134,16 +195,43 @@ pub struct Welcome {
     /// Set when the server refuses the client; the connection then ends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The machine the server runs on (version 2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub info: Option<HostInfo>,
+}
+
+/// The machine a server runs on, as [`Op::Info`] and [`Welcome`] report it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostInfo {
+    /// `linux` or `windows` (Rust's names).
+    pub os: String,
+    /// `x86_64`, `aarch64`, … (Rust's names).
+    pub arch: String,
+    /// The user's home folder.
+    pub home: String,
+    /// The shell a new terminal gets.
+    pub shell: String,
+    /// The robotou version of the server.
+    pub version: String,
+    /// The programs found on the server's `PATH` among those robotou uses (`git`, `gdb`), by
+    /// name, with where they are.
+    #[serde(default)]
+    pub tools: BTreeMap<String, String>,
 }
 
 /// What a client asks for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Op {
+    /// The machine the server runs on: [`HostInfo`].
+    Info,
+    /// Where each of `names` is on the server's `PATH`: an object of the ones found.
+    Which { names: Vec<String> },
     /// The sessions running.
     List,
-    /// Show the session `name` on this connection, making it (running `shell` in `cwd`) when
-    /// it is not there. The reply is followed by an `Output` frame with its current screen.
+    /// Show the session `name` on a new channel, making it (running `shell` in `cwd`) when it is
+    /// not there. The reply is [`Opened`]; the channel's first data is the current screen. Data
+    /// sent on the channel is typed into the session; closing it stops showing it.
     Attach {
         name: String,
         cwd: String,
@@ -153,12 +241,35 @@ pub enum Op {
         rows: u16,
         cols: u16,
     },
-    /// The attached session's new size.
-    Resize { rows: u16, cols: u16 },
+    /// A new size for the session shown on `channel`.
+    Resize { channel: u32, rows: u16, cols: u16 },
     /// End the session `name`.
     Kill { name: String },
     /// End every session and the server.
     Stop,
+    /// This client is done: the server ends the connection.
+    Bye,
+}
+
+/// The reply to an operation that opens a channel. A client knows a reply opens one by its
+/// `channel` field, before the channel's first data.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Opened {
+    pub channel: u32,
+    /// Attach: whether the session was made now.
+    #[serde(default)]
+    pub created: bool,
+}
+
+/// How a channel ended.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Closed {
+    /// The exit code of the program behind it, when it ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<u32>,
+    /// Why it was cut off, when it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// A request: an operation and the id its reply carries.
@@ -205,6 +316,12 @@ impl Reply {
             }),
         }
     }
+
+    /// The channel this reply opens, if it opens one.
+    pub fn opened(&self) -> Option<u32> {
+        let channel = self.ok.as_ref()?.get("channel")?.as_u64()?;
+        u32::try_from(channel).ok()
+    }
 }
 
 /// One session, as [`Op::List`] reports it.
@@ -219,14 +336,6 @@ pub struct SessionInfo {
     pub command: String,
     /// The folder its shell is in, where the system tells (Linux); else where it started.
     pub dir: String,
-}
-
-/// Something that happened to the attached session.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Event {
-    /// Its program ended with this code.
-    Exited { code: u32 },
 }
 
 #[cfg(test)]
@@ -244,28 +353,26 @@ mod tests {
             },
         );
         write_frame(&mut wire, &hello).unwrap();
-        write_frame(&mut wire, &Frame::new(Kind::Input, b"ls\r".to_vec())).unwrap();
+        write_frame(&mut wire, &Frame::data(3, b"ls\r")).unwrap();
         let mut input = wire.as_slice();
         let first = read_frame(&mut input).unwrap().unwrap();
         assert_eq!(first.kind, Kind::Hello);
         assert_eq!(first.parse::<Hello>().unwrap().token, "ab");
-        assert_eq!(
-            read_frame(&mut input).unwrap().unwrap(),
-            Frame::new(Kind::Input, b"ls\r".to_vec())
-        );
+        let data = read_frame(&mut input).unwrap().unwrap();
+        assert_eq!(data.channel().unwrap(), (3, &b"ls\r"[..]));
         assert_eq!(read_frame(&mut input).unwrap(), None, "a clean end");
     }
 
     #[test]
     fn oversized_unknown_and_cut_frames_are_errors() {
-        let big = Frame::new(Kind::Output, vec![0; MAX_BODY + 1]);
+        let big = Frame::new(Kind::Data, vec![0; MAX_BODY + 1]);
         assert!(write_frame(&mut Vec::new(), &big).is_err());
         let mut wire = ((MAX_BODY + 2) as u32).to_be_bytes().to_vec();
-        wire.push(6);
+        wire.push(8);
         assert!(read_frame(&mut wire.as_slice()).is_err(), "too long");
         let wire = [0, 0, 0, 1, 99];
         assert!(read_frame(&mut wire.as_slice()).is_err(), "unknown kind");
-        let wire = [0, 0, 0, 5, 6, b'a'];
+        let wire = [0, 0, 0, 5, 8, b'a'];
         assert!(read_frame(&mut wire.as_slice()).is_err(), "cut short");
     }
 
@@ -287,5 +394,28 @@ mod tests {
         assert_eq!(serde_json::from_value::<Request>(json).unwrap(), request);
         let stop: Request = serde_json::from_str(r#"{"id":1,"op":"stop"}"#).unwrap();
         assert_eq!(stop.op, Op::Stop);
+    }
+
+    #[test]
+    fn channel_frames_carry_their_channel() {
+        assert_eq!(Frame::credit(7, 4096).parse_credit().unwrap(), (7, 4096));
+        let how = Closed {
+            code: Some(3),
+            error: None,
+        };
+        assert_eq!(Frame::close(9, &how).parse_close().unwrap(), (9, how));
+        assert!(Frame::new(Kind::Data, vec![1, 2]).channel().is_err());
+        assert!(Frame::new(Kind::Credit, vec![0, 0, 0, 1])
+            .parse_credit()
+            .is_err());
+        let reply = Reply::ok(
+            1,
+            Opened {
+                channel: 5,
+                created: true,
+            },
+        );
+        assert_eq!(reply.opened(), Some(5));
+        assert_eq!(Reply::ok(2, ()).opened(), None);
     }
 }

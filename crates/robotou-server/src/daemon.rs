@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -14,9 +14,10 @@ use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize}
 
 use crate::place::Place;
 use crate::proto::{
-    read_frame, write_frame, Event, Frame, Hello, Kind, Op, Reply, Request, SessionInfo, Welcome,
-    MAX_BODY, VERSION,
+    read_frame, write_frame, Closed, Frame, Hello, Kind, Op, Opened, Reply, Request, SessionInfo,
+    Welcome, CHUNK, VERSION,
 };
+use crate::window::{Taken, Window};
 
 /// Rows of scrollback each session keeps.
 const SCROLLBACK: usize = 10_000;
@@ -493,6 +494,27 @@ fn watch_exit(server: &Server, session: &Arc<Session>) {
 struct Conn {
     stream: Stream,
     write: Mutex<()>,
+    channels: Mutex<HashMap<u32, Showing>>,
+    next_channel: AtomicU32,
+}
+
+/// A session shown on one of a connection's channels.
+struct Showing {
+    session: Arc<Session>,
+    /// Its id among the session's subscribers.
+    subscriber: u64,
+    /// What the client still takes of its output.
+    window: Arc<Window>,
+    /// The client's keys, typed into the session by a thread of the channel's own, so a program
+    /// that does not read its input holds up only this channel, not the connection.
+    keys: Sender<Vec<u8>>,
+}
+
+impl Showing {
+    fn end(&self) {
+        self.session.unsubscribe(self.subscriber);
+        self.window.close();
+    }
 }
 
 impl Conn {
@@ -503,6 +525,13 @@ impl Conn {
 
     fn reply(&self, reply: &Reply) -> io::Result<()> {
         self.send(&Frame::json(Kind::Reply, reply))
+    }
+
+    /// Stops showing what `channel` shows; what it showed, if it was still open.
+    fn drop_channel(&self, channel: u32) -> Option<Showing> {
+        let showing = lock(&self.channels).remove(&channel)?;
+        showing.end();
+        Some(showing)
     }
 
     /// Ends the connection under the threads that read and write it: their calls fail.
@@ -535,44 +564,68 @@ fn serve_client(server: &Arc<Server>, stream: Stream) {
     let conn = Arc::new(Conn {
         stream,
         write: Mutex::new(()),
+        channels: Mutex::new(HashMap::new()),
+        next_channel: AtomicU32::new(1),
     });
     let id = server.next_id.fetch_add(1, Ordering::Relaxed);
     lock(&server.conns).insert(id, Arc::clone(&conn));
-    serve_conn(server, &conn, id);
+    serve_conn(server, &conn);
     lock(&server.conns).remove(&id);
 }
 
-fn serve_conn(server: &Arc<Server>, conn: &Arc<Conn>, id: u64) {
+fn serve_conn(server: &Arc<Server>, conn: &Arc<Conn>) {
     if !welcome(server, conn) {
         return;
     }
     let _ = conn.stream.set_recv_timeout(None);
-    let mut attached: Option<Arc<Session>> = None;
     while let Ok(Some(frame)) = read_frame(&mut &conn.stream) {
         match frame.kind {
-            Kind::Input => {
-                if let Some(session) = &attached {
-                    session.write(&frame.body);
+            Kind::Data => {
+                let Ok((channel, bytes)) = frame.channel() else {
+                    break;
+                };
+                // At most a window of keys waits: the client sends no more until they are typed.
+                if let Some(showing) = lock(&conn.channels).get(&channel) {
+                    let _ = showing.keys.send(bytes.to_vec());
                 }
+            }
+            Kind::Credit => {
+                let Ok((channel, n)) = frame.parse_credit() else {
+                    break;
+                };
+                if let Some(showing) = lock(&conn.channels).get(&channel) {
+                    showing.window.give(n);
+                }
+            }
+            Kind::Close => {
+                let Ok((channel, _)) = frame.parse_close() else {
+                    break;
+                };
+                conn.drop_channel(channel);
             }
             Kind::Request => {
                 let Ok(request) = frame.parse::<Request>() else {
                     break;
                 };
-                let stop = request.op == Op::Stop;
-                if handle(server, conn, id, &mut attached, request).is_err() {
-                    break;
-                }
-                if stop {
-                    server.shut_down();
-                    break;
+                match request.op {
+                    Op::Bye => break,
+                    Op::Stop => {
+                        let _ = conn.reply(&Reply::ok(request.id, ()));
+                        server.shut_down();
+                        break;
+                    }
+                    _ => {
+                        if handle(server, conn, request).is_err() {
+                            break;
+                        }
+                    }
                 }
             }
             _ => break,
         }
     }
-    if let Some(session) = attached {
-        session.unsubscribe(id);
+    for (_, showing) in lock(&conn.channels).drain() {
+        showing.end();
     }
 }
 
@@ -592,26 +645,24 @@ fn welcome(server: &Server, conn: &Conn) -> bool {
         Some(_) => None,
     };
     let refused = error.is_some();
+    let info = (!refused).then(crate::host::info);
     let _ = conn.send(&Frame::json(
         Kind::Welcome,
         &Welcome {
             version: VERSION,
             server: env!("CARGO_PKG_VERSION").to_string(),
             error,
+            info,
         },
     ));
     !refused
 }
 
-fn handle(
-    server: &Arc<Server>,
-    conn: &Arc<Conn>,
-    id: u64,
-    attached: &mut Option<Arc<Session>>,
-    request: Request,
-) -> io::Result<()> {
+fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Result<()> {
     let rid = request.id;
     match request.op {
+        Op::Info => conn.reply(&Reply::ok(rid, crate::host::info())),
+        Op::Which { names } => conn.reply(&Reply::ok(rid, crate::host::which_all(&names))),
         Op::List => {
             let mut list: Vec<SessionInfo> =
                 lock(&server.sessions).values().map(|s| s.info()).collect();
@@ -625,28 +676,52 @@ fn handle(
             rows,
             cols,
         } => {
-            if attached.is_some() {
-                return conn.reply(&Reply::error(rid, "attached", "already attached"));
-            }
             let (session, created) = match server.start_session(&name, &cwd, &shell, rows, cols) {
                 Ok(started) => started,
                 Err(e) => return conn.reply(&Reply::error(rid, "spawn", e.to_string())),
             };
             session.resize(rows, cols);
-            let (rx, pending) = session.subscribe(id);
-            conn.reply(&Reply::ok(rid, serde_json::json!({ "created": created })))?;
+            let channel = conn.next_channel.fetch_add(1, Ordering::Relaxed);
+            let subscriber = server.next_id.fetch_add(1, Ordering::Relaxed);
+            let (rx, pending) = session.subscribe(subscriber);
+            let window = Arc::new(Window::default());
+            let (keys, typed) = channel_of_keys();
+            {
+                let conn = Arc::clone(conn);
+                let session = Arc::clone(&session);
+                std::thread::spawn(move || type_keys(&conn, channel, &session, &typed));
+            }
+            lock(&conn.channels).insert(
+                channel,
+                Showing {
+                    session,
+                    subscriber,
+                    window: Arc::clone(&window),
+                    keys,
+                },
+            );
+            // The reply first: the client learns of the channel before its first data.
+            conn.reply(&Reply::ok(rid, Opened { channel, created }))?;
             let conn = Arc::clone(conn);
-            std::thread::spawn(move || forward(&conn, &rx, &pending));
-            *attached = Some(session);
+            std::thread::spawn(move || forward(&conn, channel, &rx, &pending, &window));
             Ok(())
         }
-        Op::Resize { rows, cols } => match attached {
-            Some(session) => {
-                session.resize(rows, cols);
-                conn.reply(&Reply::ok(rid, ()))
+        Op::Resize {
+            channel,
+            rows,
+            cols,
+        } => {
+            let session = lock(&conn.channels)
+                .get(&channel)
+                .map(|s| Arc::clone(&s.session));
+            match session {
+                Some(session) => {
+                    session.resize(rows, cols);
+                    conn.reply(&Reply::ok(rid, ()))
+                }
+                None => conn.reply(&Reply::error(rid, "closed", "no such channel")),
             }
-            None => conn.reply(&Reply::error(rid, "detached", "no session attached")),
-        },
+        }
         Op::Kill { name } => {
             let session = lock(&server.sessions).get(&name).cloned();
             match session {
@@ -657,29 +732,77 @@ fn handle(
                 None => conn.reply(&Reply::error(rid, "missing", format!("no session {name}"))),
             }
         }
-        Op::Stop => conn.reply(&Reply::ok(rid, ())),
+        // Handled by the connection's loop.
+        Op::Stop | Op::Bye => conn.reply(&Reply::ok(rid, ())),
     }
 }
 
-/// Writes a session's output to a client until the session ends or the client goes.
-fn forward(conn: &Conn, rx: &Receiver<Out>, pending: &AtomicUsize) {
-    for out in rx {
-        let sent = match out {
-            Out::Bytes(bytes) => {
-                let sent = bytes
-                    .chunks(MAX_BODY)
-                    .try_for_each(|chunk| conn.send(&Frame::new(Kind::Output, chunk.to_vec())));
-                pending.fetch_sub(bytes.len(), Ordering::Relaxed);
-                sent
-            }
-            Out::Exited(code) => {
-                let _ = conn.send(&Frame::json(Kind::Event, &Event::Exited { code }));
-                break;
-            }
-        };
-        if sent.is_err() {
+fn channel_of_keys() -> (Sender<Vec<u8>>, Receiver<Vec<u8>>) {
+    channel()
+}
+
+/// Types the keys sent on `channel` into `session`, handing each batch back as credit once it is
+/// typed, until the channel ends.
+fn type_keys(conn: &Conn, channel: u32, session: &Session, keys: &Receiver<Vec<u8>>) {
+    for bytes in keys {
+        session.write(&bytes);
+        let n = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+        if conn.send(&Frame::credit(channel, n)).is_err() {
             break;
         }
+    }
+}
+
+/// Writes a session's output to a client's channel, as the client's credit allows, until the
+/// session ends, the client stops showing it, or the client is stuck too long.
+fn forward(conn: &Conn, channel: u32, rx: &Receiver<Out>, pending: &AtomicUsize, window: &Window) {
+    for out in rx {
+        match out {
+            Out::Bytes(bytes) => {
+                let mut sent = Ok(());
+                for chunk in bytes.chunks(CHUNK) {
+                    sent = match window.take(chunk.len(), Some(STUCK_CLIENT)) {
+                        Taken::Yes => conn
+                            .send(&Frame::data(channel, chunk))
+                            .map_err(|_| "the connection ended"),
+                        Taken::Closed => Err("closed"),
+                        Taken::TimedOut => Err("too far behind"),
+                    };
+                    if sent.is_err() {
+                        break;
+                    }
+                }
+                pending.fetch_sub(bytes.len(), Ordering::Relaxed);
+                if let Err(why) = sent {
+                    if conn.drop_channel(channel).is_some() {
+                        let how = Closed {
+                            code: None,
+                            error: Some(why.to_string()),
+                        };
+                        let _ = conn.send(&Frame::close(channel, &how));
+                    }
+                    return;
+                }
+            }
+            Out::Exited(code) => {
+                lock(&conn.channels).remove(&channel);
+                let how = Closed {
+                    code: Some(code),
+                    error: None,
+                };
+                let _ = conn.send(&Frame::close(channel, &how));
+                return;
+            }
+        }
+    }
+    // The session dropped this client for being stuck: say so, unless the client closed it.
+    if let Some(showing) = lock(&conn.channels).remove(&channel) {
+        showing.window.close();
+        let how = Closed {
+            code: None,
+            error: Some("too far behind".into()),
+        };
+        let _ = conn.send(&Frame::close(channel, &how));
     }
 }
 

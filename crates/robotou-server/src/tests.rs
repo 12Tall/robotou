@@ -5,7 +5,7 @@ use std::sync::mpsc::channel;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::client::{Attached, Client, Incoming};
+use crate::client::{other_version, Attached, Client, Incoming};
 use crate::daemon::{serve, ServeError};
 use crate::place::Place;
 use crate::proto::{read_frame, write_frame, Frame, Hello, Kind, Welcome, VERSION};
@@ -46,7 +46,7 @@ impl TestServer {
 
 impl Drop for TestServer {
     fn drop(&mut self) {
-        if let Ok(mut client) = Client::connect(&self.place) {
+        if let Ok(client) = Client::connect(&self.place) {
             let _ = client.stop();
         }
         // A server that cannot be stopped is left behind rather than hanging the test run.
@@ -295,4 +295,222 @@ fn an_idle_server_goes_by_itself() {
     let start = Instant::now();
     serve(&place, Duration::from_millis(300), || {}).unwrap();
     assert!(start.elapsed() < Duration::from_secs(10));
+}
+
+#[test]
+fn one_connection_shows_several_sessions() {
+    let server = TestServer::start();
+    let client = server.client();
+    let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+    let (shell, _) = shell_and_sum();
+    let a = client.attach("m1", &cwd, shell, 24, 80).unwrap();
+    let b = client.attach("m2", &cwd, shell, 24, 80).unwrap();
+    let (line_a, line_b): (&[u8], &[u8]) = if cfg!(windows) {
+        (b"set /a 600+11\r", b"set /a 700+22\r")
+    } else {
+        (b"echo $((600+11))\r", b"echo $((700+22))\r")
+    };
+    a.input(line_a).unwrap();
+    b.input(line_b).unwrap();
+    let seen_b = read_until(&b, "722").unwrap();
+    let seen_a = read_until(&a, "611").unwrap();
+    assert!(
+        !seen_a.contains("722") && !seen_b.contains("611"),
+        "each sees its own"
+    );
+    assert_eq!(client.list().unwrap().len(), 2);
+    // Every session shows one client: the one connection.
+    assert!(client.list().unwrap().iter().all(|s| s.clients == 1));
+}
+
+/// A session that prints far more than its window, unread, does not hold up another session on
+/// the same connection.
+#[cfg(unix)]
+#[test]
+fn a_busy_unread_channel_does_not_hold_up_another() {
+    let server = TestServer::start();
+    let client = server.client();
+    let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+    let busy = client.attach("busy", &cwd, "/bin/sh", 24, 80).unwrap();
+    busy.input(b"head -c 20000000 /dev/zero | od -v\r").unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let quiet = client.attach("quiet", &cwd, "/bin/sh", 24, 80).unwrap();
+    quiet.input(b"echo $((800+33))\r").unwrap();
+    read_until(&quiet, "833").unwrap();
+    drop(busy);
+}
+
+#[test]
+fn a_client_over_the_stdio_relay_gets_the_host_and_its_sessions() {
+    let server = TestServer::start();
+    let (relay_in, to_relay) = std::io::pipe().unwrap();
+    let (from_relay, relay_out) = std::io::pipe().unwrap();
+    let relay = {
+        let place = server.place.clone();
+        std::thread::spawn(move || {
+            crate::stdio::relay(
+                &place,
+                std::path::Path::new("not-started"),
+                relay_in,
+                relay_out,
+            )
+        })
+    };
+    let client = Client::over(from_relay, to_relay).unwrap();
+    let info = client
+        .welcome()
+        .info
+        .clone()
+        .expect("host info in the welcome");
+    assert_eq!(info.os, std::env::consts::OS);
+    assert_eq!(client.info().unwrap(), info);
+    let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+    let attached = client
+        .attach("over-stdio", &cwd, shell_and_sum().0, 24, 80)
+        .unwrap();
+    attached.input(shell_and_sum().1).unwrap();
+    read_until(&attached, "42").unwrap();
+    drop(attached);
+    drop(client);
+    wait_for("the relay did not end with its client", || {
+        relay.is_finished()
+    });
+    assert!(relay.join().unwrap().is_ok());
+    // The session stays, as with a local client.
+    assert_eq!(server.client().list().unwrap()[0].name, "over-stdio");
+}
+
+/// A version 1 server: just enough to answer the handshake, `list` and `stop`.
+fn old_server(place: &Place, sessions: usize) -> JoinHandle<()> {
+    use interprocess::local_socket::{prelude::*, ListenerOptions};
+    use serde_json::{json, Value};
+    place.create_dir().unwrap();
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(place.lock_path())
+        .unwrap();
+    lock.try_lock().unwrap();
+    let token = place.write_new_token().unwrap();
+    let listener = ListenerOptions::new()
+        .name(place.name().unwrap())
+        .try_overwrite(true)
+        .create_sync()
+        .unwrap();
+    let place = place.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { continue };
+            let hello: Value = match read_frame(&mut &stream) {
+                Ok(Some(frame)) => frame.parse().unwrap(),
+                _ => continue,
+            };
+            let error = if hello["version"] != 1 {
+                Some(format!(
+                    "protocol version {} (this server speaks 1)",
+                    hello["version"]
+                ))
+            } else if hello["token"] != token.as_str() {
+                Some("wrong token".to_string())
+            } else {
+                None
+            };
+            let refused = error.is_some();
+            let welcome = json!({ "version": 1, "server": "0.old", "error": error });
+            write_frame(&mut &stream, &Frame::json(Kind::Welcome, &welcome)).unwrap();
+            if refused {
+                continue;
+            }
+            let mut stopped = false;
+            while let Ok(Some(frame)) = read_frame(&mut &stream) {
+                let request: Value = frame.parse().unwrap();
+                let ok = match request["op"].as_str() {
+                    Some("list") => json!(vec![json!({"name": "old"}); sessions]),
+                    Some("stop") => {
+                        stopped = true;
+                        Value::Null
+                    }
+                    _ => Value::Null,
+                };
+                let reply = json!({ "id": request["id"], "ok": ok });
+                write_frame(&mut &stream, &Frame::json(Kind::Reply, &reply)).unwrap();
+                if stopped {
+                    break;
+                }
+            }
+            if stopped {
+                break;
+            }
+        }
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(place.socket_path());
+        drop(lock);
+    })
+}
+
+#[test]
+fn an_older_server_is_replaced_only_when_it_keeps_no_sessions() {
+    // With sessions: left alone, and the error says how to end them.
+    let dir = tempfile::tempdir().unwrap();
+    let place = Place::at(dir.path().join("run"));
+    let old = old_server(&place, 2);
+    let e = Client::connect(&place).err().expect("refused");
+    assert_eq!(other_version(&e), Some(1));
+    assert_eq!(crate::legacy::sessions(&place).unwrap(), 2);
+    let e = crate::legacy::replace(&place).unwrap_err();
+    assert!(e.to_string().contains("server stop"), "{e}");
+    assert!(crate::daemon::holds(&place));
+    // `server stop` ends it.
+    crate::legacy::stop(&place).unwrap();
+    old.join().unwrap();
+    assert!(!crate::daemon::holds(&place));
+
+    // Without sessions: stopped, and a new server takes the place.
+    let dir = tempfile::tempdir().unwrap();
+    let place = Place::at(dir.path().join("run"));
+    let old = old_server(&place, 0);
+    crate::legacy::replace(&place).unwrap();
+    old.join().unwrap();
+    let new = {
+        let place = place.clone();
+        std::thread::spawn(move || serve(&place, Duration::from_millis(500), || {}))
+    };
+    wait_for("the new server never answered", || {
+        Client::connect(&place).is_ok()
+    });
+    drop(new);
+}
+
+/// Keys piling up in a session whose program does not read them do not hold up another session
+/// on the same connection.
+#[cfg(unix)]
+#[test]
+fn keys_a_program_does_not_read_do_not_hold_up_another_session() {
+    let server = TestServer::start();
+    let client = server.client();
+    let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+    let stuffed = client.attach("stuffed", &cwd, "/bin/sh", 24, 80).unwrap();
+    // Raw mode: the terminal driver holds input back instead of dropping it past its buffer.
+    stuffed.input(b"stty raw -echo; sleep 30\r").unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    {
+        let stuffed = stuffed.clone();
+        // Blocks once the session's input is full; ends with the connection.
+        std::thread::spawn(move || {
+            let _ = stuffed.input(&vec![b'x'; 1 << 20]);
+        });
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let since = Instant::now();
+    let quiet = client.attach("quiet", &cwd, "/bin/sh", 24, 80).unwrap();
+    quiet.input(b"echo $((900+44))\r").unwrap();
+    read_until(&quiet, "944").unwrap();
+    // Well before `sleep 30` ends and the stuffed session's shell reads its keys.
+    assert!(
+        since.elapsed() < Duration::from_secs(10),
+        "held up for {:?}",
+        since.elapsed()
+    );
+    client.kill("stuffed").unwrap();
 }
