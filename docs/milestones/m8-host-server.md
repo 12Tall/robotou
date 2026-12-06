@@ -253,7 +253,8 @@ list and print jobs from a plain SSH login.
 | M8-2 | protocol v2: channels, credit, `server stdio`, `info`; v1 daemon replaced as above; local terminals on v2. Tests over an in-process pipe on Linux and Windows CI |
 | M8-3 | files, conflict-checked save, `walk`, `search` over the server; the files tree, go to file, editor cache and agent file tools use them |
 | M8-3b | `watch`: the files tree follows changes on the host (and, the same way, local trees) |
-| M8-4 | processes: git, tasks, agent shell, language servers and gdb through `spawn`; git and language servers on Windows hosts |
+| M8-4a | `spawn` / `signal`; git (the panel and the agent's `git_*`) and the agent's `run_command` through it; git on Windows hosts |
+| M8-4b | language servers and gdb through `spawn`; language servers on Windows hosts. (`/run` types into the remote terminal, so it moves with terminals in M8-5) |
 | M8-5 | terminals and port forwards on the same connection; one connection state per host in the status bar |
 | M8-5b | kept jobs: keepers, output files, reattach from a position; tasks, agent commands and git as jobs; tested by dropping the connection and restarting the server mid-job |
 | M8-5c | session management: the Sessions tab with terminals, jobs and attached programs, the actions above, other workspaces, notices; `server jobs` / `server logs` |
@@ -270,3 +271,17 @@ still uses the M7 paths.
 2. The client accepts a server of the **same protocol version**, not only the exact
    same robotou version; any mismatch offers the upgrade.
 3. Watching is per workspace root and can be turned off in settings for very large trees.
+
+### As built in M8-4a
+
+`spawn{argv, cwd, env}` starts a program with pipes (in a process group of its own on Unix,
+without a console window on Windows) and opens two channels: input and output on the first,
+errors on the second. Closing the first channel from the client ends the program's input; the
+errors channel closes when they are read out, and the first closes last with `{code}` or, for a
+signal, `{error}`. `signal{channel, interrupt|terminate|kill}` reaches the whole group, so a
+timed-out `sh -c 'a & b'` leaves nothing behind. Programs end with their connection; kept jobs
+come in M8-5b. `Client::run` runs one to its end with a timeout. Git runs as `git …` with
+`GIT_TERMINAL_PROMPT=0`, `GIT_OPTIONAL_LOCKS=0` and no pager in the host directory; the
+agent's `run_command` runs as `sh -c 'exec "${SHELL:-sh}" -lc "$1"'` in the root. On Windows
+hosts `run_command` is still refused: `cmd` does not take an argument list the way the server
+passes it, which needs its own design.

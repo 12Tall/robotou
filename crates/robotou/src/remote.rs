@@ -741,7 +741,15 @@ impl App {
             )
         })?;
         let tree = robotou_files::FilesPane::with_backend(&cache_root, files.clone());
-        let git = if windows {
+        let git = if let Some(link) = files.host_link() {
+            // Through the host's server: on the files' connection, Windows hosts too.
+            let git_host = Arc::new(robotou_remote::git::SshGit::through_server(
+                link,
+                &cache_root,
+                root,
+            ));
+            robotou_git::GitPane::with_host(&cache_root, git_host)
+        } else if windows {
             robotou_git::GitPane::unavailable(t!(
                 "git does not run on Windows hosts yet: use it in the remote terminal"
             ))

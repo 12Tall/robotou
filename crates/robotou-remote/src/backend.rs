@@ -117,6 +117,12 @@ pub trait RemoteFiles: FileSystemBackend {
     fn search(&self, _dir: &RelPath, _pattern: &str, _max: usize) -> Option<io::Result<String>> {
         None
     }
+
+    /// The connection to the host's robotou server behind these files, for running programs
+    /// there too (git, the agent's commands, language servers); `None` over SFTP.
+    fn host_link(&self) -> Option<std::sync::Arc<crate::HostLink>> {
+        None
+    }
 }
 
 /// The file listing of one root directory on a remote host.

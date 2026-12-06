@@ -275,6 +275,20 @@ pub enum Op {
     FsMkdir { path: String },
     /// Moves `from` to `to`, never over something: an `exists` error then.
     FsRename { from: String, to: String },
+    /// Starts the program `argv[0]` (found on the server's `PATH`) with the rest as its
+    /// arguments, in `cwd`, with `env` added to the server's environment. The reply is
+    /// [`Opened`] with a second channel, `stderr`. Data the client sends on `channel` is the
+    /// program's input, and closing it ends the input; the program's output comes on `channel`
+    /// and its errors on `stderr`. When the program has ended and both are read out, `channel`
+    /// closes with its exit code (`stderr` closes first). It ends with the connection.
+    Spawn {
+        argv: Vec<String>,
+        cwd: String,
+        #[serde(default)]
+        env: BTreeMap<String, String>,
+    },
+    /// Stops the program on `channel` (opened by `Spawn`).
+    Signal { channel: u32, signal: Signal },
     /// Lines matching the regular expression `pattern` in the files of `dir` (under `root`), as
     /// the agent's `search_text` shows them: a string.
     FsSearch {
@@ -283,6 +297,18 @@ pub enum Op {
         pattern: String,
         max: usize,
     },
+}
+
+/// How [`Op::Signal`] stops a process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Signal {
+    /// Ctrl+C: SIGINT to its process group on Unix; on Windows the same as `Kill`.
+    Interrupt,
+    /// SIGTERM to its process group on Unix; on Windows the same as `Kill`.
+    Terminate,
+    /// SIGKILL to its process group on Unix; the process ends on Windows.
+    Kill,
 }
 
 /// An entry of a folder, as [`Op::FsList`] reports it.
@@ -404,10 +430,16 @@ impl Reply {
         }
     }
 
-    /// The channel this reply opens, if it opens one.
-    pub fn opened(&self) -> Option<u32> {
-        let channel = self.ok.as_ref()?.get("channel")?.as_u64()?;
-        u32::try_from(channel).ok()
+    /// The channels this reply opens: its `channel`, and a program's `stderr`.
+    pub fn opened(&self) -> Vec<u32> {
+        let Some(ok) = self.ok.as_ref() else {
+            return Vec::new();
+        };
+        ["channel", "stderr"]
+            .iter()
+            .filter_map(|key| ok.get(key)?.as_u64())
+            .filter_map(|id| u32::try_from(id).ok())
+            .collect()
     }
 }
 
@@ -502,7 +534,9 @@ mod tests {
                 created: true,
             },
         );
-        assert_eq!(reply.opened(), Some(5));
-        assert_eq!(Reply::ok(2, ()).opened(), None);
+        assert_eq!(reply.opened(), [5]);
+        assert_eq!(Reply::ok(2, ()).opened(), Vec::<u32>::new());
+        let spawned = Reply::ok(3, serde_json::json!({ "channel": 6, "stderr": 7 }));
+        assert_eq!(spawned.opened(), [6, 7]);
     }
 }

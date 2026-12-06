@@ -506,6 +506,12 @@ enum Chan {
     Download(Arc<Window>),
     /// A file on its way from the client, written by a thread of the channel's own.
     Upload(Sender<Part>),
+    /// A program's input (from the client, by a thread of the channel's own) and output.
+    Process {
+        input: Sender<Part>,
+        window: Arc<Window>,
+        process: Arc<crate::process::Proc>,
+    },
 }
 
 /// What reaches an upload's thread.
@@ -523,13 +529,20 @@ impl Chan {
             Chan::Terminal(showing) => showing.end(),
             Chan::Download(window) => window.close(),
             Chan::Upload(_) => {}
+            // Programs end with their connection (kept jobs come with M8-5b).
+            Chan::Process {
+                window, process, ..
+            } => {
+                process.signal(crate::proto::Signal::Kill);
+                window.close();
+            }
         }
     }
 
     fn window(&self) -> Option<&Window> {
         match self {
             Chan::Terminal(showing) => Some(&showing.window),
-            Chan::Download(window) => Some(window),
+            Chan::Download(window) | Chan::Process { window, .. } => Some(window),
             Chan::Upload(_) => None,
         }
     }
@@ -632,7 +645,7 @@ fn serve_conn(server: &Arc<Server>, conn: &Arc<Conn>) {
                     Some(Chan::Terminal(showing)) => {
                         let _ = showing.keys.send(bytes.to_vec());
                     }
-                    Some(Chan::Upload(parts)) => {
+                    Some(Chan::Upload(parts) | Chan::Process { input: parts, .. }) => {
                         let _ = parts.send(Part::Bytes(bytes.to_vec()));
                     }
                     Some(Chan::Download(_)) | None => {}
@@ -650,6 +663,11 @@ fn serve_conn(server: &Arc<Server>, conn: &Arc<Conn>) {
                 let Ok((channel, _)) = frame.parse_close() else {
                     break;
                 };
+                // A program's channel stays open for its output: closing it ends its input.
+                if let Some(Chan::Process { input, .. }) = lock(&conn.channels).get(&channel) {
+                    let _ = input.send(Part::Done);
+                    continue;
+                }
                 if let Some(Chan::Upload(parts)) = conn.drop_channel(channel) {
                     let _ = parts.send(Part::Done);
                 }
@@ -828,6 +846,37 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
             std::thread::spawn(move || receive(&conn, channel, upload, &rx));
             Ok(())
         }
+        Op::Spawn { argv, cwd, env } => {
+            let (process, pipes) = match crate::process::Proc::spawn(&argv, &cwd, &env) {
+                Ok(started) => started,
+                Err(e) => return conn.reply(&io_error(rid, &e)),
+            };
+            let process = Arc::new(process);
+            let (input, typed) = channel();
+            let window = Arc::new(Window::default());
+            let err_window = Arc::new(Window::default());
+            let main = conn.open_channel(Chan::Process {
+                input,
+                window: Arc::clone(&window),
+                process: Arc::clone(&process),
+            });
+            let err = conn.open_channel(Chan::Download(Arc::clone(&err_window)));
+            let opened = serde_json::json!({ "channel": main, "stderr": err });
+            if conn.reply(&Reply::ok(rid, opened)).is_err() {
+                conn.drop_channel(main);
+                conn.drop_channel(err);
+                return Err(io::Error::other("the connection ended"));
+            }
+            run_process(conn, main, err, process, pipes, typed, window, err_window);
+            Ok(())
+        }
+        Op::Signal { channel, signal } => match lock(&conn.channels).get(&channel) {
+            Some(Chan::Process { process, .. }) => {
+                process.signal(signal);
+                conn.reply(&Reply::ok(rid, ()))
+            }
+            _ => conn.reply(&Reply::error(rid, "missing", "no such program")),
+        },
         Op::Kill { name } => {
             let session = lock(&server.sessions).get(&name).cloned();
             match session {
@@ -857,6 +906,86 @@ fn type_keys(conn: &Conn, channel: u32, session: &Session, keys: &Receiver<Vec<u
             break;
         }
     }
+}
+
+/// Threads for a started program: its input from `typed`, its output on `main` and its errors
+/// on `err` as the client's credit allows, and, once it has ended and both are read out, its
+/// end on `main`.
+#[allow(clippy::too_many_arguments)]
+fn run_process(
+    conn: &Arc<Conn>,
+    main: u32,
+    err: u32,
+    process: Arc<crate::process::Proc>,
+    pipes: crate::process::Pipes,
+    typed: Receiver<Part>,
+    window: Arc<Window>,
+    err_window: Arc<Window>,
+) {
+    let crate::process::Pipes {
+        mut stdin,
+        stdout,
+        stderr,
+    } = pipes;
+    {
+        let conn = Arc::clone(conn);
+        std::thread::spawn(move || {
+            use std::io::Write as _;
+            for part in typed {
+                match part {
+                    Part::Bytes(bytes) => {
+                        // A program that stopped reading: the rest is dropped, credit still given.
+                        let _ = stdin.write_all(&bytes).and_then(|()| stdin.flush());
+                        let n = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+                        if conn.send(&Frame::credit(main, n)).is_err() {
+                            return;
+                        }
+                    }
+                    Part::Done => return,
+                }
+            }
+        });
+    }
+    let pump =
+        |conn: Arc<Conn>, channel: u32, window: Arc<Window>, mut from: Box<dyn Read + Send>| {
+            std::thread::spawn(move || {
+                let mut buf = vec![0u8; CHUNK];
+                loop {
+                    let n = match from.read(&mut buf) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => n,
+                    };
+                    if window.take(n, None) != Taken::Yes
+                        || conn.send(&Frame::data(channel, &buf[..n])).is_err()
+                    {
+                        return;
+                    }
+                }
+            })
+        };
+    let out = pump(Arc::clone(conn), main, window, Box::new(stdout));
+    let errs = pump(Arc::clone(conn), err, err_window, Box::new(stderr));
+    let conn = Arc::clone(conn);
+    std::thread::spawn(move || {
+        let _ = errs.join();
+        if conn.drop_channel(err).is_some() {
+            let _ = conn.send(&Frame::close(err, &Closed::default()));
+        }
+        let _ = out.join();
+        let (code, error) = match process.wait() {
+            Ok(status) => crate::process::ending(status),
+            Err(e) => (None, Some(e.to_string())),
+        };
+        // Taken out without `end`: the program has ended, nothing to stop.
+        if lock(&conn.channels).remove(&main).is_some() {
+            let how = Closed {
+                code,
+                error,
+                ..Closed::default()
+            };
+            let _ = conn.send(&Frame::close(main, &how));
+        }
+    });
 }
 
 /// An error reply for `e`: its kind as the code (`exists`, `missing`, `too_large`, …).
