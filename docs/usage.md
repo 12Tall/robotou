@@ -571,7 +571,8 @@ While a remote workspace is open:
 - tmux takes Esc, like any full-screen program; robotou's shortcuts still work, and the hint line
   says so: Alt+F12 leaves the terminal panel, Ctrl+Shift+A opens the actions;
 - the git panel shows the repository on the host: log, changes, diffs, staging, commit and push
-  all run there (`ssh <host> -- cd <dir> && git …`, never prompting), and changed files are
+  all run there (started by robotou's server on the host when it has one, otherwise
+  `ssh <host> -- cd <dir> && git …`; never prompting), and changed files are
   coloured and badged (M, A, U, D; ● on a folder holding changes) in the files tree. A repository whose top level is above the workspace root works
   too. The editor's change marks in the gutter are not shown for remote files yet;
 - `term run <command>` types the command into the remote terminal (opening it when needed), so it runs
@@ -600,9 +601,10 @@ files workspaces. robotou notices a host without `sh` and asks it again as Windo
 `C:\work\app`, `~\src` or a folder under your profile. The files tree, editing and saving,
 `remote server install` (`%USERPROFILE%\.robotou\bin\robotou.exe`, Windows x86_64) and
 `remote server remove` work as above. The terminal is kept by robotou's server (Windows has no
-tmux), or is a plain `cmd` without it. With the server, the files go through it and the agent's
-`search_text` works too. Git, language servers, the debugger and the agent's `git_*` and
-`run_command` say they do not work on Windows hosts yet; use the remote terminal for those. A host whose default shell is PowerShell is not supported yet.
+tmux), or is a plain `cmd` without it. With the server, the files go through it, and the git panel, the agent's
+`search_text`, `git_status` and `git_diff` work too. Language servers, the debugger, the
+agent's `run_command` (and, without the server, git) say they do not work on Windows hosts yet;
+use the remote terminal for those. A host whose default shell is PowerShell is not supported yet.
 Installing over a server that is running there fails (Windows does not replace a running
 program): `remote server remove` first.
 

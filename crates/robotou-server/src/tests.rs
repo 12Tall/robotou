@@ -603,3 +603,97 @@ fn files_go_both_ways_through_the_server_with_their_checks() {
         .count();
     assert_eq!(left, 0);
 }
+
+#[test]
+fn a_program_runs_with_its_input_output_errors_and_code() {
+    let server = TestServer::start();
+    let client = server.client();
+    let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+    let env = std::collections::BTreeMap::from([("ROBOTOU_X".to_string(), "seen".to_string())]);
+    let (argv, input): (Vec<String>, &[u8]) = if cfg!(windows) {
+        (
+            [
+                "cmd",
+                "/c",
+                "findstr x & echo %ROBOTOU_X% & echo oops 1>&2 & exit 3",
+            ]
+            .map(String::from)
+            .to_vec(),
+            b"axb\r\nnope\r\n",
+        )
+    } else {
+        (
+            ["sh", "-c", "grep x; echo $ROBOTOU_X; echo oops >&2; exit 3"]
+                .map(String::from)
+                .to_vec(),
+            b"axb\nnope\n",
+        )
+    };
+    let ran = client
+        .run(&argv, &cwd, &env, input, Duration::from_secs(20))
+        .unwrap();
+    let out = String::from_utf8_lossy(&ran.stdout);
+    assert_eq!(ran.code, Some(3), "{ran:?}");
+    assert!(
+        out.contains("axb") && !out.contains("nope") && out.contains("seen"),
+        "{out:?}"
+    );
+    assert!(String::from_utf8_lossy(&ran.stderr).contains("oops"));
+
+    // Output bigger than the window comes whole.
+    let big: Vec<String> = if cfg!(windows) {
+        ["cmd", "/c", "for /l %i in (1,1,40000) do @echo line-%i"]
+            .map(String::from)
+            .to_vec()
+    } else {
+        ["sh", "-c", "seq 1 200000"].map(String::from).to_vec()
+    };
+    let ran = client
+        .run(
+            &big,
+            &cwd,
+            &Default::default(),
+            b"",
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    let last = if cfg!(windows) {
+        "line-40000"
+    } else {
+        "\n200000\n"
+    };
+    assert!(String::from_utf8_lossy(&ran.stdout).contains(last));
+
+    // A program that does not end is stopped at the timeout, with what it started.
+    let slow: Vec<String> = if cfg!(windows) {
+        ["cmd", "/c", "ping -n 30 127.0.0.1"]
+            .map(String::from)
+            .to_vec()
+    } else {
+        ["sh", "-c", "sleep 30 & sleep 30"]
+            .map(String::from)
+            .to_vec()
+    };
+    let since = Instant::now();
+    let e = client
+        .run(
+            &slow,
+            &cwd,
+            &Default::default(),
+            b"",
+            Duration::from_millis(500),
+        )
+        .unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+    assert!(since.elapsed() < Duration::from_secs(10));
+    // A program that is not there is an error, not a hang.
+    assert!(client
+        .run(
+            &["robotou-no-such-program".to_string()],
+            &cwd,
+            &Default::default(),
+            b"",
+            Duration::from_secs(5)
+        )
+        .is_err());
+}

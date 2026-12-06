@@ -1,6 +1,8 @@
-//! Git on a remote host, for the git panel of a remote workspace (M7.4). Each run is one
-//! `ssh <host> -- cd <dir> && git …` with the same non-interactive options as every other run;
-//! git never prompts (`GIT_TERMINAL_PROMPT=0`) and takes no optional locks.
+//! Git on a remote host, for the git panel of a remote workspace (M7.4). Through the host's
+//! robotou server when it has one (M8-4: git started there, on the connection the files use,
+//! also on Windows hosts); otherwise each run is one `ssh <host> -- cd <dir> && git …` with the
+//! same non-interactive options as every other run. Either way git never prompts
+//! (`GIT_TERMINAL_PROMPT=0`) and takes no optional locks.
 //!
 //! The panel works with local paths: the workspace's cache root stands for the root on the host,
 //! and the cache mirrors the host's paths below it, so git's paths (relative to the repository)
@@ -16,16 +18,25 @@ use robotou_git::{GitHost, GitOutput};
 
 use crate::quote::{sh_command, sh_quote};
 use crate::ssh::Transport;
+use crate::HostLink;
 
 /// How long one git run may take.
 const GIT_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Git on `destination`, whose `remote_root` is seen here as `local_root`.
 pub struct SshGit {
-    transport: Arc<dyn Transport>,
-    destination: String,
+    runner: Runner,
     local_root: PathBuf,
     remote_root: String,
+}
+
+/// How git is started on the host.
+enum Runner {
+    Ssh {
+        transport: Arc<dyn Transport>,
+        destination: String,
+    },
+    Server(Arc<HostLink>),
 }
 
 impl SshGit {
@@ -36,11 +47,41 @@ impl SshGit {
         remote_root: &str,
     ) -> SshGit {
         SshGit {
-            transport,
-            destination: destination.to_string(),
+            runner: Runner::Ssh {
+                transport,
+                destination: destination.to_string(),
+            },
             local_root: local_root.to_path_buf(),
             remote_root: remote_root.trim_end_matches('/').to_string(),
         }
+    }
+
+    /// Git through the host's server on `link`; `remote_root` as SFTP names it (`/C:/p` on a
+    /// Windows host).
+    pub fn through_server(link: Arc<HostLink>, local_root: &Path, remote_root: &str) -> SshGit {
+        SshGit {
+            runner: Runner::Server(link),
+            local_root: local_root.to_path_buf(),
+            remote_root: remote_root.trim_end_matches('/').to_string(),
+        }
+    }
+
+    /// Runs `git args` in the host directory `dir` (SFTP form) through the server.
+    fn run_on_server(link: &HostLink, dir: &str, args: &[&str]) -> std::io::Result<GitOutput> {
+        let mut argv = vec!["git".to_string()];
+        argv.extend(args.iter().map(|a| a.to_string()));
+        let env = std::collections::BTreeMap::from([
+            ("GIT_TERMINAL_PROMPT".to_string(), "0".to_string()),
+            ("GIT_OPTIONAL_LOCKS".to_string(), "0".to_string()),
+            ("GIT_PAGER".to_string(), "cat".to_string()),
+        ]);
+        let cwd = crate::server_files::host_root(dir);
+        let ran = link.with(|c| c.run(&argv, &cwd, &env, b"", GIT_TIMEOUT))?;
+        Ok(GitOutput {
+            code: ran.code.map(|c| c as i32),
+            stdout: ran.stdout,
+            stderr: ran.stderr,
+        })
     }
 
     /// The host's parts of the root, `/home/deb/p` → `[home, deb, p]`.
@@ -97,14 +138,15 @@ impl SshGit {
     }
 
     fn run_remote(&self, command: &str) -> std::io::Result<GitOutput> {
-        let out = self
-            .transport
-            .run(
-                &self.destination,
-                command,
-                GIT_TIMEOUT,
-                &AtomicBool::new(false),
-            )
+        let Runner::Ssh {
+            transport,
+            destination,
+        } = &self.runner
+        else {
+            return Err(std::io::Error::other("not over ssh"));
+        };
+        let out = transport
+            .run(destination, command, GIT_TIMEOUT, &AtomicBool::new(false))
             .map_err(|e| std::io::Error::other(e.to_string()))?;
         Ok(GitOutput {
             code: out.status,
@@ -119,11 +161,14 @@ impl GitHost for SshGit {
         let remote = self.to_remote(dir).ok_or_else(|| {
             std::io::Error::other(format!("{} is not in the remote workspace", dir.display()))
         })?;
-        self.run_remote(&format!(
-            "cd {} && env GIT_TERMINAL_PROMPT=0 GIT_OPTIONAL_LOCKS=0 git {}",
-            sh_quote(&remote),
-            sh_command(args)
-        ))
+        match &self.runner {
+            Runner::Server(link) => SshGit::run_on_server(link, &remote, args),
+            Runner::Ssh { .. } => self.run_remote(&format!(
+                "cd {} && env GIT_TERMINAL_PROMPT=0 GIT_OPTIONAL_LOCKS=0 git {}",
+                sh_quote(&remote),
+                sh_command(args)
+            )),
+        }
     }
 
     fn toplevel(&self, dir: &Path) -> Option<PathBuf> {
@@ -140,8 +185,14 @@ impl GitHost for SshGit {
     }
 
     fn available(&self) -> bool {
-        self.run_remote("git --version")
-            .is_ok_and(|out| out.code == Some(0))
+        let out = match &self.runner {
+            Runner::Server(link) => {
+                let root = format!("/{}", self.remote_parts().join("/"));
+                SshGit::run_on_server(link, &root, &["--version"])
+            }
+            Runner::Ssh { .. } => self.run_remote("git --version"),
+        };
+        out.is_ok_and(|out| out.code == Some(0))
     }
 }
 

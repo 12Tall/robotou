@@ -30,6 +30,8 @@ use crate::remote_files::{AgentWait, CopyState, Purpose};
 
 /// What a tool needs to reach the host, taken from the workspace for a worker thread.
 pub(crate) struct HostAccess {
+    /// The host's robotou server, when the workspace's files go through it.
+    link: Option<Arc<robotou_remote::HostLink>>,
     transport: Arc<dyn Transport>,
     destination: String,
     root: String,
@@ -52,12 +54,19 @@ impl HostAccess {
     }
 
     pub(crate) fn git(&self) -> Option<robotou_git::GitRepo> {
-        let host = Arc::new(robotou_remote::git::SshGit::new(
-            Arc::clone(&self.transport),
-            &self.destination,
-            &self.cache_root,
-            &self.root,
-        ));
+        let host = Arc::new(match &self.link {
+            Some(link) => robotou_remote::git::SshGit::through_server(
+                Arc::clone(link),
+                &self.cache_root,
+                &self.root,
+            ),
+            None => robotou_remote::git::SshGit::new(
+                Arc::clone(&self.transport),
+                &self.destination,
+                &self.cache_root,
+                &self.root,
+            ),
+        });
         robotou_git::GitRepo::discover_with(&self.cache_root, host)
     }
 }
@@ -66,6 +75,7 @@ impl App {
     pub(crate) fn host_access(&self) -> Option<HostAccess> {
         let ws = self.remote.workspace.as_ref()?;
         Some(HostAccess {
+            link: ws.files().host_link(),
             transport: Arc::clone(&self.remote.transport),
             destination: ws.destination.clone(),
             root: ws.root.clone(),
@@ -108,14 +118,27 @@ impl App {
         input: &Value,
     ) -> bool {
         let windows = self.remote.workspace.as_ref().is_some_and(|ws| ws.windows);
+        // With the host's server, git runs there on Windows hosts too.
+        let served = self
+            .remote
+            .workspace
+            .as_ref()
+            .is_some_and(|ws| ws.files().host_link().is_some());
         match name {
-            "git_status" | "git_diff" | "run_command" if windows => self.answer_agent(
+            "git_status" | "git_diff" if windows && !served => self.answer_agent(
+                chat_id,
+                call_id,
+                false,
+                format!("{name} needs robotou's server on a Windows host (remote server install)"),
+            ),
+            "run_command" if windows => self.answer_agent(
                 chat_id,
                 call_id,
                 false,
                 format!(
-                    "{name} does not work on a Windows host yet: only the file tools \
-                         (read_file, write_file, edit_file, list_dir, search_text) do"
+                    "{name} does not work on a Windows host yet: the file tools \
+                         (read_file, write_file, edit_file, list_dir, search_text) and, with \
+                         robotou's server, git_status and git_diff do"
                 ),
             ),
             "read_file" | "write_file" | "edit_file" | "open_in_editor" => {
@@ -389,6 +412,9 @@ impl App {
             return;
         };
         self.spawn_job(chat_id, call_id, move || {
+            if let Some(link) = &host.link {
+                return command_on_server(link, &host.root, &command, timeout);
+            }
             // The login shell, so the user's PATH (cargo, node, …) applies, as in the terminal.
             let line = format!(
                 "cd {} && exec \"${{SHELL:-sh}}\" -lc {}",
@@ -452,6 +478,48 @@ fn format_matches(text: &str, max: usize) -> String {
         out.push_str(&format!("\n… stopped after {max} matches"));
     }
     out
+}
+
+/// The agent's `run_command` on a Unix host through its robotou server: the login shell, so the
+/// user's PATH applies, in the workspace root; stopped with what it started at the timeout.
+fn command_on_server(
+    link: &robotou_remote::HostLink,
+    root: &str,
+    command: &str,
+    timeout: std::time::Duration,
+) -> (bool, String) {
+    let argv: Vec<String> = [
+        "sh",
+        "-c",
+        "exec \"${SHELL:-sh}\" -lc \"$1\"",
+        "sh",
+        command,
+    ]
+    .map(String::from)
+    .to_vec();
+    match link.with(|c| c.run(&argv, root, &Default::default(), b"", timeout)) {
+        Ok(ran) => {
+            let mut text = String::from_utf8_lossy(&ran.stdout).into_owned();
+            text.push_str(&String::from_utf8_lossy(&ran.stderr));
+            let code = match (ran.code, ran.error) {
+                (Some(code), _) => code.to_string(),
+                (None, Some(why)) => why,
+                (None, None) => "unknown".into(),
+            };
+            (
+                true,
+                format!("exit code {code}\n{}", last_lines(&text, OUTPUT_LINES)),
+            )
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => (
+            false,
+            format!(
+                "timed out after {} s; the command was stopped on the host",
+                timeout.as_secs()
+            ),
+        ),
+        Err(e) => (false, format!("not run on the host: {e}")),
+    }
 }
 
 #[cfg(test)]

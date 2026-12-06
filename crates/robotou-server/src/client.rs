@@ -17,7 +17,7 @@ use serde_json::Value;
 use crate::place::Place;
 use crate::proto::{
     read_frame, write_frame, Closed, FileEntry, FileStat, FileVersion, Frame, Hello, HostInfo,
-    Kind, Op, Opened, Reply, Request, SessionInfo, Welcome, WriteBase, CHUNK, VERSION,
+    Kind, Op, Opened, Reply, Request, SessionInfo, Signal, Welcome, WriteBase, CHUNK, VERSION,
 };
 use crate::window::{Taken, Window};
 
@@ -300,11 +300,16 @@ impl Client {
     pub fn open(&self, op: Op) -> io::Result<(Channel, Value)> {
         let value = self.request(op)?;
         let opened: Opened = serde_json::from_value(value.clone()).map_err(io::Error::other)?;
+        Ok((self.take_channel(opened.channel)?, value))
+    }
+
+    /// The channel `id` that a reply opened.
+    fn take_channel(&self, id: u32) -> io::Result<Channel> {
         let rx = lock(&self.shared.opened)
-            .remove(&opened.channel)
+            .remove(&id)
             .ok_or_else(|| other("the server went"))?;
         let window = lock(&self.shared.channels)
-            .get(&opened.channel)
+            .get(&id)
             .map(|end| Arc::clone(&end.window))
             .unwrap_or_else(|| {
                 // Already ended: sending on it does nothing.
@@ -312,15 +317,86 @@ impl Client {
                 window.close();
                 window
             });
-        Ok((
-            Channel {
-                client: self.clone(),
-                id: opened.channel,
-                rx: Arc::new(Mutex::new(rx)),
-                window,
-            },
-            value,
-        ))
+        Ok(Channel {
+            client: self.clone(),
+            id,
+            rx: Arc::new(Mutex::new(rx)),
+            window,
+        })
+    }
+
+    /// Starts `argv` in `cwd` on the server's machine, with `env` added.
+    pub fn spawn(
+        &self,
+        argv: &[String],
+        cwd: &str,
+        env: &std::collections::BTreeMap<String, String>,
+    ) -> io::Result<Process> {
+        let (channel, reply) = self.open(Op::Spawn {
+            argv: argv.to_vec(),
+            cwd: cwd.into(),
+            env: env.clone(),
+        })?;
+        let stderr = reply
+            .get("stderr")
+            .and_then(Value::as_u64)
+            .and_then(|id| u32::try_from(id).ok())
+            .ok_or_else(|| other("no stderr channel"))?;
+        Ok(Process {
+            stderr: self.take_channel(stderr)?,
+            channel,
+        })
+    }
+
+    /// Runs `argv` in `cwd` to its end, with `input` as its input: its exit code and output.
+    /// Stopped (and `TimedOut`) after `timeout`.
+    pub fn run(
+        &self,
+        argv: &[String],
+        cwd: &str,
+        env: &std::collections::BTreeMap<String, String>,
+        input: &[u8],
+        timeout: Duration,
+    ) -> io::Result<Ran> {
+        let process = self.spawn(argv, cwd, env)?;
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let timed_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let (process, done, timed_out) =
+                (process.clone(), Arc::clone(&done), Arc::clone(&timed_out));
+            std::thread::spawn(move || {
+                let since = Instant::now();
+                while since.elapsed() < timeout {
+                    if done.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                if !done.load(Ordering::Relaxed) {
+                    timed_out.store(true, Ordering::Relaxed);
+                    let _ = process.signal(Signal::Kill);
+                }
+            });
+        }
+        let errors = {
+            let stderr = process.stderr.clone();
+            std::thread::spawn(move || read_to_end(&stderr).map(|(bytes, _)| bytes))
+        };
+        if process.channel.send(input).is_ok() {
+            let _ = process.channel.close();
+        }
+        let (stdout, how) = read_to_end(&process.channel)?;
+        let stderr = errors.join().unwrap_or_else(|_| Ok(Vec::new()))?;
+        done.store(true, Ordering::Relaxed);
+        if timed_out.load(Ordering::Relaxed) {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "timed out"));
+        }
+        Ok(Ran {
+            code: how.code,
+            stdout,
+            stderr,
+            error: how.error,
+        })
     }
 
     /// The machine the server runs on.
@@ -530,7 +606,7 @@ fn read_all(shared: &Shared, mut reader: Box<dyn Read + Send>) {
                 };
                 // Registered before the reply is handed on, so the channel's first data, which
                 // may come right behind it, has somewhere to go.
-                if let Some(id) = reply.opened() {
+                for id in reply.opened() {
                     let (tx, rx) = channel();
                     let window = Arc::new(Window::default());
                     lock(&shared.channels).insert(id, ChannelEnd { tx, window });
@@ -618,6 +694,56 @@ impl Channel {
             .shared
             .send(&Frame::close(self.id, &Closed::default()))
     }
+}
+
+/// Everything a channel carries until it closes, and how it closed. An error when the connection
+/// ended first.
+fn read_to_end(channel: &Channel) -> io::Result<(Vec<u8>, Closed)> {
+    let mut bytes = Vec::new();
+    loop {
+        match channel.recv()? {
+            Some(ChannelEvent::Data(data)) => bytes.extend_from_slice(&data),
+            Some(ChannelEvent::Closed(how)) => return Ok((bytes, how)),
+            None => {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "the server went",
+                ))
+            }
+        }
+    }
+}
+
+/// A program started with [`Client::spawn`]: its input and output on `channel`, its errors on
+/// `stderr`. Cloning it gives another handle on the same program.
+#[derive(Clone)]
+pub struct Process {
+    pub channel: Channel,
+    pub stderr: Channel,
+}
+
+impl Process {
+    /// Stops the program as `signal` says.
+    pub fn signal(&self, signal: Signal) -> io::Result<()> {
+        self.channel
+            .client
+            .request(Op::Signal {
+                channel: self.channel.id,
+                signal,
+            })
+            .map(drop)
+    }
+}
+
+/// How a program run with [`Client::run`] ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ran {
+    /// Its exit code; `None` when it was stopped by a signal.
+    pub code: Option<u32>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    /// What stopped it, when no code.
+    pub error: Option<String>,
 }
 
 /// What an attached session sends.

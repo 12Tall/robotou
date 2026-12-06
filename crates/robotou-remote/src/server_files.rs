@@ -8,7 +8,7 @@
 
 use std::io;
 use std::process::{Child, Command, Stdio};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use robotou_core::t;
 use robotou_core::workspace_fs::{DirEntry, FileSystemBackend, RelPath};
@@ -137,7 +137,7 @@ impl HostLink {
 
 /// The files of one root folder on a host, through its server.
 pub struct ServerFiles {
-    link: HostLink,
+    link: Arc<HostLink>,
     /// The root as the host names it (`/home/me/p`, or `C:/p` on Windows).
     root: String,
 }
@@ -146,7 +146,7 @@ impl ServerFiles {
     /// The files of `root` (as SFTP names it: `/C:/p` on Windows) through `link`.
     pub fn new(link: HostLink, root: &str) -> ServerFiles {
         ServerFiles {
-            link,
+            link: Arc::new(link),
             root: host_root(root),
         }
     }
@@ -176,13 +176,13 @@ impl ServerFiles {
 }
 
 /// `/C:/p` (SFTP's name for a Windows path): a drive letter after the slash.
-fn is_drive_path(root: &str) -> bool {
+pub fn is_drive_path(root: &str) -> bool {
     let b = root.as_bytes();
     b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':'
 }
 
 /// The root as the host's server takes it: `/C:/p` becomes `C:/p`.
-fn host_root(root: &str) -> String {
+pub fn host_root(root: &str) -> String {
     if is_drive_path(root) {
         root[1..].to_string()
     } else {
@@ -286,6 +286,10 @@ impl RemoteFiles for ServerFiles {
                 .with(|c| c.fs_search(&self.root, dir.as_str(), pattern, max)),
         )
     }
+
+    fn host_link(&self) -> Option<Arc<HostLink>> {
+        Some(Arc::clone(&self.link))
+    }
 }
 
 #[cfg(test)]
@@ -384,6 +388,54 @@ mod tests {
             files.write_file(&b, b"again", false).unwrap_err().kind(),
             io::ErrorKind::AlreadyExists
         );
+    }
+
+    #[test]
+    fn git_runs_through_the_server_with_the_workspace_paths() {
+        use robotou_git::GitHost as _;
+        let run = tempfile::tempdir().unwrap();
+        let place = Place::at(run.path().join("run"));
+        let _server = Server::start(&place);
+        let project = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .current_dir(project.path())
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        std::fs::write(project.path().join("a.txt"), "one\n").unwrap();
+        git(&["add", "a.txt"]);
+        git(&["commit", "-q", "-m", "first"]);
+        std::fs::write(project.path().join("a.txt"), "two\n").unwrap();
+
+        // The root as SFTP names it, `/C:/…` on Windows.
+        let path = project.path().canonicalize().unwrap();
+        let path = path.to_string_lossy().replace('\\', "/");
+        let path = path.trim_start_matches("//?/");
+        let root = if path.starts_with('/') {
+            path.to_string()
+        } else {
+            format!("/{path}")
+        };
+        let cache = tempfile::tempdir().unwrap();
+        let link = Arc::new(HostLink::new(move || {
+            Client::connect(&place).map(Link::client)
+        }));
+        let host = crate::git::SshGit::through_server(link, cache.path(), &root);
+        assert!(host.available());
+        assert_eq!(host.toplevel(cache.path()).as_deref(), Some(cache.path()));
+        let out = host.run(cache.path(), &["status", "--porcelain"]).unwrap();
+        assert_eq!(out.code, Some(0));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "M a.txt");
+        let out = host.run(cache.path(), &["no-such-command"]).unwrap();
+        assert_ne!(out.code, Some(0));
+        assert!(!out.stderr.is_empty());
     }
 
     #[test]

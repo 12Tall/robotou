@@ -255,6 +255,34 @@ fn a_windows_host_keeps_terminals_and_serves_files() {
             .expect("the server searches")
             .unwrap();
         assert!(found.starts_with("hello.txt:1:"), "{found}");
+
+        // Git through the same connection (M8-4): started by the server in the project.
+        {
+            use robotou_git::GitHost as _;
+            let cache = tempfile::tempdir().unwrap();
+            let link = files.host_link().expect("the server's connection");
+            let git = robotou_remote::git::SshGit::through_server(link, cache.path(), &project);
+            assert!(git.available());
+            let out = git.run(cache.path(), &["init", "-q"]).unwrap();
+            assert_eq!(
+                out.code,
+                Some(0),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(git.toplevel(cache.path()).as_deref(), Some(cache.path()));
+            let out = git
+                .run(
+                    cache.path(),
+                    &["status", "--porcelain", "--untracked-files=all"],
+                )
+                .unwrap();
+            assert!(
+                String::from_utf8_lossy(&out.stdout).contains("?? hello.txt"),
+                "{}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+        }
     }
 
     // Ended as `quit` ends a remote workspace's terminals.
