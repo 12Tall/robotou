@@ -583,6 +583,28 @@ impl Chat {
         }
     }
 
+    /// A tool call's arguments and its result `(ok, content)`, from the turn in progress or
+    /// the history; `None` for what is not known (yet).
+    pub fn call_record(&self, call_id: &str) -> (Option<Value>, Option<(bool, String)>) {
+        if let Some(call) = self.run.calls.iter().find(|c| c.id == call_id) {
+            return (Some(call.input.clone()), call.result.clone());
+        }
+        let mut input = None;
+        let mut result = None;
+        for block in self.messages.iter().flat_map(|m| &m.blocks) {
+            match block {
+                Block::ToolUse { id, input: i, .. } if id == call_id => input = Some(i.clone()),
+                Block::ToolResult {
+                    tool_use_id,
+                    content,
+                    is_error,
+                } if tool_use_id == call_id => result = Some((!is_error, content.clone())),
+                _ => {}
+            }
+        }
+        (input, result)
+    }
+
     /// Gives a call its result: `ok` false makes it an error. The content is cut to the result
     /// limit. The call shows in the view and the action log. Returns false when the call is unknown
     /// or already answered.

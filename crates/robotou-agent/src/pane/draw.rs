@@ -10,6 +10,9 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget};
 use robotou_core::t;
+use serde_json::Value;
+use std::collections::BTreeSet;
+use unicode_width::UnicodeWidthChar;
 
 use super::{AgentPane, CardAction, Hit};
 use crate::chat::{CardState, Chat, ViewItem};
@@ -17,6 +20,10 @@ use crate::markdown;
 
 /// Preview lines an approval card shows before it says how many more there are.
 pub const CARD_LINES: usize = 40;
+
+/// Lines an expanded tool call shows (its arguments, then its result) before it says how many
+/// more there are.
+pub const DETAIL_LINES: usize = 20;
 /// Widest approval card, in cells.
 const CARD_WIDTH: usize = 100;
 
@@ -63,7 +70,7 @@ pub(super) fn render(pane: &mut AgentPane, area: Rect, buf: &mut Buffer, focused
     let [msg_area, input_area] =
         Layout::vertical([Constraint::Min(0), Constraint::Length(input_h as u16)]).areas(rest);
 
-    let (lines, buttons) = view_lines(chat, width, pane.frame);
+    let (lines, buttons) = view_lines(chat, width, pane.frame, &pane.expanded);
     let height = usize::from(msg_area.height);
     pane.view_height = height.max(1);
     pane.max_scroll = lines.len().saturating_sub(height);
@@ -75,6 +82,28 @@ pub(super) fn render(pane: &mut AgentPane, area: Rect, buf: &mut Buffer, focused
     // Buttons are recorded relative to the pane, as mouse events are.
     let offset_x = msg_area.x - area.x;
     let offset_y = msg_area.y - area.y;
+    // The text of the view, for selecting with the mouse and copying.
+    pane.shown = super::Shown {
+        top: offset_y,
+        rows: msg_area.height,
+        start,
+        text: lines.iter().map(line_text).collect(),
+    };
+    if let Some((from, to)) = pane.selection.map(|s| s.ordered()) {
+        for line in from.0.max(start)..=to.0.min(end.saturating_sub(1)) {
+            let y = msg_area.y + (line - start) as u16;
+            let x0 = if line == from.0 { from.1 } else { 0 };
+            let x1 = if line == to.0 {
+                to.1
+            } else {
+                usize::from(msg_area.width)
+            };
+            for x in x0..x1.min(usize::from(msg_area.width)) {
+                let cell = &mut buf[(msg_area.x + x as u16, y)];
+                cell.set_style(cell.style().add_modifier(Modifier::REVERSED));
+            }
+        }
+    }
     pane.hits = buttons
         .into_iter()
         .filter(|(line, _, _, _)| (start..end).contains(line))
@@ -170,7 +199,12 @@ type Buttons = Vec<(usize, usize, usize, CardAction)>;
 
 /// Every line of the message view for `width` cells, and the buttons of the approval cards as
 /// `(line, x0, x1, action)`. `frame` drives the spinner.
-fn view_lines(chat: &Chat, width: usize, frame: usize) -> (Vec<Line<'static>>, Buttons) {
+fn view_lines(
+    chat: &Chat,
+    width: usize,
+    frame: usize,
+    expanded: &BTreeSet<String>,
+) -> (Vec<Line<'static>>, Buttons) {
     let mut buttons = Vec::new();
     if chat.view.is_empty() {
         let lines = vec![
@@ -223,18 +257,27 @@ fn view_lines(chat: &Chat, width: usize, frame: usize) -> (Vec<Line<'static>>, B
                 }
             }
             ViewItem::Tool {
-                label, done: None, ..
-            } => out.push(Line::from(Span::styled(
-                format!("  ⚙ {label} …"),
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::DIM),
-            ))),
+                call_id,
+                label,
+                done: None,
+            } => {
+                buttons.push((out.len(), 0, width, CardAction::Expand(call_id.clone())));
+                out.push(Line::from(Span::styled(
+                    format!("  ⚙ {label} …"),
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::DIM),
+                )));
+                if expanded.contains(call_id) {
+                    out.extend(call_details(chat, call_id, width));
+                }
+            }
             ViewItem::Tool {
+                call_id,
                 label,
                 done: Some((ok, summary)),
-                ..
             } => {
+                buttons.push((out.len(), 0, width, CardAction::Expand(call_id.clone())));
                 let (mark, style) = if *ok {
                     (
                         "✓",
@@ -249,6 +292,9 @@ fn view_lines(chat: &Chat, width: usize, frame: usize) -> (Vec<Line<'static>>, B
                     format!("  {mark} {label} · {summary}"),
                     style,
                 )));
+                if expanded.contains(call_id) {
+                    out.extend(call_details(chat, call_id, width));
+                }
             }
             ViewItem::Approval {
                 call_id,
@@ -278,10 +324,14 @@ fn view_lines(chat: &Chat, width: usize, frame: usize) -> (Vec<Line<'static>>, B
                         ),
                         _ => ("✓", t!("approved"), Style::default().fg(Color::Green)),
                     };
+                    buttons.push((out.len(), 0, width, CardAction::Expand(call_id.clone())));
                     out.push(Line::from(Span::styled(
                         format!("  {mark} {label} ({word})"),
                         style,
                     )));
+                    if expanded.contains(call_id) {
+                        out.extend(call_details(chat, call_id, width));
+                    }
                 }
             },
             ViewItem::Notice { text, error } => {
@@ -298,6 +348,94 @@ fn view_lines(chat: &Chat, width: usize, frame: usize) -> (Vec<Line<'static>>, B
         }
     }
     (out, buttons)
+}
+
+/// The plain text of a line, as drawn.
+fn line_text(line: &Line<'_>) -> String {
+    line.spans.iter().map(|s| s.content.as_ref()).collect()
+}
+
+/// The text of `line` (as drawn) between display columns `from` and `to`; a wide character
+/// counts when it starts inside.
+pub(super) fn columns(line: &str, from: usize, to: usize) -> String {
+    let mut x = 0;
+    let mut out = String::new();
+    for c in line.chars() {
+        if x >= to {
+            break;
+        }
+        if x >= from {
+            out.push(c);
+        }
+        x += c.width().unwrap_or(0);
+    }
+    out
+}
+
+/// A tool call's arguments and result, dim and indented under its line: each argument as
+/// `name: value` (text over several lines as is), then the result after `→`. At most
+/// [`DETAIL_LINES`] lines, wrapped to `width`.
+fn call_details(chat: &Chat, call_id: &str, width: usize) -> Vec<Line<'static>> {
+    let (input, result) = chat.call_record(call_id);
+    let mut text: Vec<String> = Vec::new();
+    match input {
+        Some(Value::Object(map)) => {
+            for (name, value) in map {
+                let value = match value {
+                    Value::String(s) => s,
+                    other => other.to_string(),
+                };
+                let mut lines = value.lines();
+                text.push(format!("{name}: {}", lines.next().unwrap_or_default()));
+                text.extend(lines.map(|l| format!("  {l}")));
+            }
+        }
+        Some(Value::Null) | None => text.push(t!("(no arguments)")),
+        Some(other) => text.push(other.to_string()),
+    }
+    match result {
+        Some((ok, content)) => {
+            let mark = if ok { "→" } else { "→ ✗" };
+            let mut lines = content.lines();
+            text.push(format!("{mark} {}", lines.next().unwrap_or_default()));
+            text.extend(lines.map(|l| format!("  {l}")));
+        }
+        None => text.push(format!("→ {}", t!("(no result yet)"))),
+    }
+    // Wrapped to the width, after the indent.
+    let room = width.saturating_sub(4).max(1);
+    let mut wrapped: Vec<String> = Vec::new();
+    for line in text {
+        let line: String = line
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        let mut piece = String::new();
+        let mut used = 0;
+        for c in line.chars() {
+            let w = c.width().unwrap_or(0);
+            if used + w > room && !piece.is_empty() {
+                wrapped.push(std::mem::take(&mut piece));
+                used = 0;
+            }
+            piece.push(c);
+            used += w;
+        }
+        wrapped.push(piece);
+    }
+    let more = wrapped.len().saturating_sub(DETAIL_LINES);
+    let mut out: Vec<Line<'static>> = wrapped
+        .into_iter()
+        .take(DETAIL_LINES)
+        .map(|l| Line::from(Span::styled(format!("    {l}"), dim())))
+        .collect();
+    if more > 0 {
+        out.push(Line::from(Span::styled(
+            format!("    {}", t!("… {more} more lines", more)),
+            dim(),
+        )));
+    }
+    out
 }
 
 /// An approval card: a box with the preview and the buttons. `buttons` holds each button's row

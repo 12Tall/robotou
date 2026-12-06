@@ -363,4 +363,11 @@ useful.
   on a header, its name and what a click or a drag does. Clicking a tree item and a header to
   sort were already there. Sorting stays for the data view only: other results are not
   queried again.
+- UX-9.4b, agent: a press on a tool call's line (running, done, approved or rejected) shows its
+  arguments and result under it (`Chat::call_record`, from the turn in progress or the history;
+  at most 20 lines, wrapped; not saved with the session); again hides them. Elsewhere in the
+  messages a press starts a selection (by view line and display column, so it survives
+  scrolling) that dragging extends; a triple click takes the line; it is drawn reversed.
+  Ctrl+C, `agent copy` and the right-click menu's `copy selection` copy it. The card buttons
+  (Approve, Reject, Approve all) took clicks already. Tooltips on tool lines.
 
