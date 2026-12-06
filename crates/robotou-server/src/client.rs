@@ -534,7 +534,13 @@ impl Client {
 
     /// Ends every session and the server.
     pub fn stop(&self) -> io::Result<()> {
-        self.request(Op::Stop).map(drop)
+        match self.request(Op::Stop) {
+            Ok(_) => Ok(()),
+            // It went before its answer was read (on Windows, closing the pipe drops what was
+            // not read yet): it stopped, as asked.
+            Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     fn typed<T: for<'de> serde::Deserialize<'de>>(&self, op: Op) -> io::Result<T> {
