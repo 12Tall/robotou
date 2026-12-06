@@ -1745,3 +1745,8 @@
 "usage: plugin disable <name>" = "用法：plugin disable <name>"
 "usage: plugin enable <name>" = "用法：plugin enable <name>"
 "{name} {command} failed: {err}" = "{name} {command} 失败：{err}"
+"Enter the values of its parameters: Enter runs it, Esc leaves it unrun." = "输入参数的值：Enter 运行，Esc 不运行。"
+"Not run: it needs values for its parameters." = "未运行：需要参数的值。"
+"Parameters" = "参数"
+"Tab/↑↓ field · Enter runs · Esc leaves it unrun" = "Tab/↑↓ 切换字段 · Enter 运行 · Esc 不运行"
+"null is NULL, 42 and 1.5 are numbers, 'text' in quotes is always text" = "null 为 NULL，42 和 1.5 为数字，单引号中的 'text' 总是文本"

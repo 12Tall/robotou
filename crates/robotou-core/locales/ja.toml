@@ -1745,3 +1745,8 @@
 "usage: plugin disable <name>" = "使い方：plugin disable <name>"
 "usage: plugin enable <name>" = "使い方：plugin enable <name>"
 "{name} {command} failed: {err}" = "{name} {command} に失敗しました：{err}"
+"Enter the values of its parameters: Enter runs it, Esc leaves it unrun." = "パラメーターの値を入力してください：Enter で実行、Esc で実行しません。"
+"Not run: it needs values for its parameters." = "実行されていません：パラメーターの値が必要です。"
+"Parameters" = "パラメーター"
+"Tab/↑↓ field · Enter runs · Esc leaves it unrun" = "Tab/↑↓ 項目 · Enter 実行 · Esc 実行しない"
+"null is NULL, 42 and 1.5 are numbers, 'text' in quotes is always text" = "null は NULL、42 と 1.5 は数値、引用符で囲んだ 'text' は常にテキスト"

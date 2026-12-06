@@ -2,13 +2,14 @@
 
 mod draw;
 mod log;
+mod params;
 #[cfg(test)]
 mod tests;
 mod tree;
 mod wizard;
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Instant;
@@ -233,6 +234,10 @@ pub struct SqlPane {
     saved_error: Option<String>,
     /// The connection form, while it is open.
     wizard: Option<wizard::Wizard>,
+    /// The values of the parameters of a statement that waits for them.
+    params: Option<params::ParamsForm>,
+    /// What was given last for each parameter name, offered again.
+    param_values: HashMap<String, String>,
     /// Where `sql demo` makes its database (`None`: no data folder), and the answer of the
     /// thread making it.
     demo_file: Option<PathBuf>,
@@ -350,6 +355,8 @@ impl SqlPane {
             saved: Connections::default(),
             saved_error: None,
             wizard: None,
+            params: None,
+            param_values: HashMap::new(),
             demo_file: if cfg!(test) {
                 None
             } else {
@@ -1821,6 +1828,16 @@ impl SqlPane {
     }
 
     fn execute_sql(&mut self, sql: String, kind: ResultKind) -> Result<()> {
+        self.execute_sql_with(sql, kind, None)
+    }
+
+    /// Like [`SqlPane::execute_sql`], with values for the statement's parameters.
+    fn execute_sql_with(
+        &mut self,
+        sql: String,
+        kind: ResultKind,
+        params: Option<Vec<robotou_sql::Param>>,
+    ) -> Result<()> {
         if self.confirm_write {
             bail!(t!("confirm or reject writable mode first"));
         }
@@ -1831,10 +1848,10 @@ impl SqlPane {
             .worker
             .as_mut()
             .context(t!("connect a database first"))?;
-        if kind == ResultKind::Tables {
-            worker.execute_and_read_schema(sql.clone())?;
-        } else {
-            worker.execute(sql.clone())?;
+        match params {
+            Some(params) => worker.execute_with(sql.clone(), params)?,
+            None if kind == ResultKind::Tables => worker.execute_and_read_schema(sql.clone())?,
+            None => worker.execute(sql.clone())?,
         }
         self.sent_from = None;
         self.clear_error_mark();
@@ -1851,6 +1868,21 @@ impl SqlPane {
         self.left = 0;
         self.col = 0;
         self.message = t!("Running... Esc cancels; cancellation is not undo.");
+        Ok(())
+    }
+
+    /// Runs the statement of the parameters form with the values typed there.
+    fn run_with_params(&mut self) -> Result<()> {
+        let form = self.params.take().context(t!("no form"))?;
+        for (name, value) in form.names.iter().zip(&form.values) {
+            self.param_values.insert(name.clone(), value.clone());
+        }
+        let params = form.params();
+        if let Err(err) = self.execute_sql_with(form.sql.clone(), ResultKind::Query, Some(params)) {
+            self.end_batch();
+            return Err(err);
+        }
+        self.sent_from = form.from;
         Ok(())
     }
 
@@ -2478,6 +2510,7 @@ impl Pane for SqlPane {
     fn wants_esc(&self) -> bool {
         self.confirm_write
             || self.wizard.is_some()
+            || self.params.is_some()
             || self.confirm_save.is_some()
             || self.cell_edit.is_some()
             || self.busy()
@@ -2580,6 +2613,21 @@ impl Pane for SqlPane {
                     self.message = t!("Writable mode rejected.");
                 }
                 _ => {}
+            }
+            return Handled::Yes;
+        }
+        if let Some(form) = self.params.as_mut() {
+            match form.key(key) {
+                params::Action::None => {}
+                params::Action::Cancel => {
+                    self.params = None;
+                    self.end_batch();
+                    self.message = t!("Not run: it needs values for its parameters.");
+                }
+                params::Action::Submit => {
+                    let result = self.run_with_params();
+                    self.report(result, ctx);
+                }
             }
             return Handled::Yes;
         }
@@ -2772,6 +2820,7 @@ impl Pane for SqlPane {
     fn handle_mouse(&mut self, mut ev: MouseEvent, ctx: &mut Ctx) -> Handled {
         if self.confirm_write
             || self.wizard.is_some()
+            || self.params.is_some()
             || self.confirm_save.is_some()
             || self.cell_edit.is_some()
         {
@@ -2934,7 +2983,7 @@ impl Pane for SqlPane {
                         conn.schema_read = true;
                     }
                     Event::Schema(Err(_)) => conn.schema_read = true,
-                    Event::Finished(_) => {}
+                    Event::Finished(_) | Event::Parameters(_) => {}
                 }
             }
         }
@@ -2976,6 +3025,25 @@ impl Pane for SqlPane {
                             self.message = t!("Error: {err}", err = format!("{err:#}"));
                         }
                     }
+                }
+                Event::Parameters(names) => {
+                    // Only the user's statements are run without values (read-only runs, such as a
+                    // table's filter or the agent's, refuse parameters): ask for them.
+                    let sql = self
+                        .running
+                        .take()
+                        .map(|(_, sql, _)| sql)
+                        .unwrap_or_default();
+                    let from = self.sent_from.take();
+                    self.params = Some(params::ParamsForm::new(
+                        sql,
+                        from,
+                        names,
+                        &self.param_values,
+                    ));
+                    self.message = t!(
+                        "Enter the values of its parameters: Enter runs it, Esc leaves it unrun."
+                    );
                 }
                 Event::Finished(result) if self.save.is_some() => {
                     self.log_finished(&result);
