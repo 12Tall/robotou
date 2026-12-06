@@ -25,6 +25,7 @@ robotou-server = { path = "../robotou-server" }
 robotou-otp = { path = "../robotou-otp" }
 robotou-mail = { path = "../robotou-mail" }
 robotou-sql = { path = "../robotou-sql" }
+robotou-plugin = { path = "../robotou-plugin" }
 zeroize = "1"
 robotou-remote = { path = "../robotou-remote" }
 ignore.workspace = true
