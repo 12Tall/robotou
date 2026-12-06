@@ -472,6 +472,14 @@ fn new_host(name: &str) -> Arc<DirFiles> {
     host
 }
 
+/// A link to a host's server that never connects: for tests that need the workspace to have
+/// one but do not reach the server through it.
+fn unreachable_link() -> Arc<robotou_remote::HostLink> {
+    Arc::new(robotou_remote::HostLink::new(|| {
+        Err(std::io::Error::other("no server in this test"))
+    }))
+}
+
 fn open_host_files(
     _link: Option<Arc<robotou_remote::HostLink>>,
     root: &str,
@@ -1081,7 +1089,8 @@ fn with_a_full_screen_program_the_hint_line_says_esc_goes_to_it() {
 
 #[test]
 fn the_git_panel_follows_the_remote_workspace_and_sessions_keep_the_local_one() {
-    new_host("git");
+    let host = new_host("git");
+    *host.link.lock().unwrap() = Some(unreachable_link());
     let local = scratch("local-git");
     let mut app = App::new_with_root(&local);
     let git = app.docks.git;
@@ -1866,10 +1875,8 @@ fn offline_forwarding_and_language_servers_survive_an_outage_on_a_real_host() {
     );
     assert!(status_b.contains("1 not on host"), "{status_b}");
     assert!(!host_b.contains("// b:"), "{host_b}");
-    assert!(
-        matches!(forward_b, ForwardState::Waiting(_)),
-        "{forward_b:?}"
-    );
+    // Through the server the forward keeps listening; its connections fail while down.
+    assert_eq!(forward_b, ForwardState::Up);
     assert!(
         banner_b.is_none_or(|b| !b.starts_with("SSH-")),
         "nothing answers while down"
@@ -2041,10 +2048,13 @@ thread_local! {
 
 #[test]
 fn in_a_remote_workspace_gdb_runs_on_the_host_with_host_paths() {
-    new_host("debug");
+    let host = new_host("debug");
+    *host.link.lock().unwrap() = Some(unreachable_link());
     let local = scratch("local-dbg");
     let mut app = remote_workspace_app(&local, &scratch("cache-dbg"));
-    app.debug.spawn = |argv, _, map| {
+    app.debug.spawn = |_, _, _| panic!("not started here");
+    app.debug.spawn_on_host = |_, argv, root, windows, map| {
+        assert_eq!((root, windows), ("/home/deb/p", false));
         let (client, received) = robotou_dap::testing::fake_adapter_mapped(map);
         DEBUG_SPAWNED.with(|s| *s.borrow_mut() = Some((argv.to_vec(), received)));
         Ok(client)
@@ -2063,13 +2073,9 @@ fn in_a_remote_workspace_gdb_runs_on_the_host_with_host_paths() {
             .and_then(|s| s.current_location().map(|(p, l)| (p.to_path_buf(), l)))
             == Some((copy.clone(), 1))
     });
+    // Through the host's server, as an argument vector: no shell line.
     let (argv, received) = DEBUG_SPAWNED.with(|s| s.borrow_mut().take()).unwrap();
-    assert!(argv.contains(&"BatchMode=yes".to_string()), "{argv:?}");
-    assert_eq!(argv[argv.len() - 3..argv.len() - 1], ["--", "deb@dev"]);
-    assert_eq!(
-        argv.last().unwrap(),
-        "cd /home/deb/p && exec \"${SHELL:-sh}\" -lc 'gdb -q -i dap'"
-    );
+    assert_eq!(argv, ["gdb", "-q", "-i", "dap"]);
     let sent = received.lock().unwrap().clone();
     let launch = sent.iter().find(|m| m["command"] == "launch").unwrap();
     assert_eq!(launch["arguments"]["program"], "/home/deb/p/src/main.rs");
@@ -2831,22 +2837,24 @@ fn sql_connect_opens_a_database_on_the_host_and_writes_go_back_to_it() {
     });
 }
 
+/// What the ports test's host says it listens on (read on a worker thread).
+#[cfg(unix)]
+static PORTS: Mutex<String> = Mutex::new(String::new());
+
 #[cfg(unix)]
 #[test]
 fn the_ports_popup_lists_the_hosts_ports_and_forwards_and_stops_them() {
     let open_here = free_port();
     let held = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let taken = held.local_addr().unwrap().port();
-    let listing = format!(
-        "{REPORT}LISTEN 0 511 *:{open_here} *:* users:((\"node\",pid=12,fd=20))\n\
-         LISTEN 0 511 127.0.0.1:{taken} 0.0.0.0:*\n"
-    );
-    let (mut app, _) = app_with(Ok(RunOutput {
-        status: Some(0),
-        stdout: listing.into_bytes(),
-        stderr: String::new(),
-    }));
-    app.remote.ssh = idle_ssh("ports");
+    let (mut app, _) = app_with(probe_ok());
+    {
+        *PORTS.lock().unwrap() = format!(
+            "LISTEN 0 511 *:{open_here} *:* users:((\"node\",pid=12,fd=20))\n\
+             LISTEN 0 511 127.0.0.1:{taken} 0.0.0.0:*\n"
+        );
+    }
+    app.remote.list_ports = |_| Ok(PORTS.lock().unwrap().clone());
     app.execute("remote.ports", Vec::new()).unwrap();
     assert!(status_line(&mut app).contains("not connected"));
     app.execute("ssh.connect", vec!["deb@dev".into()]).unwrap();

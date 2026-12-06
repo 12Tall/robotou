@@ -16,7 +16,7 @@ pub mod sftp;
 pub mod ssh;
 pub mod windows;
 
-pub use backend::{Base, Fetched, RemoteBackend, RemoteFiles, StoreError, Version};
+pub use backend::{Base, Fetched, RemoteFiles, StoreError, Version};
 pub use connection::{Connection, ConnectionState};
 pub use hosts::HostProfile;
 pub use probe::Capabilities;

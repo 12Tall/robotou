@@ -408,3 +408,19 @@ terminal, restarting an attached program, a mark on the tab) is M8-5d.
   second time while the server keeps a terminal.
 - Still on the M7 paths until M8-6b: the probe itself, SFTP for the upload and for folder
   completion, the tmux fallbacks, and the ssh lines the Sessions tab uses on hosts.
+
+### As built in M8-6b1
+
+- **Only through the server:** the files (the SFTP backend is gone), folder completion in
+  `remote open` (a probe and a link of its own, then `fs_list`), git (`HostGit`), language
+  servers, gdb, the agent's `search_text` and `run_command`, port forwards (the connection's
+  own link when no workspace is open; no more `ssh -N -L`) and the ports popup (`ss` / `netstat`
+  / `lsof` run by `sh` as an argument vector). Without a link each says
+  `no connection to the host's robotou server`.
+- **Kept for the bootstrap, by necessity:** before a host has the server, robotou still needs
+  the probe (OS, arch, home, where the server is), the SFTP upload of `remote server install`,
+  and the one `server stdio` line. These are the only ssh command lines left after M8-6b2.
+- Tests: the container tests of the SFTP backend, `ssh -L` and ssh git are gone; git through
+  the server joined the `server_ssh` container test. App tests give the workspace or the
+  connection a link that is never dialled where they only need one to exist.
+

@@ -123,15 +123,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build the tests
         run: |
-          cargo test -p robotou-remote --test sshd --test sftp --test remote_backend --test deploy --no-run
+          cargo test -p robotou-remote --test sshd --test sftp --test deploy --no-run
           cargo test -p robotou --test server_ssh --no-run
-      - name: SFTP client, remote backend and server deploy against a local sftp-server
+      - name: SFTP client and server deploy against a local sftp-server
         run: |
           if [ ! -x /usr/lib/openssh/sftp-server ]; then
             sudo apt-get update && sudo apt-get install -y openssh-sftp-server
           fi
           cargo test -p robotou-remote --test sftp -- --ignored
-          cargo test -p robotou-remote --test remote_backend -- --ignored
           cargo test -p robotou-remote --test deploy -- --ignored
         env:
           ROBOTOU_TEST_SFTP_SERVER: /usr/lib/openssh/sftp-server

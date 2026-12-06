@@ -24,6 +24,16 @@ use crate::app::App;
 /// Starts a debug adapter: its command, the directory, the path map for a remote one.
 pub type SpawnAdapter = fn(&[String], &Path, Option<Arc<UriMap>>) -> io::Result<DapClient>;
 
+/// Starts a debug adapter on the remote workspace's host, through its server: the link, the
+/// adapter's command, the folder on the host, whether it is Windows, the path map.
+pub type SpawnOnHost = fn(
+    &Arc<robotou_remote::HostLink>,
+    &[String],
+    &str,
+    bool,
+    Option<Arc<UriMap>>,
+) -> io::Result<DapClient>;
+
 /// The adapter used: gdb's built-in DAP server (GDB 14 or later).
 pub const GDB_DAP: [&str; 4] = ["gdb", "-q", "-i", "dap"];
 
@@ -37,6 +47,8 @@ pub struct DebugState {
     pub adapter: Vec<String>,
     /// Starts the adapter; a fake in tests.
     pub spawn: SpawnAdapter,
+    /// Starts the adapter on the host; a fake in tests.
+    pub spawn_on_host: SpawnOnHost,
     /// The program and arguments last started, for F5 with no session.
     last: Option<Vec<String>>,
     /// The session was paused at a known place at the last poll, so a new pause is shown once.
@@ -59,6 +71,18 @@ impl DebugState {
                 |_, _, _| Err(io::Error::other("this test did not set DebugState::spawn"))
             } else {
                 |argv, cwd, map| DapClient::spawn(argv, cwd, map)
+            },
+            spawn_on_host: if cfg!(test) {
+                |_, _, _, _, _| {
+                    Err(io::Error::other(
+                        "this test did not set DebugState::spawn_on_host",
+                    ))
+                }
+            } else {
+                |link, argv, root, windows, map| {
+                    robotou_remote::server_process::start_on_host(link, argv, root, windows)
+                        .map(|started| DapClient::over(started, map))
+                }
             },
             last: None,
             was_paused: false,
@@ -248,30 +272,21 @@ impl App {
             } else {
                 args.to_vec()
             };
-        // With the host's server, gdb is started there on the files' connection.
-        let link = self
-            .remote
-            .workspace
-            .as_ref()
-            .and_then(|ws| ws.files().host_link().map(|link| (link, ws.windows)));
-        if link.is_none() && self.remote.workspace.as_ref().is_some_and(|ws| ws.windows) {
-            return self.notify(t!("the debugger does not run on Windows hosts yet"));
-        }
-        let host = self
-            .remote
-            .workspace
-            .as_ref()
-            .map(|ws| (ws.destination.clone(), ws.root.clone()));
-        let (root, argv, map) = match &host {
-            Some((destination, host_root)) => {
+        // In a remote workspace gdb is started on the host, on the files' connection.
+        let host = match self.remote.workspace.as_ref() {
+            Some(ws) => match ws.files().host_link() {
+                Some(link) => Some((link, ws.root.clone(), ws.windows)),
+                None => return self.notify(t!("no connection to the host's robotou server")),
+            },
+            None => None,
+        };
+        let (root, map) = match &host {
+            Some((_, host_root, _)) => {
                 let cache_root = self.files_root();
-                let words: Vec<&str> = self.debug.adapter.iter().map(String::as_str).collect();
-                let argv =
-                    crate::remote::host_command(&self.remote.ssh, destination, host_root, &words);
                 let map = UriMap::new(&cache_root, host_root).map(Arc::new);
-                (cache_root, argv, map)
+                (cache_root, map)
             }
-            None => (self.local_root(), self.debug.adapter.clone(), None),
+            None => (self.local_root(), None),
         };
         // `/` as typed becomes the platform's separator, so the path is spelled like the
         // editor's (the adapter and the gutter compare paths as text).
@@ -290,17 +305,11 @@ impl App {
             "args": &words[1..],
             "cwd": root,
         });
-        let started = match (&link, &host) {
-            (Some((link, windows)), Some((_, host_root))) => {
-                robotou_remote::server_process::start_on_host(
-                    link,
-                    &self.debug.adapter,
-                    host_root,
-                    *windows,
-                )
-                .map(|started| robotou_dap::DapClient::over(started, map))
+        let started = match &host {
+            Some((link, host_root, windows)) => {
+                (self.debug.spawn_on_host)(link, &self.debug.adapter, host_root, *windows, map)
             }
-            _ => (self.debug.spawn)(&argv, &root, map),
+            None => (self.debug.spawn)(&self.debug.adapter, &root, map),
         };
         let client = match started {
             Ok(client) => client,

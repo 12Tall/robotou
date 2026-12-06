@@ -183,8 +183,8 @@ lines are clickable), or Alt+O, which lists:
   you type (`~` is your home folder);
 - **Connect to host…**: the host picker (see Remote hosts), or type `user@host` in it; the
   palette then asks for the folder there (the profile's root, else `~/`), which opens as
-  the workspace; Tab completes the host and then the folders there (listed over SFTP as you
-  type). `~/…` and relative folders are in the home folder; a folder that is not there
+  the workspace; Tab completes the host and then the folders there (listed by robotou's server
+  there as you type). `~/…` and relative folders are in the home folder; a folder that is not there
   is reported, not opened. In a remote workspace **Open folder…** offers a folder on the same
   host;
 - the recent workspaces, local and remote, newest first; Del takes one off the list;
@@ -203,7 +203,7 @@ again. `h` (`files hidden`, or View → Show hidden files) shows the hidden file
 `.gitignore` leaves out (`target/`, `node_modules/`, …), and hides them again; dotfiles always
 show, `.git` never does. It works on a host too; a local workspace keeps the choice with its session, a new connection
 to a host starts with them hidden. Two keys copy files between this machine and the workspace, which matters most in a remote
-workspace (the copy then goes over SFTP):
+workspace (the copy then goes through the host's robotou server):
 
 - `u` (`files upload [--overwrite] <local file>`) copies a file of this machine into the selected
   folder, or the selected file's folder, and selects it;
@@ -558,13 +558,12 @@ half written, and it keeps its permissions. The status line says `saved to the h
 - `remote diff` shows the host's current text against yours in a read-only tab, without
   changing either, to decide a conflict before `remote overwrite` or `remote revert`.
 - Not handled yet: saving through a symbolic link on the host is refused, and a replaced file
-  gets your user as owner. The last check and the rename are separate steps (over SFTP even
-  separate requests), so a change on the host in the moment between them can still be
-  overwritten.
+  gets your user as owner. The last check and the rename are separate steps, so a change on
+  the host in the moment between them can still be overwritten.
 - Copies of remote files are not reopened from a session.
-- **Language servers run on the host:** for a remote workspace robotou starts the configured
-  server (e.g. `rust-analyzer`) with `ssh <host> -- cd <root> && exec "$SHELL" -lc <server>`, so
-  it must be on your login PATH there. File paths in its messages are mapped between the cache and
+- **Language servers run on the host:** for a remote workspace robotou's server there starts
+  the configured server (e.g. `rust-analyzer`) in the root, so it must be on your login PATH
+  there. File paths in its messages are mapped between the cache and
   the host, so diagnostics, hover, completion and going to a definition work; a definition in a
   file not opened yet is fetched first. After an outage the servers are started again. A rename
   that would change files not fetched yet is not applied (open them first).
@@ -577,12 +576,10 @@ it, and stops a forward; the popup stays open. Typing filters, or types a rule s
 **Port forwards** listen on `127.0.0.1` only, never on the network: `remote forward 8080` makes
 `http://127.0.0.1:8080` reach port 8080 on the host (`8080:3000` reaches its port 3000,
 `15432:db:5432` reaches `db:5432` as the host sees it). A port another program already uses is
-refused, not taken. A forward whose connection is lost comes back by itself (up to 3 tries, 1 s
-doubling; then `remote forward` starts it again); one the host refuses stops and says why. When
-the open workspace's files go through robotou's server on that host, a forward goes through it
-too, on the same connection: robotou listens here and each connection to the port is made by
-the host; a lost connection is made again by the next one, and `remote forwards` shows what went
-wrong with the last connection (the host refused it, say). A profile's `forwards` are started when its
+refused, not taken. A forward goes through robotou's server on the host, on the connection the
+workspace uses: robotou listens here and each connection to the port is made by the host; a
+lost connection is made again by the next one, and `remote forwards` shows what went wrong with
+the last connection (the host refused it, say). A profile's `forwards` are started when its
 workspace opens; all forwards stop on `remote close`, `ssh disconnect` or another host. The
 status line shows `forwards up/total`.
 
@@ -636,10 +633,9 @@ While a remote workspace is open:
 - the agent works on the host: `read_file` copies the host's file into the cache (as opening it
   does); `write_file` and `edit_file` write that copy and save it to the host with the same
   conflict check as your saves, and the agent is told whether the host has it; `list_dir`,
-  `search_text` (`git grep`, or `grep`, on the host, extended regular expressions), `git_status`
-  and `git_diff` run on the host; `run_command` runs on the host in the root under your login
-  shell, without a terminal (a timeout stops the ssh session; the command may keep running on
-  the host). With robotou's server on the host it runs as a **kept job**: if the connection
+  `search_text` (the same search as locally), `git_status` and `git_diff` run on the host,
+  through robotou's server there; `run_command` runs on the host in the root under your login
+  shell, as a **kept job**: if the connection
   breaks, the command keeps running and the agent is told its job id, which `job_output` reads
   later (whether it still runs, its exit code, the last lines); a timeout stops it and what it
   started. On the host, `robotou server jobs` lists the jobs and `robotou server logs <job>
@@ -654,12 +650,13 @@ files workspaces. robotou notices a host without `sh` and asks it again as Windo
 `C:\work\app`, `~\src` or a folder under your profile. The files tree, editing and saving,
 `remote server install` (`%USERPROFILE%\.robotou\bin\robotou.exe`, Windows x86_64) and
 `remote server remove` work as above. The terminal is kept by robotou's server (Windows has no
-tmux), or is a plain `cmd` without it. With the server, the files go through it, and the git panel, language servers (found on the
+tmux). The files go through the server, and the git panel, language servers (found on the
 host's PATH, `<name>.cmd` too), the debugger, and the agent's `search_text`, `git_status` and
-`git_diff` work too. The agent's `run_command` (and, without the server, git, language servers
-and the debugger) say they do not work on Windows hosts yet; use the remote terminal for those. A host whose default shell is PowerShell is not supported yet.
-Installing over a server that is running there fails (Windows does not replace a running
-program): `remote server remove` first.
+`git_diff` work too. The agent's `run_command` says it does not work on Windows hosts yet; use
+the remote terminal for that. A host whose default shell is PowerShell is not supported yet.
+Upgrading a server that is running there moves the old `robotou.exe` aside (Windows renames a
+running program but does not replace it); the next install or `remote server remove` deletes
+it.
 
 ## Language servers
 

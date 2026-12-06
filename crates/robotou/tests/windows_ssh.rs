@@ -261,7 +261,7 @@ fn a_windows_host_keeps_terminals_and_serves_files() {
             use robotou_git::GitHost as _;
             let cache = tempfile::tempdir().unwrap();
             let link = files.host_link().expect("the server's connection");
-            let git = robotou_remote::git::SshGit::through_server(link, cache.path(), &project);
+            let git = robotou_remote::git::HostGit::through_server(link, cache.path(), &project);
             assert!(git.available());
             let out = git.run(cache.path(), &["init", "-q"]).unwrap();
             assert_eq!(

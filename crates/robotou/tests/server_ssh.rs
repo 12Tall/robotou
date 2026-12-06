@@ -190,6 +190,7 @@ fn a_host_shell_outlives_a_dropped_connection() {
 
     // A workspace's files through the server: one `ssh -T … server stdio` connection.
     files_through_the_server(&transport, &installed);
+    git_through_the_server(&transport, &installed);
 
     // The connection a workspace opens on (M8-6): probe, then the server's link.
     let conn = connect(&transport);
@@ -258,6 +259,76 @@ fn connect(transport: &OpenSsh) -> robotou_remote::Connection {
     conn
 }
 
+/// Git in a project on the host through its server (M8-4), as the git panel uses it.
+fn git_through_the_server(transport: &OpenSsh, server: &str) {
+    use robotou_git::GitRepo;
+    use robotou_remote::Transport;
+
+    let run = |command: &str| {
+        let out = transport
+            .run(
+                HOST,
+                command,
+                Duration::from_secs(30),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        assert_eq!(out.status, Some(0), "{command}: {}", out.stderr);
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let home = run("printf %s \"$HOME\"");
+    let root = format!("{home}/robotou-git-test");
+    run(&format!(
+        "rm -rf {root} && mkdir -p {root} && cd {root} && git init -q && \
+         git config user.name Robotou && git config user.email robotou@test.invalid && \
+         printf 'one\\n' > tracked.txt && git add tracked.txt && git commit -q -m first && \
+         printf 'two\\n' >> tracked.txt && printf 'new\\n' > 'new file.txt'"
+    ));
+
+    // The local stand-in for the root: the cache root of a remote workspace.
+    let local = std::env::temp_dir().join(format!("robotou-git-cache-{}", std::process::id()));
+    std::fs::create_dir_all(&local).unwrap();
+    let link = std::sync::Arc::new(robotou_remote::HostLink::over_ssh(
+        transport.clone(),
+        HOST,
+        server,
+        false,
+    ));
+    let host = std::sync::Arc::new(robotou_remote::git::HostGit::through_server(
+        link, &local, &root,
+    ));
+    let repo = GitRepo::discover_with(&local, host).expect("a repository on the host");
+    assert_eq!(repo.root, local);
+
+    let mut changes: Vec<String> = repo
+        .status()
+        .unwrap()
+        .into_iter()
+        .map(|c| c.path.to_string_lossy().into_owned())
+        .collect();
+    changes.sort();
+    let diff = repo.diff_file(&local.join("tracked.txt"), false).unwrap();
+    let untracked = repo.diff_file(&local.join("new file.txt"), false).unwrap();
+    repo.stage(&[local.join("tracked.txt"), local.join("new file.txt")])
+        .unwrap();
+    repo.commit("second: it's \"quoted\"").unwrap();
+    let log = repo.log(10).unwrap();
+    let after = repo.status().unwrap();
+    let marks_before = log.len();
+    run(&format!("rm -rf {root}"));
+    let _ = std::fs::remove_dir_all(&local);
+
+    assert_eq!(changes, ["new file.txt", "tracked.txt"]);
+    assert!(diff.contains("+two"), "{diff}");
+    assert!(
+        untracked.contains("+new"),
+        "an untracked file shows as new: {untracked}"
+    );
+    assert_eq!(marks_before, 2);
+    assert_eq!(log[0].subject, "second: it's \"quoted\"");
+    assert!(after.is_empty(), "{after:?}");
+}
+
 /// The host's own `sha256sum`, run here.
 /// Lists, fetches, saves (with the conflict check) and searches a project on the host through
 /// its server.
@@ -321,7 +392,7 @@ fn files_through_the_server(transport: &OpenSsh, server: &str) {
         use robotou_git::GitHost as _;
         let cache = tempfile::tempdir().unwrap();
         let link = files.host_link().expect("the server's connection");
-        let git = robotou_remote::git::SshGit::through_server(link, cache.path(), root);
+        let git = robotou_remote::git::HostGit::through_server(link, cache.path(), root);
         assert!(git.available());
         let out = git.run(cache.path(), &["init", "-q"]).unwrap();
         assert_eq!(
