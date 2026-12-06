@@ -697,3 +697,42 @@ fn a_program_runs_with_its_input_output_errors_and_code() {
         )
         .is_err());
 }
+
+#[test]
+fn a_tcp_connection_is_carried_both_ways_with_half_close() {
+    use std::io::{Read as _, Write as _};
+    let server = TestServer::start();
+    let client = server.client();
+    // An upper-casing echo on the "host": reads to the end, then answers and closes.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut all = Vec::new();
+        stream.read_to_end(&mut all).unwrap();
+        stream.write_all(&all.to_ascii_uppercase()).unwrap();
+    });
+    let channel = client.tcp("127.0.0.1", port).unwrap();
+    // More than the credit window each way.
+    let sent: Vec<u8> = (0..1_500_000u32)
+        .map(|i| b"abcdefgh"[i as usize % 8])
+        .collect();
+    let sender = channel.clone();
+    let data = sent.clone();
+    let writer = std::thread::spawn(move || {
+        sender.send(&data).unwrap();
+        sender.close().unwrap();
+    });
+    let mut back = Vec::new();
+    while let Some(crate::ChannelEvent::Data(bytes)) = channel.recv().unwrap() {
+        back.extend_from_slice(&bytes);
+    }
+    writer.join().unwrap();
+    assert_eq!(back, sent.to_ascii_uppercase());
+
+    // Nothing listening: an error, at once.
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed = free.local_addr().unwrap().port();
+    drop(free);
+    assert!(client.tcp("127.0.0.1", closed).is_err());
+}

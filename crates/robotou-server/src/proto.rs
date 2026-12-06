@@ -287,6 +287,11 @@ pub enum Op {
         #[serde(default)]
         env: BTreeMap<String, String>,
     },
+    /// Connects from the server's machine to `host:port` (TCP) and carries the connection on
+    /// the channel of the reply ([`Opened`]): data both ways with credit. Closing the channel
+    /// from the client ends what it sends (half close); the channel closes when the other side
+    /// has ended too. Port forwards use it.
+    Connect { host: String, port: u16 },
     /// Stops the program on `channel` (opened by `Spawn`).
     Signal { channel: u32, signal: Signal },
     /// Lines matching the regular expression `pattern` in the files of `dir` (under `root`), as

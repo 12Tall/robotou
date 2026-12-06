@@ -1621,3 +1621,4 @@
 "{path} is {size} bytes, over the limit of {limit}" = "{path} は {size} バイトで、上限の {limit} を超えています"
 "cannot show the terminal on the host" = "ホスト上のターミナルを表示できません"
 "no connection to the host's robotou server" = "ホストの robotou サーバーに接続していません"
+"last connection: {why}" = "直前の接続：{why}"
