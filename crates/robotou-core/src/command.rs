@@ -127,6 +127,13 @@ impl CommandRegistry {
         }
     }
 
+    /// Removes the command `id`. Returns true if it was there.
+    pub fn remove(&mut self, id: &str) -> bool {
+        let before = self.specs.len();
+        self.specs.retain(|s| s.id.as_str() != id);
+        self.specs.len() != before
+    }
+
     /// Looks up a command by id.
     pub fn get(&self, id: &str) -> Option<&CommandSpec> {
         self.specs.iter().find(|s| s.id.as_str() == id)
@@ -251,6 +258,9 @@ mod tests {
         assert_eq!(r.get("editor.save").unwrap().title, "Save file");
         assert!(r.find_slash("vsplit").is_some());
         assert!(r.register(CommandSpec::new("editor.save", "Save")));
+        assert!(r.remove("editor.save") && !r.remove("editor.save"));
+        assert!(r.get("editor.save").is_none());
+        r.register(CommandSpec::new("editor.save", "Save"));
         assert_eq!(
             r.list().len(),
             3,

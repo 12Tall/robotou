@@ -169,6 +169,8 @@ pub struct App {
     pub focus: Focus,
     /// Known commands.
     pub registry: CommandRegistry,
+    /// Plugins: found, enabled and running ones (M9).
+    pub(crate) plugins: crate::plugins::Plugins,
     /// Key bindings.
     pub keymap: Keymap,
     /// Normal input, the shortcut menu, the command line or the palette.
@@ -319,6 +321,7 @@ impl App {
             docks,
             focus: Focus::Center,
             registry: build_registry(),
+            plugins: crate::plugins::Plugins::default(),
             keymap,
             mode: Mode::Normal,
             status: None,
@@ -701,6 +704,7 @@ impl App {
     /// needs a redraw.
     pub fn tick(&mut self) -> bool {
         let mut dirty = self.poll_git_badge();
+        dirty |= self.poll_plugins();
         dirty |= self.hover_tick(Instant::now());
         let mut requests = Vec::new();
         for pane in self.panes.values_mut() {
@@ -1620,6 +1624,9 @@ impl App {
                 self.open_mail_tab(id, &args)?
             }
             id if id.starts_with("sql.") => self.run_sql_command(id, args)?,
+            id if id.starts_with("plugin.") || id.starts_with("plugins.") => {
+                self.run_plugin_command(id, args)?
+            }
             id if id.starts_with("settings.") => self.run_settings_command(id, args)?,
             "goto.file" => self.open_palette(""),
             // `cmdline.open` and `menu.open` were the command line and the shortcut menu,
@@ -2360,6 +2367,16 @@ fn build_registry() -> CommandRegistry {
             .args("[alias or user@host]"),
         CommandSpec::new("ssh.disconnect", "SSH: disconnect").slash("ssh disconnect"),
         CommandSpec::new("ssh.status", "SSH: connection status").slash("ssh status"),
+        CommandSpec::new("plugins.list", "Plugins: list").slash("plugin list"),
+        CommandSpec::new("plugins.enable", "Plugins: enable one")
+            .slash("plugin enable")
+            .args("<name>"),
+        CommandSpec::new("plugins.disable", "Plugins: disable one")
+            .slash("plugin disable")
+            .args("<name>"),
+        CommandSpec::new("plugins.reload", "Plugins: read again, restart")
+            .slash("plugin reload")
+            .args("[name]"),
         CommandSpec::new("session.save", "Save session")
             .slash("session save")
             .args("[session]"),

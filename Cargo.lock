@@ -2869,6 +2869,7 @@ dependencies = [
  "robotou-lsp",
  "robotou-mail",
  "robotou-otp",
+ "robotou-plugin",
  "robotou-remote",
  "robotou-server",
  "robotou-sql",
@@ -3064,6 +3065,17 @@ dependencies = [
  "tracing",
  "url",
  "zeroize",
+]
+
+[[package]]
+name = "robotou-plugin"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml",
 ]
 
 [[package]]

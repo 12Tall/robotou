@@ -40,6 +40,7 @@ pub fn run(terminal: &mut Term, app: &mut App) -> Result<()> {
             dirty = true;
         }
         if app.quit {
+            app.plugins.stop_all();
             break;
         }
     }

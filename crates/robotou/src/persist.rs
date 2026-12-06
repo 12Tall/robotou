@@ -141,6 +141,12 @@ pub fn start(session_name: &str, fresh: bool) -> App {
         }
         Err(err) => Some(err),
     };
+    if let (Some(config), Some(data)) = (
+        robotou_core::config::config_dir(),
+        robotou_core::config::data_dir(),
+    ) {
+        app.load_plugins(crate::plugins::Plugins::at(&config, &data, &config_text));
+    }
     app.run_command("browser.configure", vec![config_text.clone()]);
     app.run_command(
         "agent.configure",
