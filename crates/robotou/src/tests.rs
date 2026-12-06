@@ -2045,6 +2045,28 @@ fn a_narrow_top_row_folds_the_menus_into_the_menu_symbol() {
     assert!(top.starts_with(" ≡ ") && !top.contains("File"), "{top}");
     // The inactive tabs shrink to their numbers so the panel toggles still fit.
     assert!(top.contains("agent"), "{top}");
+    // Narrower still, the panel words shrink to letters from the right; none is cut.
+    let top_at = |app: &mut App, width: u16| -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+        terminal.draw(|frame| ui::render(frame, app)).unwrap();
+        (0..width)
+            .map(|x| terminal.backend().buffer()[(x, 0)].symbol().to_string())
+            .collect::<String>()
+            .trim_end()
+            .to_string()
+    };
+    let top = top_at(&mut app, 60);
+    assert!(top.ends_with(" a"), "{top}");
+    assert!(top.contains("files") && !top.contains("agent"), "{top}");
+    let toggle = rect_of(&app, &Hit::DockToggle("agent"));
+    assert_eq!(
+        toggle.right(),
+        60 - 1,
+        "the last word ends one cell before the edge"
+    );
+    let top = top_at(&mut app, 40);
+    let last = top.split_whitespace().last().unwrap();
+    assert_eq!(last.chars().count(), 1, "whole letters only: {top}");
 }
 
 #[test]

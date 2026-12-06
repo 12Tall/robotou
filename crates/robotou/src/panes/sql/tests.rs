@@ -1378,6 +1378,16 @@ fn a_failing_statement_is_underlined_where_sqlite_found_the_error() {
         "{}",
         p.message
     );
+    // F2 (next problem) goes to it from elsewhere in the draft, Shift+F2 too.
+    let cursor = |p: &SqlPane| p.editor.active_buffer().unwrap().cursor;
+    p.editor
+        .run_command("editor.goto_line", &["1".into()], &mut Ctx::new());
+    assert!(p.run_command("problems.next", &[], &mut Ctx::new()));
+    assert_eq!(cursor(&p), (2, 7));
+    p.editor
+        .run_command("editor.goto_line", &["4".into()], &mut Ctx::new());
+    assert!(p.run_command("problems.prev", &[], &mut Ctx::new()));
+    assert_eq!(cursor(&p), (2, 7));
 
     // Run all stops at the same statement; the next run clears the mark first.
     p.command("sql.run_all", &[]).unwrap();

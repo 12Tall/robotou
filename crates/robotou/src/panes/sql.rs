@@ -2539,6 +2539,9 @@ impl Pane for SqlPane {
                 | "editor.undo"
                 | "editor.redo"
                 | "editor.duplicate_line"
+                // F2 / Shift+F2: to the error underlined in the draft.
+                | "problems.next"
+                | "problems.prev"
         ) {
             if !self.confirm_write {
                 self.focus_draft();
