@@ -641,9 +641,12 @@ impl App {
                     &cache_root,
                     root,
                 ));
+                // The editor's change marks for the workspace's files, from git on the host.
+                robotou_git::use_marks_host(Some((cache_root.clone(), git_host.clone())));
                 robotou_git::GitPane::with_host(&cache_root, git_host)
             }
             None => {
+                robotou_git::use_marks_host(None);
                 robotou_git::GitPane::unavailable(t!("no connection to the host's robotou server"))
             }
         };
@@ -1016,6 +1019,7 @@ impl App {
                 self.tell_sql_panes(false);
                 self.close_remote_terminals(&ws.terminals);
                 self.lsp.clear_remote();
+                robotou_git::use_marks_host(None);
                 self.stop_host_debugging();
                 self.stop_forwards();
                 for (id, pane) in ws.local_panes {

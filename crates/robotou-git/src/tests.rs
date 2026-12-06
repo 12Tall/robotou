@@ -123,6 +123,76 @@ aaaa111\x1fbbbb222 cccc333\x1fHEAD -> main, tag: v1.0, origin/main\x1fAda\x1f170
     assert_eq!(root.subject, "First, with a comma");
 }
 
+/// Git on a host, as a remote workspace sees it: its cache folder is the working tree there.
+struct FakeHost {
+    root: PathBuf,
+    asked: std::sync::Mutex<Vec<String>>,
+}
+
+impl GitHost for FakeHost {
+    fn run(&self, _dir: &Path, args: &[&str]) -> std::io::Result<GitOutput> {
+        self.asked.lock().unwrap().push(args.join(" "));
+        // Every call but `rev-parse` starts with `-c core.quotepath=off --no-pager`.
+        let stdout = if args.contains(&"rev-parse") {
+            format!("{}\n", self.root.display())
+        } else if args.contains(&"diff") {
+            "@@ -0,0 +1 @@\n+new\n".to_string()
+        } else {
+            String::new()
+        };
+        Ok(GitOutput {
+            code: Some(0),
+            stdout: stdout.into_bytes(),
+            stderr: Vec::new(),
+        })
+    }
+
+    fn null_device(&self) -> &'static str {
+        "/dev/null"
+    }
+
+    fn available(&self) -> bool {
+        true
+    }
+}
+
+#[test]
+fn a_remote_workspaces_files_get_their_marks_from_git_on_the_host() {
+    let cache = std::env::temp_dir().join(format!("robotou-marks-host-{}", std::process::id()));
+    std::fs::create_dir_all(&cache).unwrap();
+    let file = cache.join("main.rs");
+    std::fs::write(&file, "new\n").unwrap();
+    let host = Arc::new(FakeHost {
+        root: cache.clone(),
+        asked: std::sync::Mutex::new(Vec::new()),
+    });
+    use_marks_host(Some((cache.clone(), host.clone())));
+    let marks = line_marks_for(&file);
+    // Elsewhere, this machine's git as before: the host is not asked.
+    let before = host.asked.lock().unwrap().len();
+    let _ = line_marks_for(&std::env::temp_dir().join("robotou-marks-elsewhere.rs"));
+    let after = host.asked.lock().unwrap().len();
+    use_marks_host(None);
+    let _ = std::fs::remove_dir_all(&cache);
+    assert_eq!(
+        marks,
+        vec![LineMark {
+            line: 0,
+            kind: MarkKind::Added
+        }]
+    );
+    assert!(host
+        .asked
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|a| a.contains("diff -U0")));
+    assert_eq!(
+        before, after,
+        "a file outside the cache is not asked of the host"
+    );
+}
+
 #[test]
 fn hunk_headers_become_line_marks() {
     let diff = "\
