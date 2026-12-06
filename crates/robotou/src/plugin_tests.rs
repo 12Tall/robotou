@@ -303,6 +303,22 @@ fn a_plugin_asking_for_other_permissions_must_be_enabled_again() {
     assert!(err.contains("not enabled"), "{err}");
 }
 
+#[test]
+fn run_of_one_program_is_shown_with_what_it_does_not_hold_back() {
+    let (mut app, home) = app_with_greet();
+    let manifest = home.path().join("config/plugins/greet/plugin.toml");
+    let text = std::fs::read_to_string(&manifest)
+        .unwrap()
+        .replace("[\"read-files\"]", "[\"read-files\", \"run:git\"]");
+    std::fs::write(&manifest, text).unwrap();
+    app.execute("plugins.enable", vec!["greet".into()]).unwrap();
+    let asked = status(&app);
+    assert!(
+        asked.contains("read-files, run:git (git may start other programs)"),
+        "{asked}"
+    );
+}
+
 /// Records what the agent is answered.
 struct Recorder(std::sync::Arc<std::sync::Mutex<Vec<(bool, String)>>>);
 

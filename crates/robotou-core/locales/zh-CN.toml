@@ -1717,6 +1717,7 @@
 "Plugins: enable one" = "插件：启用"
 "Plugins: list" = "插件：列表"
 "Plugins: read again, restart" = "插件：重新读取并重启"
+"{permission} ({program} may start other programs)" = "{permission}（{program} 可能会启动其他程序）"
 "asks for" = "请求"
 "asks for other permissions now: plugin enable {name} again" = "现在请求其他权限：请再次 plugin enable {name}"
 "cannot be used" = "无法使用"

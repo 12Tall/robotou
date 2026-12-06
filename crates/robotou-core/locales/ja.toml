@@ -1717,6 +1717,7 @@
 "Plugins: enable one" = "プラグイン：有効にする"
 "Plugins: list" = "プラグイン：一覧"
 "Plugins: read again, restart" = "プラグイン：読み直して再起動"
+"{permission} ({program} may start other programs)" = "{permission}（{program} は他のプログラムを起動できる場合があります）"
 "asks for" = "求める権限"
 "asks for other permissions now: plugin enable {name} again" = "別の権限を求めています：もう一度 plugin enable {name}"
 "cannot be used" = "使用できません"

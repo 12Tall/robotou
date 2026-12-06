@@ -1197,7 +1197,8 @@ and its log (`logs/plugins/<name>.log` in robotou's data folder: what it writes 
 error, and when it started and ended). A plugin runs only once **enabled**: `plugin enable
 <name>` says what it runs and what it asks for, and enables it when run again. A plugin is a
 program running **as you, not in a sandbox**: robotou's permissions gate what robotou does for it,
-not what the program can do by itself, so enable only plugins you trust. When a plugin asks for
+not what the program can do by itself, so enable only plugins you trust. `run:<program>` is shown
+with a warning, since many programs can start others. When a plugin asks for
 other permissions than those it was enabled with, it is not run until it is enabled again.
 `plugin disable <name>` stops it and takes its commands away; `plugin reload [name]` reads the
 folders again and restarts. Settings has a **Plugins** section: a button for `plugin list`, and
