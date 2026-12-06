@@ -13,7 +13,7 @@ pub const IDLE: Duration = Duration::from_secs(60);
 
 /// The usage text.
 pub fn usage() -> String {
-    t!("usage: robotou server run | attach <name> [--cwd <folder>] [--shell <program>] | stdio | list | kill <name> | stop | status | uninstall")
+    t!("usage: robotou server run | attach <name> [--cwd <folder>] [--shell <program>] | stdio | list | kill <name> | jobs | logs <job> [--follow] | stop | status | uninstall")
 }
 
 /// Runs `robotou server <args>`; the process's exit code.
@@ -56,7 +56,7 @@ fn run(args: &[String]) -> Result<i32, String> {
     let (place, rest) = place_and_rest(args)?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     match rest.first().map(String::as_str) {
-        Some("run") => match crate::daemon::serve(&place, IDLE, || {}) {
+        Some("run") => match serve_with_keepers(&place, &exe) {
             Ok(()) => Ok(0),
             // Another one won the race to start: it serves.
             Err(crate::daemon::ServeError::AlreadyRunning) => Ok(0),
@@ -95,6 +95,41 @@ fn run(args: &[String]) -> Result<i32, String> {
             }
             Ok(0)
         }
+        // The keeper of a job, started by the server (see `crate::jobs`).
+        Some("keep") => {
+            let id = rest.get(1).ok_or_else(usage)?;
+            crate::jobs::keep(&place, id);
+            Ok(0)
+        }
+        Some("jobs") => {
+            // Read from the files, so it works with no server running too.
+            for job in crate::jobs::list(&place, None).map_err(|e| e.to_string())? {
+                let state = match (job.state, job.code) {
+                    (crate::jobs::JobState::Ended, Some(code)) => format!("ended {code}"),
+                    (state, _) => serde_json::to_string(&state)
+                        .unwrap_or_default()
+                        .trim_matches('"')
+                        .to_string(),
+                };
+                println!("{}\t{}\t{}\t{}", job.id, state, job.name, job.workspace);
+            }
+            Ok(0)
+        }
+        Some("logs") => {
+            use std::io::Write as _;
+            let id = rest
+                .get(1)
+                .filter(|n| !n.starts_with("--"))
+                .ok_or_else(usage)?;
+            let follow = rest.iter().any(|a| a == "--follow");
+            let mut stdout = std::io::stdout();
+            let job = crate::jobs::follow(&place, id, 0, follow, |bytes| {
+                stdout.write_all(bytes)?;
+                stdout.flush()
+            })
+            .map_err(|e| e.to_string())?;
+            Ok(job.code.map_or(0, |c| i32::try_from(c).unwrap_or(1)))
+        }
         Some("kill") => {
             let name = rest.get(1).ok_or_else(usage)?;
             connect(&place)?.kill(name).map_err(|e| e.to_string())?;
@@ -130,6 +165,15 @@ fn run(args: &[String]) -> Result<i32, String> {
         Some("uninstall") => uninstall(&place, &exe),
         _ => Err(usage()),
     }
+}
+
+/// Serves at `place`, starting jobs' keepers as `exe server keep`.
+fn serve_with_keepers(
+    place: &Place,
+    exe: &std::path::Path,
+) -> Result<(), crate::daemon::ServeError> {
+    crate::jobs::use_keeper(exe.to_path_buf());
+    crate::daemon::serve(place, IDLE, || {})
 }
 
 /// `robotou server uninstall`: stops the server (its sessions end), removes its folder and, when

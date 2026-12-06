@@ -492,6 +492,8 @@ fn watch_exit(server: &Server, session: &Arc<Session>) {
 
 /// A client's connection, written by more than one thread.
 struct Conn {
+    /// The server's place, for its jobs.
+    place: Place,
     stream: Stream,
     write: Mutex<()>,
     channels: Mutex<HashMap<u32, Chan>>,
@@ -631,6 +633,7 @@ impl Conn {
 fn serve_client(server: &Arc<Server>, stream: Stream) {
     let _ = stream.set_recv_timeout(Some(Duration::from_secs(10)));
     let conn = Arc::new(Conn {
+        place: server.place.clone(),
         stream,
         write: Mutex::new(()),
         channels: Mutex::new(HashMap::new()),
@@ -889,6 +892,46 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
             run_process(conn, main, err, process, pipes, typed, window, err_window);
             Ok(())
         }
+        Op::JobStart {
+            argv,
+            cwd,
+            env,
+            name,
+            workspace,
+        } => {
+            let place = conn.place.clone();
+            in_background(conn, rid, move || {
+                crate::jobs::start(&place, argv, cwd, env, name, workspace)
+                    .map(|id| serde_json::json!({ "id": id }))
+            });
+            Ok(())
+        }
+        Op::JobList { workspace } => {
+            let place = conn.place.clone();
+            in_background(conn, rid, move || {
+                crate::jobs::list(&place, workspace.as_deref())
+            });
+            Ok(())
+        }
+        Op::JobAttach {
+            job: id,
+            from,
+            follow,
+        } => {
+            let conn = Arc::clone(conn);
+            std::thread::spawn(move || job_attach(&conn, rid, &id, from, follow));
+            Ok(())
+        }
+        Op::JobSignal { job: id, signal } => {
+            let place = conn.place.clone();
+            in_background(conn, rid, move || crate::jobs::signal(&place, &id, signal));
+            Ok(())
+        }
+        Op::JobForget { job: id } => {
+            let place = conn.place.clone();
+            in_background(conn, rid, move || crate::jobs::forget(&place, &id));
+            Ok(())
+        }
         Op::Connect { host, port } => {
             let conn = Arc::clone(conn);
             std::thread::spawn(move || tunnel(&conn, rid, &host, port));
@@ -1010,6 +1053,48 @@ fn run_process(
             let _ = conn.send(&Frame::close(main, &how));
         }
     });
+}
+
+/// `JobAttach`: the job's output on a new channel, as the client's credit allows, then its end.
+fn job_attach(conn: &Arc<Conn>, rid: u64, id: &str, from: u64, follow: bool) {
+    let place = conn.place.clone();
+    let start = match crate::jobs::read(&place, id, from, 0) {
+        Ok((_, start, _)) => start,
+        Err(e) => {
+            let _ = conn.reply(&io_error(rid, &e));
+            return;
+        }
+    };
+    let window = Arc::new(Window::default());
+    let channel = conn.open_channel(Chan::Download(Arc::clone(&window)));
+    let opened = serde_json::json!({ "channel": channel, "from": start });
+    if conn.reply(&Reply::ok(rid, opened)).is_err() {
+        conn.drop_channel(channel);
+        return;
+    }
+    let ended = crate::jobs::follow(&place, id, start, follow, |bytes| {
+        for chunk in bytes.chunks(CHUNK) {
+            if window.take(chunk.len(), Some(STUCK_CLIENT)) != Taken::Yes {
+                return Err(io::Error::other("the client stopped reading"));
+            }
+            conn.send(&Frame::data(channel, chunk))?;
+        }
+        Ok(())
+    });
+    if conn.drop_channel(channel).is_some() {
+        let how = match ended {
+            Ok(job) => Closed {
+                code: job.code,
+                error: job.error.clone(),
+                result: serde_json::to_value(&job).ok(),
+            },
+            Err(e) => Closed {
+                error: Some(e.to_string()),
+                ..Closed::default()
+            },
+        };
+        let _ = conn.send(&Frame::close(channel, &how));
+    }
 }
 
 /// `Connect`: the TCP connection to `host:port` on a new channel, carried both ways as the

@@ -335,6 +335,64 @@ impl Client {
         .map(|(channel, _)| channel)
     }
 
+    /// Starts `argv` in `cwd` as a kept job of `workspace` called `name`: its id.
+    pub fn job_start(
+        &self,
+        argv: &[String],
+        cwd: &str,
+        env: &std::collections::BTreeMap<String, String>,
+        name: &str,
+        workspace: &str,
+    ) -> io::Result<String> {
+        let value = self.request(Op::JobStart {
+            argv: argv.to_vec(),
+            cwd: cwd.into(),
+            env: env.clone(),
+            name: name.into(),
+            workspace: workspace.into(),
+        })?;
+        value
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| other("no job id"))
+    }
+
+    /// The kept jobs (of `workspace`, or all), newest first.
+    pub fn jobs(&self, workspace: Option<&str>) -> io::Result<Vec<crate::jobs::JobInfo>> {
+        let value = self.request(Op::JobList {
+            workspace: workspace.map(str::to_string),
+        })?;
+        serde_json::from_value(value).map_err(io::Error::other)
+    }
+
+    /// Job `id`'s output from position `from` on a channel (live too when `follow`), which
+    /// closes with the job's end (`result`: its [`crate::jobs::JobInfo`]); and the position the
+    /// output sent starts at (later than `from` when that part was trimmed away).
+    pub fn job_attach(&self, id: &str, from: u64, follow: bool) -> io::Result<(Channel, u64)> {
+        let (channel, reply) = self.open(Op::JobAttach {
+            job: id.into(),
+            from,
+            follow,
+        })?;
+        let start = reply.get("from").and_then(Value::as_u64).unwrap_or(from);
+        Ok((channel, start))
+    }
+
+    /// Stops job `id` as `signal` says.
+    pub fn job_signal(&self, id: &str, signal: Signal) -> io::Result<()> {
+        self.request(Op::JobSignal {
+            job: id.into(),
+            signal,
+        })
+        .map(drop)
+    }
+
+    /// Forgets the ended job `id`.
+    pub fn job_forget(&self, id: &str) -> io::Result<()> {
+        self.request(Op::JobForget { job: id.into() }).map(drop)
+    }
+
     /// Starts `argv` in `cwd` on the server's machine, with `env` added.
     pub fn spawn(
         &self,
@@ -806,12 +864,21 @@ impl Attached {
 /// Starts `exe server run --dir <place>` apart from this process and its terminal, so it
 /// outlives both.
 fn start(place: &Place, exe: &Path) -> io::Result<()> {
+    let args = [
+        "server".to_string(),
+        "run".to_string(),
+        "--dir".to_string(),
+        place.dir().to_string_lossy().into_owned(),
+    ];
+    start_apart(exe, &args)
+}
+
+/// Starts `exe args` apart from this process and its terminal (a session of its own on Unix, a
+/// detached process on Windows), so it outlives both: the server, and the keepers of jobs.
+pub(crate) fn start_apart(exe: &Path, args: &[String]) -> io::Result<()> {
     let mut command = Command::new(exe);
     command
-        .arg("server")
-        .arg("run")
-        .arg("--dir")
-        .arg(place.dir())
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());

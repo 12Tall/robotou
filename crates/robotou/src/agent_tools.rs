@@ -658,6 +658,13 @@ impl App {
                 }
                 _ => (false, "missing url".to_string()),
             },
+            // Kept jobs are run_command's on a host with robotou's server.
+            "job_output" => (
+                false,
+                "no such job: commands keep running as jobs only on a remote host with \
+                 robotou's server"
+                    .to_string(),
+            ),
             other => (false, format!("unknown tool: {other}")),
         };
         self.answer_agent(chat_id, call_id, answer.0, answer.1);

@@ -736,3 +736,135 @@ fn a_tcp_connection_is_carried_both_ways_with_half_close() {
     drop(free);
     assert!(client.tcp("127.0.0.1", closed).is_err());
 }
+
+/// Everything job `id`'s channel carries from `from`, and the job as it closed.
+fn job_output(
+    client: &Client,
+    id: &str,
+    from: u64,
+    follow: bool,
+) -> (Vec<u8>, crate::jobs::JobInfo) {
+    let (channel, _) = client.job_attach(id, from, follow).unwrap();
+    let mut out = Vec::new();
+    loop {
+        match channel.recv().unwrap() {
+            Some(crate::ChannelEvent::Data(bytes)) => out.extend_from_slice(&bytes),
+            Some(crate::ChannelEvent::Closed(how)) => {
+                let job = serde_json::from_value(how.result.expect("the job")).unwrap();
+                return (out, job);
+            }
+            None => panic!("the connection ended"),
+        }
+    }
+}
+
+fn shell(line: &str) -> Vec<String> {
+    if cfg!(windows) {
+        ["cmd", "/c", line].map(String::from).to_vec()
+    } else {
+        ["sh", "-c", line].map(String::from).to_vec()
+    }
+}
+
+#[test]
+fn a_kept_job_is_followed_read_again_stopped_and_forgotten() {
+    use crate::jobs::JobState;
+    let server = TestServer::start();
+    let client = server.client();
+    let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+    let none = Default::default();
+    let line = if cfg!(windows) {
+        "echo one& echo two 1>&2& exit 3"
+    } else {
+        "echo one; echo two >&2; exit 3"
+    };
+    let id = client
+        .job_start(&shell(line), &cwd, &none, "two lines", "/w")
+        .unwrap();
+    let (out, job) = job_output(&client, &id, 0, true);
+    let text = String::from_utf8_lossy(&out);
+    assert!(text.contains("one") && text.contains("two"), "{text:?}");
+    assert_eq!((job.state, job.code), (JobState::Ended, Some(3)));
+    // Read again, from a position: only what comes after it.
+    let (rest, _) = job_output(&client, &id, 2, false);
+    assert_eq!(rest, out[2..]);
+    let listed = client.jobs(Some("/w")).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].written, out.len() as u64);
+    assert!(client.jobs(Some("/other")).unwrap().is_empty());
+
+    // A long one: running, then stopped with what it started.
+    let slow = if cfg!(windows) {
+        "echo started& ping -n 60 127.0.0.1"
+    } else {
+        "echo started; sleep 60 & sleep 60"
+    };
+    let long = client
+        .job_start(&shell(slow), &cwd, &none, "slow", "/w")
+        .unwrap();
+    let since = Instant::now();
+    loop {
+        let (out, job) = job_output(&client, &long, 0, false);
+        if String::from_utf8_lossy(&out).contains("started") {
+            assert_eq!(job.state, JobState::Running);
+            break;
+        }
+        assert!(since.elapsed() < Duration::from_secs(10), "started");
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert!(client.job_forget(&long).is_err(), "a running job stays");
+    client
+        .job_signal(&long, crate::proto::Signal::Kill)
+        .unwrap();
+    let since = Instant::now();
+    let (_, job) = job_output(&client, &long, 0, true);
+    assert!(since.elapsed() < Duration::from_secs(10));
+    assert_eq!(job.state, JobState::Ended);
+
+    client.job_forget(&id).unwrap();
+    client.job_forget(&long).unwrap();
+    assert!(client.jobs(None).unwrap().is_empty());
+    assert!(client.job_attach(&id, 0, false).is_err());
+    // A program that is not there: a job that ended with the reason.
+    let missing = client
+        .job_start(
+            &["robotou-no-such-program".to_string()],
+            &cwd,
+            &none,
+            "x",
+            "/w",
+        )
+        .unwrap();
+    let (_, job) = job_output(&client, &missing, 0, true);
+    assert_eq!((job.state, job.code), (JobState::Ended, None));
+    assert!(job.error.is_some());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_jobs_output_past_its_cap_keeps_the_newest_part() {
+    let server = TestServer::start();
+    let client = server.client();
+    let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+    let id = client
+        .job_start(
+            &shell("head -c 20000000 /dev/zero | tr '\\0' 'x'; echo end"),
+            &cwd,
+            &Default::default(),
+            "big",
+            "/w",
+        )
+        .unwrap();
+    let (channel, _) = client.job_attach(&id, 0, true).unwrap();
+    // Drained as it comes; then read again from the start, which is gone.
+    while let Some(crate::ChannelEvent::Data(_)) = channel.recv().unwrap() {}
+    let (start_channel, start) = client.job_attach(&id, 0, false).unwrap();
+    let mut out = Vec::new();
+    while let Some(crate::ChannelEvent::Data(bytes)) = start_channel.recv().unwrap() {
+        out.extend_from_slice(&bytes);
+    }
+    assert!(start > 0, "the start was trimmed");
+    assert_eq!(start + out.len() as u64, 20_000_004);
+    assert!(out.len() as u64 <= crate::jobs::OUT_CAP);
+    assert!(out.ends_with(b"xend\n"));
+}

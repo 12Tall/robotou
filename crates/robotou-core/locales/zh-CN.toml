@@ -1431,7 +1431,7 @@
 "usage: pane.resize left|right|up|down" = "用法：pane.resize left|right|up|down"
 "usage: remote forward <port>, <local>:<remote> or <local>:<host>:<remote>" = "用法：remote forward <端口>、<本地>:<远程> 或 <本地>:<主机>:<远程>"
 "usage: remote unforward <local port>" = "用法：remote unforward <本地端口>"
-"usage: robotou server run | attach <name> [--cwd <folder>] [--shell <program>] | stdio | list | kill <name> | stop | status | uninstall" = "用法：robotou server run | attach <name> [--cwd <folder>] [--shell <program>] | stdio | list | kill <name> | stop | status | uninstall"
+"usage: robotou server run | attach <name> [--cwd <folder>] [--shell <program>] | stdio | list | kill <name> | jobs | logs <job> [--follow] | stop | status | uninstall" = "用法：robotou server run | attach <name> [--cwd <folder>] [--shell <program>] | stdio | list | kill <name> | jobs | logs <job> [--follow] | stop | status | uninstall"
 "usage: session load <session>" = "用法：session load <会话>"
 "usage: sql columns <table>" = "用法：sql columns <表>"
 "usage: sql connect <path>" = "用法：sql connect <路径>"

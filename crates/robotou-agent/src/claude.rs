@@ -704,7 +704,7 @@ data: {\"type\":\"message_stop\"}
         );
 
         let tools = body["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 13);
+        assert_eq!(tools.len(), 14);
         for (i, t) in tools.iter().enumerate() {
             assert_eq!(t["eager_input_streaming"], true, "tool {i}");
             assert!(t.get("input_schema").is_some());

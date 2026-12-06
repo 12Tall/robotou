@@ -169,6 +169,11 @@ impl Proc {
         }
     }
 
+    /// How the program ended, if it has.
+    pub fn try_wait(&self) -> io::Result<Option<ExitStatus>> {
+        self.child().try_wait()
+    }
+
     /// Waits for the program to end.
     pub fn wait(&self) -> io::Result<ExitStatus> {
         // Polled, so a signal from another thread can take the lock meanwhile.

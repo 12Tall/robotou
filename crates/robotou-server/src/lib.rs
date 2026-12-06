@@ -10,6 +10,7 @@ pub mod client;
 pub mod daemon;
 pub mod files;
 pub mod host;
+pub mod jobs;
 pub mod legacy;
 pub mod place;
 pub mod process;

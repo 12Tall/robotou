@@ -597,7 +597,12 @@ While a remote workspace is open:
   `search_text` (`git grep`, or `grep`, on the host, extended regular expressions), `git_status`
   and `git_diff` run on the host; `run_command` runs on the host in the root under your login
   shell, without a terminal (a timeout stops the ssh session; the command may keep running on
-  the host). `get_diagnostics` has nothing yet: language servers do not check remote files. The
+  the host). With robotou's server on the host it runs as a **kept job**: if the connection
+  breaks, the command keeps running and the agent is told its job id, which `job_output` reads
+  later (whether it still runs, its exit code, the last lines); a timeout stops it and what it
+  started. On the host, `robotou server jobs` lists the jobs and `robotou server logs <job>
+  [--follow]` shows one's output; jobs are kept 7 days after they end, with up to 16 MiB of
+  output each (the oldest part goes first), and do not survive a reboot of the host. `get_diagnostics` has nothing yet: language servers do not check remote files. The
   approval preview of an edit to a file the agent has not read says so, since the host's text
   is fetched only when you approve;
 - `ssh disconnect`, or connecting to another host, closes the remote workspace.

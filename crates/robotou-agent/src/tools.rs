@@ -155,6 +155,15 @@ pub fn all() -> Vec<ToolDef> {
             Risk::Exec,
         ),
         def(
+            "job_output",
+            "Read the output of a command that kept running on the host after run_command lost its connection (run_command names the job). Returns whether it still runs or how it ended, and the last lines of its output.",
+            json!({
+                "job": {"type": "string", "description": "The job id run_command gave."}
+            }),
+            &["job"],
+            Risk::ReadOnly,
+        ),
+        def(
             "web_search",
             "Search the web and return the top results (title, URL, snippet). The user must approve the search first.",
             json!({
@@ -227,6 +236,7 @@ mod tests {
                 "get_diagnostics",
                 "git_diff",
                 "git_status",
+                "job_output",
                 "list_dir",
                 "open_in_editor",
                 "read_file",
@@ -251,6 +261,7 @@ mod tests {
             "git_diff",
             "open_in_editor",
             "sql_query",
+            "job_output",
         ] {
             assert_eq!(find(name).risk, Risk::ReadOnly, "{name}");
         }
@@ -310,6 +321,7 @@ mod tests {
                 "run_command",
                 json!({"command": "cargo test", "timeout_secs": 60}),
             ),
+            ("job_output", json!({"job": "6789abcd-0a0b0c"})),
             ("web_search", json!({"query": "rust tui", "max_results": 5})),
             ("read_page", json!({"url": "https://example.org/"})),
         ];

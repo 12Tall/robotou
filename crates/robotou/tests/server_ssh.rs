@@ -381,6 +381,39 @@ fn files_through_the_server(transport: &OpenSsh, server: &str) {
         drop(stream);
         forward.stop();
     }
+
+    // A kept job outlives the connection that started it (M8-5b).
+    {
+        let first = robotou_remote::HostLink::over_ssh(transport.clone(), HOST, server, false);
+        let (client, _) = first.client().unwrap();
+        let argv: Vec<String> = ["sh", "-c", "echo before; sleep 3; echo after; exit 5"]
+            .map(String::from)
+            .to_vec();
+        let job = client
+            .job_start(&argv, root, &Default::default(), "kept", "/test")
+            .unwrap();
+        drop(client);
+        // The ssh process goes, as when the network does.
+        drop(first);
+        let again = robotou_remote::HostLink::over_ssh(transport.clone(), HOST, server, false);
+        let (client, _) = again.client().unwrap();
+        let (channel, _) = client.job_attach(&job, 0, true).unwrap();
+        let mut out = Vec::new();
+        let how = loop {
+            match channel.recv().unwrap() {
+                Some(robotou_server::ChannelEvent::Data(bytes)) => out.extend_from_slice(&bytes),
+                Some(robotou_server::ChannelEvent::Closed(how)) => break how,
+                None => panic!("the connection ended"),
+            }
+        };
+        let text = String::from_utf8_lossy(&out);
+        assert!(
+            text.contains("before") && text.contains("after"),
+            "{text:?}"
+        );
+        assert_eq!(how.code, Some(5));
+        client.job_forget(&job).unwrap();
+    }
     ssh(&format!("rm -rf {root}"), b"");
 }
 
