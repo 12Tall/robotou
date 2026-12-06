@@ -1,6 +1,6 @@
 # M8 — One server per host
 
-Status: design accepted by the user (2026-12-06), with kept jobs and session management. M8-2 built; M8-3 files built, watching in M8-3b. Follows [M7.6](m7.6-server.md).
+Status: built (2026-12-06): every step of the plan below is merged (#155–#170). Design accepted by the user the same day, with kept jobs and session management. Follows [M7.6](m7.6-server.md).
 
 ## Why
 
