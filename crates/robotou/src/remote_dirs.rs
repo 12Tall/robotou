@@ -1,5 +1,5 @@
-//! Folder completion on a host for `remote open <host> <folder>`: the folders are listed over
-//! SFTP on a worker thread, one folder at a time as it is typed, so the command line never waits
+//! Folder completion on a host for `remote open <host> <folder>`: the folders are listed by the
+//! host's robotou server on a worker thread, one folder at a time as it is typed, so the command line never waits
 //! on the network. The session ends when the command line closes.
 
 use std::collections::HashMap;
@@ -107,33 +107,27 @@ pub fn complete(dirs: &mut RemoteDirs, typed: &str, limit: usize) -> Option<Vec<
     )
 }
 
-/// The real lister: one SFTP session to `destination`, started at the first listing.
-pub fn open_over_sftp(ssh: &robotou_remote::OpenSsh, destination: &str) -> DirLister {
+/// The real lister: one connection to the host's robotou server, made at the first listing.
+pub fn open_on_server(ssh: &robotou_remote::OpenSsh, destination: &str) -> DirLister {
     let ssh = ssh.clone();
     let destination = destination.to_string();
-    let mut session: Option<(robotou_remote::Sftp, String)> = None;
+    let mut session: Option<(std::sync::Arc<robotou_remote::HostLink>, String)> = None;
     Box::new(move |dir: &str| {
         if session.is_none() {
-            let command = ssh.sftp_command(&destination).map_err(|e| e.to_string())?;
-            let mut sftp = robotou_remote::Sftp::spawn(command).map_err(|e| e.to_string())?;
-            let home = sftp.client().realpath(".").map_err(|e| e.to_string())?;
-            session = Some((sftp, home));
+            let (link, caps) = robotou_remote::connection::link_once(&ssh, &destination)
+                .map_err(|e| e.to_string())?;
+            session = Some((link, caps.home));
         }
-        let (sftp, home) = session.as_mut().expect("just started");
+        let (link, home) = session.as_ref().expect("just made");
         let path = crate::remote::host_folder(dir, home);
-        let entries = sftp.client().read_dir(&path).map_err(|e| e.to_string())?;
-        let mut names = Vec::new();
-        for entry in entries {
-            let is_dir = entry.attrs.is_dir()
-                || (entry.attrs.is_symlink()
-                    && sftp
-                        .client()
-                        .stat(&format!("{}/{}", path.trim_end_matches('/'), entry.name))
-                        .is_ok_and(|a| a.is_dir()));
-            if is_dir {
-                names.push(entry.name);
-            }
-        }
-        Ok(names)
+        let root = robotou_remote::server_files::host_root(&path);
+        let entries = link
+            .with(|c| c.fs_list(&root, "", true))
+            .map_err(|e| e.to_string())?;
+        Ok(entries
+            .into_iter()
+            .filter(|e| e.is_dir)
+            .map(|e| e.name)
+            .collect())
     })
 }

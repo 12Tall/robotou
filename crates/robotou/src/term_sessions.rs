@@ -645,11 +645,10 @@ impl App {
                 restart: None,
             });
         }
-        let now = Instant::now();
         rows.extend(self.remote.forwards.iter().map(|f| AttachedRow {
             kind: t!("port forward"),
             what: f.rule.label(),
-            state: f.state().label(now),
+            state: f.state().label(),
             restart: None,
         }));
         rows

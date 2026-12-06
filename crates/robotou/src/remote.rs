@@ -37,24 +37,6 @@ pub(crate) fn open_on_server(
     Ok(Arc::new(robotou_remote::ServerFiles::on(link, root)))
 }
 
-/// Connects to the robotou server the probe found on a host, over `ssh` (`server stdio`).
-fn ssh_linker(ssh: robotou_remote::OpenSsh) -> robotou_remote::connection::Linker {
-    Arc::new(move |destination, caps| {
-        let server = caps
-            .server
-            .as_deref()
-            .ok_or_else(|| std::io::Error::other("no robotou server on the host"))?;
-        let link = Arc::new(robotou_remote::HostLink::over_ssh(
-            ssh.clone(),
-            destination,
-            server,
-            caps.is_windows(),
-        ));
-        link.client()?;
-        Ok(Some(link))
-    })
-}
-
 /// A workspace to open once the connection is up.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PendingOpen {
@@ -99,6 +81,8 @@ pub struct RemoteState {
     pub transport: Arc<dyn Transport>,
     /// How a workspace's files are reached; a fake in tests.
     pub open_files: OpenFiles,
+    /// How the ports popup asks the host for its listening ports; a fake in tests.
+    pub list_ports: crate::ports::ListPorts,
     /// How a connection reaches the host's robotou server once the probe found it; `None`:
     /// `server stdio` over [`RemoteState::ssh`].
     pub linker: Option<robotou_remote::connection::Linker>,
@@ -142,9 +126,23 @@ impl RemoteState {
             } else {
                 open_on_server
             },
+            list_ports: if cfg!(test) {
+                |_| {
+                    Err(std::io::Error::other(
+                        "this test did not set RemoteState::list_ports",
+                    ))
+                }
+            } else {
+                crate::ports::list_ports_on_server
+            },
             linker: if cfg!(test) {
-                // Tests' hosts have no server to link to; their files come from `open_files`.
-                Some(Arc::new(|_, _| Ok(None)))
+                // Tests' hosts have no server: a link that is never dialled unless a test
+                // uses it; their files come from `open_files`.
+                Some(Arc::new(|_, _| {
+                    Ok(Some(Arc::new(robotou_remote::HostLink::new(|| {
+                        Err(std::io::Error::other("no server in this test"))
+                    }))))
+                }))
             } else {
                 None
             },
@@ -152,7 +150,7 @@ impl RemoteState {
             open_dir_lister: if cfg!(test) {
                 |_, _| Box::new(|_| Err("this test did not set open_dir_lister".into()))
             } else {
-                crate::remote_dirs::open_over_sftp
+                crate::remote_dirs::open_on_server
             },
             cache_base: cfg!(test).then(|| {
                 std::env::temp_dir().join(format!("robotou-test-cache-{}", std::process::id()))
@@ -506,25 +504,6 @@ fn host_terminal(
     ])
 }
 
-/// Starts a workspace's language servers on the host: `ssh <host> -- cd <root> && exec
-/// "$SHELL" -lc '<server>'` (the login shell, so the user's PATH finds the server), with every
-/// message's paths mapped between the cache and the host.
-fn remote_lsp_spawner(
-    ssh: robotou_remote::OpenSsh,
-    destination: &str,
-    root: &str,
-    cache_root: &Path,
-) -> robotou_lsp::Spawner {
-    let destination = destination.to_string();
-    let root = root.to_string();
-    let map = robotou_lsp::UriMap::new(cache_root, &root).map(Arc::new);
-    Box::new(move |id, argv, cwd, events| {
-        let words: Vec<&str> = argv.iter().map(String::as_str).collect();
-        let full = host_command(&ssh, &destination, &root, &words);
-        robotou_lsp::Client::spawn_mapped(id, &full, cwd, events, map.clone())
-    })
-}
-
 /// Language servers for a workspace whose host has robotou's server: started there, on the
 /// connection the files use (Windows hosts too).
 fn server_lsp_spawner(
@@ -547,31 +526,11 @@ fn server_lsp_spawner(
     })
 }
 
-/// The command line that runs `argv` on `destination` in `root`, through the login shell so the
-/// user's PATH finds the program: `ssh <host> -- cd <root> && exec "$SHELL" -lc '<argv>'`, with
-/// the usual non-interactive options and no terminal. Language servers and the debugger use it.
-pub(crate) fn host_command(
-    ssh: &robotou_remote::OpenSsh,
-    destination: &str,
-    root: &str,
-    argv: &[&str],
-) -> Vec<String> {
-    use robotou_remote::quote::{sh_command, sh_quote};
-    let command = format!(
-        "cd {} && exec \"${{SHELL:-sh}}\" -lc {}",
-        sh_quote(root),
-        sh_quote(&sh_command(argv))
-    );
-    let mut full = vec![ssh.options.program.to_string_lossy().into_owned()];
-    full.extend(ssh.args(destination, &command));
-    full
-}
-
-/// Language servers for a Windows host's workspace: none yet; each start fails with the reason.
+/// Language servers for a workspace without a server link: each start fails with the reason.
 fn no_lsp_spawner() -> robotou_lsp::Spawner {
     Box::new(|_, _, _, _| {
         Err(std::io::Error::other(t!(
-            "language servers do not run on Windows hosts yet"
+            "no connection to the host's robotou server"
         )))
     })
 }
@@ -738,12 +697,9 @@ impl App {
         self.remote.pending_open = None;
         self.stop_forwards();
         let mut conn = Connection::new(destination, Arc::clone(&self.remote.transport))
-            .with_linker(
-                self.remote
-                    .linker
-                    .clone()
-                    .unwrap_or_else(|| ssh_linker(self.remote.ssh.clone())),
-            );
+            .with_linker(self.remote.linker.clone().unwrap_or_else(|| {
+                robotou_remote::connection::ssh_linker(self.remote.ssh.clone())
+            }));
         conn.connect();
         // The status line shows the connection from now on, so no separate message.
         self.remote.connection = Some(conn);
@@ -834,26 +790,19 @@ impl App {
             )
         })?;
         let tree = robotou_files::FilesPane::with_backend(&cache_root, files.clone());
-        let git = if let Some(link) = files.host_link() {
-            // Through the host's server: on the files' connection, Windows hosts too.
-            let git_host = Arc::new(robotou_remote::git::SshGit::through_server(
-                link,
-                &cache_root,
-                root,
-            ));
-            robotou_git::GitPane::with_host(&cache_root, git_host)
-        } else if windows {
-            robotou_git::GitPane::unavailable(t!(
-                "git does not run on Windows hosts yet: use it in the remote terminal"
-            ))
-        } else {
-            let git_host = Arc::new(robotou_remote::git::SshGit::new(
-                Arc::clone(&self.remote.transport),
-                destination,
-                &cache_root,
-                root,
-            ));
-            robotou_git::GitPane::with_host(&cache_root, git_host)
+        // Git through the host's server, on the files' connection.
+        let git = match files.host_link() {
+            Some(link) => {
+                let git_host = Arc::new(robotou_remote::git::HostGit::through_server(
+                    link,
+                    &cache_root,
+                    root,
+                ));
+                robotou_git::GitPane::with_host(&cache_root, git_host)
+            }
+            None => {
+                robotou_git::GitPane::unavailable(t!("no connection to the host's robotou server"))
+            }
         };
         let previous = match self.remote.workspace.take() {
             // Switching between remote workspaces keeps the local panes put aside first.
@@ -868,13 +817,10 @@ impl App {
         };
         self.panes.insert(self.docks.files, Box::new(tree));
         self.panes.insert(self.docks.git, Box::new(git));
-        // Language servers for the workspace's files run on the host, behind ssh.
-        let spawner = if let Some(link) = files.host_link() {
-            server_lsp_spawner(link, root, windows, &cache_root)
-        } else if windows {
-            no_lsp_spawner()
-        } else {
-            remote_lsp_spawner(self.remote.ssh.clone(), destination, root, &cache_root)
+        // Language servers for the workspace's files run on the host, through its server.
+        let spawner = match files.host_link() {
+            Some(link) => server_lsp_spawner(link, root, windows, &cache_root),
+            None => no_lsp_spawner(),
         };
         self.lsp.set_remote(cache_root.clone(), spawner);
         let (copies, problem) = Copies::load(&cache_root);
@@ -1078,9 +1024,9 @@ impl App {
             Ok(rule) => rule,
             Err(e) => return self.notify(e),
         };
-        let destination = match self.remote.connection.as_ref() {
+        let (destination, conn_link) = match self.remote.connection.as_ref() {
             Some(conn) if matches!(conn.state(), ConnectionState::Connected(_)) => {
-                conn.destination().to_string()
+                (conn.destination().to_string(), conn.link())
             }
             _ => {
                 return self.notify(t!(
@@ -1097,18 +1043,17 @@ impl App {
             return self.notify(t!("port {local} is already forwarded", local = rule.local));
         }
         let label = rule.label();
-        // Through the host's server when the workspace there uses it: no `ssh` of its own.
+        // Through the host's server: the workspace's link, or the connection's own.
         let link = self
             .remote
             .workspace
             .as_ref()
             .filter(|ws| ws.destination == destination)
-            .and_then(|ws| ws.files().host_link());
+            .and_then(|ws| ws.files().host_link())
+            .or(conn_link);
         let started = match link {
             Some(link) => robotou_remote::forward::Forward::through_server(link, rule),
-            None => {
-                robotou_remote::forward::Forward::start(self.remote.ssh.clone(), &destination, rule)
-            }
+            None => Err(t!("no connection to the host's robotou server")),
         };
         match started {
             Ok(forward) => {
@@ -1138,7 +1083,6 @@ impl App {
         if self.remote.forwards.is_empty() {
             return self.notify(t!("no port forwards; remote forward <port> adds one"));
         }
-        let now = Instant::now();
         let list: Vec<String> = self
             .remote
             .forwards
@@ -1147,17 +1091,17 @@ impl App {
                 Some(why) => format!(
                     "{} {} ({})",
                     f.rule.label(),
-                    f.state().label(now),
+                    f.state().label(),
                     t!("last connection: {why}", why)
                 ),
-                None => format!("{} {}", f.rule.label(), f.state().label(now)),
+                None => format!("{} {}", f.rule.label(), f.state().label()),
             })
             .collect();
         self.notify(list.join(" · "));
     }
 
     fn stop_forwards(&mut self) {
-        // Dropping a forward stops its ssh.
+        // Dropping a forward stops its listener.
         self.remote.forwards.clear();
     }
 
@@ -1281,10 +1225,6 @@ impl App {
     /// redrawn.
     pub(crate) fn poll_remote(&mut self) -> bool {
         let mut dirty = false;
-        let now = Instant::now();
-        for forward in &mut self.remote.forwards {
-            dirty |= forward.poll(now);
-        }
         if let Some(conn) = self.remote.connection.as_mut() {
             conn.poll();
             match conn.state() {

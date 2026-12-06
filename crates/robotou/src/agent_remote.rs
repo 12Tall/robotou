@@ -5,24 +5,22 @@
 //!   (unsaved editor text and copies not on the host yet win, as they do locally);
 //! - `write_file` and `edit_file` write that copy through the editor, then save it to the host
 //!   with the conflict check every save gets; the agent's answer waits for the host's;
-//! - `list_dir` lists over SFTP; `search_text` runs `git grep` (or `grep`) on the host;
-//! - `git_status` and `git_diff` run git on the host;
-//! - `run_command` runs on the host in the root under the login shell, without a terminal;
+//! - `list_dir` and `search_text` run on the host, through its robotou server;
+//! - `git_status` and `git_diff` run git on the host, through the server;
+//! - `run_command` runs on the host as a kept job, in the root under the login shell;
 //! - `get_diagnostics` has nothing: language servers do not check remote files yet (M7.5).
 //!
 //! The web tools are not about the project and run as usual.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use robotou_core::workspace_fs::RelPath;
-use robotou_remote::quote::sh_quote;
-use robotou_remote::{Base, SshError, Transport};
+use robotou_remote::Base;
 use serde_json::Value;
 
 use crate::agent_tools::{
-    command_timeout, cut, format_entries, git_diff_of, git_status_of, last_lines, resolve, str_arg,
+    command_timeout, format_entries, git_diff_of, git_status_of, last_lines, resolve, str_arg,
     OUTPUT_LINES, SEARCH_DEFAULT, SEARCH_MAX,
 };
 use crate::app::App;
@@ -30,43 +28,24 @@ use crate::remote_files::{AgentWait, CopyState, Purpose};
 
 /// What a tool needs to reach the host, taken from the workspace for a worker thread.
 pub(crate) struct HostAccess {
-    /// The host's robotou server, when the workspace's files go through it.
+    /// The host's robotou server; `None` only when the workspace's files do not go through
+    /// one (tests' hosts).
     link: Option<Arc<robotou_remote::HostLink>>,
-    transport: Arc<dyn Transport>,
-    destination: String,
     root: String,
     cache_root: PathBuf,
 }
 
-impl HostAccess {
-    /// Runs `command` (one line for the remote shell) on the host.
-    fn run(
-        &self,
-        command: &str,
-        timeout: std::time::Duration,
-    ) -> Result<(Option<i32>, String), SshError> {
-        let out =
-            self.transport
-                .run(&self.destination, command, timeout, &AtomicBool::new(false))?;
-        let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
-        text.push_str(&out.stderr);
-        Ok((out.status, text))
-    }
+/// What a tool says when the workspace has no link to the host's server.
+const NO_SERVER: &str = "no connection to the host's robotou server";
 
+impl HostAccess {
+    /// The project's repository on the host, through its server.
     pub(crate) fn git(&self) -> Option<robotou_git::GitRepo> {
-        let host = Arc::new(match &self.link {
-            Some(link) => robotou_remote::git::SshGit::through_server(
-                Arc::clone(link),
-                &self.cache_root,
-                &self.root,
-            ),
-            None => robotou_remote::git::SshGit::new(
-                Arc::clone(&self.transport),
-                &self.destination,
-                &self.cache_root,
-                &self.root,
-            ),
-        });
+        let host = Arc::new(robotou_remote::git::HostGit::through_server(
+            Arc::clone(self.link.as_ref()?),
+            &self.cache_root,
+            &self.root,
+        ));
         robotou_git::GitRepo::discover_with(&self.cache_root, host)
     }
 }
@@ -76,8 +55,6 @@ impl App {
         let ws = self.remote.workspace.as_ref()?;
         Some(HostAccess {
             link: ws.files().host_link(),
-            transport: Arc::clone(&self.remote.transport),
-            destination: ws.destination.clone(),
             root: ws.root.clone(),
             cache_root: self.files_root(),
         })
@@ -118,27 +95,23 @@ impl App {
         input: &Value,
     ) -> bool {
         let windows = self.remote.workspace.as_ref().is_some_and(|ws| ws.windows);
-        // With the host's server, git runs there on Windows hosts too.
         let served = self
             .remote
             .workspace
             .as_ref()
             .is_some_and(|ws| ws.files().host_link().is_some());
         match name {
-            "git_status" | "git_diff" if windows && !served => self.answer_agent(
-                chat_id,
-                call_id,
-                false,
-                format!("{name} needs robotou's server on a Windows host (remote server install)"),
-            ),
+            "search_text" | "git_status" | "git_diff" | "run_command" | "job_output" if !served => {
+                self.answer_agent(chat_id, call_id, false, NO_SERVER.into())
+            }
             "run_command" if windows => self.answer_agent(
                 chat_id,
                 call_id,
                 false,
                 format!(
                     "{name} does not work on a Windows host yet: the file tools \
-                         (read_file, write_file, edit_file, list_dir, search_text) and, with \
-                         robotou's server, git_status and git_diff do"
+                         (read_file, write_file, edit_file, list_dir, search_text), git_status \
+                         and git_diff do"
                 ),
             ),
             "read_file" | "write_file" | "edit_file" | "open_in_editor" => {
@@ -337,40 +310,15 @@ impl App {
         let Some(ws) = self.remote.workspace.as_ref() else {
             return;
         };
-        let (files, windows) = (ws.files(), ws.windows);
+        let files = ws.files();
         let rel =
             RelPath::parse(if dir == "." { "" } else { &dir }).unwrap_or_else(|_| RelPath::root());
-        let Some(host) = self.host_access() else {
-            return;
-        };
         self.spawn_job(chat_id, call_id, move || {
             // Through the host's robotou server: the same search as on this machine.
-            if let Some(found) = files.search(&rel, &pattern, max) {
-                return match found {
-                    Ok(text) => (true, text),
-                    Err(e) => (false, format!("search on the host failed: {e}")),
-                };
-            }
-            if windows {
-                return (
-                    false,
-                    "search_text needs robotou's server on a Windows host (remote server install)"
-                        .into(),
-                );
-            }
-            let (pattern, dir) = (sh_quote(&pattern), sh_quote(&dir));
-            // git grep honours .gitignore as the local search does; plain grep where there is no
-            // repository. Both read extended regular expressions.
-            let command = format!(
-                "cd {root} && if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then \
-                 git --no-pager grep -nIE --untracked -e {pattern} -- {dir}; else \
-                 grep -rnIE --exclude-dir=.git -e {pattern} -- {dir}; fi | head -n {limit}",
-                root = sh_quote(&host.root),
-                limit = max + 1,
-            );
-            match host.run(&command, std::time::Duration::from_secs(60)) {
-                Ok((_, text)) => (true, format_matches(&text, max)),
-                Err(e) => (false, format!("search on the host failed: {e}")),
+            match files.search(&rel, &pattern, max) {
+                Some(Ok(text)) => (true, text),
+                Some(Err(e)) => (false, format!("search on the host failed: {e}")),
+                None => (false, NO_SERVER.into()),
             }
         });
     }
@@ -414,12 +362,7 @@ impl App {
             return;
         };
         let Some(link) = host.link.clone() else {
-            return self.answer_agent(
-                chat_id,
-                call_id,
-                false,
-                "no such job: this host has no robotou server".into(),
-            );
+            return self.answer_agent(chat_id, call_id, false, NO_SERVER.into());
         };
         self.spawn_job(chat_id, call_id, move || {
             let read = link.with(|c| {
@@ -458,34 +401,11 @@ impl App {
         let Some(host) = self.host_access() else {
             return;
         };
+        let Some(link) = host.link else {
+            return self.answer_agent(chat_id, call_id, false, NO_SERVER.into());
+        };
         self.spawn_job(chat_id, call_id, move || {
-            if let Some(link) = &host.link {
-                return command_on_server(link, &host.root, &command, timeout);
-            }
-            // The login shell, so the user's PATH (cargo, node, …) applies, as in the terminal.
-            let line = format!(
-                "cd {} && exec \"${{SHELL:-sh}}\" -lc {}",
-                sh_quote(&host.root),
-                sh_quote(&command)
-            );
-            match host.run(&line, timeout) {
-                Ok((code, text)) => {
-                    let code = code.map_or_else(|| "unknown".to_string(), |c| c.to_string());
-                    (
-                        true,
-                        format!("exit code {code}\n{}", last_lines(&text, OUTPUT_LINES)),
-                    )
-                }
-                Err(SshError::TimedOut) => (
-                    false,
-                    format!(
-                        "timed out after {} s; the ssh session was stopped (a command on the \
-                         host may still be running)",
-                        timeout.as_secs()
-                    ),
-                ),
-                Err(e) => (false, format!("not run on the host: {e}")),
-            }
+            command_on_server(&link, &host.root, &command, timeout)
         });
     }
 
@@ -501,30 +421,6 @@ impl App {
                 .to_string()
         })
     }
-}
-
-/// `path:line:text` lines from grep, shown as the local search shows them, cut at `max`.
-fn format_matches(text: &str, max: usize) -> String {
-    let mut lines: Vec<String> = text
-        .lines()
-        .filter_map(|line| {
-            let (path, rest) = line.split_once(':')?;
-            let (number, body) = rest.split_once(':')?;
-            number.parse::<usize>().ok()?;
-            let path = path.strip_prefix("./").unwrap_or(path);
-            Some(format!("{path}:{number}: {}", cut(body.trim_end(), 200)))
-        })
-        .collect();
-    if lines.is_empty() {
-        return "no matches".to_string();
-    }
-    let stopped = lines.len() > max;
-    lines.truncate(max);
-    let mut out = lines.join("\n");
-    if stopped {
-        out.push_str(&format!("\n… stopped after {max} matches"));
-    }
-    out
 }
 
 /// Everything a job's channel carries until it closes, and the job as it closed; `None` for the
@@ -685,20 +581,5 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(30));
         }
-    }
-
-    #[test]
-    fn grep_output_reads_like_the_local_search() {
-        let text = "./src/main.rs:3:fn main() {\nREADME.md:10:main docs\nnot a match line\n";
-        assert_eq!(
-            format_matches(text, 10),
-            "src/main.rs:3: fn main() {\nREADME.md:10: main docs"
-        );
-        assert_eq!(format_matches("", 10), "no matches");
-        let many = "a:1:x\na:2:x\na:3:x\n";
-        assert_eq!(
-            format_matches(many, 2),
-            "a:1: x\na:2: x\n… stopped after 2 matches"
-        );
     }
 }

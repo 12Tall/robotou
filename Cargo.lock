@@ -2991,7 +2991,6 @@ name = "robotou-remote"
 version = "0.1.0"
 dependencies = [
  "directories",
- "ignore",
  "robotou-core",
  "robotou-git",
  "robotou-lsp",

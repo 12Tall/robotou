@@ -4,9 +4,9 @@
 //! `15432:db:5432`) is a row of its own.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
 use robotou_core::i18n::tr;
 use robotou_core::t;
@@ -20,6 +20,19 @@ use crate::modes::Mode;
 /// (the BSDs).
 const LISTENING: &str = "ss -ltnpH 2>/dev/null || netstat -ltnp 2>/dev/null || \
                          lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null";
+
+/// Asks the host, through its server, which ports it listens on: [`LISTENING`]'s output.
+/// Replaced in tests.
+pub type ListPorts = fn(&Arc<robotou_remote::HostLink>) -> std::io::Result<String>;
+
+/// The real [`ListPorts`]: [`LISTENING`] run by `sh` on the host.
+pub(crate) fn list_ports_on_server(
+    link: &Arc<robotou_remote::HostLink>,
+) -> std::io::Result<String> {
+    let argv = ["sh", "-c", LISTENING].map(String::from);
+    let ran = link.with(|c| c.run(&argv, "", &Default::default(), b"", Duration::from_secs(10)))?;
+    Ok(String::from_utf8_lossy(&ran.stdout).into_owned())
+}
 
 /// A port the host listens on, and the program, when the host says (only the user's own).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -203,23 +216,22 @@ pub fn parse_listening(text: &str) -> Vec<Listening> {
 impl App {
     /// `ports`: opens the ports popup and asks the host for its listening ports.
     pub(crate) fn open_ports(&mut self) {
-        let destination = match self.remote.connection.as_ref() {
-            Some(conn) if matches!(conn.state(), ConnectionState::Connected(_)) => {
-                conn.destination().to_string()
-            }
+        let link = match self.remote.connection.as_ref() {
+            Some(conn) if matches!(conn.state(), ConnectionState::Connected(_)) => conn.link(),
             _ => {
                 return self.notify(t!(
                     "not connected to a host: ssh connect or remote open first"
                 ));
             }
         };
+        let Some(link) = link else {
+            return self.notify(t!("no connection to the host's robotou server"));
+        };
         let (tx, rx) = channel();
-        let transport = self.remote.transport.clone();
+        let list = self.remote.list_ports;
         std::thread::spawn(move || {
-            let cancel = AtomicBool::new(false);
-            let result = transport
-                .run(&destination, LISTENING, Duration::from_secs(10), &cancel)
-                .map(|out| parse_listening(&String::from_utf8_lossy(&out.stdout)))
+            let result = list(&link)
+                .map(|text| parse_listening(&text))
                 .map_err(|e| e.to_string());
             let _ = tx.send(result);
         });
@@ -232,11 +244,10 @@ impl App {
 
     /// The forwards running: each rule and its state, for the popup.
     pub(crate) fn forward_rows(&self) -> Vec<(ForwardRule, String)> {
-        let now = Instant::now();
         self.remote
             .forwards
             .iter()
-            .map(|f| (f.rule.clone(), f.state().label(now)))
+            .map(|f| (f.rule.clone(), f.state().label()))
             .collect()
     }
 

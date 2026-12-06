@@ -85,6 +85,38 @@ type Outcome = (u64, Result<Reached, SshError>);
 pub type Linker =
     Arc<dyn Fn(&str, &Capabilities) -> io::Result<Option<Arc<HostLink>>> + Send + Sync>;
 
+/// The real [`Linker`]: `ssh <host> -- <server> server stdio` with `ssh`'s options, connected.
+pub fn ssh_linker(ssh: crate::OpenSsh) -> Linker {
+    Arc::new(move |destination, caps| {
+        let server = caps
+            .server
+            .as_deref()
+            .ok_or_else(|| io::Error::other("no robotou server on the host"))?;
+        let link = Arc::new(HostLink::over_ssh(
+            ssh.clone(),
+            destination,
+            server,
+            caps.is_windows(),
+        ));
+        link.client()?;
+        Ok(Some(link))
+    })
+}
+
+/// Probes `destination` and connects to its server once, apart from any [`Connection`]: the
+/// link and what the probe found. For short work before a workspace is open (folder
+/// completion).
+pub fn link_once(
+    ssh: &crate::OpenSsh,
+    destination: &str,
+) -> io::Result<(Arc<HostLink>, Capabilities)> {
+    let caps = probe::run(ssh, destination, ATTEMPT_TIMEOUT, &AtomicBool::new(false))
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    let link = ssh_linker(ssh.clone())(destination, &caps)?
+        .ok_or_else(|| io::Error::other("no robotou server on the host"))?;
+    Ok((link, caps))
+}
+
 /// Delays between attempts at an unreachable host: `initial`, then multiplied by `factor` up to
 /// `max`, each varied by ±`jitter` so that many clients do not retry in step.
 #[derive(Debug, Clone, Copy, PartialEq)]

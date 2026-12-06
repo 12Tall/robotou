@@ -3,8 +3,7 @@
 //! of SFTP. Listings use the host's own copy of the workspace rules (global git excludes
 //! included), saves are checked and renamed on the host, and searches run there.
 //!
-//! A host whose robotou does not answer `server stdio` (one from before M8) keeps using
-//! [`crate::RemoteBackend`].
+//! A host without a server that answers `server stdio` does not open as a workspace (M8-6).
 
 use std::io;
 use std::process::{Child, Command, Stdio};
@@ -432,7 +431,7 @@ mod tests {
         let link = Arc::new(HostLink::new(move || {
             Client::connect(&place).map(Link::client)
         }));
-        let host = crate::git::SshGit::through_server(link, cache.path(), &root);
+        let host = crate::git::HostGit::through_server(link, cache.path(), &root);
         assert!(host.available());
         assert_eq!(host.toplevel(cache.path()).as_deref(), Some(cache.path()));
         let out = host.run(cache.path(), &["status", "--porcelain"]).unwrap();

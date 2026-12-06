@@ -485,16 +485,6 @@ pub fn edit_snippet(text: &str, first: usize, count: usize) -> String {
         .join("\n")
 }
 
-/// `text` cut to `max` chars.
-pub(crate) fn cut(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        text.to_string()
-    } else {
-        let head: String = text.chars().take(max.saturating_sub(1)).collect();
-        format!("{head}…")
-    }
-}
-
 /// A string argument of a tool call.
 pub(crate) fn str_arg<'a>(input: &'a Value, key: &str) -> Result<&'a str, String> {
     input
