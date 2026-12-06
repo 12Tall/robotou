@@ -2937,33 +2937,6 @@ fn a_database_on_the_host_opens_from_the_files_tree_and_from_the_sql_form() {
         .contains(&"other.sqlite".to_string()));
 }
 
-/// A host that answers the Sessions tab's listing with `sessions` (tmux list-sessions lines),
-/// and records every command.
-struct SessionsSsh {
-    commands: Mutex<Vec<String>>,
-    sessions: String,
-}
-
-impl Transport for SessionsSsh {
-    fn run(
-        &self,
-        _destination: &str,
-        remote_command: &str,
-        _timeout: Duration,
-        _cancel: &AtomicBool,
-    ) -> Result<RunOutput, SshError> {
-        self.commands.lock().unwrap().push(remote_command.into());
-        if remote_command.contains("list-sessions") {
-            return Ok(RunOutput {
-                status: Some(0),
-                stdout: format!("1700000600\n{}", self.sessions).into_bytes(),
-                stderr: String::new(),
-            });
-        }
-        probe_ok()
-    }
-}
-
 #[cfg(unix)]
 #[test]
 fn the_sessions_tab_lists_the_workspaces_host_terminals_and_ends_one_after_asking() {
@@ -3229,9 +3202,9 @@ fn the_sessions_tab_lists_shows_ends_and_forgets_the_hosts_jobs() {
     let mine = "/home/deb/p";
     let failed = start("echo job-output-$((6*7)); exit 3", "check-build", mine);
     start("true", "elsewhere-job", "/home/deb/q");
-    let ssh = Arc::new(SessionsSsh {
-        commands: Mutex::new(Vec::new()),
-        sessions: String::new(),
+    let ssh = Arc::new(FakeSsh {
+        answer: probe_ok(),
+        destinations: Mutex::new(Vec::new()),
     });
     let mut app =
         remote_workspace_app_with(&scratch("local-jobs-tab"), &scratch("cache-jobs-tab"), ssh);
@@ -3389,9 +3362,9 @@ fn the_sessions_tab_shows_use_renames_marks_interrupts_and_detaches() {
             .unwrap()
     };
     let spin = start("while :; do :; done", "spinner");
-    let ssh = Arc::new(SessionsSsh {
-        commands: Mutex::new(Vec::new()),
-        sessions: String::new(),
+    let ssh = Arc::new(FakeSsh {
+        answer: probe_ok(),
+        destinations: Mutex::new(Vec::new()),
     });
     let mut app = remote_workspace_app_with(
         &scratch("local-sessions-5d"),
