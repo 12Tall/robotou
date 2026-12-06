@@ -649,7 +649,8 @@ While a remote workspace is open:
   later (whether it still runs, its exit code, the last lines); a timeout stops it and what it
   started. On the host, `robotou server jobs` lists the jobs and `robotou server logs <job>
   [--follow]` shows one's output; jobs are kept 7 days after they end, with up to 16 MiB of
-  output each (the oldest part goes first), and do not survive a reboot of the host. `get_diagnostics` has nothing yet: language servers do not check remote files. The
+  output each (the oldest part goes first), and do not survive a reboot of the host. `get_diagnostics` lists what the language servers on the host report for the files open in
+  the editor, as locally. The
   approval preview of an edit to a file the agent has not read says so, since the host's text
   is fetched only when you approve;
 - `ssh disconnect`, or connecting to another host, closes the remote workspace.
