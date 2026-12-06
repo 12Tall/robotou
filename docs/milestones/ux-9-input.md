@@ -353,4 +353,14 @@ useful.
   F4); tooltips on changes (kind and section) and commits (hash, author, age, refs). A double
   click still shows the diff, as in JetBrains, rather than opening the file. usage.md gained a
   git panel section.
+- UX-9.4b, SQL: result columns have their own widths (`column_slots`): dragging a header's right
+  edge (the gap after it) changes one, a double click there fits it to the header and the rows
+  shown; the widths stay while the columns stay the same (paging, sorting a table). A right press
+  selects the cell under it, and the right-click menu then starts with `copy cell value` (also
+  Ctrl+C in the results and `sql copy-cell`), and in an editable data view `edit cell`
+  (`sql edit-cell`) and `set cell to NULL`. A double click on a cell does what Enter does there.
+  Resting on a cell whose value is cut shows all of it (up to eight lines of 60 characters);
+  on a header, its name and what a click or a drag does. Clicking a tree item and a header to
+  sort were already there. Sorting stays for the data view only: other results are not
+  queried again.
 
