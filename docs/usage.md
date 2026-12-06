@@ -539,7 +539,11 @@ it, and stops a forward; the popup stays open. Typing filters, or types a rule s
 `http://127.0.0.1:8080` reach port 8080 on the host (`8080:3000` reaches its port 3000,
 `15432:db:5432` reaches `db:5432` as the host sees it). A port another program already uses is
 refused, not taken. A forward whose connection is lost comes back by itself (up to 3 tries, 1 s
-doubling; then `remote forward` starts it again); one the host refuses stops and says why. A profile's `forwards` are started when its
+doubling; then `remote forward` starts it again); one the host refuses stops and says why. When
+the open workspace's files go through robotou's server on that host, a forward goes through it
+too, on the same connection: robotou listens here and each connection to the port is made by
+the host; a lost connection is made again by the next one, and `remote forwards` shows what went
+wrong with the last connection (the host refused it, say). A profile's `forwards` are started when its
 workspace opens; all forwards stop on `remote close`, `ssh disconnect` or another host. The
 status line shows `forwards up/total`.
 

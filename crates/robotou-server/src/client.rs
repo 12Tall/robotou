@@ -325,6 +325,16 @@ impl Client {
         })
     }
 
+    /// A TCP connection from the server's machine to `host:port`, carried on a channel: send
+    /// on it, receive what comes back; closing it ends what this side sends.
+    pub fn tcp(&self, host: &str, port: u16) -> io::Result<Channel> {
+        self.open(Op::Connect {
+            host: host.to_string(),
+            port,
+        })
+        .map(|(channel, _)| channel)
+    }
+
     /// Starts `argv` in `cwd` on the server's machine, with `env` added.
     pub fn spawn(
         &self,

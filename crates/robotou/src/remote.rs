@@ -1073,7 +1073,20 @@ impl App {
             return self.notify(t!("port {local} is already forwarded", local = rule.local));
         }
         let label = rule.label();
-        match robotou_remote::forward::Forward::start(self.remote.ssh.clone(), &destination, rule) {
+        // Through the host's server when the workspace there uses it: no `ssh` of its own.
+        let link = self
+            .remote
+            .workspace
+            .as_ref()
+            .filter(|ws| ws.destination == destination)
+            .and_then(|ws| ws.files().host_link());
+        let started = match link {
+            Some(link) => robotou_remote::forward::Forward::through_server(link, rule),
+            None => {
+                robotou_remote::forward::Forward::start(self.remote.ssh.clone(), &destination, rule)
+            }
+        };
+        match started {
             Ok(forward) => {
                 self.remote.forwards.push(forward);
                 self.notify(t!("forwarding {label}", label));
@@ -1106,7 +1119,15 @@ impl App {
             .remote
             .forwards
             .iter()
-            .map(|f| format!("{} {}", f.rule.label(), f.state().label(now)))
+            .map(|f| match f.last_error() {
+                Some(why) => format!(
+                    "{} {} ({})",
+                    f.rule.label(),
+                    f.state().label(now),
+                    t!("last connection: {why}", why)
+                ),
+                None => format!("{} {}", f.rule.label(), f.state().label(now)),
+            })
             .collect();
         self.notify(list.join(" · "));
     }

@@ -501,6 +501,65 @@ mod tests {
     }
 
     #[test]
+    fn a_port_is_forwarded_through_the_server() {
+        use std::io::{Read as _, Write as _};
+        let run = tempfile::tempdir().unwrap();
+        let place = Place::at(run.path().join("run"));
+        let server = Server::start(&place);
+        let dial = place.clone();
+        let link = Arc::new(HostLink::new(move || {
+            Client::connect(&dial).map(Link::client)
+        }));
+        // A service on the "host" answering each connection with what it was sent, reversed.
+        let service = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let remote = service.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in service.incoming() {
+                let mut stream = stream.unwrap();
+                std::thread::spawn(move || {
+                    let mut all = Vec::new();
+                    stream.read_to_end(&mut all).unwrap();
+                    all.reverse();
+                    stream.write_all(&all).unwrap();
+                });
+            }
+        });
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let local = free.local_addr().unwrap().port();
+        drop(free);
+        let rule =
+            crate::forward::ForwardRule::parse(&format!("{local}:127.0.0.1:{remote}")).unwrap();
+        let mut forward =
+            crate::forward::Forward::through_server(Arc::clone(&link), rule.clone()).unwrap();
+        assert_eq!(*forward.state(), crate::forward::ForwardState::Up);
+        let ask = |text: &[u8]| {
+            let mut stream = std::net::TcpStream::connect(("127.0.0.1", local)).unwrap();
+            stream.write_all(text).unwrap();
+            stream.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut back = Vec::new();
+            stream.read_to_end(&mut back).unwrap();
+            back
+        };
+        assert_eq!(ask(b"robotou"), b"uotobor");
+        // The port is taken while forwarded.
+        assert!(crate::forward::Forward::through_server(Arc::clone(&link), rule).is_err());
+
+        // The server goes and comes back: the next connection makes a new link.
+        drop(server);
+        let _server = Server::start(&place);
+        assert_eq!(ask(b"again"), b"niaga");
+        assert_eq!(forward.last_error(), None);
+
+        // Stopped: the port is free again.
+        forward.stop();
+        let since = std::time::Instant::now();
+        while std::net::TcpListener::bind(("127.0.0.1", local)).is_err() {
+            assert!(since.elapsed() < Duration::from_secs(5), "port freed");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
     fn windows_roots_lose_their_sftp_slash() {
         assert_eq!(host_root("/C:/Users/me/p"), "C:/Users/me/p");
         assert_eq!(host_root("/home/me/p"), "/home/me/p");

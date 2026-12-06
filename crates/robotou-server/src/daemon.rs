@@ -512,6 +512,13 @@ enum Chan {
         window: Arc<Window>,
         process: Arc<crate::process::Proc>,
     },
+    /// A TCP connection made for the client: what it sends (by a thread of the channel's own)
+    /// and what comes back.
+    Socket {
+        input: Sender<Part>,
+        window: Arc<Window>,
+        stream: std::net::TcpStream,
+    },
 }
 
 /// What reaches an upload's thread.
@@ -536,13 +543,19 @@ impl Chan {
                 process.signal(crate::proto::Signal::Kill);
                 window.close();
             }
+            Chan::Socket { window, stream, .. } => {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+                window.close();
+            }
         }
     }
 
     fn window(&self) -> Option<&Window> {
         match self {
             Chan::Terminal(showing) => Some(&showing.window),
-            Chan::Download(window) | Chan::Process { window, .. } => Some(window),
+            Chan::Download(window) | Chan::Process { window, .. } | Chan::Socket { window, .. } => {
+                Some(window)
+            }
             Chan::Upload(_) => None,
         }
     }
@@ -645,7 +658,11 @@ fn serve_conn(server: &Arc<Server>, conn: &Arc<Conn>) {
                     Some(Chan::Terminal(showing)) => {
                         let _ = showing.keys.send(bytes.to_vec());
                     }
-                    Some(Chan::Upload(parts) | Chan::Process { input: parts, .. }) => {
+                    Some(
+                        Chan::Upload(parts)
+                        | Chan::Process { input: parts, .. }
+                        | Chan::Socket { input: parts, .. },
+                    ) => {
                         let _ = parts.send(Part::Bytes(bytes.to_vec()));
                     }
                     Some(Chan::Download(_)) | None => {}
@@ -664,7 +681,9 @@ fn serve_conn(server: &Arc<Server>, conn: &Arc<Conn>) {
                     break;
                 };
                 // A program's channel stays open for its output: closing it ends its input.
-                if let Some(Chan::Process { input, .. }) = lock(&conn.channels).get(&channel) {
+                if let Some(Chan::Process { input, .. } | Chan::Socket { input, .. }) =
+                    lock(&conn.channels).get(&channel)
+                {
                     let _ = input.send(Part::Done);
                     continue;
                 }
@@ -870,6 +889,11 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
             run_process(conn, main, err, process, pipes, typed, window, err_window);
             Ok(())
         }
+        Op::Connect { host, port } => {
+            let conn = Arc::clone(conn);
+            std::thread::spawn(move || tunnel(&conn, rid, &host, port));
+            Ok(())
+        }
         Op::Signal { channel, signal } => match lock(&conn.channels).get(&channel) {
             Some(Chan::Process { process, .. }) => {
                 process.signal(signal);
@@ -986,6 +1010,91 @@ fn run_process(
             let _ = conn.send(&Frame::close(main, &how));
         }
     });
+}
+
+/// `Connect`: the TCP connection to `host:port` on a new channel, carried both ways as the
+/// credit on each side allows, until both sides have ended.
+fn tunnel(conn: &Arc<Conn>, rid: u64, host: &str, port: u16) {
+    use std::net::{Shutdown, TcpStream, ToSocketAddrs as _};
+    let connect = || -> io::Result<TcpStream> {
+        let mut last = io::Error::new(io::ErrorKind::NotFound, format!("{host}: no address"));
+        for address in (host, port).to_socket_addrs()? {
+            match TcpStream::connect_timeout(&address, Duration::from_secs(10)) {
+                Ok(stream) => return Ok(stream),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    };
+    let stream = match connect() {
+        Ok(stream) => stream,
+        Err(e) => {
+            let e = io::Error::new(e.kind(), format!("{host}:{port}: {e}"));
+            let _ = conn.reply(&io_error(rid, &e));
+            return;
+        }
+    };
+    let _ = stream.set_nodelay(true);
+    let (Ok(mut writer), Ok(mut reader), Ok(kept)) =
+        (stream.try_clone(), stream.try_clone(), stream.try_clone())
+    else {
+        let _ = conn.reply(&Reply::error(rid, "failed", "cannot use the connection"));
+        return;
+    };
+    let (input, parts) = channel();
+    let window = Arc::new(Window::default());
+    let id = conn.open_channel(Chan::Socket {
+        input,
+        window: Arc::clone(&window),
+        stream: kept,
+    });
+    let opened = Opened {
+        channel: id,
+        created: false,
+    };
+    if conn.reply(&Reply::ok(rid, opened)).is_err() {
+        conn.drop_channel(id);
+        return;
+    }
+    {
+        let conn = Arc::clone(conn);
+        std::thread::spawn(move || {
+            use std::io::Write as _;
+            for part in parts {
+                match part {
+                    Part::Bytes(bytes) => {
+                        if writer.write_all(&bytes).is_err() {
+                            return;
+                        }
+                        let n = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+                        if conn.send(&Frame::credit(id, n)).is_err() {
+                            return;
+                        }
+                    }
+                    Part::Done => {
+                        let _ = writer.shutdown(Shutdown::Write);
+                        return;
+                    }
+                }
+            }
+        });
+    }
+    let mut buf = vec![0u8; CHUNK];
+    loop {
+        let n = match reader.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        if window.take(n, Some(STUCK_CLIENT)) != Taken::Yes
+            || conn.send(&Frame::data(id, &buf[..n])).is_err()
+        {
+            break;
+        }
+    }
+    if conn.drop_channel(id).is_some() {
+        let _ = conn.send(&Frame::close(id, &Closed::default()));
+    }
+    let _ = stream.shutdown(Shutdown::Both);
 }
 
 /// An error reply for `e`: its kind as the code (`exists`, `missing`, `too_large`, …).

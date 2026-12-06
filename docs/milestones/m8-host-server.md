@@ -255,7 +255,8 @@ list and print jobs from a plain SSH login.
 | M8-3b | `watch`: the files tree follows changes on the host (and, the same way, local trees) |
 | M8-4a | `spawn` / `signal`; git (the panel and the agent's `git_*`) and the agent's `run_command` through it; git on Windows hosts |
 | M8-4b | language servers and gdb through `spawn`; language servers on Windows hosts. (`/run` types into the remote terminal, so it moves with terminals in M8-5) |
-| M8-5 | terminals on the same connection (built); port forwards on it, with one connection state per host in the status bar, follow as M8-5f |
+| M8-5 | terminals on the same connection |
+| M8-5f | port forwards on the same connection. (One connection state per host in the status bar comes with M8-6, when the probe connection goes) |
 | M8-5b | kept jobs: keepers, output files, reattach from a position; tasks, agent commands and git as jobs; tested by dropping the connection and restarting the server mid-job |
 | M8-5c | session management: the Sessions tab with terminals, jobs and attached programs, the actions above, other workspaces, notices; `server jobs` / `server logs` |
 | M8-6 | the server required: open offers install or upgrade; SFTP, the `sh`/`cmd` probes, remote tmux and the remote quoting code removed; docs and the sshd-container CI test on the new path |
@@ -309,3 +310,14 @@ the existing reconnect (1 s doubling, 3 tries) brings it back on a new connectio
 tmux keeps on the host already stays with tmux (asked with `tmux has-session` through the
 server) and is shown over `ssh` as before. `/run` types into this terminal, so it goes the same
 way.
+
+### As built in M8-5f
+
+`connect{host, port}` makes the TCP connection on the host (10 s per address) and carries it on
+a channel with credit both ways; closing the channel from the client shuts down the host side's
+writing (half close), and the channel closes when the host side has ended too. A data stall
+longer than `STUCK_CLIENT` drops it. A forward of a workspace whose files go through the server
+binds `127.0.0.1:<local>` here and opens one such channel per accepted connection, through the
+`HostLink` (so a dropped connection is made again by the next one). It is `up` from the start; a
+connection the host could not make is shown by `remote forwards` as the last connection's
+error. Forwards with no such workspace still run `ssh -N -L`.

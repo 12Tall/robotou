@@ -360,6 +360,27 @@ fn files_through_the_server(transport: &OpenSsh, server: &str) {
         client.kill("m8-5-term").unwrap();
         use_host(None);
     }
+
+    // A port forwarded through the same connection (M8-5f): the host's own sshd answers.
+    {
+        use std::io::Read as _;
+        let link = files.host_link().expect("the server's connection");
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let local = free.local_addr().unwrap().port();
+        drop(free);
+        let rule =
+            robotou_remote::forward::ForwardRule::parse(&format!("{local}:127.0.0.1:22")).unwrap();
+        let mut forward = robotou_remote::forward::Forward::through_server(link, rule).unwrap();
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", local)).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(20)))
+            .unwrap();
+        let mut banner = [0u8; 8];
+        stream.read_exact(&mut banner).unwrap();
+        assert_eq!(&banner, b"SSH-2.0-");
+        drop(stream);
+        forward.stop();
+    }
     ssh(&format!("rm -rf {root}"), b"");
 }
 

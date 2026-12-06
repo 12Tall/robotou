@@ -1,5 +1,6 @@
 //! Local port forwarding (M7.5): a port on this machine that reaches a port on (or near) the host,
-//! through `ssh -N -L`. The local end is always bound to the loopback address, never to every
+//! through `ssh -N -L`, or (M8-5f) through the host's robotou server on the connection the
+//! workspace uses: robotou listens here and each connection becomes a channel there. The local end is always bound to the loopback address, never to every
 //! interface, so nothing on the network can use the tunnel.
 //!
 //! Each forward is one `ssh` process. It is started only when the local port is free (another
@@ -145,12 +146,13 @@ impl ForwardState {
     }
 }
 
-/// One forward and its `ssh` process.
+/// One forward and its `ssh` process (or its listener, through the host's server).
 pub struct Forward {
     pub rule: ForwardRule,
     destination: String,
     ssh: OpenSsh,
     child: Option<Child>,
+    tunnel: Option<Tunnel>,
     stderr: Arc<Mutex<String>>,
     state: ForwardState,
     started: Instant,
@@ -173,6 +175,7 @@ impl Forward {
             destination: destination.to_string(),
             ssh,
             child: None,
+            tunnel: None,
             stderr: Arc::new(Mutex::new(String::new())),
             state: ForwardState::Starting,
             started: Instant::now(),
@@ -181,6 +184,40 @@ impl Forward {
         };
         forward.spawn()?;
         Ok(forward)
+    }
+
+    /// Forwards `rule` through the host's robotou server on `link`, unless the local port is
+    /// taken. It is up at once and stays up: a connection lost meanwhile is made again by the
+    /// next connection to the port.
+    pub fn through_server(
+        link: Arc<crate::HostLink>,
+        rule: ForwardRule,
+    ) -> Result<Forward, String> {
+        let listener = TcpListener::bind((LOOPBACK, rule.local)).map_err(|_| {
+            t!(
+                "{address} is already in use on this machine",
+                address = format!("{LOOPBACK}:{}", rule.local)
+            )
+        })?;
+        let tunnel = Tunnel::start(listener, link, rule.host.clone(), rule.remote)
+            .map_err(|e| e.to_string())?;
+        Ok(Forward {
+            rule,
+            destination: String::new(),
+            ssh: OpenSsh::default(),
+            child: None,
+            tunnel: Some(tunnel),
+            stderr: Arc::new(Mutex::new(String::new())),
+            state: ForwardState::Up,
+            started: Instant::now(),
+            failures: 0,
+            backoff: Backoff::default(),
+        })
+    }
+
+    /// What went wrong with the last connection through the server, if anything.
+    pub fn last_error(&self) -> Option<String> {
+        self.tunnel.as_ref().and_then(Tunnel::last_error)
     }
 
     /// The same, with other retry delays (tests).
@@ -316,6 +353,9 @@ impl Forward {
 
     /// Stops the forward.
     pub fn stop(&mut self) {
+        if let Some(tunnel) = self.tunnel.take() {
+            tunnel.stop();
+        }
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
@@ -328,6 +368,109 @@ impl Drop for Forward {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// The listener of a forward through the host's server, and its accepting thread.
+struct Tunnel {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    port: u16,
+    last_error: Arc<Mutex<Option<String>>>,
+}
+
+impl Tunnel {
+    fn start(
+        listener: TcpListener,
+        link: Arc<crate::HostLink>,
+        host: String,
+        port: u16,
+    ) -> std::io::Result<Tunnel> {
+        let local = listener.local_addr()?.port();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let last_error = Arc::new(Mutex::new(None));
+        {
+            let (stop, last_error) = (Arc::clone(&stop), Arc::clone(&last_error));
+            thread::spawn(move || {
+                for stream in listener.incoming() {
+                    if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                        return;
+                    }
+                    let Ok(stream) = stream else { continue };
+                    let (link, host, last_error) =
+                        (Arc::clone(&link), host.clone(), Arc::clone(&last_error));
+                    thread::spawn(move || {
+                        if let Err(e) = carry(stream, &link, &host, port) {
+                            *last_error.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some(e.to_string());
+                        }
+                    });
+                }
+            });
+        }
+        Ok(Tunnel {
+            stop,
+            port: local,
+            last_error,
+        })
+    }
+
+    fn last_error(&self) -> Option<String> {
+        self.last_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Stops listening (connections already carried finish by themselves).
+    fn stop(self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        // Wakes the accepting thread, which then sees `stop`.
+        let _ = std::net::TcpStream::connect((LOOPBACK, self.port));
+    }
+}
+
+/// Carries one connection to the port through the server, both ways, until both have ended.
+fn carry(
+    stream: std::net::TcpStream,
+    link: &crate::HostLink,
+    host: &str,
+    port: u16,
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let channel = match link.with(|c| c.tcp(host, port)) {
+        Ok(channel) => channel,
+        Err(e) => {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+            return Err(e);
+        }
+    };
+    let _ = stream.set_nodelay(true);
+    let mut reader = stream.try_clone()?;
+    let sender = channel.clone();
+    let up = thread::spawn(move || {
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if sender.send(&buf[..n]).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = sender.close();
+    });
+    let mut writer = stream;
+    let mut writable = true;
+    while let Ok(Some(robotou_server::ChannelEvent::Data(bytes))) = channel.recv() {
+        // Once this side is gone the rest is read and dropped, so the host is not held.
+        if writable && writer.write_all(&bytes).is_err() {
+            writable = false;
+        }
+    }
+    let _ = writer.shutdown(std::net::Shutdown::Write);
+    let _ = up.join();
+    Ok(())
 }
 
 #[cfg(test)]

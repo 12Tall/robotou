@@ -1621,3 +1621,4 @@
 "{path} is {size} bytes, over the limit of {limit}" = "{path} 有 {size} 字节，超过 {limit} 的上限"
 "cannot show the terminal on the host" = "无法显示主机上的终端"
 "no connection to the host's robotou server" = "没有连接到主机上的 robotou 服务器"
+"last connection: {why}" = "上一个连接：{why}"
