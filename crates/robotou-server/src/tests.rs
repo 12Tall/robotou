@@ -438,7 +438,13 @@ fn a_client_over_the_stdio_relay_gets_the_host_and_its_sessions() {
         .clone()
         .expect("host info in the welcome");
     assert_eq!(info.os, std::env::consts::OS);
-    assert_eq!(client.info().unwrap(), info);
+    // The same host, asked again; its clock may have moved on a second.
+    let again = client.info().unwrap();
+    assert!(again.now.abs_diff(info.now) <= 5, "{again:?} {info:?}");
+    assert_eq!(
+        crate::proto::HostInfo { now: 0, ..again },
+        crate::proto::HostInfo { now: 0, ..info }
+    );
     let cwd = std::env::temp_dir().to_string_lossy().into_owned();
     let attached = client
         .attach("over-stdio", &cwd, shell_and_sum().0, 24, 80)
