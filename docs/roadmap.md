@@ -55,9 +55,11 @@ tmux).
 
 ## Next stage: M8 One server per host
 
-See [M8](milestones/m8-host-server.md) (design, 2026-12-06). A remote workspace talks to the robotou
-server on its host over one SSH connection for files, search, processes, terminals and port
-forwards; the server becomes required on hosts, and Windows hosts get git and language servers.
+Built (2026-12-06, #155–#170); see [M8](milestones/m8-host-server.md). A remote workspace talks
+to the robotou server on its host over one SSH connection for files, search, watching, processes,
+kept jobs, terminals and port forwards; the server is required on hosts (opening one without it,
+or with an older one, offers to install or upgrade it), and Windows hosts get git and language
+servers. The Sessions tab manages a workspace's terminals and jobs here and on the host.
 
 ## Follow-up backlog
 
