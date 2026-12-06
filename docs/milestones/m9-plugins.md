@@ -175,6 +175,13 @@ the same for local and remote workspaces, and cannot touch the host beyond its p
   than argv, and `run:<program>` allows that program alone on a line without shell operators;
   `editor/active` answers `{path, line, selection}`. A plugin hearing events starts on the first
   one, not with robotou. `ui/pick` comes with M9-5.
+- **M9-5**: `ui/pick {title, items}` through the palette (a `plugin pick <choice>` command
+  whose values are the items; closing the palette answers `{choice: null}`); Settings' Plugins
+  section (a button for `plugin list`, and each `[mcp.<name>]` with its `enabled` switch and
+  command); the sample `examples/plugins/todos` (Python, standard library only: a command that
+  shows a page, one that reads the active file, an agent tool and the `saved` event). Acceptance:
+  the sample runs in the tests where Python is found (CI included), and in the M8 gate on the
+  real host, from the UI, finding a TODO in the host's files through its server.
 
 ## Decided with the user (2026-12-06)
 

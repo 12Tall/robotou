@@ -1166,9 +1166,12 @@ GET, without saved form data.
 
 ## Plugins
 
-A plugin is a program robotou starts and talks to: it adds commands, can show text and can give
-the agent tools. It is a
-folder under `plugins/` in the config folder (beside `config.toml`) with a `plugin.toml`:
+A plugin is a program robotou starts and talks to: it adds commands, can show text, ask you to
+pick, read and change the workspace's files, run programs there, hear events and give the agent
+tools. It is a folder under `plugins/` in the config folder (beside `config.toml`) with a
+`plugin.toml`. A working sample, in Python with nothing but its standard library, is
+[`examples/plugins/todos`](../examples/plugins/todos): copy the folder to `plugins/todos`, then
+`plugin enable todos` (twice) and `todos list`.
 
 ```toml
 name = "ticket"                       # the folder's name: lowercase letters, digits and -
@@ -1195,7 +1198,8 @@ program running **as you, not in a sandbox**: robotou's permissions gate what ro
 not what the program can do by itself, so enable only plugins you trust. When a plugin asks for
 other permissions than those it was enabled with, it is not run until it is enabled again.
 `plugin disable <name>` stops it and takes its commands away; `plugin reload [name]` reads the
-folders again and restarts.
+folders again and restarts. Settings has a **Plugins** section: a button for `plugin list`, and
+each MCP server of `config.toml` with its switch and command.
 
 Its commands are in the palette (`ticket: Open the branch's ticket`), on the command line
 (`ticket open`) and can be bound to keys in `keymap.toml` (`plugin.ticket.open`). A plugin starts
@@ -1213,7 +1217,9 @@ line (as MCP servers over stdio); other lines are logged and ignored. robotou se
 - `shutdown` (a notification) when it is to stop; its input is closed after.
 
 A plugin can send `ui/notify {text}` (shown in the status line) and `ui/show {title, text,
-markdown}` (a read-only tab in the editor). With the permissions it asked for, it can ask for the
+markdown}` (a read-only tab in the editor) and `ui/pick {title, items}`: the palette offers the
+items (strings) under the title, and the answer is `{choice, index}`, or `{choice: null}` when you
+close it without one. With the permissions it asked for, it can ask for the
 workspace's files, the editor and programs. Paths are relative to the workspace's root, and the
 same requests work in a remote workspace, where they go to the host:
 

@@ -102,6 +102,16 @@ pub struct Plugins {
     pub(crate) next_chat: u64,
     /// The workspace plugins were last told of (`event/workspace`).
     announced: Option<Value>,
+    /// A plugin's `ui/pick` the palette shows.
+    pub(crate) picking: Option<Picking>,
+}
+
+/// A plugin's `ui/pick`, waiting for the user's choice.
+pub(crate) struct Picking {
+    key: String,
+    id: Option<Value>,
+    pub(crate) title: String,
+    pub(crate) items: Vec<String>,
 }
 
 impl Plugins {
@@ -396,6 +406,21 @@ impl App {
                     bail!(t!("plugin {name} is not enabled", name));
                 }
                 self.notify(t!("plugin {name} disabled", name));
+                Ok(())
+            }
+            "plugins.picked" => {
+                let choice = args.first().context(t!("usage: plugin pick <choice>"))?;
+                let picking = self
+                    .plugins
+                    .picking
+                    .take()
+                    .context(t!("no plugin is asking"))?;
+                let Some(index) = picking.items.iter().position(|i| i == choice) else {
+                    let choice = choice.clone();
+                    self.plugins.picking = Some(picking);
+                    bail!(t!("{choice} is not one of the choices", choice));
+                };
+                self.answer_pick(picking, json!({"choice": choice, "index": index}));
                 Ok(())
             }
             "plugins.reload" => {
@@ -888,6 +913,7 @@ impl App {
     pub(crate) fn poll_plugins(&mut self) -> bool {
         if self.plugins.dir.is_some() {
             self.plugin_workspace_changed();
+            self.pick_closed();
         }
         let mut changed = false;
         let names: Vec<String> = self.plugins.running.keys().cloned().collect();
@@ -1078,9 +1104,7 @@ impl App {
     ) -> Option<Result<Value, String>> {
         match method {
             "ui/notify" | "ui/show" => Some(self.plugin_ui_request(name, method, params)),
-            "ui/pick" => Some(Err(format!(
-                "{method} is not available yet in this robotou"
-            ))),
+            "ui/pick" => self.plugin_pick(name, id, params),
             "editor/active" => {
                 let allowed = self.plugins.manifest(name).is_some_and(|(m, _)| {
                     m.permissions
@@ -1093,6 +1117,58 @@ impl App {
                 })
             }
             _ => self.plugin_workspace_request(name, id, method, params),
+        }
+    }
+
+    /// `ui/pick { title, items }`: the palette offers the items; the answer is `{ choice,
+    /// index }`, or `{ choice: null }` when it is closed without one.
+    fn plugin_pick(
+        &mut self,
+        name: &str,
+        id: Option<Value>,
+        params: &Value,
+    ) -> Option<Result<Value, String>> {
+        if self.plugins.picking.is_some() {
+            return Some(Err("another ui/pick is open".into()));
+        }
+        let items: Vec<String> = params
+            .get("items")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|i| i.as_str().map(str::to_string))
+            .collect();
+        if items.is_empty() {
+            return Some(Err("ui/pick needs items (strings)".into()));
+        }
+        let title = params
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("Pick one")
+            .to_string();
+        self.plugins.picking = Some(Picking {
+            key: name.to_string(),
+            id,
+            title,
+            items,
+        });
+        self.open_palette(">plugin pick ");
+        None
+    }
+
+    fn answer_pick(&mut self, picking: Picking, answer: Value) {
+        if let (Some(id), Some(running)) = (picking.id, self.plugins.running.get_mut(&picking.key))
+        {
+            let _ = running.plugin.respond(id, Ok(answer));
+        }
+    }
+
+    /// A pick the palette was closed on without a choice: `{ choice: null }`.
+    fn pick_closed(&mut self) {
+        if self.plugins.picking.is_some() && !matches!(self.mode, crate::modes::Mode::Palette(_)) {
+            if let Some(picking) = self.plugins.picking.take() {
+                self.answer_pick(picking, json!({"choice": null}));
+            }
         }
     }
 

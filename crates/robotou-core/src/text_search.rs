@@ -29,6 +29,9 @@ pub fn search(root: &Path, pattern: &str, dir: &Path, max: usize) -> Result<Stri
         .hidden(false)
         .filter_entry(|e| e.file_name() != ".git")
         .build();
+    // `dir` may be the root's real path (`\\?\C:\…` on Windows, a link resolved): the shown
+    // paths are relative to either spelling.
+    let real_root = fs::canonicalize(root).ok();
     let mut matches = Vec::new();
     let mut stopped = false;
     'files: for entry in walk.flatten() {
@@ -52,6 +55,10 @@ pub fn search(root: &Path, pattern: &str, dir: &Path, max: usize) -> Result<Stri
         };
         let shown = path
             .strip_prefix(root)
+            .or_else(|e| match &real_root {
+                Some(real) => path.strip_prefix(real),
+                None => Err(e),
+            })
             .unwrap_or(path)
             .to_string_lossy()
             .replace('\\', "/");
@@ -77,4 +84,22 @@ pub fn search(root: &Path, pattern: &str, dir: &Path, max: usize) -> Result<Stri
         out.push_str(&format!("\n… stopped at {max} matches"));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_are_relative_to_the_root_also_when_the_folder_is_its_real_path() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("src")).unwrap();
+        fs::write(root.path().join("src/a.rs"), "// TODO here\n").unwrap();
+        // As the agent's tools give it: canonical (`\\?\C:\…` on Windows, links resolved).
+        let real = fs::canonicalize(root.path().join("src")).unwrap();
+        assert_eq!(
+            search(root.path(), "TODO", &real, 10).unwrap(),
+            "src/a.rs:1: // TODO here"
+        );
+    }
 }

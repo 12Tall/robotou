@@ -1,0 +1,22 @@
+# A sample robotou plugin: finds TODO and FIXME notes in the workspace.
+# Copy this folder to <config>/plugins/todos, then: plugin enable todos (twice).
+name = "todos"
+version = "1.0"
+description = "Finds TODO and FIXME notes in the workspace"
+# On Windows: command = ["python", "todos.py"] (or "py", "-3", "todos.py")
+command = ["python3", "todos.py"]
+permissions = ["read-files"]
+events = ["saved"]
+
+[[commands]]
+id = "list"
+title = "List the TODOs of the workspace"
+
+[[commands]]
+id = "here"
+title = "List the TODOs of the active file"
+
+[[tools]]
+name = "find_todos"
+description = "Lists the TODO and FIXME notes of the workspace (or of one folder), as path:line: text"
+input_schema = { type = "object", properties = { dir = { type = "string", description = "A folder relative to the workspace's root; the whole workspace when left out" } } }

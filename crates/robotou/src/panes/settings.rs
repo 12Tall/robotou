@@ -516,6 +516,11 @@ impl Pane for SettingsPane {
             self.report(result, ctx);
             return true;
         }
+        // The app's: what Settings' buttons open elsewhere.
+        if id == "plugins.list" {
+            ctx.run(id, Vec::new());
+            return true;
+        }
         if let (Some(wizard), "editor.insert_text") = (&mut self.wizard, id) {
             wizard.paste(args.first().map(String::as_str).unwrap_or_default());
             return true;
