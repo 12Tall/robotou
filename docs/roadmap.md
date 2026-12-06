@@ -53,6 +53,12 @@ Supported platforms are Linux (x86_64, arm64) and Windows (x86_64). macOS was dr
 2026-12-05: no build, no CI, no `remote server install` to macOS hosts (they still connect, with
 tmux).
 
+## Next stage: M8 One server per host
+
+See [M8](milestones/m8-host-server.md) (design, 2026-12-06). A remote workspace talks to the robotou
+server on its host over one SSH connection for files, search, processes, terminals and port
+forwards; the server becomes required on hosts, and Windows hosts get git and language servers.
+
 ## Follow-up backlog
 
 ### Existing feature completeness
