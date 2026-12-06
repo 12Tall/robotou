@@ -684,6 +684,12 @@ impl App {
         // New terminals are on the host from now on.
         self.run_on_terminal("term.remote_mode", &["on".into()]);
         self.tell_sql_panes(true);
+        // The agent is told where its tools work, and in which shell its commands run.
+        let os = if windows { "windows" } else { "unix" };
+        let _ = self.run_agent_command(
+            "agent.remote_mode",
+            vec![format!("{destination}:{root}"), os.to_string()],
+        );
         self.remote.workspace = Some(RemoteWorkspace {
             destination: destination.to_string(),
             key: key.to_string(),
@@ -1017,6 +1023,7 @@ impl App {
         match self.remote.workspace.take() {
             Some(ws) => {
                 self.tell_sql_panes(false);
+                let _ = self.run_agent_command("agent.remote_mode", Vec::new());
                 self.close_remote_terminals(&ws.terminals);
                 self.lsp.clear_remote();
                 robotou_git::use_marks_host(None);

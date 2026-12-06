@@ -638,7 +638,8 @@ While a remote workspace is open:
   (up to 512 MB) and opens it; after each write (with no transaction left open) the copy is
   sent back with the same conflict check as your saves. Connecting again uses the open copy;
 - new panes start in the local project;
-- the agent works on the host: `read_file` copies the host's file into the cache (as opening it
+- the agent works on the host, and is told so (the host and its root instead of the cache, and
+  the host's shell): `read_file` copies the host's file into the cache (as opening it
   does); `write_file` and `edit_file` write that copy and save it to the host with the same
   conflict check as your saves, and the agent is told whether the host has it; `list_dir`,
   `search_text` (the same search as locally), `git_status` and `git_diff` run on the host,
@@ -660,8 +661,8 @@ files workspaces. robotou notices a host without `sh` and asks it again as Windo
 `remote server remove` work as above. The terminal is kept by robotou's server (Windows has no
 tmux). The files go through the server, and the git panel, language servers (found on the
 host's PATH, `<name>.cmd` too), the debugger, and the agent's `search_text`, `git_status` and
-`git_diff` work too. The agent's `run_command` says it does not work on Windows hosts yet; use
-the remote terminal for that. A host whose default shell is PowerShell is not supported yet.
+`git_diff` work too, and the agent's `run_command` runs its command in `cmd` there (the agent is
+told so). A host whose default shell is PowerShell is not supported yet.
 Upgrading a server that is running there moves the old `robotou.exe` aside (Windows renames a
 running program but does not replace it); the next install or `remote server remove` deletes
 it.
