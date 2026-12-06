@@ -12,7 +12,24 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use robotou_core::watch::{Changed, Watch};
 use robotou_core::workspace_fs::{DirEntry, FileSystemBackend, LocalBackend, RelPath};
+
+/// Whether trees made from now on follow changes under their root (`[files] watch`). Off until
+/// the app sets it, so trees made in tests read only when asked.
+static WATCH_NEW_TREES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Sets whether trees made from now on follow changes under their root (see
+/// [`Tree::set_watching`]).
+pub fn set_watch_new_trees(on: bool) {
+    WATCH_NEW_TREES.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// How long after a watch ended, or could not start, it is tried again; doubled after each
+/// failure in a row (a tree past the system's limit on watches fails every time), up to
+/// [`WATCH_RETRY_MOST`].
+const WATCH_RETRY: Duration = Duration::from_secs(10);
+const WATCH_RETRY_MOST: Duration = Duration::from_secs(300);
 
 /// One directory or file in the tree. Children exist only once the directory was read.
 #[derive(Debug, Clone)]
@@ -107,6 +124,39 @@ pub struct Tree {
     pending_expand: HashSet<PathBuf>,
     /// Whether files the ignore rules exclude are listed too.
     show_ignored: bool,
+    backend: Arc<dyn FileSystemBackend>,
+    watching: Watching,
+}
+
+/// Following changes under the root (M8-3b).
+#[derive(Default)]
+struct Watching {
+    /// Whether the tree should follow changes.
+    on: bool,
+    /// The watch, once started.
+    watch: Option<Watch<RelPath>>,
+    /// A watch being started on a worker thread.
+    starting: Option<Receiver<io::Result<Option<Watch<RelPath>>>>>,
+    /// When to try again after a watch ended or could not start.
+    retry_at: Option<Instant>,
+    /// A watch ran before: changes may have been missed until the next one started.
+    ran: bool,
+    /// Why the last watch could not start or ended.
+    error: Option<String>,
+    /// Failures in a row since a watch last started.
+    failures: u32,
+}
+
+impl Watching {
+    /// Tries again later, the later the more it failed in a row.
+    fn retry_later(&mut self, why: String) {
+        let wait = WATCH_RETRY
+            .saturating_mul(1 << self.failures.min(8))
+            .min(WATCH_RETRY_MOST);
+        self.failures += 1;
+        self.error = Some(why);
+        self.retry_at = Some(Instant::now() + wait);
+    }
 }
 
 impl Tree {
@@ -123,12 +173,17 @@ impl Tree {
         node.expanded = true;
         let mut tree = Tree {
             root: node,
-            loader: Loader::spawn(backend),
+            loader: Loader::spawn(Arc::clone(&backend)),
             pending_expand: HashSet::new(),
             show_ignored: false,
+            backend,
+            watching: Watching::default(),
         };
         let root_path = tree.root.path.clone();
         tree.load(&root_path);
+        if WATCH_NEW_TREES.load(std::sync::atomic::Ordering::Relaxed) {
+            tree.set_watching(true);
+        }
         tree
     }
 
@@ -217,9 +272,132 @@ impl Tree {
         out
     }
 
-    /// Applies the listings that have arrived. Returns true when the tree changed.
+    /// Follows changes under the root as they happen (`on`), so they show without a refresh, or
+    /// stops. A backend that cannot watch leaves the tree as it was.
+    pub fn set_watching(&mut self, on: bool) {
+        if self.watching.on == on {
+            return;
+        }
+        self.watching = Watching {
+            on,
+            ..Watching::default()
+        };
+        if on {
+            self.start_watch();
+        }
+    }
+
+    /// Whether changes are being followed: asked for, and the watch runs.
+    pub fn is_watching(&self) -> bool {
+        self.watching.watch.is_some()
+    }
+
+    /// Why following changes is not working, when it was asked for and is not.
+    pub fn watch_error(&self) -> Option<&str> {
+        self.watching.error.as_deref()
+    }
+
+    fn start_watch(&mut self) {
+        let (tx, rx) = channel();
+        let backend = Arc::clone(&self.backend);
+        thread::spawn(move || {
+            let _ = tx.send(backend.watch());
+        });
+        self.watching.starting = Some(rx);
+        self.watching.retry_at = None;
+    }
+
+    /// Takes the changes the watch saw and re-reads the folders they touch. Returns whether a
+    /// listing was asked for.
+    fn follow(&mut self) -> bool {
+        let w = &mut self.watching;
+        if !w.on {
+            return false;
+        }
+        if let Some(rx) = &w.starting {
+            match rx.try_recv() {
+                Ok(Ok(Some(watch))) => {
+                    w.watch = Some(watch);
+                    w.starting = None;
+                    w.error = None;
+                    w.failures = 0;
+                    if std::mem::replace(&mut w.ran, true) {
+                        // What changed while no watch ran.
+                        self.refresh();
+                        return true;
+                    }
+                }
+                // This backend cannot watch: nothing to follow.
+                Ok(Ok(None)) => w.starting = None,
+                Ok(Err(e)) => {
+                    w.starting = None;
+                    w.retry_later(e.to_string());
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => w.starting = None,
+            }
+        }
+        if w.watch.is_none() && w.starting.is_none() {
+            if w.retry_at.is_some_and(|at| Instant::now() >= at) {
+                self.start_watch();
+            }
+            return false;
+        }
+        let Some(batches) = w.watch.as_ref().map(Watch::take) else {
+            return false;
+        };
+        let Some(batches) = batches else {
+            // It ended (the root went away, or the connection to the host did).
+            w.watch = None;
+            w.retry_later("the watch ended".into());
+            return false;
+        };
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        for batch in batches {
+            match batch {
+                Changed::All => {
+                    self.refresh();
+                    return true;
+                }
+                Changed::Paths(paths) => {
+                    for rel in paths {
+                        let path = rel.to_local(&self.root.path);
+                        // The folder it is in, and the folder itself when it is one: each only
+                        // when the tree has read it.
+                        dirs.extend(path.parent().map(Path::to_path_buf));
+                        dirs.push(path);
+                    }
+                }
+            }
+        }
+        dirs.sort();
+        dirs.dedup();
+        let mut asked = false;
+        for dir in dirs {
+            if !dir.starts_with(&self.root.path) {
+                continue;
+            }
+            let Ok(rel) = RelPath::from_local(&self.root.path, &dir) else {
+                continue;
+            };
+            let Some(node) = find_mut(&mut self.root, &dir) else {
+                continue;
+            };
+            if !node.is_dir || node.children.is_none() || node.loading {
+                continue;
+            }
+            node.loading = true;
+            self.loader.request(rel, self.show_ignored);
+            asked = true;
+        }
+        asked
+    }
+
+    /// Applies the listings that have arrived, and follows what the watch saw. Returns true when
+    /// the tree changed.
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
+        self.follow();
         while let Ok((dir, result)) = self.loader.replies.try_recv() {
             self.loader.in_flight = self.loader.in_flight.saturating_sub(1);
             self.apply(&dir, result);
@@ -509,6 +687,62 @@ mod tests {
         let rows = tree.rows();
         assert_eq!(names(&rows)[2..], ["a.rs", "b.rs"]);
         assert_eq!(tree.expanded_paths(), vec![root.join("src")]);
+    }
+
+    /// Polls until `done` holds, or fails after a few seconds.
+    fn poll_until(tree: &mut Tree, what: &str, done: impl Fn(&Tree) -> bool) {
+        let start = Instant::now();
+        while !done(tree) {
+            assert!(start.elapsed() < Duration::from_secs(10), "{what}");
+            tree.poll();
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn a_watch_that_keeps_failing_is_tried_less_and_less_often() {
+        let mut w = Watching::default();
+        let mut waits = Vec::new();
+        for _ in 0..8 {
+            let before = Instant::now();
+            w.retry_later("no".into());
+            waits.push((w.retry_at.unwrap() - before).as_secs());
+        }
+        assert_eq!(waits, [10, 20, 40, 80, 160, 300, 300, 300]);
+    }
+
+    #[test]
+    fn a_watched_tree_follows_changes_in_the_folders_it_read() {
+        let tmp = TempDir::new("watch");
+        let root = &tmp.0;
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::create_dir(root.join("unread")).unwrap();
+        std::fs::write(root.join("src").join("a.rs"), "").unwrap();
+        let mut tree = Tree::new(root);
+        tree.set_expanded(&root.join("src"), true);
+        settle(&mut tree);
+        tree.set_watching(true);
+        poll_until(&mut tree, "the watch never started", Tree::is_watching);
+        std::fs::write(root.join("src").join("b.rs"), "").unwrap();
+        std::fs::write(root.join("unread").join("c.rs"), "").unwrap();
+        poll_until(&mut tree, "b.rs never showed", |t| {
+            names(&t.rows()).contains(&"b.rs".to_string())
+        });
+        std::fs::remove_file(root.join("src").join("a.rs")).unwrap();
+        poll_until(&mut tree, "a.rs never went", |t| {
+            !names(&t.rows()).contains(&"a.rs".to_string())
+        });
+        // A folder never read stays unread: its change asked for nothing.
+        let unread = find_mut(&mut tree.root, &root.join("unread")).unwrap();
+        assert!(unread.children.is_none() && !unread.loading);
+        assert_eq!(tree.expanded_paths(), vec![root.join("src")]);
+        // Off: nothing more is followed.
+        tree.set_watching(false);
+        assert!(!tree.is_watching());
+        std::fs::write(root.join("src").join("d.rs"), "").unwrap();
+        thread::sleep(Duration::from_millis(500));
+        settle(&mut tree);
+        assert!(!names(&tree.rows()).contains(&"d.rs".to_string()));
     }
 
     #[test]

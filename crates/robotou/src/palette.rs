@@ -881,6 +881,11 @@ pub const SETTINGS: &[(&str, &str, &str)] = &[
     ("update", "auto", "Install a newer build by itself"),
     ("files", "icons", "Icons before names in the files tree"),
     (
+        "files",
+        "watch",
+        "The files tree follows changes on disk and on the host",
+    ),
+    (
         "terminal",
         "keep_running",
         "Keep shells running after robotou quits",

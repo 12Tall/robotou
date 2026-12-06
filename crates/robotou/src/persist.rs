@@ -100,6 +100,13 @@ pub fn start(session_name: &str, fresh: bool) -> App {
         }
         Err(err) => Some(err),
     };
+    let files_notice = match files_watch(&config_text) {
+        Ok(watch) => {
+            robotou_files::tree::set_watch_new_trees(watch.unwrap_or(true));
+            files_notice
+        }
+        Err(err) => files_notice.or(Some(err)),
+    };
     let hints_notice = match ui_hints(&config_text) {
         Ok(mode) => {
             if let Some(dir) = robotou_core::config::data_dir() {
@@ -200,6 +207,17 @@ pub fn files_icons(text: &str) -> Result<Option<bool>, String> {
         None => Ok(None),
         Some(toml::Value::Boolean(on)) => Ok(Some(*on)),
         Some(_) => Err(t!("[files] icons must be true or false")),
+    }
+}
+
+/// `[files] watch` of a `config.toml` text: whether the files tree follows changes on disk (and
+/// on a host); `None` when it is not set (on).
+pub fn files_watch(text: &str) -> Result<Option<bool>, String> {
+    let value: toml::Table = toml::from_str(text).map_err(|e| e.to_string())?;
+    match value.get("files").and_then(|files| files.get("watch")) {
+        None => Ok(None),
+        Some(toml::Value::Boolean(on)) => Ok(Some(*on)),
+        Some(_) => Err(t!("[files] watch must be true or false")),
     }
 }
 

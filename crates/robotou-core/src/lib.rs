@@ -25,6 +25,7 @@ pub mod tabstrip;
 pub mod text_search;
 pub mod theme;
 pub mod tmux;
+pub mod watch;
 pub mod workspace;
 pub mod workspace_fs;
 

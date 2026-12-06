@@ -1883,6 +1883,10 @@ fn files_icons_setting_is_read_and_checked() {
     assert_eq!(files_icons(""), Ok(None));
     assert_eq!(files_icons("[files]\nicons = false\n"), Ok(Some(false)));
     assert!(files_icons("[files]\nicons = \"no\"\n").is_err());
+    use crate::persist::files_watch;
+    assert_eq!(files_watch(""), Ok(None));
+    assert_eq!(files_watch("[files]\nwatch = false\n"), Ok(Some(false)));
+    assert!(files_watch("[files]\nwatch = 1\n").is_err());
 }
 
 #[test]

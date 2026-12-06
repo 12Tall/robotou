@@ -680,6 +680,39 @@ fn files_go_both_ways_through_the_server_with_their_checks() {
 }
 
 #[test]
+fn a_watch_sends_what_changes_under_its_root_until_it_is_dropped() {
+    use robotou_core::watch::Changed;
+    let server = TestServer::start();
+    let client = server.client();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join("src")).unwrap();
+    let watch = client.fs_watch(&root.to_string_lossy()).unwrap();
+    std::fs::write(root.join("src").join("new.rs"), "").unwrap();
+    let start = std::time::Instant::now();
+    loop {
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(10),
+            "no batch"
+        );
+        match watch.next(std::time::Duration::from_millis(100)) {
+            Ok(Some(Changed::Paths(paths))) if paths.contains(&"src/new.rs".to_string()) => break,
+            Ok(Some(Changed::All)) => break,
+            Ok(_) => {}
+            Err(_) => panic!("the watch ended"),
+        }
+    }
+    // Dropped: the server stops it and the connection carries on.
+    drop(watch);
+    std::fs::write(root.join("src").join("more.rs"), "").unwrap();
+    assert!(client.fs_stat(&root.join("src").to_string_lossy()).is_ok());
+    // A folder that is not there cannot be watched.
+    assert!(client
+        .fs_watch(&root.join("nowhere").to_string_lossy())
+        .is_err());
+}
+
+#[test]
 fn a_program_runs_with_its_input_output_errors_and_code() {
     let server = TestServer::start();
     let client = server.client();

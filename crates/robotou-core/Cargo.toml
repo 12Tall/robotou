@@ -8,6 +8,7 @@ publish = false
 [dependencies]
 arboard.workspace = true
 ignore.workspace = true
+notify.workspace = true
 regex.workspace = true
 ratatui.workspace = true
 serde.workspace = true

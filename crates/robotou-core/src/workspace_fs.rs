@@ -176,6 +176,12 @@ pub trait FileSystemBackend: Send + Sync {
     fn rename(&self, from: &RelPath, _to: &RelPath) -> io::Result<()> {
         Err(unsupported(from))
     }
+
+    /// Changes under the root as they happen, for the files tree to follow (M8-3b); `None` when
+    /// this backend cannot watch.
+    fn watch(&self) -> io::Result<Option<crate::watch::Watch<RelPath>>> {
+        Ok(None)
+    }
 }
 
 fn unsupported(path: &RelPath) -> io::Error {
@@ -345,6 +351,14 @@ impl FileSystemBackend for LocalBackend {
             ));
         }
         std::fs::rename(source, target)
+    }
+
+    fn watch(&self) -> io::Result<Option<crate::watch::Watch<RelPath>>> {
+        let root = self.root.clone();
+        let watch = crate::watch::watch_dir(&self.root)?;
+        Ok(Some(
+            watch.map(move |path| RelPath::from_local(&root, &path).ok()),
+        ))
     }
 }
 
