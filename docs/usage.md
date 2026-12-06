@@ -894,7 +894,14 @@ closed.
 
 The draft reuses editor selection, undo/redo, clipboard, find/replace and go-to-line. It is not a file;
 Ctrl+S saves the session. Use `--` or `/* ... */` for SQL comments (the generic editor's Ctrl+/ comment
-shortcut is disabled here). Bound parameters are not supported yet.
+shortcut is disabled here).
+
+A statement with parameters (`?`, `?1`, `:name`, `@name`, `$name`) asks for their values when it
+runs: a form with one field each (Tab moves, Enter runs it, Esc leaves it unrun), filled with what
+was given for the same name last time. `null` is NULL, `42` and `1.5` are numbers, `'text'` in
+single quotes is always text (`'42'`, `'null'`; `''` for a quote in it), and anything else is the
+text as typed. In a run of several statements, the run waits at that statement and goes on after
+it. The agent's `sql_query` takes no parameters.
 
 When a statement from the draft fails, the place SQLite names is underlined in red (the name in
 `no such table: t` when SQLite gives no place), and the error shows in the status line while the

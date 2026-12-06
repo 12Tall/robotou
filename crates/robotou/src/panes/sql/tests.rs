@@ -881,6 +881,15 @@ fn data_view_pages_filters_and_sorts_read_only() {
     p.command("sql.filter", &["nope = 1".into()]).unwrap();
     wait(&mut p);
     assert!(p.message.contains("Query failed"), "{}", p.message);
+    // A filter cannot ask for the values of parameters.
+    p.command("sql.filter", &["i = :i".into()]).unwrap();
+    wait(&mut p);
+    assert!(p.params.is_none());
+    assert!(
+        p.message.contains("parameters are not supported here"),
+        "{}",
+        p.message
+    );
     p.command("sql.filter", &[]).unwrap();
     wait(&mut p);
     assert_eq!(count(&p), 200);
@@ -1860,5 +1869,88 @@ fn any_cell_is_edited_and_new_rows_are_inserted_on_save() {
     assert!(p.message.contains("NOT NULL"), "{}", p.message);
     assert_eq!(rows(&db).len(), 4);
     assert_eq!(p.edits.as_ref().unwrap().new_rows(), 1, "kept to fix");
+    close(&mut p);
+}
+
+fn type_keys(p: &mut SqlPane, text: &str) {
+    for c in text.chars() {
+        key(p, KeyCode::Char(c), KeyModifiers::NONE);
+    }
+}
+
+#[test]
+fn a_statement_with_parameters_asks_for_their_values_then_runs() {
+    let f = Fixture::new();
+    Database::create(&f.path()).unwrap();
+    let mut p = SqlPane::from_state(&json!({"draft": "SELECT :name || '!', ? + 1;"}));
+    p.connect(f.path(), OpenMode::ReadWrite, false).unwrap();
+    wait(&mut p);
+    key(&mut p, KeyCode::Enter, KeyModifiers::CONTROL);
+    wait(&mut p);
+    assert!(p.params.is_some(), "{}", p.message);
+    let shown = screen(&mut p);
+    assert!(
+        shown.contains("Parameters") && shown.contains(":name") && shown.contains("?2"),
+        "{shown}"
+    );
+    assert!(p.wants_esc());
+    type_keys(&mut p, "it's");
+    key(&mut p, KeyCode::Tab, KeyModifiers::NONE);
+    type_keys(&mut p, "41");
+    key(&mut p, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(p.params.is_none());
+    wait(&mut p);
+    let result = p.result.as_ref().expect("ran");
+    assert_eq!(
+        result.rows[0],
+        vec![
+            Cell::Text {
+                text: "it's!".into(),
+                truncated: false
+            },
+            Cell::Integer(42)
+        ]
+    );
+
+    // Run again: the last values are offered; Esc leaves it unrun.
+    key(&mut p, KeyCode::Enter, KeyModifiers::CONTROL);
+    wait(&mut p);
+    let form = p.params.as_ref().expect("asked again");
+    assert_eq!(form.values, ["it's", "41"]);
+    key(&mut p, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(p.params.is_none());
+    assert!(p.message.starts_with("Not run"), "{}", p.message);
+    assert!(!p.busy());
+    close(&mut p);
+}
+
+#[test]
+fn run_all_waits_for_a_statements_parameters_and_goes_on() {
+    let f = Fixture::new();
+    Database::create(&f.path()).unwrap();
+    let mut p = SqlPane::from_state(&json!({"draft":
+        "CREATE TABLE t(x);\nINSERT INTO t VALUES (?);\nSELECT x FROM t;"}));
+    p.connect(f.path(), OpenMode::ReadWrite, false).unwrap();
+    wait(&mut p);
+    p.command("sql.run_all", &[]).unwrap();
+    // The run is not over while statement 2 waits for its value: still busy.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while p.params.is_none() {
+        p.tick();
+        assert!(Instant::now() < deadline, "{}", p.message);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(p.busy());
+    type_keys(&mut p, "'007'");
+    key(&mut p, KeyCode::Enter, KeyModifiers::NONE);
+    wait(&mut p);
+    assert!(p.message.starts_with("Statement 3 of 3"), "{}", p.message);
+    assert_eq!(
+        p.result.as_ref().unwrap().rows[0],
+        vec![Cell::Text {
+            text: "007".into(),
+            truncated: false
+        }]
+    );
     close(&mut p);
 }

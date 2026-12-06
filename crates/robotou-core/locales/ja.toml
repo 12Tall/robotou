@@ -1710,3 +1710,8 @@
 "started {name} again as job {id}" = "{name} をジョブ {id} として再実行しました"
 "{name}: other terminals detached ({n})" = "{name}: 他のターミナルを切り離しました（{n} 個）"
 "cannot move the old {path} aside: {e}" = "古い {path} を退避できません：{e}"
+"Enter the values of its parameters: Enter runs it, Esc leaves it unrun." = "パラメーターの値を入力してください：Enter で実行、Esc で実行しません。"
+"Not run: it needs values for its parameters." = "実行されていません：パラメーターの値が必要です。"
+"Parameters" = "パラメーター"
+"Tab/↑↓ field · Enter runs · Esc leaves it unrun" = "Tab/↑↓ 項目 · Enter 実行 · Esc 実行しない"
+"null is NULL, 42 and 1.5 are numbers, 'text' in quotes is always text" = "null は NULL、42 と 1.5 は数値、引用符で囲んだ 'text' は常にテキスト"

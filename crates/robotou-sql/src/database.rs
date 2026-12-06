@@ -23,6 +23,71 @@ pub const MAX_RESULT_BYTES: usize = 4 * 1024 * 1024;
 pub const REFUSED_WRITE: &str =
     "sql_query only runs read-only statements; ask the user to run writes";
 
+/// A value typed for a statement's parameter (`?`, `?1`, `:name`, `@name`, `$name`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Param {
+    Null,
+    Integer(i64),
+    Real(f64),
+    Text(String),
+}
+
+impl Param {
+    /// What was typed: `null` (any case) is NULL; a number is a number; text in single quotes
+    /// is that text (`'42'` is the text 42, `''` doubles a quote); anything else is the text as
+    /// typed.
+    pub fn parse(typed: &str) -> Param {
+        let trimmed = typed.trim();
+        if trimmed.eq_ignore_ascii_case("null") {
+            return Param::Null;
+        }
+        if let Ok(n) = trimmed.parse::<i64>() {
+            return Param::Integer(n);
+        }
+        let numeric = !trimmed.is_empty()
+            && trimmed.chars().any(|c| c.is_ascii_digit())
+            && trimmed
+                .chars()
+                .all(|c| c.is_ascii_digit() || matches!(c, '.' | 'e' | 'E' | '+' | '-'));
+        if let Some(x) = trimmed
+            .parse::<f64>()
+            .ok()
+            .filter(|x| numeric && x.is_finite())
+        {
+            return Param::Real(x);
+        }
+        if trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'') {
+            return Param::Text(trimmed[1..trimmed.len() - 1].replace("''", "'"));
+        }
+        Param::Text(typed.to_string())
+    }
+}
+
+impl rusqlite::ToSql for Param {
+    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
+        use rusqlite::types::{ToSqlOutput, Value};
+        Ok(ToSqlOutput::Owned(match self {
+            Param::Null => Value::Null,
+            Param::Integer(n) => Value::Integer(*n),
+            Param::Real(x) => Value::Real(*x),
+            Param::Text(t) => Value::Text(t.clone()),
+        }))
+    }
+}
+
+/// The error of a statement run without values for its parameters: their names, in order
+/// (`?1`, `?2` for unnamed ones). The caller asks for the values and runs it again with them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NeedsParameters(pub Vec<String>);
+
+impl std::fmt::Display for NeedsParameters {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the statement needs values for {}", self.0.join(", "))
+    }
+}
+
+impl std::error::Error for NeedsParameters {}
+
 /// Pragmas a read-only caller (the agent) may run: introspection only. Other pragmas can change
 /// the connection (`foreign_keys`, `writable_schema`, …) without writing to the file, so SQLite
 /// still calls them read-only. (Ported from draft PR #8, `archive/pr8-sql`.)
@@ -218,7 +283,19 @@ impl Database {
     /// SQLite's parser rejects trailing statements before stepping the first statement.
     /// Cancellation is best effort, not an undo operation: completed writes can persist.
     pub fn execute(&self, sql: &str, cancelled: Arc<AtomicBool>) -> Result<QueryResult> {
-        self.run(sql, cancelled, MAX_ROWS, false)
+        self.run(sql, None, cancelled, MAX_ROWS, false)
+    }
+
+    /// Like [`Database::execute`], with `params` bound to the statement's parameters in order.
+    /// `None` for a statement that has some fails with [`NeedsParameters`]; a wrong number of
+    /// values fails too.
+    pub fn execute_with(
+        &self,
+        sql: &str,
+        params: Option<&[Param]>,
+        cancelled: Arc<AtomicBool>,
+    ) -> Result<QueryResult> {
+        self.run(sql, params, cancelled, MAX_ROWS, false)
     }
 
     /// Runs one statement only if it cannot change anything: SQLite must call it read-only
@@ -231,12 +308,13 @@ impl Database {
         max_rows: usize,
         cancelled: Arc<AtomicBool>,
     ) -> Result<QueryResult> {
-        self.run(sql, cancelled, max_rows.clamp(1, MAX_ROWS), true)
+        self.run(sql, Some(&[]), cancelled, max_rows.clamp(1, MAX_ROWS), true)
     }
 
     fn run(
         &self,
         sql: &str,
+        params: Option<&[Param]>,
         cancelled: Arc<AtomicBool>,
         limit: usize,
         read_only: bool,
@@ -247,7 +325,7 @@ impl Database {
         let token = cancelled.clone();
         self.connection
             .progress_handler(1_000, Some(move || token.load(Ordering::Relaxed)))?;
-        let result = self.execute_inner(sql, &cancelled, limit, read_only);
+        let result = self.execute_inner(sql, params, &cancelled, limit, read_only);
         self.connection.progress_handler(0, None::<fn() -> bool>)?;
         result
     }
@@ -255,6 +333,7 @@ impl Database {
     fn execute_inner(
         &self,
         sql: &str,
+        params: Option<&[Param]>,
         cancelled: &AtomicBool,
         limit: usize,
         read_only: bool,
@@ -271,8 +350,32 @@ impl Database {
         if batch.next()?.is_some() {
             bail!("only one SQL statement may run at a time");
         }
-        if statement.parameter_count() > 0 {
-            bail!("query parameters are not supported yet");
+        let count = statement.parameter_count();
+        match params {
+            // The read-only caller (the agent) gives none: it cannot be asked for values.
+            _ if count > 0 && read_only => bail!("query parameters are not supported here"),
+            None if count > 0 => {
+                let names = (1..=count)
+                    .map(|i| {
+                        statement
+                            .parameter_name(i)
+                            .map_or_else(|| format!("?{i}"), str::to_owned)
+                    })
+                    .collect();
+                return Err(NeedsParameters(names).into());
+            }
+            Some(values) if values.len() != count => {
+                bail!(
+                    "the statement has {count} parameter(s), {} value(s) given",
+                    values.len()
+                )
+            }
+            Some(values) => {
+                for (i, value) in values.iter().enumerate() {
+                    statement.raw_bind_parameter(i + 1, value)?;
+                }
+            }
+            None => {}
         }
         let readonly = statement.readonly();
         if read_only && (!readonly || !introspection_only(sql)) {
@@ -285,7 +388,7 @@ impl Database {
             .collect();
         let count = columns.len();
         let before = self.connection.total_changes();
-        let mut cursor = statement.query([])?;
+        let mut cursor = statement.raw_query();
         let mut rows = Vec::new();
         let mut bytes = columns.iter().map(String::len).sum::<usize>();
         let mut truncated = false;
