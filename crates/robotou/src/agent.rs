@@ -94,12 +94,13 @@ impl App {
     }
 
     /// Runs an `agent.*` command on the agent dock. `ask` also shows and focuses the dock, and so
-    /// does `agent.prefill` (the web tab's "send page" key).
+    /// do `agent new` (the new chat is where you type next) and `agent.prefill` (the web tab's
+    /// "send page" key).
     pub(crate) fn run_agent_command(&mut self, id: &str, args: Vec<String>) -> anyhow::Result<()> {
         if id == "agent.ask" && args.is_empty() {
             bail!(t!("usage: ask <text>"));
         }
-        if id == "agent.ask" || id == "agent.prefill" {
+        if matches!(id, "agent.ask" | "agent.prefill" | "agent.new_chat") {
             DockKind::Agent.set_visible(self.ws.active_tab_mut(), true);
             self.focus = Focus::Dock(DockKind::Agent);
         }
