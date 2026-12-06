@@ -59,6 +59,9 @@ pub fn set_extra(source: &str, defs: Vec<ToolDef>) {
     }
 }
 
+/// The longest description taken from a tool from outside robotou: every request carries it.
+const MAX_DESCRIPTION_CHARS: usize = 4_000;
+
 /// A tool from outside robotou, named `<prefix>__<source>__<tool>` (`mcp__github__search`).
 /// `None` when the name would not be a valid tool name (letters, digits, `_` and `-`, at most
 /// 64 characters).
@@ -81,7 +84,7 @@ pub fn extra_def(
     };
     valid.then(|| ToolDef {
         name,
-        description: description.to_string(),
+        description: description.chars().take(MAX_DESCRIPTION_CHARS).collect(),
         schema,
         risk: Risk::Exec,
     })

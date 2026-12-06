@@ -525,8 +525,14 @@ fn wait_until(app: &mut App, what: &str, mut done: impl FnMut(&mut App) -> bool)
     }
 }
 
+/// An empty folder of this call's own: tests run side by side, and two may use the same name.
 fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("robotou-remote-{name}-{}", std::process::id()));
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "robotou-remote-{name}-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -924,6 +930,8 @@ fn a_plugin_reads_and_edits_the_hosts_files_through_robotou() {
     wait_until(&mut app, "the plugin's edit never reached the host", |_| {
         std::fs::read_to_string(host.root.join("src/main.rs")).unwrap() == "fn main() { go() }\n"
     });
+    // The save is said in the status line too, and would hide the next answer there.
+    settle_files(&mut app);
     // Programs run on the host, through its server; this host has none.
     ask(
         &mut app,

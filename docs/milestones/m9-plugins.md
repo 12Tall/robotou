@@ -129,6 +129,10 @@ can read and write your files and reach the network on its own, permissions or n
 statement of intent and a guard against mistakes, not a sandbox. Only a WebAssembly plugin would be
 held to them. The plugin page should say so in those words.
 
+`run:<program>` is no tighter than the program: many can start others (`git -c alias.x='!…' x`,
+`make`, `python`). It keeps a plugin to one program by mistake, not by malice; grant it on a host as
+you would grant `run`.
+
 ## Where plugins run in a remote workspace
 
 Recommended: **on this machine**, always; what they read, change and run on the host goes through

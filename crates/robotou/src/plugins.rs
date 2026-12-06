@@ -76,6 +76,10 @@ fn mcp_key(name: &str) -> String {
 /// The most pages of tools read from an MCP server, should its list never end.
 const MAX_TOOL_PAGES: usize = 50;
 
+/// The most messages of one plugin handled in a tick, so one that never stops talking leaves time
+/// for the rest of robotou.
+const MESSAGES_PER_TICK: usize = 100;
+
 /// The first page of an MCP server's tools.
 fn first_tools_page() -> Asked {
     Asked::ToolsList {
@@ -943,12 +947,15 @@ impl App {
         let mut changed = false;
         let names: Vec<String> = self.plugins.running.keys().cloned().collect();
         for name in names {
-            while let Some(message) = self
-                .plugins
-                .running
-                .get_mut(&name)
-                .and_then(|r| r.plugin.poll())
-            {
+            for _ in 0..MESSAGES_PER_TICK {
+                let Some(message) = self
+                    .plugins
+                    .running
+                    .get_mut(&name)
+                    .and_then(|r| r.plugin.poll())
+                else {
+                    break;
+                };
                 changed = true;
                 self.plugin_message(&name, message);
             }
