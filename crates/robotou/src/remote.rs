@@ -875,6 +875,15 @@ impl App {
             Ok(rule) => rule,
             Err(e) => return self.notify(e),
         };
+        self.forward_rule(rule, None)
+    }
+
+    /// Starts the forward `rule`, on `listener` when its local port is held already.
+    pub(crate) fn forward_rule(
+        &mut self,
+        rule: robotou_remote::forward::ForwardRule,
+        listener: Option<std::net::TcpListener>,
+    ) {
         let (destination, conn_link) = match self.remote.connection.as_ref() {
             Some(conn) if matches!(conn.state(), ConnectionState::Connected(_)) => {
                 (conn.destination().to_string(), conn.link())
@@ -903,7 +912,10 @@ impl App {
             .and_then(|ws| ws.files().host_link())
             .or(conn_link);
         let started = match link {
-            Some(link) => robotou_remote::forward::Forward::through_server(link, rule),
+            Some(link) => match listener {
+                Some(listener) => robotou_remote::forward::Forward::on(listener, link, rule),
+                None => robotou_remote::forward::Forward::through_server(link, rule),
+            },
             None => Err(t!("no connection to the host's robotou server")),
         };
         match started {

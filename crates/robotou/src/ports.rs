@@ -159,10 +159,19 @@ pub fn rows(state: &PortsState, forwards: &[(ForwardRule, String)]) -> Vec<(Stri
 /// The first port from `port` up that nothing here listens on (127.0.0.1), else `port`. A
 /// port below 1024 needs root here, so its search starts at `port + 10000` (22 → 10022).
 fn free_here(port: u16) -> u16 {
+    hold_here(port).0
+}
+
+/// The port [`free_here`] gives, with the listener that holds it, so nothing takes it before it is
+/// used; no listener when none is free.
+fn hold_here(port: u16) -> (u16, Option<std::net::TcpListener>) {
     let start = if port < 1024 { port + 10000 } else { port };
     (start..=start.saturating_add(100))
-        .find(|p| std::net::TcpListener::bind(("127.0.0.1", *p)).is_ok())
-        .unwrap_or(start)
+        .find_map(|p| {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", p)).ok()?;
+            Some((p, Some(listener)))
+        })
+        .unwrap_or((start, None))
 }
 
 /// Reads the listening TCP ports out of `ss -ltnp`, `netstat -ltnp` or `lsof -iTCP` output:
@@ -272,13 +281,13 @@ impl App {
                             ForwardRule::parse(spec).ok().map(|r| r.local)
                         }
                         PortAction::ForwardPort(port) => {
-                            let local = free_here(*port);
-                            let spec = if local == *port {
-                                port.to_string()
-                            } else {
-                                format!("{local}:{port}")
+                            let (local, listener) = hold_here(*port);
+                            let rule = ForwardRule {
+                                local,
+                                host: "localhost".into(),
+                                remote: *port,
                             };
-                            self.remote_forward(&spec);
+                            self.forward_rule(rule, listener);
                             Some(local)
                         }
                         PortAction::Stop(port) => {
@@ -326,6 +335,17 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_port_chosen_stays_held_until_it_is_used() {
+        let taken = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = taken.local_addr().unwrap().port();
+        let (local, listener) = hold_here(port);
+        let listener = listener.expect("one of the next hundred is free");
+        assert_ne!(local, port);
+        assert_eq!(listener.local_addr().unwrap().port(), local);
+        assert!(std::net::TcpListener::bind(("127.0.0.1", local)).is_err());
+    }
 
     #[test]
     fn listening_ports_are_read_from_ss_netstat_and_lsof() {
