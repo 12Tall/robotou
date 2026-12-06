@@ -183,6 +183,10 @@ fn serve_with_keepers(
     crate::daemon::serve(place, IDLE, || {})
 }
 
+/// How an install names the robotou it replaced on a Windows host, where a running `.exe` can
+/// be renamed but not removed (`robotou_remote::deploy::install`); `uninstall` removes them.
+pub const REPLACED_PREFIX: &str = ".robotou.old-";
+
 /// `robotou server uninstall`: stops the server (its sessions end), removes its folder and, when
 /// this robotou is the one robotou installed on a host (`~/.robotou/bin`), this binary too.
 fn uninstall(place: &Place, exe: &std::path::Path) -> Result<i32, String> {
@@ -213,6 +217,9 @@ fn uninstall(place: &Place, exe: &std::path::Path) -> Result<i32, String> {
             ))
         }
     }
+    if installed_on_host(exe) {
+        remove_replaced(exe);
+    }
     // A running program's file can be removed on Unix; on Windows the line that ran this one
     // removes it once it has ended (`robotou_remote::deploy::uninstall_command`).
     if installed_on_host(exe) && !cfg!(windows) {
@@ -229,6 +236,28 @@ fn uninstall(place: &Place, exe: &std::path::Path) -> Result<i32, String> {
         }
     }
     Ok(0)
+}
+
+/// Removes the robotou binaries an upgrade moved aside next to `exe`, waiting a little for the
+/// server just stopped to let go of them. One a kept job still runs stays.
+fn remove_replaced(exe: &std::path::Path) {
+    let Some(bin) = exe.parent() else {
+        return;
+    };
+    let since = std::time::Instant::now();
+    loop {
+        let left: Vec<_> = std::fs::read_dir(bin)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(REPLACED_PREFIX))
+            .filter(|e| std::fs::remove_file(e.path()).is_err())
+            .collect();
+        if left.is_empty() || since.elapsed() > std::time::Duration::from_secs(10) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
 }
 
 /// Whether `exe` is where robotou installs the server on a host: `<home>/.robotou/bin/robotou`.

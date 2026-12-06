@@ -260,7 +260,7 @@ list and print jobs from a plain SSH login.
 | M8-5b | kept jobs: keepers, output files, reattach from a position; the agent's commands as jobs, `job_output`; tested by dropping the connection and restarting the server mid-job. (Remembering jobs in the session and showing them in a pane come with the Sessions tab, M8-5c; `/run` is already kept by the terminal; git stays a plain command, see below) |
 | M8-5c | session management: the Sessions tab with terminals, jobs and attached programs; the job actions (show, interrupt, end, run again, copy, forget), other workspaces, notices. (`server jobs` / `logs` came with M8-5b; CPU and memory, filter and sort, rename and detach others follow in M8-5d) |
 | M8-5d | the rest of the Sessions tab: CPU and memory of jobs, filtering and sorting, renaming a job, detach others, interrupting a terminal, restarting a language server, a mark on the tab. (Renaming a terminal is left out: its name is what reattaches it) |
-| M8-6 | the server required: open offers install or upgrade; SFTP, the `sh`/`cmd` probes, remote tmux and the remote quoting code removed; docs and the sshd-container CI test on the new path |
+| M8-6 | the server required: open offers install or upgrade; SFTP, the `sh`/`cmd` probes, remote tmux and the remote quoting code removed; docs and the sshd-container CI test on the new path. In three PRs: M8-6a connects through the server and offers install or upgrade; M8-6b removes the M7 paths; M8-6c moves the docs and the sshd-container CI test over |
 
 Each step is its own PR and keeps remote workspaces working: until M8-6 a host without the server
 still uses the M7 paths.
@@ -387,3 +387,24 @@ terminal, restarting an attached program, a mark on the tab) is M8-5d.
   `unsupported`, naming the server's version, and the connection goes on; before, the server
   ended the connection. Servers built before this step still do, until upgraded (M8-6).
 
+### As built in M8-6a
+
+- **The connection reaches the server.** After the probe has found robotou's server, the
+  connection starts `server stdio` over ssh and is `connected` only once the server answered.
+  A host without one is `NoServer`, one speaking another protocol `OldServer`; both are logged
+  in (no retries) and say `remote server install` in the status line. A robotou from before
+  M8 has no `server stdio` and hangs up without a greeting: it counts as protocol 1. The tools the server
+  reports (`git`) and its shell replace the probe's.
+- **A workspace opens only through the server**, on the connection's own link; the SFTP
+  opener is gone. Asking to open one on a host without the right server says why and is not
+  retried.
+- **`remote server install` also upgrades.** On a host with a server it says so, ends with
+  `server stop` run by the new binary (the old server stops; its terminals end, kept jobs go
+  on), and the next connection starts the new one. A host without a published build is told
+  to build robotou there and put it on the `PATH` or in `~/.robotou/bin`.
+- **Upgrading on Windows**, where a running `.exe` (the server, or a kept job's keeper) can be
+  renamed but not replaced, moves the old one aside as `.robotou.old-*.exe`; the next install
+  and `server uninstall` remove those once nothing runs them. The Windows CI test installs a
+  second time while the server keeps a terminal.
+- Still on the M7 paths until M8-6b: the probe itself, SFTP for the upload and for folder
+  completion, the tmux fallbacks, and the ssh lines the Sessions tab uses on hosts.

@@ -419,6 +419,26 @@ fn a_windows_host_keeps_terminals_and_serves_files() {
         }
     }
 
+    // An upgrade (`remote server install` again) while the server, and the terminal it keeps,
+    // run from the installed `.exe`: the old one is moved aside, the terminal goes on, and
+    // `remove` below takes the moved one away too.
+    let again = robotou_remote::deploy::install(
+        &t,
+        || Sftp::spawn(t.sftp_command(HOST)?),
+        HOST,
+        &caps.home,
+        true,
+        &exe,
+        &digest,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(again, installed);
+    assert!(
+        list().iter().any(|s| s.name == "win-kept"),
+        "the terminal runs on"
+    );
+
     // Ended as `quit` ends a remote workspace's terminals.
     let out = run(&format!(
         "{} 2>nul",

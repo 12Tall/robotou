@@ -1,6 +1,8 @@
-//! `remote server install` / `remote server remove` (M7.6-4): puts robotou's terminal server on
-//! the connected host, or takes it away, only when the user asks, and asks a second time before
-//! doing it. The binary is the newest nightly for the host's platform, checked against the
+//! `remote server install` / `remote server remove` (M7.6-4): puts robotou's server on the
+//! connected host, or takes it away, only when the user asks, and asks a second time before
+//! doing it. A remote workspace needs the server (M8-6): a host without one, or with one of
+//! another protocol, is told so, and `install` there installs or upgrades it (an upgrade stops
+//! the server running, whose terminals end; kept jobs go on). The binary is the newest nightly for the host's platform, checked against the
 //! release's SHA-256 here and again on the host (see `robotou_remote::deploy`).
 
 use std::sync::atomic::AtomicBool;
@@ -24,6 +26,8 @@ pub struct InstallJob {
     pub target: &'static str,
     /// A Windows host: `robotou.exe` and `cmd` lines.
     pub windows: bool,
+    /// Replacing a server that runs: it is stopped once the new one is in place.
+    pub upgrade: bool,
 }
 
 /// Installs the server for `job`; the installed path. The real one downloads the nightly and
@@ -54,6 +58,32 @@ pub fn install_from_release(
         cancel,
     )
     .map(|path| format!("{path} ({})", release.short()))
+}
+
+/// Stops the server running on `job`'s host with the robotou just installed there (which
+/// stops an older one too).
+fn stop_server(job: &InstallJob, transport: &dyn Transport) -> Result<(), String> {
+    let path = deploy::install_path(&job.home, job.windows);
+    let line = if job.windows {
+        robotou_remote::windows::cmd_call(&path, &["server", "stop"])
+    } else {
+        robotou_remote::quote::sh_command(&[&path, "server", "stop"])
+    };
+    let out = transport
+        .run(
+            &job.destination,
+            &line,
+            Duration::from_secs(60),
+            &AtomicBool::new(false),
+        )
+        .map_err(|e| e.to_string())?;
+    match out.status {
+        Some(0) => Ok(()),
+        _ => Err(t!(
+            "installed, but the old server did not stop: {why}",
+            why = out.stderr.trim()
+        )),
+    }
 }
 
 /// What the server commands keep between calls.
@@ -96,11 +126,13 @@ impl ServerDeploy {
 }
 
 impl App {
-    /// The connected host and its capabilities.
+    /// The connected host and its capabilities (with a server or not).
     fn connected_host(&self) -> Result<(String, Capabilities), String> {
         match self.remote.connection.as_ref() {
             Some(conn) => match conn.state() {
-                ConnectionState::Connected(caps) => {
+                ConnectionState::Connected(caps)
+                | ConnectionState::NoServer(caps)
+                | ConnectionState::OldServer { caps, .. } => {
                     Ok((conn.destination().to_string(), caps.clone()))
                 }
                 _ => Err(t!("not connected to the host; ssh status says why")),
@@ -121,13 +153,7 @@ impl App {
                 "the robotou server is being installed or removed already"
             ));
         }
-        if let Some(path) = &caps.server {
-            return self.notify(t!(
-                "{destination} has a robotou server already: {path}",
-                destination,
-                path
-            ));
-        }
+        let upgrade = caps.server.is_some();
         let Some(target) = deploy::target_for(&caps) else {
             return self.notify(t!(
                 "no robotou build is published for {os} {arch}; install robotou on {destination} yourself",
@@ -138,26 +164,46 @@ impl App {
         };
         let path = deploy::reported_path(&caps.home, caps.is_windows());
         if !self.remote.deploy.confirmed("install", &destination) {
-            return self.notify(t!(
-                "remote server install downloads the newest robotou for {target}, checks its SHA-256 and uploads it to {path} on {destination} (about 10 MB, no root): run it again to confirm",
-                target,
-                path,
-                destination
-            ));
+            return self.notify(if upgrade {
+                t!(
+                    "remote server install upgrades the robotou server on {destination}: it downloads the newest robotou for {target}, checks its SHA-256, uploads it to {path} and stops the server running, whose terminals end (kept jobs go on): run it again to confirm",
+                    destination,
+                    target,
+                    path
+                )
+            } else {
+                t!(
+                    "remote server install downloads the newest robotou for {target}, checks its SHA-256 and uploads it to {path} on {destination} (about 10 MB, no root): run it again to confirm",
+                    target,
+                    path,
+                    destination
+                )
+            });
         }
         let job = InstallJob {
             destination: destination.clone(),
             home: caps.home.clone(),
             target,
             windows: caps.is_windows(),
+            upgrade,
         };
         let install = self.remote.deploy.install;
         let transport = Arc::clone(&self.remote.transport);
         let ssh = self.remote.ssh.clone();
         let (tx, rx) = channel();
         std::thread::spawn(move || {
-            let result = install(&job, &transport, &ssh, &AtomicBool::new(false));
-            let _ = tx.send(result.map(|path| t!("installed the robotou server: {path}", path)));
+            let result =
+                install(&job, &transport, &ssh, &AtomicBool::new(false)).and_then(|path| {
+                    if job.upgrade {
+                        // The server running is the old one: stopped, the next connection starts
+                        // the new one.
+                        stop_server(&job, transport.as_ref())?;
+                        Ok(t!("upgraded the robotou server: {path}", path))
+                    } else {
+                        Ok(t!("installed the robotou server: {path}", path))
+                    }
+                });
+            let _ = tx.send(result);
         });
         self.remote.deploy.running = Some((destination.clone(), rx));
         self.notify(t!(
@@ -251,17 +297,39 @@ impl App {
             }
             changed = true;
         }
-        if let Ok((destination, caps)) = self.connected_host() {
-            let offer = caps.server.is_none()
-                && caps.tmux.is_none()
-                && deploy::target_for(&caps).is_some()
-                && !self.remote.deploy.hinted.contains(&destination);
-            if offer {
+        let needs = self
+            .remote
+            .connection
+            .as_ref()
+            .and_then(|conn| match conn.state() {
+                ConnectionState::NoServer(caps) => {
+                    Some((conn.destination().to_string(), caps, false))
+                }
+                ConnectionState::OldServer { caps, .. } => {
+                    Some((conn.destination().to_string(), caps, true))
+                }
+                _ => None,
+            });
+        if let Some((destination, caps, old)) = needs {
+            if !self.remote.deploy.hinted.contains(&destination) {
                 self.remote.deploy.hinted.push(destination.clone());
-                self.notify(t!(
-                    "{destination} has no tmux or robotou server, so its terminals end when the connection drops: remote server install puts the server there",
-                    destination
-                ));
+                let text = match (deploy::target_for(caps), old) {
+                    (None, _) => t!(
+                        "{destination} needs robotou's server for a workspace, and no build is published for {os} {arch}: build robotou there and put it on the PATH or in ~/.robotou/bin",
+                        destination,
+                        os = caps.os,
+                        arch = caps.arch
+                    ),
+                    (Some(_), false) => t!(
+                        "{destination} has no robotou server, which a workspace there needs: remote server install puts it there",
+                        destination
+                    ),
+                    (Some(_), true) => t!(
+                        "the robotou server on {destination} is too old for this robotou: remote server install upgrades it",
+                        destination
+                    ),
+                };
+                self.notify(text);
                 changed = true;
             }
         }

@@ -191,6 +191,17 @@ fn a_host_shell_outlives_a_dropped_connection() {
     // A workspace's files through the server: one `ssh -T … server stdio` connection.
     files_through_the_server(&transport, &installed);
 
+    // The connection a workspace opens on (M8-6): probe, then the server's link.
+    let conn = connect(&transport);
+    let robotou_remote::ConnectionState::Connected(caps) = conn.state() else {
+        panic!("{:?}", conn.state());
+    };
+    assert_eq!(caps.server.as_deref(), Some(installed.as_str()));
+    let link = conn.link().expect("a link to the host's server");
+    let (client, _) = link.client().unwrap();
+    assert_eq!(client.info().unwrap().home, "/home/robotou");
+    drop((client, link, conn));
+
     // `remote server remove`: the server stops and robotou is gone from the host.
     let (code, out) = ssh(
         &robotou_remote::deploy::uninstall_command("/home/robotou", false),
@@ -211,6 +222,40 @@ fn a_host_shell_outlives_a_dropped_connection() {
     )
     .unwrap();
     assert_eq!(caps.server, None, "{caps:?}");
+    // Without the server the workspace does not open: the connection says so.
+    let conn = connect(&transport);
+    assert!(
+        matches!(conn.state(), robotou_remote::ConnectionState::NoServer(_)),
+        "{:?}",
+        conn.state()
+    );
+    assert!(conn.state().label().contains("remote server install"));
+}
+
+/// A connection to the host that links to its server over `ssh … server stdio`, as the app's,
+/// once it has settled.
+fn connect(transport: &OpenSsh) -> robotou_remote::Connection {
+    let ssh = transport.clone();
+    let linker: robotou_remote::connection::Linker =
+        std::sync::Arc::new(move |destination, caps| {
+            let server = caps.server.as_deref().unwrap();
+            let link = std::sync::Arc::new(robotou_remote::HostLink::over_ssh(
+                ssh.clone(),
+                destination,
+                server,
+                caps.is_windows(),
+            ));
+            link.client()?;
+            Ok(Some(link))
+        });
+    let mut conn = robotou_remote::Connection::new(HOST, std::sync::Arc::new(transport.clone()))
+        .with_linker(linker);
+    conn.connect();
+    wait_until("the connection settles", || {
+        conn.poll();
+        conn.state() != &robotou_remote::ConnectionState::Connecting
+    });
+    conn
 }
 
 /// The host's own `sha256sum`, run here.

@@ -56,6 +56,12 @@ pub fn other_version(e: &io::Error) -> Option<u32> {
         .map(|o| o.server)
 }
 
+/// Whether `e` says the other end ended without greeting: over `server stdio`, a robotou too
+/// old to have it.
+pub fn no_greeting(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::UnexpectedEof
+}
+
 /// Whether `e` says that no server is listening.
 pub fn no_server(e: &io::Error) -> bool {
     matches!(
@@ -168,10 +174,25 @@ fn handshake(
                 token,
             },
         ),
-    )?;
+    )
+    .map_err(|e| match e.kind() {
+        // Gone before the greeting: the same as no greeting.
+        io::ErrorKind::BrokenPipe => {
+            io::Error::new(io::ErrorKind::UnexpectedEof, "the server did not answer")
+        }
+        _ => e,
+    })?;
     let welcome: Welcome = match read_frame(reader)? {
         Some(frame) if frame.kind == Kind::Welcome => frame.parse()?,
-        _ => return Err(other("the server did not answer")),
+        Some(_) => return Err(other("the server did not answer")),
+        // Kind `UnexpectedEof`: what a robotou from before `server stdio` gives, which prints
+        // its usage and exits (see [`no_greeting`]).
+        None => {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "the server did not answer",
+            ))
+        }
     };
     if let Some(error) = &welcome.error {
         let message = format!("the server refused: {error}");

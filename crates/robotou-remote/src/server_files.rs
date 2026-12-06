@@ -145,8 +145,13 @@ pub struct ServerFiles {
 impl ServerFiles {
     /// The files of `root` (as SFTP names it: `/C:/p` on Windows) through `link`.
     pub fn new(link: HostLink, root: &str) -> ServerFiles {
+        ServerFiles::on(Arc::new(link), root)
+    }
+
+    /// The files of `root` through `link`, shared with whatever else uses the host's server.
+    pub fn on(link: Arc<HostLink>, root: &str) -> ServerFiles {
         ServerFiles {
-            link: Arc::new(link),
+            link,
             root: host_root(root),
         }
     }

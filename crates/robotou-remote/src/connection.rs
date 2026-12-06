@@ -1,9 +1,12 @@
-//! One logical connection to a host: connect (log in and probe), cancel, disconnect, and the
-//! state that results. Each attempt runs on its own worker thread and is numbered; a result from
-//! an attempt that was cancelled or replaced is dropped, so a late answer never changes a newer
-//! state. A host that is unreachable is tried again after a capped, jittered backoff; a host key
+//! One logical connection to a host: connect (log in, find robotou's server with the probe and
+//! connect to it, M8-6), cancel, disconnect, and the state that results. A host without the
+//! server, or with one of another protocol, says so in its state: the workspace does not open
+//! there until `remote server install` puts the right one there. Each attempt runs on its own
+//! worker thread and is numbered; a result from an attempt that was cancelled or replaced is
+//! dropped, so a late answer never changes a newer state. A host that is unreachable is tried again after a capped, jittered backoff; a host key
 //! or login problem is never retried, since it needs the user.
 
+use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
@@ -13,6 +16,7 @@ use std::time::{Duration, Instant};
 use robotou_core::t;
 
 use crate::probe::{self, Capabilities};
+use crate::server_files::HostLink;
 use crate::ssh::{check_destination, SshError, Transport};
 
 /// Where a connection stands.
@@ -22,8 +26,14 @@ pub enum ConnectionState {
     Disconnected,
     /// Logging in and probing.
     Connecting,
-    /// Logged in; the probe's findings.
+    /// Logged in; the probe's findings, with what the server told.
     Connected(Capabilities),
+    /// Logged in, but the host has no robotou server: the workspace does not open until one is
+    /// installed (`remote server install`).
+    NoServer(Capabilities),
+    /// The host's robotou server speaks protocol `protocol`, not this robotou's: `remote server
+    /// install` upgrades it.
+    OldServer { caps: Capabilities, protocol: u32 },
     /// The login needs the user: an unknown or changed host key, or credentials that
     /// non-interactive mode cannot use. Not retried automatically.
     AuthRequired(SshError),
@@ -42,6 +52,15 @@ impl ConnectionState {
             ConnectionState::Connected(caps) => {
                 t!("connected · {summary}", summary = caps.summary())
             }
+            ConnectionState::NoServer(caps) => t!(
+                "connected · {os} {arch} · no robotou server: remote server install",
+                os = caps.os,
+                arch = caps.arch
+            ),
+            ConnectionState::OldServer { protocol, .. } => t!(
+                "connected · its robotou server is too old (protocol {protocol}): remote server install upgrades it",
+                protocol
+            ),
             ConnectionState::AuthRequired(err) => t!("action needed: {err}", err),
             ConnectionState::Unreachable(err) => t!("unreachable: {err}", err),
             ConnectionState::Failed(err) => t!("failed: {err}", err),
@@ -52,7 +71,19 @@ impl ConnectionState {
 /// How long one login-and-probe attempt may take before it is stopped.
 pub const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(30);
 
-type Outcome = (u64, Result<Capabilities, SshError>);
+/// What an attempt reached.
+enum Reached {
+    Linked(Capabilities, Option<Arc<HostLink>>),
+    NoServer(Capabilities),
+    OldServer(Capabilities, u32),
+}
+
+type Outcome = (u64, Result<Reached, SshError>);
+
+/// Connects to the robotou server the probe found on a host (`caps.server`): its link,
+/// connected. `Ok(None)` for nothing to link (tests whose files come from elsewhere).
+pub type Linker =
+    Arc<dyn Fn(&str, &Capabilities) -> io::Result<Option<Arc<HostLink>>> + Send + Sync>;
 
 /// Delays between attempts at an unreachable host: `initial`, then multiplied by `factor` up to
 /// `max`, each varied by ±`jitter` so that many clients do not retry in step.
@@ -118,6 +149,11 @@ pub struct Connection {
     /// When the next automatic attempt is due.
     retry_at: Option<Instant>,
     noise: u64,
+    /// Connects to the host's server after the probe; without one the probe alone connects
+    /// (as before M8-6, for tests of the connection itself).
+    linker: Option<Linker>,
+    /// The link to the host's server while connected.
+    link: Option<Arc<HostLink>>,
 }
 
 impl Connection {
@@ -137,6 +173,23 @@ impl Connection {
             failures: 0,
             retry_at: None,
             noise: seed(),
+            linker: None,
+            link: None,
+        }
+    }
+
+    /// The same connection, connecting to the host's robotou server through `linker` once the
+    /// probe has found it; a host without one is [`ConnectionState::NoServer`].
+    pub fn with_linker(mut self, linker: Linker) -> Connection {
+        self.linker = Some(linker);
+        self
+    }
+
+    /// The link to the host's robotou server, while connected to one.
+    pub fn link(&self) -> Option<Arc<HostLink>> {
+        match self.state {
+            ConnectionState::Connected(_) => self.link.clone(),
+            _ => None,
         }
     }
 
@@ -201,8 +254,10 @@ impl Connection {
         let transport = Arc::clone(&self.transport);
         let destination = self.destination.clone();
         let results = self.results_tx.clone();
+        let linker = self.linker.clone();
         thread::spawn(move || {
-            let result = probe::run(transport.as_ref(), &destination, ATTEMPT_TIMEOUT, &cancel);
+            let result = probe::run(transport.as_ref(), &destination, ATTEMPT_TIMEOUT, &cancel)
+                .and_then(|caps| reach(&destination, caps, linker.as_ref()));
             let _ = results.send((attempt, result));
         });
     }
@@ -216,6 +271,7 @@ impl Connection {
         self.retry_at = None;
         self.failures = 0;
         self.state = ConnectionState::Disconnected;
+        self.link = None;
     }
 
     /// Applies results that have arrived, and starts a retry that is due. Returns true when the
@@ -232,8 +288,16 @@ impl Connection {
                 continue;
             }
             self.cancel = None;
+            self.link = None;
             self.state = match result {
-                Ok(caps) => ConnectionState::Connected(caps),
+                Ok(Reached::Linked(caps, link)) => {
+                    self.link = link;
+                    ConnectionState::Connected(caps)
+                }
+                Ok(Reached::NoServer(caps)) => ConnectionState::NoServer(caps),
+                Ok(Reached::OldServer(caps, protocol)) => {
+                    ConnectionState::OldServer { caps, protocol }
+                }
                 Err(
                     err @ (SshError::HostKeyUnknown(_)
                     | SshError::HostKeyChanged(_)
@@ -243,7 +307,9 @@ impl Connection {
                 Err(err) => ConnectionState::Failed(err),
             };
             match &self.state {
-                ConnectionState::Connected(_) => self.failures = 0,
+                ConnectionState::Connected(_)
+                | ConnectionState::NoServer(_)
+                | ConnectionState::OldServer { .. } => self.failures = 0,
                 ConnectionState::Unreachable(_) if self.auto_reconnect => {
                     self.failures += 1;
                     if self.gave_up() {
@@ -265,6 +331,45 @@ impl Connection {
             changed = true;
         }
         changed
+    }
+}
+
+/// After the probe: connects to the host's server through `linker`, and adds what the server
+/// tells of the host (its tools) to `caps`.
+fn reach(
+    destination: &str,
+    mut caps: Capabilities,
+    linker: Option<&Linker>,
+) -> Result<Reached, SshError> {
+    let Some(linker) = linker else {
+        return Ok(Reached::Linked(caps, None));
+    };
+    if caps.server.is_none() {
+        return Ok(Reached::NoServer(caps));
+    }
+    match linker(destination, &caps) {
+        Ok(link) => {
+            if let Some(info) = link
+                .as_ref()
+                .and_then(|link| link.client().ok())
+                .and_then(|(client, _)| client.welcome().info.clone())
+            {
+                caps.git = info.tools.get("git").cloned().or(caps.git);
+                if !info.shell.is_empty() {
+                    caps.shell = info.shell;
+                }
+            }
+            Ok(Reached::Linked(caps, link))
+        }
+        Err(e) => match robotou_server::client::other_version(&e) {
+            Some(protocol) => Ok(Reached::OldServer(caps, protocol)),
+            // A robotou from before M8 has no `server stdio`: it speaks protocol 1.
+            None if robotou_server::client::no_greeting(&e) => Ok(Reached::OldServer(caps, 1)),
+            None => Err(SshError::Failed(t!(
+                "cannot reach the robotou server on the host: {e}",
+                e
+            ))),
+        },
     }
 }
 
@@ -375,6 +480,79 @@ mod tests {
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].0, "deb@dev");
         assert!(runs[0].1.starts_with("sh -c '"), "the probe runs under sh");
+    }
+
+    #[test]
+    fn a_linked_connection_needs_the_hosts_server_of_this_protocol() {
+        const WITH_SERVER: &str = "robotou-probe-begin\nos=Linux\narch=x86_64\nhome=/home/deb\nshell=/bin/bash\nserver=/home/deb/.robotou/bin/robotou\nrobotou-probe-end\n";
+        // No server: the linker is not asked.
+        let linker: Linker = Arc::new(|_, _| panic!("no server to link to"));
+        let mut conn = Connection::new("deb@dev", Fake::new(vec![ok(REPORT)])).with_linker(linker);
+        conn.connect();
+        settle(&mut conn);
+        assert!(
+            matches!(conn.state(), ConnectionState::NoServer(_)),
+            "{:?}",
+            conn.state()
+        );
+        assert!(conn.state().label().contains("no robotou server"));
+        assert!(conn.link().is_none());
+        assert!(!conn.gave_up());
+
+        // Another protocol: told apart from any other failure.
+        let linker: Linker = Arc::new(|destination, caps| {
+            assert_eq!(destination, "deb@dev");
+            assert_eq!(
+                caps.server.as_deref(),
+                Some("/home/deb/.robotou/bin/robotou")
+            );
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                robotou_server::client::OtherVersion {
+                    server: 1,
+                    message: "old".into(),
+                },
+            ))
+        });
+        let mut conn =
+            Connection::new("deb@dev", Fake::new(vec![ok(WITH_SERVER)])).with_linker(linker);
+        conn.connect();
+        settle(&mut conn);
+        assert!(
+            matches!(conn.state(), ConnectionState::OldServer { protocol: 1, .. }),
+            "{:?}",
+            conn.state()
+        );
+        assert!(conn.state().label().contains("too old (protocol 1)"));
+
+        // A robotou too old for `server stdio` hangs up without a greeting.
+        let linker: Linker = Arc::new(|_, _| {
+            Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "the server did not answer",
+            ))
+        });
+        let mut conn =
+            Connection::new("deb@dev", Fake::new(vec![ok(WITH_SERVER)])).with_linker(linker);
+        conn.connect();
+        settle(&mut conn);
+        assert!(
+            matches!(conn.state(), ConnectionState::OldServer { protocol: 1, .. }),
+            "{:?}",
+            conn.state()
+        );
+
+        // A server that does not answer: the attempt failed.
+        let linker: Linker = Arc::new(|_, _| Err(io::Error::other("broken pipe")));
+        let mut conn =
+            Connection::new("deb@dev", Fake::new(vec![ok(WITH_SERVER)])).with_linker(linker);
+        conn.connect();
+        settle(&mut conn);
+        assert!(
+            matches!(conn.state(), ConnectionState::Failed(SshError::Failed(why)) if why.contains("broken pipe")),
+            "{:?}",
+            conn.state()
+        );
     }
 
     #[test]
