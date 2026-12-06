@@ -13,7 +13,7 @@ pub const IDLE: Duration = Duration::from_secs(60);
 
 /// The usage text.
 pub fn usage() -> String {
-    t!("usage: robotou server run | attach <name> [--cwd <folder>] [--shell <program>] | stdio | list | kill <name> | jobs | logs <job> [--follow] | stop | status | uninstall")
+    t!("usage: robotou server run | attach <name> [--cwd <folder>] [--shell <program>] | stdio | list | kill <name> | interrupt <name> | jobs | logs <job> [--follow] | stop | status | uninstall")
 }
 
 /// Runs `robotou server <args>`; the process's exit code.
@@ -133,6 +133,13 @@ fn run(args: &[String]) -> Result<i32, String> {
         Some("kill") => {
             let name = rest.get(1).ok_or_else(usage)?;
             connect(&place)?.kill(name).map_err(|e| e.to_string())?;
+            Ok(0)
+        }
+        Some("interrupt") => {
+            let name = rest.get(1).ok_or_else(usage)?;
+            connect(&place)?
+                .interrupt(name)
+                .map_err(|e| e.to_string())?;
             Ok(0)
         }
         Some("stop") => match Client::connect(&place) {

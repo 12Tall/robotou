@@ -96,7 +96,7 @@ fn read_until(attached: &Attached, needle: &str) -> Result<String, Incoming> {
                         break Ok(text);
                     }
                 }
-                Ok(Some(end @ Incoming::Exited(_))) => break Err(end),
+                Ok(Some(end)) => break Err(end),
                 Ok(None) | Err(_) => break Err(Incoming::Output(seen)),
             }
         };
@@ -165,6 +165,81 @@ fn kill_ends_a_session_and_its_clients_hear_of_it() {
         Err(Incoming::Exited(_))
     ));
     assert!(server.client().kill("s3").is_err(), "gone");
+}
+
+#[test]
+fn interrupt_types_ctrl_c_into_a_session() {
+    let server = TestServer::start();
+    let attached = attach(&server, "si");
+    let (_, sum) = shell_and_sum();
+    let long: &[u8] = if cfg!(windows) {
+        b"ping -n 60 127.0.0.1\r"
+    } else {
+        b"sleep 60\r"
+    };
+    attached.input(long).unwrap();
+    read_until(&attached, if cfg!(windows) { "ping" } else { "sleep" }).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    server.client().interrupt("si").unwrap();
+    // The shell is back: what is typed now runs (well before the long one would have ended).
+    attached.input(sum).unwrap();
+    read_until(&attached, "42").unwrap();
+    assert!(server.client().interrupt("nothing").is_err());
+}
+
+#[test]
+fn detach_takes_a_session_from_the_other_clients_who_are_told() {
+    let server = TestServer::start();
+    let mine = server.client();
+    let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+    let (shell, sum) = shell_and_sum();
+    let here = mine.attach("sd", &cwd, shell, 24, 80).unwrap();
+    let there = attach(&server, "sd");
+    let also_there = attach(&server, "sd");
+    assert_eq!(mine.detach_others("sd").unwrap(), 2);
+    for other in [&there, &also_there] {
+        assert!(matches!(
+            read_until(other, "never printed"),
+            Err(Incoming::Detached)
+        ));
+    }
+    // Still shown here, and still running.
+    here.input(sum).unwrap();
+    read_until(&here, "42").unwrap();
+    let listed = server.client().list().unwrap();
+    assert_eq!(listed.iter().find(|s| s.name == "sd").unwrap().clients, 1);
+}
+
+/// A request the server does not know (a newer robotou's) is answered with an error, and the
+/// connection goes on.
+#[test]
+fn an_unknown_request_is_refused_and_the_connection_goes_on() {
+    let server = TestServer::start();
+    let stream = server.place.connect().unwrap();
+    let token = server.place.read_token().unwrap();
+    write_frame(
+        &mut &stream,
+        &Frame::json(
+            Kind::Hello,
+            &Hello {
+                version: VERSION,
+                token,
+            },
+        ),
+    )
+    .unwrap();
+    let welcome: Welcome = read_frame(&mut &stream).unwrap().unwrap().parse().unwrap();
+    assert_eq!(welcome.error, None);
+    let ask = |body: serde_json::Value| -> serde_json::Value {
+        write_frame(&mut &stream, &Frame::json(Kind::Request, &body)).unwrap();
+        read_frame(&mut &stream).unwrap().unwrap().parse().unwrap()
+    };
+    let refused = ask(serde_json::json!({"id": 4, "op": "from_the_future", "x": 1}));
+    assert_eq!(refused["id"], 4);
+    assert_eq!(refused["error"]["code"], "unsupported", "{refused}");
+    let listed = ask(serde_json::json!({"id": 5, "op": "list"}));
+    assert_eq!(listed["id"], 5);
+    assert!(listed["ok"].is_array(), "{listed}");
 }
 
 #[test]
@@ -867,4 +942,36 @@ fn a_jobs_output_past_its_cap_keeps_the_newest_part() {
     assert_eq!(start + out.len() as u64, 20_000_004);
     assert!(out.len() as u64 <= crate::jobs::OUT_CAP);
     assert!(out.ends_with(b"xend\n"));
+}
+
+/// A job can be renamed while it runs, and keeps the name when it ends; on Linux and Windows
+/// the listing says what it uses.
+#[test]
+fn a_running_job_is_renamed_and_its_use_is_listed() {
+    use crate::jobs::JobState;
+    let server = TestServer::start();
+    let client = server.client();
+    let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+    let spin = if cfg!(windows) {
+        "for /l %i in (0,0,1) do @rem"
+    } else {
+        "while :; do :; done"
+    };
+    let id = client
+        .job_start(&shell(spin), &cwd, &Default::default(), "spin", "/w")
+        .unwrap();
+    client.job_rename(&id, "  busy loop ").unwrap();
+    assert!(client.job_rename(&id, " ").is_err(), "a name is needed");
+    let listed = || client.jobs(Some("/w")).unwrap().remove(0);
+    if cfg!(any(target_os = "linux", windows)) {
+        wait_for("its use was never listed", || {
+            listed().usage.is_some_and(|u| u.cpu_ms > 0 && u.memory > 0)
+        });
+    }
+    assert_eq!(listed().name, "busy loop");
+    client.job_signal(&id, crate::proto::Signal::Kill).unwrap();
+    wait_for("it never ended", || listed().state == JobState::Ended);
+    let ended = listed();
+    assert_eq!(ended.name, "busy loop");
+    assert_eq!(ended.usage, None);
 }

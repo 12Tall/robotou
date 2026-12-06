@@ -73,7 +73,14 @@ pub struct JobInfo {
     /// Set by [`list`]: the position after the last byte written so far.
     #[serde(default)]
     pub written: u64,
+    /// Set by [`list`] for a running job: what it uses, as its keeper last saw (every
+    /// [`USAGE_EVERY`]); `None` where that cannot be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<crate::process::Usage>,
 }
+
+/// How often a keeper writes down what its job uses.
+const USAGE_EVERY: Duration = Duration::from_secs(2);
 
 fn now() -> u64 {
     SystemTime::now()
@@ -95,9 +102,16 @@ fn job_dir(place: &Place, id: &str) -> io::Result<PathBuf> {
 }
 
 /// Reads a job's `job.json`.
+/// Reads a job's `job.json`, with the name given by [`rename`] (kept in `name`, a file only
+/// `rename` writes, so a keeper writing the job meanwhile cannot undo it).
 fn read_info(dir: &Path) -> io::Result<JobInfo> {
     let text = fs::read(dir.join("job.json"))?;
-    serde_json::from_slice(&text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    let mut info: JobInfo =
+        serde_json::from_slice(&text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    if let Ok(name) = fs::read_to_string(dir.join("name")) {
+        info.name = name;
+    }
+    Ok(info)
 }
 
 /// Writes a job's `job.json` whole (a new file renamed over the old), so a reader never sees
@@ -163,6 +177,7 @@ pub fn start(
         trimmed: 0,
         keeper: None,
         written: 0,
+        usage: None,
     };
     write_info(&dir, &info)?;
     match KEEPER_EXE.get() {
@@ -234,6 +249,12 @@ pub fn list(place: &Place, workspace: Option<&str>) -> io::Result<Vec<JobInfo>> 
             continue;
         }
         info.written = info.trimmed + fs::metadata(dir.join("out")).map(|m| m.len()).unwrap_or(0);
+        info.usage = None;
+        if info.state == JobState::Running {
+            info.usage = fs::read(dir.join("usage"))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        }
         jobs.push(info);
     }
     jobs.sort_by(|a, b| b.started.cmp(&a.started).then(b.id.cmp(&a.id)));
@@ -256,6 +277,22 @@ pub fn signal(place: &Place, id: &str, signal: Signal) -> io::Result<()> {
     }
     let name = serde_json::to_string(&signal).map_err(io::Error::other)?;
     fs::write(job_dir(place, id)?.join("stop"), name.trim_matches('"'))
+}
+
+/// Gives job `id` the name `name` (what people see; the command stays).
+pub fn rename(place: &Place, id: &str, name: &str) -> io::Result<()> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a name is needed",
+        ));
+    }
+    let dir = job_dir(place, id)?;
+    read_info(&dir)?;
+    let temp = dir.join("name.new");
+    fs::write(&temp, name)?;
+    fs::rename(&temp, dir.join("name"))
 }
 
 /// Forgets the ended job `id` (its output too).
@@ -425,7 +462,20 @@ pub fn keep(place: &Place, id: &str) {
         })
     };
     let readers = [copy(Box::new(stdout)), copy(Box::new(stderr))];
+    let mut sampled: Option<std::time::Instant> = None;
     let status = loop {
+        if sampled.is_none_or(|at| at.elapsed() >= USAGE_EVERY) {
+            sampled = Some(std::time::Instant::now());
+            if let Some(usage) = process.usage() {
+                let temp = dir.join("usage.new");
+                if serde_json::to_vec(&usage)
+                    .ok()
+                    .is_some_and(|bytes| fs::write(&temp, bytes).is_ok())
+                {
+                    let _ = fs::rename(&temp, dir.join("usage"));
+                }
+            }
+        }
         if let Ok(name) = fs::read_to_string(dir.join("stop")) {
             let _ = fs::remove_file(dir.join("stop"));
             if let Ok(signal) = serde_json::from_value::<Signal>(name.trim().into()) {

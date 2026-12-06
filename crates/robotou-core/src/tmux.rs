@@ -103,6 +103,8 @@ pub struct SessionsView {
     pub others: bool,
     /// What runs for this robotou and ends with its connection.
     pub attached: Vec<AttachedRow>,
+    /// Jobs of the workspace that ended while the tab was not in front, since it last was.
+    pub unseen: usize,
 }
 
 /// A kept job of the Sessions tab.
@@ -124,6 +126,11 @@ pub struct JobRow {
     pub duration: u64,
     /// Bytes of output written.
     pub output: u64,
+    /// Share of one processor it used since the listing before (100 is one processor busy),
+    /// while it runs and where that can be read.
+    pub cpu: Option<u32>,
+    /// Memory it and what it started use now.
+    pub memory: Option<u64>,
     /// Another workspace's job (listed with `others`).
     pub other: bool,
 }
@@ -136,6 +143,8 @@ pub struct AttachedRow {
     pub kind: String,
     pub what: String,
     pub state: String,
+    /// What `sessions.restart` takes to start it again, when it can be.
+    pub restart: Option<String>,
 }
 
 /// A size for a person: `512 B`, `3.4 KiB`, `12 MiB`.

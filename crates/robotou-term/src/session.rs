@@ -90,6 +90,8 @@ struct Pty {
 struct OnHost {
     attached: robotou_server::Attached,
     ended: Arc<Mutex<Option<u32>>>,
+    /// Another robotou took the session for itself: not to be shown again on its own.
+    detached: Arc<AtomicBool>,
 }
 
 /// A shell (or a detached stand-in) with its screen and state.
@@ -212,13 +214,15 @@ impl TermSession {
         let dirty = Arc::new(AtomicBool::new(true));
         let exited = Arc::new(AtomicBool::new(false));
         let ended = Arc::new(Mutex::new(None));
+        let detached = Arc::new(AtomicBool::new(false));
         {
-            let (attached, parser, dirty, exited, ended) = (
+            let (attached, parser, dirty, exited, ended, detached) = (
                 attached.clone(),
                 Arc::clone(&parser),
                 Arc::clone(&dirty),
                 Arc::clone(&exited),
                 Arc::clone(&ended),
+                Arc::clone(&detached),
             );
             std::thread::spawn(move || {
                 let code = loop {
@@ -232,6 +236,10 @@ impl TermSession {
                             dirty.store(true, Ordering::Relaxed);
                         }
                         Ok(Some(robotou_server::Incoming::Exited(code))) => break code,
+                        Ok(Some(robotou_server::Incoming::Detached)) => {
+                            detached.store(true, Ordering::Relaxed);
+                            break LOST;
+                        }
                         Ok(None) | Err(_) => break LOST,
                     }
                 };
@@ -244,7 +252,11 @@ impl TermSession {
             name: name.to_string(),
             cwd: cwd.to_path_buf(),
             pty: None,
-            host: Some(OnHost { attached, ended }),
+            host: Some(OnHost {
+                attached,
+                ended,
+                detached,
+            }),
             parser,
             dirty,
             exited,
@@ -315,6 +327,13 @@ impl TermSession {
     /// True when the child process has closed its output.
     pub fn exited(&self) -> bool {
         self.exited.load(Ordering::Relaxed)
+    }
+
+    /// A session on the host that another robotou took for itself (it still runs there).
+    pub fn taken_elsewhere(&self) -> bool {
+        self.host
+            .as_ref()
+            .is_some_and(|host| host.detached.load(Ordering::Relaxed))
     }
 
     /// Returns the dirty flag and clears it.

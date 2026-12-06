@@ -388,6 +388,15 @@ impl Client {
         .map(drop)
     }
 
+    /// Gives job `id` the name `name`.
+    pub fn job_rename(&self, id: &str, name: &str) -> io::Result<()> {
+        self.request(Op::JobRename {
+            job: id.into(),
+            name: name.into(),
+        })
+        .map(drop)
+    }
+
     /// Forgets the ended job `id`.
     pub fn job_forget(&self, id: &str) -> io::Result<()> {
         self.request(Op::JobForget { job: id.into() }).map(drop)
@@ -475,6 +484,23 @@ impl Client {
     /// The sessions running.
     pub fn list(&self) -> io::Result<Vec<SessionInfo>> {
         serde_json::from_value(self.request(Op::List)?).map_err(io::Error::other)
+    }
+
+    /// Types Ctrl+C into the session `name`.
+    pub fn interrupt(&self, name: &str) -> io::Result<()> {
+        self.request(Op::Interrupt {
+            name: name.to_string(),
+        })
+        .map(drop)
+    }
+
+    /// Stops showing the session `name` to every other client (they are told, and do not
+    /// show it again on their own); how many were showing it.
+    pub fn detach_others(&self, name: &str) -> io::Result<u64> {
+        let value = self.request(Op::Detach {
+            name: name.to_string(),
+        })?;
+        Ok(value.get("detached").and_then(Value::as_u64).unwrap_or(0))
     }
 
     /// Ends the session `name`.
@@ -819,6 +845,8 @@ pub struct Ran {
 pub enum Incoming {
     Output(Vec<u8>),
     Exited(u32),
+    /// Another client took the session for itself ([`Client::detach_others`]).
+    Detached,
 }
 
 /// A session shown on a channel. Cloning it gives another handle on it, so one thread can read
@@ -856,6 +884,9 @@ impl Attached {
             Some(ChannelEvent::Closed(Closed {
                 code: Some(code), ..
             })) => Some(Incoming::Exited(code)),
+            Some(ChannelEvent::Closed(Closed {
+                error: Some(why), ..
+            })) if why == crate::proto::DETACHED => Some(Incoming::Detached),
             Some(ChannelEvent::Closed(_)) | None => None,
         })
     }

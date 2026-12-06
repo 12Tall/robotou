@@ -146,6 +146,28 @@ pub fn end(name: &str) {
     }
 }
 
+/// Types Ctrl+C into the session `name`, as a key pressed in it would.
+pub fn interrupt(name: &str) {
+    if let Some(client) = server().and_then(|s| Client::connect(&s.place).ok()) {
+        let _ = client.interrupt(name);
+    }
+    if tmux_available() {
+        let _ = tmux(&["send-keys", "-t", &format!("={name}"), "C-c"]);
+    }
+}
+
+/// Stops showing the session `name` in every terminal (it keeps running); a robotou showing it
+/// is told so and does not show it again on its own. Not for a session shown here: that one
+/// would go too.
+pub fn detach(name: &str) {
+    if let Some(client) = server().and_then(|s| Client::connect(&s.place).ok()) {
+        let _ = client.detach_others(name);
+    }
+    if tmux_available() {
+        let _ = tmux(&["detach-client", "-s", &format!("={name}")]);
+    }
+}
+
 /// The directory the shell of session `name` is in now.
 pub fn current_dir(name: &str) -> Option<String> {
     session(name).map(|s| s.dir).filter(|dir| !dir.is_empty())

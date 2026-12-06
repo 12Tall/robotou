@@ -259,7 +259,7 @@ list and print jobs from a plain SSH login.
 | M8-5f | port forwards on the same connection. (One connection state per host in the status bar comes with M8-6, when the probe connection goes) |
 | M8-5b | kept jobs: keepers, output files, reattach from a position; the agent's commands as jobs, `job_output`; tested by dropping the connection and restarting the server mid-job. (Remembering jobs in the session and showing them in a pane come with the Sessions tab, M8-5c; `/run` is already kept by the terminal; git stays a plain command, see below) |
 | M8-5c | session management: the Sessions tab with terminals, jobs and attached programs; the job actions (show, interrupt, end, run again, copy, forget), other workspaces, notices. (`server jobs` / `logs` came with M8-5b; CPU and memory, filter and sort, rename and detach others follow in M8-5d) |
-| M8-5d | the rest of the Sessions tab: `jobs.stats` (CPU, memory), filtering and sorting, rename, detach others, interrupting a terminal, restarting an attached program, a mark on the tab |
+| M8-5d | the rest of the Sessions tab: CPU and memory of jobs, filtering and sorting, renaming a job, detach others, interrupting a terminal, restarting a language server, a mark on the tab. (Renaming a terminal is left out: its name is what reattaches it) |
 | M8-6 | the server required: open offers install or upgrade; SFTP, the `sh`/`cmd` probes, remote tmux and the remote quoting code removed; docs and the sshd-container CI test on the new path |
 
 Each step is its own PR and keeps remote workspaces working: until M8-6 a host without the server
@@ -358,3 +358,32 @@ in front, the status line says so (`job ended: <name> (<state>)`, or a count wit
 ones); ends while robotou was closed are not told. With the tab closed robotou looks every 10 s while such a job runs. The rest of
 the design above (CPU and memory, filter and sort, rename, detach others, interrupting a
 terminal, restarting an attached program, a mark on the tab) is M8-5d.
+
+### As built in M8-5d
+
+- **CPU and memory.** A keeper writes what its job uses to `usage` every 2 s (Linux: the
+  processes of the job's group, from `/proc`; Windows: the job object's processor time and the
+  working sets of its processes; nothing elsewhere), and `job_list` adds it to running jobs.
+  robotou shows memory as it is and the processor share from the processor time used between
+  two listings. Rows of terminals show no use: they are the user's shells, and what runs in them
+  is better seen there.
+- **Rename.** `job_rename{job, name}` changes the name people see. It is kept in a `name` file
+  of its own, read over `job.json`'s, so a keeper writing the job at the same moment cannot undo
+  it (it did, once, on a CI runner). A terminal is not renamed: its name is what reattaches it.
+- **Interrupt.** `interrupt{name}` types Ctrl+C into a terminal session (and `robotou server
+  interrupt <name>`); tmux sessions get `send-keys C-c`.
+- **Detach others.** `detach{name}` stops showing a session on every connection but the
+  asking one; their channels close with the error `detached`, which robotou's terminal takes as
+  "taken elsewhere", not a lost connection: it notes so and does not reconnect. Terminals on the
+  host and the Sessions tab share the server link, so a session shown here stays. Local kept
+  shells are each shown by a process of their own, so there (and on a tmux host) a session
+  shown here is refused rather than detached here too.
+- **Restart** of a language server from its row (`R`); the debugger and forwards keep their own
+  commands.
+- **Filter and sort.** `/` filters every group by text; `s` orders the jobs.
+- **A mark on the tab.** The tab's title counts jobs of the workspace that ended while it was
+  not in front, until it is.
+- **Requests a server does not know** (a newer robotou's) are answered with the error
+  `unsupported`, naming the server's version, and the connection goes on; before, the server
+  ended the connection. Servers built before this step still do, until upgraded (M8-6).
+

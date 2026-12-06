@@ -396,7 +396,13 @@ impl TerminalPane {
             let Some(mut r) = session.relaunch.take() else {
                 continue;
             };
-            if r.state == relaunch::RelaunchState::Running && session.exited() {
+            if r.state == relaunch::RelaunchState::Running
+                && session.exited()
+                && session.taken_elsewhere()
+            {
+                session.note(&r.taken());
+                changed = true;
+            } else if r.state == relaunch::RelaunchState::Running && session.exited() {
                 if let Some(status) = session.exit_status() {
                     session.note(&r.ended(status.exit_code(), status.signal(), now));
                     changed = true;

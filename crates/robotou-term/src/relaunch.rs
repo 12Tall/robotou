@@ -65,6 +65,15 @@ impl Relaunch {
 
     /// The process ended at `now` with `code` (or was killed when `signal` is set). Returns the
     /// note to show on the screen.
+    /// Another robotou took the session for itself: it runs on, shown there, and is not shown
+    /// here again until asked for.
+    pub fn taken(&mut self) -> String {
+        let how =
+            t!("another robotou took this terminal; it runs on (Sessions shows it here again)");
+        self.state = RelaunchState::Ended(how.clone());
+        format!("\r\n[robotou: {how}]\r\n")
+    }
+
     pub fn ended(&mut self, code: u32, signal: Option<&str>, now: Instant) -> String {
         let lost = signal.is_some() || code == 255;
         if self.once && lost {
@@ -223,5 +232,18 @@ mod tests {
             s.launch_failed(now);
         }
         assert!(matches!(s.state, RelaunchState::Ended(_)));
+    }
+
+    #[test]
+    fn a_session_taken_elsewhere_ends_here_with_a_note_and_is_not_retried() {
+        let mut r = Relaunch::new("robotou:host", &[], Duration::from_secs(1));
+        let note = r.taken();
+        assert!(
+            note.contains("another robotou took this terminal"),
+            "{note}"
+        );
+        assert!(matches!(r.state, RelaunchState::Ended(_)));
+        assert!(!r.due(Instant::now() + Duration::from_secs(3600)));
+        assert!(!r.ended_by_itself, "its tab stays, with the note");
     }
 }

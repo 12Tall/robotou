@@ -17,6 +17,10 @@ use serde_json::Value;
 /// The protocol version both ends must speak.
 pub const VERSION: u32 = 2;
 
+/// The error a terminal channel closes with when another client took the session for itself
+/// ([`Op::Detach`]): not a lost connection, so not to be shown again on its own.
+pub const DETACHED: &str = "detached";
+
 /// The largest body a frame may carry. A bigger one ends the connection.
 pub const MAX_BODY: usize = 1 << 20;
 
@@ -245,6 +249,11 @@ pub enum Op {
     Resize { channel: u32, rows: u16, cols: u16 },
     /// End the session `name`.
     Kill { name: String },
+    /// Types Ctrl+C into the session `name`, as a key pressed in it would.
+    Interrupt { name: String },
+    /// Stops showing the session `name` to every other connection: their channels close with
+    /// the error `detached` (see [`DETACHED`]). The reply is `{detached}`, how many.
+    Detach { name: String },
     /// End every session and the server.
     Stop,
     /// This client is done: the server ends the connection.
@@ -319,6 +328,8 @@ pub enum Op {
     JobSignal { job: String, signal: Signal },
     /// Forgets an ended job and its output.
     JobForget { job: String },
+    /// Gives a job another name (what people see).
+    JobRename { job: String, name: String },
     /// Stops the program on `channel` (opened by `Spawn`).
     Signal { channel: u32, signal: Signal },
     /// Lines matching the regular expression `pattern` in the files of `dir` (under `root`), as
@@ -509,6 +520,12 @@ mod tests {
             },
             Op::JobForget { job: "j".into() },
             Op::JobList { workspace: None },
+            Op::JobRename {
+                job: "j".into(),
+                name: "n".into(),
+            },
+            Op::Interrupt { name: "s".into() },
+            Op::Detach { name: "s".into() },
         ] {
             let request = Request { id: 7, op };
             let text = serde_json::to_string(&request).unwrap();

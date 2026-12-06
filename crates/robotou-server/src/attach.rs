@@ -57,7 +57,7 @@ pub fn attach(place: &Place, exe: &Path, name: &str, cwd: &str, shell: &str) -> 
                 }
             }
             Ok(Some(Incoming::Exited(code))) => break Ending::Exited(code),
-            Ok(None) | Err(_) => break Ending::Detached,
+            Ok(Some(Incoming::Detached) | None) | Err(_) => break Ending::Detached,
         }
     };
     done.store(true, Ordering::Relaxed);
