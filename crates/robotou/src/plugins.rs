@@ -34,8 +34,11 @@ const STOP_GRACE: Duration = Duration::from_secs(2);
 enum Asked {
     Initialize,
     Command(String),
-    /// An MCP server's tools.
-    ToolsList,
+    /// A page of an MCP server's tools, after `pages` others that gave `defs`.
+    ToolsList {
+        defs: Vec<robotou_agent::ToolDef>,
+        pages: usize,
+    },
     /// A tool of the agent's chat `chat_id`, its call `call_id`.
     Tool {
         chat_id: u64,
@@ -68,6 +71,17 @@ pub(crate) struct Running {
 /// The key of a running MCP server; plugins are keyed by their name, which has no `:`.
 fn mcp_key(name: &str) -> String {
     format!("mcp:{name}")
+}
+
+/// The most pages of tools read from an MCP server, should its list never end.
+const MAX_TOOL_PAGES: usize = 50;
+
+/// The first page of an MCP server's tools.
+fn first_tools_page() -> Asked {
+    Asked::ToolsList {
+        defs: Vec::new(),
+        pages: 0,
+    }
 }
 
 /// The MCP protocol version robotou speaks.
@@ -314,10 +328,21 @@ impl App {
         }
     }
 
+    /// What runs as `key` is gone: its requests still being made, and its open `ui/pick`, are
+    /// answered to no one (a program started again would get answers it never asked for).
+    fn forget_requests(&mut self, key: &str) {
+        self.plugins.waiting.retain(|_, w| w.key != key);
+        if self.plugins.picking.as_ref().is_some_and(|p| p.key == key) {
+            self.plugins.picking = None;
+            if matches!(self.mode, crate::modes::Mode::Palette(_)) {
+                self.mode = crate::modes::Mode::Normal;
+            }
+        }
+    }
+
     /// Stops what runs as `key` and answers the agent's calls it held.
     fn stop_plugin(&mut self, key: &str) {
-        // Its requests still being made are answered to no one.
-        self.plugins.waiting.retain(|_, w| w.key != key);
+        self.forget_requests(key);
         for (chat_id, call_id) in self.plugins.stop(key) {
             self.answer_agent(
                 chat_id,
@@ -934,6 +959,7 @@ impl App {
     fn plugin_message(&mut self, name: &str, message: Incoming) {
         match message {
             Incoming::Exited { code } => {
+                self.forget_requests(name);
                 let open = self
                     .plugins
                     .running
@@ -983,7 +1009,7 @@ impl App {
                                     .plugin
                                     .notify("notifications/initialized", json!({}));
                                 if let Ok(id) = running.plugin.call("tools/list", json!({})) {
-                                    running.asked.insert(id, Asked::ToolsList);
+                                    running.asked.insert(id, first_tools_page());
                                 }
                             }
                             let mut failed = Vec::new();
@@ -1027,27 +1053,32 @@ impl App {
                             self.notify(t!("{name} did not start: {err}", name, err));
                         }
                     },
-                    Some(Asked::ToolsList) => {
-                        let server = name.strip_prefix("mcp:").unwrap_or(name).to_string();
-                        let defs: Vec<_> = result
-                            .ok()
-                            .as_ref()
-                            .and_then(|r| r.get("tools"))
-                            .and_then(Value::as_array)
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|tool| {
-                                robotou_agent::tools::extra_def(
-                                    "mcp",
-                                    &server,
-                                    tool.get("name")?.as_str()?,
-                                    tool.get("description")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or(""),
-                                    tool.get("inputSchema").cloned().unwrap_or(Value::Null),
-                                )
-                            })
-                            .collect();
+                    Some(Asked::ToolsList { mut defs, pages }) => {
+                        let server = name.strip_prefix("mcp:").unwrap_or(name);
+                        let page = result.unwrap_or(Value::Null);
+                        let tools = page.get("tools").and_then(Value::as_array);
+                        defs.extend(tools.into_iter().flatten().filter_map(|tool| {
+                            robotou_agent::tools::extra_def(
+                                "mcp",
+                                server,
+                                tool.get("name")?.as_str()?,
+                                tool.get("description")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or(""),
+                                tool.get("inputSchema").cloned().unwrap_or(Value::Null),
+                            )
+                        }));
+                        // More to come: the list is set once it is whole.
+                        if let Some(cursor) = page.get("nextCursor").and_then(Value::as_str) {
+                            let next = json!({"cursor": cursor});
+                            if pages + 1 < MAX_TOOL_PAGES {
+                                if let Ok(id) = running.plugin.call("tools/list", next) {
+                                    let pages = pages + 1;
+                                    running.asked.insert(id, Asked::ToolsList { defs, pages });
+                                    return;
+                                }
+                            }
+                        }
                         robotou_agent::tools::set_extra(name, defs);
                     }
                     Some(Asked::Tool { chat_id, call_id }) => {
@@ -1070,7 +1101,7 @@ impl App {
                 if method == "notifications/tools/list_changed" {
                     if let Some(running) = self.plugins.running.get_mut(name) {
                         if let Ok(asked) = running.plugin.call("tools/list", json!({})) {
-                            running.asked.insert(asked, Asked::ToolsList);
+                            running.asked.insert(asked, first_tools_page());
                         }
                     }
                 }

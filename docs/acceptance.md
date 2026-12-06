@@ -75,8 +75,8 @@ Start with `sql demo`.
 
 `crates/robotou-agent/tests/live_providers.rs` sends each provider you name a plain prompt and a
 tool call round trip (call, result, reply that uses it), using the same configuration and
-credentials as the app: the presets with your `config.toml` applied, keys from the environment or
-`api_key_command`. It prints only the provider, the model that answered, token counts and pass/fail;
+credentials as the app: the presets with your `config.toml` applied, keys from the environment,
+`api_key_file` or `api_key_command`. It prints only the provider, the model that answered, token counts and pass/fail;
 no key or request is written anywhere. It is ignored by default and never runs in CI.
 
 ```sh
@@ -98,7 +98,8 @@ robotou's server on the host from the UI (`remote server install`, the newest ni
 workspace there and checks that the files tree follows the host, saving with its conflict check,
 an open file following a change made on the host,
 the git panel, a terminal that keeps running while the connection is lost and shows the same
-session after, `term run`, and ending a terminal from the Sessions tab; then
+session after, `term run`, ending a terminal from the Sessions tab, and the sample plugin (run
+here with `python3`) finding a TODO in the host's files; then
 `remote server remove` takes the server off again. The host must not have `~/.robotou` when it
 starts. Its folder is `~/robotou-remote-test/m8-gate`, made and removed by the test. It is ignored
 by default and never runs in CI (the `sshd` containers and `server_ssh` cover the same paths
