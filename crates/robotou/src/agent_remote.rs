@@ -524,13 +524,13 @@ fn command_on_server(
     }
 }
 
-#[cfg(test)]
+// Its one test needs an in-process server, which these tests start on Unix only.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
     /// The agent's command as a kept job through an in-process server: its output and code,
     /// forgotten once read; stopped at the timeout.
-    #[cfg(unix)]
     #[test]
     fn an_agent_command_runs_as_a_kept_job() {
         use robotou_remote::server_files::Link;
