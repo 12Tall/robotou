@@ -184,6 +184,7 @@ fn record_root(
     _ssh: &robotou_remote::OpenSsh,
     _destination: &str,
     root: &str,
+    _server: Option<&str>,
 ) -> Result<Arc<dyn robotou_remote::RemoteFiles>, String> {
     ASKED_ROOT.with(|r| *r.borrow_mut() = Some(root.to_string()));
     Err("recorded".into())
@@ -470,6 +471,7 @@ fn open_host_files(
     _ssh: &robotou_remote::OpenSsh,
     _destination: &str,
     root: &str,
+    _server: Option<&str>,
 ) -> Result<Arc<dyn robotou_remote::RemoteFiles>, String> {
     assert_eq!(root, "/home/deb/p", "the profile's root is opened");
     let host = HOST

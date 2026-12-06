@@ -494,8 +494,45 @@ fn watch_exit(server: &Server, session: &Arc<Session>) {
 struct Conn {
     stream: Stream,
     write: Mutex<()>,
-    channels: Mutex<HashMap<u32, Showing>>,
+    channels: Mutex<HashMap<u32, Chan>>,
     next_channel: AtomicU32,
+}
+
+/// What a channel of a connection carries.
+enum Chan {
+    /// A session shown.
+    Terminal(Showing),
+    /// A file on its way to the client: what the client still takes of it.
+    Download(Arc<Window>),
+    /// A file on its way from the client, written by a thread of the channel's own.
+    Upload(Sender<Part>),
+}
+
+/// What reaches an upload's thread.
+enum Part {
+    Bytes(Vec<u8>),
+    /// The client closed the channel: everything is there. An upload whose channel ends
+    /// without this (the connection dropped) is thrown away.
+    Done,
+}
+
+impl Chan {
+    /// The channel ended, either way.
+    fn end(&self) {
+        match self {
+            Chan::Terminal(showing) => showing.end(),
+            Chan::Download(window) => window.close(),
+            Chan::Upload(_) => {}
+        }
+    }
+
+    fn window(&self) -> Option<&Window> {
+        match self {
+            Chan::Terminal(showing) => Some(&showing.window),
+            Chan::Download(window) => Some(window),
+            Chan::Upload(_) => None,
+        }
+    }
 }
 
 /// A session shown on one of a connection's channels.
@@ -527,11 +564,17 @@ impl Conn {
         self.send(&Frame::json(Kind::Reply, reply))
     }
 
-    /// Stops showing what `channel` shows; what it showed, if it was still open.
-    fn drop_channel(&self, channel: u32) -> Option<Showing> {
-        let showing = lock(&self.channels).remove(&channel)?;
-        showing.end();
-        Some(showing)
+    /// Ends `channel`; what it carried, if it was still open.
+    fn drop_channel(&self, channel: u32) -> Option<Chan> {
+        let chan = lock(&self.channels).remove(&channel)?;
+        chan.end();
+        Some(chan)
+    }
+
+    fn open_channel(&self, chan: Chan) -> u32 {
+        let channel = self.next_channel.fetch_add(1, Ordering::Relaxed);
+        lock(&self.channels).insert(channel, chan);
+        channel
     }
 
     /// Ends the connection under the threads that read and write it: their calls fail.
@@ -584,24 +627,32 @@ fn serve_conn(server: &Arc<Server>, conn: &Arc<Conn>) {
                 let Ok((channel, bytes)) = frame.channel() else {
                     break;
                 };
-                // At most a window of keys waits: the client sends no more until they are typed.
-                if let Some(showing) = lock(&conn.channels).get(&channel) {
-                    let _ = showing.keys.send(bytes.to_vec());
+                // At most a window waits: the client sends no more until it is taken.
+                match lock(&conn.channels).get(&channel) {
+                    Some(Chan::Terminal(showing)) => {
+                        let _ = showing.keys.send(bytes.to_vec());
+                    }
+                    Some(Chan::Upload(parts)) => {
+                        let _ = parts.send(Part::Bytes(bytes.to_vec()));
+                    }
+                    Some(Chan::Download(_)) | None => {}
                 }
             }
             Kind::Credit => {
                 let Ok((channel, n)) = frame.parse_credit() else {
                     break;
                 };
-                if let Some(showing) = lock(&conn.channels).get(&channel) {
-                    showing.window.give(n);
+                if let Some(window) = lock(&conn.channels).get(&channel).and_then(Chan::window) {
+                    window.give(n);
                 }
             }
             Kind::Close => {
                 let Ok((channel, _)) = frame.parse_close() else {
                     break;
                 };
-                conn.drop_channel(channel);
+                if let Some(Chan::Upload(parts)) = conn.drop_channel(channel) {
+                    let _ = parts.send(Part::Done);
+                }
             }
             Kind::Request => {
                 let Ok(request) = frame.parse::<Request>() else {
@@ -624,8 +675,8 @@ fn serve_conn(server: &Arc<Server>, conn: &Arc<Conn>) {
             _ => break,
         }
     }
-    for (_, showing) in lock(&conn.channels).drain() {
-        showing.end();
+    for (_, chan) in lock(&conn.channels).drain() {
+        chan.end();
     }
 }
 
@@ -693,12 +744,12 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
             }
             lock(&conn.channels).insert(
                 channel,
-                Showing {
+                Chan::Terminal(Showing {
                     session,
                     subscriber,
                     window: Arc::clone(&window),
                     keys,
-                },
+                }),
             );
             // The reply first: the client learns of the channel before its first data.
             conn.reply(&Reply::ok(rid, Opened { channel, created }))?;
@@ -711,9 +762,10 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
             rows,
             cols,
         } => {
-            let session = lock(&conn.channels)
-                .get(&channel)
-                .map(|s| Arc::clone(&s.session));
+            let session = match lock(&conn.channels).get(&channel) {
+                Some(Chan::Terminal(showing)) => Some(Arc::clone(&showing.session)),
+                _ => None,
+            };
             match session {
                 Some(session) => {
                     session.resize(rows, cols);
@@ -721,6 +773,60 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
                 }
                 None => conn.reply(&Reply::error(rid, "closed", "no such channel")),
             }
+        }
+        Op::FsList { root, dir, all } => {
+            in_background(conn, rid, move || crate::files::list(&root, &dir, all));
+            Ok(())
+        }
+        Op::FsWalk { root, cap } => {
+            in_background(conn, rid, move || crate::files::walk(&root, cap));
+            Ok(())
+        }
+        Op::FsStat { path } => {
+            in_background(conn, rid, move || crate::files::stat(&path));
+            Ok(())
+        }
+        Op::FsMkdir { path } => {
+            in_background(conn, rid, move || crate::files::mkdir(&path));
+            Ok(())
+        }
+        Op::FsRename { from, to } => {
+            in_background(conn, rid, move || crate::files::rename(&from, &to));
+            Ok(())
+        }
+        Op::FsSearch {
+            root,
+            dir,
+            pattern,
+            max,
+        } => {
+            in_background(conn, rid, move || {
+                crate::files::search(&root, &dir, &pattern, max).map_err(io::Error::other)
+            });
+            Ok(())
+        }
+        Op::FsRead { path, limit } => {
+            let conn = Arc::clone(conn);
+            std::thread::spawn(move || download(&conn, rid, &path, limit));
+            Ok(())
+        }
+        Op::FsWrite { path, base } => {
+            let upload = match crate::files::Upload::start(&path, base) {
+                Ok(upload) => upload,
+                Err(e) => return conn.reply(&io_error(rid, &e)),
+            };
+            let (parts, rx) = channel();
+            let channel = conn.open_channel(Chan::Upload(parts));
+            conn.reply(&Reply::ok(
+                rid,
+                Opened {
+                    channel,
+                    created: false,
+                },
+            ))?;
+            let conn = Arc::clone(conn);
+            std::thread::spawn(move || receive(&conn, channel, upload, &rx));
+            Ok(())
         }
         Op::Kill { name } => {
             let session = lock(&server.sessions).get(&name).cloned();
@@ -753,6 +859,129 @@ fn type_keys(conn: &Conn, channel: u32, session: &Session, keys: &Receiver<Vec<u
     }
 }
 
+/// An error reply for `e`: its kind as the code (`exists`, `missing`, `too_large`, …).
+fn io_error(rid: u64, e: &io::Error) -> Reply {
+    let code = match e.kind() {
+        io::ErrorKind::AlreadyExists => "exists",
+        io::ErrorKind::NotFound => "missing",
+        io::ErrorKind::FileTooLarge => "too_large",
+        io::ErrorKind::PermissionDenied => "denied",
+        io::ErrorKind::InvalidInput => "invalid",
+        _ => "io",
+    };
+    Reply::error(rid, code, e.to_string())
+}
+
+/// Runs `op` on a thread of its own and replies with what it gives, so a slow listing or search
+/// holds up nothing else on the connection.
+fn in_background<T: serde::Serialize>(
+    conn: &Arc<Conn>,
+    rid: u64,
+    op: impl FnOnce() -> io::Result<T> + Send + 'static,
+) {
+    let conn = Arc::clone(conn);
+    std::thread::spawn(move || {
+        let reply = match op() {
+            Ok(value) => Reply::ok(rid, value),
+            Err(e) => io_error(rid, &e),
+        };
+        let _ = conn.reply(&reply);
+    });
+}
+
+/// `FsRead`: the file on a new channel, as the client's credit allows, then the channel's end.
+fn download(conn: &Arc<Conn>, rid: u64, path: &str, limit: u64) {
+    let (data, mtime) = match crate::files::read(path, limit) {
+        Ok(read) => read,
+        Err(e) => {
+            let _ = conn.reply(&io_error(rid, &e));
+            return;
+        }
+    };
+    let window = Arc::new(Window::default());
+    let channel = conn.open_channel(Chan::Download(Arc::clone(&window)));
+    let opened = serde_json::json!({ "channel": channel, "size": data.len(), "mtime": mtime });
+    if conn.reply(&Reply::ok(rid, opened)).is_err() {
+        conn.drop_channel(channel);
+        return;
+    }
+    for chunk in data.chunks(CHUNK) {
+        let why = match window.take(chunk.len(), Some(STUCK_CLIENT)) {
+            Taken::Yes => match conn.send(&Frame::data(channel, chunk)) {
+                Ok(()) => continue,
+                Err(_) => "the connection ended",
+            },
+            Taken::Closed => "closed",
+            Taken::TimedOut => "too far behind",
+        };
+        if conn.drop_channel(channel).is_some() {
+            let how = Closed {
+                error: Some(why.into()),
+                ..Closed::default()
+            };
+            let _ = conn.send(&Frame::close(channel, &how));
+        }
+        return;
+    }
+    if conn.drop_channel(channel).is_some() {
+        let _ = conn.send(&Frame::close(
+            channel,
+            &Closed {
+                code: Some(0),
+                ..Closed::default()
+            },
+        ));
+    }
+}
+
+/// `FsWrite`: writes what arrives on `channel`, handing each part back as credit, and once the
+/// client has closed the channel replaces the file and says how it went.
+fn receive(conn: &Conn, channel: u32, mut upload: crate::files::Upload, parts: &Receiver<Part>) {
+    use crate::files::NotWritten;
+    for part in parts {
+        match part {
+            Part::Bytes(bytes) => {
+                if let Err(e) = upload.write(&bytes) {
+                    // Nothing replaced; the channel ends with why (the rest is not taken).
+                    conn.drop_channel(channel);
+                    let how = Closed {
+                        error: Some(e.to_string()),
+                        ..Closed::default()
+                    };
+                    let _ = conn.send(&Frame::close(channel, &how));
+                    return;
+                }
+                let n = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+                if conn.send(&Frame::credit(channel, n)).is_err() {
+                    return;
+                }
+            }
+            Part::Done => {
+                let how = match upload.commit() {
+                    Ok(version) => Closed {
+                        code: Some(0),
+                        result: serde_json::to_value(version).ok(),
+                        ..Closed::default()
+                    },
+                    Err(NotWritten::Conflict(why)) => Closed {
+                        error: Some(why.clone()),
+                        result: Some(serde_json::json!({ "conflict": why })),
+                        ..Closed::default()
+                    },
+                    Err(NotWritten::Failed(e)) => Closed {
+                        error: Some(e.to_string()),
+                        ..Closed::default()
+                    },
+                };
+                let _ = conn.send(&Frame::close(channel, &how));
+                return;
+            }
+        }
+    }
+    // The connection ended before the client was done: the upload is dropped, and with it the
+    // temporary file.
+}
+
 /// Writes a session's output to a client's channel, as the client's credit allows, until the
 /// session ends, the client stops showing it, or the client is stuck too long.
 fn forward(conn: &Conn, channel: u32, rx: &Receiver<Out>, pending: &AtomicUsize, window: &Window) {
@@ -776,8 +1005,8 @@ fn forward(conn: &Conn, channel: u32, rx: &Receiver<Out>, pending: &AtomicUsize,
                 if let Err(why) = sent {
                     if conn.drop_channel(channel).is_some() {
                         let how = Closed {
-                            code: None,
                             error: Some(why.to_string()),
+                            ..Closed::default()
                         };
                         let _ = conn.send(&Frame::close(channel, &how));
                     }
@@ -788,7 +1017,7 @@ fn forward(conn: &Conn, channel: u32, rx: &Receiver<Out>, pending: &AtomicUsize,
                 lock(&conn.channels).remove(&channel);
                 let how = Closed {
                     code: Some(code),
-                    error: None,
+                    ..Closed::default()
                 };
                 let _ = conn.send(&Frame::close(channel, &how));
                 return;
@@ -796,11 +1025,11 @@ fn forward(conn: &Conn, channel: u32, rx: &Receiver<Out>, pending: &AtomicUsize,
         }
     }
     // The session dropped this client for being stuck: say so, unless the client closed it.
-    if let Some(showing) = lock(&conn.channels).remove(&channel) {
-        showing.window.close();
+    if let Some(chan) = lock(&conn.channels).remove(&channel) {
+        chan.end();
         let how = Closed {
-            code: None,
             error: Some("too far behind".into()),
+            ..Closed::default()
         };
         let _ = conn.send(&Frame::close(channel, &how));
     }

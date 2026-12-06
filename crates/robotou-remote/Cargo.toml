@@ -9,6 +9,7 @@ publish = false
 ignore.workspace = true
 robotou-core = { path = "../robotou-core" }
 robotou-git = { path = "../robotou-git" }
+robotou-server = { path = "../robotou-server" }
 directories.workspace = true
 serde.workspace = true
 toml.workspace = true

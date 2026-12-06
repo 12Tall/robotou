@@ -8,6 +8,7 @@ pub mod attach;
 pub mod cli;
 pub mod client;
 pub mod daemon;
+pub mod files;
 pub mod host;
 pub mod legacy;
 pub mod place;

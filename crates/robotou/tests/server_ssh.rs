@@ -188,6 +188,9 @@ fn a_host_shell_outlives_a_dropped_connection() {
     again.wait_for("kept-42");
     again.drop_connection();
 
+    // A workspace's files through the server: one `ssh -T … server stdio` connection.
+    files_through_the_server(&transport, &installed);
+
     // `remote server remove`: the server stops and robotou is gone from the host.
     let (code, out) = ssh(
         &robotou_remote::deploy::uninstall_command("/home/robotou", false),
@@ -211,6 +214,65 @@ fn a_host_shell_outlives_a_dropped_connection() {
 }
 
 /// The host's own `sha256sum`, run here.
+/// Lists, fetches, saves (with the conflict check) and searches a project on the host through
+/// its server.
+fn files_through_the_server(transport: &OpenSsh, server: &str) {
+    use robotou_core::workspace_fs::{FileSystemBackend, RelPath};
+    use robotou_remote::{Base, RemoteFiles, ServerFiles, StoreError};
+    let root = "/home/robotou/robotou-server-files";
+    let (code, out) = ssh(
+        &format!(
+            "rm -rf {root} && mkdir -p {root}/src {root}/target && \
+             printf 'target/\\n' > {root}/.gitignore && \
+             printf 'fn main() {{}}\\n' > {root}/src/main.rs"
+        ),
+        b"",
+    );
+    assert_eq!(code, 0, "{out}");
+    let files = ServerFiles::connect(transport.clone(), HOST, server, root).unwrap();
+    let mut names: Vec<_> = files
+        .list_dir(&RelPath::root())
+        .unwrap()
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [".gitignore", "src"],
+        "target/ is ignored on the host"
+    );
+    let main = RelPath::parse("src/main.rs").unwrap();
+    let fetched = files.fetch(&main, 1 << 20).unwrap();
+    assert_eq!(fetched.data, b"fn main() {}\n");
+    let saved = files
+        .store(
+            &main,
+            b"fn main() { run() }\n",
+            Base::Version(fetched.version),
+        )
+        .unwrap();
+    assert!(matches!(
+        files.store(&main, b"late\n", Base::Version(fetched.version)),
+        Err(StoreError::Conflict(_))
+    ));
+    let (_, out) = ssh(&format!("cat {root}/src/main.rs"), b"");
+    assert_eq!(out, "fn main() { run() }\n");
+    assert_eq!(saved.size, out.len() as u64);
+    let found = files
+        .search(&RelPath::root(), "run\\(\\)", 10)
+        .expect("the server searches")
+        .unwrap();
+    assert!(found.starts_with("src/main.rs:1:"), "{found}");
+    let mut all = files.list_files(100).unwrap();
+    all.sort();
+    assert_eq!(
+        all.iter().map(RelPath::as_str).collect::<Vec<_>>(),
+        [".gitignore", "src/main.rs"]
+    );
+    ssh(&format!("rm -rf {root}"), b"");
+}
+
 fn sha256(data: &[u8]) -> String {
     let mut child = Command::new("sha256sum")
         .stdin(Stdio::piped())

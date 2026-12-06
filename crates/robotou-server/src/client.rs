@@ -16,8 +16,8 @@ use serde_json::Value;
 
 use crate::place::Place;
 use crate::proto::{
-    read_frame, write_frame, Closed, Frame, Hello, HostInfo, Kind, Op, Opened, Reply, Request,
-    SessionInfo, Welcome, CHUNK, VERSION,
+    read_frame, write_frame, Closed, FileEntry, FileStat, FileVersion, Frame, Hello, HostInfo,
+    Kind, Op, Opened, Reply, Request, SessionInfo, Welcome, WriteBase, CHUNK, VERSION,
 };
 use crate::window::{Taken, Window};
 
@@ -104,6 +104,8 @@ struct Shared {
     /// Channels a reply has opened, until the request that asked takes them.
     opened: Mutex<HashMap<u32, Receiver<ChannelEvent>>>,
     welcome: Welcome,
+    /// Set once the connection has ended.
+    ended: std::sync::atomic::AtomicBool,
 }
 
 impl Shared {
@@ -125,6 +127,7 @@ impl Shared {
 
     /// The connection ended: every waiter hears it.
     fn end(&self) {
+        self.ended.store(true, Ordering::Relaxed);
         lock(&self.replies).clear();
         for (_, end) in lock(&self.channels).drain() {
             end.window.close();
@@ -222,6 +225,7 @@ impl Client {
             channels: Mutex::new(HashMap::new()),
             opened: Mutex::new(HashMap::new()),
             welcome,
+            ended: std::sync::atomic::AtomicBool::new(false),
         });
         {
             let shared = Arc::clone(&shared);
@@ -258,18 +262,30 @@ impl Client {
         }
     }
 
+    /// Whether the connection has ended: every request on it fails.
+    pub fn is_closed(&self) -> bool {
+        self.shared.ended.load(Ordering::Relaxed)
+    }
+
     /// The server's welcome: its version and machine.
     pub fn welcome(&self) -> &Welcome {
         &self.shared.welcome
     }
 
     /// Sends `op` and waits for its answer.
+    ///
+    /// An error the server gives has the kind its code names (`exists`: `AlreadyExists`,
+    /// `missing`: `NotFound`, …); a connection that ended is `ConnectionAborted`.
     pub fn request(&self, op: Op) -> io::Result<Value> {
         let (tx, rx) = channel();
-        self.shared.send_request(op, Some(tx))?;
-        let reply = rx.recv().map_err(|_| other("the server went"))?;
+        self.shared
+            .send_request(op, Some(tx))
+            .map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, e))?;
+        let reply = rx
+            .recv()
+            .map_err(|_| io::Error::new(io::ErrorKind::ConnectionAborted, "the server went"))?;
         match (reply.ok, reply.error) {
-            (_, Some(error)) => Err(other(error.message)),
+            (_, Some(error)) => Err(io::Error::new(kind_of(&error.code), error.message)),
             (ok, None) => Ok(ok.unwrap_or(Value::Null)),
         }
     }
@@ -279,10 +295,11 @@ impl Client {
         self.shared.send_request(op, None)
     }
 
-    /// Sends `op`, which opens a channel, and returns the channel with the reply.
-    pub fn open(&self, op: Op) -> io::Result<(Channel, Opened)> {
+    /// Sends `op`, which opens a channel, and returns the channel with the whole reply (which
+    /// may say more than the channel, e.g. a file's size).
+    pub fn open(&self, op: Op) -> io::Result<(Channel, Value)> {
         let value = self.request(op)?;
-        let opened: Opened = serde_json::from_value(value).map_err(io::Error::other)?;
+        let opened: Opened = serde_json::from_value(value.clone()).map_err(io::Error::other)?;
         let rx = lock(&self.shared.opened)
             .remove(&opened.channel)
             .ok_or_else(|| other("the server went"))?;
@@ -302,7 +319,7 @@ impl Client {
                 rx: Arc::new(Mutex::new(rx)),
                 window,
             },
-            opened,
+            value,
         ))
     }
 
@@ -329,6 +346,147 @@ impl Client {
         self.request(Op::Stop).map(drop)
     }
 
+    fn typed<T: for<'de> serde::Deserialize<'de>>(&self, op: Op) -> io::Result<T> {
+        serde_json::from_value(self.request(op)?).map_err(io::Error::other)
+    }
+
+    /// The entries of `dir` under `root` on the server's machine, by the workspace's rules.
+    pub fn fs_list(&self, root: &str, dir: &str, all: bool) -> io::Result<Vec<FileEntry>> {
+        self.typed(Op::FsList {
+            root: root.into(),
+            dir: dir.into(),
+            all,
+        })
+    }
+
+    /// Every file under `root`, relative, after at most `cap` entries visited.
+    pub fn fs_walk(&self, root: &str, cap: usize) -> io::Result<Vec<String>> {
+        self.typed(Op::FsWalk {
+            root: root.into(),
+            cap,
+        })
+    }
+
+    /// What is at `path`, not following a link; `None` when nothing is.
+    pub fn fs_stat(&self, path: &str) -> io::Result<Option<FileStat>> {
+        self.typed(Op::FsStat { path: path.into() })
+    }
+
+    /// Makes the folder `path`; `AlreadyExists` when something is there.
+    pub fn fs_mkdir(&self, path: &str) -> io::Result<()> {
+        self.request(Op::FsMkdir { path: path.into() }).map(drop)
+    }
+
+    /// Moves `from` to `to`, never over something (`AlreadyExists`).
+    pub fn fs_rename(&self, from: &str, to: &str) -> io::Result<()> {
+        self.request(Op::FsRename {
+            from: from.into(),
+            to: to.into(),
+        })
+        .map(drop)
+    }
+
+    /// The agent's search on the server's machine.
+    pub fn fs_search(
+        &self,
+        root: &str,
+        dir: &str,
+        pattern: &str,
+        max: usize,
+    ) -> io::Result<String> {
+        self.typed(Op::FsSearch {
+            root: root.into(),
+            dir: dir.into(),
+            pattern: pattern.into(),
+            max,
+        })
+    }
+
+    /// The regular file `path` and its modification time; refused past `limit` bytes.
+    pub fn fs_read(&self, path: &str, limit: u64) -> io::Result<(Vec<u8>, Option<u32>)> {
+        let (channel, reply) = self.open(Op::FsRead {
+            path: path.into(),
+            limit,
+        })?;
+        let mtime = reply
+            .get("mtime")
+            .and_then(Value::as_u64)
+            .and_then(|m| u32::try_from(m).ok());
+        let mut data = Vec::new();
+        loop {
+            match channel.recv()? {
+                Some(ChannelEvent::Data(bytes)) => {
+                    data.extend_from_slice(&bytes);
+                    if data.len() as u64 > limit {
+                        let _ = channel.close();
+                        return Err(io::Error::new(
+                            io::ErrorKind::FileTooLarge,
+                            format!("{path} grew past the limit of {limit} bytes"),
+                        ));
+                    }
+                }
+                Some(ChannelEvent::Closed(Closed { code: Some(0), .. })) => {
+                    return Ok((data, mtime))
+                }
+                Some(ChannelEvent::Closed(how)) => {
+                    return Err(other(how.error.unwrap_or_else(|| "cut off".into())))
+                }
+                None => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        "the server went",
+                    ))
+                }
+            }
+        }
+    }
+
+    /// Replaces `path` with `data` if it is still `base`: the new version, or `Ok(Err(why))`
+    /// when it is not (nothing changed then).
+    pub fn fs_write(
+        &self,
+        path: &str,
+        base: WriteBase,
+        data: &[u8],
+    ) -> io::Result<Result<FileVersion, String>> {
+        let (channel, _) = self.open(Op::FsWrite {
+            path: path.into(),
+            base,
+        })?;
+        // A failed send is explained by the channel's end, read below.
+        if channel.send(data).is_ok() {
+            let _ = channel.close();
+        }
+        loop {
+            match channel.recv()? {
+                Some(ChannelEvent::Data(_)) => {}
+                Some(ChannelEvent::Closed(how)) => {
+                    if let Some(why) = how
+                        .result
+                        .as_ref()
+                        .and_then(|r| r.get("conflict"))
+                        .and_then(Value::as_str)
+                    {
+                        return Ok(Err(why.to_string()));
+                    }
+                    if how.code == Some(0) {
+                        let version = how.result.ok_or_else(|| other("no version"))?;
+                        return serde_json::from_value(version)
+                            .map(Ok)
+                            .map_err(io::Error::other);
+                    }
+                    return Err(other(how.error.unwrap_or_else(|| "cut off".into())));
+                }
+                None => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        "the server went",
+                    ))
+                }
+            }
+        }
+    }
+
     /// Shows the session `name` (made in `cwd` with `shell`, the default shell when empty, if it
     /// is not there). The first output is its current screen.
     pub fn attach(
@@ -347,6 +505,18 @@ impl Client {
             cols,
         })?;
         Ok(Attached { channel })
+    }
+}
+
+/// The error kind of a reply's error code.
+fn kind_of(code: &str) -> io::ErrorKind {
+    match code {
+        "exists" => io::ErrorKind::AlreadyExists,
+        "missing" => io::ErrorKind::NotFound,
+        "too_large" => io::ErrorKind::FileTooLarge,
+        "denied" => io::ErrorKind::PermissionDenied,
+        "invalid" => io::ErrorKind::InvalidInput,
+        _ => io::ErrorKind::Other,
     }
 }
 

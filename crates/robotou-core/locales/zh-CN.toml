@@ -1617,3 +1617,5 @@
 "Write a message from the selected account" = "用所选账户写邮件"
 "an older robotou server runs here with {n} sessions; `robotou server stop` ends them" = "有一个旧版 robotou 服务器正在运行，含 {n} 个会话；`robotou server stop` 可结束它们"
 "an older server is running: {n} sessions" = "旧版服务器正在运行：{n} 个会话"
+"{path} grew past the limit of {limit} bytes" = "{path} 增长到超过 {limit} 字节的上限"
+"{path} is {size} bytes, over the limit of {limit}" = "{path} 有 {size} 字节，超过 {limit} 的上限"

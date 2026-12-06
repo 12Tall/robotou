@@ -111,6 +111,12 @@ pub trait RemoteFiles: FileSystemBackend {
     /// written to a temporary file in the same directory, which is then renamed over the file in
     /// one step, so the host's file is never left half written. Returns the new version.
     fn store(&self, path: &RelPath, data: &[u8], base: Base) -> Result<Version, StoreError>;
+
+    /// The agent's `search_text` in `dir`, run on the host when this backend can (through
+    /// the host's robotou server); `None` when it cannot, and the caller searches another way.
+    fn search(&self, _dir: &RelPath, _pattern: &str, _max: usize) -> Option<io::Result<String>> {
+        None
+    }
 }
 
 /// The file listing of one root directory on a remote host.

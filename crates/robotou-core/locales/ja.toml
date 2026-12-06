@@ -1617,3 +1617,5 @@
 "Write a message from the selected account" = "選択したアカウントでメッセージを書く"
 "an older robotou server runs here with {n} sessions; `robotou server stop` ends them" = "古い robotou サーバーが {n} 個のセッションで動作中です。`robotou server stop` で終了します"
 "an older server is running: {n} sessions" = "古いサーバーが動作中：{n} 個のセッション"
+"{path} grew past the limit of {limit} bytes" = "{path} が上限の {limit} バイトを超えて大きくなりました"
+"{path} is {size} bytes, over the limit of {limit}" = "{path} は {size} バイトで、上限の {limit} を超えています"

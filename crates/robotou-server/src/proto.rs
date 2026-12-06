@@ -249,6 +249,90 @@ pub enum Op {
     Stop,
     /// This client is done: the server ends the connection.
     Bye,
+    /// The entries of the folder `dir` (relative to `root`, `""` for the root) as the workspace
+    /// lists them: `.git` and ignored entries left out, unless `all` (then only `.git`).
+    /// [`FileEntry`]s.
+    FsList {
+        root: String,
+        dir: String,
+        #[serde(default)]
+        all: bool,
+    },
+    /// Every file under `root` with the same rules, relative and with `/`, after at most `cap`
+    /// entries visited.
+    FsWalk { root: String, cap: usize },
+    /// What `path` is ([`FileStat`]), not following a link; `null` when nothing is there.
+    FsStat { path: String },
+    /// The regular file `path` on a new channel, refused past `limit` bytes. The reply is
+    /// [`Opened`] with the file's `size` and `mtime`; the data follows, then a `Close`.
+    FsRead { path: String, limit: u64 },
+    /// Replaces `path` with what the client sends on a new channel, if the file is still
+    /// `base`: the bytes go to a temporary file beside it, which is renamed over it once the
+    /// client closes the channel. The server's `Close` says how it went: `result` is the new
+    /// [`FileVersion`], or `{ "conflict": "why" }` with nothing changed.
+    FsWrite { path: String, base: WriteBase },
+    /// Makes the folder `path`, whose parent exists; an `exists` error when something is there.
+    FsMkdir { path: String },
+    /// Moves `from` to `to`, never over something: an `exists` error then.
+    FsRename { from: String, to: String },
+    /// Lines matching the regular expression `pattern` in the files of `dir` (under `root`), as
+    /// the agent's `search_text` shows them: a string.
+    FsSearch {
+        root: String,
+        dir: String,
+        pattern: String,
+        max: usize,
+    },
+}
+
+/// An entry of a folder, as [`Op::FsList`] reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileEntry {
+    pub name: String,
+    pub is_dir: bool,
+}
+
+/// What is at a path, as [`Op::FsStat`] reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileStat {
+    pub is_file: bool,
+    pub is_dir: bool,
+    pub is_symlink: bool,
+    pub size: u64,
+    /// Seconds since the epoch.
+    pub mtime: Option<u32>,
+}
+
+/// Which version of a file a copy was made from (robotou-remote's `Version`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileVersion {
+    pub size: u64,
+    /// Seconds since the epoch, when known.
+    pub mtime: Option<u32>,
+    /// [`fnv1a`] of the contents.
+    pub hash: u64,
+}
+
+/// What a write expects to replace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WriteBase {
+    /// Nothing may be there yet.
+    New,
+    /// The file must still be this version.
+    Version(FileVersion),
+    /// Whatever is there is replaced.
+    Any,
+}
+
+/// FNV-1a of `data`: the hash of a [`FileVersion`].
+pub fn fnv1a(data: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in data {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
 }
 
 /// The reply to an operation that opens a channel. A client knows a reply opens one by its
@@ -270,6 +354,9 @@ pub struct Closed {
     /// Why it was cut off, when it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// What came of it, for a channel whose end has a result (a write).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
 }
 
 /// A request: an operation and the id its reply carries.
@@ -401,7 +488,7 @@ mod tests {
         assert_eq!(Frame::credit(7, 4096).parse_credit().unwrap(), (7, 4096));
         let how = Closed {
             code: Some(3),
-            error: None,
+            ..Closed::default()
         };
         assert_eq!(Frame::close(9, &how).parse_close().unwrap(), (9, how));
         assert!(Frame::new(Kind::Data, vec![1, 2]).channel().is_err());
