@@ -443,8 +443,11 @@ fn old_server(place: &Place, sessions: usize) -> JoinHandle<()> {
                 break;
             }
         }
+        // The socket file is Unix's; a pipe goes with its listener.
         #[cfg(unix)]
         let _ = std::fs::remove_file(place.socket_path());
+        #[cfg(not(unix))]
+        drop(place);
         drop(lock);
     })
 }
