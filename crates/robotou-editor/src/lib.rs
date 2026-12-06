@@ -117,6 +117,9 @@ pub struct EditorPane {
     rename: Option<String>,
     /// Completions for a buffer without a file (a draft), where no language server can answer.
     completer: Option<Completer>,
+    /// Open files changed on disk while they had unsaved changes, already said; said again
+    /// once they are saved or reloaded.
+    disk_warned: std::collections::HashSet<PathBuf>,
 }
 
 /// Gives the completion candidates of a draft: called with its text and the cursor's byte
@@ -153,6 +156,7 @@ impl EditorPane {
             strip_width: 0,
             page_height: 1,
             git_marks: HashMap::new(),
+            disk_warned: std::collections::HashSet::new(),
             debug_marks: Arc::default(),
             triggers: HashMap::new(),
             snippet: None,
@@ -324,6 +328,49 @@ impl EditorPane {
         self.buffers[index] = fresh;
         self.request_marks(path);
         Ok(())
+    }
+
+    /// Follows a change of the open file `path` on disk (M8-3b's watch): reloaded when its text
+    /// there differs and nothing here is unsaved, keeping the cursor; with unsaved changes it is
+    /// left alone and said once. Robotou's own saves change nothing (the text is the same).
+    fn follow_disk(&mut self, path: &Path, ctx: &mut Ctx) {
+        let Some(index) = self.buffers.iter().position(|b| {
+            b.path
+                .as_deref()
+                .is_some_and(|p| robotou_core::same_file(p, path))
+        }) else {
+            return;
+        };
+        // Gone or unreadable (being written, say): the next change says more.
+        let Ok(on_disk) = std::fs::read_to_string(path) else {
+            return;
+        };
+        let buffer = &self.buffers[index];
+        if buffer.rope == on_disk.as_str() {
+            self.disk_warned.remove(path);
+            return;
+        }
+        if buffer.dirty() {
+            if self.disk_warned.insert(path.to_path_buf()) {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string());
+                ctx.notify(t!(
+                    "{name} changed on disk; you have unsaved changes here",
+                    name
+                ));
+            }
+            return;
+        }
+        let (line, col) = buffer.cursor;
+        if self.reload(path).is_ok() {
+            let buffer = &mut self.buffers[index];
+            let last = buffer.line_count().saturating_sub(1);
+            let line = line.min(last);
+            buffer.cursor = (line, col.min(buffer.line_len(line)));
+            self.disk_warned.remove(path);
+        }
     }
 
     /// Replaces the text of the file at `path` with `text` for an agent change: the buffer is opened
@@ -1221,6 +1268,10 @@ impl Pane for EditorPane {
         self.active_buffer()?.selected_text()
     }
 
+    fn open_file_paths(&self) -> Vec<PathBuf> {
+        self.buffers.iter().filter_map(|b| b.path.clone()).collect()
+    }
+
     fn open_file_text(&self, path: &Path) -> Option<String> {
         self.buffers
             .iter()
@@ -1331,6 +1382,17 @@ impl Pane for EditorPane {
                         }
                         Err(message) => ctx.notify(message),
                     }
+                }
+            }
+            // A watch saw these change (none: every open file).
+            "editor.follow_disk" => {
+                let paths: Vec<PathBuf> = if args.is_empty() {
+                    self.buffers.iter().filter_map(|b| b.path.clone()).collect()
+                } else {
+                    args.iter().map(PathBuf::from).collect()
+                };
+                for path in paths {
+                    self.follow_disk(&path, ctx);
                 }
             }
             "editor.reload_path" => {

@@ -200,6 +200,58 @@ fn bad_files_are_refused_with_a_message() {
     );
 }
 
+/// An open file changed on disk (the tree's watch said so, M8-3b) is read again when nothing is
+/// unsaved; robotou's own save changes nothing; with unsaved changes it is left alone and said
+/// once.
+#[test]
+fn an_open_file_follows_the_disk_unless_it_has_unsaved_changes() {
+    let fixture = Fixture::new();
+    let mut app = App::new_with_root(&fixture.root());
+    let file = fixture.root().join("README.md");
+    app.open_file(file.clone());
+    let text = |app: &App| {
+        app.panes
+            .values()
+            .find_map(|p| p.open_file_text(&file))
+            .unwrap()
+    };
+    let changed = |app: &mut App| {
+        app.execute("files.changed", vec![file.to_string_lossy().into_owned()])
+            .unwrap();
+    };
+    assert_eq!(text(&app), "# project\n");
+    changed(&mut app);
+    assert_eq!(text(&app), "# project\n", "nothing changed");
+
+    std::fs::write(&file, "# changed outside\n").unwrap();
+    changed(&mut app);
+    assert_eq!(text(&app), "# changed outside\n");
+
+    app.execute("editor.insert_text", vec!["mine ".into()])
+        .unwrap();
+    std::fs::write(&file, "# again outside\n").unwrap();
+    changed(&mut app);
+    assert_eq!(
+        text(&app),
+        "mine # changed outside\n",
+        "unsaved text is kept"
+    );
+    assert!(screen(&mut app).contains("changed on disk; you have unsaved changes"));
+    // "*": anything may have changed; the open file is looked at too, and still kept.
+    app.execute("files.changed", vec!["*".into()]).unwrap();
+    assert_eq!(text(&app), "mine # changed outside\n");
+}
+
+#[test]
+fn only_a_commit_or_checkout_inside_git_refreshes_the_git_panel() {
+    use std::path::Path;
+    assert!(crate::app::moves_git(Path::new("/p/src/main.rs")));
+    assert!(crate::app::moves_git(Path::new("/p/.git/HEAD")));
+    assert!(crate::app::moves_git(Path::new("/p/.git/refs/heads/main")));
+    assert!(!crate::app::moves_git(Path::new("/p/.git/index")));
+    assert!(!crate::app::moves_git(Path::new("/p/.git/objects/ab/cdef")));
+}
+
 #[test]
 fn goto_file_filters_and_opens_the_match() {
     let fixture = Fixture::new();

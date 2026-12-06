@@ -106,7 +106,8 @@ fn server_connections(host: &str) -> Vec<u32> {
 ///    twice) downloads the nightly, puts it in `~/.robotou/bin` and reconnects through it;
 /// 2. a workspace on the host: its files tree follows a file made on the host, with no refresh;
 /// 3. a file opened from go-to-file is edited and saved to the host; a change made on the host
-///    meanwhile stops a save; a save that fails keeps the text, and `remote push` sends it;
+///    meanwhile stops a save; a save that fails keeps the text, and `remote push` sends it; then
+///    a change made on the host shows in the open file by itself;
 /// 4. the git panel shows the host's repository;
 /// 5. a loop in the remote terminal keeps running while the connection is lost (its `ssh`
 ///    killed), and the terminal shows the same session again, not a second one;
@@ -212,6 +213,12 @@ fn the_m8_gate_on_a_real_host() {
     app.wait_for("saved to the host: src/on-host.txt");
     app.wait_gone("1 not on host");
     let after_push = on_host(&host, &format!("cat '{file}'"));
+    // Nothing unsaved: a change made on the host shows in the open file by itself.
+    on_host(
+        &host,
+        &format!("printf 'followed-from-host-5e1\\n' > '{file}'"),
+    );
+    app.wait_for("followed-from-host-5e1");
 
     // 4. The git panel shows the host's repository.
     let head = on_host(

@@ -73,6 +73,12 @@ pub(crate) enum Purpose {
     },
     /// Take the host's file, replacing the copy (`remote revert`).
     Revert,
+    /// The host's watch saw the open copy change (M8-3b): take the host's file when it is not
+    /// `base` any more and the open text is still `text` (nothing typed meanwhile).
+    Follow {
+        base: Version,
+        text: String,
+    },
     /// A SQLite database: opened in the SQL tab once it is here (`sql connect`).
     Database,
     /// An agent tool call that needs the file first; it is run again once the copy is here (or
@@ -658,6 +664,46 @@ impl App {
         );
     }
 
+    /// The host's watch saw the open copy `path` change: when the copy is the host's file and
+    /// nothing is unsaved here, the host's file is fetched and shown. With unsaved changes it is
+    /// left alone: saving finds the host's change and asks.
+    pub(crate) fn remote_follow_host(&mut self, path: &Path) {
+        let Some(copies) = self.copies() else { return };
+        let Some(rel) = copies.rel(path) else { return };
+        if copies.fetching.contains_key(path) || copies.uploading.contains_key(path) {
+            return;
+        }
+        let base = match copies.entries.get(rel.as_str()) {
+            Some(entry) if entry.state == CopyState::OnHost && !entry.new_file => entry.base,
+            _ => return,
+        };
+        if self.has_unsaved_text(path) {
+            return;
+        }
+        let Some(text) = self.panes.values().find_map(|p| p.open_file_text(path)) else {
+            return;
+        };
+        self.start_fetch(path, rel, Purpose::Follow { base, text });
+    }
+
+    /// Reads the copy at `path` again in every editor that has it open.
+    fn reload_in_editors(&mut self, path: &Path) {
+        let arg = path.to_string_lossy().into_owned();
+        let editors: Vec<_> = self
+            .panes
+            .iter()
+            .filter(|(_, p)| p.kind() == PaneKind::Editor)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in editors {
+            let mut ctx = robotou_core::Ctx::new();
+            if let Some(pane) = self.panes.get_mut(&id) {
+                pane.run_command("editor.reload_path", std::slice::from_ref(&arg), &mut ctx);
+            }
+            self.process_requests(ctx.take_requests());
+        }
+    }
+
     /// `remote revert`: takes the host's file, replacing the open copy.
     pub(crate) fn remote_revert(&mut self) {
         let Some((path, rel)) = self.active_remote_copy() else {
@@ -730,6 +776,23 @@ impl App {
             let result = result.map_err(|e| e.message);
             return self.remote_agent_after_fetch(chat_id, call_id, &tool, &input, result, missing);
         }
+        if let Purpose::Follow { base, text } = &purpose {
+            // Gone from the host, or not reachable: nothing to show; the next change says more.
+            let Ok(version) = result else { return };
+            let unchanged = version == *base;
+            let typed = self
+                .panes
+                .values()
+                .find_map(|p| p.open_file_text(path))
+                .as_ref()
+                != Some(text);
+            // Typed meanwhile: the old version stays the base, so saving finds the host's change.
+            if !unchanged && !typed {
+                self.record_copy(path, version);
+                self.reload_in_editors(path);
+            }
+            return;
+        }
         let version = match result {
             Ok(version) => version,
             Err(e) => return self.fetch_failed(path, &purpose, e),
@@ -748,27 +811,10 @@ impl App {
             }
             Purpose::OpenAt { line, col } => self.show_remote_copy_at(path, line, col),
             Purpose::Revert => {
-                let arg = path.to_string_lossy().into_owned();
-                let editors: Vec<_> = self
-                    .panes
-                    .iter()
-                    .filter(|(_, p)| p.kind() == PaneKind::Editor)
-                    .map(|(id, _)| *id)
-                    .collect();
-                for id in editors {
-                    let mut ctx = robotou_core::Ctx::new();
-                    if let Some(pane) = self.panes.get_mut(&id) {
-                        pane.run_command(
-                            "editor.reload_path",
-                            std::slice::from_ref(&arg),
-                            &mut ctx,
-                        );
-                    }
-                    self.process_requests(ctx.take_requests());
-                }
+                self.reload_in_editors(path);
                 self.notify(t!("{rel}: took the host's file", rel = rel.as_str()));
             }
-            Purpose::Agent { .. } => unreachable!("handled above"),
+            Purpose::Agent { .. } | Purpose::Follow { .. } => unreachable!("handled above"),
         }
     }
 

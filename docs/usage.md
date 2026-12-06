@@ -202,7 +202,11 @@ workspace; `robotou --session <name>` with a named session. The recent list is k
 again. The tree follows what changes on disk by itself: a file made, removed or renamed in a
 folder it has read shows within a second or so, here and in a remote workspace (where the host's
 robotou server watches); a build writing thousands of files reads the open folders again at most
-once a second. `[files] watch = false` turns this off for a very large tree (`r` then reads it
+once a second. Open files follow too: one changed on disk (or on the host) is read again in
+the editor when it has no unsaved changes, cursor kept; with unsaved changes it is left alone and
+the status bar says so once (in a remote workspace, saving then finds the host's change and asks).
+The git panel and the tree's change marks refresh with what changed (git's own index excepted,
+which `git status` rewrites). `[files] watch = false` turns this off for a very large tree (`r` then reads it
 again by hand). If the watch stops, the connection to a host dropping say, it is tried again
 after 10 seconds (then less and less often while it keeps failing, up to every 5 minutes) and the
 tree read again once it runs. `h` (`files hidden`, or View → Show hidden files) shows the hidden files too, what

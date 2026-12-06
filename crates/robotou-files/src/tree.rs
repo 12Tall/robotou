@@ -145,6 +145,32 @@ struct Watching {
     error: Option<String>,
     /// Failures in a row since a watch last started.
     failures: u32,
+    /// What the watch saw since [`Tree::take_seen`] was last asked, for the rest of the app.
+    seen: Option<Seen>,
+}
+
+/// What changed under the root, as the watch saw it: for the editor's open files and the git
+/// panel to follow too.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Seen {
+    /// The paths that changed, each once (local paths under the root).
+    pub paths: Vec<PathBuf>,
+    /// Anything may have changed (too much to name, the system lost track, or a watch started
+    /// again after a gap).
+    pub all: bool,
+}
+
+impl Seen {
+    fn add(&mut self, path: PathBuf) {
+        if !self.all && !self.paths.contains(&path) {
+            self.paths.push(path);
+        }
+    }
+
+    fn everything(&mut self) {
+        self.all = true;
+        self.paths.clear();
+    }
 }
 
 impl Watching {
@@ -292,6 +318,11 @@ impl Tree {
         self.watching.watch.is_some()
     }
 
+    /// What the watch saw change since this was last asked; `None` when nothing.
+    pub fn take_seen(&mut self) -> Option<Seen> {
+        self.watching.seen.take()
+    }
+
     /// Why following changes is not working, when it was asked for and is not.
     pub fn watch_error(&self) -> Option<&str> {
         self.watching.error.as_deref()
@@ -323,6 +354,7 @@ impl Tree {
                     w.failures = 0;
                     if std::mem::replace(&mut w.ran, true) {
                         // What changed while no watch ran.
+                        w.seen.get_or_insert_with(Seen::default).everything();
                         self.refresh();
                         return true;
                     }
@@ -356,12 +388,14 @@ impl Tree {
         for batch in batches {
             match batch {
                 Changed::All => {
+                    w.seen.get_or_insert_with(Seen::default).everything();
                     self.refresh();
                     return true;
                 }
                 Changed::Paths(paths) => {
                     for rel in paths {
                         let path = rel.to_local(&self.root.path);
+                        w.seen.get_or_insert_with(Seen::default).add(path.clone());
                         // The folder it is in, and the folder itself when it is one: each only
                         // when the tree has read it.
                         dirs.extend(path.parent().map(Path::to_path_buf));
@@ -728,6 +762,12 @@ mod tests {
         poll_until(&mut tree, "b.rs never showed", |t| {
             names(&t.rows()).contains(&"b.rs".to_string())
         });
+        // What it saw is kept for the rest of the app (the editor, the git panel), once.
+        let seen = tree.take_seen().expect("the watch saw something");
+        assert!(
+            seen.all || seen.paths.contains(&root.join("src").join("b.rs")),
+            "{seen:?}"
+        );
         std::fs::remove_file(root.join("src").join("a.rs")).unwrap();
         poll_until(&mut tree, "a.rs never went", |t| {
             !names(&t.rows()).contains(&"a.rs".to_string())
