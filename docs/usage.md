@@ -765,7 +765,9 @@ api_key_command = ["pass", "show", "robotou/anthropic"]
 # GNOME keyring / KWallet (Secret Service): ["secret-tool", "lookup", "service", "anthropic"]
 ```
 
-Use `agent new [provider]`, `agent provider <name>` and `ask <text>`.
+Use `agent new [provider]`, `agent provider <name>` and `ask <text>`. `agent new` and `ask` show
+the agent panel and focus it, from anywhere; inside the panel Alt+T opens a new chat too. A chat
+keeps the provider and model it was made with, also when a session brings it back.
 Mentions attach `@file path`, `@selection`, `@problems`, `@terminal`, `@page` or `@sql` (the open
 database, the SQL draft and the first 50 rows of your last result).
 Read-only local tools run automatically; edits, shell commands and network tools require approval.

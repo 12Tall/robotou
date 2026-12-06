@@ -156,6 +156,19 @@ fn ask_shows_the_dock_and_sends_to_the_current_chat() {
 }
 
 #[test]
+fn agent_new_from_elsewhere_shows_the_dock_with_the_new_chat_focused() {
+    let fake = Fake::new();
+    let fixture = Fixture::new();
+    let mut app = App::new_with_agent(&fixture.root(), &fake);
+    app.ws.active_tab_mut().docks.agent = false;
+    app.focus = Focus::Center;
+    app.run_command("agent.new_chat", Vec::new());
+    assert!(app.ws.active_tab().docks.agent, "shown");
+    assert_eq!(app.focus, Focus::Dock(DockKind::Agent));
+    assert!(screen(&mut app).contains("chat 2"), "{}", screen(&mut app));
+}
+
+#[test]
 fn provider_and_model_commands_change_the_model_row_from_anywhere() {
     let fake = Fake::new();
     let fixture = Fixture::new();
