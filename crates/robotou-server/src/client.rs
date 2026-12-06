@@ -775,6 +775,11 @@ impl Attached {
         })
     }
 
+    /// Stops showing the session; it keeps running.
+    pub fn detach(&self) {
+        let _ = self.channel.close();
+    }
+
     /// The next output or the session's end. `None` when the server went away or stopped
     /// showing it.
     pub fn next(&self) -> io::Result<Option<Incoming>> {

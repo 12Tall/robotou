@@ -304,6 +304,52 @@ fn a_windows_host_keeps_terminals_and_serves_files() {
                 "{out:?}"
             );
         }
+
+        // A terminal on the host shown through the same connection (M8-5), kept when hidden.
+        {
+            use robotou_term::session::{use_host, TermSession, HOST_PROGRAM};
+            let link = files.host_link().expect("the server's connection");
+            let dial = std::sync::Arc::clone(&link);
+            use_host(Some(std::sync::Arc::new(move || {
+                dial.client().map(|(client, _)| client)
+            })));
+            let args = [
+                "m8-5-term".to_string(),
+                robotou_remote::windows::native_path(&project),
+            ];
+            let here = std::env::temp_dir();
+            let mut term =
+                TermSession::spawn_argv("t", &here, (24, 80), HOST_PROGRAM, &args).unwrap();
+            term.write(b"echo robotou-m8-5-ok\r");
+            let since = std::time::Instant::now();
+            while term
+                .screen_with(|s| s.contents())
+                .matches("robotou-m8-5-ok")
+                .count()
+                < 2
+            {
+                assert!(
+                    since.elapsed() < std::time::Duration::from_secs(30),
+                    "{}",
+                    term.screen_with(|s| s.contents())
+                );
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            drop(term);
+            let (client, _) = link.client().unwrap();
+            let since = std::time::Instant::now();
+            while !client
+                .list()
+                .unwrap()
+                .iter()
+                .any(|s| s.name == "m8-5-term" && s.clients == 0)
+            {
+                assert!(since.elapsed() < std::time::Duration::from_secs(10));
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            client.kill("m8-5-term").unwrap();
+            use_host(None);
+        }
     }
 
     // Ended as `quit` ends a remote workspace's terminals.

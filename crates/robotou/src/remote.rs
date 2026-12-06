@@ -444,6 +444,53 @@ fn terminal_command(
     (command, args)
 }
 
+/// A remote terminal shown through the host's robotou server, on the connection the files use
+/// (M8-5): `[name, robotou:host, <session>, <folder>]`. `None` when the workspace's files do
+/// not go through the server, or when tmux on the host keeps that session already (it stays
+/// with tmux, shown over `ssh` as before).
+fn host_terminal(
+    ws: &RemoteWorkspace,
+    caps: &robotou_remote::Capabilities,
+    extra: Option<&str>,
+) -> Option<Vec<String>> {
+    let link = ws.files().host_link()?;
+    let session = host_tmux_name(&ws.key, &ws.root, extra);
+    if caps.tmux.is_some() && !caps.is_windows() {
+        let argv = ["tmux", "has-session", "-t", &format!("={session}")].map(String::from);
+        let kept_by_tmux = link
+            .with(|c| {
+                c.run(
+                    &argv,
+                    "",
+                    &Default::default(),
+                    b"",
+                    std::time::Duration::from_secs(10),
+                )
+            })
+            .map(|ran| ran.code == Some(0));
+        match kept_by_tmux {
+            Ok(false) => {}
+            // In tmux, or the host could not say: shown as before.
+            _ => return None,
+        }
+    }
+    let dir = if caps.is_windows() {
+        robotou_remote::windows::native_path(&ws.root)
+    } else {
+        ws.root.clone()
+    };
+    let name = match extra {
+        None => format!("{} (remote)", ws.key),
+        Some(extra) => format!("{} (remote) {extra}", ws.key),
+    };
+    Some(vec![
+        name,
+        robotou_term::session::HOST_PROGRAM.to_string(),
+        session,
+        dir,
+    ])
+}
+
 /// Starts a workspace's language servers on the host: `ssh <host> -- cd <root> && exec
 /// "$SHELL" -lc '<server>'` (the login shell, so the user's PATH finds the server), with every
 /// message's paths mapped between the cache and the host.
@@ -812,6 +859,12 @@ impl App {
             target: key.to_string(),
             root: root.to_string(),
         });
+        // Terminals on the host are shown through its server when the files go through it.
+        robotou_term::session::use_host(files.host_link().map(|link| {
+            let dialer: robotou_term::session::HostDialer =
+                Arc::new(move || link.client().map(|(client, _)| client));
+            dialer
+        }));
         // New terminals are on the host from now on.
         self.run_on_terminal("term.remote_mode", &["on".into()]);
         self.tell_sql_panes(true);
@@ -944,7 +997,10 @@ impl App {
             Some(ConnectionState::Connected(caps)) => caps.clone(),
             _ => return Err(t!("not connected to the host; ssh status says why")),
         };
-        let (command, args) = terminal_command(ws, &caps, &self.remote.ssh, extra);
+        let (command, args) = match host_terminal(ws, &caps, extra) {
+            Some(through_server) => ("term.open_relaunch", through_server),
+            None => terminal_command(ws, &caps, &self.remote.ssh, extra),
+        };
         let name = args[0].clone();
         self.run_on_terminal(command, &args);
         if let Some(ws) = self.remote.workspace.as_mut() {
@@ -988,6 +1044,7 @@ impl App {
             self.run_on_terminal("term.close_named", std::slice::from_ref(name));
         }
         self.run_on_terminal("term.remote_mode", &["off".into()]);
+        robotou_term::session::use_host(None);
     }
 
     /// `remote forward <rule>`: forwards a local port (on 127.0.0.1 only) to the connected host,

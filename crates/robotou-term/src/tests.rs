@@ -1,7 +1,6 @@
-//! Terminal pane tests. Only the `#[cfg(unix)]` smoke test starts a real shell; everything else
-//! uses detached sessions.
+//! Terminal pane tests. The `#[cfg(unix)]` smoke test starts a real shell, and the host session
+//! test one in an in-process server; everything else uses detached sessions.
 
-#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 use ratatui::buffer::Buffer;
@@ -13,7 +12,6 @@ use robotou_core::{Ctx, Handled, Pane, PaneEvent, PaneKind};
 use serde_json::json;
 
 use crate::keys::{encode_key, map_color, paste_bytes};
-#[cfg(unix)]
 use crate::session::TermSession;
 use crate::TerminalPane;
 
@@ -1006,4 +1004,97 @@ fn ctrl_click_on_a_file_place_opens_it_and_a_triple_click_selects_the_row() {
     pane.run_command("term.clear", &[], &mut ctx);
     assert!(!screen_text(&mut pane, 60, 4, false).contains("error at"));
     assert_eq!(&pane.pending_writes()[before.len()..], b"\x0c");
+}
+
+/// The visible rows of `session`, joined.
+fn session_text(session: &TermSession) -> String {
+    session.screen_with(|screen| screen.contents())
+}
+
+fn wait_session(session: &TermSession, what: &str, ok: impl Fn(&str) -> bool) {
+    let since = Instant::now();
+    loop {
+        let text = session_text(session);
+        if ok(&text) {
+            return;
+        }
+        assert!(
+            since.elapsed() < Duration::from_secs(20),
+            "{what}: {text:?}"
+        );
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+
+#[test]
+fn a_host_session_is_shown_through_the_server_and_kept_when_hidden() {
+    use crate::session::{use_host, HOST_PROGRAM};
+    let run = tempfile::tempdir().unwrap();
+    let place = robotou_server::Place::at(run.path().join("run"));
+    let (ready, started) = std::sync::mpsc::channel();
+    let at = place.clone();
+    std::thread::spawn(move || {
+        robotou_server::daemon::serve(&at, Duration::from_secs(600), move || {
+            let _ = ready.send(());
+        })
+    });
+    started.recv_timeout(Duration::from_secs(10)).unwrap();
+    let dial = place.clone();
+    use_host(Some(std::sync::Arc::new(move || {
+        robotou_server::Client::connect(&dial)
+    })));
+    let dir = tempfile::tempdir().unwrap();
+    let args = [
+        "host-1".to_string(),
+        dir.path().to_string_lossy().into_owned(),
+    ];
+    let mut session =
+        TermSession::spawn_argv("dev (remote)", dir.path(), (24, 80), HOST_PROGRAM, &args).unwrap();
+    session.write(b"echo robotou-$((6*7))\r");
+    let want = if cfg!(windows) {
+        "robotou-$((6*7))"
+    } else {
+        "robotou-42"
+    };
+    if cfg!(windows) {
+        session.write(b"\r");
+    }
+    wait_session(&session, "the command's output", |t| t.contains(want));
+
+    // Hidden (the sub-tab closed, or the connection dropped): the host keeps it.
+    drop(session);
+    let client = robotou_server::Client::connect(&place).unwrap();
+    let since = Instant::now();
+    while !client
+        .list()
+        .unwrap()
+        .iter()
+        .any(|s| s.name == "host-1" && s.clients == 0)
+    {
+        assert!(
+            since.elapsed() < Duration::from_secs(10),
+            "still kept, unshown"
+        );
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    let mut again =
+        TermSession::spawn_argv("dev (remote)", dir.path(), (24, 80), HOST_PROGRAM, &args).unwrap();
+    wait_session(&again, "the screen comes back", |t| t.contains(want));
+
+    // The server goes: the session ends as a lost connection does, for the relaunch.
+    client.stop().unwrap();
+    let since = Instant::now();
+    while again.exit_status().is_none() {
+        assert!(
+            since.elapsed() < Duration::from_secs(10),
+            "noticed the loss"
+        );
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert_eq!(again.exit_status().unwrap().exit_code(), 255);
+    use_host(None);
+    assert!(
+        TermSession::spawn_argv("x", dir.path(), (24, 80), HOST_PROGRAM, &args).is_err(),
+        "no host without a connection"
+    );
 }

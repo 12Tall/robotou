@@ -3044,6 +3044,7 @@ dependencies = [
  "robotou-server",
  "serde",
  "serde_json",
+ "tempfile",
  "tracing",
  "vt100",
 ]

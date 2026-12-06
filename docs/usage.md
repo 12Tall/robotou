@@ -553,7 +553,9 @@ While a remote workspace is open:
   has robotou with its terminal server (`~/.robotou/bin/robotou`, or `robotou` on its PATH), or
   tmux, it is the workspace's own kept session, `robotou-<profile>-<folder>-<hash of the root>`
   (two folders on one host never share one), in robotou's server there (a session tmux keeps
-  already stays in tmux); `ssh status` shows `robotou server` when the host has it. What runs in
+  already stays in tmux); `ssh status` shows `robotou server` when the host has it. When the
+  workspace's files go through that server, the terminal is shown on the same connection (no
+  extra `ssh`). What runs in
   it keeps running if the connection drops, the sub-tab shows `(reconnecting in Ns)` and reattaches by itself (up to 3 tries, 1 s doubling;
   then it shows `(ended)` and the session keeps running on the host),
   and `remote terminal` later, even after `detach`, reattaches to it; `quit` ends it. Typing `exit`

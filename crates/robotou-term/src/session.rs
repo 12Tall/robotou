@@ -1,6 +1,8 @@
 //! One shell session: a PTY with a child process, and a vt100 screen that a reader thread
 //! fills. A detached session has no PTY. It echoes what is written to it, which lets tests
-//! see the input without starting a shell.
+//! see the input without starting a shell. A session on a host (M8-5) has no PTY here either:
+//! it is shown through the host's robotou server, on the connection the workspace uses (see
+//! [`use_host`]).
 
 use std::io::{ErrorKind, Read, Write};
 use std::num::NonZeroU16;
@@ -11,6 +13,23 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use anyhow::{Context, Result};
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use robotou_core::t;
+
+/// The program name that stands for a session on the host: `[robotou:host, <session>, <cwd>]`.
+pub const HOST_PROGRAM: &str = "robotou:host";
+
+/// Makes the connection to the host's robotou server, for sessions shown there.
+pub type HostDialer = Arc<dyn Fn() -> std::io::Result<robotou_server::Client> + Send + Sync>;
+
+static HOST: Mutex<Option<HostDialer>> = Mutex::new(None);
+
+/// The connection to use for sessions on the host while a remote workspace whose host has
+/// robotou's server is open; `None` when it closes.
+pub fn use_host(dialer: Option<HostDialer>) {
+    *HOST.lock().unwrap_or_else(PoisonError::into_inner) = dialer;
+}
+
+/// Exit code standing for "the connection was lost", as `ssh` reports it.
+const LOST: u32 = 255;
 
 /// Scrollback lines kept by each session.
 pub const SCROLLBACK: usize = 2000;
@@ -66,6 +85,13 @@ struct Pty {
     child: Box<dyn Child + Send + Sync>,
 }
 
+/// The live part of a session on the host: what shows it, and how it ended (its exit code, or
+/// [`LOST`] when the connection went).
+struct OnHost {
+    attached: robotou_server::Attached,
+    ended: Arc<Mutex<Option<u32>>>,
+}
+
 /// A shell (or a detached stand-in) with its screen and state.
 pub struct TermSession {
     /// Name shown on the sub-tab.
@@ -73,6 +99,7 @@ pub struct TermSession {
     /// Directory the session was started in.
     pub cwd: PathBuf,
     pty: Option<Pty>,
+    host: Option<OnHost>,
     parser: Arc<Mutex<vt100::Parser>>,
     dirty: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
@@ -103,6 +130,9 @@ impl TermSession {
         program: &str,
         args: &[String],
     ) -> Result<TermSession> {
+        if program == HOST_PROGRAM {
+            return TermSession::on_host(name, cwd, size, args);
+        }
         let size = clamp_size(size);
         let pair = native_pty_system()
             .openpty(pty_size(size))
@@ -150,6 +180,71 @@ impl TermSession {
                 writer,
                 child,
             }),
+            host: None,
+            parser,
+            dirty,
+            exited,
+            size,
+            unread: false,
+            unsent: Vec::new(),
+            status: None,
+            relaunch: None,
+            kept: None,
+        })
+    }
+
+    /// The session `args[0]` on the host, made in `args[1]` when it is not there, shown through
+    /// the host's server (see [`use_host`]).
+    fn on_host(name: &str, cwd: &Path, size: Size, args: &[String]) -> Result<TermSession> {
+        let [session, dir, ..] = args else {
+            anyhow::bail!("{HOST_PROGRAM} needs a session name and a folder");
+        };
+        let dialer = HOST
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!(t!("no connection to the host's robotou server")))?;
+        let size = clamp_size(size);
+        let attached = dialer()
+            .and_then(|client| client.attach(session, dir, "", size.0, size.1))
+            .with_context(|| t!("cannot show the terminal on the host"))?;
+        let parser = Arc::new(Mutex::new(new_parser(size)));
+        let dirty = Arc::new(AtomicBool::new(true));
+        let exited = Arc::new(AtomicBool::new(false));
+        let ended = Arc::new(Mutex::new(None));
+        {
+            let (attached, parser, dirty, exited, ended) = (
+                attached.clone(),
+                Arc::clone(&parser),
+                Arc::clone(&dirty),
+                Arc::clone(&exited),
+                Arc::clone(&ended),
+            );
+            std::thread::spawn(move || {
+                let code = loop {
+                    match attached.next() {
+                        Ok(Some(robotou_server::Incoming::Output(bytes))) => {
+                            let (_, answers) =
+                                robotou_server::take_queries(&mut lock(&parser), &bytes);
+                            if !answers.is_empty() {
+                                let _ = attached.input(&answers);
+                            }
+                            dirty.store(true, Ordering::Relaxed);
+                        }
+                        Ok(Some(robotou_server::Incoming::Exited(code))) => break code,
+                        Ok(None) | Err(_) => break LOST,
+                    }
+                };
+                *ended.lock().unwrap_or_else(PoisonError::into_inner) = Some(code);
+                exited.store(true, Ordering::Relaxed);
+                dirty.store(true, Ordering::Relaxed);
+            });
+        }
+        Ok(TermSession {
+            name: name.to_string(),
+            cwd: cwd.to_path_buf(),
+            pty: None,
+            host: Some(OnHost { attached, ended }),
             parser,
             dirty,
             exited,
@@ -169,6 +264,7 @@ impl TermSession {
             name: name.to_string(),
             cwd: cwd.to_path_buf(),
             pty: None,
+            host: None,
             parser: Arc::new(Mutex::new(new_parser(size))),
             dirty: Arc::new(AtomicBool::new(false)),
             exited: Arc::new(AtomicBool::new(false)),
@@ -254,10 +350,21 @@ impl TermSession {
                 tracing::debug!("terminal resize failed: {err}");
             }
         }
+        if let Some(host) = &self.host {
+            let _ = host.attached.resize(size.0, size.1);
+        }
     }
 
     /// Sends bytes to the shell. Writes to an exited session are dropped.
     pub fn write(&mut self, bytes: &[u8]) {
+        if let Some(host) = &self.host {
+            if !self.exited.load(Ordering::Relaxed) {
+                if let Err(err) = host.attached.input(bytes) {
+                    tracing::debug!("terminal write failed: {err}");
+                }
+            }
+            return;
+        }
         match &mut self.pty {
             Some(pty) => {
                 if self.exited.load(Ordering::Relaxed) {
@@ -305,6 +412,10 @@ impl TermSession {
             if let Some(pty) = &mut self.pty {
                 self.status = pty.child.try_wait().ok().flatten();
             }
+            if let Some(host) = &self.host {
+                let code = *host.ended.lock().unwrap_or_else(PoisonError::into_inner);
+                self.status = code.map(portable_pty::ExitStatus::with_exit_code);
+            }
         }
         self.status.clone()
     }
@@ -323,8 +434,12 @@ impl TermSession {
         self.dirty.store(true, Ordering::Relaxed);
     }
 
-    /// Stops the child process. Calling it again does nothing harmful.
+    /// Stops the child process (for a session on the host: stops showing it, and the host keeps
+    /// it). Calling it again does nothing harmful.
     pub fn kill(&mut self) {
+        if let Some(host) = self.host.take() {
+            host.attached.detach();
+        }
         if let Some(pty) = &mut self.pty {
             if let Err(err) = pty.child.kill() {
                 tracing::debug!("terminal kill failed: {err}");
