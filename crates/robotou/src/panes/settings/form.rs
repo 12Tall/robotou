@@ -701,7 +701,13 @@ fn fixed() -> Vec<(&'static str, Vec<Fixed>)> {
                 ("agent", "show_pages", Control::Toggle, "true"),
             ],
         ),
-        ("Files", vec![("files", "icons", Control::Toggle, "true")]),
+        (
+            "Files",
+            vec![
+                ("files", "icons", Control::Toggle, "true"),
+                ("files", "watch", Control::Toggle, "true"),
+            ],
+        ),
         (
             "Terminal",
             vec![("terminal", "keep_running", Control::Toggle, "true")],
@@ -736,6 +742,7 @@ pub fn help_of(section: &str, key: &str) -> &'static str {
         ("update", "check") => "Look for a newer build once a day",
         ("update", "auto") => "Install a newer build by itself",
         ("files", "icons") => "Icons before names in the files tree",
+        ("files", "watch") => "The files tree follows changes on disk and on the host",
         ("terminal", "keep_running") => "Keep shells running after robotou quits",
         ("vault", "remember") => "Remember the 2FA and mail passphrase",
         _ => "",

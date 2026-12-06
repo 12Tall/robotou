@@ -228,6 +228,15 @@ impl FileSystemBackend for ServerFiles {
         self.fetch(path, limit).map(|fetched| fetched.data)
     }
 
+    fn watch(&self) -> io::Result<Option<robotou_core::watch::Watch<RelPath>>> {
+        match self.link.with(|c| c.fs_watch(&self.root)) {
+            Ok(watch) => Ok(Some(watch.map(|path| RelPath::parse(&path).ok()))),
+            // A server from before M8-3b: the tree is refreshed by hand.
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     fn write_file(&self, path: &RelPath, data: &[u8], overwrite: bool) -> io::Result<()> {
         let base = if overwrite { Base::Any } else { Base::New };
         match self.store(path, data, base) {
@@ -334,6 +343,41 @@ mod tests {
             {
                 std::thread::sleep(Duration::from_millis(20));
             }
+        }
+    }
+
+    #[test]
+    fn a_watch_through_the_server_names_paths_in_the_workspace_and_ends_with_it() {
+        use robotou_core::watch::Changed;
+        let run = tempfile::tempdir().unwrap();
+        let place = Place::at(run.path().join("run"));
+        let server = Server::start(&place);
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+        let link = {
+            let place = place.clone();
+            HostLink::new(move || Client::connect(&place).map(Link::client))
+        };
+        let files = ServerFiles::new(link, &root.to_string_lossy());
+        let watch = files.watch().unwrap().expect("the server watches");
+        std::fs::write(root.join("src").join("new.rs"), "").unwrap();
+        let wanted = RelPath::parse("src/new.rs").unwrap();
+        let start = std::time::Instant::now();
+        loop {
+            assert!(start.elapsed() < Duration::from_secs(10), "no batch");
+            match watch.next(Duration::from_millis(100)) {
+                Ok(Some(Changed::Paths(paths))) if paths.contains(&wanted) => break,
+                Ok(Some(Changed::All)) => break,
+                Ok(_) => {}
+                Err(_) => panic!("the watch ended"),
+            }
+        }
+        // The server goes: the watch ends, so the tree knows to start another.
+        drop(server);
+        let start = std::time::Instant::now();
+        while watch.next(Duration::from_millis(100)).is_ok() {
+            assert!(start.elapsed() < Duration::from_secs(10), "still watching");
         }
     }
 

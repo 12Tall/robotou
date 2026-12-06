@@ -13,11 +13,13 @@ use interprocess::local_socket::{prelude::*, ListenerOptions, Stream};
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 
 use crate::place::Place;
+use crate::proto::WatchBatch;
 use crate::proto::{
     read_frame, write_frame, Closed, Frame, Hello, Kind, Op, Opened, Reply, Request, SessionInfo,
     Welcome, CHUNK, VERSION,
 };
 use crate::window::{Taken, Window};
+use robotou_core::workspace_fs::{FileSystemBackend as _, LocalBackend, RelPath};
 
 /// Rows of scrollback each session keeps.
 const SCROLLBACK: usize = 10_000;
@@ -893,6 +895,25 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
             });
             Ok(())
         }
+        Op::FsWatch { root } => {
+            let watch = match LocalBackend::new(std::path::Path::new(&root)).watch() {
+                Ok(Some(watch)) => watch,
+                Ok(None) => unreachable!("a local backend watches"),
+                Err(e) => return conn.reply(&io_error(rid, &e)),
+            };
+            let window = Arc::new(Window::default());
+            let channel = conn.open_channel(Chan::Download(Arc::clone(&window)));
+            conn.reply(&Reply::ok(
+                rid,
+                Opened {
+                    channel,
+                    created: false,
+                },
+            ))?;
+            let conn = Arc::clone(conn);
+            std::thread::spawn(move || send_changes(&conn, channel, &window, &watch));
+            Ok(())
+        }
         Op::FsRead { path, limit } => {
             let conn = Arc::clone(conn);
             std::thread::spawn(move || download(&conn, rid, &path, limit));
@@ -1277,6 +1298,65 @@ fn in_background<T: serde::Serialize>(
         };
         let _ = conn.reply(&reply);
     });
+}
+
+/// `FsWatch`: each batch of changes as one `Data` on `channel`, until the client closes it, the
+/// connection ends, or the folder goes away. A close from the client is answered with one, so
+/// its reader stops waiting.
+fn send_changes(
+    conn: &Conn,
+    channel: u32,
+    window: &Window,
+    watch: &robotou_core::watch::Watch<RelPath>,
+) {
+    use robotou_core::watch::Changed;
+    let why = loop {
+        let batch = match watch.next(Duration::from_millis(500)) {
+            Ok(Some(Changed::Paths(paths))) => WatchBatch {
+                changed: paths.iter().map(|p| p.as_str().to_string()).collect(),
+                all: false,
+            },
+            Ok(Some(Changed::All)) => WatchBatch {
+                all: true,
+                ..WatchBatch::default()
+            },
+            Ok(None) if window.is_closed() => break "",
+            Ok(None) => continue,
+            Err(robotou_core::watch::Ended) => break "the folder is no longer watched",
+        };
+        let mut body = serde_json::to_vec(&batch).unwrap_or_default();
+        if body.len() > CHUNK {
+            body = serde_json::to_vec(&WatchBatch {
+                all: true,
+                ..WatchBatch::default()
+            })
+            .unwrap_or_default();
+        }
+        match window.take(body.len(), Some(STUCK_CLIENT)) {
+            Taken::Yes => {
+                if conn.send(&Frame::data(channel, &body)).is_err() {
+                    return;
+                }
+            }
+            Taken::Closed => break "",
+            Taken::TimedOut => break "too far behind",
+        }
+    };
+    // Closed by the client (already dropped here), or ended on this side.
+    if conn.drop_channel(channel).is_some() || why.is_empty() {
+        let how = if why.is_empty() {
+            Closed {
+                code: Some(0),
+                ..Closed::default()
+            }
+        } else {
+            Closed {
+                error: Some(why.into()),
+                ..Closed::default()
+            }
+        };
+        let _ = conn.send(&Frame::close(channel, &how));
+    }
 }
 
 /// `FsRead`: the file on a new channel, as the client's credit allows, then the channel's end.

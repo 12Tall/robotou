@@ -199,7 +199,13 @@ workspace; `robotou --session <name>` with a named session. The recent list is k
 ### Files panel
 
 ↑↓ choose, ←/→ fold and unfold, Enter opens a file (or folds a folder), `r` or F5 reads the tree
-again. `h` (`files hidden`, or View → Show hidden files) shows the hidden files too, what
+again. The tree follows what changes on disk by itself: a file made, removed or renamed in a
+folder it has read shows within a second or so, here and in a remote workspace (where the host's
+robotou server watches); a build writing thousands of files reads the open folders again at most
+once a second. `[files] watch = false` turns this off for a very large tree (`r` then reads it
+again by hand). If the watch stops, the connection to a host dropping say, it is tried again
+after 10 seconds (then less and less often while it keeps failing, up to every 5 minutes) and the
+tree read again once it runs. `h` (`files hidden`, or View → Show hidden files) shows the hidden files too, what
 `.gitignore` leaves out (`target/`, `node_modules/`, …), and hides them again; dotfiles always
 show, `.git` never does. It works on a host too; a local workspace keeps the choice with its session, a new connection
 to a host starts with them hidden. Two keys copy files between this machine and the workspace, which matters most in a remote
@@ -439,6 +445,7 @@ auto = false          # and install it, for the next start
 
 [files]
 icons = true          # icons before names in the files tree; false if your font shows boxes
+watch = true          # the tree follows changes on disk and on the host; false for huge trees
 
 [lsp.rust]
 command = ["rust-analyzer"]

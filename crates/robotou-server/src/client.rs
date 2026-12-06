@@ -577,6 +577,32 @@ impl Client {
         .map(drop)
     }
 
+    /// Follows changes under `root` (M8-3b): batches of paths relative to it, with `/`. Dropping
+    /// the watch closes its channel, which stops it on the server; it ends with the connection.
+    pub fn fs_watch(&self, root: &str) -> io::Result<robotou_core::watch::Watch<String>> {
+        use robotou_core::watch::{Changed, Watch};
+        let (channel, _) = self.open(Op::FsWatch { root: root.into() })?;
+        let (tx, changes) = std::sync::mpsc::channel();
+        let reader = channel.clone();
+        std::thread::spawn(move || {
+            while let Ok(Some(ChannelEvent::Data(bytes))) = reader.recv() {
+                let Ok(batch) = serde_json::from_slice::<crate::proto::WatchBatch>(&bytes) else {
+                    continue;
+                };
+                let batch = if batch.all {
+                    Changed::All
+                } else {
+                    Changed::Paths(batch.changed)
+                };
+                if tx.send(batch).is_err() {
+                    let _ = reader.close();
+                    return;
+                }
+            }
+        });
+        Ok(Watch::new(changes, CloseOnDrop(channel)))
+    }
+
     /// The agent's search on the server's machine.
     pub fn fs_search(
         &self,
@@ -707,6 +733,8 @@ fn kind_of(code: &str) -> io::ErrorKind {
         "too_large" => io::ErrorKind::FileTooLarge,
         "denied" => io::ErrorKind::PermissionDenied,
         "invalid" => io::ErrorKind::InvalidInput,
+        // A request the server does not know (it is older).
+        "unsupported" => io::ErrorKind::Unsupported,
         _ => io::ErrorKind::Other,
     }
 }
@@ -966,5 +994,14 @@ pub(crate) fn start_apart(exe: &Path, args: &[String]) -> io::Result<()> {
                 command.spawn().map(drop)
             }
         }
+    }
+}
+
+/// Closes its channel when dropped.
+struct CloseOnDrop(Channel);
+
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.close();
     }
 }

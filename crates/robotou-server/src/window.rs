@@ -82,6 +82,11 @@ impl Window {
         self.changed.notify_all();
     }
 
+    /// Whether the channel ended.
+    pub fn is_closed(&self) -> bool {
+        self.state().closed
+    }
+
     /// The channel ended: whoever waits stops waiting.
     pub fn close(&self) {
         self.state().closed = true;

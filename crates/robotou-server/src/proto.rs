@@ -30,6 +30,16 @@ pub const CHUNK: usize = 64 * 1024;
 /// The bytes a sender may have on a channel that the reader has not handed back yet.
 pub const WINDOW: u64 = 256 * 1024;
 
+/// One batch of changes on an `FsWatch` channel: the paths relative to the root with `/`, or
+/// `all` when there were too many to name or the system lost track.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchBatch {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub all: bool,
+}
+
 /// What a frame is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -273,6 +283,10 @@ pub enum Op {
     /// Every file under `root` with the same rules, relative and with `/`, after at most `cap`
     /// entries visited.
     FsWalk { root: String, cap: usize },
+    /// Follows changes under `root` (M8-3b) on a new channel (the reply is [`Opened`]): each
+    /// `Data` is one batch, the JSON of [`WatchBatch`]. The client closing the channel stops it;
+    /// it ends with the connection, or with an error when the folder goes away.
+    FsWatch { root: String },
     /// What `path` is ([`FileStat`]), not following a link; `null` when nothing is there.
     FsStat { path: String },
     /// The regular file `path` on a new channel, refused past `limit` bytes. The reply is

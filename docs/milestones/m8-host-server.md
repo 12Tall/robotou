@@ -1,6 +1,6 @@
 # M8 — One server per host
 
-Status: design accepted by the user (2026-12-06), with kept jobs and session management. M8-2 built; M8-3 files built (watching follows in M8-3b). Follows [M7.6](m7.6-server.md).
+Status: design accepted by the user (2026-12-06), with kept jobs and session management. M8-2 built; M8-3 files built, watching in M8-3b. Follows [M7.6](m7.6-server.md).
 
 ## Why
 
@@ -450,4 +450,24 @@ terminal, restarting an attached program, a mark on the tab) is M8-5d.
   installs this build's server on one, connects to it the same way and works through it, then
   sees `NoServer` after removing it. tmux is gone from the test image.
 - README: how to run both container tests, and that SFTP remains only for the install upload.
+
+### As built in M8-3b
+
+- **One watcher for both sides.** `robotou_core::watch::watch_dir` gathers the system's notices
+  (`notify`) into batches: out after 150 ms without a change, or 1 s after the first while
+  changes keep coming; more than 1000 paths, or a notice that the system lost track, is "all".
+  Reading a file is not a change. `FileSystemBackend::watch` gives the batches as paths in the
+  workspace; the local backend uses the watcher directly.
+- **`fs_watch { root }` opens a channel**, not the `Event` frame the table above planned: each
+  `Data` is one batch, `{"changed": [relative paths]}` or `{"all": true}`, so it gets flow
+  control, and its end (the client closing it, the connection ending, the folder going) for
+  free. A close from the client is answered with one, so the client's reader stops. An older v2
+  server answers `unsupported`: the tree is then refreshed by hand, as before.
+- **The tree re-reads only the folders it has read** that a batch touches (the path's folder,
+  and the path when it is a folder); "all" reads them all again. A watch that ends or cannot
+  start is tried again after 10 s, doubling while it keeps failing (up to 5 minutes: a tree past
+  the system's limit on watches fails every time), and the tree is read again when it starts,
+  for what was missed.
+- **`[files] watch`** (on unless set false; also in the settings form) decides it for the trees
+  made after start, local and remote, per workspace root.
 

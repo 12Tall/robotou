@@ -1,6 +1,5 @@
 ---
 source: crates/robotou/src/panes/settings/tests.rs
-assertion_line: 268
 expression: screen(&mut p)
 ---
 Settings   changes apply after restarting robotou
@@ -19,11 +18,11 @@ Settings   changes apply after restarting robotou
    Set up an agent provider…
  Files
  icons                  [x] on (default)              Icons before names in the files tree
+ watch                  [x] on (default)              The files tree follows changes on disk and on the host
  Terminal
  keep_running           [x] on (default)              Keep shells running after robotou quits
  Updates
  check                  [x] on (default)              Look for a newer build once a day
  auto                   [ ] off (default)             Install a newer build by itself
  Web
- search_url             https://www.bing.com/search?… Address the web tab searches with
 Changes are saved to config.toml as you make them.  ·  ↑↓ choose · Enter/Space change · ←→ pick · Del default · c config.toml · k keymap.tom
