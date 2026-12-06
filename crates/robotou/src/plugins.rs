@@ -298,6 +298,22 @@ fn tool_result_text(result: &Value) -> (bool, String) {
     (ok, text)
 }
 
+/// What a plugin asks for, as shown to the user: `run:<program>` with what it does not hold back.
+fn permissions_text(permissions: &[robotou_plugin::Permission]) -> String {
+    permissions
+        .iter()
+        .map(|p| match p {
+            robotou_plugin::Permission::Run(Some(program)) => t!(
+                "{permission} ({program} may start other programs)",
+                permission = p.as_text(),
+                program
+            ),
+            _ => p.as_text(),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// `[plugins.<name>]` tables of config.toml, as JSON.
 fn settings_from_toml(text: &str) -> HashMap<String, Value> {
     let Ok(table) = text.parse::<toml::Table>() else {
@@ -536,12 +552,7 @@ impl App {
             let permissions = if manifest.permissions.is_empty() {
                 t!("nothing beyond adding commands and showing text")
             } else {
-                manifest
-                    .permissions
-                    .iter()
-                    .map(|p| p.as_text())
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                permissions_text(&manifest.permissions)
             };
             self.plugins.confirming = Some((name.to_string(), Instant::now()));
             self.notify(t!(
@@ -642,11 +653,7 @@ impl App {
                         if m.permissions.is_empty() {
                             "-".to_string()
                         } else {
-                            m.permissions
-                                .iter()
-                                .map(|p| p.as_text())
-                                .collect::<Vec<_>>()
-                                .join(", ")
+                            permissions_text(&m.permissions)
                         },
                         t!("log"),
                         self.plugins.log_path(&m.name).display()
