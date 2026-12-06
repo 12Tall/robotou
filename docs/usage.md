@@ -1166,7 +1166,8 @@ GET, without saved form data.
 
 ## Plugins
 
-A plugin is a program robotou starts and talks to: it adds commands, and can show text. It is a
+A plugin is a program robotou starts and talks to: it adds commands, can show text and can give
+the agent tools. It is a
 folder under `plugins/` in the config folder (beside `config.toml`) with a `plugin.toml`:
 
 ```toml
@@ -1212,6 +1213,34 @@ line (as MCP servers over stdio); other lines are logged and ignored. robotou se
 - `shutdown` (a notification) when it is to stop; its input is closed after.
 
 A plugin can send `ui/notify {text}` (shown in the status line) and `ui/show {title, text,
-markdown}` (a read-only tab in the editor). Reading and changing files, the editor, running
+markdown}` (a read-only tab in the editor).
+
+**Tools for the agent.** A plugin can give the agent tools, declared in `plugin.toml`:
+
+```toml
+[[tools]]
+name = "ticket_of_branch"             # the agent sees plugin__ticket__ticket_of_branch
+description = "The ticket the current branch names"
+input_schema = { type = "object", properties = { branch = { type = "string" } } }
+```
+
+robotou calls it with `tools/call {name, arguments}` and expects MCP's answer: `{content: [{type:
+"text", text}], isError}`. **MCP servers** give the agent their tools too: each `[mcp.<name>]` of
+`config.toml` is started with robotou (in the workspace's folder) and asked for its tools
+(`tools/list`); the agent sees them as `mcp__<name>__<tool>`:
+
+```toml
+[mcp.github]
+command = ["github-mcp-server", "stdio"]   # on Windows, name a .cmd in full (npx.cmd)
+env = { GITHUB_TOKEN = "..." }             # optional
+# enabled = false                          # to keep it from starting
+```
+
+Only MCP servers over stdio are supported. The agent asks before **every** call of a tool from a
+plugin or an MCP server (the card shows the tool, who gives it and its arguments), as for
+`run_command`; "approve all" in a chat works for them as for robotou's tools. They run on this
+machine, also in a remote workspace. `plugin list` lists the MCP servers, whether they run, their
+tools and their logs (`logs/plugins/mcp-<name>.log`); one that ends is started again on its next
+tool call, with the same back-off as plugins. Reading and changing files, the editor, running
 programs, picking from a list and hearing events (saving, changes) come in later steps; until
 then they are answered with an error.

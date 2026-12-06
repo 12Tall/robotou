@@ -44,8 +44,60 @@ pub fn truncate_result(text: &str) -> String {
     )
 }
 
-/// Every tool, in the order the model is shown them.
+/// Tools from outside robotou (plugins, MCP servers), by where they come from.
+static EXTRA: std::sync::Mutex<std::collections::BTreeMap<String, Vec<ToolDef>>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Sets the tools `source` gives (a plugin or an MCP server); none takes them away. They come
+/// after robotou's own in [`all`], and always need the user's approval.
+pub fn set_extra(source: &str, defs: Vec<ToolDef>) {
+    let mut extra = EXTRA.lock().unwrap_or_else(|e| e.into_inner());
+    if defs.is_empty() {
+        extra.remove(source);
+    } else {
+        extra.insert(source.to_string(), defs);
+    }
+}
+
+/// A tool from outside robotou, named `<prefix>__<source>__<tool>` (`mcp__github__search`).
+/// `None` when the name would not be a valid tool name (letters, digits, `_` and `-`, at most
+/// 64 characters).
+pub fn extra_def(
+    prefix: &str,
+    source: &str,
+    tool: &str,
+    description: &str,
+    schema: Value,
+) -> Option<ToolDef> {
+    let name = format!("{prefix}__{source}__{tool}");
+    let valid = name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    let schema = if schema.is_object() {
+        schema
+    } else {
+        json!({"type": "object", "properties": {}})
+    };
+    valid.then(|| ToolDef {
+        name,
+        description: description.to_string(),
+        schema,
+        risk: Risk::Exec,
+    })
+}
+
+/// Every tool, in the order the model is shown them: robotou's own, then those of plugins and
+/// MCP servers.
 pub fn all() -> Vec<ToolDef> {
+    let mut defs = builtin();
+    let extra = EXTRA.lock().unwrap_or_else(|e| e.into_inner());
+    defs.extend(extra.values().flatten().cloned());
+    defs
+}
+
+/// robotou's own tools.
+fn builtin() -> Vec<ToolDef> {
     vec![
         def(
             "read_file",

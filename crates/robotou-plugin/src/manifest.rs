@@ -57,6 +57,27 @@ pub struct CommandDecl {
     pub args: Option<String>,
 }
 
+/// A tool a plugin gives the agent: `plugin__<plugin>__<name>`, called with `tools/call`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolDecl {
+    pub name: String,
+    pub description: String,
+    /// The JSON Schema of its input (an object); none takes no input.
+    #[serde(default)]
+    pub input_schema: Option<toml::Table>,
+}
+
+impl ToolDecl {
+    /// [`ToolDecl::input_schema`] as JSON.
+    pub fn schema_json(&self) -> serde_json::Value {
+        self.input_schema
+            .as_ref()
+            .and_then(|t| serde_json::to_value(t).ok())
+            .unwrap_or_else(|| serde_json::json!({"type": "object", "properties": {}}))
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Raw {
@@ -72,13 +93,15 @@ struct Raw {
     commands: Vec<CommandDecl>,
     #[serde(default)]
     events: Vec<String>,
+    #[serde(default)]
+    tools: Vec<ToolDecl>,
 }
 
 /// The events a plugin can hear.
 pub const EVENTS: [&str; 3] = ["saved", "changed", "workspace"];
 
 /// A plugin's `plugin.toml`, checked.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Manifest {
     pub name: String,
     pub version: Option<String>,
@@ -90,6 +113,10 @@ pub struct Manifest {
     pub commands: Vec<CommandDecl>,
     /// The events it hears (of [`EVENTS`]); it is started for them.
     pub events: Vec<String>,
+    /// The tools it gives the agent.
+    pub tools: Vec<ToolDecl>,
+    /// Added to its environment (an MCP server's `env`; none for a plugin).
+    pub env: std::collections::BTreeMap<String, String>,
 }
 
 /// A plugin name or a command id: lowercase letters, digits and `-`, starting with a letter.
@@ -130,6 +157,19 @@ impl Manifest {
                 bail!("command {:?} is declared twice", command.id);
             }
         }
+        for (i, tool) in raw.tools.iter().enumerate() {
+            let valid = !tool.name.is_empty()
+                && tool
+                    .name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+            if !valid {
+                bail!("tool {:?}: letters, digits, _ and -", tool.name);
+            }
+            if raw.tools[..i].iter().any(|t| t.name == tool.name) {
+                bail!("tool {:?} is declared twice", tool.name);
+            }
+        }
         if let Some(event) = raw.events.iter().find(|e| !EVENTS.contains(&e.as_str())) {
             bail!("unknown event {event:?} ({})", EVENTS.join(", "));
         }
@@ -141,6 +181,8 @@ impl Manifest {
             permissions,
             commands: raw.commands,
             events: raw.events,
+            tools: raw.tools,
+            env: Default::default(),
         })
     }
 
@@ -209,6 +251,11 @@ title = "Open the branch's ticket"
 id = "find"
 title = "Find a ticket"
 args = "<words>"
+
+[[tools]]
+name = "ticket_of_branch"
+description = "The ticket the current branch names"
+input_schema = { type = "object", properties = { branch = { type = "string" } } }
 "#;
 
     #[test]
@@ -225,6 +272,10 @@ args = "<words>"
         );
         assert_eq!(m.commands[1].args.as_deref(), Some("<words>"));
         assert_eq!(m.command_id("open"), "plugin.ticket.open");
+        assert_eq!(
+            m.tools[0].schema_json(),
+            serde_json::json!({"type": "object", "properties": {"branch": {"type": "string"}}})
+        );
 
         for (bad, why) in [
             (
@@ -238,6 +289,10 @@ args = "<words>"
             (TICKET.replace("run:git", "root"), "unknown permission"),
             (TICKET.replace("\"saved\"", "\"typed\""), "unknown event"),
             (TICKET.replace("id = \"find\"", "id = \"open\""), "twice"),
+            (
+                TICKET.replace("ticket_of_branch", "ticket of branch"),
+                "tool",
+            ),
             (format!("{TICKET}\nextra = 1\n"), "plugin.toml"),
         ] {
             let err = format!("{:#}", Manifest::parse(&bad).unwrap_err());

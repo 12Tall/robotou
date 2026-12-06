@@ -540,6 +540,11 @@ impl App {
         name: String,
         input: Value,
     ) {
+        // Tools of plugins and MCP servers run where they do, on this machine.
+        if name.starts_with("plugin__") || name.starts_with("mcp__") {
+            self.run_external_tool(chat_id, call_id, &name, input);
+            return;
+        }
         // In a remote workspace the project's tools work on the host.
         if self.remote.workspace.is_some()
             && self.run_remote_agent_tool(chat_id, call_id.clone(), &name, &input)
@@ -1065,6 +1070,24 @@ impl App {
                 "fetches {} and reads its text",
                 str_arg(input, "url").unwrap_or("")
             )],
+            // A tool from outside robotou: who runs it, and everything it is given.
+            external if external.starts_with("plugin__") || external.starts_with("mcp__") => {
+                let mut parts = external.splitn(3, "__");
+                let (kind, source, tool) = (
+                    parts.next().unwrap_or(""),
+                    parts.next().unwrap_or(""),
+                    parts.next().unwrap_or(""),
+                );
+                let who = if kind == "mcp" {
+                    format!("MCP server {source}")
+                } else {
+                    format!("plugin {source}")
+                };
+                let mut lines = vec![format!("{tool} of {who}, with:")];
+                let pretty = serde_json::to_string_pretty(input).unwrap_or_default();
+                lines.extend(pretty.lines().map(str::to_string));
+                lines
+            }
             _ => Vec::new(),
         };
         let mut lines = if lines.is_empty() {

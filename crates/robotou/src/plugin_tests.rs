@@ -64,6 +64,31 @@ fn fake_plugin() {
                 }
                 say(json!({"jsonrpc": "2.0", "id": id, "result": {}}));
             }
+            // As an MCP server.
+            Some("notifications/initialized") => {}
+            Some("tools/list") => say(json!({"jsonrpc": "2.0", "id": id, "result": {"tools": [
+                {"name": "add", "description": "Adds two numbers",
+                 "inputSchema": {"type": "object", "properties": {
+                     "a": {"type": "number"}, "b": {"type": "number"}}, "required": ["a", "b"]}},
+                {"name": "fail", "description": "Fails"}
+            ]}})),
+            Some("tools/call") => {
+                let args = &params["arguments"];
+                let result = match params["name"].as_str() {
+                    Some("add") => {
+                        let sum =
+                            args["a"].as_f64().unwrap_or(0.0) + args["b"].as_f64().unwrap_or(0.0);
+                        json!({"content": [{"type": "text", "text": format!("sum {sum}")}]})
+                    }
+                    Some("echo") => json!({"content": [
+                        {"type": "text", "text": format!("echo {}", args)},
+                        {"type": "image", "data": "", "mimeType": "image/png"}]}),
+                    _ => {
+                        json!({"content": [{"type": "text", "text": "it failed"}], "isError": true})
+                    }
+                };
+                say(json!({"jsonrpc": "2.0", "id": id, "result": result}));
+            }
             Some("shutdown") => std::process::exit(0),
             Some(_) => {}
             // An answer of robotou's: told back.
@@ -102,11 +127,11 @@ fn wait_status(app: &mut App, text: &str) {
 
 /// An app with the plugin `greet` in a config folder of its own.
 fn app_with_greet() -> (App, tempfile::TempDir) {
-    let home = tempfile::tempdir().unwrap();
-    let config = home.path().join("config");
-    let data = home.path().join("data");
-    let folder = config.join("plugins").join("greet");
-    std::fs::create_dir_all(&folder).unwrap();
+    app_with("greet", "")
+}
+
+/// The fake plugin's command, as TOML.
+fn fake_command() -> String {
     let exe = std::env::current_exe().unwrap();
     let command = [
         exe.to_string_lossy().as_ref(),
@@ -117,15 +142,27 @@ fn app_with_greet() -> (App, tempfile::TempDir) {
         "--test-threads=1",
     ]
     .map(|a| toml::Value::String(a.to_string()));
-    let command = toml::Value::Array(command.to_vec()).to_string();
+    toml::Value::Array(command.to_vec()).to_string()
+}
+
+/// An app with the fake plugin as `name` (and a tool `echo`), and `more_config` in config.toml.
+fn app_with(name: &str, more_config: &str) -> (App, tempfile::TempDir) {
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join("config");
+    let data = home.path().join("data");
+    let folder = config.join("plugins").join(name);
+    std::fs::create_dir_all(&folder).unwrap();
+    let command = fake_command();
     std::fs::write(
         folder.join("plugin.toml"),
         format!(
-            "name = \"greet\"\nversion = \"1.0\"\ncommand = {command}\npermissions = [\"read-files\"]\n\n\
+            "name = \"{name}\"\nversion = \"1.0\"\ncommand = {command}\npermissions = [\"read-files\"]\n\n\
              [[commands]]\nid = \"hello\"\ntitle = \"Say hello\"\nargs = \"[words]\"\n\n\
              [[commands]]\nid = \"show\"\ntitle = \"Show a page\"\n\n\
              [[commands]]\nid = \"files\"\ntitle = \"Read a file\"\n\n\
-             [[commands]]\nid = \"crash\"\ntitle = \"End\"\n"
+             [[commands]]\nid = \"crash\"\ntitle = \"End\"\n\n\
+             [[tools]]\nname = \"echo\"\ndescription = \"Says what it got\"\n\
+             input_schema = {{ type = \"object\", properties = {{ x = {{ type = \"string\" }} }} }}\n"
         ),
     )
     .unwrap();
@@ -133,7 +170,7 @@ fn app_with_greet() -> (App, tempfile::TempDir) {
     app.load_plugins(Plugins::at(
         &config,
         &data,
-        "[plugins.greet]\nwho = \"Ada\"\n",
+        &format!("[plugins.{name}]\nwho = \"Ada\"\n{more_config}"),
     ));
     (app, home)
 }
@@ -212,11 +249,13 @@ fn a_plugin_is_enabled_on_the_second_ask_and_its_commands_run() {
 
 #[test]
 fn a_plugin_asking_for_other_permissions_must_be_enabled_again() {
-    let (mut app, home) = app_with_greet();
-    app.execute("plugins.enable", vec!["greet".into()]).unwrap();
-    app.execute("plugins.enable", vec!["greet".into()]).unwrap();
-    assert!(app.registry.get("plugin.greet.hello").is_some());
-    let manifest = home.path().join("config/plugins/greet/plugin.toml");
+    let (mut app, home) = app_with("greet2", "");
+    app.execute("plugins.enable", vec!["greet2".into()])
+        .unwrap();
+    app.execute("plugins.enable", vec!["greet2".into()])
+        .unwrap();
+    assert!(app.registry.get("plugin.greet2.hello").is_some());
+    let manifest = home.path().join("config/plugins/greet2/plugin.toml");
     let text = std::fs::read_to_string(&manifest).unwrap();
     std::fs::write(
         &manifest,
@@ -224,7 +263,7 @@ fn a_plugin_asking_for_other_permissions_must_be_enabled_again() {
     )
     .unwrap();
     app.execute("plugins.reload", Vec::new()).unwrap();
-    assert!(app.registry.get("plugin.greet.hello").is_none());
+    assert!(app.registry.get("plugin.greet2.hello").is_none());
     app.execute("plugins.list", Vec::new()).unwrap();
     let listed = crate::tests::screen(&mut app);
     assert!(
@@ -232,8 +271,103 @@ fn a_plugin_asking_for_other_permissions_must_be_enabled_again() {
         "{listed}"
     );
     let err = app
-        .execute("plugin.greet.hello", Vec::new())
+        .execute("plugin.greet2.hello", Vec::new())
         .unwrap_err()
         .to_string();
     assert!(err.contains("not enabled"), "{err}");
+}
+
+/// Records what the agent is answered.
+struct Recorder(std::sync::Arc<std::sync::Mutex<Vec<(bool, String)>>>);
+
+impl robotou_core::Pane for Recorder {
+    fn kind(&self) -> robotou_core::PaneKind {
+        robotou_core::PaneKind::Agent
+    }
+    fn title(&self) -> String {
+        "recorder".into()
+    }
+    fn render(&mut self, _: ratatui::layout::Rect, _: &mut ratatui::buffer::Buffer, _: bool) {}
+    fn handle_event(&mut self, ev: &robotou_core::PaneEvent, _: &mut robotou_core::Ctx) {
+        if let robotou_core::PaneEvent::AgentToolResult { ok, content, .. } = ev {
+            self.0.lock().unwrap().push((*ok, content.clone()));
+        }
+    }
+}
+
+/// Calls the agent's tool `name` and waits for its answer.
+fn tool_call(app: &mut App, name: &str, input: Value) -> (bool, String) {
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let id = app.ws.alloc_pane_id();
+    app.panes.insert(id, Box::new(Recorder(seen.clone())));
+    app.run_agent_tool(1, "c1".into(), name.into(), input);
+    let until = Instant::now() + Duration::from_secs(20);
+    while seen.lock().unwrap().is_empty() {
+        app.tick();
+        assert!(Instant::now() < until, "no answer to {name}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    app.panes.remove(&id);
+    let answer = seen.lock().unwrap()[0].clone();
+    answer
+}
+
+fn tool_names() -> Vec<String> {
+    robotou_agent::tools::all()
+        .into_iter()
+        .map(|d| d.name)
+        .collect()
+}
+
+#[test]
+fn the_agent_gets_the_tools_of_enabled_plugins_and_mcp_servers() {
+    let mcp = format!(
+        "\n[mcp.calc]\ncommand = {}\nenv = {{ CALC_MODE = \"exact\" }}\n",
+        fake_command()
+    );
+    let (mut app, _home) = app_with("tooly", &mcp);
+
+    // The MCP server starts with robotou, and its tools are listed once it answers.
+    let until = Instant::now() + Duration::from_secs(20);
+    while !tool_names().contains(&"mcp__calc__add".to_string()) {
+        app.tick();
+        assert!(Instant::now() < until, "the MCP server's tools never came");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let add = robotou_agent::tools::all()
+        .into_iter()
+        .find(|d| d.name == "mcp__calc__add")
+        .unwrap();
+    assert_eq!(add.risk, robotou_agent::types::Risk::Exec, "always asked");
+    assert_eq!(add.schema["required"], json!(["a", "b"]));
+    let (ok, text) = tool_call(&mut app, "mcp__calc__add", json!({"a": 2, "b": 3.5}));
+    assert!(ok && text == "sum 5.5", "{text}");
+    let (ok, text) = tool_call(&mut app, "mcp__calc__fail", json!({}));
+    assert!(!ok && text == "it failed", "{text}");
+    assert!(
+        app.agent_preview("mcp__calc__add", &json!({"a": 1, "b": 2}))[0]
+            .contains("add of MCP server calc"),
+    );
+
+    // A plugin's tools only once it is enabled; it is started for them.
+    assert!(!tool_names().contains(&"plugin__tooly__echo".to_string()));
+    app.execute("plugins.enable", vec!["tooly".into()]).unwrap();
+    app.execute("plugins.enable", vec!["tooly".into()]).unwrap();
+    assert!(tool_names().contains(&"plugin__tooly__echo".to_string()));
+    let (ok, text) = tool_call(&mut app, "plugin__tooly__echo", json!({"x": "hi"}));
+    assert!(ok, "{text}");
+    assert_eq!(text, "echo {\"x\":\"hi\"}\n[image content not shown]");
+    app.execute("plugins.disable", vec!["tooly".into()])
+        .unwrap();
+    assert!(!tool_names().contains(&"plugin__tooly__echo".to_string()));
+    let (ok, text) = tool_call(&mut app, "plugin__tooly__echo", json!({}));
+    assert!(!ok && text.contains("not enabled"), "{text}");
+    assert!(app.plugins_running().contains(&"mcp:calc".to_string()));
+    // `plugin reload calc` stops the MCP server; its next tool call starts it again.
+    app.execute("plugins.reload", vec!["calc".into()]).unwrap();
+    assert!(!app.plugins_running().contains(&"mcp:calc".to_string()));
+    let (ok, text) = tool_call(&mut app, "mcp__calc__add", json!({"a": 1, "b": 1}));
+    assert!(ok && text == "sum 2", "{text}");
+    app.plugins.stop_all();
+    robotou_agent::tools::set_extra("mcp:calc", Vec::new());
 }
