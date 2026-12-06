@@ -169,3 +169,60 @@ fn a_kept_shell_outlives_its_attach_and_shows_again() {
     });
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+#[ignore = "starts a detached server process; run explicitly"]
+fn a_kept_job_outlives_the_server_and_its_output_is_read_after() {
+    let dir = std::env::temp_dir().join(format!("robotou-job-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let place = robotou_server::Place::at(&dir);
+    let client = robotou_server::Client::connect_or_start(&place, Path::new(EXE)).unwrap();
+    let argv: Vec<String> = if cfg!(windows) {
+        [
+            "cmd",
+            "/c",
+            "echo first& ping -n 5 127.0.0.1 >nul& echo second& exit 7",
+        ]
+        .map(String::from)
+        .to_vec()
+    } else {
+        ["sh", "-c", "echo first; sleep 4; echo second; exit 7"]
+            .map(String::from)
+            .to_vec()
+    };
+    let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+    let id = client
+        .job_start(&argv, &cwd, &Default::default(), "slow", "/w")
+        .unwrap();
+    wait_until("the job started", || {
+        server(&dir, &["jobs"])
+            .1
+            .contains(&format!("{id}\trunning"))
+    });
+    // The server goes (as for an upgrade) while the job runs: the job's keeper is apart from it.
+    drop(client);
+    assert_eq!(server(&dir, &["stop"]).0, 0);
+    wait_until("the server stopped", || server(&dir, &["status"]).0 == 3);
+    assert!(
+        server(&dir, &["jobs"])
+            .1
+            .contains(&format!("{id}\trunning")),
+        "{}",
+        server(&dir, &["jobs"]).1
+    );
+    // Read after, from the files: all of it, and its end.
+    let (code, out) = server(&dir, &["logs", &id, "--follow"]);
+    assert!(out.contains("first") && out.contains("second"), "{out:?}");
+    assert_eq!(code, 7);
+    assert!(server(&dir, &["jobs"])
+        .1
+        .contains(&format!("{id}\tended 7")));
+    // And through a server started again.
+    let client = robotou_server::Client::connect_or_start(&place, Path::new(EXE)).unwrap();
+    let jobs = client.jobs(Some("/w")).unwrap();
+    assert_eq!(jobs[0].code, Some(7));
+    client.job_forget(&id).unwrap();
+    client.stop().unwrap();
+    wait_until("the server stopped", || server(&dir, &["status"]).0 == 3);
+    let _ = std::fs::remove_dir_all(&dir);
+}

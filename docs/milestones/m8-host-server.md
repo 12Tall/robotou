@@ -257,7 +257,7 @@ list and print jobs from a plain SSH login.
 | M8-4b | language servers and gdb through `spawn`; language servers on Windows hosts. (`/run` types into the remote terminal, so it moves with terminals in M8-5) |
 | M8-5 | terminals on the same connection |
 | M8-5f | port forwards on the same connection. (One connection state per host in the status bar comes with M8-6, when the probe connection goes) |
-| M8-5b | kept jobs: keepers, output files, reattach from a position; tasks, agent commands and git as jobs; tested by dropping the connection and restarting the server mid-job |
+| M8-5b | kept jobs: keepers, output files, reattach from a position; the agent's commands as jobs, `job_output`; tested by dropping the connection and restarting the server mid-job. (Remembering jobs in the session and showing them in a pane come with the Sessions tab, M8-5c; `/run` is already kept by the terminal; git stays a plain command, see below) |
 | M8-5c | session management: the Sessions tab with terminals, jobs and attached programs, the actions above, other workspaces, notices; `server jobs` / `server logs` |
 | M8-6 | the server required: open offers install or upgrade; SFTP, the `sh`/`cmd` probes, remote tmux and the remote quoting code removed; docs and the sshd-container CI test on the new path |
 
@@ -321,3 +321,22 @@ binds `127.0.0.1:<local>` here and opens one such channel per accepted connectio
 `HostLink` (so a dropped connection is made again by the next one). It is `up` from the start; a
 connection the host could not make is shown by `remote forwards` as the last connection's
 error. Forwards with no such workspace still run `ssh -N -L`.
+
+### As built in M8-5b
+
+`job_start` writes `<place>/jobs/<id>/job.json` and starts the keeper apart from the server
+(`robotou server keep <id>`, a session of its own on Unix, detached on Windows); without a known
+executable (tests) the keeper is a thread of the server. The keeper runs the program in its own
+process group or job object with no input, copies its output and errors into `out`, looks for
+a `stop` file (written by `job_signal`) every 50 ms, and writes the end. `out` is cut to the
+newest 12 MiB when it passes 16 MiB, `trimmed` moving with it. `job_list` marks a running job
+whose keeper is gone as `lost` ("the host restarted or its keeper was stopped") and removes
+ended jobs older than 7 days; at most 32 run at once. `job_attach{job, from, follow}` sends the
+output from a position on a channel and closes it with the job (`result`). The job ops name the
+job `job`: `id` is the request's own field, which an op flattened beside it must not repeat (a
+test guards it). `robotou server jobs` and `logs` read the files, so they work without a server
+running.
+
+Git stays a plain command through `spawn`: its runs are short, one at a time per workspace, and
+a git run cut by the connection is simply run again; a kept git job would need the lock rule
+above for little gain.

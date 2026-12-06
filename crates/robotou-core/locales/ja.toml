@@ -1431,7 +1431,7 @@
 "usage: pane.resize left|right|up|down" = "使い方：pane.resize left|right|up|down"
 "usage: remote forward <port>, <local>:<remote> or <local>:<host>:<remote>" = "使い方：remote forward <ポート>、<ローカル>:<リモート> または <ローカル>:<ホスト>:<リモート>"
 "usage: remote unforward <local port>" = "使い方：remote unforward <ローカルポート>"
-"usage: robotou server run | attach <name> [--cwd <folder>] [--shell <program>] | stdio | list | kill <name> | stop | status | uninstall" = "使い方：robotou server run | attach <name> [--cwd <folder>] [--shell <program>] | stdio | list | kill <name> | stop | status | uninstall"
+"usage: robotou server run | attach <name> [--cwd <folder>] [--shell <program>] | stdio | list | kill <name> | jobs | logs <job> [--follow] | stop | status | uninstall" = "使い方：robotou server run | attach <name> [--cwd <folder>] [--shell <program>] | stdio | list | kill <name> | jobs | logs <job> [--follow] | stop | status | uninstall"
 "usage: session load <session>" = "使い方：session load <セッション>"
 "usage: sql columns <table>" = "使い方：sql columns <テーブル>"
 "usage: sql connect <path>" = "使い方：sql connect <パス>"

@@ -292,6 +292,33 @@ pub enum Op {
     /// from the client ends what it sends (half close); the channel closes when the other side
     /// has ended too. Port forwards use it.
     Connect { host: String, port: u16 },
+    /// Starts a kept job (see [`crate::jobs`]): `{id}`. (The other job ops name it `job`: `id`
+    /// is the request's own.)
+    JobStart {
+        argv: Vec<String>,
+        cwd: String,
+        #[serde(default)]
+        env: BTreeMap<String, String>,
+        name: String,
+        workspace: String,
+    },
+    /// The kept jobs (of `workspace`, or all): a list of [`crate::jobs::JobInfo`].
+    JobList {
+        #[serde(default)]
+        workspace: Option<String>,
+    },
+    /// A job's output from `from` on a channel ([`Opened`] with `from`, the position it starts
+    /// at), then, with `follow`, as it comes; the channel closes with the job's end, its
+    /// `result` the job.
+    JobAttach {
+        job: String,
+        from: u64,
+        follow: bool,
+    },
+    /// Stops a job.
+    JobSignal { job: String, signal: Signal },
+    /// Forgets an ended job and its output.
+    JobForget { job: String },
     /// Stops the program on `channel` (opened by `Spawn`).
     Signal { channel: u32, signal: Signal },
     /// Lines matching the regular expression `pattern` in the files of `dir` (under `root`), as
@@ -465,6 +492,34 @@ pub struct SessionInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `Request` flattens its op beside its own `id`: an op with a field of that name would not
+    /// parse back (the server would drop the connection).
+    #[test]
+    fn job_ops_survive_the_request_they_ride_in() {
+        for op in [
+            Op::JobAttach {
+                job: "j".into(),
+                from: 3,
+                follow: true,
+            },
+            Op::JobSignal {
+                job: "j".into(),
+                signal: Signal::Interrupt,
+            },
+            Op::JobForget { job: "j".into() },
+            Op::JobList { workspace: None },
+        ] {
+            let request = Request { id: 7, op };
+            let text = serde_json::to_string(&request).unwrap();
+            let back: Request = serde_json::from_str(&text).unwrap();
+            assert_eq!(back.id, 7, "{text}");
+            assert_eq!(
+                serde_json::to_string(&back.op).unwrap(),
+                serde_json::to_string(&request.op).unwrap()
+            );
+        }
+    }
 
     #[test]
     fn frames_go_through_whole_and_end_cleanly() {

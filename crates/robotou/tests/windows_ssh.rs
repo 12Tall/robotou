@@ -372,6 +372,51 @@ fn a_windows_host_keeps_terminals_and_serves_files() {
             drop(stream);
             forward.stop();
         }
+
+        // A kept job outlives the connection that started it (M8-5b).
+        {
+            let first = robotou_remote::HostLink::over_ssh(transport(), HOST, &server, true);
+            let (client, _) = first.client().unwrap();
+            let argv: Vec<String> = [
+                "cmd",
+                "/c",
+                "echo before& ping -n 4 127.0.0.1 >nul& echo after& exit 5",
+            ]
+            .map(String::from)
+            .to_vec();
+            let job = client
+                .job_start(
+                    &argv,
+                    &robotou_remote::windows::native_path(&project),
+                    &Default::default(),
+                    "kept",
+                    "/test",
+                )
+                .unwrap();
+            drop(client);
+            // The ssh process goes, as when the network does.
+            drop(first);
+            let again = robotou_remote::HostLink::over_ssh(transport(), HOST, &server, true);
+            let (client, _) = again.client().unwrap();
+            let (channel, _) = client.job_attach(&job, 0, true).unwrap();
+            let mut out = Vec::new();
+            let how = loop {
+                match channel.recv().unwrap() {
+                    Some(robotou_server::ChannelEvent::Data(bytes)) => {
+                        out.extend_from_slice(&bytes)
+                    }
+                    Some(robotou_server::ChannelEvent::Closed(how)) => break how,
+                    None => panic!("the connection ended"),
+                }
+            };
+            let text = String::from_utf8_lossy(&out);
+            assert!(
+                text.contains("before") && text.contains("after"),
+                "{text:?}"
+            );
+            assert_eq!(how.code, Some(5));
+            client.job_forget(&job).unwrap();
+        }
     }
 
     // Ended as `quit` ends a remote workspace's terminals.

@@ -156,6 +156,7 @@ impl App {
                 .into(),
             ),
             "run_command" => self.remote_command(chat_id, call_id, input),
+            "job_output" => self.remote_job_output(chat_id, call_id, input),
             _ => return false,
         }
         true
@@ -402,6 +403,52 @@ impl App {
         });
     }
 
+    /// `job_output`: a kept job's state and the last lines of its output; an ended job read
+    /// whole is forgotten on the host.
+    fn remote_job_output(&mut self, chat_id: u64, call_id: String, input: &Value) {
+        let job = match str_arg(input, "job") {
+            Ok(job) => job.to_string(),
+            Err(e) => return self.answer_agent(chat_id, call_id, false, e),
+        };
+        let Some(host) = self.host_access() else {
+            return;
+        };
+        let Some(link) = host.link.clone() else {
+            return self.answer_agent(
+                chat_id,
+                call_id,
+                false,
+                "no such job: this host has no robotou server".into(),
+            );
+        };
+        self.spawn_job(chat_id, call_id, move || {
+            let read = link.with(|c| {
+                let (channel, _) = c.job_attach(&job, 0, false)?;
+                read_job(&channel)
+            });
+            match read {
+                Ok((text, Some(info))) => {
+                    use robotou_server::jobs::JobState;
+                    let how = match info.state {
+                        JobState::Starting | JobState::Running => "still running".to_string(),
+                        JobState::Ended => match (info.code, &info.error) {
+                            (Some(code), _) => format!("exit code {code}"),
+                            (None, Some(why)) => format!("ended: {why}"),
+                            (None, None) => "ended".to_string(),
+                        },
+                        JobState::Lost => info.error.clone().unwrap_or_default(),
+                    };
+                    if matches!(info.state, JobState::Ended | JobState::Lost) {
+                        let _ = link.with(|c| c.job_forget(&job));
+                    }
+                    (true, format!("{how}\n{}", last_lines(&text, OUTPUT_LINES)))
+                }
+                Ok((_, None)) => (false, format!("job {job}: the connection broke")),
+                Err(e) => (false, format!("job {job}: {e}")),
+            }
+        });
+    }
+
     fn remote_command(&mut self, chat_id: u64, call_id: String, input: &Value) {
         let command = match str_arg(input, "command") {
             Ok(command) => command.to_string(),
@@ -480,8 +527,28 @@ fn format_matches(text: &str, max: usize) -> String {
     out
 }
 
-/// The agent's `run_command` on a Unix host through its robotou server: the login shell, so the
-/// user's PATH applies, in the workspace root; stopped with what it started at the timeout.
+/// Everything a job's channel carries until it closes, and the job as it closed; `None` for the
+/// job when the connection broke first.
+fn read_job(
+    channel: &robotou_server::Channel,
+) -> std::io::Result<(String, Option<robotou_server::jobs::JobInfo>)> {
+    let mut out = Vec::new();
+    loop {
+        match channel.recv()? {
+            Some(robotou_server::ChannelEvent::Data(bytes)) => out.extend_from_slice(&bytes),
+            Some(robotou_server::ChannelEvent::Closed(how)) => {
+                let info = how.result.and_then(|v| serde_json::from_value(v).ok());
+                return Ok((String::from_utf8_lossy(&out).into_owned(), info));
+            }
+            None => return Ok((String::from_utf8_lossy(&out).into_owned(), None)),
+        }
+    }
+}
+
+/// The agent's `run_command` on a Unix host through its robotou server: a kept job (M8-5b), in
+/// the login shell so the user's PATH applies, in the workspace root. When the connection
+/// breaks it keeps running, and the agent is told its id for `job_output`; at the timeout it
+/// is stopped with what it started.
 fn command_on_server(
     link: &robotou_remote::HostLink,
     root: &str,
@@ -497,34 +564,128 @@ fn command_on_server(
     ]
     .map(String::from)
     .to_vec();
-    match link.with(|c| c.run(&argv, root, &Default::default(), b"", timeout)) {
-        Ok(ran) => {
-            let mut text = String::from_utf8_lossy(&ran.stdout).into_owned();
-            text.push_str(&String::from_utf8_lossy(&ran.stderr));
-            let code = match (ran.code, ran.error) {
+    let name = format!("agent: {command}");
+    // Started once: a retry on a new connection would start it twice.
+    let job = match link
+        .client()
+        .and_then(|(c, _)| c.job_start(&argv, root, &Default::default(), &name, root))
+    {
+        Ok(job) => job,
+        Err(e) => return (false, format!("not run on the host: {e}")),
+    };
+    let channel = match link.with(|c| c.job_attach(&job, 0, true)) {
+        Ok((channel, _)) => channel,
+        Err(e) => {
+            return (
+                false,
+                format!(
+                    "started as job {job} on the host, which keeps it running; its output \
+                     could not be read ({e}): job_output reads it"
+                ),
+            )
+        }
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(read_job(&channel));
+    });
+    match rx.recv_timeout(timeout) {
+        Ok(Ok((text, Some(info)))) => {
+            let code = match (info.code, info.error) {
                 (Some(code), _) => code.to_string(),
                 (None, Some(why)) => why,
                 (None, None) => "unknown".into(),
             };
+            let _ = link.with(|c| c.job_forget(&job));
             (
                 true,
                 format!("exit code {code}\n{}", last_lines(&text, OUTPUT_LINES)),
             )
         }
-        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => (
-            false,
-            format!(
-                "timed out after {} s; the command was stopped on the host",
-                timeout.as_secs()
-            ),
-        ),
-        Err(e) => (false, format!("not run on the host: {e}")),
+        Ok(result) => {
+            let text = result.map(|(text, _)| text).unwrap_or_default();
+            (
+                false,
+                format!(
+                    "the connection broke; job {job} keeps running on the host (job_output \
+                     reads it)\n{}",
+                    last_lines(&text, OUTPUT_LINES)
+                )
+                .trim_end()
+                .to_string(),
+            )
+        }
+        Err(_) => {
+            let _ = link.with(|c| c.job_signal(&job, robotou_server::proto::Signal::Kill));
+            (
+                false,
+                format!(
+                    "timed out after {} s; job {job} was stopped on the host",
+                    timeout.as_secs()
+                ),
+            )
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The agent's command as a kept job through an in-process server: its output and code,
+    /// forgotten once read; stopped at the timeout.
+    #[cfg(unix)]
+    #[test]
+    fn an_agent_command_runs_as_a_kept_job() {
+        use robotou_remote::server_files::Link;
+        let run = tempfile::tempdir().unwrap();
+        let place = robotou_server::Place::at(run.path().join("run"));
+        let (ready, started) = std::sync::mpsc::channel();
+        let at = place.clone();
+        std::thread::spawn(move || {
+            robotou_server::daemon::serve(&at, std::time::Duration::from_secs(600), move || {
+                let _ = ready.send(());
+            })
+        });
+        started
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        let dial = place.clone();
+        let link = robotou_remote::HostLink::new(move || {
+            robotou_server::Client::connect(&dial).map(Link::client)
+        });
+        let root = run.path().to_string_lossy().into_owned();
+        let (ok, text) = command_on_server(
+            &link,
+            &root,
+            "echo hello-$((6*7)); exit 4",
+            std::time::Duration::from_secs(20),
+        );
+        assert!(ok, "{text}");
+        assert!(text.starts_with("exit code 4\n"), "{text}");
+        assert!(text.contains("hello-42"), "{text}");
+        let (client, _) = link.client().unwrap();
+        assert!(client.jobs(None).unwrap().is_empty(), "forgotten once read");
+
+        let since = std::time::Instant::now();
+        let (ok, text) = command_on_server(
+            &link,
+            &root,
+            "sleep 30",
+            std::time::Duration::from_millis(500),
+        );
+        assert!(!ok && text.contains("timed out"), "{text}");
+        assert!(since.elapsed() < std::time::Duration::from_secs(10));
+        let jobs = client.jobs(None).unwrap();
+        let since = std::time::Instant::now();
+        while client.jobs(None).unwrap()[0].state != robotou_server::jobs::JobState::Ended {
+            assert!(
+                since.elapsed() < std::time::Duration::from_secs(10),
+                "{jobs:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+    }
 
     #[test]
     fn grep_output_reads_like_the_local_search() {
