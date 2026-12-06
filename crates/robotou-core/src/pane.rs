@@ -612,6 +612,11 @@ pub trait Pane {
     fn open_file_paths(&self) -> Vec<std::path::PathBuf> {
         Vec::new()
     }
+    /// The file of the active editor buffer and its cursor line (from 1); `None` when the
+    /// pane is not an editor or the buffer has no file.
+    fn active_file(&self) -> Option<(std::path::PathBuf, usize)> {
+        None
+    }
     /// The text of an open file of this editor pane, unsaved text included. `None` when the file
     /// is not open here or the pane is not an editor.
     fn open_file_text(&self, _path: &std::path::Path) -> Option<String> {

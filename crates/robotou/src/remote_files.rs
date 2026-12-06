@@ -268,7 +268,7 @@ impl Copies {
 }
 
 impl App {
-    fn copies(&mut self) -> Option<&mut Copies> {
+    pub(crate) fn copies(&mut self) -> Option<&mut Copies> {
         self.remote.workspace.as_mut().map(|ws| &mut ws.copies)
     }
 

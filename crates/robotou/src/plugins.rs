@@ -3,8 +3,10 @@
 //! `<plugin> <command>` and on keys (`plugin.<plugin>.<command>`). A plugin is started on its
 //! first command and restarted after it ends, waiting longer each time it keeps ending.
 //!
-//! What a plugin may ask robotou in this step: `ui/notify` and `ui/show`. Files, the editor,
-//! processes and events come with M9-4; they are refused until then.
+//! What a plugin may ask robotou: `ui/notify` and `ui/show`, and (M9-4, in
+//! [`crate::plugin_requests`]) the workspace's files, the editor and its programs, as its
+//! permissions allow. A plugin that hears events (`saved`, `changed`, `workspace`) is started on
+//! the first of them.
 //!
 //! The agent's tools from outside (M9-3): those a plugin declares (`[[tools]]`, named
 //! `plugin__<plugin>__<tool>`) and those of the MCP servers of config.toml (`[mcp.<name>]`,
@@ -44,6 +46,8 @@ enum Asked {
 /// Asked before `initialize` was answered, sent after it.
 enum Queued {
     Command(String, Vec<String>),
+    /// An event: `event/<name>` with its params.
+    Event(String, Value),
     Tool {
         chat_id: u64,
         call_id: String,
@@ -52,8 +56,8 @@ enum Queued {
     },
 }
 
-struct Running {
-    plugin: Plugin,
+pub(crate) struct Running {
+    pub(crate) plugin: Plugin,
     asked: HashMap<u64, Asked>,
     queued: Vec<Queued>,
     ready: bool,
@@ -80,7 +84,7 @@ pub struct Plugins {
     found: Vec<Found>,
     /// `[plugins.<name>]` of config.toml, as JSON.
     settings: HashMap<String, Value>,
-    running: HashMap<String, Running>,
+    pub(crate) running: HashMap<String, Running>,
     backoff: HashMap<String, Backoff>,
     /// The plugin `plugin enable` was asked for once, and when.
     confirming: Option<(String, Instant)>,
@@ -92,6 +96,12 @@ pub struct Plugins {
     mcp: Vec<Manifest>,
     /// Why `[mcp]` of config.toml was not read.
     mcp_problem: Option<String>,
+    /// Plugins' requests made with the agent's tools, by their chat id.
+    pub(crate) waiting: HashMap<u64, crate::plugin_requests::Waiting>,
+    /// The last of those chat ids, from [`crate::plugin_requests::PLUGIN_CHAT`].
+    pub(crate) next_chat: u64,
+    /// The workspace plugins were last told of (`event/workspace`).
+    announced: Option<Value>,
 }
 
 impl Plugins {
@@ -116,7 +126,7 @@ impl Plugins {
         self.found = self.dir.as_deref().map(discover).unwrap_or_default();
     }
 
-    fn manifest(&self, name: &str) -> Option<(&Manifest, &Path)> {
+    pub(crate) fn manifest(&self, name: &str) -> Option<(&Manifest, &Path)> {
         self.found.iter().find_map(|f| match &f.manifest {
             Ok(m) if m.name == name => Some((m, f.dir.as_path())),
             _ => None,
@@ -177,7 +187,7 @@ fn open_tool_calls(running: &Running) -> Vec<(u64, String)> {
         Queued::Tool {
             chat_id, call_id, ..
         } => Some((*chat_id, call_id.clone())),
-        Queued::Command(..) => None,
+        Queued::Command(..) | Queued::Event(..) => None,
     });
     asked.chain(queued).collect()
 }
@@ -296,6 +306,8 @@ impl App {
 
     /// Stops what runs as `key` and answers the agent's calls it held.
     fn stop_plugin(&mut self, key: &str) {
+        // Its requests still being made are answered to no one.
+        self.plugins.waiting.retain(|_, w| w.key != key);
         for (chat_id, call_id) in self.plugins.stop(key) {
             self.answer_agent(
                 chat_id,
@@ -698,18 +710,7 @@ impl App {
                 "clientInfo": {"name": "robotou", "version": env!("CARGO_PKG_VERSION")},
             })
         } else {
-            let workspace = match &self.remote.workspace {
-                Some(ws) => json!({
-                    "root": ws.root,
-                    "remote": ws.destination,
-                    "windows": ws.windows,
-                }),
-                None => json!({
-                    "root": self.files_root().to_string_lossy(),
-                    "remote": Value::Null,
-                    "windows": cfg!(windows),
-                }),
-            };
+            let workspace = self.plugin_workspace();
             json!({
                 "robotou_version": env!("CARGO_PKG_VERSION"),
                 "workspace": workspace,
@@ -730,6 +731,86 @@ impl App {
             },
         );
         Ok(())
+    }
+
+    /// The workspace as plugins are told of it: `{ root, remote, windows }`.
+    fn plugin_workspace(&self) -> Value {
+        match &self.remote.workspace {
+            Some(ws) => json!({
+                "root": ws.root,
+                "remote": ws.destination,
+                "windows": ws.windows,
+            }),
+            None => json!({
+                "root": self.files_root().to_string_lossy(),
+                "remote": Value::Null,
+                "windows": cfg!(windows),
+            }),
+        }
+    }
+
+    /// Tells the enabled plugins that hear `event` of it (`event/<event>`), starting those
+    /// that do not run.
+    pub(crate) fn plugin_event(&mut self, event: &str, params: Value) {
+        if self.plugins.dir.is_none() {
+            return;
+        }
+        let hearing: Vec<Manifest> = self
+            .plugins
+            .enabled()
+            .into_iter()
+            .filter(|m| m.events.iter().any(|e| e == event))
+            .collect();
+        for manifest in hearing {
+            // One that keeps ending is not started again for events; its log says why.
+            if self.start_process(&manifest, false).is_err() {
+                continue;
+            }
+            let Some(running) = self.plugins.running.get_mut(&manifest.name) else {
+                continue;
+            };
+            let method = format!("event/{event}");
+            if running.ready {
+                let _ = running.plugin.notify(&method, params.clone());
+            } else {
+                running.queued.push(Queued::Event(method, params.clone()));
+            }
+        }
+    }
+
+    /// `event/saved { path }`: a file of the workspace was saved in the editor.
+    pub(crate) fn plugin_file_saved(&mut self, path: &Path) {
+        if let Some(rel) = self.workspace_rel(path) {
+            self.plugin_event("saved", json!({"path": rel}));
+        }
+    }
+
+    /// `event/changed { paths }` or `{ all: true }`: the files' watch saw changes.
+    pub(crate) fn plugin_files_changed(&mut self, args: &[String]) {
+        if args.iter().any(|a| a == "*") {
+            return self.plugin_event("changed", json!({"all": true}));
+        }
+        let paths: Vec<String> = args
+            .iter()
+            .filter_map(|a| self.workspace_rel(Path::new(a)))
+            .collect();
+        if !paths.is_empty() {
+            self.plugin_event("changed", json!({"paths": paths}));
+        }
+    }
+
+    /// `event/workspace { closed }` then `{ opened }` when the workspace is another than the
+    /// one plugins were last told of. Called from `tick`.
+    fn plugin_workspace_changed(&mut self) {
+        let now = self.plugin_workspace();
+        match self.plugins.announced.replace(now.clone()) {
+            None => {}
+            Some(before) if before == now => {}
+            Some(before) => {
+                self.plugin_event("workspace", json!({"closed": before}));
+                self.plugin_event("workspace", json!({"opened": now}));
+            }
+        }
     }
 
     /// Runs the agent's tool `name` (`plugin__<plugin>__<tool>` or `mcp__<server>__<tool>`) in
@@ -805,6 +886,9 @@ impl App {
 
     /// Handles what the plugins sent. True when something changed.
     pub(crate) fn poll_plugins(&mut self) -> bool {
+        if self.plugins.dir.is_some() {
+            self.plugin_workspace_changed();
+        }
         let mut changed = false;
         let names: Vec<String> = self.plugins.running.keys().cloned().collect();
         for name in names {
@@ -886,6 +970,9 @@ impl App {
                                         ) {
                                             running.asked.insert(id, Asked::Command(command));
                                         }
+                                    }
+                                    Queued::Event(method, params) => {
+                                        let _ = running.plugin.notify(&method, params);
                                     }
                                     Queued::Tool {
                                         chat_id,
@@ -970,8 +1057,11 @@ impl App {
                 }
             }
             Incoming::Request { id, method, params } => {
-                let answer = self.plugin_request(name, &method, &params);
-                if let (Some(id), Some(running)) = (id, self.plugins.running.get_mut(name)) {
+                // `None`: answered when the request is done.
+                let answer = self.plugin_request(name, id.clone(), &method, &params);
+                if let (Some(id), Some(answer), Some(running)) =
+                    (id, answer, self.plugins.running.get_mut(name))
+                {
                     let _ = running.plugin.respond(id, answer);
                 }
             }
@@ -980,6 +1070,34 @@ impl App {
 
     /// What a plugin asked robotou.
     fn plugin_request(
+        &mut self,
+        name: &str,
+        id: Option<Value>,
+        method: &str,
+        params: &Value,
+    ) -> Option<Result<Value, String>> {
+        match method {
+            "ui/notify" | "ui/show" => Some(self.plugin_ui_request(name, method, params)),
+            "ui/pick" => Some(Err(format!(
+                "{method} is not available yet in this robotou"
+            ))),
+            "editor/active" => {
+                let allowed = self.plugins.manifest(name).is_some_and(|(m, _)| {
+                    m.permissions
+                        .contains(&robotou_plugin::Permission::ReadFiles)
+                });
+                Some(if allowed {
+                    Ok(self.plugin_editor_active())
+                } else {
+                    Err("editor/active needs the permission read-files (plugin.toml)".into())
+                })
+            }
+            _ => self.plugin_workspace_request(name, id, method, params),
+        }
+    }
+
+    /// `ui/notify` and `ui/show`.
+    fn plugin_ui_request(
         &mut self,
         name: &str,
         method: &str,
@@ -1017,10 +1135,6 @@ impl App {
                     ],
                 );
                 Ok(Value::Null)
-            }
-            "ui/pick" | "files/read" | "files/list" | "files/search" | "files/write"
-            | "editor/open" | "editor/active" | "editor/edit" | "process/run" => {
-                Err(format!("{method} is not available yet in this robotou"))
             }
             other => Err(format!("unknown method {other}")),
         }

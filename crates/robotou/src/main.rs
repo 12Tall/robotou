@@ -19,6 +19,7 @@ mod palette;
 mod palette_view;
 mod panes;
 mod persist;
+mod plugin_requests;
 mod plugins;
 mod ports;
 mod remember;

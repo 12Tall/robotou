@@ -1213,7 +1213,25 @@ line (as MCP servers over stdio); other lines are logged and ignored. robotou se
 - `shutdown` (a notification) when it is to stop; its input is closed after.
 
 A plugin can send `ui/notify {text}` (shown in the status line) and `ui/show {title, text,
-markdown}` (a read-only tab in the editor).
+markdown}` (a read-only tab in the editor). With the permissions it asked for, it can ask for the
+workspace's files, the editor and programs. Paths are relative to the workspace's root, and the
+same requests work in a remote workspace, where they go to the host:
+
+| Request | Answer | Needs |
+| --- | --- | --- |
+| `files/read {path}` | `{text}` (the editor's text when the file is open there) | `read-files` |
+| `files/list {dir?}` | `{entries}` (directories end in `/`) | `read-files` |
+| `files/search {pattern, dir?, max?}` | `{text}`: `path:line: text` lines | `read-files` |
+| `editor/active {}` | `{path, line, selection}` or `null` | `read-files` |
+| `editor/open {path, line?}` | `{}` | — |
+| `files/write {path, text}` | `{}` | `write-files` |
+| `editor/edit {path, old, new}` | `{}`: `old` must occur once | `write-files` |
+| `process/run {command, timeout_secs?}` | `{ok, text}`: runs out of sight in the workspace's folder | `run`, or `run:<program>` for that program alone, with no `;`, `&`, `\|`, `$`, `<`, `>` and the like |
+
+A plugin that lists `events = ["saved", "changed", "workspace"]` in `plugin.toml` is told of
+them, and started on the first one: `event/saved {path}` (a file saved in the editor),
+`event/changed {paths}` or `{all: true}` (the files' watch), and `event/workspace {closed}` then
+`{opened}` (each a `{root, remote, windows}`) when you switch workspaces.
 
 **Tools for the agent.** A plugin can give the agent tools, declared in `plugin.toml`:
 

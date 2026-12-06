@@ -747,6 +747,10 @@ impl App {
         ok: bool,
         content: String,
     ) {
+        // A plugin's request, made with the agent's tools.
+        if chat_id >= crate::plugin_requests::PLUGIN_CHAT {
+            return self.answer_plugin(chat_id, ok, content);
+        }
         self.broadcast(&PaneEvent::AgentToolResult {
             chat_id,
             call_id,
@@ -795,6 +799,10 @@ impl App {
             .get("end_line")
             .and_then(Value::as_u64)
             .map(|n| n as usize);
+        // A plugin's `files/read`: the text as it is.
+        if input.get("raw").and_then(Value::as_bool) == Some(true) {
+            return (true, text);
+        }
         match number_lines(&text, start, end) {
             Ok(text) => (true, text),
             Err(e) => (false, e),
@@ -837,7 +845,10 @@ impl App {
                     pane.run_command("editor.open_at", &args, &mut ctx);
                 }
                 self.process_requests(ctx.take_requests());
-                self.return_focus_to_agent();
+                // A plugin's `editor/open` leaves the editor focused.
+                if input.get("keep_focus").and_then(Value::as_bool) != Some(true) {
+                    self.return_focus_to_agent();
+                }
                 (true, format!("opened {path}:{line}"))
             }
             Err(e) => (false, e),
