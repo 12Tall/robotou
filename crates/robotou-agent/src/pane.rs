@@ -135,6 +135,9 @@ pub struct AgentPane {
     factory: Factory,
     /// Project root, named in the system prompt.
     root: PathBuf,
+    /// While a remote workspace is open: where it is (`host:root`) and whether the host runs
+    /// Windows. The system prompt names it instead of this machine.
+    host: Option<(String, bool)>,
     /// Counts ticks while something streams; drives the spinner.
     frame: usize,
     strip_offset: usize,
@@ -219,6 +222,7 @@ impl AgentPane {
             key_errors: BTreeMap::new(),
             factory,
             root,
+            host: None,
             frame: 0,
             strip_offset: 0,
             strip_width: 0,
@@ -472,18 +476,32 @@ impl AgentPane {
     /// The system prompt. It is the same for every request of a pane, so it stays byte-stable
     /// within a chat.
     fn system_prompt(&self) -> String {
+        let (root, os) = match &self.host {
+            Some((place, windows)) => (
+                format!(
+                    "{place} (a remote workspace: the tools read, change and run on that host)"
+                ),
+                if *windows {
+                    "Windows (run_command runs in cmd)".to_string()
+                } else {
+                    "Unix (run_command runs in the user's login shell)".to_string()
+                },
+            ),
+            None => (
+                self.root.display().to_string(),
+                std::env::consts::OS.to_string(),
+            ),
+        };
         format!(
             "You are the agent of robotou, a terminal workspace for coding with an editor, a \
-             terminal, git and this chat pane.\nProject root: {}\nOperating system: {}.\nAnswer \
+             terminal, git and this chat pane.\nProject root: {root}\nOperating system: {os}.\nAnswer \
              concisely.\n\nTools: read_file, list_dir, search_text, get_diagnostics, git_status \
              and git_diff read the project; open_in_editor shows a file to the user; write_file \
              and edit_file change files and run_command runs a command in a terminal. Changes and \
              commands need the user's approval: a rejected call comes back as an error, so adapt. \
              Paths are relative to the project root. Prefer edit_file over write_file for existing \
              files. web_search and read_page fetch web pages: each request needs the user's approval \
-             too. Use them for facts the project cannot answer.",
-            self.root.display(),
-            std::env::consts::OS
+             too. Use them for facts the project cannot answer."
         )
     }
 
@@ -982,6 +1000,13 @@ impl AgentPane {
             }
             "agent.copy" => {
                 self.copy_selection(ctx);
+                Ok(())
+            }
+            "agent.remote_mode" => {
+                // `[place, windows|unix]` while a remote workspace is open; nothing after.
+                self.host = args
+                    .first()
+                    .map(|place| (place.clone(), args.get(1).is_some_and(|os| os == "windows")));
                 Ok(())
             }
             "agent.configure" => {

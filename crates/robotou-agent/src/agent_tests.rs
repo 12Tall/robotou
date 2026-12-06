@@ -1586,3 +1586,37 @@ fn dragging_over_the_messages_selects_text_that_ctrl_c_copies() {
         .iter()
         .any(|r| matches!(r, Request::Notify(m) if m.starts_with("Drag"))));
 }
+
+#[test]
+fn in_a_remote_workspace_the_prompt_names_the_host_and_its_shell() {
+    let fake = Fake::new();
+    let reply = || Reply::text(&["ok"]);
+    let mut pane = fake_pane(&fake);
+    let mut ctx = Ctx::new();
+    let windows = ["dev:/C:/work/app".to_string(), "windows".to_string()];
+    assert!(pane.run_command("agent.remote_mode", &windows, &mut ctx));
+    fake.push(reply());
+    send(&mut pane, "where am I");
+    wait_idle(&mut pane);
+    let system = fake.requests()[0].system.clone();
+    assert!(
+        system.contains("Project root: dev:/C:/work/app (a remote workspace"),
+        "{system}"
+    );
+    assert!(
+        system.contains("Windows (run_command runs in cmd)"),
+        "{system}"
+    );
+
+    // Closed: this machine again.
+    assert!(pane.run_command("agent.remote_mode", &[], &mut ctx));
+    fake.push(reply());
+    send(&mut pane, "and now");
+    wait_idle(&mut pane);
+    let system = fake.requests()[1].system.clone();
+    assert!(!system.contains("remote workspace"), "{system}");
+    assert!(
+        system.contains(&format!("Operating system: {}.", std::env::consts::OS)),
+        "{system}"
+    );
+}
