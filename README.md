@@ -67,17 +67,22 @@ them; CI runs them on Linux:
 mkdir -p /tmp/robotou-sshd && ci/sshd/start.sh /tmp/robotou-sshd
 ROBOTOU_TEST_SSHD_CONFIG=/tmp/robotou-sshd/ssh_config \
   cargo test -p robotou-remote --test sshd -- --ignored
+ROBOTOU_TEST_SSHD_CONFIG=/tmp/robotou-sshd/ssh_config \
+  cargo test -p robotou --test server_ssh -- --ignored
 ci/sshd/stop.sh
 ```
 
-The SFTP client's and remote backend's tests run OpenSSH's `sftp-server` directly, with no
-network:
+The first logs in, checks host keys and refusals, and finds no robotou server on the hosts;
+the second installs this build's server on one, as `remote server install` does, and works
+through it (files, git, terminals, forwards, connecting the way the app does), then removes it.
+The SFTP client, which only `remote server install` still uses for the upload, and the install
+itself are tested against OpenSSH's `sftp-server` directly, with no network:
 
 ```sh
 ROBOTOU_TEST_SFTP_SERVER=/usr/lib/openssh/sftp-server \
   cargo test -p robotou-remote --test sftp -- --ignored
 ROBOTOU_TEST_SFTP_SERVER=/usr/lib/openssh/sftp-server \
-  cargo test -p robotou-remote --test remote_backend -- --ignored
+  cargo test -p robotou-remote --test deploy -- --ignored
 ```
 
 ## Install and update

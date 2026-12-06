@@ -36,16 +36,24 @@ fn settle(conn: &mut Connection) {
     }
 }
 
+/// A connection as the app makes it: the probe, then `server stdio` over ssh (M8-6).
+fn new_connection(destination: &str) -> Connection {
+    Connection::new(destination, Arc::new(ssh()))
+        .with_linker(robotou_remote::connection::ssh_linker(ssh()))
+}
+
 fn connect(destination: &str) -> Connection {
-    let mut conn = Connection::new(destination, Arc::new(ssh()));
+    let mut conn = new_connection(destination);
     conn.connect();
     settle(&mut conn);
     conn
 }
 
+/// The host's name as the probe found it. These hosts have no robotou server (the
+/// `server_ssh` test installs one), so they are logged in but say so.
 fn hostname(conn: &Connection) -> &str {
     match conn.state() {
-        ConnectionState::Connected(caps) => &caps.hostname,
+        ConnectionState::Connected(caps) | ConnectionState::NoServer(caps) => &caps.hostname,
         other => panic!("{}: {other:?}", conn.destination()),
     }
 }
@@ -54,17 +62,18 @@ fn hostname(conn: &Connection) -> &str {
 #[ignore = "needs ci/sshd/start.sh"]
 fn each_host_answers_as_itself() {
     // Both at once, so neither connection can borrow the other's result.
-    let mut alpha = Connection::new("alpha", Arc::new(ssh()));
-    let mut beta = Connection::new("beta", Arc::new(ssh()));
+    let mut alpha = new_connection("alpha");
+    let mut beta = new_connection("beta");
     alpha.connect();
     beta.connect();
     settle(&mut alpha);
     settle(&mut beta);
     assert_eq!(hostname(&alpha), "robotou-alpha");
     assert_eq!(hostname(&beta), "robotou-beta");
-    let ConnectionState::Connected(caps) = alpha.state() else {
-        unreachable!()
+    let ConnectionState::NoServer(caps) = alpha.state() else {
+        panic!("{:?}", alpha.state())
     };
+    assert!(alpha.state().label().contains("remote server install"));
     assert_eq!(caps.home, "/home/robotou");
     assert!(caps.git.is_some(), "{caps:?}");
 }
@@ -172,7 +181,8 @@ fn a_successful_login_that_arrives_after_disconnect_is_dropped() {
         ssh: ssh(),
         finished: AtomicUsize::new(0),
     });
-    let mut conn = Connection::new("alpha", transport.clone());
+    let mut conn = Connection::new("alpha", transport.clone())
+        .with_linker(robotou_remote::connection::ssh_linker(ssh()));
     conn.connect();
     conn.disconnect();
     // The login succeeds on the server, and its answer reaches the connection...
