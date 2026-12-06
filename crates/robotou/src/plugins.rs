@@ -556,7 +556,7 @@ impl App {
             text.push_str(&t!(
                 "No plugins. A plugin is a folder there with a plugin.toml."
             ));
-            text.push('\n');
+            text.push_str("\n\n");
         }
         if !self.plugins.mcp.is_empty() {
             text.push_str(&format!("## {}\n\n", t!("MCP servers (config.toml)")));
