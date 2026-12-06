@@ -208,6 +208,15 @@ impl Upload {
             if !same {
                 return Err(NotWritten::Conflict(why));
             }
+            // Sent again after a lost answer: its bytes are there already. The file is left as
+            // it is (a new copy would change its time, and so the version the first answer
+            // would have given), and its version is the answer.
+            let mtime = current.as_ref().and_then(mtime);
+            return Ok(FileVersion {
+                size: data.len() as u64,
+                mtime,
+                hash: fnv1a(&data),
+            });
         }
         #[cfg(unix)]
         if let Some(meta) = &current {
@@ -309,8 +318,10 @@ mod tests {
             write(WriteBase::New, b"other"),
             Err(NotWritten::Conflict(_))
         ));
-        // Sent again after a lost answer: its own bytes are there.
-        assert!(write(WriteBase::New, b"one").is_ok());
+        // Sent again after a lost answer: its own bytes are there, and the file is left alone,
+        // so the version the first answer gave still holds.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        assert_eq!(write(WriteBase::New, b"one").unwrap(), v1);
         let v2 = write(WriteBase::Version(v1), b"two").unwrap();
         // Someone else changed it since v1.
         assert!(matches!(
