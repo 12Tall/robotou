@@ -1619,3 +1619,5 @@
 "an older server is running: {n} sessions" = "旧版服务器正在运行：{n} 个会话"
 "{path} grew past the limit of {limit} bytes" = "{path} 增长到超过 {limit} 字节的上限"
 "{path} is {size} bytes, over the limit of {limit}" = "{path} 有 {size} 字节，超过 {limit} 的上限"
+"cannot show the terminal on the host" = "无法显示主机上的终端"
+"no connection to the host's robotou server" = "没有连接到主机上的 robotou 服务器"

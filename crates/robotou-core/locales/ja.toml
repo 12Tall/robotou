@@ -1619,3 +1619,5 @@
 "an older server is running: {n} sessions" = "古いサーバーが動作中：{n} 個のセッション"
 "{path} grew past the limit of {limit} bytes" = "{path} が上限の {limit} バイトを超えて大きくなりました"
 "{path} is {size} bytes, over the limit of {limit}" = "{path} は {size} バイトで、上限の {limit} を超えています"
+"cannot show the terminal on the host" = "ホスト上のターミナルを表示できません"
+"no connection to the host's robotou server" = "ホストの robotou サーバーに接続していません"

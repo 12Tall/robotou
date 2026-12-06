@@ -255,7 +255,7 @@ list and print jobs from a plain SSH login.
 | M8-3b | `watch`: the files tree follows changes on the host (and, the same way, local trees) |
 | M8-4a | `spawn` / `signal`; git (the panel and the agent's `git_*`) and the agent's `run_command` through it; git on Windows hosts |
 | M8-4b | language servers and gdb through `spawn`; language servers on Windows hosts. (`/run` types into the remote terminal, so it moves with terminals in M8-5) |
-| M8-5 | terminals and port forwards on the same connection; one connection state per host in the status bar |
+| M8-5 | terminals on the same connection (built); port forwards on it, with one connection state per host in the status bar, follow as M8-5f |
 | M8-5b | kept jobs: keepers, output files, reattach from a position; tasks, agent commands and git as jobs; tested by dropping the connection and restarting the server mid-job |
 | M8-5c | session management: the Sessions tab with terminals, jobs and attached programs, the actions above, other workspaces, notices; `server jobs` / `server logs` |
 | M8-6 | the server required: open offers install or upgrade; SFTP, the `sh`/`cmd` probes, remote tmux and the remote quoting code removed; docs and the sshd-container CI test on the new path |
@@ -297,3 +297,15 @@ it started. `UriMap` sends a Windows root as `C:/p` and takes back `file:///c%3A
 `C:\p` and the like. Real-host CI checks the stdio round trip on Linux and Windows hosts
 over `ssh`; `real_tools` (CI acceptance job) runs real rust-analyzer (Linux, Windows) and gdb's
 DAP adapter (Linux) through an in-process server.
+
+### As built in M8-5 (terminals)
+
+A remote terminal of a workspace whose files go through the server is a session of the terminal
+pane with no local PTY: `[robotou:host, <session>, <folder>]`. It `attach`es on the files'
+connection (through a dialer the app sets while the workspace is open), types and resizes on
+that channel, and stops showing it (`close` on the channel; the host keeps it) when the sub-tab
+closes or robotou detaches. When the connection ends it ends with code 255, as `ssh` did, so
+the existing reconnect (1 s doubling, 3 tries) brings it back on a new connection. A session
+tmux keeps on the host already stays with tmux (asked with `tmux has-session` through the
+server) and is shown over `ssh` as before. `/run` types into this terminal, so it goes the same
+way.

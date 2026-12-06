@@ -10,7 +10,7 @@ mod keys;
 mod mouse;
 mod relaunch;
 mod selection;
-mod session;
+pub mod session;
 mod view;
 
 #[cfg(test)]
