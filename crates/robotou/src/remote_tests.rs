@@ -2870,9 +2870,10 @@ fn the_ports_popup_lists_the_hosts_ports_and_forwards_and_stops_them() {
     assert_eq!(listed.len(), 2, "{listed:?}");
     assert!(listed.iter().any(|(label, _)| label.contains("node")));
     // The port held here goes to the next free one.
-    let moved = listed
-        .iter()
-        .find(|(_, a)| matches!(a, crate::ports::PortAction::Forward(s) if s.ends_with(&format!(":{taken}"))));
+    let moved = listed.iter().find(|(label, a)| {
+        *a == crate::ports::PortAction::ForwardPort(taken)
+            && !label.contains(&format!("localhost:{taken}"))
+    });
     assert!(moved.is_some(), "{listed:?}");
 
     // Enter forwards the first; the popup stays and shows it as a forward, first.
@@ -2885,7 +2886,9 @@ fn the_ports_popup_lists_the_hosts_ports_and_forwards_and_stops_them() {
     }
     app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert_eq!(app.remote.forwards.len(), 1);
-    assert_eq!(app.remote.forwards[0].rule.local, open_here);
+    // To the host's port; here the same one, unless another test took it meanwhile, when the
+    // next free one is chosen at Enter rather than failing.
+    assert_eq!(app.remote.forwards[0].rule.remote, open_here);
     let after = rows(&app);
     assert!(after[0].0.starts_with("⇄ "), "{after:?}");
     // The highlight followed it, so Enter again stops it.
