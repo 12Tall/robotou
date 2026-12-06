@@ -1,9 +1,14 @@
-//! Talking to a server: the handshake, requests, and showing one session.
+//! Talking to a server: the handshake, requests, and channels, all on one connection. A thread
+//! reads the connection and hands each reply to the request that waits for it and each channel's
+//! data to the channel, which hands the bytes back as credit once it has given them out.
 
-use std::io;
+use std::collections::HashMap;
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use interprocess::local_socket::{prelude::*, Stream};
@@ -11,59 +16,234 @@ use serde_json::Value;
 
 use crate::place::Place;
 use crate::proto::{
-    read_frame, write_frame, Event, Frame, Hello, Kind, Op, Reply, Request, SessionInfo, Welcome,
-    VERSION,
+    read_frame, write_frame, Closed, Frame, Hello, HostInfo, Kind, Op, Opened, Reply, Request,
+    SessionInfo, Welcome, CHUNK, VERSION,
 };
+use crate::window::{Taken, Window};
 
 /// How long a server just started has to begin accepting.
 const START_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// A connection to a server.
-pub struct Client {
-    stream: Stream,
-    next_id: u64,
-}
 
 fn other(message: impl Into<String>) -> io::Error {
     io::Error::other(message.into())
 }
 
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The server speaks another protocol version. Carried inside the `io::Error` that
+/// [`Client::connect`] returns; see [`other_version`].
+#[derive(Debug)]
+pub struct OtherVersion {
+    /// The server's version.
+    pub server: u32,
+    pub message: String,
+}
+
+impl std::fmt::Display for OtherVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for OtherVersion {}
+
+/// The protocol version of a server that refused this client for speaking another one.
+pub fn other_version(e: &io::Error) -> Option<u32> {
+    e.get_ref()?
+        .downcast_ref::<OtherVersion>()
+        .map(|o| o.server)
+}
+
+/// Whether `e` says that no server is listening.
+pub fn no_server(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+    )
+}
+
+/// A local socket read and written from different threads.
+struct Half(Arc<Stream>);
+
+impl Read for Half {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        (&*self.0).read(buf)
+    }
+}
+
+impl Write for Half {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        (&*self.0).write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        (&*self.0).flush()
+    }
+}
+
+/// What arrives on a channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChannelEvent {
+    Data(Vec<u8>),
+    Closed(Closed),
+}
+
+/// The client's end of a channel, as the reading thread sees it.
+struct ChannelEnd {
+    tx: Sender<ChannelEvent>,
+    window: Arc<Window>,
+}
+
+/// The connection, shared by the client's handles and its reading thread.
+struct Shared {
+    writer: Mutex<Box<dyn Write + Send>>,
+    next_id: AtomicU64,
+    replies: Mutex<HashMap<u64, Sender<Reply>>>,
+    channels: Mutex<HashMap<u32, ChannelEnd>>,
+    /// Channels a reply has opened, until the request that asked takes them.
+    opened: Mutex<HashMap<u32, Receiver<ChannelEvent>>>,
+    welcome: Welcome,
+}
+
+impl Shared {
+    fn send(&self, frame: &Frame) -> io::Result<()> {
+        write_frame(&mut *lock(&self.writer), frame)
+    }
+
+    fn send_request(&self, op: Op, waiter: Option<Sender<Reply>>) -> io::Result<()> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        if let Some(waiter) = waiter {
+            lock(&self.replies).insert(id, waiter);
+        }
+        let sent = self.send(&Frame::json(Kind::Request, &Request { id, op }));
+        if sent.is_err() {
+            lock(&self.replies).remove(&id);
+        }
+        sent
+    }
+
+    /// The connection ended: every waiter hears it.
+    fn end(&self) {
+        lock(&self.replies).clear();
+        for (_, end) in lock(&self.channels).drain() {
+            end.window.close();
+        }
+        lock(&self.opened).clear();
+    }
+}
+
+/// Says goodbye when the last handle of a client goes, so the server lets go of the connection
+/// (the reading thread holds the connection too, and would keep it open).
+struct Goodbye(Arc<Shared>);
+
+impl Drop for Goodbye {
+    fn drop(&mut self) {
+        let _ = self.0.send_request(Op::Bye, None);
+    }
+}
+
+/// A connection to a server. Cloning it gives another handle on the same connection.
+#[derive(Clone)]
+pub struct Client {
+    shared: Arc<Shared>,
+    _goodbye: Arc<Goodbye>,
+}
+
+/// Sends `Hello` with `token` and reads the `Welcome`.
+fn handshake(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    token: String,
+) -> io::Result<Welcome> {
+    write_frame(
+        writer,
+        &Frame::json(
+            Kind::Hello,
+            &Hello {
+                version: VERSION,
+                token,
+            },
+        ),
+    )?;
+    let welcome: Welcome = match read_frame(reader)? {
+        Some(frame) if frame.kind == Kind::Welcome => frame.parse()?,
+        _ => return Err(other("the server did not answer")),
+    };
+    if let Some(error) = &welcome.error {
+        let message = format!("the server refused: {error}");
+        if welcome.version != VERSION {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                OtherVersion {
+                    server: welcome.version,
+                    message,
+                },
+            ));
+        }
+        return Err(other(message));
+    }
+    Ok(welcome)
+}
+
 impl Client {
     /// Connects to the server at `place`. An error of kind `NotFound` or `ConnectionRefused`
-    /// means no server runs there.
+    /// means no server runs there; [`other_version`] tells a server of another version.
     pub fn connect(place: &Place) -> io::Result<Client> {
-        let stream = place.connect()?;
+        let stream = Arc::new(place.connect()?);
         let token = place.read_token().unwrap_or_default();
         // Named pipes have no timeouts: there the handshake waits as long as it takes.
         let _ = stream.set_recv_timeout(Some(Duration::from_secs(10)));
-        write_frame(
-            &mut &stream,
-            &Frame::json(
-                Kind::Hello,
-                &Hello {
-                    version: VERSION,
-                    token,
-                },
-            ),
-        )?;
-        let welcome: Welcome = match read_frame(&mut &stream)? {
-            Some(frame) if frame.kind == Kind::Welcome => frame.parse()?,
-            _ => return Err(other("the server did not answer")),
-        };
-        if let Some(error) = welcome.error {
-            return Err(other(format!("the server refused: {error}")));
-        }
+        let (mut reader, mut writer) = (Half(Arc::clone(&stream)), Half(Arc::clone(&stream)));
+        let welcome = handshake(&mut reader, &mut writer, token)?;
         let _ = stream.set_recv_timeout(None);
-        Ok(Client { stream, next_id: 1 })
+        Ok(Client::start(Box::new(reader), Box::new(writer), welcome))
+    }
+
+    /// Talks to a server over `reader` and `writer`, e.g. the pipes of
+    /// `ssh host -- robotou server stdio`, which adds the token.
+    pub fn over(
+        mut reader: impl Read + Send + 'static,
+        mut writer: impl Write + Send + 'static,
+    ) -> io::Result<Client> {
+        let welcome = handshake(&mut reader, &mut writer, String::new())?;
+        Ok(Client::start(Box::new(reader), Box::new(writer), welcome))
+    }
+
+    fn start(
+        reader: Box<dyn Read + Send>,
+        writer: Box<dyn Write + Send>,
+        welcome: Welcome,
+    ) -> Client {
+        let shared = Arc::new(Shared {
+            writer: Mutex::new(writer),
+            next_id: AtomicU64::new(1),
+            replies: Mutex::new(HashMap::new()),
+            channels: Mutex::new(HashMap::new()),
+            opened: Mutex::new(HashMap::new()),
+            welcome,
+        });
+        {
+            let shared = Arc::clone(&shared);
+            std::thread::spawn(move || read_all(&shared, reader));
+        }
+        Client {
+            _goodbye: Arc::new(Goodbye(Arc::clone(&shared))),
+            shared,
+        }
     }
 
     /// Connects to the server at `place`, starting it from `exe` (`exe server run`) when none
-    /// answers.
+    /// answers. A server of an older version with no sessions is stopped and replaced; with
+    /// sessions it is left alone, and the error says how to end them.
     pub fn connect_or_start(place: &Place, exe: &Path) -> io::Result<Client> {
         match Client::connect(place) {
             Ok(client) => return Ok(client),
-            Err(e) if !no_server(&e) => return Err(e),
-            Err(_) => {}
+            Err(e) => match other_version(&e) {
+                Some(old) if old < VERSION => crate::legacy::replace(place)?,
+                _ if no_server(&e) => {}
+                _ => return Err(e),
+            },
         }
         start(place, exe)?;
         let since = Instant::now();
@@ -78,42 +258,66 @@ impl Client {
         }
     }
 
-    fn send_request(&mut self, op: Op) -> io::Result<u64> {
-        let id = self.next_id;
-        self.next_id += 1;
-        write_frame(
-            &mut &self.stream,
-            &Frame::json(Kind::Request, &Request { id, op }),
-        )?;
-        Ok(id)
+    /// The server's welcome: its version and machine.
+    pub fn welcome(&self) -> &Welcome {
+        &self.shared.welcome
     }
 
     /// Sends `op` and waits for its answer.
-    pub fn request(&mut self, op: Op) -> io::Result<Value> {
-        let id = self.send_request(op)?;
-        loop {
-            let frame = read_frame(&mut &self.stream)?.ok_or_else(|| other("the server went"))?;
-            if frame.kind != Kind::Reply {
-                continue;
-            }
-            let reply: Reply = frame.parse()?;
-            if reply.id != id {
-                continue;
-            }
-            return match (reply.ok, reply.error) {
-                (_, Some(error)) => Err(other(error.message)),
-                (ok, None) => Ok(ok.unwrap_or(Value::Null)),
-            };
+    pub fn request(&self, op: Op) -> io::Result<Value> {
+        let (tx, rx) = channel();
+        self.shared.send_request(op, Some(tx))?;
+        let reply = rx.recv().map_err(|_| other("the server went"))?;
+        match (reply.ok, reply.error) {
+            (_, Some(error)) => Err(other(error.message)),
+            (ok, None) => Ok(ok.unwrap_or(Value::Null)),
         }
     }
 
+    /// Sends `op` without waiting for the answer.
+    pub fn notify(&self, op: Op) -> io::Result<()> {
+        self.shared.send_request(op, None)
+    }
+
+    /// Sends `op`, which opens a channel, and returns the channel with the reply.
+    pub fn open(&self, op: Op) -> io::Result<(Channel, Opened)> {
+        let value = self.request(op)?;
+        let opened: Opened = serde_json::from_value(value).map_err(io::Error::other)?;
+        let rx = lock(&self.shared.opened)
+            .remove(&opened.channel)
+            .ok_or_else(|| other("the server went"))?;
+        let window = lock(&self.shared.channels)
+            .get(&opened.channel)
+            .map(|end| Arc::clone(&end.window))
+            .unwrap_or_else(|| {
+                // Already ended: sending on it does nothing.
+                let window = Arc::new(Window::default());
+                window.close();
+                window
+            });
+        Ok((
+            Channel {
+                client: self.clone(),
+                id: opened.channel,
+                rx: Arc::new(Mutex::new(rx)),
+                window,
+            },
+            opened,
+        ))
+    }
+
+    /// The machine the server runs on.
+    pub fn info(&self) -> io::Result<HostInfo> {
+        serde_json::from_value(self.request(Op::Info)?).map_err(io::Error::other)
+    }
+
     /// The sessions running.
-    pub fn list(&mut self) -> io::Result<Vec<SessionInfo>> {
+    pub fn list(&self) -> io::Result<Vec<SessionInfo>> {
         serde_json::from_value(self.request(Op::List)?).map_err(io::Error::other)
     }
 
     /// Ends the session `name`.
-    pub fn kill(&mut self, name: &str) -> io::Result<()> {
+    pub fn kill(&self, name: &str) -> io::Result<()> {
         self.request(Op::Kill {
             name: name.to_string(),
         })
@@ -121,40 +325,129 @@ impl Client {
     }
 
     /// Ends every session and the server.
-    pub fn stop(&mut self) -> io::Result<()> {
+    pub fn stop(&self) -> io::Result<()> {
         self.request(Op::Stop).map(drop)
     }
 
     /// Shows the session `name` (made in `cwd` with `shell`, the default shell when empty, if it
     /// is not there). The first output is its current screen.
     pub fn attach(
-        mut self,
+        &self,
         name: &str,
         cwd: &str,
         shell: &str,
         rows: u16,
         cols: u16,
     ) -> io::Result<Attached> {
-        self.request(Op::Attach {
+        let (channel, _) = self.open(Op::Attach {
             name: name.to_string(),
             cwd: cwd.to_string(),
             shell: shell.to_string(),
             rows,
             cols,
         })?;
-        Ok(Attached {
-            stream: Arc::new(self.stream),
-            write: Arc::new(Mutex::new(self.next_id)),
-        })
+        Ok(Attached { channel })
     }
 }
 
-/// Whether `e` says that no server is listening.
-pub fn no_server(e: &io::Error) -> bool {
-    matches!(
-        e.kind(),
-        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-    )
+/// Reads the connection until it ends, handing out what comes.
+fn read_all(shared: &Shared, mut reader: Box<dyn Read + Send>) {
+    while let Ok(Some(frame)) = read_frame(&mut reader) {
+        match frame.kind {
+            Kind::Reply => {
+                let Ok(reply) = frame.parse::<Reply>() else {
+                    break;
+                };
+                // Registered before the reply is handed on, so the channel's first data, which
+                // may come right behind it, has somewhere to go.
+                if let Some(id) = reply.opened() {
+                    let (tx, rx) = channel();
+                    let window = Arc::new(Window::default());
+                    lock(&shared.channels).insert(id, ChannelEnd { tx, window });
+                    lock(&shared.opened).insert(id, rx);
+                }
+                if let Some(waiter) = lock(&shared.replies).remove(&reply.id) {
+                    let _ = waiter.send(reply);
+                }
+            }
+            Kind::Data => {
+                let Ok((id, bytes)) = frame.channel() else {
+                    break;
+                };
+                if let Some(end) = lock(&shared.channels).get(&id) {
+                    let _ = end.tx.send(ChannelEvent::Data(bytes.to_vec()));
+                }
+            }
+            Kind::Credit => {
+                let Ok((id, n)) = frame.parse_credit() else {
+                    break;
+                };
+                if let Some(end) = lock(&shared.channels).get(&id) {
+                    end.window.give(n);
+                }
+            }
+            Kind::Close => {
+                let Ok((id, how)) = frame.parse_close() else {
+                    break;
+                };
+                if let Some(end) = lock(&shared.channels).remove(&id) {
+                    end.window.close();
+                    let _ = end.tx.send(ChannelEvent::Closed(how));
+                }
+            }
+            _ => break,
+        }
+    }
+    shared.end();
+}
+
+/// A channel of a client. Cloning it gives another handle on the same channel.
+#[derive(Clone)]
+pub struct Channel {
+    client: Client,
+    id: u32,
+    rx: Arc<Mutex<Receiver<ChannelEvent>>>,
+    window: Arc<Window>,
+}
+
+impl Channel {
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
+    /// The client the channel is on.
+    pub fn client(&self) -> &Client {
+        &self.client
+    }
+
+    /// Sends `bytes`, waiting while the other end is behind. An error once the channel ended.
+    pub fn send(&self, bytes: &[u8]) -> io::Result<()> {
+        for chunk in bytes.chunks(CHUNK) {
+            match self.window.take(chunk.len(), None) {
+                Taken::Yes => self.client.shared.send(&Frame::data(self.id, chunk))?,
+                Taken::Closed | Taken::TimedOut => return Err(other("the channel ended")),
+            }
+        }
+        Ok(())
+    }
+
+    /// The next data or the end. `None` when the connection ended. Data received is handed back
+    /// to the sender as credit.
+    pub fn recv(&self) -> io::Result<Option<ChannelEvent>> {
+        let event = lock(&self.rx).recv().ok();
+        if let Some(ChannelEvent::Data(bytes)) = &event {
+            let n = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+            let _ = self.client.shared.send(&Frame::credit(self.id, n));
+        }
+        Ok(event)
+    }
+
+    /// Ends the channel from this side.
+    pub fn close(&self) -> io::Result<()> {
+        self.client
+            .shared
+            .send(&Frame::close(self.id, &Closed::default()))
+    }
 }
 
 /// What an attached session sends.
@@ -164,57 +457,38 @@ pub enum Incoming {
     Exited(u32),
 }
 
-/// A connection showing one session. Cloning it gives another handle on the same connection,
-/// so one thread can read while others write.
+/// A session shown on a channel. Cloning it gives another handle on it, so one thread can read
+/// while others write.
 #[derive(Clone)]
 pub struct Attached {
-    stream: Arc<Stream>,
-    /// Held while writing a frame; holds the next request id.
-    write: Arc<Mutex<u64>>,
+    channel: Channel,
 }
 
 impl Attached {
-    fn send(&self, frame: &Frame) -> io::Result<()> {
-        let _guard = self.write.lock().unwrap_or_else(|e| e.into_inner());
-        write_frame(&mut &*self.stream, frame)
-    }
-
     /// Types `bytes` into the session.
     pub fn input(&self, bytes: &[u8]) -> io::Result<()> {
-        self.send(&Frame::new(Kind::Input, bytes.to_vec()))
+        self.channel.send(bytes)
     }
 
-    /// Tells the session its new size. The reply is skipped by [`Attached::next`].
+    /// Tells the session its new size.
     pub fn resize(&self, rows: u16, cols: u16) -> io::Result<()> {
-        let mut next = self.write.lock().unwrap_or_else(|e| e.into_inner());
-        let id = *next;
-        *next += 1;
-        write_frame(
-            &mut &*self.stream,
-            &Frame::json(
-                Kind::Request,
-                &Request {
-                    id,
-                    op: Op::Resize { rows, cols },
-                },
-            ),
-        )
+        self.channel.client.notify(Op::Resize {
+            channel: self.channel.id,
+            rows,
+            cols,
+        })
     }
 
-    /// The next output or the session's end. `None` when the server went away.
+    /// The next output or the session's end. `None` when the server went away or stopped
+    /// showing it.
     pub fn next(&self) -> io::Result<Option<Incoming>> {
-        loop {
-            let Some(frame) = read_frame(&mut &*self.stream)? else {
-                return Ok(None);
-            };
-            match frame.kind {
-                Kind::Output => return Ok(Some(Incoming::Output(frame.body))),
-                Kind::Event => match frame.parse::<Event>()? {
-                    Event::Exited { code } => return Ok(Some(Incoming::Exited(code))),
-                },
-                _ => continue,
-            }
-        }
+        Ok(match self.channel.recv()? {
+            Some(ChannelEvent::Data(bytes)) => Some(Incoming::Output(bytes)),
+            Some(ChannelEvent::Closed(Closed {
+                code: Some(code), ..
+            })) => Some(Incoming::Exited(code)),
+            Some(ChannelEvent::Closed(_)) | None => None,
+        })
     }
 }
 

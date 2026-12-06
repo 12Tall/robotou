@@ -1,6 +1,6 @@
 # M8 — One server per host
 
-Status: design accepted by the user (2026-12-06), with kept jobs and session management; M8-2 next. Follows [M7.6](m7.6-server.md).
+Status: design accepted by the user (2026-12-06), with kept jobs and session management. M8-2 built. Follows [M7.6](m7.6-server.md).
 
 ## Why
 
@@ -75,10 +75,16 @@ connection carries many streams:
 | --- | --- |
 | `Hello` / `Welcome` | as v1; `version: 2`; `Welcome` also carries the host information (below) |
 | `Request` / `Reply` | as v1, JSON with `id` |
-| `Data` (new) | 4-byte channel id, then raw bytes: terminal output and input, process stdin/stdout/stderr (a 1-byte stream tag), forwarded TCP bytes, file contents |
-| `Credit` (new) | channel id and a byte count: the reader may be sent that much more |
-| `Close` (new) | channel id and how it ended (exit code, signal, error) |
-| `Event` | JSON: file changes from watches, a session's end |
+| `Data` (new, 8) | 4-byte channel id, then raw bytes: terminal output and input; later process stdin/stdout/stderr (a 1-byte stream tag), forwarded TCP bytes, file contents |
+| `Credit` (new, 9) | channel id and a 4-byte count: the reader takes that much more |
+| `Close` (new, 10) | channel id, then JSON `{ code?, error? }`: how it ended |
+| `Event` | JSON: file changes from watches (M8-3); a terminal's end is now its channel's `Close` |
+
+As built in M8-2: the server opens every channel and names it in its reply (`{ "channel": N }`),
+and the client registers a channel when it reads that reply, so the data right behind it has
+somewhere to go. `Input`/`Output` of version 1 are gone; `resize` names its channel; `bye` ends a
+connection (a client's reading thread would otherwise keep it open). A terminal whose client
+takes nothing back for 30 seconds is closed with `too far behind`.
 
 **Flow control.** Each channel has a window (256 KiB to start); a sender stops when it has used
 its credit, and the reader grants more as it consumes. A big file read or a chatty language

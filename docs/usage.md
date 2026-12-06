@@ -286,8 +286,10 @@ hides the terminal panel; showing it again starts a fresh shell.
 alike, so it can outlive robotou. The server is `robotou server`: robotou starts it when it first
 needs it, it keeps the shells (and what runs in them) with their screens, and it exits by itself a
 minute after its last shell ends. `robotou server list`, `kill <name>`, `stop` and `status` work
-from any terminal; `robotou server uninstall` stops it and removes its files. Shells that robotou kept in tmux before (`tmux -L robotou`) stay there and are
-still reattached and listed:
+from any terminal; `robotou server uninstall` stops it and removes its files. A server left by an
+older robotou (before M8) is replaced when it keeps no shells; while it keeps some, new shells say
+so, and `robotou server stop` ends them (`status` counts them). Shells that robotou kept in tmux
+before (`tmux -L robotou`) stay there and are still reattached and listed:
 
 - `detach` (Ctrl+Alt+D) quits and leaves the shells running, here and on a host; what runs in
   them goes on;

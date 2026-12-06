@@ -1,19 +1,24 @@
 //! robotou server: a per-user daemon that keeps terminal sessions running while robotou is
 //! closed or its connection to a host is down, on Linux and Windows. robotou shows a
-//! session by running `robotou server attach <name>` where it ran `tmux attach` before. See
-//! `docs/milestones/m7.6-server.md`.
+//! session by running `robotou server attach <name>` where it ran `tmux attach` before. Protocol
+//! version 2 carries many channels on one connection, also over SSH (`robotou server stdio`).
+//! See `docs/milestones/m7.6-server.md` and `docs/milestones/m8-host-server.md`.
 
 pub mod attach;
 pub mod cli;
 pub mod client;
 pub mod daemon;
+pub mod host;
+pub mod legacy;
 pub mod place;
 pub mod proto;
+pub mod stdio;
+pub mod window;
 
-pub use client::{Attached, Client, Incoming};
+pub use client::{Attached, Channel, ChannelEvent, Client, Incoming};
 pub use daemon::{default_shell, take_queries};
 pub use place::Place;
-pub use proto::SessionInfo;
+pub use proto::{HostInfo, SessionInfo};
 
 #[cfg(test)]
 mod tests;

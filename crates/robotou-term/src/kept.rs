@@ -138,7 +138,7 @@ pub fn attached(name: &str) -> bool {
 
 /// Ends the session `name` (and what runs in it). Nothing when it is gone already.
 pub fn end(name: &str) {
-    if let Some(mut client) = server().and_then(|s| Client::connect(&s.place).ok()) {
+    if let Some(client) = server().and_then(|s| Client::connect(&s.place).ok()) {
         let _ = client.kill(name);
     }
     if tmux_available() {
@@ -156,7 +156,7 @@ pub fn current_dir(name: &str) -> Option<String> {
 pub fn list() -> Vec<TmuxSession> {
     let mut sessions: Vec<TmuxSession> = server()
         .and_then(|s| Client::connect(&s.place).ok())
-        .and_then(|mut client| client.list().ok())
+        .and_then(|client| client.list().ok())
         .unwrap_or_default()
         .into_iter()
         .map(|s| TmuxSession {
