@@ -39,7 +39,7 @@ pub(crate) fn open_on_server(
 
 /// A workspace to open once the connection is up.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct PendingOpen {
+pub(crate) struct PendingOpen {
     /// Names the cache directory: a profile id, or the destination.
     key: String,
     /// The root on the host; the home directory when `None`.
@@ -99,7 +99,7 @@ pub struct RemoteState {
     pub workspace: Option<RemoteWorkspace>,
     /// Calls of the agent and plugins whose paths the host is checking, oldest first.
     pub path_checks: std::collections::VecDeque<crate::agent_remote::PathCheck>,
-    pending_open: Option<PendingOpen>,
+    pub(crate) pending_open: Option<PendingOpen>,
     /// Port forwards of the current connection.
     pub forwards: Vec<robotou_remote::forward::Forward>,
     /// The `ssh` a workspace's files, terminals, language servers and forwards run (the
@@ -541,6 +541,7 @@ impl App {
             self.remote_close();
         }
         self.remote.pending_open = None;
+        self.remote.deploy.open_after = None;
         self.stop_forwards();
         let mut conn = Connection::new(destination, Arc::clone(&self.remote.transport))
             .with_linker(self.remote.linker.clone().unwrap_or_else(|| {
@@ -554,6 +555,7 @@ impl App {
     /// Disconnects, cancelling an attempt or retry in progress, and closes the remote workspace.
     pub(crate) fn ssh_disconnect(&mut self) {
         self.remote.pending_open = None;
+        self.remote.deploy.open_after = None;
         self.stop_forwards();
         if self.remote.workspace.is_some() {
             self.remote_close();
@@ -576,9 +578,10 @@ impl App {
             ConnectionState::Connected(caps) => caps,
             // The workspace needs the host's server: say how to get it there.
             ConnectionState::NoServer(_) | ConnectionState::OldServer { .. } => {
-                if self.remote.pending_open.take().is_some() {
-                    let why = conn.state().label();
+                let why = conn.state().label();
+                if let Some(pending) = self.remote.pending_open.take() {
                     self.notify(t!("remote workspace not opened: {why}", why));
+                    self.offer_server(pending);
                 }
                 return;
             }

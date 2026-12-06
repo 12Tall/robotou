@@ -95,6 +95,8 @@ pub struct ServerDeploy {
     running: Option<(String, Receiver<Result<String, String>>)>,
     /// Hosts told already that they have no server.
     hinted: Vec<String>,
+    /// What to open once the connected host has its server: it was asked for before.
+    pub(crate) open_after: Option<crate::remote::PendingOpen>,
 }
 
 impl Default for ServerDeploy {
@@ -109,6 +111,7 @@ impl Default for ServerDeploy {
             armed: None,
             running: None,
             hinted: Vec::new(),
+            open_after: None,
         }
     }
 }
@@ -141,9 +144,71 @@ impl App {
         }
     }
 
+    /// `pending` cannot open: its host has no robotou server, or one too old. Asks whether to put
+    /// it there, and keeps `pending` to open after.
+    pub(crate) fn offer_server(&mut self, pending: crate::remote::PendingOpen) {
+        self.remote.deploy.open_after = Some(pending);
+        let Some(conn) = self.remote.connection.as_ref() else {
+            return;
+        };
+        let (caps, old) = match conn.state() {
+            ConnectionState::NoServer(caps) => (caps, false),
+            ConnectionState::OldServer { caps, .. } => (caps, true),
+            _ => return,
+        };
+        // With something else open, the messages on the status line say it.
+        if deploy::target_for(caps).is_none()
+            || self.remote.deploy.running.is_some()
+            || !matches!(self.mode, crate::modes::Mode::Normal)
+        {
+            return;
+        }
+        let destination = conn.destination().to_string();
+        let path = deploy::reported_path(&caps.home, caps.is_windows());
+        let (question, install) = if old {
+            (
+                t!(
+                    "The robotou server on {destination} is too old",
+                    destination
+                ),
+                t!("Upgrade it and open the folder (its terminals end, kept jobs go on)"),
+            )
+        } else {
+            (
+                t!("{destination} needs robotou's server", destination),
+                t!(
+                    "Install it and open the folder (about 10 MB, to {path})",
+                    path
+                ),
+            )
+        };
+        let item = |label: String, command: String| robotou_core::MenuItem {
+            key: String::new(),
+            label,
+            command: command.as_str().into(),
+        };
+        let mut menu = crate::context_menu::ContextMenu {
+            items: vec![
+                item(install, format!("remote.server_install {destination}")),
+                item(t!("Not now"), String::new()),
+            ],
+            // It opens by itself: an Enter meant for something else must not install.
+            selected: 1,
+            question: Some(question),
+            ..Default::default()
+        };
+        let area = menu.area(self.screen);
+        menu.at = (
+            self.screen.x + self.screen.width.saturating_sub(area.width) / 2,
+            self.screen.y + self.screen.height.saturating_sub(area.height) / 3,
+        );
+        self.mode = crate::modes::Mode::Context(menu);
+    }
+
     /// `remote server install`: the first time says what it would do; the second, within 30
-    /// seconds, does it in the background.
-    pub(crate) fn remote_server_install(&mut self) {
+    /// seconds, does it in the background. `agreed` names the host for which the question of
+    /// [`App::offer_server`] was answered: that is not asked again.
+    pub(crate) fn remote_server_install(&mut self, agreed: Option<&str>) {
         let (destination, caps) = match self.connected_host() {
             Ok(host) => host,
             Err(why) => return self.notify(why),
@@ -163,7 +228,9 @@ impl App {
             ));
         };
         let path = deploy::reported_path(&caps.home, caps.is_windows());
-        if !self.remote.deploy.confirmed("install", &destination) {
+        if agreed != Some(destination.as_str())
+            && !self.remote.deploy.confirmed("install", &destination)
+        {
             return self.notify(if upgrade {
                 t!(
                     "remote server install upgrades the robotou server on {destination}: it downloads the newest robotou for {target}, checks its SHA-256, uploads it to {path} and stops the server running, whose terminals end (kept jobs go on): run it again to confirm",
@@ -282,6 +349,7 @@ impl App {
             .and_then(|(destination, rx)| rx.try_recv().ok().map(|r| (destination.clone(), r)));
         if let Some((destination, result)) = finished {
             self.remote.deploy.running = None;
+            let installed = result.is_ok();
             match result {
                 Ok(message) => self.notify(message),
                 Err(why) => self.notify(t!(
@@ -293,6 +361,9 @@ impl App {
             if let Some(conn) = self.remote.connection.as_mut() {
                 if conn.destination() == destination {
                     conn.connect();
+                    if installed {
+                        self.remote.pending_open = self.remote.deploy.open_after.take();
+                    }
                 }
             }
             changed = true;

@@ -3300,6 +3300,72 @@ fn a_host_without_a_server_is_offered_it_which_installs_on_the_second_ask() {
     );
 }
 
+/// A host that has robotou's server once [`SERVER_PUT`] is set.
+struct GetsServer;
+
+static SERVER_PUT: AtomicBool = AtomicBool::new(false);
+
+impl Transport for GetsServer {
+    fn run(&self, _: &str, _: &str, _: Duration, _: &AtomicBool) -> Result<RunOutput, SshError> {
+        if SERVER_PUT.load(Ordering::SeqCst) {
+            probe_ok()
+        } else {
+            probe_report("")
+        }
+    }
+}
+
+#[test]
+fn opening_a_folder_on_a_host_without_a_server_offers_it_and_opens_the_folder_after() {
+    new_host("offer");
+    let (mut app, _) = app_with(probe_ok());
+    app.remote.transport = Arc::new(GetsServer);
+    app.remote.open_files = open_host_files;
+    app.remote.cache_base = Some(scratch("cache-offer"));
+    app.remote.deploy.install = |job, _, _, _| {
+        assert_eq!(job.destination, "deb@dev");
+        SERVER_PUT.store(true, Ordering::SeqCst);
+        Ok("/home/deb/.robotou/bin/robotou (abc1234)".into())
+    };
+    let asked = |app: &App| match &app.mode {
+        Mode::Context(menu) => menu.question.clone().unwrap_or_default(),
+        _ => String::new(),
+    };
+    app.execute("remote.open", vec!["dev".into()]).unwrap();
+    settle(&mut app);
+    assert_eq!(asked(&app), "deb@dev needs robotou's server");
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    let shown = format!("{:?}", terminal.backend().buffer());
+    for text in [
+        "needs robotou's server",
+        "/home/deb/.robotou/bin/robotou",
+        "Not now",
+    ] {
+        assert!(shown.contains(text), "{text}: {shown}");
+    }
+    assert!(!shown.contains("all actions"));
+
+    // Enter alone installs nothing.
+    press(&mut app, KeyCode::Enter);
+    for _ in 0..5 {
+        app.tick();
+    }
+    assert!(matches!(app.mode, Mode::Normal) && app.remote.workspace.is_none());
+    assert!(!SERVER_PUT.load(Ordering::SeqCst));
+
+    // Asked for again, and agreed to: no second question, and the folder opens.
+    app.execute("remote.open", vec!["dev".into()]).unwrap();
+    settle(&mut app);
+    assert!(!asked(&app).is_empty());
+    press(&mut app, KeyCode::Up);
+    press(&mut app, KeyCode::Enter);
+    wait_until(&mut app, "the folder did not open", |app| {
+        app.remote.workspace.is_some()
+    });
+    assert!(matches!(app.mode, Mode::Normal));
+}
+
 #[test]
 fn install_upgrades_a_server_refuses_hosts_without_a_build_and_needs_a_connection() {
     let (mut app, _) = app_with(probe_report(""));

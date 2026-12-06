@@ -536,8 +536,9 @@ accept key or agent login without a prompt. Host key checking is never turned of
 While connected, the status line shows the host and what it has, e.g.
 `SSH dev: connected · Linux x86_64 · robotou server · git`. A host without robotou's server
 shows `no robotou server: remote server install`, and one whose server is too old for this
-robotou says so; a workspace does not open on either until `remote server install` puts the
-right server there. An unreachable host, or one whose
+robotou says so; a workspace does not open on either until it has the right server. `remote open`
+asks whether to put it there, and opens the folder after; or type `remote server install` in the
+command line (Alt+A), twice to confirm. An unreachable host, or one whose
 connection is lost, is tried again by itself up to 3 times with a countdown (1 s, 2 s, 4 s); then
 it gives up, says so, and `ssh connect <host>` tries again. An unknown or changed host key, or a login that
 needs a password, shows `action needed` and is never retried.

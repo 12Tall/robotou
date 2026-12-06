@@ -29,6 +29,9 @@ pub struct ContextMenu {
     pub keys: Vec<String>,
     /// Entries that do nothing in the focused pane, shown dimmed.
     pub dimmed: Vec<bool>,
+    /// A question robotou asks, its answers the entries: without `all actions…`. An answer with no
+    /// command only closes it.
+    pub question: Option<String>,
 }
 
 /// The palette entry every menu ends with.
@@ -47,7 +50,11 @@ impl ContextMenu {
                     self.keys.get(i).cloned().unwrap_or_default(),
                 )
             })
-            .chain([(String::new(), tr(ALL_ACTIONS).to_string(), String::new())])
+            .chain(
+                self.question
+                    .is_none()
+                    .then(|| (String::new(), tr(ALL_ACTIONS).to_string(), String::new())),
+            )
             .collect()
     }
 
@@ -71,7 +78,9 @@ impl ContextMenu {
             .unwrap_or(0);
         // Each row is " letter  label   key " with letters padded to the widest, inside the
         // border.
-        let width = ((self.key_width() + label + self.keys_width() + 6) as u16).min(screen.width);
+        let title = self.question.as_ref().map_or(0, |q| q.width() + 4);
+        let width = (self.key_width() + label + self.keys_width() + 6).max(title);
+        let width = (width as u16).min(screen.width);
         let height = ((rows.len() + 2) as u16).min(screen.height);
         let x = self.at.0.min(screen.right().saturating_sub(width));
         let y = self.at.1.min(screen.bottom().saturating_sub(height));
@@ -100,7 +109,7 @@ impl ContextMenu {
     }
 
     pub(crate) fn count(&self) -> usize {
-        self.items.len() + 1
+        self.items.len() + usize::from(self.question.is_none())
     }
 }
 
@@ -134,6 +143,9 @@ pub fn render(frame: &mut Frame, screen: Rect, menu: &ContextMenu) {
     let mut block = Block::bordered();
     if let Some(index) = menu.bar {
         block = block.title(format!(" {} ", tr(crate::menubar::MENUS[index].0)));
+    }
+    if let Some(question) = &menu.question {
+        block = block.title(format!(" {question} "));
     }
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
@@ -200,6 +212,8 @@ impl App {
             return;
         }
         match menu.items.get(index) {
+            Some(item) if item.command.0.is_empty() => {}
+            None if menu.question.is_some() => {}
             Some(item) => {
                 // A menu's command may carry its arguments: `palette.open @`.
                 let mut words = item.command.0.split_whitespace().map(str::to_string);

@@ -212,6 +212,7 @@ impl App {
             bar: Some(index),
             keys,
             dimmed,
+            question: None,
         });
     }
 }
