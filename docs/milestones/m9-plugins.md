@@ -1,7 +1,8 @@
 # M9 — Plugins (proposal)
 
 Status: **design decided by the user (2026-12-06)**: all five questions as recommended (see
-"Decided with the user" at the end). Being built step by step (M9-2 onward). Follows the roadmap
+"Decided with the user" at the end). Being built step by step: M9-2 is built (#180); see "As
+built" below for where it differs from this sketch. Follows the roadmap
 item "Plugin system: define extension API and permissions before implementation".
 
 ## Why
@@ -144,6 +145,17 @@ the same for local and remote workspaces, and cannot touch the host beyond its p
 | M9-3 | the agent: plugin tools and MCP servers (`[mcp.<name>]`) as tools, with the agent's usual confirmation for tools that change things |
 | M9-4 | files, editor and process requests with their permissions, in local and remote workspaces; events (`saved`, `changed`, `workspace`) |
 | M9-5 | Settings' Plugins section, `ui/pick`, a sample plugin in `examples/plugins/` (Python), docs; acceptance with the sample in a local and a remote workspace |
+
+## As built
+
+- **M9-2 (#180)**: crate `robotou-plugin` (manifest, discovery, grants in `<data>/plugins.json`,
+  the running program with its log and back-off) and the app's `plugin list|enable|disable|reload`.
+  Two changes from the sketch: a plugin's **commands are declared in `plugin.toml`**
+  (`[[commands]] id, title, args`), not returned by `initialize`, so they are in the palette
+  without starting it, and it starts on its first command; and messages are **one JSON object
+  per line** (MCP's stdio framing), not LSP's `Content-Length` headers. `initialize` is
+  answered with `{}`. Requests of later steps are answered with an error until built.
+  Documented in usage.md ("Plugins").
 
 ## Decided with the user (2026-12-06)
 
