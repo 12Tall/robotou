@@ -83,7 +83,8 @@ servers. The Sessions tab manages a workspace's terminals and jobs here and on t
       session's office tab is dropped when it loads.
 - [ ] ~~Chromium browser mode~~ (#76): removed on 2026-12-05 to focus on the terminal and the
       backend; the browser is text only (no JavaScript, no pixel view).
-- [ ] Plugin system: define extension API and permissions before implementation.
+- [ ] Plugin system: define extension API and permissions before implementation. Proposal:
+      [M9](milestones/m9-plugins.md), waiting for the user's decisions.
 
 ### Current limits to revisit only if needed
 
