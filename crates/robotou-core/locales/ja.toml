@@ -1563,7 +1563,7 @@
 "{path} exists: files download --overwrite replaces it" = "{path} はすでにあります。files download --overwrite で置き換えます"
 "{path} exists; untick Create to open it" = "{path} はすでにあります。開くには「作成」のチェックを外してください"
 "{path} has unsaved changes; not reloaded" = "{path} に未保存の変更があります。再読み込みしませんでした"
-"{path} changed on disk; you have unsaved changes here" = "{path} がディスク上で変更されました。ここに未保存の変更があります"
+"{name} changed on disk; you have unsaved changes here" = "{name} がディスク上で変更されました。ここに未保存の変更があります"
 "{path} is not a file; tick Create to make it" = "{path} はファイルではありません。作るには「作成」にチェックを入れてください"
 "{path} is not a folder" = "{path} はフォルダーではありません"
 "{path} is not a regular file (symlinks are not edited here)" = "{path} は通常のファイルではありません（シンボリックリンクはここでは編集しません）"

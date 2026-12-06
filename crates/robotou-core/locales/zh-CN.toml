@@ -1563,7 +1563,7 @@
 "{path} exists: files download --overwrite replaces it" = "{path} 已存在：files download --overwrite 可替换它"
 "{path} exists; untick Create to open it" = "{path} 已存在；取消勾选“新建”即可打开"
 "{path} has unsaved changes; not reloaded" = "{path} 有未保存的更改；未重新加载"
-"{path} changed on disk; you have unsaved changes here" = "{path} 已在磁盘上更改；此处有未保存的更改"
+"{name} changed on disk; you have unsaved changes here" = "{name} 已在磁盘上更改；此处有未保存的更改"
 "{path} is not a file; tick Create to make it" = "{path} 不是文件；勾选“新建”即可创建"
 "{path} is not a folder" = "{path} 不是文件夹"
 "{path} is not a regular file (symlinks are not edited here)" = "{path} 不是普通文件（此处不编辑符号链接）"

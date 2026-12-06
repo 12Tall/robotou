@@ -352,9 +352,13 @@ impl EditorPane {
         }
         if buffer.dirty() {
             if self.disk_warned.insert(path.to_path_buf()) {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string());
                 ctx.notify(t!(
-                    "{path} changed on disk; you have unsaved changes here",
-                    path = path.display()
+                    "{name} changed on disk; you have unsaved changes here",
+                    name
                 ));
             }
             return;
