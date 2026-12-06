@@ -107,7 +107,7 @@ fn server_connections(host: &str) -> Vec<u32> {
 /// 2. a workspace on the host: its files tree follows a file made on the host, with no refresh;
 /// 3. a file opened from go-to-file is edited and saved to the host; a change made on the host
 ///    meanwhile stops a save; a save that fails keeps the text, and `remote push` sends it; then
-///    a change made on the host shows in the open file by itself;
+///    a change made on the host shows in the open file by itself, with git's change mark;
 /// 4. the git panel shows the host's repository;
 /// 5. a loop in the remote terminal keeps running while the connection is lost (its `ssh`
 ///    killed), and the terminal shows the same session again, not a second one;
@@ -219,6 +219,20 @@ fn the_m8_gate_on_a_real_host() {
         &format!("printf 'followed-from-host-5e1\\n' > '{file}'"),
     );
     app.wait_for("followed-from-host-5e1");
+    // It differs from the host's last commit: its line gets a change mark from git there.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !app
+        .contents()
+        .lines()
+        .any(|l| l.contains("▎") && l.contains("followed-from-host-5e1"))
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no change mark beside the changed line:\n{}",
+            app.contents()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
 
     // 4. The git panel shows the host's repository.
     let head = on_host(

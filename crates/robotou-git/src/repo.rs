@@ -541,10 +541,31 @@ fn parse_range(text: &str) -> (usize, usize) {
     }
 }
 
-/// Gutter marks for the file at `path`, found by discovering its repository. Empty when the file
-/// is not in a repository or git fails. Meant to run on a short-lived thread.
+/// Where git runs for the files under one local folder: a remote workspace's cache, whose
+/// repository is on the host. Set while such a workspace is open.
+static MARKS_HOST: std::sync::Mutex<Option<(PathBuf, Arc<dyn GitHost>)>> =
+    std::sync::Mutex::new(None);
+
+/// Sets where the gutter marks of the files under `root` come from: `host` (git on a remote
+/// workspace's host, its cache seen as `root`), or, with `None`, this machine for every file.
+pub fn use_marks_host(host: Option<(PathBuf, Arc<dyn GitHost>)>) {
+    *MARKS_HOST.lock().unwrap_or_else(|e| e.into_inner()) = host;
+}
+
+/// Gutter marks for the file at `path`, found by discovering its repository: on the host for a
+/// file of a remote workspace (see [`use_marks_host`]), else here. Empty when the file is not in
+/// a repository or git fails. Meant to run on a short-lived thread.
 pub fn line_marks_for(path: &Path) -> Vec<LineMark> {
-    GitRepo::discover(path)
-        .and_then(|repo| repo.diff_lines(path).ok())
+    let host = MARKS_HOST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .filter(|(root, _)| path.starts_with(root))
+        .map(|(_, host)| Arc::clone(host));
+    let repo = match host {
+        Some(host) => GitRepo::discover_with(path, host),
+        None => GitRepo::discover(path),
+    };
+    repo.and_then(|repo| repo.diff_lines(path).ok())
         .unwrap_or_default()
 }

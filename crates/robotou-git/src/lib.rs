@@ -33,8 +33,8 @@ use serde_json::Value;
 pub use changes::{Row, RowKind, Section};
 pub use graph::{layout_graph, GraphRow};
 pub use repo::{
-    git_available, line_marks_for, parse_hunks, parse_log, parse_porcelain, Change, Commit,
-    GitHost, GitOutput, GitRepo, LineMark, LocalGit, MarkKind,
+    git_available, line_marks_for, parse_hunks, parse_log, parse_porcelain, use_marks_host, Change,
+    Commit, GitHost, GitOutput, GitRepo, LineMark, LocalGit, MarkKind,
 };
 pub use view::relative_time;
 pub use worker::{GitJob, GitResult, GitWorker};
