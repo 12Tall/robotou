@@ -858,13 +858,24 @@ fn rows(table: &toml::Table, text: &str) -> Vec<Row> {
                 value: enabled.map(shown),
                 on: enabled.and_then(toml::Value::as_bool).unwrap_or(true),
             }));
-            let command_path = path(&["mcp", name, "command"]);
+            // Reached over HTTP, or run here.
+            let url_path = path(&["mcp", name, "url"]);
+            let (at, label, help, control) = if lookup(table, &url_path).is_some() {
+                (url_path, tr("address"), "Its address", Control::Text)
+            } else {
+                (
+                    path(&["mcp", name, "command"]),
+                    tr("command"),
+                    "Its command and arguments",
+                    Control::Words,
+                )
+            };
             out.push(Row::Field(Field {
-                value: lookup(table, &command_path).map(shown),
-                path: command_path,
-                label: format!("  {}", tr("command")),
-                help: "Its command and arguments",
-                control: Control::Words,
+                value: lookup(table, &at).map(shown),
+                path: at,
+                label: format!("  {label}"),
+                help,
+                control,
                 default: String::new(),
                 on: false,
             }));
@@ -1093,6 +1104,14 @@ mod tests {
             .rows
             .iter()
             .any(|row| matches!(row, Row::Button(_, _, Button::Command("plugins.list")))));
+    }
+
+    #[test]
+    fn an_mcp_server_over_http_shows_its_address() {
+        let form = Form::new("[mcp.web]\nurl = \"https://example.com/mcp\"\n");
+        let address = field(&form, "  address");
+        assert_eq!(address.value.as_deref(), Some("https://example.com/mcp"));
+        assert_eq!(address.control, Control::Text);
     }
 
     #[test]

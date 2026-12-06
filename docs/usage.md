@@ -1263,11 +1263,23 @@ env = { GITHUB_TOKEN = "..." }             # optional
 # enabled = false                          # to keep it from starting
 ```
 
-Only MCP servers over stdio are supported. The agent asks before **every** call of a tool from a
-plugin or an MCP server (the card shows the tool, who gives it and its arguments), as for
-`run_command`; "approve all" in a chat works for them as for robotou's tools. They run on this
-machine, also in a remote workspace. `plugin list` lists the MCP servers, whether they run, their
-tools and their logs (`logs/plugins/mcp-<name>.log`); one that ends is started again on its next
-tool call, with the same back-off as plugins. Reading and changing files, the editor, running
-programs, picking from a list and hearing events (saving, changes) come in later steps; until
-then they are answered with an error.
+A server reached over HTTP has an address instead of a command:
+
+```toml
+[mcp.tracker]
+url = "https://mcp.example.com/mcp"
+api_key_file = "~/.config/robotou/keys/tracker.key"   # or api_key_env, or api_key_command
+```
+
+The key, if it wants one, comes from the same places as a provider's (see "Agent") and is sent as
+`Authorization: Bearer`. It goes to that address only: redirects are not followed, and a key is not
+sent over plain `http://` except to this machine. Servers that need signing in with a browser
+(OAuth), and the older HTTP+SSE transport, are not supported. What the agent gives a tool leaves
+this machine for that server.
+
+The agent asks before **every** call of a tool from a plugin or an MCP server (the card shows the
+tool, who gives it and its arguments), as for `run_command`; "approve all" in a chat works for them
+as for robotou's tools. Plugins and servers with a command run on this machine, also in a remote
+workspace. `plugin list` lists the MCP servers, whether they run, their tools and their logs
+(`logs/plugins/mcp-<name>.log`); one that ends is started again on its next tool call, with the same
+back-off as plugins.

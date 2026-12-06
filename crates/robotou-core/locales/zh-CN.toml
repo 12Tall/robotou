@@ -502,6 +502,7 @@
 "The files tree follows changes on disk and on the host" = "文件树跟随磁盘和主机上的变化"
 "id destination root, then Enter" = "id destination root，然后按 Enter"
 "Install a newer build by itself" = "自动安装更新的版本"
+"Its address" = "其地址"
 "Its command and arguments" = "其命令与参数"
 "Keep shells running after robotou quits" = "robotou 退出后保持 shell 运行"
 "Key hints row: smart (learns), always or off" = "按键提示行：smart（会学习）、always 或 off"

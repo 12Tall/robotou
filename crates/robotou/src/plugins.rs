@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context};
 use robotou_core::command::CommandSpec;
 use robotou_core::t;
+use robotou_plugin::http::{check_url, shown_url, Key};
 use robotou_plugin::{discover, Backoff, Found, Grants, Incoming, Manifest, Plugin, Standing};
 use serde_json::{json, Value};
 
@@ -112,6 +113,8 @@ pub struct Plugins {
     tool_sources: Vec<String>,
     /// The MCP servers of config.toml.
     mcp: Vec<Manifest>,
+    /// The keys of those reached over HTTP, by name.
+    mcp_keys: HashMap<String, Key>,
     /// Why `[mcp]` of config.toml was not read.
     mcp_problem: Option<String>,
     /// Plugins' requests made with the agent's tools, by their chat id.
@@ -143,7 +146,10 @@ impl Plugins {
         };
         plugins.settings = settings_from_toml(config_text);
         match mcp_from_toml(config_text) {
-            Ok(mcp) => plugins.mcp = mcp,
+            Ok((mcp, keys)) => {
+                plugins.mcp = mcp;
+                plugins.mcp_keys = keys;
+            }
             Err(why) => plugins.mcp_problem = Some(why),
         }
         plugins.rescan();
@@ -220,15 +226,67 @@ fn open_tool_calls(running: &Running) -> Vec<(u64, String)> {
     asked.chain(queued).collect()
 }
 
-/// The MCP servers of config.toml: `[mcp.<name>]` with `command = [...]`, optional `env` (a
-/// table of strings) and `enabled` (true unless false).
-fn mcp_from_toml(text: &str) -> Result<Vec<Manifest>, String> {
+/// The key of the MCP server `name` reached over HTTP, as a provider's: `api_key_env`, else
+/// `api_key_file`, else `api_key_command`. Read when a request needs it, not here.
+fn mcp_server_key(name: &str, entry: &toml::Table) -> Result<Option<Key>, String> {
+    use robotou_agent::credential::{expand_home, KeyCommand, KeySource};
+    let text = |key: &str| match entry.get(key) {
+        None => Ok(None),
+        Some(value) => match value.as_str().map(str::trim) {
+            Some(text) if !text.is_empty() => Ok(Some(text.to_string())),
+            _ => Err(format!("[mcp.{name}] {key} must be a text")),
+        },
+    };
+    let variable = text("api_key_env")?;
+    let source = match (text("api_key_file")?, entry.get("api_key_command")) {
+        (Some(file), _) => Some(KeySource::File(expand_home(&file))),
+        (None, Some(command)) => {
+            let words: Option<Vec<String>> = command.as_array().and_then(|words| {
+                let word = |w: &toml::Value| w.as_str().map(str::to_string);
+                words.iter().map(word).collect()
+            });
+            match words {
+                Some(words) if words.first().is_some_and(|w| !w.is_empty()) => {
+                    Some(KeySource::Command(words))
+                }
+                _ => return Err(format!("[mcp.{name}] api_key_command must be words")),
+            }
+        }
+        (None, None) => None,
+    };
+    if variable.is_none() && source.is_none() {
+        return Ok(None);
+    }
+    let file_or_command = source.map(|source| KeyCommand {
+        provider: format!("mcp.{name}"),
+        source,
+    });
+    Ok(Some(std::sync::Arc::new(move |refresh| {
+        let set = variable.as_deref().and_then(|v| std::env::var(v).ok());
+        if let Some(key) = set.filter(|key| !key.is_empty()) {
+            return Ok(key);
+        }
+        match &file_or_command {
+            Some(source) => source
+                .key(refresh)
+                .map(|key| key.expose().to_string())
+                .map_err(|e| format!("{e:#}")),
+            None => Err(format!("set {}", variable.as_deref().unwrap_or(""))),
+        }
+    })))
+}
+
+/// The MCP servers of config.toml: `[mcp.<name>]` with `command = [...]` and optional `env` (a
+/// table of strings), or with `url` and optionally a key, which is given by the server's name; and
+/// `enabled` (true unless false).
+fn mcp_from_toml(text: &str) -> Result<(Vec<Manifest>, HashMap<String, Key>), String> {
     let Ok(table) = text.parse::<toml::Table>() else {
-        return Ok(Vec::new());
+        return Ok(Default::default());
     };
     let Some(mcp) = table.get("mcp") else {
-        return Ok(Vec::new());
+        return Ok(Default::default());
     };
+    let mut keys = HashMap::new();
     let mcp = mcp
         .as_table()
         .ok_or("[mcp] must hold [mcp.<name>] tables")?;
@@ -240,15 +298,38 @@ fn mcp_from_toml(text: &str) -> Result<Vec<Manifest>, String> {
         if entry.get("enabled").and_then(toml::Value::as_bool) == Some(false) {
             continue;
         }
-        let mut manifest = Manifest::parse(&format!(
-            "name = {}\ncommand = {}\n",
-            toml::Value::String(name.clone()),
-            entry
+        let url = match entry.get("url") {
+            None => None,
+            Some(_) if entry.contains_key("command") => {
+                return Err(format!("[mcp.{name}] has both command and url: keep one"))
+            }
+            Some(url) => Some(
+                url.as_str()
+                    .ok_or_else(|| format!("[mcp.{name}] url must be a text"))?
+                    .trim()
+                    .to_string(),
+            ),
+        };
+        let command = match &url {
+            // A manifest has a command; this one's is taken away again below.
+            Some(url) => toml::Value::Array(vec![url.clone().into()]),
+            None => entry
                 .get("command")
                 .cloned()
-                .unwrap_or(toml::Value::Array(Vec::new()))
+                .unwrap_or(toml::Value::Array(Vec::new())),
+        };
+        let mut manifest = Manifest::parse(&format!(
+            "name = {}\ncommand = {command}\n",
+            toml::Value::String(name.clone()),
         ))
         .map_err(|e| format!("[mcp.{name}]: {e:#}"))?;
+        if let Some(url) = url {
+            let key = mcp_server_key(name, entry)?;
+            check_url(&url, key.is_some()).map_err(|e| format!("[mcp.{name}] {e}"))?;
+            manifest.command.clear();
+            manifest.url = Some(url);
+            keys.extend(key.map(|key| (name.clone(), key)));
+        }
         if let Some(env) = entry.get("env") {
             let env = env
                 .as_table()
@@ -262,7 +343,7 @@ fn mcp_from_toml(text: &str) -> Result<Vec<Manifest>, String> {
         }
         servers.push(manifest);
     }
-    Ok(servers)
+    Ok((servers, keys))
 }
 
 /// The text of a `tools/call` result (`{content: [{type: "text", text}], isError}`), and
@@ -613,7 +694,10 @@ impl App {
                 text.push_str(&format!(
                     "- {}: `{}`, {state}, {}; {}: `{}`\n",
                     m.name,
-                    m.command.join(" "),
+                    match &m.url {
+                        Some(url) => shown_url(url).to_string(),
+                        None => m.command.join(" "),
+                    },
                     t!("{tools} tool(s)", tools),
                     t!("log"),
                     self.plugins.log_path(&mcp_key(&m.name)).display()
@@ -763,7 +847,14 @@ impl App {
                 .map(|(_, d)| d.to_path_buf())
                 .context(t!("no plugin named {name}", name))?
         };
-        let mut plugin = Plugin::start(manifest, &dir, &self.plugins.log_path(&key))?;
+        let log = self.plugins.log_path(&key);
+        let mut plugin = match &manifest.url {
+            Some(url) => {
+                let server_key = self.plugins.mcp_keys.get(&name).cloned();
+                Plugin::connect(&name, url, server_key, &log)?
+            }
+            None => Plugin::start(manifest, &dir, &log)?,
+        };
         let params = if mcp {
             json!({
                 "protocolVersion": MCP_VERSION,
@@ -1267,5 +1358,43 @@ impl App {
     /// The names of the plugins running.
     pub(crate) fn plugins_running(&self) -> Vec<String> {
         self.plugins.running.keys().cloned().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_servers_have_a_command_or_an_address() {
+        let read = |text: &str| mcp_from_toml(&format!("[mcp.x]\n{text}\n"));
+        let (servers, keys) = read("url = \"https://example.com/mcp\"").unwrap();
+        assert_eq!(servers[0].url.as_deref(), Some("https://example.com/mcp"));
+        assert!(servers[0].command.is_empty() && keys.is_empty());
+        let (_, keys) = read("url = \"https://example.com\"\napi_key_env = \"X\"").unwrap();
+        assert!(keys.contains_key("x"));
+        let (servers, _) = read("command = [\"x\"]").unwrap();
+        assert_eq!((servers[0].command.len(), &servers[0].url), (1, &None));
+        for (text, why) in [
+            ("", "command"),
+            ("command = [\"x\"]\nurl = \"https://example.com\"", "both"),
+            ("url = \"example.com\"", "https://"),
+            ("url = 3", "must be a text"),
+            (
+                "url = \"http://example.com\"\napi_key_env = \"X\"",
+                "only over https",
+            ),
+            (
+                "url = \"https://example.com\"\napi_key_command = []",
+                "words",
+            ),
+            (
+                "url = \"https://example.com\"\napi_key_file = \"\"",
+                "must be a text",
+            ),
+        ] {
+            let err = read(text).err().unwrap_or_default();
+            assert!(err.contains(why), "{text}: {err}");
+        }
     }
 }

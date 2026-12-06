@@ -18,14 +18,14 @@ use serde_json::{json, Value};
 use crate::manifest::Manifest;
 
 /// The longest line read from a plugin; the rest of a longer one is left out, so it is no message.
-const MAX_LINE: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_LINE: usize = 16 * 1024 * 1024;
 
 /// The most characters of a line written to the log.
 const MAX_LOG_LINE: usize = 4_000;
 
 /// Messages kept for a plugin that does not read them, and from one not yet polled. Past it,
 /// sending fails, and the plugin waits.
-const QUEUE: usize = 256;
+pub(crate) const QUEUE: usize = 256;
 
 /// How long a program may go on after closing its output: robotou cannot hear it any more.
 const SILENT_GRACE: Duration = Duration::from_secs(5);
@@ -52,13 +52,30 @@ pub enum Incoming {
 /// A plugin's program, started.
 pub struct Plugin {
     name: String,
-    child: Arc<Mutex<Child>>,
+    /// `None` for an MCP server over HTTP.
+    child: Option<Arc<Mutex<Child>>>,
     /// To the thread that writes its standard input, which is closed when this is dropped.
     stdin: Option<SyncSender<String>>,
     incoming: Receiver<Incoming>,
     next_id: u64,
-    log: Arc<Mutex<Option<std::fs::File>>>,
+    log: Log,
     ended: bool,
+}
+
+pub(crate) type Log = Arc<Mutex<Option<std::fs::File>>>;
+
+/// The log at `path`, to append to; what is written goes nowhere when it cannot be opened.
+pub(crate) fn open_log(path: &Path) -> Log {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    Arc::new(Mutex::new(
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .ok(),
+    ))
 }
 
 /// The program of `manifest`, as run in its folder `dir`: a first word with a `/` (or `\`) is a
@@ -73,7 +90,7 @@ fn program(manifest: &Manifest, dir: &Path) -> PathBuf {
     }
 }
 
-fn log_line(log: &Mutex<Option<std::fs::File>>, line: &str) {
+pub(crate) fn log_line(log: &Mutex<Option<std::fs::File>>, line: &str) {
     if let Some(file) = log.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         let line: String = line.chars().take(MAX_LOG_LINE).collect();
         let _ = writeln!(file, "{line}");
@@ -81,7 +98,7 @@ fn log_line(log: &Mutex<Option<std::fs::File>>, line: &str) {
 }
 
 /// The next line of `reader`, without its end, at most [`MAX_LINE`] bytes of it. `None` at the end.
-fn read_line(reader: &mut impl BufRead) -> Option<String> {
+pub(crate) fn read_line(reader: &mut impl BufRead) -> Option<String> {
     let mut line = Vec::new();
     let limit = MAX_LINE as u64;
     if reader.take(limit).read_until(b'\n', &mut line).ok()? == 0 {
@@ -138,16 +155,7 @@ impl Plugin {
     /// appending what it says on its
     /// standard error (and lines that are not messages) to `log`.
     pub fn start(manifest: &Manifest, dir: &Path, log: &Path) -> Result<Plugin> {
-        if let Some(parent) = log.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let log = Arc::new(Mutex::new(
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(log)
-                .ok(),
-        ));
+        let log = open_log(log);
         log_line(
             &log,
             &format!("--- started: {}", manifest.command.join(" ")),
@@ -223,15 +231,32 @@ impl Plugin {
             let _ = tx.send(Incoming::Exited { code });
         });
 
-        Ok(Plugin {
-            name: manifest.name.clone(),
+        Ok(Plugin::from_parts(
+            &manifest.name,
+            Some(child),
+            stdin,
+            incoming,
+            log,
+        ))
+    }
+
+    /// One whose messages go to `outgoing` and come from `incoming`.
+    pub(crate) fn from_parts(
+        name: &str,
+        child: Option<Arc<Mutex<Child>>>,
+        outgoing: SyncSender<String>,
+        incoming: Receiver<Incoming>,
+        log: Log,
+    ) -> Plugin {
+        Plugin {
+            name: name.to_string(),
             child,
-            stdin: Some(stdin),
+            stdin: Some(outgoing),
             incoming,
             next_id: 1,
             log,
             ended: false,
-        })
+        }
     }
 
     pub fn name(&self) -> &str {
@@ -308,15 +333,16 @@ impl Plugin {
         }
         self.stdin = None;
         log_line(&self.log, "--- stopping");
-        let child = Arc::clone(&self.child);
-        std::thread::spawn(move || {
-            wait_or_kill(&child, grace);
-        });
+        if let Some(child) = self.child.take() {
+            std::thread::spawn(move || {
+                wait_or_kill(&child, grace);
+            });
+        }
     }
 }
 
 /// A line as a message, `None` when it is not one.
-fn parse(line: &str) -> Option<Incoming> {
+pub(crate) fn parse(line: &str) -> Option<Incoming> {
     let value: Value = serde_json::from_str(line).ok()?;
     let object = value.as_object()?;
     if let Some(method) = object.get("method").and_then(Value::as_str) {
@@ -535,7 +561,7 @@ pub(crate) mod tests {
             Plugin::start(&fake_manifest(), dir.path(), &dir.path().join("log")).unwrap();
         plugin.call("initialize", json!({})).unwrap();
         next(&mut plugin);
-        let child = Arc::clone(&plugin.child);
+        let child = Arc::clone(plugin.child.as_ref().unwrap());
         plugin.stop(Duration::from_secs(5));
         let until = Instant::now() + Duration::from_secs(10);
         loop {
