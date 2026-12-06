@@ -27,6 +27,7 @@ fn fake_plugin() {
         let _ = out.flush();
     };
     let mut who = String::new();
+    let mut asked = 100;
     for line in std::io::stdin().lock().lines() {
         let Ok(line) = line else { break };
         let Ok(message) = serde_json::from_str::<Value>(&line) else {
@@ -59,6 +60,17 @@ fn fake_plugin() {
                                    "markdown": true}})),
                     Some("files") => say(json!({"jsonrpc": "2.0", "id": 8,
                         "method": "files/read", "params": {"path": "x"}})),
+                    // `ask <method> <params as JSON>`: asks robotou; the answer is told back.
+                    Some("ask") => {
+                        let method = params["args"][0].as_str().unwrap_or("");
+                        let ask_params: Value = params["args"][1]
+                            .as_str()
+                            .and_then(|p| serde_json::from_str(p).ok())
+                            .unwrap_or(json!({}));
+                        asked += 1;
+                        say(json!({"jsonrpc": "2.0", "id": asked, "method": method,
+                                   "params": ask_params}));
+                    }
                     Some("crash") => std::process::exit(3),
                     _ => {}
                 }
@@ -90,11 +102,13 @@ fn fake_plugin() {
                 say(json!({"jsonrpc": "2.0", "id": id, "result": result}));
             }
             Some("shutdown") => std::process::exit(0),
+            Some(event) if event.starts_with("event/") => say(json!({"jsonrpc": "2.0",
+                "method": "ui/notify", "params": {"text": format!("heard {event} {params}")}})),
             Some(_) => {}
             // An answer of robotou's: told back.
             None => {
                 let what = match &message["error"] {
-                    Value::Null => format!("ok {}", message["id"]),
+                    Value::Null => format!("ok {} {}", message["id"], message["result"]),
                     error => format!("refused: {}", error["message"].as_str().unwrap_or("")),
                 };
                 say(json!({"jsonrpc": "2.0", "method": "ui/notify", "params": {"text": what}}));
@@ -112,7 +126,7 @@ fn status(app: &App) -> String {
 }
 
 /// Ticks until the status line holds `text`.
-fn wait_status(app: &mut App, text: &str) {
+pub(crate) fn wait_status(app: &mut App, text: &str) {
     let until = Instant::now() + Duration::from_secs(20);
     while !status(app).contains(text) {
         app.tick();
@@ -148,8 +162,16 @@ fn fake_command() -> String {
 /// An app with the fake plugin as `name` (and a tool `echo`), and `more_config` in config.toml.
 fn app_with(name: &str, more_config: &str) -> (App, tempfile::TempDir) {
     let home = tempfile::tempdir().unwrap();
-    let config = home.path().join("config");
-    let data = home.path().join("data");
+    let mut app = App::new_with_root(home.path());
+    app.load_plugins(fake_plugins(home.path(), name, more_config));
+    (app, home)
+}
+
+/// The fake plugin as `name` under `home` (`config/plugins/<name>`, data in `data`), asking
+/// for read-files, with `more_config` in config.toml.
+pub(crate) fn fake_plugins(home: &std::path::Path, name: &str, more_config: &str) -> Plugins {
+    let config = home.join("config");
+    let data = home.join("data");
     let folder = config.join("plugins").join(name);
     std::fs::create_dir_all(&folder).unwrap();
     let command = fake_command();
@@ -160,19 +182,18 @@ fn app_with(name: &str, more_config: &str) -> (App, tempfile::TempDir) {
              [[commands]]\nid = \"hello\"\ntitle = \"Say hello\"\nargs = \"[words]\"\n\n\
              [[commands]]\nid = \"show\"\ntitle = \"Show a page\"\n\n\
              [[commands]]\nid = \"files\"\ntitle = \"Read a file\"\n\n\
+             [[commands]]\nid = \"ask\"\ntitle = \"Ask robotou\"\n\n\
              [[commands]]\nid = \"crash\"\ntitle = \"End\"\n\n\
              [[tools]]\nname = \"echo\"\ndescription = \"Says what it got\"\n\
              input_schema = {{ type = \"object\", properties = {{ x = {{ type = \"string\" }} }} }}\n"
         ),
     )
     .unwrap();
-    let mut app = App::new_with_root(home.path());
-    app.load_plugins(Plugins::at(
+    Plugins::at(
         &config,
         &data,
         &format!("[plugins.{name}]\nwho = \"Ada\"\n{more_config}"),
-    ));
-    (app, home)
+    )
 }
 
 #[test]
@@ -199,7 +220,7 @@ fn a_plugin_is_enabled_on_the_second_ask_and_its_commands_run() {
     assert!(app.registry.get("plugin.greet.hello").is_none());
     app.execute("plugins.enable", vec!["greet".into()]).unwrap();
     assert!(
-        status(&app).contains("plugin greet enabled: 4 command(s)"),
+        status(&app).contains("plugin greet enabled: 5 command(s)"),
         "{}",
         status(&app)
     );
@@ -218,7 +239,7 @@ fn a_plugin_is_enabled_on_the_second_ask_and_its_commands_run() {
     let shown = crate::tests::screen(&mut app);
     assert!(shown.contains("shown-by-plugin-9c2"), "{shown}");
     app.execute("plugin.greet.files", Vec::new()).unwrap();
-    wait_status(&mut app, "refused: files/read is not available yet");
+    wait_status(&mut app, "refused: cannot read x: no such file");
 
     // It ends: said with its log, and not started again at once.
     app.execute("plugin.greet.crash", Vec::new()).unwrap();
@@ -370,4 +391,148 @@ fn the_agent_gets_the_tools_of_enabled_plugins_and_mcp_servers() {
     assert!(ok && text == "sum 2", "{text}");
     app.plugins.stop_all();
     robotou_agent::tools::set_extra("mcp:calc", Vec::new());
+}
+
+/// Asks robotou `method` through the plugin's `ask` command.
+pub(crate) fn ask(app: &mut App, plugin: &str, method: &str, params: Value) {
+    app.execute(
+        &format!("plugin.{plugin}.ask"),
+        vec![method.into(), params.to_string()],
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_plugin_reads_writes_and_runs_as_its_permissions_allow() {
+    let (mut app, home) = app_with("works", "");
+    let root = home.path().to_path_buf();
+    std::fs::write(root.join("notes.txt"), "line one\nline two\n").unwrap();
+    app.execute("plugins.enable", vec!["works".into()]).unwrap();
+    app.execute("plugins.enable", vec!["works".into()]).unwrap();
+
+    // read-files: it searches, reads and lists the workspace's files.
+    ask(&mut app, "works", "files/search", json!({"pattern": "two"}));
+    wait_status(&mut app, "notes.txt");
+    ask(
+        &mut app,
+        "works",
+        "files/read",
+        json!({"path": "notes.txt"}),
+    );
+    wait_status(
+        &mut app,
+        &json!({"text": "line one\nline two\n"}).to_string(),
+    );
+    ask(&mut app, "works", "files/list", json!({}));
+    wait_status(
+        &mut app,
+        &json!({"entries": ["config/", "data/", "notes.txt"]}).to_string(),
+    );
+    ask(
+        &mut app,
+        "works",
+        "files/read",
+        json!({"path": "../outside"}),
+    );
+    wait_status(&mut app, "refused: ");
+    // Not without the permission.
+    ask(
+        &mut app,
+        "works",
+        "files/write",
+        json!({"path": "a", "text": "b"}),
+    );
+    wait_status(
+        &mut app,
+        "refused: files/write needs the permission write-files",
+    );
+    ask(
+        &mut app,
+        "works",
+        "process/run",
+        json!({"command": "git --version"}),
+    );
+    wait_status(
+        &mut app,
+        "refused: process/run of \"git --version\" needs the permission run",
+    );
+    assert!(!root.join("a").exists());
+
+    // The editor: open a file at a line; the active one is that file.
+    ask(
+        &mut app,
+        "works",
+        "editor/open",
+        json!({"path": "notes.txt", "line": 2}),
+    );
+    wait_status(&mut app, "ok 107 {}");
+    ask(&mut app, "works", "editor/active", json!({}));
+    wait_status(
+        &mut app,
+        &json!({"line": 2, "path": "notes.txt", "selection": null}).to_string(),
+    );
+
+    // Asking for more: enabled again, then it writes, edits and runs git, and hears events.
+    let manifest = root.join("config/plugins/works/plugin.toml");
+    let text = std::fs::read_to_string(&manifest).unwrap().replace(
+        "permissions = [\"read-files\"]",
+        "permissions = [\"read-files\", \"write-files\", \"run:git\"]\nevents = [\"saved\", \"changed\"]",
+    );
+    std::fs::write(&manifest, text).unwrap();
+    app.execute("plugins.reload", vec!["works".into()]).unwrap();
+    app.execute("plugins.enable", vec!["works".into()]).unwrap();
+    app.execute("plugins.enable", vec!["works".into()]).unwrap();
+    ask(
+        &mut app,
+        "works",
+        "files/write",
+        json!({"path": "made.txt", "text": "made here\n"}),
+    );
+    wait_status(&mut app, "ok 101 {}");
+    assert_eq!(
+        std::fs::read_to_string(root.join("made.txt")).unwrap(),
+        "made here\n"
+    );
+    ask(
+        &mut app,
+        "works",
+        "editor/edit",
+        json!({"path": "made.txt", "old": "made", "new": "written"}),
+    );
+    wait_status(&mut app, "ok 102 {}");
+    app.execute("editor.save_all", Vec::new()).ok();
+    let until = Instant::now() + Duration::from_secs(10);
+    while std::fs::read_to_string(root.join("made.txt")).unwrap() != "written here\n" {
+        app.tick();
+        assert!(Instant::now() < until, "the edit was not saved");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    ask(
+        &mut app,
+        "works",
+        "process/run",
+        json!({"command": "git --version"}),
+    );
+    wait_status(&mut app, "git version");
+    ask(
+        &mut app,
+        "works",
+        "process/run",
+        json!({"command": "git --version && whoami"}),
+    );
+    wait_status(&mut app, "refused: process/run of");
+
+    // Events: the files' watch, and a save in the editor.
+    let notes = root.join("notes.txt").to_string_lossy().into_owned();
+    app.execute("files.changed", vec![notes.clone()]).unwrap();
+    wait_status(
+        &mut app,
+        &format!("heard event/changed {}", json!({"paths": ["notes.txt"]})),
+    );
+    app.process_requests(vec![robotou_core::Request::FileSaved(notes.into())]);
+    wait_status(
+        &mut app,
+        &format!("heard event/saved {}", json!({"path": "notes.txt"})),
+    );
+    app.plugins.stop_all();
 }

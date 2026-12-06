@@ -1272,6 +1272,11 @@ impl Pane for EditorPane {
         self.buffers.iter().filter_map(|b| b.path.clone()).collect()
     }
 
+    fn active_file(&self) -> Option<(PathBuf, usize)> {
+        let buf = self.buffers.get(self.active)?;
+        Some((buf.path.clone()?, buf.cursor.0 + 1))
+    }
+
     fn open_file_text(&self, path: &Path) -> Option<String> {
         self.buffers
             .iter()

@@ -939,7 +939,10 @@ impl App {
                 Request::Run { command, args } => self.run_command(command.as_str(), args),
                 Request::Notify(message) => self.notify(message),
                 Request::OpenFile(path) => self.open_file(path),
-                Request::FileSaved(path) => self.remote_file_saved(&path),
+                Request::FileSaved(path) => {
+                    self.remote_file_saved(&path);
+                    self.plugin_file_saved(&path);
+                }
                 Request::Moved { from, to } => self.moved(from, to),
                 Request::OpenAt { path, line, col } => {
                     let path = if path.is_absolute() {
@@ -1875,6 +1878,7 @@ impl App {
     /// have). Open files follow (here from disk, in a remote workspace from the host), and the
     /// git panel and the tree's badges refresh.
     fn files_changed(&mut self, args: &[String]) {
+        self.plugin_files_changed(args);
         let all = args.iter().any(|a| a == "*");
         let paths: Vec<PathBuf> = args
             .iter()

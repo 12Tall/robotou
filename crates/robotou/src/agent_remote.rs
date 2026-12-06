@@ -403,7 +403,7 @@ impl App {
         });
     }
 
-    fn remote_command(&mut self, chat_id: u64, call_id: String, input: &Value) {
+    pub(crate) fn remote_command(&mut self, chat_id: u64, call_id: String, input: &Value) {
         let command = match str_arg(input, "command") {
             Ok(command) => command.to_string(),
             Err(e) => return self.answer_agent(chat_id, call_id, false, e),

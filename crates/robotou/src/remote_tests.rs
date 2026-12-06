@@ -878,6 +878,73 @@ fn agent_call(app: &mut App, tool: &str, input: serde_json::Value) -> (bool, Str
 }
 
 #[test]
+fn a_plugin_reads_and_edits_the_hosts_files_through_robotou() {
+    use crate::plugin_tests::{ask, fake_plugins, wait_status};
+    let host = new_host("plugin");
+    let local = scratch("local-p");
+    std::fs::write(local.join("README.md"), "the local readme").unwrap();
+    let mut app = remote_workspace_app(&local, &scratch("cache-p"));
+    let home = scratch("plugin-home");
+    let plugins = fake_plugins(&home, "works", "");
+    let manifest = home.join("config/plugins/works/plugin.toml");
+    let text = std::fs::read_to_string(&manifest).unwrap().replace(
+        "[\"read-files\"]",
+        "[\"read-files\", \"write-files\", \"run\"]",
+    );
+    std::fs::write(&manifest, text).unwrap();
+    drop(plugins);
+    app.load_plugins(fake_plugins_reloaded(&home));
+    app.execute("plugins.enable", vec!["works".into()]).unwrap();
+    app.execute("plugins.enable", vec!["works".into()]).unwrap();
+
+    // The host's file, never the local project's; paths are the workspace's.
+    ask(
+        &mut app,
+        "works",
+        "files/read",
+        serde_json::json!({"path": "README.md"}),
+    );
+    wait_status(&mut app, "remote readme");
+    ask(
+        &mut app,
+        "works",
+        "files/list",
+        serde_json::json!({"dir": "src"}),
+    );
+    wait_status(
+        &mut app,
+        &serde_json::json!({"entries": ["main.rs"]}).to_string(),
+    );
+    ask(
+        &mut app,
+        "works",
+        "editor/edit",
+        serde_json::json!({"path": "src/main.rs", "old": "fn main() {}", "new": "fn main() { go() }"}),
+    );
+    wait_until(&mut app, "the plugin's edit never reached the host", |_| {
+        std::fs::read_to_string(host.root.join("src/main.rs")).unwrap() == "fn main() { go() }\n"
+    });
+    // Programs run on the host, through its server; this host has none.
+    ask(
+        &mut app,
+        "works",
+        "process/run",
+        serde_json::json!({"command": "ls"}),
+    );
+    wait_status(&mut app, "\"ok\":false");
+    app.plugins.stop_all();
+}
+
+/// The fake plugin's config under `home` as it is now (after its plugin.toml was changed).
+fn fake_plugins_reloaded(home: &std::path::Path) -> crate::plugins::Plugins {
+    crate::plugins::Plugins::at(
+        &home.join("config"),
+        &home.join("data"),
+        "[plugins.works]\nwho = \"Ada\"\n",
+    )
+}
+
+#[test]
 fn the_agent_reads_and_edits_files_on_the_host() {
     let host = new_host("agent");
     let local = scratch("local-d");

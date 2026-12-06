@@ -167,6 +167,14 @@ the same for local and remote workspaces, and cannot touch the host beyond its p
   gives it and its arguments. They run on this machine in a remote workspace too. A call the
   program had not answered when it ended or was stopped is answered with an error. The schema
   check now knows `number` and `null` and leaves other types to the tool. Only stdio MCP servers.
+- **M9-4**: requests and events. The requests are made with the agent's own tools under chat ids
+  of their own, so local and remote workspaces share one path (reads fetch from the host, writes
+  are saved there with the same conflict check). Differences from the sketch: `editor/edit {path,
+  old, new}` replaces text that occurs once (as `edit_file`) rather than taking a range;
+  `process/run {command}` takes a command line (run by `sh -c` / `cmd /c`, out of sight) rather
+  than argv, and `run:<program>` allows that program alone on a line without shell operators;
+  `editor/active` answers `{path, line, selection}`. A plugin hearing events starts on the first
+  one, not with robotou. `ui/pick` comes with M9-5.
 
 ## Decided with the user (2026-12-06)
 
