@@ -1,4 +1,4 @@
-//! The Sessions tab's data and actions: the workspace's terminal sessions kept in tmux, here (its
+//! The Sessions tab's data and actions: the workspace's kept terminal sessions, here (its
 //! kept shells) and on its host (its terminals there, and any left under robotou's old names),
 //! its kept jobs on the host (M8-5c: shown, interrupted, ended, run again, forgotten) and what
 //! runs for it while connected; listed off the UI thread every few seconds while the tab is
@@ -11,10 +11,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context as _};
-use robotou_core::t;
-use robotou_core::tmux::{
-    AttachedRow, JobRow, SessionPlace, SessionRow, SessionsView, TmuxSession,
+use robotou_core::sessions::{
+    AttachedRow, JobRow, KeptSession, SessionPlace, SessionRow, SessionsView,
 };
+use robotou_core::t;
 use robotou_core::{PaneEvent, PaneKind};
 use robotou_server::jobs::{JobInfo, JobState};
 use robotou_term::kept;
@@ -27,9 +27,9 @@ const EVERY: Duration = Duration::from_secs(3);
 /// What one listing found: the kept shells here (or why not), and the host's sessions with
 /// the host's clock (`None`: no remote workspace).
 struct Listing {
-    local: Result<Vec<TmuxSession>, String>,
+    local: Result<Vec<KeptSession>, String>,
     now: u64,
-    host: Option<Result<(u64, Vec<TmuxSession>), String>>,
+    host: Option<Result<(u64, Vec<KeptSession>), String>>,
     /// The host's kept jobs; `None` when it has no robotou server.
     jobs: Option<Result<Vec<JobInfo>, String>>,
 }
@@ -70,7 +70,7 @@ pub struct SessionsState {
 fn host_sessions(
     link: &robotou_remote::HostLink,
     end: &[String],
-) -> std::io::Result<(u64, Vec<TmuxSession>)> {
+) -> std::io::Result<(u64, Vec<KeptSession>)> {
     link.with(|c| {
         for name in end {
             // Gone already is as good as ended.
@@ -83,7 +83,7 @@ fn host_sessions(
         let sessions = c
             .list()?
             .into_iter()
-            .map(|s| TmuxSession {
+            .map(|s| KeptSession {
                 name: s.name,
                 clients: s.clients,
                 activity: s.activity,
@@ -181,7 +181,7 @@ impl App {
         Ok(())
     }
 
-    /// The terminal sub-tabs that show the host's sessions: tmux name → sub-tab.
+    /// The terminal sub-tabs that show the host's sessions: name → sub-tab.
     fn host_sessions_shown(&self) -> HashMap<String, String> {
         let Some(ws) = self.remote.workspace.as_ref() else {
             return HashMap::new();
@@ -192,13 +192,13 @@ impl App {
             .filter_map(|tab| {
                 let extra = crate::remote::terminal_extra(&ws.key, tab)?;
                 let extra = (!extra.is_empty()).then_some(extra.as_str());
-                let name = crate::remote::host_tmux_name(&ws.key, &ws.root, extra);
+                let name = crate::remote::host_session_name(&ws.key, &ws.root, extra);
                 Some((name, tab.clone()))
             })
             .collect()
     }
 
-    /// The kept shells shown here: tmux name → sub-tab.
+    /// The kept shells shown here: name → sub-tab.
     fn local_sessions_shown(&self) -> HashMap<String, String> {
         self.panes
             .get(&self.docks.terminal)
@@ -235,7 +235,7 @@ impl App {
         let (tx, rx) = channel();
         std::thread::spawn(move || {
             let local = if !kept::available() {
-                Err(t!("no tmux here: terminals end with robotou"))
+                Err(t!("no robotou server here: terminals end with robotou"))
             } else {
                 let prefix = prefix.unwrap_or_default();
                 Ok(kept::list()
@@ -336,9 +336,10 @@ impl App {
             match listing.host {
                 Some(Ok((now, list))) => {
                     for session in list {
-                        let own = crate::remote::host_tmux_extra(&ws.key, &ws.root, &session.name)
-                            .is_some();
-                        let old = crate::remote::old_host_tmux_name(&ws.key, &session.name);
+                        let own =
+                            crate::remote::host_session_extra(&ws.key, &ws.root, &session.name)
+                                .is_some();
+                        let old = crate::remote::old_host_session_name(&ws.key, &session.name);
                         if !own && !old {
                             continue;
                         }
@@ -808,7 +809,7 @@ impl App {
                 let (key, root) = (ws.key.clone(), ws.root.clone());
                 if let Some(tab) = self.host_sessions_shown().remove(name) {
                     self.run_on_terminal("term.show_named", &[tab]);
-                } else if let Some(extra) = crate::remote::host_tmux_extra(&key, &root, name) {
+                } else if let Some(extra) = crate::remote::host_session_extra(&key, &root, name) {
                     let extra = (!extra.is_empty()).then_some(extra);
                     self.open_remote_terminal_named(extra, true)
                         .map_err(anyhow::Error::msg)?;

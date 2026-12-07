@@ -163,6 +163,9 @@ pub fn start(
         "agent.configure",
         vec![root.to_string_lossy().into_owned(), config_text],
     );
+    let tmux_notice = robotou_term::kept::left_in_tmux().then(|| {
+        t!("terminals of an older robotou still run in tmux; see them with: tmux -L robotou attach")
+    });
     if let Some(message) = notice
         .or(lsp_notice)
         .or(remote_notice)
@@ -172,6 +175,7 @@ pub fn start(
         .or(tooltips_notice)
         .or(terminal_notice)
         .or(update_notice)
+        .or(tmux_notice)
     {
         app.notify(message);
     }
@@ -183,8 +187,8 @@ pub fn start(
     app
 }
 
-/// `[terminal] keep_running` of a `config.toml` text: whether local terminals run in tmux, so
-/// `detach` leaves them running; `None` when it is not set (on, where tmux is).
+/// `[terminal] keep_running` of a `config.toml` text: whether local terminals are kept, so
+/// `detach` leaves them running; `None` when it is not set (on).
 pub fn terminal_keep_running(text: &str) -> Result<Option<bool>, String> {
     let value: toml::Table = toml::from_str(text).map_err(|e| e.to_string())?;
     match value.get("terminal").and_then(|t| t.get("keep_running")) {

@@ -132,9 +132,9 @@ fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
     }
 }
 
-fn host_sessions() -> Vec<robotou_core::tmux::TmuxSession> {
+fn host_sessions() -> Vec<robotou_core::sessions::KeptSession> {
     let (_, out) = ssh(&format!("{REMOTE_EXE} server list"), b"");
-    robotou_core::tmux::parse_list(&out)
+    robotou_core::sessions::parse_list(&out)
 }
 
 #[test]

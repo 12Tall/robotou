@@ -110,7 +110,7 @@ pub struct TerminalPane {
     asked_remote: bool,
     /// Every session was closed: the app is to hide the panel at the next tick.
     hide: bool,
-    /// New shells are kept (by the server or tmux), running on after `detach` (see [`kept`]);
+    /// New shells are kept (by the server), running on after `detach` (see [`kept`]);
     /// the app turns it on.
     keep: bool,
 }
@@ -236,10 +236,10 @@ impl TerminalPane {
             TermSession::detached(&name, &cwd, self.size)
         } else if self.keep && kept::available() {
             // A kept shell that another robotou shows now is left to it: this one gets its own.
-            let tmux_name = kept
+            let kept_name = kept
                 .filter(|name| !kept::attached(name))
                 .unwrap_or_else(|| self.fresh_kept_name());
-            self.spawn_kept(&name, &cwd, tmux_name)?
+            self.spawn_kept(&name, &cwd, kept_name)?
         } else {
             TermSession::spawn(&name, &cwd, self.size, &default_shell())
                 .map_err(|err| t!("cannot start a shell: {err}", err = format!("{err:#}")))?
@@ -251,34 +251,35 @@ impl TerminalPane {
         Ok(())
     }
 
-    /// A sub-tab `name` showing the kept session `tmux_name` (made in `cwd` if not there).
-    fn spawn_kept(&self, name: &str, cwd: &Path, tmux_name: String) -> Result<TermSession, String> {
-        let (program, args) = kept::attach_command(&tmux_name, cwd, &default_shell());
+    /// A sub-tab `name` showing the kept session `kept_name` (made in `cwd` if not there).
+    fn spawn_kept(&self, name: &str, cwd: &Path, kept_name: String) -> Result<TermSession, String> {
+        let (program, args) = kept::attach_command(&kept_name, cwd, &default_shell())
+            .ok_or_else(|| t!("no robotou server here to show it in"))?;
         let mut session = TermSession::spawn_argv(name, cwd, self.size, &program, &args)
             .map_err(|err| t!("cannot start a kept shell: {err}", err = format!("{err:#}")))?;
-        session.kept = Some(tmux_name);
+        session.kept = Some(kept_name);
         Ok(session)
     }
 
-    /// `term.attach_kept <tmux session>` (the Sessions tab): shows a kept shell of this
+    /// `term.attach_kept <session>` (the Sessions tab): shows a kept shell of this
     /// workspace, switching to its sub-tab when one shows it, else in a new sub-tab, even when
     /// another robotou shows it too (asked for by name).
-    fn attach_kept(&mut self, tmux_name: &str) -> Result<(), String> {
+    fn attach_kept(&mut self, kept_name: &str) -> Result<(), String> {
         self.ensure_started();
         if let Some(index) = self
             .sessions
             .iter()
-            .position(|s| s.kept.as_deref() == Some(tmux_name))
+            .position(|s| s.kept.as_deref() == Some(kept_name))
         {
             self.active = index;
             self.sessions[index].unread = false;
             return Ok(());
         }
         if self.detached || !kept::available() {
-            return Err(t!("no tmux here to show it in"));
+            return Err(t!("no robotou server here to show it in"));
         }
         let name = self.fresh_name();
-        let session = self.spawn_kept(&name, &self.root.clone(), tmux_name.to_string())?;
+        let session = self.spawn_kept(&name, &self.root.clone(), kept_name.to_string())?;
         self.sessions.push(session);
         self.active = self.sessions.len() - 1;
         self.hide = false;
@@ -430,7 +431,7 @@ impl TerminalPane {
         changed
     }
 
-    /// The first kept tmux session name of this workspace that no sub-tab uses and no other
+    /// The first kept session name of this workspace that no sub-tab uses and no other
     /// robotou shows.
     fn fresh_kept_name(&self) -> String {
         let used: Vec<&str> = self
@@ -445,7 +446,7 @@ impl TerminalPane {
             .unwrap_or_default()
     }
 
-    /// Ends every kept tmux session of this pane, started or still waiting to be (`quit`).
+    /// Ends every kept session of this pane, started or still waiting to be (`quit`).
     pub fn end_kept(&mut self) {
         for name in self
             .sessions
@@ -486,7 +487,7 @@ impl TerminalPane {
         let index = self.active;
         let mut gone = self.sessions.remove(index);
         gone.kill();
-        // Closed by hand: its tmux session goes too.
+        // Closed by hand: its kept session goes too.
         if let Some(name) = &gone.kept {
             kept::end(name);
         }
@@ -507,7 +508,7 @@ impl TerminalPane {
         }
     }
 
-    /// Removes the sessions whose program ended by itself (`exit` typed, the tmux session
+    /// Removes the sessions whose program ended by itself (`exit` typed, the kept session
     /// closed), as a terminal closes its tab; says so when it ended with an error. A remote
     /// shell that lost its connection for good stays, with its note, until closed.
     fn remove_ended(&mut self, ctx: &mut Ctx) -> bool {
@@ -1225,7 +1226,7 @@ impl Pane for TerminalPane {
             }
             "term.attach_kept" => match args.first() {
                 Some(name) => self.attach_kept(name),
-                None => Err(t!("usage: term.attach_kept <tmux session>")),
+                None => Err(t!("usage: term.attach_kept <session>")),
             },
             "term.show_named" => self.show_named(&args.join(" ")),
             "term.close_named" => {

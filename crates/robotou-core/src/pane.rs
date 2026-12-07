@@ -44,7 +44,7 @@ pub enum PaneKind {
     Settings,
     /// The debug session: stack, variables and output.
     Debug,
-    /// The workspace's terminal sessions here and on its host (tmux).
+    /// The workspace's terminal sessions here and on its host.
     Sessions,
     /// 2FA codes from the encrypted vault.
     Otp,
@@ -166,7 +166,7 @@ pub enum PaneEvent {
         lines: Vec<String>,
     },
     /// The workspace's terminal sessions, for the Sessions tab.
-    Sessions(Arc<crate::tmux::SessionsView>),
+    Sessions(Arc<crate::sessions::SessionsView>),
 }
 
 /// One entry of a context menu (the Esc which-key menu).
@@ -658,7 +658,7 @@ pub trait Pane {
     fn recent_output_in(&self, _name: &str, _lines: usize) -> Option<String> {
         None
     }
-    /// The terminal's sub-tabs kept in tmux here: `(sub-tab name, tmux session)`.
+    /// The terminal's sub-tabs kept here: `(sub-tab name, session)`.
     fn kept_sessions(&self) -> Vec<(String, String)> {
         Vec::new()
     }

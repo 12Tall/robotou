@@ -86,7 +86,7 @@ fn run(args: &[String]) -> Result<i32, String> {
             std::process::exit(0)
         }
         Some("list") => {
-            // The columns of `robotou_core::tmux::LIST_FORMAT`, so one reader reads both.
+            // Read by `robotou_core::sessions::parse_list`.
             for s in connect(&place)?.list().map_err(|e| e.to_string())? {
                 println!(
                     "{}\t{}\t{}\t{}\t{}",

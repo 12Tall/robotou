@@ -1,14 +1,9 @@
-//! robotou's tmux sessions as `tmux list-sessions` describes them: one format and one reader for
-//! the shells kept here and the terminals on a host, and what the Sessions tab shows of them.
+//! The terminal sessions robotou's servers keep, as `robotou server list` prints them, and what
+//! the Sessions tab shows of them.
 
-/// The `-F` format of `tmux list-sessions` that [`parse_list`] reads: clients, last activity
-/// (seconds since the epoch), the program in front, the name, and the folder last (a folder may
-/// hold a tab; a session name of robotou's does not).
-pub const LIST_FORMAT: &str = "#{session_attached}\t#{session_activity}\t#{pane_current_command}\t#{session_name}\t#{pane_current_path}";
-
-/// One tmux session.
+/// One kept session.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct TmuxSession {
+pub struct KeptSession {
     pub name: String,
     /// Terminals showing it now.
     pub clients: u32,
@@ -20,8 +15,10 @@ pub struct TmuxSession {
     pub dir: String,
 }
 
-/// The sessions in `tmux list-sessions -F LIST_FORMAT` output; other lines are skipped.
-pub fn parse_list(text: &str) -> Vec<TmuxSession> {
+/// The sessions in the output of `robotou server list`: clients, last activity, the program in
+/// front, the name, and the folder last (a folder may hold a tab; a session name of robotou's does
+/// not). Other lines are skipped.
+pub fn parse_list(text: &str) -> Vec<KeptSession> {
     text.lines()
         .filter_map(|line| {
             let mut parts = line.splitn(5, '\t');
@@ -30,7 +27,7 @@ pub fn parse_list(text: &str) -> Vec<TmuxSession> {
             let command = parts.next()?.to_string();
             let name = parts.next()?.to_string();
             let dir = parts.next()?.to_string();
-            Some(TmuxSession {
+            Some(KeptSession {
                 name,
                 clients,
                 activity,
@@ -44,7 +41,7 @@ pub fn parse_list(text: &str) -> Vec<TmuxSession> {
 /// Where a session runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionPlace {
-    /// On this machine: a kept shell (`tmux -L robotou`).
+    /// On this machine: a kept shell.
     Local,
     /// On the remote workspace's host.
     Host,
@@ -64,7 +61,7 @@ impl SessionPlace {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionRow {
     pub place: SessionPlace,
-    pub session: TmuxSession,
+    pub session: KeptSession,
     /// The terminal sub-tab of this robotou that shows it, if one does.
     pub shown_here: Option<String>,
     /// Seconds since something happened in it.
@@ -88,7 +85,7 @@ impl SessionRow {
 pub struct SessionsView {
     /// `This machine · ~/project`.
     pub local_heading: String,
-    /// Why there is nothing to list here (no tmux), or that the list is on its way.
+    /// Why there is nothing to list here (no server), or that the list is on its way.
     pub local_note: Option<String>,
     /// `On the host · dev:/home/deb/p`, in a remote workspace.
     pub host_heading: Option<String>,
@@ -173,13 +170,13 @@ mod tests {
     #[test]
     fn the_list_is_read_with_tabs_in_folders_and_odd_lines_skipped() {
         let text = "1\t1700000000\tbash\trobotou-ab12cd34-1\t/home/me/p\n\
-                    no server running on /tmp/tmux-1000/robotou\n\
+                    no server running\n\
                     0\t1700000100\tvim\trobotou-dev-p-0011aabb-2\t/srv/a\tb\n";
         let list = parse_list(text);
         assert_eq!(list.len(), 2, "{list:?}");
         assert_eq!(
             list[0],
-            TmuxSession {
+            KeptSession {
                 name: "robotou-ab12cd34-1".into(),
                 clients: 1,
                 activity: 1_700_000_000,
@@ -203,9 +200,9 @@ mod tests {
     fn others_are_the_clients_beyond_this_robotou() {
         let mut row = SessionRow {
             place: SessionPlace::Host,
-            session: TmuxSession {
+            session: KeptSession {
                 clients: 2,
-                ..TmuxSession::default()
+                ..KeptSession::default()
             },
             shown_here: Some("dev (remote)".into()),
             idle: 0,

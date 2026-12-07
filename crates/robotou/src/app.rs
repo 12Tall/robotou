@@ -1790,7 +1790,7 @@ impl App {
                     return Ok(());
                 }
                 if id == "app.quit" {
-                    // Quit ends the terminals kept in tmux, here and on the host.
+                    // Quit ends the terminals kept here and on the host.
                     self.run_on_terminal("term.end_kept", &[]);
                     self.end_remote_terminals();
                 } else {
@@ -2337,7 +2337,7 @@ fn build_registry() -> CommandRegistry {
             .args("<folder>"),
         CommandSpec::new(
             "remote.terminal",
-            "Remote: a terminal on the host (kept in tmux)",
+            "Remote: a terminal on the host (kept by its server)",
         )
         .slash("remote terminal"),
         CommandSpec::new("remote.push", "Remote: send unsent files to the host")

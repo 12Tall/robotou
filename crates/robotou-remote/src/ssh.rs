@@ -122,7 +122,7 @@ impl OpenSsh {
     }
 
     /// The arguments of an interactive terminal on `destination` running `remote_command`: as
-    /// [`OpenSsh::args`], but with a terminal (`-tt`), since the command is a shell or tmux.
+    /// [`OpenSsh::args`], but with a terminal (`-tt`), since the command is a shell.
     pub fn terminal_args(&self, destination: &str, remote_command: &str) -> Vec<String> {
         let mut args = self.common_args(true);
         args.extend(["--".into(), destination.into(), remote_command.into()]);
