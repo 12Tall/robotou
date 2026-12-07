@@ -1203,7 +1203,10 @@ with a warning, since many programs can start others. When a plugin asks for
 other permissions than those it was enabled with, it is not run until it is enabled again.
 `plugin disable <name>` stops it and takes its commands away; `plugin reload [name]` reads the
 folders again and restarts. Settings has a **Plugins** section: a button for `plugin list`, and
-each MCP server of `config.toml` with its switch and command.
+each MCP server of `config.toml` with its switch, its command or address, and buttons to test and
+remove it. **Add an MCP server…** takes `name command arguments` (no quoting) or `name
+https://address`. Changes apply after a restart, but a test (also `mcp test <name>`) starts the server
+as it is in `config.toml` now, says which tools it has and stops it again.
 
 Its commands are in the palette (`ticket: Open the branch's ticket`), on the command line
 (`ticket open`) and can be bound to keys in `keymap.toml` (`plugin.ticket.open`). A plugin starts

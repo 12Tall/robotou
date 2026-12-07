@@ -104,6 +104,14 @@ impl SettingsPane {
         let (mut document, text) = Document::load(&dir, FileKind::Config)?;
         let updated = form::apply(&text, &change)?;
         FileKind::Config.validate(&updated)?;
+        if let Some(server) = change.mcp() {
+            // One that is wrong keeps the others from starting; switched off, it does not.
+            let wrong = crate::plugins::mcp_server(&updated, server).err();
+            let off = matches!(&change, form::Change::Set(_, v) if v.as_bool() == Some(false));
+            if let Some(why) = wrong.filter(|_| !off) {
+                bail!(why);
+            }
+        }
         if updated != text {
             document.save(&updated)?;
             self.restart_required = true;
@@ -117,7 +125,22 @@ impl SettingsPane {
             self.help = true;
         }
         self.form.reload(&updated);
-        self.message = t!("Saved {name}. Restart robotou to use it.", name);
+        self.message = match &change {
+            form::Change::AddMcp(_) => {
+                self.form.select(&format!("mcp.{name}.enabled"));
+                t!(
+                    "Added MCP server {name}. Test it here; restart robotou to use it.",
+                    name
+                )
+            }
+            form::Change::RemoveMcp(_) => {
+                t!(
+                    "Removed MCP server {name}. Restart robotou to stop it.",
+                    name
+                )
+            }
+            _ => t!("Saved {name}. Restart robotou to use it.", name),
+        };
         Ok(())
     }
 
@@ -517,8 +540,8 @@ impl Pane for SettingsPane {
             return true;
         }
         // The app's: what Settings' buttons open elsewhere.
-        if id == "plugins.list" {
-            ctx.run(id, Vec::new());
+        if matches!(id, "plugins.list" | "plugins.test_mcp") {
+            ctx.run(id, args.to_vec());
             return true;
         }
         if let (Some(wizard), "editor.insert_text") = (&mut self.wizard, id) {
@@ -623,8 +646,8 @@ impl Pane for SettingsPane {
             let typing = self.form.editing.is_some();
             let result = match self.form.handle_key(&key) {
                 form::Outcome::Change(change, name) => self.change_setting(change, &name),
-                form::Outcome::Run(id) => {
-                    self.run_command(id, &[], ctx);
+                form::Outcome::Run(id, args) => {
+                    self.run_command(id, &args, ctx);
                     Ok(())
                 }
                 form::Outcome::None => Ok(()),
@@ -681,8 +704,8 @@ impl Pane for SettingsPane {
         if self.showing_form() {
             let result = match self.form.handle_mouse(&ev) {
                 form::Outcome::Change(change, name) => self.change_setting(change, &name),
-                form::Outcome::Run(id) => {
-                    self.run_command(id, &[], ctx);
+                form::Outcome::Run(id, args) => {
+                    self.run_command(id, &args, ctx);
                     Ok(())
                 }
                 _ => Ok(()),

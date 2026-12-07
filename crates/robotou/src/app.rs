@@ -2379,6 +2379,9 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("plugins.disable", "Plugins: disable one")
             .slash("plugin disable")
             .args("<name>"),
+        CommandSpec::new("plugins.test_mcp", "MCP: test a server of config.toml")
+            .slash("mcp test")
+            .args("<name>"),
         CommandSpec::new("plugins.reload", "Plugins: read again, restart")
             .slash("plugin reload")
             .args("[name]"),

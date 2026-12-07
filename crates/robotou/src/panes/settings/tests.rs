@@ -528,3 +528,59 @@ fn the_form_saves_each_change_to_config_toml_keeping_the_rest() {
     p.handle_mouse(click, &mut ctx);
     assert!(fs::read_to_string(&path).unwrap().contains("icons = false"));
 }
+
+#[test]
+fn an_mcp_server_is_added_checked_tested_and_removed_in_the_form() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("config.toml");
+    fs::write(&file, "# mine\n").unwrap();
+    let mut p = SettingsPane::with_dir(Some(dir.path().into()));
+    let select = |p: &mut SettingsPane, wanted: form::Button| {
+        p.form.selected = p
+            .form
+            .rows
+            .iter()
+            .position(|row| matches!(row, form::Row::Button(_, _, b) if *b == wanted))
+            .unwrap_or_else(|| panic!("no {wanted:?}"));
+    };
+    let add = |p: &mut SettingsPane, typed: &str| {
+        select(p, form::Button::AddMcp);
+        key(p, KeyCode::Enter);
+        p.run_command("editor.insert_text", &[typed.into()], &mut Ctx::new());
+        key(p, KeyCode::Enter);
+    };
+    // Refused, and what was typed is there to correct.
+    add(&mut p, "Bad_Name x");
+    assert!(p.error.as_deref().unwrap_or("").contains("lowercase"));
+    assert_eq!(fs::read_to_string(&file).unwrap(), "# mine\n");
+    key(&mut p, KeyCode::Esc);
+    assert!(screen(&mut p).contains("Bad_Name x"));
+    key(&mut p, KeyCode::Esc);
+
+    add(&mut p, "web https://example.com/mcp");
+    assert!(p.error.is_none(), "{:?}", p.error);
+    assert!(p.message.contains("Added MCP server web"), "{}", p.message);
+    assert_eq!(p.form.selected_field().unwrap().label, "MCP web");
+    let saved = fs::read_to_string(&file).unwrap();
+    assert!(saved.contains("[mcp.web]\nurl = \"https://example.com/mcp\""));
+
+    // Without its address it would keep the other servers from starting.
+    key(&mut p, KeyCode::Down);
+    key(&mut p, KeyCode::Delete);
+    assert!(p.error.is_some());
+    key(&mut p, KeyCode::Esc);
+    assert_eq!(fs::read_to_string(&file).unwrap(), saved);
+
+    // Enter removes it on the second press only, and moving away starts over.
+    select(&mut p, form::Button::RemoveMcp("web".into()));
+    key(&mut p, KeyCode::Enter);
+    assert!(screen(&mut p).contains("Enter again removes it"));
+    key(&mut p, KeyCode::Up);
+    key(&mut p, KeyCode::Down);
+    key(&mut p, KeyCode::Enter);
+    assert_eq!(fs::read_to_string(&file).unwrap(), saved);
+    key(&mut p, KeyCode::Enter);
+    let left = fs::read_to_string(&file).unwrap();
+    assert!(!left.contains("mcp") && left.contains("# mine"), "{left}");
+    assert!(p.message.contains("Removed MCP server web"));
+}

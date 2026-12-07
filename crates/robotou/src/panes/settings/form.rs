@@ -71,6 +71,23 @@ pub enum Button {
     AddHost,
     /// Removes remote host `i`.
     RemoveHost(usize),
+    /// Asks for a new MCP server as `name command…` or `name address`.
+    AddMcp,
+    /// Starts this MCP server and asks for its tools.
+    TestMcp(String),
+    /// Removes this MCP server, on the second ask.
+    RemoveMcp(String),
+}
+
+impl Button {
+    /// What to type after it, for those that ask.
+    fn asks(&self) -> Option<&'static str> {
+        match self {
+            Button::AddHost => Some("id destination root, then Enter"),
+            Button::AddMcp => Some("name, then its command or https:// address, then Enter"),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -92,6 +109,23 @@ pub enum Change {
         root: String,
     },
     RemoveHost(usize),
+    /// What was typed for a new MCP server, in words.
+    AddMcp(Vec<String>),
+    RemoveMcp(String),
+}
+
+impl Change {
+    /// The MCP server it changes or adds.
+    pub fn mcp(&self) -> Option<&str> {
+        match self {
+            Change::Set(at, _) | Change::Remove(at) => match &at[..] {
+                [Seg::Key(mcp), Seg::Key(name), ..] if mcp == "mcp" => Some(name),
+                _ => None,
+            },
+            Change::AddMcp(words) => words.first().map(String::as_str),
+            _ => None,
+        }
+    }
 }
 
 /// What a key or a click in the form asks the pane to do.
@@ -102,8 +136,8 @@ pub enum Outcome {
     None,
     /// Save this change; the text names the setting for the message.
     Change(Change, String),
-    /// Run a Settings command.
-    Run(&'static str),
+    /// Run a command.
+    Run(&'static str, Vec<String>),
     /// The key was not the form's.
     Ignored,
 }
@@ -138,6 +172,8 @@ pub struct Form {
     pub selected: usize,
     /// The text being typed into the selected row.
     pub editing: Option<Input>,
+    /// The selected button was asked once to remove something; the next time it does.
+    armed: bool,
     /// The first row shown.
     scroll: usize,
     /// Where each row was drawn, for clicks: (y, row).
@@ -158,6 +194,7 @@ impl Form {
             rows: Vec::new(),
             selected: 0,
             editing: None,
+            armed: false,
             scroll: 0,
             targets: Vec::new(),
             value_x: 0,
@@ -182,6 +219,7 @@ impl Form {
         self.problem = problem;
         self.rows = rows(&table, text);
         self.editing = None;
+        self.armed = false;
         self.selected = self.selected.min(self.rows.len().saturating_sub(1));
         if !self.selectable(self.selected) {
             self.step(1);
@@ -269,6 +307,9 @@ impl Form {
             }
             return Outcome::None;
         }
+        if !matches!(key.code, KeyCode::Enter | KeyCode::Char(' ')) {
+            self.armed = false;
+        }
         match key.code {
             KeyCode::Up => self.step(-1),
             KeyCode::Down => self.step(1),
@@ -304,8 +345,17 @@ impl Form {
                     Outcome::None
                 }
             },
-            Some(Row::Button(_, _, Button::Command(id))) => Outcome::Run(id),
-            Some(Row::Button(_, _, Button::AddHost)) => {
+            Some(Row::Button(_, _, Button::Command(id))) => Outcome::Run(id, Vec::new()),
+            Some(Row::Button(_, _, Button::TestMcp(name))) => {
+                Outcome::Run("plugins.test_mcp", vec![name])
+            }
+            Some(Row::Button(_, _, Button::RemoveMcp(name))) => {
+                if !std::mem::replace(&mut self.armed, true) {
+                    return Outcome::None;
+                }
+                Outcome::Change(Change::RemoveMcp(name.clone()), name)
+            }
+            Some(Row::Button(_, _, Button::AddHost | Button::AddMcp)) => {
                 self.editing = Some(Input::default());
                 Outcome::None
             }
@@ -376,6 +426,13 @@ impl Form {
                 id.into(),
             );
         }
+        if let Some(Row::Button(_, _, Button::AddMcp)) = self.rows.get(self.selected) {
+            let words: Vec<String> = typed.split_whitespace().map(str::to_string).collect();
+            let name = words.first().cloned().unwrap_or_default();
+            // Kept for another try; once it is saved, the form is made again without it.
+            self.editing = Some(input);
+            return Outcome::Change(Change::AddMcp(words), name);
+        }
         let Some(field) = self.selected_field().cloned() else {
             return Outcome::None;
         };
@@ -419,6 +476,7 @@ impl Form {
                 let again = row == self.selected;
                 if !again {
                     self.editing = None;
+                    self.armed = false;
                 }
                 self.selected = row;
                 // A click on the value (or a second click on the row) works it, as Enter does.
@@ -483,7 +541,6 @@ impl Form {
                 }
                 Row::Button(text, _, button) => {
                     self.targets.push((y.saturating_sub(origin.1), i));
-                    let typing = selected && *button == Button::AddHost;
                     let mut spans = vec![Span::styled(
                         format!("   {}", tr(text)),
                         if selected {
@@ -492,12 +549,17 @@ impl Form {
                             Style::default().fg(Color::Cyan)
                         },
                     )];
-                    if let (true, Some(input)) = (typing, &self.editing) {
+                    if let (true, Some(asks), Some(input)) =
+                        (selected, button.asks(), &self.editing)
+                    {
                         spans.push(Span::raw("  "));
                         spans.extend(input_spans(input));
+                        spans.push(Span::styled(format!("  {}", tr(asks)), dim));
+                    }
+                    if selected && self.armed {
                         spans.push(Span::styled(
-                            format!("  {}", tr("id destination root, then Enter")),
-                            dim,
+                            format!("  {}", tr("Enter again removes it from config.toml")),
+                            Style::default().fg(Color::Yellow),
                         ));
                     }
                     Line::from(spans)
@@ -860,7 +922,8 @@ fn rows(table: &toml::Table, text: &str) -> Vec<Row> {
             }));
             // Reached over HTTP, or run here.
             let url_path = path(&["mcp", name, "url"]);
-            let (at, label, help, control) = if lookup(table, &url_path).is_some() {
+            let over_http = lookup(table, &url_path).is_some();
+            let (at, label, help, control) = if over_http {
                 (url_path, tr("address"), "Its address", Control::Text)
             } else {
                 (
@@ -879,8 +942,45 @@ fn rows(table: &toml::Table, text: &str) -> Vec<Row> {
                 default: String::new(),
                 on: false,
             }));
+            let keys = [
+                (
+                    "api_key_env",
+                    "The variable that holds its key, if it wants one (not the key)",
+                ),
+                (
+                    "api_key_file",
+                    "The file that holds its key, if it wants one (not the key)",
+                ),
+            ];
+            for (key, help) in keys.into_iter().filter(|_| over_http) {
+                let at = path(&["mcp", name, key]);
+                out.push(Row::Field(Field {
+                    value: lookup(table, &at).map(shown),
+                    path: at,
+                    label: format!("  {key}"),
+                    help,
+                    control: Control::Text,
+                    default: String::new(),
+                    on: false,
+                }));
+            }
+            out.push(Row::Button(
+                "Test this server",
+                name.clone(),
+                Button::TestMcp(name.clone()),
+            ));
+            out.push(Row::Button(
+                "Remove this server",
+                name.clone(),
+                Button::RemoveMcp(name.clone()),
+            ));
         }
     }
+    out.push(Row::Button(
+        "Add an MCP server…",
+        String::new(),
+        Button::AddMcp,
+    ));
 
     out.push(Row::Heading("Remote hosts"));
     let hosts = lookup(table, &path(&["remote", "hosts"]))
@@ -971,15 +1071,19 @@ fn table_at<'a>(root: &'a mut Table, segs: &[Seg]) -> Result<&'a mut Table> {
 /// Every text the form draws through `tr`, for the translation check.
 #[cfg(test)]
 pub fn chrome() -> Vec<&'static str> {
-    let mut out = vec!["default", "command", "on", "off"];
-    let hosts: toml::Table = "[[remote.hosts]]\nid = 'h'\ndestination = 'd'\nroot = '/'\n"
+    let mut out = vec!["default", "command", "address", "on", "off"];
+    out.push("Enter again removes it from config.toml");
+    let hosts: toml::Table = "[[remote.hosts]]\nid = 'h'\ndestination = 'd'\nroot = '/'\n[mcp.a]\ncommand = ['a']\n[mcp.b]\nurl = 'https://b'\n"
         .parse()
         .unwrap();
     for row in rows(&hosts, "") {
         match row {
             Row::Heading(text) => out.push(text),
             Row::Field(field) => out.push(field.help),
-            Row::Button(text, ..) => out.push(text),
+            Row::Button(text, _, button) => {
+                out.push(text);
+                out.extend(button.asks());
+            }
         }
     }
     out.retain(|text| !text.is_empty());
@@ -1055,6 +1159,36 @@ pub fn apply(text: &str, change: &Change) -> Result<String> {
                 remote.remove("hosts");
             }
         }
+        Change::AddMcp(words) => {
+            let [name, rest @ ..] = &words[..] else {
+                bail!(t!(
+                    "type the server as: name command arguments, or name https://address"
+                ));
+            };
+            let is_url = |w: &String| w.starts_with("https://") || w.starts_with("http://");
+            if rest.is_empty() || (is_url(&rest[0]) && rest.len() > 1) {
+                bail!(t!(
+                    "type the server as: name command arguments, or name https://address"
+                ));
+            }
+            if doc.get("mcp").and_then(|mcp| mcp.get(name)).is_some() {
+                bail!(t!("there is an MCP server named {name} already", name));
+            }
+            let server = table_at(doc.as_table_mut(), &path(&["mcp", name]))?;
+            server.set_implicit(false);
+            if is_url(&rest[0]) {
+                server.insert("url", toml_edit::value(rest[0].as_str()));
+            } else {
+                let command: Array = rest.iter().map(String::as_str).collect();
+                server.insert("command", toml_edit::value(command));
+            }
+        }
+        Change::RemoveMcp(name) => {
+            doc.get_mut("mcp")
+                .and_then(Item::as_table_like_mut)
+                .and_then(|mcp| mcp.remove(name))
+                .context(t!("that entry is no longer in config.toml"))?;
+        }
     }
     Ok(doc.to_string())
 }
@@ -1112,6 +1246,39 @@ mod tests {
         let address = field(&form, "  address");
         assert_eq!(address.value.as_deref(), Some("https://example.com/mcp"));
         assert_eq!(address.control, Control::Text);
+    }
+
+    #[test]
+    fn mcp_servers_are_added_and_removed() {
+        let add = |text: &str, typed: &str| {
+            let words = typed.split_whitespace().map(str::to_string).collect();
+            apply(text, &Change::AddMcp(words)).map_err(|e| e.to_string())
+        };
+        let text = "# mine\n[ui]\nlanguage = \"en\"\n";
+        let one = add(text, "files npx -y server /srv").unwrap();
+        assert!(one.starts_with(text), "{one}");
+        assert!(
+            one.contains("[mcp.files]\ncommand = [\"npx\", \"-y\", \"server\", \"/srv\"]\n"),
+            "{one}"
+        );
+        let two = add(&one, "web https://example.com/mcp").unwrap();
+        assert!(
+            two.contains("[mcp.web]\nurl = \"https://example.com/mcp\"\n"),
+            "{two}"
+        );
+        for typed in ["", "web", "web https://example.com key"] {
+            assert!(add("", typed).unwrap_err().contains("type the server as"));
+        }
+        assert!(add(&one, "files other").unwrap_err().contains("already"));
+
+        let left = apply(&two, &Change::RemoveMcp("files".into())).unwrap();
+        assert!(
+            !left.contains("files") && left.contains("[mcp.web]"),
+            "{left}"
+        );
+        let left = apply(&left, &Change::RemoveMcp("web".into())).unwrap();
+        assert_eq!(left.trim_end(), text.trim_end());
+        assert!(apply(&left, &Change::RemoveMcp("web".into())).is_err());
     }
 
     #[test]

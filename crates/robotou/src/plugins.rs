@@ -15,6 +15,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context};
@@ -30,6 +31,10 @@ use crate::app::App;
 const CONFIRM_FOR: Duration = Duration::from_secs(60);
 /// How long a plugin asked to stop has before it is ended.
 const STOP_GRACE: Duration = Duration::from_secs(2);
+/// How long `mcp test` waits: a first start may download the server (npx, uvx).
+const MCP_TEST_FOR: Duration = Duration::from_secs(60);
+/// The most tools `mcp test` names.
+const MCP_TEST_NAMES: usize = 5;
 
 /// What robotou asked a plugin, waiting for its answer.
 enum Asked {
@@ -81,6 +86,9 @@ const MAX_TOOL_PAGES: usize = 50;
 /// for the rest of robotou.
 const MESSAGES_PER_TICK: usize = 100;
 
+/// The tools `mcp test` found, or what went wrong.
+type McpTools = Result<Vec<String>, String>;
+
 /// The first page of an MCP server's tools.
 fn first_tools_page() -> Asked {
     Asked::ToolsList {
@@ -117,6 +125,8 @@ pub struct Plugins {
     mcp_keys: HashMap<String, Key>,
     /// Why `[mcp]` of config.toml was not read.
     mcp_problem: Option<String>,
+    /// The MCP server `mcp test` is trying, and its tools or what went wrong.
+    testing: Option<(String, Receiver<McpTools>)>,
     /// Plugins' requests made with the agent's tools, by their chat id.
     pub(crate) waiting: HashMap<u64, crate::plugin_requests::Waiting>,
     /// The last of those chat ids, from [`crate::plugin_requests::PLUGIN_CHAT`].
@@ -276,9 +286,7 @@ fn mcp_server_key(name: &str, entry: &toml::Table) -> Result<Option<Key>, String
     })))
 }
 
-/// The MCP servers of config.toml: `[mcp.<name>]` with `command = [...]` and optional `env` (a
-/// table of strings), or with `url` and optionally a key, which is given by the server's name; and
-/// `enabled` (true unless false).
+/// The MCP servers of config.toml that are on; the keys are given by the server's name.
 fn mcp_from_toml(text: &str) -> Result<(Vec<Manifest>, HashMap<String, Key>), String> {
     let Ok(table) = text.parse::<toml::Table>() else {
         return Ok(Default::default());
@@ -292,58 +300,169 @@ fn mcp_from_toml(text: &str) -> Result<(Vec<Manifest>, HashMap<String, Key>), St
         .ok_or("[mcp] must hold [mcp.<name>] tables")?;
     let mut servers = Vec::new();
     for (name, entry) in mcp {
-        let entry = entry
-            .as_table()
-            .ok_or_else(|| format!("[mcp.{name}] must be a table"))?;
         if entry.get("enabled").and_then(toml::Value::as_bool) == Some(false) {
             continue;
         }
-        let url = match entry.get("url") {
-            None => None,
-            Some(_) if entry.contains_key("command") => {
-                return Err(format!("[mcp.{name}] has both command and url: keep one"))
-            }
-            Some(url) => Some(
-                url.as_str()
-                    .ok_or_else(|| format!("[mcp.{name}] url must be a text"))?
-                    .trim()
-                    .to_string(),
-            ),
-        };
-        let command = match &url {
-            // A manifest has a command; this one's is taken away again below.
-            Some(url) => toml::Value::Array(vec![url.clone().into()]),
-            None => entry
-                .get("command")
-                .cloned()
-                .unwrap_or(toml::Value::Array(Vec::new())),
-        };
-        let mut manifest = Manifest::parse(&format!(
-            "name = {}\ncommand = {command}\n",
-            toml::Value::String(name.clone()),
-        ))
-        .map_err(|e| format!("[mcp.{name}]: {e:#}"))?;
-        if let Some(url) = url {
-            let key = mcp_server_key(name, entry)?;
-            check_url(&url, key.is_some()).map_err(|e| format!("[mcp.{name}] {e}"))?;
-            manifest.command.clear();
-            manifest.url = Some(url);
-            keys.extend(key.map(|key| (name.clone(), key)));
-        }
-        if let Some(env) = entry.get("env") {
-            let env = env
-                .as_table()
-                .ok_or_else(|| format!("[mcp.{name}] env must be a table"))?;
-            for (key, value) in env {
-                let value = value
-                    .as_str()
-                    .ok_or_else(|| format!("[mcp.{name}] env.{key} must be a string"))?;
-                manifest.env.insert(key.clone(), value.to_string());
-            }
-        }
+        let (manifest, key) = mcp_entry(name, entry)?;
+        keys.extend(key.map(|key| (name.clone(), key)));
         servers.push(manifest);
     }
     Ok((servers, keys))
+}
+
+/// The MCP server `name` of a config.toml's `text`, on or off.
+pub(crate) fn mcp_server(text: &str, name: &str) -> Result<(Manifest, Option<Key>), String> {
+    let table = text
+        .parse::<toml::Table>()
+        .map_err(|_| t!("config.toml is not valid TOML"))?;
+    let entry = table
+        .get("mcp")
+        .and_then(|mcp| mcp.get(name))
+        .ok_or_else(|| t!("no MCP server named {name} in config.toml", name))?;
+    mcp_entry(name, entry)
+}
+
+/// `[mcp.<name>]`: with `command = [...]` and optional `env` (a table of strings), or with `url`
+/// and optionally a key.
+fn mcp_entry(name: &str, entry: &toml::Value) -> Result<(Manifest, Option<Key>), String> {
+    let entry = entry
+        .as_table()
+        .ok_or_else(|| format!("[mcp.{name}] must be a table"))?;
+    let url = match entry.get("url") {
+        None => None,
+        Some(_) if entry.contains_key("command") => {
+            return Err(format!("[mcp.{name}] has both command and url: keep one"))
+        }
+        Some(url) => Some(
+            url.as_str()
+                .ok_or_else(|| format!("[mcp.{name}] url must be a text"))?
+                .trim()
+                .to_string(),
+        ),
+    };
+    let command = match &url {
+        // A manifest has a command; this one's is taken away again below.
+        Some(url) => toml::Value::Array(vec![url.clone().into()]),
+        None => entry
+            .get("command")
+            .cloned()
+            .unwrap_or(toml::Value::Array(Vec::new())),
+    };
+    let mut manifest = Manifest::parse(&format!(
+        "name = {}\ncommand = {command}\n",
+        toml::Value::String(name.to_string()),
+    ))
+    .map_err(|e| format!("[mcp.{name}]: {e:#}"))?;
+    let mut key = None;
+    if let Some(url) = url {
+        key = mcp_server_key(name, entry)?;
+        check_url(&url, key.is_some()).map_err(|e| format!("[mcp.{name}] {e}"))?;
+        manifest.command.clear();
+        manifest.url = Some(url);
+    }
+    if let Some(env) = entry.get("env") {
+        let env = env
+            .as_table()
+            .ok_or_else(|| format!("[mcp.{name}] env must be a table"))?;
+        for (key, value) in env {
+            let value = value
+                .as_str()
+                .ok_or_else(|| format!("[mcp.{name}] env.{key} must be a string"))?;
+            manifest.env.insert(key.clone(), value.to_string());
+        }
+    }
+    Ok((manifest, key))
+}
+
+/// What robotou says to an MCP server in `initialize`.
+fn mcp_hello() -> Value {
+    json!({
+        "protocolVersion": MCP_VERSION,
+        "capabilities": {},
+        "clientInfo": {"name": "robotou", "version": env!("CARGO_PKG_VERSION")},
+    })
+}
+
+/// robotou's answer to an MCP server's request.
+fn mcp_answer(method: &str) -> Result<Value, String> {
+    match method {
+        "ping" => Ok(json!({})),
+        other => Err(format!("robotou does not offer {other}")),
+    }
+}
+
+/// Adds the tools of a `tools/list` page of `server` to `defs`. Returns the next page's cursor.
+fn read_tools_page(
+    server: &str,
+    page: &Value,
+    defs: &mut Vec<robotou_agent::ToolDef>,
+) -> Option<String> {
+    let tools = page.get("tools").and_then(Value::as_array);
+    defs.extend(tools.into_iter().flatten().filter_map(|tool| {
+        robotou_agent::tools::extra_def(
+            "mcp",
+            server,
+            tool.get("name")?.as_str()?,
+            tool.get("description")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+            tool.get("inputSchema").cloned().unwrap_or(Value::Null),
+        )
+    }));
+    page.get("nextCursor")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+/// Asks an MCP server `method` and waits for the answer until `until`.
+fn ask_mcp(
+    plugin: &mut Plugin,
+    method: &str,
+    params: Value,
+    until: Instant,
+) -> Result<Value, String> {
+    let asked = plugin.call(method, params).map_err(|e| format!("{e:#}"))?;
+    while Instant::now() < until {
+        match plugin.poll() {
+            Some(Incoming::Response { id, result }) if id == asked => return result,
+            Some(Incoming::Request {
+                id: Some(id),
+                method,
+                ..
+            }) => {
+                let _ = plugin.respond(id, mcp_answer(&method));
+            }
+            Some(Incoming::Exited { code }) => {
+                let code = code.map_or_else(|| "-".to_string(), |c| c.to_string());
+                return Err(t!("it ended (exit code {code})", code));
+            }
+            Some(_) => {}
+            None => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+    Err(t!("no answer to {method}", method))
+}
+
+/// Says hello to an MCP server just started and lists its tools, by the names it gives them.
+fn try_mcp(plugin: &mut Plugin, name: &str, until: Instant) -> McpTools {
+    ask_mcp(plugin, "initialize", mcp_hello(), until)?;
+    plugin
+        .notify("notifications/initialized", json!({}))
+        .map_err(|e| format!("{e:#}"))?;
+    let mut defs = Vec::new();
+    let mut params = json!({});
+    for _ in 0..MAX_TOOL_PAGES {
+        let page = ask_mcp(plugin, "tools/list", params, until)?;
+        match read_tools_page(name, &page, &mut defs) {
+            Some(cursor) => params = json!({"cursor": cursor}),
+            None => break,
+        }
+    }
+    let prefix = format!("mcp__{name}__");
+    Ok(defs
+        .iter()
+        .map(|d| d.name.strip_prefix(&prefix).unwrap_or(&d.name).to_string())
+        .collect())
 }
 
 /// The text of a `tools/call` result (`{content: [{type: "text", text}], isError}`), and
@@ -533,6 +652,10 @@ impl App {
                 }
                 self.notify(t!("plugin {name} disabled", name));
                 Ok(())
+            }
+            "plugins.test_mcp" => {
+                let name = args.first().context(t!("usage: mcp test <name>"))?;
+                self.test_mcp(name)
             }
             "plugins.picked" => {
                 let choice = args.first().context(t!("usage: plugin pick <choice>"))?;
@@ -856,11 +979,7 @@ impl App {
             None => Plugin::start(manifest, &dir, &log)?,
         };
         let params = if mcp {
-            json!({
-                "protocolVersion": MCP_VERSION,
-                "capabilities": {},
-                "clientInfo": {"name": "robotou", "version": env!("CARGO_PKG_VERSION")},
-            })
+            mcp_hello()
         } else {
             let workspace = self.plugin_workspace();
             json!({
@@ -1036,13 +1155,93 @@ impl App {
         Ok(())
     }
 
+    /// `mcp test`: starts the server as config.toml on disk has it, apart from one that runs, asks
+    /// for its tools and stops it; [`App::poll_mcp_test`] says what came of it.
+    fn test_mcp(&mut self, name: &str) -> anyhow::Result<()> {
+        if let Some((name, _)) = &self.plugins.testing {
+            bail!(t!("MCP server {name} is being tested", name));
+        }
+        let config = self
+            .plugins
+            .dir
+            .as_deref()
+            .and_then(Path::parent)
+            .context(t!("plugins are not loaded"))?
+            .join("config.toml");
+        let text = std::fs::read_to_string(&config)
+            .with_context(|| t!("cannot read {path}", path = config.display()))?;
+        let (manifest, key) = mcp_server(&text, name).map_err(anyhow::Error::msg)?;
+        let dir = self.files_root();
+        let log = self.plugins.log_path(&mcp_key(name));
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let started = match &manifest.url {
+                Some(url) => Plugin::connect(&manifest.name, url, key, &log),
+                None => Plugin::start(&manifest, &dir, &log),
+            };
+            let result = started
+                .map_err(|e| format!("{e:#}"))
+                .and_then(|mut plugin| {
+                    let until = Instant::now() + MCP_TEST_FOR;
+                    let tools = try_mcp(&mut plugin, &manifest.name, until);
+                    plugin.stop(STOP_GRACE);
+                    tools
+                });
+            let _ = tx.send(result);
+        });
+        self.plugins.testing = Some((name.to_string(), rx));
+        self.notify(t!("testing MCP server {name}…", name));
+        Ok(())
+    }
+
+    /// Says what `mcp test` found. True when it did.
+    fn poll_mcp_test(&mut self) -> bool {
+        let Some((name, rx)) = &self.plugins.testing else {
+            return false;
+        };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => Err(t!("the test stopped")),
+        };
+        let name = name.clone();
+        self.plugins.testing = None;
+        let log = self.plugins.log_path(&mcp_key(&name)).display().to_string();
+        self.notify(match result {
+            Ok(tools) => {
+                let mut names = tools
+                    .iter()
+                    .take(MCP_TEST_NAMES)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if tools.len() > MCP_TEST_NAMES {
+                    names.push_str(", …");
+                }
+                t!(
+                    "MCP server {name} works; tools: {count} ({names})",
+                    name,
+                    count = tools.len(),
+                    names
+                )
+            }
+            Err(err) => t!(
+                "MCP server {name} does not work: {err}; its log: {log}",
+                name,
+                err,
+                log
+            ),
+        });
+        true
+    }
+
     /// Handles what the plugins sent. True when something changed.
     pub(crate) fn poll_plugins(&mut self) -> bool {
         if self.plugins.dir.is_some() {
             self.plugin_workspace_changed();
             self.pick_closed();
         }
-        let mut changed = false;
+        let mut changed = self.poll_mcp_test();
         let names: Vec<String> = self.plugins.running.keys().cloned().collect();
         for name in names {
             for _ in 0..MESSAGES_PER_TICK {
@@ -1161,20 +1360,8 @@ impl App {
                     Some(Asked::ToolsList { mut defs, pages }) => {
                         let server = name.strip_prefix("mcp:").unwrap_or(name);
                         let page = result.unwrap_or(Value::Null);
-                        let tools = page.get("tools").and_then(Value::as_array);
-                        defs.extend(tools.into_iter().flatten().filter_map(|tool| {
-                            robotou_agent::tools::extra_def(
-                                "mcp",
-                                server,
-                                tool.get("name")?.as_str()?,
-                                tool.get("description")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or(""),
-                                tool.get("inputSchema").cloned().unwrap_or(Value::Null),
-                            )
-                        }));
                         // More to come: the list is set once it is whole.
-                        if let Some(cursor) = page.get("nextCursor").and_then(Value::as_str) {
+                        if let Some(cursor) = read_tools_page(server, &page, &mut defs) {
                             let next = json!({"cursor": cursor});
                             if pages + 1 < MAX_TOOL_PAGES {
                                 if let Ok(id) = running.plugin.call("tools/list", next) {
@@ -1210,10 +1397,7 @@ impl App {
                         }
                     }
                 }
-                let answer = match method.as_str() {
-                    "ping" => Ok(json!({})),
-                    other => Err(format!("robotou does not offer {other}")),
-                };
+                let answer = mcp_answer(&method);
                 if let (Some(id), Some(running)) = (id, self.plugins.running.get_mut(name)) {
                     let _ = running.plugin.respond(id, answer);
                 }
