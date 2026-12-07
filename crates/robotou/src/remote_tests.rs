@@ -1181,7 +1181,16 @@ fn a_folder_move_takes_a_file_with_unsaved_text_along_and_leaves_a_sibling_with_
 
     let said = move_on_host(&mut app, "files.move", &["src", "--into", "lib"]);
     assert!(said.starts_with("moved "), "{said}");
-    assert!(new.is_file() && !old.exists() && !root.join("src").exists());
+    assert!(new.is_file(), "the copy is at the new place");
+    assert!(!old.exists(), "the copy left the old place");
+    let left: Vec<_> = std::fs::read_dir(root.join("src"))
+        .into_iter()
+        .flatten()
+        .collect();
+    assert!(
+        !root.join("src").exists(),
+        "the old folder is left: {left:?}"
+    );
     assert_eq!(
         std::fs::read_to_string(&new).unwrap(),
         "fn main() {}\n",
