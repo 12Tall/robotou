@@ -23,12 +23,15 @@ pub const CAN_ENVIRONMENT: &str = "environment";
 /// [`Welcome::can`]: an answer too long for one frame comes in parts ([`Hello::parts`]).
 pub const CAN_PARTS: &str = "parts";
 
+/// [`Welcome::can`]: [`Op::FsWrite`] can write into the file itself (`in_place`).
+pub const CAN_WRITE_IN_PLACE: &str = "write-in-place";
+
 /// What is between the paths of [`Op::FsWalk`]'s joined answer. No path holds it: they are relative
 /// and have no empty part.
 pub const BETWEEN_PATHS: &str = "//";
 
 /// What this server can do.
-pub const CAN: &[&str] = &[CAN_ENVIRONMENT, CAN_PARTS];
+pub const CAN: &[&str] = &[CAN_ENVIRONMENT, CAN_PARTS, CAN_WRITE_IN_PLACE];
 
 /// A whole environment, for a program to run as if the client had started it. It can hold keys:
 /// it is never written to disk, and `Debug` shows only how many variables it has.
@@ -376,7 +379,16 @@ pub enum Op {
     /// `base`: the bytes go to a temporary file beside it, which is renamed over it once the
     /// client closes the channel. The server's `Close` says how it went: `result` is the new
     /// [`FileVersion`], or `{ "conflict": "why" }` with nothing changed.
-    FsWrite { path: String, base: WriteBase },
+    ///
+    /// With `in_place` ([`CAN_WRITE_IN_PLACE`]) the bytes are written into the file itself, where
+    /// links lead, so that it keeps its links, owner and permissions, and one that may not be
+    /// written is refused. They are held in memory until the client closes the channel.
+    FsWrite {
+        path: String,
+        base: WriteBase,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        in_place: bool,
+    },
     /// Makes the folder `path`, whose parent exists; an `exists` error when something is there.
     FsMkdir { path: String },
     /// Moves `from` to `to`, never over something: an `exists` error then.

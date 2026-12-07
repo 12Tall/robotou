@@ -816,6 +816,32 @@ fn a_program_runs_with_its_input_output_errors_and_code() {
 }
 
 #[test]
+fn a_file_is_written_in_place_through_the_server() {
+    use crate::proto::WriteBase;
+    let server = TestServer::start();
+    let client = server.client();
+    let dir = tempfile::tempdir().unwrap();
+    let (file, other) = (dir.path().join("file"), dir.path().join("other name"));
+    std::fs::write(&file, "old").unwrap();
+    std::fs::hard_link(&file, &other).unwrap();
+    let path = file.to_string_lossy().into_owned();
+    // More than the credit window.
+    let big = vec![b'x'; 3_000_000];
+    let v1 = client
+        .fs_write_in_place(&path, WriteBase::Any, &big)
+        .unwrap()
+        .unwrap();
+    assert!(std::fs::read(&other).unwrap() == big);
+    std::fs::write(&other, "changed").unwrap();
+    let why = client
+        .fs_write_in_place(&path, WriteBase::Version(v1), b"mine")
+        .unwrap()
+        .unwrap_err();
+    assert!(!why.contains("host"), "{why}");
+    assert_eq!(std::fs::read(&file).unwrap(), b"changed");
+}
+
+#[test]
 fn a_tcp_connection_is_carried_both_ways_with_half_close() {
     use std::io::{Read as _, Write as _};
     let server = TestServer::start();

@@ -1293,6 +1293,17 @@ mod tests {
     }
 
     #[test]
+    fn a_save_keeps_line_endings_and_a_byte_order_mark() {
+        for text in ["a\r\nb\r\n", "a\nb", "a\r\nb\nc\r", "\u{feff}a\r\n", ""] {
+            let file = TempFile::new("endings.txt");
+            fs::write(&file.0, text).unwrap();
+            let mut b = Buffer::open(&file.0).expect("open");
+            b.save().expect("save");
+            assert_eq!(fs::read_to_string(&file.0).unwrap(), text);
+        }
+    }
+
+    #[test]
     fn open_refuses_non_utf8_and_untitled_cannot_save() {
         let file = TempFile::new("binary.bin");
         fs::write(&file.0, [0xff, 0xfe, 0x00, 0x80]).unwrap();
