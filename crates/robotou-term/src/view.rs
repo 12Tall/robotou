@@ -45,6 +45,7 @@ pub fn draw_screen(
             }
             if cursor == Some((row, col)) {
                 modifiers ^= Modifier::REVERSED;
+                modifiers |= robotou_core::caret::mark();
             }
             if selection.is_some_and(|s| s.contains(row, col)) {
                 modifiers ^= Modifier::REVERSED;

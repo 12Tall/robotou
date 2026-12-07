@@ -226,7 +226,7 @@ impl Body<'_> {
             None => {}
         }
         if self.focused && at == self.cursor {
-            style = style.add_modifier(Modifier::REVERSED);
+            style = robotou_core::caret::on(style);
         }
         screen.set_stringn(x, y, sym, w, style);
     }

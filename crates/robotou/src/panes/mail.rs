@@ -23,7 +23,6 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, Mou
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Paragraph, Widget};
 use robotou_core::clipboard::Clipboard;
 use robotou_core::i18n::{pad, tr};
 use robotou_core::t;
@@ -39,7 +38,7 @@ use unicode_width::UnicodeWidthStr;
 use zeroize::Zeroizing;
 
 use self::fields::{Field, Form, FormField};
-use super::list::{enter, render_rows, rows_from, ListCursor, ListMouse, WHEEL_STEP};
+use super::list::{enter, render_rows, render_text, rows_from, ListCursor, ListMouse, WHEEL_STEP};
 
 /// How long the tab stays open without a key press in it.
 pub const AUTO_LOCK: Duration = Duration::from_secs(10 * 60);
@@ -2442,11 +2441,7 @@ impl Pane for MailPane {
         };
         match (selected, cursor) {
             (Some(row), Some(cursor)) => render_rows(area, buf, lines, row, cursor),
-            // The panel is narrow: its passphrase and other texts wrap.
-            _ if panel => Paragraph::new(lines)
-                .wrap(ratatui::widgets::Wrap { trim: false })
-                .render(area, buf),
-            _ => Paragraph::new(lines).render(area, buf),
+            _ => render_text(area, buf, lines),
         }
     }
 

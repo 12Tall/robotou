@@ -632,7 +632,7 @@ fn draw_input(
             let x =
                 area.x + 2 + cells::width(&before).min(area.width.saturating_sub(3).into()) as u16;
             if let Some(cell) = buf.cell_mut((x, row.y)) {
-                cell.set_style(Style::default().add_modifier(Modifier::REVERSED));
+                cell.set_style(robotou_core::caret::on(Style::default()));
             }
         }
     }

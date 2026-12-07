@@ -2957,3 +2957,48 @@ fn every_tab_of_a_full_row_can_be_reached() {
         assert_eq!(app.focused_id(), stack[step]);
     }
 }
+
+/// Where something is typed, the terminal's own cursor is there; a pane without the focus and a
+/// menu show none.
+#[test]
+fn inputs_have_the_terminals_cursor() {
+    let cursor = |app: &mut App, height: u16| {
+        let mut terminal = Terminal::new(TestBackend::new(100, height)).unwrap();
+        let mut at = None;
+        let done = terminal.draw(|frame| {
+            ui::render(frame, app);
+        });
+        done.unwrap();
+        if terminal.backend().cursor_visible() {
+            at = Some(terminal.backend().cursor_position());
+        }
+        at
+    };
+    let mut app = App::new_default();
+    assert_eq!(cursor(&mut app, 30), None, "the welcome screen");
+    let file = TempFile::new("cursor.txt", "x\n");
+    let path = file.path.to_string_lossy().into_owned();
+    app.execute("editor.open", vec![path]).unwrap();
+    let start = cursor(&mut app, 30).expect("the editor");
+    press(&mut app, KeyCode::Char('中'), KeyModifiers::NONE);
+    let after = cursor(&mut app, 30).expect("the editor");
+    assert_eq!((after.x, after.y), (start.x + 2, start.y));
+
+    press(&mut app, KeyCode::Char('f'), KeyModifiers::CONTROL);
+    let find = cursor(&mut app, 30).expect("the find bar");
+    assert!(find.y < start.y + 1 && find.x != after.x, "{find:?}");
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+
+    app.execute("panel.toggle_agent", Vec::new()).unwrap();
+    let agent = cursor(&mut app, 30).expect("the agent's input");
+    assert!(agent.y > 20, "{agent:?}");
+    app.execute("remote.open", Vec::new()).unwrap();
+    assert!(matches!(app.mode, Mode::HostPicker(_)));
+    let empty = cursor(&mut app, 30).expect("the host picker");
+    press(&mut app, KeyCode::Char('h'), KeyModifiers::NONE);
+    assert_eq!(cursor(&mut app, 30).unwrap().x, empty.x + 1);
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('f'), KeyModifiers::ALT);
+    assert!(matches!(app.mode, Mode::Context(_)));
+    assert_eq!(cursor(&mut app, 30), None, "a menu");
+}

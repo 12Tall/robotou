@@ -216,19 +216,19 @@ impl Wizard {
                     value_style = value_style.fg(c);
                 }
             }
-            let cursor = if focused && matches!(field, Field::Name | Field::Path) {
-                "▏"
-            } else {
-                ""
-            };
-            if focused {
+            let typed = focused && matches!(field, Field::Name | Field::Path);
+            if focused && !typed {
                 value_style = value_style.add_modifier(Modifier::REVERSED);
             }
-            lines.push(Line::from(vec![
+            let mut spans = vec![
                 Span::raw(if focused { "▸ " } else { "  " }),
                 Span::raw(format!("{}  ", pad(label, width))),
-                Span::styled(format!("{value}{cursor}"), value_style),
-            ]));
+                Span::styled(value.to_string(), value_style),
+            ];
+            if typed {
+                spans.push(robotou_core::caret::bar(Style::default()));
+            }
+            lines.push(Line::from(spans));
         }
         lines.push(Line::raw(""));
         lines.push(Line::styled(

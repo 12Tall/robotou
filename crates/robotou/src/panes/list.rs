@@ -126,6 +126,41 @@ pub fn enter() -> KeyEvent {
 }
 
 /// A mouse event at `row` of a pane, for tests.
+/// Draws text and what is typed in it, wrapped to `area` and scrolled so that the cursor shows.
+pub fn render_text(area: Rect, buf: &mut Buffer, lines: Vec<Line<'static>>) {
+    let wrapped = |lines: Vec<Line<'static>>| {
+        Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: false })
+    };
+    let height = usize::from(area.height);
+    let typed = lines
+        .iter()
+        .position(|l| l.spans.iter().any(robotou_core::caret::is_in));
+    let (Some(at), false) = (typed, area.is_empty()) else {
+        wrapped(lines).render(area, buf);
+        return;
+    };
+    // Enough lines to fill the area down to the cursor's: each takes a row or more.
+    let near: Vec<Line> = lines
+        .into_iter()
+        .skip(at.saturating_sub(height))
+        .take(2 * height + 1)
+        .collect();
+    // Rows the lines can take at most: a wrapped row is at least half full, or holds one long word.
+    let width = usize::from(area.width);
+    let rows: usize = near.iter().map(|l| 2 * l.width() / width + 2).sum();
+    let tall = Rect::new(0, 0, area.width, rows.min(4000) as u16);
+    let mut whole = Buffer::empty(tall);
+    wrapped(near).render(tall, &mut whole);
+    let mut seen = whole.clone();
+    let row = robotou_core::caret::take(&mut seen, tall).map_or(0, |p| p.y);
+    let top = (row + 1).saturating_sub(area.height);
+    for y in 0..area.height.min(tall.height - top) {
+        for x in 0..area.width {
+            buf[(area.x + x, area.y + y)] = whole[(x, top + y)].clone();
+        }
+    }
+}
+
 #[cfg(test)]
 pub fn mouse_at(kind: MouseEventKind, row: u16) -> MouseEvent {
     MouseEvent {
@@ -297,5 +332,50 @@ mod tests {
             c.mouse(&mouse(MouseEventKind::Moved, 0), false, &rows),
             None
         );
+    }
+
+    /// Wherever the cursor is in a text longer and wider than the area, it is drawn.
+    #[test]
+    fn the_cursor_in_a_long_text_is_always_shown() {
+        let words = "some words that wrap 和中文字符 averyveryverylongwordwithoutanyspace ";
+        let text: String = (0..12).map(|n| format!("{n} {words}\n")).collect();
+        for area in [Rect::new(3, 2, 17, 5), Rect::new(0, 0, 30, 1)] {
+            let mut shown = Vec::new();
+            for at in 0..text.chars().count() {
+                let before: String = text.chars().take(at).collect();
+                let (row, col) = (
+                    before.matches('\n').count(),
+                    before.rsplit('\n').next().unwrap().chars().count(),
+                );
+                let lines: Vec<Line> = text
+                    .split('\n')
+                    .enumerate()
+                    .map(|(r, l)| {
+                        if r != row {
+                            return Line::raw(l.to_string());
+                        }
+                        let on = match l.chars().nth(col) {
+                            Some(c) if c != ' ' => ratatui::text::Span::styled(
+                                c.to_string(),
+                                robotou_core::caret::on(Style::default()),
+                            ),
+                            _ => robotou_core::caret::bar(Style::default()),
+                        };
+                        Line::from(vec![
+                            l.chars().take(col).collect::<String>().into(),
+                            on,
+                            l.chars().skip(col + 1).collect::<String>().into(),
+                        ])
+                    })
+                    .collect();
+                let mut buf = Buffer::empty(Rect::new(0, 0, 40, 10));
+                render_text(area, &mut buf, lines);
+                let caret = robotou_core::caret::take(&mut buf, area);
+                if caret.is_none() {
+                    shown.push((at, row, col));
+                }
+            }
+            assert!(shown.is_empty(), "no cursor at {shown:?}");
+        }
     }
 }
