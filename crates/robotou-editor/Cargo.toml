@@ -8,6 +8,7 @@ publish = false
 [dependencies]
 robotou-core = { path = "../robotou-core" }
 robotou-git = { path = "../robotou-git" }
+robotou-server = { path = "../robotou-server" }
 ratatui.workspace = true
 ropey.workspace = true
 serde.workspace = true

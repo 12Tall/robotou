@@ -1,14 +1,16 @@
 //! Text of one open file: a rope with cursor, selection, scroll position, dirty flag and undo
 //! history. Nothing here knows about the screen, so it is unit tested directly.
 
-use std::fs;
 use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use robotou_core::t;
 use robotou_core::{Diagnostic, LspPos, LspRange, TextEditC};
+use robotou_server::files::{Direct, TextFiles};
+use robotou_server::proto::{fnv1a, FileVersion, WriteBase};
 use ropey::Rope;
 use unicode_width::UnicodeWidthChar;
 
@@ -30,6 +32,67 @@ const UNDO_LIMIT: usize = 1000;
 /// How long the lines changed by the agent stay highlighted.
 pub const FLASH_FOR: Duration = Duration::from_secs(2);
 
+static FILES: RwLock<Option<Arc<dyn TextFiles>>> = RwLock::new(None);
+
+/// Sets how files are read and written: through the robotou server on this machine.
+pub fn use_files(files: Arc<dyn TextFiles>) {
+    *FILES.write().unwrap_or_else(|e| e.into_inner()) = Some(files);
+}
+
+/// The files as [`use_files`] says; in tests, which do not call it, read and written by this
+/// process with the code the server uses.
+fn files() -> Arc<dyn TextFiles> {
+    let set = FILES.read().unwrap_or_else(|e| e.into_inner());
+    set.clone().unwrap_or_else(|| Arc::new(Direct))
+}
+
+/// The version of a file with the contents `data`. Without a time: what counts for a save is
+/// whether the text is still the same.
+fn version_of(data: &[u8]) -> FileVersion {
+    FileVersion {
+        size: data.len() as u64,
+        mtime: None,
+        hash: fnv1a(data),
+    }
+}
+
+/// The text of the file `path`, and its version.
+pub(crate) fn read_file(path: &Path) -> Result<(String, FileVersion), OpenError> {
+    let data = files()
+        .read(path, MAX_FILE_BYTES)
+        .map_err(|e| match e.kind() {
+            io::ErrorKind::FileTooLarge => OpenError::TooLarge,
+            _ => OpenError::Io(e),
+        })?;
+    let version = version_of(&data);
+    let text = String::from_utf8(data).map_err(|_| OpenError::NotUtf8)?;
+    Ok((text, version))
+}
+
+/// Why a file was not saved.
+#[derive(Debug)]
+pub enum SaveError {
+    /// The file on disk is not the one that was opened or last saved. It was left alone.
+    Conflict(String),
+    Io(io::Error),
+}
+
+impl std::fmt::Display for SaveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SaveError::Conflict(why) => write!(
+                f,
+                "{}",
+                t!(
+                    "{why}. /editor overwrite saves yours; /editor revert takes the one on disk",
+                    why
+                )
+            ),
+            SaveError::Io(err) => write!(f, "{err}"),
+        }
+    }
+}
+
 /// Why a file could not be opened.
 #[derive(Debug)]
 pub enum OpenError {
@@ -39,6 +102,15 @@ pub enum OpenError {
     NotUtf8,
     /// Reading the file failed.
     Io(io::Error),
+}
+
+impl OpenError {
+    /// Whether the robotou server could not be asked, which says nothing about the file.
+    pub(crate) fn no_server(&self) -> bool {
+        use io::ErrorKind::{ConnectionAborted, NotConnected, TimedOut};
+        matches!(self, OpenError::Io(e)
+            if matches!(e.kind(), ConnectionAborted | NotConnected | TimedOut))
+    }
 }
 
 impl std::fmt::Display for OpenError {
@@ -136,6 +208,8 @@ pub struct Buffer {
     version: u64,
     /// The version at load or the last save. The buffer is dirty while the two differ.
     saved_version: u64,
+    /// The file's contents at load or the last save; `None` when it is not there yet.
+    on_disk: Option<FileVersion>,
     /// Last version handed out by [`Buffer::touch`].
     next_version: u64,
     /// What the language servers know about the text.
@@ -209,6 +283,7 @@ impl Buffer {
             scroll: (0, 0),
             version: 0,
             saved_version: 0,
+            on_disk: None,
             next_version: 0,
             lsp: LspSync::default(),
             diagnostics: Vec::new(),
@@ -247,27 +322,57 @@ impl Buffer {
 
     /// Reads a file. Refuses files over [`MAX_FILE_BYTES`] and files that are not UTF-8.
     pub fn open(path: &Path) -> Result<Buffer, OpenError> {
-        let meta = fs::metadata(path).map_err(OpenError::Io)?;
-        if meta.len() > MAX_FILE_BYTES {
-            return Err(OpenError::TooLarge);
-        }
-        let bytes = fs::read(path).map_err(OpenError::Io)?;
-        let text = String::from_utf8(bytes).map_err(|_| OpenError::NotUtf8)?;
-        Ok(Buffer::from_text(Some(path.to_path_buf()), &text))
+        let (text, version) = read_file(path)?;
+        let mut buffer = Buffer::from_text(Some(path.to_path_buf()), &text);
+        buffer.on_disk = Some(version);
+        Ok(buffer)
     }
 
-    /// Writes the text to its file and clears the dirty flag. Untitled buffers cannot be saved.
-    pub fn save(&mut self) -> io::Result<()> {
+    /// Writes the text to its file and clears the dirty flag, unless the file was changed, deleted
+    /// or made by another program since it was opened or last saved; with `over`, whatever is
+    /// there. Untitled buffers cannot be saved.
+    pub fn save(&mut self, over: bool) -> Result<(), SaveError> {
+        let refused = |why| Err(SaveError::Io(io::Error::other(why)));
         if self.read_only {
-            return Err(io::Error::other(t!("read-only buffer cannot be saved")));
+            return refused(t!("read-only buffer cannot be saved"));
         }
-        let path = self
-            .path
-            .as_ref()
-            .ok_or_else(|| io::Error::other(t!("untitled buffer has no file name")))?;
-        fs::write(path, self.rope.to_string())?;
+        let Some(path) = &self.path else {
+            return refused(t!("untitled buffer has no file name"));
+        };
+        let base = match self.on_disk {
+            // The copy of a host's file is only robotou's: the text is kept in it whatever
+            // happens, and then checked against the host's file.
+            _ if over || self.remote_copy => WriteBase::Any,
+            Some(version) => WriteBase::Version(version),
+            None => WriteBase::New,
+        };
+        let data = self.rope.to_string().into_bytes();
+        let version = version_of(&data);
+        match files().write(path, base, data) {
+            Ok(Ok(_)) => {
+                self.saved_version = self.version;
+                self.on_disk = Some(version);
+                Ok(())
+            }
+            Ok(Err(why)) => Err(SaveError::Conflict(why)),
+            Err(e) => Err(SaveError::Io(e)),
+        }
+    }
+
+    /// Whether the file on disk was `version` when it was opened or last saved.
+    pub(crate) fn is_on_disk(&self, version: FileVersion) -> bool {
+        self.on_disk == Some(version)
+    }
+
+    /// Takes `text`, the file as it is on disk, as an edit: undo brings back what was here.
+    pub(crate) fn take_from_disk(&mut self, text: &str, version: FileVersion) {
+        if self.rope != text {
+            let cursor = self.cursor;
+            self.replace_char_ranges(&[(0..self.rope.len_chars(), text.to_string())]);
+            self.cursor = self.clamp(cursor);
+        }
         self.saved_version = self.version;
-        Ok(())
+        self.on_disk = Some(version);
     }
 
     /// True when the text differs from what was loaded or last saved. Undoing back to the saved
@@ -1053,6 +1158,7 @@ impl Buffer {
 mod tests {
     use super::*;
     use robotou_core::LspPos;
+    use std::fs;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -1282,7 +1388,7 @@ mod tests {
         let mut b = Buffer::from_text(Some(file.0.clone()), "");
         b.insert_text("first\nsecond");
         assert!(b.dirty());
-        b.save().expect("save");
+        b.save(false).expect("save");
         assert!(!b.dirty());
         assert_eq!(fs::read_to_string(&file.0).unwrap(), "first\nsecond");
 
@@ -1298,7 +1404,7 @@ mod tests {
             let file = TempFile::new("endings.txt");
             fs::write(&file.0, text).unwrap();
             let mut b = Buffer::open(&file.0).expect("open");
-            b.save().expect("save");
+            b.save(false).expect("save");
             assert_eq!(fs::read_to_string(&file.0).unwrap(), text);
         }
     }
@@ -1309,7 +1415,7 @@ mod tests {
         fs::write(&file.0, [0xff, 0xfe, 0x00, 0x80]).unwrap();
         assert!(matches!(Buffer::open(&file.0), Err(OpenError::NotUtf8)));
         let mut untitled = Buffer::untitled();
-        assert!(untitled.save().is_err());
+        assert!(untitled.save(false).is_err());
         assert_eq!(untitled.name(), "untitled");
     }
 

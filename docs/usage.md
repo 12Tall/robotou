@@ -17,6 +17,8 @@ Alt+F12 for the terminal. Panes are separated by a line; the focused pane's titl
 | Open file | Ctrl+Shift+N, or `open <path>` |
 | Find / replace | Ctrl+F / Ctrl+R |
 | Save file | Ctrl+S |
+| It changed on disk since you opened it, so it was not saved: save yours over it | `editor overwrite` |
+| The same: take the file on disk instead (undo brings yours back) | `editor revert` |
 | Toggle terminal | Alt+F12 |
 | Files / git / agent panel: show and focus; again hides it | Alt+1 / Alt+9 / Alt+0 |
 | Problems / Debug | Alt+6 / Alt+5 |

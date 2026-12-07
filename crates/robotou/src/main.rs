@@ -167,6 +167,9 @@ fn main() -> Result<()> {
             let link = std::sync::Arc::clone(&files);
             std::sync::Arc::new(robotou_remote::server_files::ServerFiles::here(link, root))
         });
+        robotou_editor::buffer::use_files(std::sync::Arc::new(
+            robotou_remote::server_files::HereFiles::new(std::sync::Arc::clone(&link)),
+        ));
         local_link = Some(link);
     }
     let opts = match parse_args(std::env::args().skip(1)) {

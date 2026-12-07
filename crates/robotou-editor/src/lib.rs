@@ -46,7 +46,7 @@ struct SavedState {
     active: usize,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct SavedFile {
     path: String,
     #[serde(default)]
@@ -120,12 +120,22 @@ pub struct EditorPane {
     /// Open files changed on disk while they had unsaved changes, already said; said again
     /// once they are saved or reloaded.
     disk_warned: std::collections::HashSet<PathBuf>,
+    /// Files of the session that could not be asked for, since no server answered: kept for the
+    /// next start.
+    unopened: Vec<SavedFile>,
 }
 
 /// Gives the completion candidates of a draft: called with its text and the cursor's byte
 /// offset. The editor ranks them against the word before the cursor and replaces that word
 /// with the accepted one, so each item's `insert.range` is ignored.
 pub type Completer = Box<dyn Fn(&str, usize) -> Vec<robotou_core::CompletionItem>>;
+
+/// The name of the file `path`, to show.
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
 
 impl Default for EditorPane {
     fn default() -> Self {
@@ -157,6 +167,7 @@ impl EditorPane {
             page_height: 1,
             git_marks: HashMap::new(),
             disk_warned: std::collections::HashSet::new(),
+            unopened: Vec::new(),
             debug_marks: Arc::default(),
             triggers: HashMap::new(),
             snippet: None,
@@ -265,7 +276,10 @@ impl EditorPane {
         let mut pane = EditorPane::new();
         let saved: SavedState = serde_json::from_value(state.clone()).unwrap_or_default();
         for file in &saved.files {
-            if pane.open(Path::new(&file.path)).is_err() {
+            if let Err(err) = pane.try_open(Path::new(&file.path)) {
+                if err.no_server() {
+                    pane.unopened.push(file.clone());
+                }
                 continue;
             }
             let index = pane.active;
@@ -282,6 +296,13 @@ impl EditorPane {
     /// Opens a file as a sub-tab, or switches to it when it is already open. The error text
     /// is ready to show to the user.
     pub fn open(&mut self, path: &Path) -> Result<(), String> {
+        self.try_open(path).map_err(|err| {
+            let name = file_name(path);
+            t!("cannot open {name}: {err}", name, err)
+        })
+    }
+
+    fn try_open(&mut self, path: &Path) -> Result<(), buffer::OpenError> {
         if let Some(index) = self.buffers.iter().position(|b| {
             b.path
                 .as_deref()
@@ -290,12 +311,8 @@ impl EditorPane {
             self.active = index;
             return Ok(());
         }
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| path.display().to_string());
-        let buffer =
-            Buffer::open(path).map_err(|err| t!("cannot open {name}: {err}", name, err))?;
+        let buffer = Buffer::open(path)?;
+        self.unopened.retain(|f| Path::new(&f.path) != path);
         self.insert_after_active(buffer);
         self.request_marks(path);
         Ok(())
@@ -342,20 +359,22 @@ impl EditorPane {
             return;
         };
         // Gone or unreadable (being written, say): the next change says more.
-        let Ok(on_disk) = std::fs::read_to_string(path) else {
+        let Ok((on_disk, version)) = buffer::read_file(path) else {
             return;
         };
-        let buffer = &self.buffers[index];
+        let buffer = &mut self.buffers[index];
         if buffer.rope == on_disk.as_str() {
+            buffer.take_from_disk(&on_disk, version);
             self.disk_warned.remove(path);
+            return;
+        }
+        // As it was opened or last saved: what differs was typed here.
+        if buffer.is_on_disk(version) {
             return;
         }
         if buffer.dirty() {
             if self.disk_warned.insert(path.to_path_buf()) {
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| path.display().to_string());
+                let name = file_name(path);
                 ctx.notify(t!(
                     "{name} changed on disk; you have unsaved changes here",
                     name
@@ -390,12 +409,14 @@ impl EditorPane {
         }) {
             Some(index) => index,
             None => {
-                let buffer = if path.is_file() {
-                    Buffer::open(path).map_err(|err| {
-                        t!("cannot open {name}: {err}", name = path.display(), err)
-                    })?
-                } else {
-                    Buffer::from_text(Some(path.to_path_buf()), "")
+                let buffer = match Buffer::open(path) {
+                    Ok(buffer) => buffer,
+                    Err(buffer::OpenError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                        Buffer::from_text(Some(path.to_path_buf()), "")
+                    }
+                    Err(err) => {
+                        return Err(t!("cannot open {name}: {err}", name = path.display(), err))
+                    }
                 };
                 self.insert_after_active(buffer);
                 self.active
@@ -419,7 +440,8 @@ impl EditorPane {
             let new_end = new.len() - suffix;
             let piece: String = new[prefix..new_end].iter().collect();
             buf.replace_char_ranges(&[(prefix..old_end, piece)]);
-            buf.save().map_err(|err| t!("save failed: {err}", err))?;
+            buf.save(false)
+                .map_err(|err| t!("save failed: {err}", err))?;
             if buf.lsp_opened() {
                 ctx.lsp_sync(DocSync::Save {
                     path: path.to_path_buf(),
@@ -500,7 +522,30 @@ impl EditorPane {
         }
     }
 
-    fn save(&mut self, ctx: &mut Ctx) {
+    /// `editor.revert`: takes the active file as it is on disk instead of the text here, which undo
+    /// brings back.
+    fn revert(&mut self, ctx: &mut Ctx) {
+        if self.refuse_edit(ctx) {
+            return;
+        }
+        let Some(path) = self.active_buffer().and_then(|b| b.path.clone()) else {
+            return ctx.notify(t!("untitled file: nothing on disk to take"));
+        };
+        let name = file_name(&path);
+        match buffer::read_file(&path) {
+            Ok((text, version)) => {
+                self.with_buf(|b| b.take_from_disk(&text, version));
+                self.disk_warned.remove(&path);
+                self.request_marks(&path);
+                ctx.notify(t!("{name}: as on disk; undo brings yours back", name));
+            }
+            Err(err) => ctx.notify(t!("cannot open {name}: {err}", name, err)),
+        }
+    }
+
+    /// `editor.save`, or with `over` `editor.overwrite`: saves the active file, also over changes
+    /// another program made to it.
+    fn save(&mut self, over: bool, ctx: &mut Ctx) {
         if self.buffers.get(self.active).is_none() {
             return;
         }
@@ -515,8 +560,9 @@ impl EditorPane {
         };
         match buf.path.clone() {
             None => ctx.notify(t!("untitled file: no file name to save to")),
-            Some(path) => match buf.save() {
+            Some(path) => match buf.save(over) {
                 Ok(()) => {
+                    self.disk_warned.remove(&path);
                     ctx.notify(t!("saved {path}", path = path.display()));
                     if buf.lsp_opened() {
                         ctx.lsp_sync(DocSync::Save { path: path.clone() });
@@ -647,7 +693,7 @@ impl EditorPane {
                 'z' if shift => self.redo(),
                 'z' => self.undo(),
                 'y' => self.with_buf(Buffer::delete_lines),
-                's' => self.save(ctx),
+                's' => self.save(false, ctx),
                 'd' => self.with_buf(Buffer::duplicate_line),
                 'a' => self.with_buf(Buffer::select_all),
                 '/' | '_' => self.with_buf(Buffer::toggle_comment),
@@ -1254,6 +1300,7 @@ impl Pane for EditorPane {
                     scroll_left: b.scroll.1,
                 })
             })
+            .chain(self.unopened.iter().cloned())
             .collect::<Vec<_>>();
         // The active index counts only the files that are saved; untitled buffers are skipped.
         let before = self.buffers[..self.active.min(self.buffers.len())]
@@ -1354,7 +1401,9 @@ impl Pane for EditorPane {
             return true;
         }
         match id {
-            "editor.save" => self.save(ctx),
+            "editor.save" => self.save(false, ctx),
+            "editor.overwrite" => self.save(true, ctx),
+            "editor.revert" => self.revert(ctx),
             "editor.next_tab" => self.step_tab(1),
             "editor.prev_tab" => self.step_tab(-1),
             "editor.close_tab" => {
@@ -1562,6 +1611,86 @@ mod tests {
             std::env::temp_dir().join(format!("robotou-editor-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// Runs `id` and gives what it said.
+    fn said(pane: &mut EditorPane, id: &str) -> String {
+        let mut ctx = Ctx::new();
+        pane.run_command(id, &[], &mut ctx);
+        format!("{:?}", ctx.take_requests())
+    }
+
+    #[test]
+    fn a_save_does_not_replace_what_another_program_wrote() {
+        let dir = std::env::temp_dir().join(format!("robotou-conflict-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.txt");
+        let on_disk = || std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, "one\n").unwrap();
+        let mut pane = EditorPane::new();
+        pane.open(&file).unwrap();
+        pane.insert_text("my ");
+
+        // Written again with the same text (git can do that): no conflict.
+        std::fs::write(&file, "one\n").unwrap();
+        said(&mut pane, "editor.save");
+        assert_eq!(on_disk(), "my one\n");
+
+        // What is typed after a save is no change on disk.
+        pane.insert_text("own ");
+        let warned = said(&mut pane, "editor.follow_disk");
+        assert!(!warned.contains("changed on disk"), "{warned}");
+
+        std::fs::write(&file, "theirs\n").unwrap();
+        let refused = said(&mut pane, "editor.save");
+        assert!(refused.contains("editor overwrite"), "{refused}");
+        assert!(!refused.contains("FileSaved"), "{refused}");
+        assert_eq!(on_disk(), "theirs\n");
+        assert!(pane.active_buffer().unwrap().dirty());
+
+        // The agent's change is refused too.
+        let written = pane.write_text(&file, "agent\n", &[], &mut Ctx::new());
+        assert!(written.unwrap_err().contains("changed on disk"));
+        assert_eq!(on_disk(), "theirs\n");
+        pane.undo();
+
+        // Theirs, then mine again by undo, which is a change of theirs and can be saved.
+        said(&mut pane, "editor.revert");
+        assert_eq!(text_of(&pane), "theirs\n");
+        assert!(!pane.active_buffer().unwrap().dirty());
+        pane.undo();
+        assert_eq!(text_of(&pane), "my own one\n");
+        assert!(pane.active_buffer().unwrap().dirty());
+        said(&mut pane, "editor.save");
+        assert_eq!(on_disk(), "my own one\n");
+
+        // Deleted: not made again unasked.
+        pane.insert_text("x");
+        std::fs::remove_file(&file).unwrap();
+        said(&mut pane, "editor.save");
+        assert!(!file.exists());
+        said(&mut pane, "editor.overwrite");
+        assert!(on_disk().contains('x'));
+        assert!(!pane.active_buffer().unwrap().dirty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn files_no_server_answered_for_stay_in_the_session() {
+        use std::io::{Error, ErrorKind};
+        assert!(buffer::OpenError::Io(Error::from(ErrorKind::TimedOut)).no_server());
+        assert!(!buffer::OpenError::Io(Error::from(ErrorKind::NotFound)).no_server());
+        let mut pane = EditorPane::new();
+        pane.unopened.push(SavedFile {
+            path: "/p/a.txt".into(),
+            line: 3,
+            col: 1,
+            scroll_top: 0,
+            scroll_left: 0,
+        });
+        let state = pane.save_state();
+        assert_eq!(state["files"][0]["path"], "/p/a.txt", "{state}");
+        assert_eq!(state["files"][0]["line"], 3, "{state}");
     }
 
     #[test]
