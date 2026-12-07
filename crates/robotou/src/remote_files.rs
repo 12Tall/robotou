@@ -328,6 +328,8 @@ impl Copies {
             self.entries.remove(key);
             return Ok(());
         }
+        // An empty folder left by an earlier move is not in the way.
+        let _ = std::fs::remove_dir(new);
         // On a disk that ignores case `a.rs` renamed to `A.rs` finds itself at the new place.
         let itself = old
             .canonicalize()
@@ -1417,7 +1419,8 @@ fn finished_uploads(
     done
 }
 
-/// Removes the empty folders under `dir` and `dir` itself; a folder with anything in it stays.
+/// Removes the empty folders under `dir` and `dir` itself; a folder with anything in it stays, and on
+/// Windows one that may still be in use. That does no harm: the files tree shows the host's folders.
 fn remove_empty_dirs(dir: &Path) {
     let Ok(read) = std::fs::read_dir(dir) else {
         return;

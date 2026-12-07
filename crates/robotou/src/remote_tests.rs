@@ -1183,14 +1183,10 @@ fn a_folder_move_takes_a_file_with_unsaved_text_along_and_leaves_a_sibling_with_
     assert!(said.starts_with("moved "), "{said}");
     assert!(new.is_file(), "the copy is at the new place");
     assert!(!old.exists(), "the copy left the old place");
-    let left: Vec<_> = std::fs::read_dir(root.join("src"))
-        .into_iter()
-        .flatten()
-        .collect();
-    assert!(
-        !root.join("src").exists(),
-        "the old folder is left: {left:?}"
-    );
+    // Windows may keep the folder, empty.
+    let left = std::fs::read_dir(root.join("src")).map_or(0, |dir| dir.count());
+    assert_eq!(left, 0, "something is left in the old folder");
+    assert!(cfg!(windows) || !root.join("src").exists());
     assert_eq!(
         std::fs::read_to_string(&new).unwrap(),
         "fn main() {}\n",
@@ -1339,6 +1335,15 @@ fn files_saved_here_only_are_kept_by_a_move_and_open_ones_follow() {
         std::fs::read_to_string(root.join("x.txt.robotou-kept")).unwrap(),
         "only here\n"
     );
+
+    // An empty folder of that name, left by an earlier move, is not kept.
+    std::fs::create_dir(root.join("y.txt")).unwrap();
+    move_on_host(&mut app, "files.rename", &["x.txt", "--to", "y.txt"]);
+    assert_eq!(
+        std::fs::read_to_string(root.join("y.txt")).unwrap(),
+        "moved\n"
+    );
+    assert!(!root.join("y.txt.robotou-kept").exists());
 
     // An open file loses its entry and its copy on disk: its buffer still follows.
     let (old, new) = (root.join("src/main.rs"), root.join("code/main.rs"));
