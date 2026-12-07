@@ -35,6 +35,17 @@ pub struct App {
 impl App {
     /// Starts robotou in `project` with its data under `home`. `fresh` ignores the saved session.
     pub fn start(project: &Path, home: &Path, session: &str, fresh: bool) -> App {
+        App::start_with(project, home, session, fresh, &[])
+    }
+
+    /// [`App::start`] with more environment variables.
+    pub fn start_with(
+        project: &Path,
+        home: &Path,
+        session: &str,
+        fresh: bool,
+        env: &[(&str, &Path)],
+    ) -> App {
         let pair = native_pty_system()
             .openpty(PtySize {
                 rows: ROWS,
@@ -51,6 +62,9 @@ impl App {
         cmd.cwd(project);
         cmd.env("TERM", "xterm-256color");
         cmd.env(robotou_core::config::HOME_ENV, home);
+        for (name, value) in env {
+            cmd.env(name, value);
+        }
         let child = pair.slave.spawn_command(cmd).expect("start robotou");
         // The parent must not keep the slave open, or the reader never sees the end of output.
         drop(pair.slave);
