@@ -17,6 +17,35 @@ use serde_json::Value;
 /// The protocol version both ends must speak.
 pub const VERSION: u32 = 2;
 
+/// [`Welcome::can`]: `Spawn` and `JobStart` take a whole environment.
+pub const CAN_ENVIRONMENT: &str = "environment";
+
+/// What this server can do.
+pub const CAN: &[&str] = &[CAN_ENVIRONMENT];
+
+/// A whole environment, for a program to run as if the client had started it. It can hold keys:
+/// it is never written to disk, and `Debug` shows only how many variables it has.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Environment(pub BTreeMap<String, String>);
+
+impl Environment {
+    /// This process's. Variables that are not valid Unicode are left out: they cannot be sent.
+    pub fn here() -> Environment {
+        Environment(
+            std::env::vars_os()
+                .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+                .collect(),
+        )
+    }
+}
+
+impl std::fmt::Debug for Environment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Environment({} variables)", self.0.len())
+    }
+}
+
 /// The error a terminal channel closes with when another client took the session for itself
 /// ([`Op::Detach`]): not a lost connection, so not to be shown again on its own.
 pub const DETACHED: &str = "detached";
@@ -202,6 +231,10 @@ pub struct Hello {
 /// The server's answer to [`Hello`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Welcome {
+    /// What the server can do beyond the first servers of this version ([`CAN`]): a field an older
+    /// one does not know is ignored, not refused, so robotou looks here before it relies on one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub can: Vec<String>,
     pub version: u32,
     /// The robotou version of the server.
     #[serde(default)]
@@ -309,7 +342,8 @@ pub enum Op {
     /// Moves `from` to `to`, never over something: an `exists` error then.
     FsRename { from: String, to: String },
     /// Starts the program `argv[0]` (found on the server's `PATH`) with the rest as its
-    /// arguments, in `cwd`, with `env` added to the server's environment. The reply is
+    /// arguments, in `cwd`, with `env` added to the server's environment, or to `environment`
+    /// when given ([`CAN_ENVIRONMENT`]). The reply is
     /// [`Opened`] with a second channel, `stderr`. Data the client sends on `channel` is the
     /// program's input, and closing it ends the input; the program's output comes on `channel`
     /// and its errors on `stderr`. When the program has ended and both are read out, `channel`
@@ -319,19 +353,24 @@ pub enum Op {
         cwd: String,
         #[serde(default)]
         env: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        environment: Option<Environment>,
     },
     /// Connects from the server's machine to `host:port` (TCP) and carries the connection on
     /// the channel of the reply ([`Opened`]): data both ways with credit. Closing the channel
     /// from the client ends what it sends (half close); the channel closes when the other side
     /// has ended too. Port forwards use it.
     Connect { host: String, port: u16 },
-    /// Starts a kept job (see [`crate::jobs`]): `{id}`. (The other job ops name it `job`: `id`
+    /// Starts a kept job (see [`crate::jobs`]): `{id}`. `environment` is as for `Spawn`, and not
+    /// part of what is kept about the job. (The other job ops name it `job`: `id`
     /// is the request's own.)
     JobStart {
         argv: Vec<String>,
         cwd: String,
         #[serde(default)]
         env: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        environment: Option<Environment>,
         name: String,
         workspace: String,
     },

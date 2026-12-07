@@ -16,8 +16,9 @@ use serde_json::Value;
 
 use crate::place::Place;
 use crate::proto::{
-    read_frame, write_frame, Closed, FileEntry, FileStat, FileVersion, Frame, Hello, HostInfo,
-    Kind, Op, Opened, Reply, Request, SessionInfo, Signal, Welcome, WriteBase, CHUNK, VERSION,
+    read_frame, write_frame, Closed, Environment, FileEntry, FileStat, FileVersion, Frame, Hello,
+    HostInfo, Kind, Op, Opened, Reply, Request, SessionInfo, Signal, Welcome, WriteBase,
+    CAN_ENVIRONMENT, CHUNK, VERSION,
 };
 use crate::window::{Taken, Window};
 
@@ -162,6 +163,8 @@ impl Drop for Goodbye {
 #[derive(Clone)]
 pub struct Client {
     shared: Arc<Shared>,
+    /// What programs and jobs started with this handle run in, instead of the server's.
+    environment: Option<Arc<Environment>>,
     _goodbye: Arc<Goodbye>,
 }
 
@@ -260,6 +263,7 @@ impl Client {
         }
         Client {
             _goodbye: Arc::new(Goodbye(Arc::clone(&shared))),
+            environment: None,
             shared,
         }
     }
@@ -292,6 +296,29 @@ impl Client {
     /// Whether the connection has ended: every request on it fails.
     pub fn is_closed(&self) -> bool {
         self.shared.ended.load(Ordering::Relaxed)
+    }
+
+    /// This client, starting programs and jobs in `environment` instead of the server's, which is
+    /// that of whoever started the server. `Unsupported` from a server that cannot: it would run
+    /// them in its own without a word.
+    pub fn with_environment(mut self, environment: Environment) -> io::Result<Client> {
+        if !self.can(CAN_ENVIRONMENT) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the robotou server is too old to run programs in this environment",
+            ));
+        }
+        self.environment = Some(Arc::new(environment));
+        Ok(self)
+    }
+
+    fn environment(&self) -> Option<Environment> {
+        self.environment.as_deref().cloned()
+    }
+
+    /// Whether the server can do `what` (a `CAN_…` of [`crate::proto`]).
+    pub fn can(&self, what: &str) -> bool {
+        self.shared.welcome.can.iter().any(|c| c == what)
     }
 
     /// The server's welcome: its version and machine.
@@ -375,6 +402,7 @@ impl Client {
             argv: argv.to_vec(),
             cwd: cwd.into(),
             env: env.clone(),
+            environment: self.environment(),
             name: name.into(),
             workspace: workspace.into(),
         })?;
@@ -440,6 +468,7 @@ impl Client {
             argv: argv.to_vec(),
             cwd: cwd.into(),
             env: env.clone(),
+            environment: self.environment(),
         })?;
         let stderr = reply
             .get("stderr")
@@ -973,13 +1002,20 @@ fn start(place: &Place, exe: &Path) -> io::Result<()> {
         "--dir".to_string(),
         place.dir().to_string_lossy().into_owned(),
     ];
-    start_apart(exe, &args)
+    start_apart(exe, &args, None)
 }
 
 /// Starts `exe args` apart from this process and its terminal (a session of its own on Unix, a
 /// detached process on Windows), so it outlives both: the server, and the keepers of jobs.
-pub(crate) fn start_apart(exe: &Path, args: &[String]) -> io::Result<()> {
+pub(crate) fn start_apart(
+    exe: &Path,
+    args: &[String],
+    environment: Option<&Environment>,
+) -> io::Result<()> {
     let mut command = Command::new(exe);
+    if let Some(whole) = environment {
+        command.env_clear().envs(&whole.0);
+    }
     command
         .args(args)
         .stdin(Stdio::null())
