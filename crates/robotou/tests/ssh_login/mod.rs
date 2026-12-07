@@ -10,6 +10,11 @@ use robotou_remote::{
     Askpass, Connection, ConnectionState, NewKey, OpenSsh, Sftp, SshError, SshOptions,
 };
 
+/// One login with a code at a time: the host's authenticator writes its file at each, and refuses when
+/// another login changed it meanwhile.
+#[cfg(unix)]
+static CODES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// A connection to one host of the config, and the helper's side of it.
 struct Login {
     askpass: Arc<Askpass>,
@@ -30,6 +35,15 @@ impl Login {
             conn: Connection::new(host, Arc::new(ssh.clone())),
             ssh,
         }
+    }
+
+    /// As [`Login::new`], with the connection the app makes: `ssh` probes the host and connects to
+    /// its server.
+    #[cfg(unix)]
+    fn linked(config: &Path, host: &str) -> Login {
+        let mut login = Login::new(config, host);
+        login.conn = Connection::new(host, Arc::new(login.ssh.clone())).with_ssh(login.ssh.clone());
+        login
     }
 
     fn connect(&mut self) -> ConnectionState {
@@ -209,6 +223,7 @@ pub fn unlocks_a_key(config: &Path, host: &str) {
 /// login waits for it, and work nobody waits for does not ask.
 #[cfg(unix)]
 pub fn takes_a_code(config: &Path, host: &str) {
+    let _turn = CODES.lock().unwrap_or_else(|e| e.into_inner());
     let codes = std::fs::read_to_string(config.with_file_name("codes")).unwrap();
     let mut codes = codes.lines();
     let mut login = Login::new(config, host);
@@ -228,5 +243,35 @@ pub fn takes_a_code(config: &Path, host: &str) {
         what_ssh_says(config, host)
     );
     assert!(Sftp::spawn(login.ssh.sftp_command(host).unwrap()).is_err());
+    assert_eq!(login.askpass.code_asked(host), None);
+}
+
+/// `host` wants a code after the key and has a robotou server: the app's connection, with the
+/// real linker, probes the host and connects to its server with the one code it is given (each
+/// is good once), and what the server is asked afterwards needs no second login. The server is
+/// this build's robotou, put in the folder `alpha` of the fixture, which the host links to.
+#[cfg(unix)]
+pub fn takes_one_code_for_the_server(config: &Path, host: &str) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _turn = CODES.lock().unwrap_or_else(|e| e.into_inner());
+
+    let shared = config.with_file_name("alpha").join("robotou");
+    std::fs::copy(env!("CARGO_BIN_EXE_robotou"), &shared).unwrap();
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let codes = std::fs::read_to_string(config.with_file_name("codes")).unwrap();
+    let mut codes = codes.lines().skip(1);
+    let mut login = Login::linked(config, host);
+    let state = login.connect_with_code(host, codes.next().unwrap());
+    let ConnectionState::Connected(caps) = &state else {
+        panic!("{state:?}\n{}", what_ssh_says(config, host));
+    };
+    assert!(caps.server.is_some(), "{caps:?}");
+    let link = login.conn.link().expect("a link to the server");
+    // The server answers on the connection the code opened: nothing new was made.
+    let (client, fresh) = link.client().unwrap();
+    assert!(!fresh);
+    assert!(client.welcome().info.is_some());
     assert_eq!(login.askpass.code_asked(host), None);
 }

@@ -15,9 +15,10 @@ use std::time::{Duration, Instant};
 
 use robotou_core::t;
 
+use crate::login;
 use crate::probe::{self, Capabilities};
 use crate::server_files::HostLink;
-use crate::ssh::{check_destination, SshError, Transport};
+use crate::ssh::{check_destination, OpenSsh, SshError, Transport};
 
 /// Where a connection stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,16 +106,29 @@ pub fn ssh_linker(ssh: crate::OpenSsh) -> Linker {
 
 /// Probes `destination` and connects to its server once, apart from any [`Connection`]: the
 /// link and what the probe found. For short work before a workspace is open (folder
-/// completion).
+/// completion). One login, except for a Windows host.
 pub fn link_once(
     ssh: &crate::OpenSsh,
     destination: &str,
 ) -> io::Result<(Arc<HostLink>, Capabilities)> {
-    let caps = probe::run(ssh, destination, ATTEMPT_TIMEOUT, &AtomicBool::new(false))
-        .map_err(|e| io::Error::other(e.to_string()))?;
-    let link = ssh_linker(ssh.clone())(destination, &caps)?
-        .ok_or_else(|| io::Error::other("no robotou server on the host"))?;
-    Ok((link, caps))
+    let cancel = AtomicBool::new(false);
+    let no_server = || io::Error::other("no robotou server on the host");
+    match login::connect(ssh, destination, ATTEMPT_TIMEOUT, &cancel) {
+        Ok(found) => {
+            let (Some(link), Some(server)) = (found.server, found.caps.server.as_deref()) else {
+                return Err(no_server());
+            };
+            let link = HostLink::over_ssh_from(link?, ssh.clone(), destination, server, false);
+            Ok((Arc::new(link), found.caps))
+        }
+        Err(SshError::Failed(posix)) => {
+            let caps = probe::run_windows(ssh, destination, posix, ATTEMPT_TIMEOUT, &cancel)
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            let link = ssh_linker(ssh.clone())(destination, &caps)?.ok_or_else(no_server)?;
+            Ok((link, caps))
+        }
+        Err(e) => Err(io::Error::other(e.to_string())),
+    }
 }
 
 /// Delays between attempts at an unreachable host: `initial`, then multiplied by `factor` up to
@@ -184,6 +198,8 @@ pub struct Connection {
     /// Connects to the host's server after the probe; without one the probe alone connects
     /// (as before M8-6, for tests of the connection itself).
     linker: Option<Linker>,
+    /// With it, the probe and the server's link are one login (see [`crate::login`]).
+    one_login: Option<OpenSsh>,
     /// The link to the host's server while connected.
     link: Option<Arc<HostLink>>,
 }
@@ -206,8 +222,18 @@ impl Connection {
             retry_at: None,
             noise: seed(),
             linker: None,
+            one_login: None,
             link: None,
         }
+    }
+
+    /// The same connection, through `ssh` itself: it probes the host and connects to its server
+    /// in one login, which a host that asks for one-time codes needs. A Windows host is
+    /// probed and linked by logins of their own, and the connection's transport is not used.
+    pub fn with_ssh(mut self, ssh: OpenSsh) -> Connection {
+        self.linker = Some(ssh_linker(ssh.clone()));
+        self.one_login = Some(ssh);
+        self
     }
 
     /// The same connection, connecting to the host's robotou server through `linker` once the
@@ -287,10 +313,12 @@ impl Connection {
         let destination = self.destination.clone();
         let results = self.results_tx.clone();
         let linker = self.linker.clone();
+        let one_login = self.one_login.clone();
         thread::spawn(move || {
-            let result = crate::askpass::may_ask(|| {
-                probe::run(transport.as_ref(), &destination, ATTEMPT_TIMEOUT, &cancel)
-                    .and_then(|caps| reach(&destination, caps, linker.as_ref()))
+            let result = crate::askpass::may_ask(|| match (&one_login, &linker) {
+                (Some(ssh), Some(linker)) => reach_in_one_login(ssh, &destination, linker, &cancel),
+                _ => probe::run(transport.as_ref(), &destination, ATTEMPT_TIMEOUT, &cancel)
+                    .and_then(|caps| reach(&destination, caps, linker.as_ref())),
             });
             let _ = results.send((attempt, result));
         });
@@ -368,11 +396,45 @@ impl Connection {
     }
 }
 
+/// The probe and the link to the host's server in one login. A host that did not run the POSIX
+/// probe is asked as Windows, and linked with a login of its own.
+fn reach_in_one_login(
+    ssh: &OpenSsh,
+    destination: &str,
+    linker: &Linker,
+    cancel: &AtomicBool,
+) -> Result<Reached, SshError> {
+    match login::connect(ssh, destination, ATTEMPT_TIMEOUT, cancel) {
+        Ok(found) => {
+            let caps = found.caps;
+            let Some(first) = found.server else {
+                return Ok(Reached::NoServer(caps));
+            };
+            let link = first.map(|first| {
+                let server = caps.server.as_deref().unwrap_or_default();
+                Some(Arc::new(HostLink::over_ssh_from(
+                    first,
+                    ssh.clone(),
+                    destination,
+                    server,
+                    false,
+                )))
+            });
+            reached(caps, link)
+        }
+        Err(SshError::Failed(posix)) => {
+            let caps = probe::run_windows(ssh, destination, posix, ATTEMPT_TIMEOUT, cancel)?;
+            reach(destination, caps, Some(linker))
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// After the probe: connects to the host's server through `linker`, and adds what the server
 /// tells of the host (its tools) to `caps`.
 fn reach(
     destination: &str,
-    mut caps: Capabilities,
+    caps: Capabilities,
     linker: Option<&Linker>,
 ) -> Result<Reached, SshError> {
     let Some(linker) = linker else {
@@ -381,7 +443,16 @@ fn reach(
     if caps.server.is_none() {
         return Ok(Reached::NoServer(caps));
     }
-    match linker(destination, &caps) {
+    let link = linker(destination, &caps);
+    reached(caps, link)
+}
+
+/// What the attempt reached, given the result of connecting to the server the probe found.
+fn reached(
+    mut caps: Capabilities,
+    link: io::Result<Option<Arc<HostLink>>>,
+) -> Result<Reached, SshError> {
+    match link {
         Ok(link) => {
             if let Some(info) = link
                 .as_ref()
