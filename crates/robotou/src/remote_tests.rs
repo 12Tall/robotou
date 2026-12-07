@@ -581,6 +581,8 @@ struct DirFiles {
     fetches: Mutex<Vec<String>>,
     /// While set, saving fails as if the host were unreachable.
     offline: AtomicBool,
+    /// A save has observed that failure, before the UI necessarily has.
+    store_failed: AtomicBool,
     /// While set, a save waits before it looks at the host's file.
     hold_saves: AtomicBool,
     /// The host's robotou server, when the test has one.
@@ -662,6 +664,7 @@ impl robotou_remote::RemoteFiles for DirFiles {
     ) -> Result<robotou_remote::Version, robotou_remote::StoreError> {
         use robotou_remote::{Base, StoreError, Version};
         if self.offline.load(Ordering::SeqCst) {
+            self.store_failed.store(true, Ordering::SeqCst);
             return Err(StoreError::Failed(std::io::Error::new(
                 std::io::ErrorKind::ConnectionAborted,
                 "sftp channel closed: connection lost",
@@ -669,6 +672,13 @@ impl robotou_remote::RemoteFiles for DirFiles {
         }
         while self.hold_saves.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(1));
+        }
+        if self.offline.load(Ordering::SeqCst) {
+            self.store_failed.store(true, Ordering::SeqCst);
+            return Err(StoreError::Failed(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "sftp channel closed: connection lost",
+            )));
         }
         let file = path.to_local(&self.root);
         let current = std::fs::read(&file).ok();
@@ -702,6 +712,7 @@ fn new_host(name: &str) -> Arc<DirFiles> {
         root,
         fetches: Mutex::new(Vec::new()),
         offline: AtomicBool::new(false),
+        store_failed: AtomicBool::new(false),
         hold_saves: AtomicBool::new(false),
         link: Mutex::new(None),
     });
@@ -725,6 +736,18 @@ fn open_host_files(
     let host = HOST
         .with(|h| h.borrow().clone())
         .expect("call new_host first");
+    Ok(host)
+}
+
+fn open_host_files_on_connection(
+    link: Option<Arc<robotou_remote::HostLink>>,
+    root: &str,
+) -> Result<Arc<dyn robotou_remote::RemoteFiles>, String> {
+    assert_eq!(root, "/home/deb/p", "the profile's root is opened");
+    let host = HOST
+        .with(|h| h.borrow().clone())
+        .expect("call new_host first");
+    *host.link.lock().unwrap() = link;
     Ok(host)
 }
 
@@ -821,6 +844,521 @@ fn settle_files(app: &mut App) {
 fn state_of(app: &App, rel: &str) -> Option<crate::remote_files::CopyState> {
     let ws = app.remote.workspace.as_ref()?;
     ws.copies.entries.get(rel).map(|e| e.state.clone())
+}
+
+#[test]
+fn a_save_failure_that_reports_after_reconnect_is_retried() {
+    let host = new_host("late-save-reconnect");
+    let (_old_run, shared) = crate::agent_remote::server_for_tests();
+    let (old_client, _) = shared.client().unwrap();
+    let (_fresh_run, fresh) = crate::agent_remote::server_for_tests();
+    let (fresh_client, _) = fresh.client().unwrap();
+    let (settings, fake) = app_with(probe_ok());
+    let mut app = App::new_with_root(&scratch("late-save-reconnect-local"));
+    app.remote.transport = fake;
+    app.remote.hosts = settings.remote.hosts.clone();
+    app.remote.open_files = open_host_files_on_connection;
+    app.remote.cache_base = Some(scratch("late-save-reconnect-cache"));
+    app.remote.linker = Some(Arc::new({
+        let shared = Arc::clone(&shared);
+        move |_, _, _| Ok(Some(Arc::clone(&shared)))
+    }));
+    app.execute("remote.open", vec!["dev".into()]).unwrap();
+    settle(&mut app);
+
+    let copy = app.files_root().join("src/main.rs");
+    app.open_file(copy.clone());
+    editor_text(&mut app, &copy);
+    host.hold_saves.store(true, Ordering::SeqCst);
+    app.execute("editor.insert_text", vec!["// late save\n".into()])
+        .unwrap();
+    app.execute("editor.save", Vec::new()).unwrap();
+    assert_eq!(app.remote.workspace.as_ref().unwrap().copies.busy().1, 1);
+
+    old_client.stop().unwrap();
+    let start = Instant::now();
+    while !old_client.is_closed() {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    app.remote.linker = Some(Arc::new(move |_, _, _| Ok(Some(Arc::clone(&fresh)))));
+    app.execute("ssh.connect", vec!["deb@dev".into()]).unwrap();
+    let start = Instant::now();
+    loop {
+        let conn = app.remote.connection.as_mut().unwrap();
+        conn.poll();
+        if matches!(conn.state(), ConnectionState::Connected(_)) {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    app.poll_remote();
+    assert_eq!(shared.generation(), 2);
+    assert_eq!(app.remote.workspace.as_ref().unwrap().copies.busy().1, 1);
+
+    host.offline.store(true, Ordering::SeqCst);
+    host.hold_saves.store(false, Ordering::SeqCst);
+    let start = Instant::now();
+    while !host.store_failed.load(Ordering::SeqCst) {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    host.offline.store(false, Ordering::SeqCst);
+    settle_files(&mut app);
+
+    assert_eq!(
+        state_of(&app, "src/main.rs"),
+        Some(crate::remote_files::CopyState::OnHost)
+    );
+    assert_eq!(
+        std::fs::read(host.root.join("src/main.rs")).unwrap(),
+        std::fs::read(&copy).unwrap()
+    );
+    fresh_client.stop().unwrap();
+}
+
+#[test]
+fn reconnect_leaves_unsent_and_unsaved_text_and_queued_saves_alone() {
+    let host = new_host("kept-text-reconnect");
+    let mut app = remote_workspace_app(
+        &scratch("kept-text-reconnect-local"),
+        &scratch("kept-text-reconnect-cache"),
+    );
+    *host.link.lock().unwrap() = app.remote.connection.as_ref().unwrap().link();
+    let files = app.remote.workspace.as_ref().unwrap().files();
+    let cached = app.files_root().join("src/main.rs");
+    app.open_file(cached.clone());
+    editor_text(&mut app, &cached);
+    host.offline.store(true, Ordering::SeqCst);
+    let copy = edit_and_save(&mut app, "// unsent\n");
+    settle_files(&mut app);
+    assert!(matches!(
+        state_of(&app, "src/main.rs"),
+        Some(crate::remote_files::CopyState::Unsent { .. })
+    ));
+    app.execute("editor.insert_text", vec!["// unsaved\n".into()])
+        .unwrap();
+    let dirty_text = editor_text(&mut app, &copy);
+    let saved_text = std::fs::read(&copy).unwrap();
+    let entries = app
+        .remote
+        .workspace
+        .as_ref()
+        .unwrap()
+        .copies
+        .entries
+        .clone();
+    app.execute("ssh.connect", vec!["deb@dev".into()]).unwrap();
+    settle(&mut app);
+    assert!(Arc::ptr_eq(
+        &files,
+        &app.remote.workspace.as_ref().unwrap().files()
+    ));
+    assert_eq!(editor_text(&mut app, &copy), dirty_text);
+    assert_eq!(std::fs::read(&copy).unwrap(), saved_text);
+    assert_eq!(
+        app.remote.workspace.as_ref().unwrap().copies.entries,
+        entries
+    );
+    host.offline.store(false, Ordering::SeqCst);
+    host.hold_saves.store(true, Ordering::SeqCst);
+    app.execute("editor.save", Vec::new()).unwrap();
+    app.execute("ssh.connect", vec!["deb@dev".into()]).unwrap();
+    settle(&mut app);
+    assert_eq!(app.remote.workspace.as_ref().unwrap().copies.busy().1, 1);
+    host.hold_saves.store(false, Ordering::SeqCst);
+    settle_files(&mut app);
+    assert_eq!(
+        std::fs::read_to_string(host.root.join("src/main.rs")).unwrap(),
+        dirty_text
+    );
+    assert_eq!(editor_text(&mut app, &copy), dirty_text);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_terminal_retry_does_not_block_a_ready_manual_reconnect() {
+    use robotou_core::Pane;
+    use robotou_remote::server_files::Link;
+    use std::sync::atomic::AtomicUsize;
+    new_host("terminal-handoff");
+    let (old_run, old) = crate::agent_remote::server_for_tests();
+    let (old_client, _) = old.client().unwrap();
+    let (_fresh_run, fresh) = crate::agent_remote::server_for_tests();
+    let (fresh_client, _) = fresh.client().unwrap();
+    let (entered, started) = std::sync::mpsc::channel();
+    let (release, held) = std::sync::mpsc::channel();
+    let held = Mutex::new(held);
+    let opens = AtomicUsize::new(0);
+    let shared = Arc::new(robotou_remote::HostLink::new({
+        let old_client = old_client.clone();
+        let fresh_client = fresh_client.clone();
+        move || {
+            if opens.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Ok(Link::client(old_client.clone()));
+            }
+            entered.send(()).unwrap();
+            held.lock().unwrap().recv().unwrap();
+            Ok(Link::client(fresh_client.clone()))
+        }
+    }));
+    let (settings, fake) = app_with(probe_ok());
+    let local = scratch("terminal-handoff-local");
+    let mut app = App::new_with_root(&local);
+    app.remote.transport = fake;
+    app.remote.hosts = settings.remote.hosts.clone();
+    app.remote.open_files = open_host_files_on_connection;
+    app.remote.cache_base = Some(scratch("terminal-handoff-cache"));
+    app.remote.linker = Some(Arc::new({
+        let shared = Arc::clone(&shared);
+        move |_, _, _| Ok(Some(Arc::clone(&shared)))
+    }));
+    app.execute("remote.open", vec!["dev".into()]).unwrap();
+    settle(&mut app);
+    let name = "handoff-terminal";
+    let mut pane = robotou_term::TerminalPane::new(local);
+    let dial = Arc::clone(&shared);
+    pane.set_host_dialer(Arc::new(move || {
+        dial.try_client().map(|(client, _)| client)
+    }));
+    pane.open_command(
+        name,
+        robotou_term::session::HOST_PROGRAM,
+        &[name.into(), old_run.path().to_string_lossy().into_owned()],
+        true,
+        Duration::from_millis(100),
+    )
+    .unwrap();
+    old_client.stop().unwrap();
+    let since = Instant::now();
+    while !old_client.is_closed() {
+        assert!(since.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    loop {
+        pane.tick();
+        if pane
+            .recent_output_in(name, 20)
+            .unwrap()
+            .contains("reconnecting")
+        {
+            break;
+        }
+        assert!(since.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    app.panes.insert(app.docks.terminal, Box::new(pane));
+    let worker = {
+        let shared = Arc::clone(&shared);
+        std::thread::spawn(move || shared.client().is_ok())
+    };
+    started.recv_timeout(Duration::from_secs(10)).unwrap();
+    app.remote.linker = Some(Arc::new(move |_, _, _| Ok(Some(Arc::clone(&fresh)))));
+    app.execute("ssh.connect", vec!["deb@dev".into()]).unwrap();
+    let since = Instant::now();
+    loop {
+        let conn = app.remote.connection.as_mut().unwrap();
+        conn.poll();
+        if matches!(conn.state(), ConnectionState::Connected(_)) {
+            break;
+        }
+        assert!(since.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // The manual connection is ready, and the terminal retry is due on this tick.
+    std::thread::sleep(Duration::from_millis(150));
+    let rescuer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(1));
+        release.send(()).unwrap();
+    });
+    let tick_started = Instant::now();
+    app.tick();
+    let elapsed = tick_started.elapsed();
+    rescuer.join().unwrap();
+    assert!(worker.join().unwrap());
+    assert!(Arc::ptr_eq(
+        &shared,
+        &app.remote.connection.as_ref().unwrap().link().unwrap()
+    ));
+    fresh_client.stop().unwrap();
+    assert!(elapsed < Duration::from_millis(500), "the UI tick waited {elapsed:?} for the obsolete opener before handing off the ready connection");
+}
+
+#[test]
+fn a_background_reopen_does_not_leave_language_servers_failed() {
+    use robotou_lsp::testing::{fake_spawner, FakeOpts};
+    use robotou_lsp::{LspConfig, LspManager, ServerState};
+    use std::sync::atomic::AtomicUsize;
+    new_host("background-lsp");
+    let (_old_run, old) = crate::agent_remote::server_for_tests();
+    let (old_client, _) = old.client().unwrap();
+    let (_background_run, background) = crate::agent_remote::server_for_tests();
+    let (background_client, _) = background.client().unwrap();
+    let opens = Arc::new(AtomicUsize::new(0));
+    let shared = Arc::new(robotou_remote::HostLink::new({
+        let old_client = old_client.clone();
+        let background_client = background_client.clone();
+        let opens = Arc::clone(&opens);
+        move || {
+            Ok(robotou_remote::server_files::Link::client(
+                if opens.fetch_add(1, Ordering::SeqCst) == 0 {
+                    old_client.clone()
+                } else {
+                    background_client.clone()
+                },
+            ))
+        }
+    }));
+    let (settings, fake) = app_with(probe_ok());
+    let local = scratch("background-lsp-local");
+    let mut app = App::new_with_root(&local);
+    app.remote.transport = fake;
+    app.remote.hosts = settings.remote.hosts.clone();
+    app.remote.open_files = open_host_files_on_connection;
+    app.remote.cache_base = Some(scratch("background-lsp-cache"));
+    app.remote.linker = Some(Arc::new({
+        let shared = Arc::clone(&shared);
+        move |_, _, _| Ok(Some(Arc::clone(&shared)))
+    }));
+    app.execute("remote.open", vec!["dev".into()]).unwrap();
+    settle(&mut app);
+    let cache = app.files_root();
+    let (log, _messages) = std::sync::mpsc::channel();
+    let spawns = Arc::new(AtomicUsize::new(0));
+    let mut spawner = fake_spawner(FakeOpts::default(), log, Arc::clone(&spawns));
+    let route = Arc::new(Mutex::new(None));
+    app.lsp = LspManager::with_spawner(
+        LspConfig::defaults(),
+        local,
+        Box::new(|_, _, _, _| panic!("no local language server")),
+    );
+    app.lsp.set_remote(
+        cache.clone(),
+        Box::new({
+            let route = Arc::clone(&route);
+            move |id, argv, cwd, events| {
+                *route.lock().unwrap() = Some((id, events.clone()));
+                spawner(id, argv, cwd, events)
+            }
+        }),
+    );
+    app.open_file(cache.join("src/main.rs"));
+    wait_until(&mut app, "the language server did not start", |app| {
+        app.lsp
+            .status()
+            .iter()
+            .any(|s| s.state == ServerState::Running)
+    });
+    old_client.stop().unwrap();
+    let since = Instant::now();
+    while !old_client.is_closed() {
+        assert!(since.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let (id, events) = route.lock().unwrap().clone().unwrap();
+    events
+        .send((
+            id,
+            robotou_lsp::client::Incoming::Closed {
+                reason: "the connection ended".into(),
+            },
+        ))
+        .unwrap();
+    app.poll_lsp();
+    assert!(matches!(app.lsp.status()[0].state, ServerState::Failed(_)));
+    // A file/git/forward worker can reopen the shared link before the manual login finishes.
+    assert!(shared.client().unwrap().1);
+    assert!(shared.client().unwrap().0.list().is_ok());
+    assert_eq!(opens.load(Ordering::SeqCst), 2);
+    let (_fresh_run, fresh) = crate::agent_remote::server_for_tests();
+    let (fresh_client, _) = fresh.client().unwrap();
+    app.remote.linker = Some(Arc::new(move |_, _, _| Ok(Some(Arc::clone(&fresh)))));
+    app.execute("ssh.connect", vec!["deb@dev".into()]).unwrap();
+    settle(&mut app);
+    assert!(Arc::ptr_eq(
+        &shared,
+        &app.remote.connection.as_ref().unwrap().link().unwrap()
+    ));
+    assert!(
+        !background_client.is_closed(),
+        "the live link must be retained"
+    );
+    let automatically_restarted = spawns.load(Ordering::SeqCst) == 2;
+    let status = app.lsp.status();
+    app.lsp.restart_remote();
+    wait_until(&mut app, "explicit restart did not work", |app| {
+        app.lsp
+            .status()
+            .iter()
+            .any(|s| s.state == ServerState::Running)
+    });
+    assert_eq!(
+        spawns.load(Ordering::SeqCst),
+        if automatically_restarted { 3 } else { 2 }
+    );
+    app.lsp.shutdown_all();
+    background_client.stop().unwrap();
+    fresh_client.stop().unwrap();
+    assert!(
+        automatically_restarted,
+        "manual reconnect kept the new live link but LSP stayed {status:?}"
+    );
+}
+
+#[test]
+fn reconnecting_a_workspaces_server_reuses_its_shared_link() {
+    new_host("reconnect-link");
+    let (settings, fake) = app_with(probe_ok());
+    let mut app = App::new_with_root(&scratch("local-reconnect-link"));
+    app.remote.transport = fake;
+    app.remote.hosts = settings.remote.hosts.clone();
+    app.remote.open_files = open_host_files_on_connection;
+    app.remote.cache_base = Some(scratch("cache-reconnect-link"));
+    app.execute("remote.open", vec!["dev".into()]).unwrap();
+    settle(&mut app);
+
+    let files = app.remote.workspace.as_ref().unwrap().files();
+    let shared = files.host_link().unwrap();
+    let connected = app.remote.connection.as_ref().unwrap().link().unwrap();
+    assert!(Arc::ptr_eq(&shared, &connected));
+    let listener = std::net::TcpListener::bind((robotou_remote::forward::LOOPBACK, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let rule = robotou_remote::forward::ForwardRule {
+        local: port,
+        host: "localhost".into(),
+        remote: port,
+    };
+    app.remote
+        .forwards
+        .push(robotou_remote::forward::Forward::on(listener, Arc::clone(&shared), rule).unwrap());
+
+    app.execute("ssh.connect", vec!["deb@dev".into()]).unwrap();
+    settle(&mut app);
+    let reconnected = app.remote.connection.as_ref().unwrap().link().unwrap();
+    assert!(Arc::ptr_eq(&shared, &reconnected));
+    assert_eq!(app.remote.forwards.len(), 1);
+    assert!(Arc::ptr_eq(
+        &files,
+        &app.remote.workspace.as_ref().unwrap().files()
+    ));
+
+    let other_report = REPORT.replace(
+        "server=/home/deb/.robotou/bin/robotou",
+        "server=/opt/robotou",
+    );
+    app.remote.transport = Arc::new(FakeSsh {
+        answer: Ok(RunOutput {
+            status: Some(0),
+            stdout: other_report.into_bytes(),
+            stderr: String::new(),
+        }),
+        destinations: Mutex::new(Vec::new()),
+    });
+    app.execute("ssh.connect", vec!["deb@dev".into()]).unwrap();
+    settle(&mut app);
+    let other_server = app.remote.connection.as_ref().unwrap().link().unwrap();
+    assert!(!Arc::ptr_eq(&shared, &other_server));
+    assert!(Arc::ptr_eq(
+        &shared,
+        &app.remote
+            .workspace
+            .as_ref()
+            .unwrap()
+            .files()
+            .host_link()
+            .unwrap()
+    ));
+}
+
+#[test]
+fn reconnecting_an_ended_workspace_link_restarts_its_language_server() {
+    use robotou_lsp::testing::{fake_spawner, FakeOpts};
+    use robotou_lsp::{LspConfig, LspManager, ServerState};
+    use std::sync::atomic::AtomicUsize;
+
+    new_host("lsp-reconnect");
+    let (_old_run, shared) = crate::agent_remote::server_for_tests();
+    let (old_client, _) = shared.client().unwrap();
+    let (settings, fake) = app_with(probe_ok());
+    let local = scratch("lsp-reconnect-local");
+    let mut app = App::new_with_root(&local);
+    app.remote.transport = fake;
+    app.remote.hosts = settings.remote.hosts.clone();
+    app.remote.open_files = open_host_files_on_connection;
+    app.remote.cache_base = Some(scratch("lsp-reconnect-cache"));
+    app.remote.linker = Some(Arc::new({
+        let shared = Arc::clone(&shared);
+        move |_, _, _| Ok(Some(Arc::clone(&shared)))
+    }));
+    app.execute("remote.open", vec!["dev".into()]).unwrap();
+    settle(&mut app);
+
+    let cache = app.files_root();
+    let (log, _messages) = std::sync::mpsc::channel();
+    let spawns = Arc::new(AtomicUsize::new(0));
+    let mut spawner = fake_spawner(FakeOpts::default(), log, Arc::clone(&spawns));
+    let route = Arc::new(Mutex::new(None));
+    app.lsp = LspManager::with_spawner(
+        LspConfig::defaults(),
+        local,
+        Box::new(|_, _, _, _| panic!("no local language server")),
+    );
+    app.lsp.set_remote(
+        cache.clone(),
+        Box::new({
+            let route = Arc::clone(&route);
+            move |id, argv, cwd, events| {
+                *route.lock().unwrap() = Some((id, events.clone()));
+                spawner(id, argv, cwd, events)
+            }
+        }),
+    );
+    app.open_file(cache.join("src/main.rs"));
+    wait_until(&mut app, "the language server did not start", |app| {
+        app.lsp
+            .status()
+            .iter()
+            .any(|status| status.state == ServerState::Running)
+    });
+
+    old_client.stop().unwrap();
+    let since = Instant::now();
+    while !old_client.is_closed() {
+        assert!(since.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let (id, events) = route.lock().unwrap().clone().unwrap();
+    events
+        .send((
+            id,
+            robotou_lsp::client::Incoming::Closed {
+                reason: "the connection ended".into(),
+            },
+        ))
+        .unwrap();
+    app.poll_lsp();
+    assert!(matches!(app.lsp.status()[0].state, ServerState::Failed(_)));
+
+    let (_fresh_run, fresh) = crate::agent_remote::server_for_tests();
+    let (fresh_client, _) = fresh.client().unwrap();
+    app.remote.linker = Some(Arc::new(move |_, _, _| Ok(Some(Arc::clone(&fresh)))));
+    app.execute("ssh.connect", vec!["deb@dev".into()]).unwrap();
+    settle(&mut app);
+
+    assert!(Arc::ptr_eq(
+        &shared,
+        &app.remote.connection.as_ref().unwrap().link().unwrap()
+    ));
+    assert_eq!(spawns.load(Ordering::SeqCst), 2);
+    wait_until(&mut app, "the language server did not restart", |app| {
+        app.lsp
+            .status()
+            .iter()
+            .any(|status| status.state == ServerState::Running)
+    });
+    app.lsp.shutdown_all();
+    fresh_client.stop().unwrap();
 }
 
 #[test]
@@ -4363,6 +4901,7 @@ fn host_with_server(
     let link = Arc::new(robotou_remote::HostLink::new(move || {
         robotou_server::Client::connect(&dial).map(Link::client)
     }));
+    link.client().unwrap();
     *host.link.lock().unwrap() = Some(link.clone());
     let client = robotou_server::Client::connect(&place).unwrap();
     (link, client, run)

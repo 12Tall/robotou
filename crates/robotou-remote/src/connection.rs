@@ -83,12 +83,13 @@ type Outcome = (u64, Result<Reached, SshError>);
 
 /// Connects to the robotou server the probe found on a host (`caps.server`): its link,
 /// connected. `Ok(None)` for nothing to link (tests whose files come from elsewhere).
-pub type Linker =
-    Arc<dyn Fn(&str, &Capabilities) -> io::Result<Option<Arc<HostLink>>> + Send + Sync>;
+pub type Linker = Arc<
+    dyn Fn(&str, &Capabilities, &AtomicBool) -> io::Result<Option<Arc<HostLink>>> + Send + Sync,
+>;
 
 /// The real [`Linker`]: `ssh <host> -- <server> server stdio` with `ssh`'s options, connected.
 pub fn ssh_linker(ssh: crate::OpenSsh) -> Linker {
-    Arc::new(move |destination, caps| {
+    Arc::new(move |destination, caps, cancel| {
         let server = caps
             .server
             .as_deref()
@@ -99,7 +100,7 @@ pub fn ssh_linker(ssh: crate::OpenSsh) -> Linker {
             server,
             caps.is_windows(),
         ));
-        link.client()?;
+        link.client_until_cancelled(cancel)?;
         Ok(Some(link))
     })
 }
@@ -124,7 +125,8 @@ pub fn link_once(
         Err(SshError::Failed(posix)) => {
             let caps = probe::run_windows(ssh, destination, posix, ATTEMPT_TIMEOUT, &cancel)
                 .map_err(|e| io::Error::other(e.to_string()))?;
-            let link = ssh_linker(ssh.clone())(destination, &caps)?.ok_or_else(no_server)?;
+            let link =
+                ssh_linker(ssh.clone())(destination, &caps, &cancel)?.ok_or_else(no_server)?;
             Ok((link, caps))
         }
         Err(e) => Err(io::Error::other(e.to_string())),
@@ -202,6 +204,10 @@ pub struct Connection {
     one_login: Option<OpenSsh>,
     /// The link to the host's server while connected.
     link: Option<Arc<HostLink>>,
+    /// The number of installed connections, incremented when one replaces an ended one.
+    generation: u64,
+    /// The running attempt follows a connection that was found ended.
+    replacing_ended: bool,
 }
 
 impl Connection {
@@ -224,6 +230,8 @@ impl Connection {
             linker: None,
             one_login: None,
             link: None,
+            generation: 0,
+            replacing_ended: false,
         }
     }
 
@@ -249,6 +257,22 @@ impl Connection {
             ConnectionState::Connected(_) => self.link.clone(),
             _ => None,
         }
+    }
+
+    /// Uses `shared` as this connection's link. When its old connection has ended, it takes over
+    /// the newly connected transport; a live old connection stays in use. Returns whether the
+    /// transport moved.
+    pub fn use_shared_link(&mut self, shared: Arc<HostLink>) -> bool {
+        let Some(fresh) = self.link.take() else {
+            return false;
+        };
+        if Arc::ptr_eq(&fresh, &shared) {
+            self.link = Some(fresh);
+            return false;
+        }
+        let moved = shared.take_connection_from(&fresh);
+        self.link = Some(shared);
+        moved
     }
 
     /// The same connection with other retry delays.
@@ -287,6 +311,11 @@ impl Connection {
         &self.state
     }
 
+    /// The installed connection generation; zero before the first one.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
     /// Starts logging in and probing now, with the tries counted afresh. Does nothing while an
     /// attempt is running; any earlier result, and a pending retry, is replaced.
     pub fn connect(&mut self) {
@@ -304,6 +333,8 @@ impl Connection {
             self.state = ConnectionState::Failed(err);
             return;
         }
+        self.replacing_ended |=
+            self.generation > 0 && matches!(self.state, ConnectionState::Unreachable(_));
         self.attempt += 1;
         let attempt = self.attempt;
         let cancel = Arc::new(AtomicBool::new(false));
@@ -318,7 +349,7 @@ impl Connection {
             let result = crate::askpass::may_ask(|| match (&one_login, &linker) {
                 (Some(ssh), Some(linker)) => reach_in_one_login(ssh, &destination, linker, &cancel),
                 _ => probe::run(transport.as_ref(), &destination, ATTEMPT_TIMEOUT, &cancel)
-                    .and_then(|caps| reach(&destination, caps, linker.as_ref())),
+                    .and_then(|caps| reach(&destination, caps, linker.as_ref(), &cancel)),
             });
             let _ = results.send((attempt, result));
         });
@@ -334,6 +365,7 @@ impl Connection {
         self.failures = 0;
         self.state = ConnectionState::Disconnected;
         self.link = None;
+        self.replacing_ended = false;
     }
 
     /// Applies results that have arrived, and starts a retry that is due. Returns true when the
@@ -354,6 +386,10 @@ impl Connection {
             self.state = match result {
                 Ok(Reached::Linked(caps, link)) => {
                     self.link = link;
+                    if self.generation == 0 || self.replacing_ended {
+                        self.generation = self.generation.saturating_add(1);
+                    }
+                    self.replacing_ended = false;
                     ConnectionState::Connected(caps)
                 }
                 Ok(Reached::NoServer(caps)) => ConnectionState::NoServer(caps),
@@ -424,7 +460,7 @@ fn reach_in_one_login(
         }
         Err(SshError::Failed(posix)) => {
             let caps = probe::run_windows(ssh, destination, posix, ATTEMPT_TIMEOUT, cancel)?;
-            reach(destination, caps, Some(linker))
+            reach(destination, caps, Some(linker), cancel)
         }
         Err(e) => Err(e),
     }
@@ -436,6 +472,7 @@ fn reach(
     destination: &str,
     caps: Capabilities,
     linker: Option<&Linker>,
+    cancel: &AtomicBool,
 ) -> Result<Reached, SshError> {
     let Some(linker) = linker else {
         return Ok(Reached::Linked(caps, None));
@@ -443,7 +480,7 @@ fn reach(
     if caps.server.is_none() {
         return Ok(Reached::NoServer(caps));
     }
-    let link = linker(destination, &caps);
+    let link = linker(destination, &caps, cancel);
     reached(caps, link)
 }
 
@@ -588,7 +625,7 @@ mod tests {
     fn a_linked_connection_needs_the_hosts_server_of_this_protocol() {
         const WITH_SERVER: &str = "robotou-probe-begin\nos=Linux\narch=x86_64\nhome=/home/deb\nshell=/bin/bash\nserver=/home/deb/.robotou/bin/robotou\nrobotou-probe-end\n";
         // No server: the linker is not asked.
-        let linker: Linker = Arc::new(|_, _| panic!("no server to link to"));
+        let linker: Linker = Arc::new(|_, _, _| panic!("no server to link to"));
         let mut conn = Connection::new("deb@dev", Fake::new(vec![ok(REPORT)])).with_linker(linker);
         conn.connect();
         settle(&mut conn);
@@ -602,7 +639,7 @@ mod tests {
         assert!(!conn.gave_up());
 
         // Another protocol: told apart from any other failure.
-        let linker: Linker = Arc::new(|destination, caps| {
+        let linker: Linker = Arc::new(|destination, caps, _| {
             assert_eq!(destination, "deb@dev");
             assert_eq!(
                 caps.server.as_deref(),
@@ -628,7 +665,7 @@ mod tests {
         assert!(conn.state().label().contains("too old (protocol 1)"));
 
         // A robotou too old for `server stdio` hangs up without a greeting.
-        let linker: Linker = Arc::new(|_, _| {
+        let linker: Linker = Arc::new(|_, _, _| {
             Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "the server did not answer",
@@ -645,7 +682,7 @@ mod tests {
         );
 
         // A server that does not answer: the attempt failed.
-        let linker: Linker = Arc::new(|_, _| Err(io::Error::other("broken pipe")));
+        let linker: Linker = Arc::new(|_, _, _| Err(io::Error::other("broken pipe")));
         let mut conn =
             Connection::new("deb@dev", Fake::new(vec![ok(WITH_SERVER)])).with_linker(linker);
         conn.connect();
@@ -727,6 +764,68 @@ mod tests {
         conn.connect();
         settle(&mut conn);
         assert!(matches!(conn.state(), ConnectionState::Connected(_)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disconnect_cancels_the_server_linker() {
+        use std::os::unix::fs::PermissionsExt;
+
+        const WINDOWS_WITH_SERVER: &str = "robotou-probe-begin\nos=Windows\narch=x86_64\nhome=C:/Users/deb\nshell=cmd.exe\nserver=C:/robotou.exe\nrobotou-probe-end\n";
+        let run = tempfile::tempdir().unwrap();
+        let program = run.path().join("fake-ssh");
+        std::fs::write(
+            &program,
+            r#"#!/bin/sh
+root=$(dirname "$0")
+parent=$$
+(
+    : > "$root/monitor"
+    while kill -0 "$parent" 2>/dev/null; do sleep 0.01; done
+    : > "$root/stopped"
+) </dev/null >/dev/null 2>&1 &
+while [ ! -f "$root/monitor" ]; do sleep 0.01; done
+: > "$root/ready"
+while [ ! -f "$root/release" ]; do sleep 0.01; done
+exit 255
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let ssh = OpenSsh::new(crate::SshOptions {
+            program,
+            ..Default::default()
+        });
+        let mut conn = Connection::new("dev", Fake::new(vec![ok(WINDOWS_WITH_SERVER)]))
+            .with_linker(ssh_linker(ssh));
+        conn.connect();
+        let ready = run.path().join("ready");
+        let stopped = run.path().join("stopped");
+        let start = Instant::now();
+        while !ready.exists() {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "SSH did not start"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        conn.disconnect();
+        let start = Instant::now();
+        while !stopped.exists() && start.elapsed() < Duration::from_secs(1) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let cancelled = stopped.exists();
+        std::fs::write(run.path().join("release"), "").unwrap();
+        let start = Instant::now();
+        while !stopped.exists() {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "SSH did not stop"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(cancelled, "disconnect left the server SSH running");
     }
 
     #[test]

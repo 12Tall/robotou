@@ -126,22 +126,29 @@ fn stop(child: &mut Child) {
     let _ = child.wait();
 }
 
-/// Keeps what `pipe` says up to `STDERR_LIMIT` and goes on reading it, so `ssh` never stalls on a
-/// full pipe, as long as the session lasts.
+/// Keeps the last `STDERR_LIMIT` bytes of what `pipe` says and goes on reading it, so `ssh` never
+/// stalls on a full pipe, as long as the session lasts.
 fn keep_stderr(pipe: Option<impl Read + Send + 'static>) -> thread::JoinHandle<String> {
     thread::spawn(move || {
-        let mut kept = Vec::new();
+        let mut kept = std::collections::VecDeque::with_capacity(STDERR_LIMIT);
         if let Some(mut pipe) = pipe {
             let mut buf = [0u8; 4096];
             while let Ok(n) = pipe.read(&mut buf) {
                 if n == 0 {
                     break;
                 }
-                let room = STDERR_LIMIT.saturating_sub(kept.len());
-                kept.extend_from_slice(&buf[..n.min(room)]);
+                let incoming = &buf[..n];
+                if incoming.len() >= STDERR_LIMIT {
+                    kept.clear();
+                    kept.extend(&incoming[incoming.len() - STDERR_LIMIT..]);
+                } else {
+                    let discard = (kept.len() + incoming.len()).saturating_sub(STDERR_LIMIT);
+                    kept.drain(..discard);
+                    kept.extend(incoming);
+                }
             }
         }
-        String::from_utf8_lossy(&kept).into_owned()
+        String::from_utf8_lossy(kept.make_contiguous()).into_owned()
     })
 }
 
@@ -294,6 +301,36 @@ mod tests {
         let mut rest = Vec::new();
         reader.read_to_end(&mut rest).unwrap();
         rest
+    }
+
+    #[test]
+    fn the_diagnostic_tail_preserves_crlf_and_split_unicode() {
+        for ending in [
+            "Permission denied (publickey,password).\r\n",
+            "Host key verification failed.\r\n",
+            "Connection reset by peer\r\n",
+        ] {
+            let input = format!("{}\r\n{ending}", "案内".repeat(STDERR_LIMIT));
+            let expected = String::from_utf8_lossy(&input.as_bytes()[input.len() - STDERR_LIMIT..]);
+            for chunk in [1, 7, 4096, STDERR_LIMIT + 1] {
+                let pipe = Chunks(input.as_bytes().chunks(chunk).map(Vec::from).collect());
+                let said = keep_stderr(Some(pipe)).join().unwrap();
+                assert_eq!(said, expected);
+                assert_eq!(classify(&said), classify(ending));
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_banner_does_not_hide_the_authentication_failure() {
+        let banner = vec![b'x'; STDERR_LIMIT + 100];
+        let denied = b"\nPermission denied (publickey,password).\n".to_vec();
+        let said = keep_stderr(Some(Chunks([banner, denied].into())))
+            .join()
+            .unwrap();
+        assert!(said.len() <= STDERR_LIMIT);
+        assert!(said.ends_with("Permission denied (publickey,password).\n"));
+        assert!(matches!(classify(&said), SshError::AuthRequired(_)));
     }
 
     #[test]

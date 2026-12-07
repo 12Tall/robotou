@@ -80,6 +80,11 @@ pub fn may_ask<T>(work: impl FnOnce() -> T) -> T {
     work()
 }
 
+/// Whether work started on this thread may ask for a one-time code.
+pub(crate) fn may_ask_now() -> bool {
+    MAY_ASK.get()
+}
+
 /// The key of a host that is not in `known_hosts`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct NewKey {

@@ -8,8 +8,8 @@
 use std::io;
 use std::path::Path;
 use std::process::{Child, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use robotou_core::t;
@@ -67,20 +67,28 @@ fn exit_code(child: &mut Child) -> Option<i32> {
     None
 }
 
+/// A server login gets twice the connection attempt's 30 seconds: slow shell startup still has
+/// room, but a server that never greets cannot hold every caller forever.
+const SSH_OPEN_TIMEOUT: Duration = Duration::from_secs(60);
+/// A worker remains bounded but leaves time for a person to answer askpass; without a question the
+/// opener itself still finishes in a minute.
+const CLIENT_WAIT: Duration = Duration::from_secs(5 * 60);
+
 /// Makes connections to the server `server` on `destination`: one `ssh … server stdio` each.
 fn ssh_opener(
     ssh: OpenSsh,
     destination: &str,
     server: &str,
     windows: bool,
-) -> impl Fn() -> io::Result<Link> + Send + Sync + 'static {
+) -> impl Fn(Arc<AtomicBool>) -> io::Result<Link> + Send + Sync + 'static {
     let destination = destination.to_string();
     let line = if windows {
         crate::windows::cmd_call(server, &["server", "stdio"])
     } else {
         crate::quote::sh_command(&[server, "server", "stdio"])
     };
-    move || {
+    move |cancel| {
+        let started = Instant::now();
         crate::ssh::check_destination(&destination).map_err(|e| io::Error::other(e.to_string()))?;
         let (mut command, ticket) = ssh.command(&destination, ssh.args(&destination, &line));
         command
@@ -93,40 +101,183 @@ fn ssh_opener(
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             command.creation_flags(CREATE_NO_WINDOW);
         }
-        let mut child = command.spawn()?;
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                ssh.done(ticket, false);
+                return Err(error);
+            }
+        };
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
-        match Client::over(stdout, stdin) {
-            Ok(client) => {
-                ssh.done(ticket, false);
-                Ok(Link::over_child(client, child))
+        let (ready, result) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let _ = ready.send(Client::over(stdout, stdin));
+        });
+        let mut left = SSH_OPEN_TIMEOUT;
+        let mut last = started;
+        loop {
+            match result.recv_timeout(Duration::from_millis(20)) {
+                Ok(Ok(client)) => {
+                    ssh.done(ticket, false);
+                    return Ok(Link::over_child(client, child));
+                }
+                Ok(Err(e)) => {
+                    // A password the host no longer takes must not be sent with every request
+                    // that tries to connect again. 255 is ssh's own failure.
+                    ssh.done(ticket, exit_code(&mut child) == Some(255));
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(e);
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    ssh.done(ticket, false);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "the server did not answer",
+                    ));
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             }
-            Err(e) => {
-                // A password the host no longer takes must not be sent with every request
-                // that tries to connect again. 255 is ssh's own failure.
-                ssh.done(ticket, exit_code(&mut child) == Some(255));
+            let now = Instant::now();
+            let asking = match (&ssh.options.askpass, &ticket) {
+                (Some(askpass), Some(ticket)) => askpass.waits(ticket),
+                _ => false,
+            };
+            if !asking {
+                left = left.saturating_sub(now - last);
+            }
+            last = now;
+            let stopped = if cancel.load(Ordering::SeqCst) {
+                Some((io::ErrorKind::Interrupted, crate::ssh::SshError::Cancelled))
+            } else if left.is_zero() {
+                Some((io::ErrorKind::TimedOut, crate::ssh::SshError::TimedOut))
+            } else {
+                None
+            };
+            if let Some((kind, why)) = stopped {
                 let _ = child.kill();
                 let _ = child.wait();
-                Err(e)
+                ssh.done(ticket, false);
+                return Err(io::Error::new(kind, why.to_string()));
             }
         }
     }
 }
 
-type Opener = Box<dyn Fn() -> io::Result<Link> + Send + Sync>;
+type Opener = Arc<dyn Fn(Arc<AtomicBool>) -> io::Result<Link> + Send + Sync>;
+
+#[derive(Clone)]
+struct LinkError {
+    kind: io::ErrorKind,
+    message: String,
+    protocol: Option<u32>,
+}
+
+impl LinkError {
+    fn of(error: &io::Error) -> LinkError {
+        LinkError {
+            kind: error.kind(),
+            message: error.to_string(),
+            protocol: robotou_server::client::other_version(error),
+        }
+    }
+
+    fn timed_out() -> LinkError {
+        LinkError {
+            kind: io::ErrorKind::TimedOut,
+            message: crate::ssh::SshError::TimedOut.to_string(),
+            protocol: None,
+        }
+    }
+
+    fn cancelled() -> LinkError {
+        LinkError {
+            kind: io::ErrorKind::Interrupted,
+            message: crate::ssh::SshError::Cancelled.to_string(),
+            protocol: None,
+        }
+    }
+
+    fn connection_ended() -> LinkError {
+        LinkError {
+            kind: io::ErrorKind::ConnectionAborted,
+            message: io::Error::from(io::ErrorKind::ConnectionAborted).to_string(),
+            protocol: None,
+        }
+    }
+
+    fn error(&self) -> io::Error {
+        match self.protocol {
+            Some(server) => io::Error::new(
+                self.kind,
+                robotou_server::client::OtherVersion {
+                    server,
+                    message: self.message.clone(),
+                },
+            ),
+            None => io::Error::new(self.kind, self.message.clone()),
+        }
+    }
+}
+
+enum ConnectionStatus {
+    Connected(Link),
+    Connecting(u64),
+    Down,
+}
+
+struct Opening {
+    attempt: u64,
+    cancel: Arc<AtomicBool>,
+}
+
+struct LinkState {
+    status: ConnectionStatus,
+    last_error: Option<LinkError>,
+    opening: Option<Opening>,
+    next_attempt: u64,
+    generation: u64,
+}
+
+struct SharedLink {
+    open: Opener,
+    state: Mutex<LinkState>,
+    changed: Condvar,
+}
 
 /// The connection to a host's server, made when first needed and made again when it ended.
 pub struct HostLink {
-    open: Opener,
-    link: Mutex<Option<Link>>,
+    shared: Arc<SharedLink>,
 }
 
 impl HostLink {
     /// A link whose connections `open` makes.
     pub fn new(open: impl Fn() -> io::Result<Link> + Send + Sync + 'static) -> HostLink {
+        HostLink::new_cancelable(move |_| open())
+    }
+
+    fn new_cancelable(
+        open: impl Fn(Arc<AtomicBool>) -> io::Result<Link> + Send + Sync + 'static,
+    ) -> HostLink {
+        HostLink::from_parts(Arc::new(open), ConnectionStatus::Down, 0)
+    }
+
+    fn from_parts(open: Opener, status: ConnectionStatus, generation: u64) -> HostLink {
         HostLink {
-            open: Box::new(open),
-            link: Mutex::new(None),
+            shared: Arc::new(SharedLink {
+                open,
+                state: Mutex::new(LinkState {
+                    status,
+                    last_error: None,
+                    opening: None,
+                    next_attempt: 0,
+                    generation,
+                }),
+                changed: Condvar::new(),
+            }),
         }
     }
 
@@ -143,7 +294,7 @@ impl HostLink {
 
     /// A link to the server `server` (its path on the host) on `destination`, through `ssh`.
     pub fn over_ssh(ssh: OpenSsh, destination: &str, server: &str, windows: bool) -> HostLink {
-        HostLink::new(ssh_opener(ssh, destination, server, windows))
+        HostLink::new_cancelable(ssh_opener(ssh, destination, server, windows))
     }
 
     /// As [`HostLink::over_ssh`], with `first` as the connection already made (by the login
@@ -155,30 +306,211 @@ impl HostLink {
         server: &str,
         windows: bool,
     ) -> HostLink {
-        HostLink {
-            open: Box::new(ssh_opener(ssh, destination, server, windows)),
-            link: Mutex::new(Some(first)),
+        HostLink::from_parts(
+            Arc::new(ssh_opener(ssh, destination, server, windows)),
+            ConnectionStatus::Connected(first),
+            1,
+        )
+    }
+
+    fn state(&self) -> MutexGuard<'_, LinkState> {
+        self.shared.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn start_opening(&self, state: &mut LinkState) -> u64 {
+        if let Some(opening) = &state.opening {
+            return opening.attempt;
         }
-    }
-
-    fn link(&self) -> MutexGuard<'_, Option<Link>> {
-        self.link.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// The client of the connection, made now when there is none or it ended; and whether it
-    /// was made now.
-    pub fn client(&self) -> io::Result<(Client, bool)> {
-        let mut link = self.link();
-        if let Some(current) = link.as_ref() {
-            if !current.client.is_closed() {
-                return Ok((current.client.clone(), false));
+        state.next_attempt = state.next_attempt.wrapping_add(1);
+        let attempt = state.next_attempt;
+        let cancel = Arc::new(AtomicBool::new(false));
+        state.opening = Some(Opening {
+            attempt,
+            cancel: Arc::clone(&cancel),
+        });
+        state.status = ConnectionStatus::Connecting(attempt);
+        let shared = Arc::clone(&self.shared);
+        let may_ask = crate::askpass::may_ask_now();
+        std::thread::spawn(move || {
+            if may_ask {
+                crate::askpass::may_ask(|| finish_opening(shared, attempt, cancel));
+            } else {
+                finish_opening(shared, attempt, cancel);
             }
+        });
+        attempt
+    }
+
+    /// The number of connections installed here. It changes only after an ended connection has a
+    /// successor (the first connection changes it from zero to one).
+    pub fn generation(&self) -> u64 {
+        self.state().generation
+    }
+
+    /// Moves `fresh`'s connection here when this one is down or connecting. A live connection
+    /// stays, since requests and programs may still be using it. Returns whether it moved.
+    pub(crate) fn take_connection_from(&self, fresh: &HostLink) -> bool {
+        if Arc::ptr_eq(&self.shared, &fresh.shared) {
+            return false;
         }
-        *link = None;
-        let fresh = (self.open)()?;
-        let client = fresh.client.clone();
-        *link = Some(fresh);
-        Ok((client, true))
+        let next = {
+            let mut state = fresh.state();
+            let live = matches!(
+                &state.status,
+                ConnectionStatus::Connected(link) if !link.client.is_closed()
+            );
+            if !live {
+                return false;
+            }
+            if let Some(opening) = &state.opening {
+                opening.cancel.store(true, Ordering::SeqCst);
+            }
+            let ConnectionStatus::Connected(link) =
+                std::mem::replace(&mut state.status, ConnectionStatus::Down)
+            else {
+                unreachable!("checked above")
+            };
+            fresh.shared.changed.notify_all();
+            link
+        };
+
+        let mut state = self.state();
+        if matches!(
+            &state.status,
+            ConnectionStatus::Connected(link) if !link.client.is_closed()
+        ) {
+            drop(state);
+            retire(next);
+            return false;
+        }
+        if let Some(opening) = &state.opening {
+            opening.cancel.store(true, Ordering::SeqCst);
+        }
+        let old = match std::mem::replace(&mut state.status, ConnectionStatus::Connected(next)) {
+            ConnectionStatus::Connected(link) => Some(link),
+            ConnectionStatus::Connecting(_) | ConnectionStatus::Down => None,
+        };
+        state.last_error = None;
+        state.generation = state.generation.saturating_add(1);
+        self.shared.changed.notify_all();
+        drop(state);
+        if let Some(old) = old {
+            retire(old);
+        }
+        true
+    }
+
+    /// The client of the connection, made on one opener thread when there is none or it ended;
+    /// and whether this call waited for that connection. Waiting workers give up after a limit.
+    pub fn client(&self) -> io::Result<(Client, bool)> {
+        self.client_wait(CLIENT_WAIT)
+    }
+
+    pub(crate) fn client_until_cancelled(&self, cancel: &AtomicBool) -> io::Result<(Client, bool)> {
+        self.client_wait_with_cancel(CLIENT_WAIT, Some(cancel))
+    }
+
+    fn client_wait(&self, wait: Duration) -> io::Result<(Client, bool)> {
+        self.client_wait_with_cancel(wait, None)
+    }
+
+    fn client_wait_with_cancel(
+        &self,
+        wait: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> io::Result<(Client, bool)> {
+        let deadline = Instant::now() + wait;
+        let mut joined = None;
+        loop {
+            let mut state = self.state();
+            if cancel.is_some_and(|cancel| cancel.load(Ordering::SeqCst)) {
+                if let Some(opening) = &state.opening {
+                    opening.cancel.store(true, Ordering::SeqCst);
+                }
+                let old = match std::mem::replace(&mut state.status, ConnectionStatus::Down) {
+                    ConnectionStatus::Connected(link) => Some(link),
+                    ConnectionStatus::Connecting(_) | ConnectionStatus::Down => None,
+                };
+                let error = LinkError::cancelled();
+                state.last_error = Some(error.clone());
+                self.shared.changed.notify_all();
+                drop(state);
+                if let Some(old) = old {
+                    retire(old);
+                }
+                return Err(error.error());
+            }
+            if let Some(old) = take_closed(&mut state) {
+                if state.opening.is_none() {
+                    joined = Some(self.start_opening(&mut state));
+                }
+                drop(state);
+                retire(old);
+                continue;
+            }
+            match &state.status {
+                ConnectionStatus::Connected(link) => {
+                    let client = link.client.clone();
+                    drop(state);
+                    return Ok((client, joined.is_some()));
+                }
+                ConnectionStatus::Connecting(attempt) => joined = Some(*attempt),
+                ConnectionStatus::Down => {
+                    if joined.is_some() && state.opening.is_none() {
+                        let error = state.last_error.as_ref().map_or_else(
+                            || io::Error::from(io::ErrorKind::NotConnected),
+                            LinkError::error,
+                        );
+                        drop(state);
+                        return Err(error);
+                    }
+                    joined = Some(self.start_opening(&mut state));
+                }
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                if let Some(opening) = &state.opening {
+                    opening.cancel.store(true, Ordering::SeqCst);
+                }
+                if matches!(state.status, ConnectionStatus::Connecting(_)) {
+                    state.status = ConnectionStatus::Down;
+                }
+                let error = LinkError::timed_out();
+                state.last_error = Some(error.clone());
+                self.shared.changed.notify_all();
+                drop(state);
+                return Err(error.error());
+            }
+            let sleep = if cancel.is_some() {
+                left.min(Duration::from_millis(20))
+            } else {
+                left
+            };
+            let waited = self.shared.changed.wait_timeout(state, sleep);
+            let (state, _) = waited.unwrap_or_else(|e| e.into_inner());
+            drop(state);
+        }
+    }
+
+    /// The connected client now. When it is down, starts the one opener and answers
+    /// `WouldBlock` instead of waiting; for the UI thread.
+    pub fn try_client(&self) -> io::Result<(Client, bool)> {
+        let mut state = self.state();
+        let old = take_closed(&mut state);
+        if let ConnectionStatus::Connected(link) = &state.status {
+            let client = link.client.clone();
+            drop(state);
+            if let Some(old) = old {
+                retire(old);
+            }
+            return Ok((client, false));
+        }
+        self.start_opening(&mut state);
+        drop(state);
+        if let Some(old) = old {
+            retire(old);
+        }
+        Err(io::Error::new(io::ErrorKind::WouldBlock, t!("connecting…")))
     }
 
     /// Runs repeatable `op` on the connection. When an older connection turns out to have ended,
@@ -195,11 +527,106 @@ impl HostLink {
         }
     }
 
+    /// [`HostLink::with`] without waiting for a connection; for the UI thread.
+    pub fn try_with<T>(&self, op: impl Fn(&Client) -> io::Result<T>) -> io::Result<T> {
+        let (client, fresh) = self.try_client()?;
+        match op(&client) {
+            Err(e) if e.kind() == io::ErrorKind::ConnectionAborted && !fresh => {
+                let (client, _) = self.try_client()?;
+                op(&client)
+            }
+            other => other,
+        }
+    }
+
     /// Runs `op` once. A connection already known to have ended is replaced before it runs; an
     /// end reported by `op` is not retried because the request may have reached the server.
     pub fn with_once<T>(&self, op: impl Fn(&Client) -> io::Result<T>) -> io::Result<T> {
         let (client, _) = self.client()?;
         op(&client)
+    }
+
+    /// [`HostLink::with_once`] without waiting for a connection; for the UI thread.
+    pub fn try_with_once<T>(&self, op: impl Fn(&Client) -> io::Result<T>) -> io::Result<T> {
+        let (client, _) = self.try_client()?;
+        op(&client)
+    }
+}
+
+impl Drop for HostLink {
+    fn drop(&mut self) {
+        let mut state = self.state();
+        if let Some(opening) = &state.opening {
+            opening.cancel.store(true, Ordering::SeqCst);
+        }
+        let old = match std::mem::replace(&mut state.status, ConnectionStatus::Down) {
+            ConnectionStatus::Connected(link) => Some(link),
+            ConnectionStatus::Connecting(_) | ConnectionStatus::Down => None,
+        };
+        self.shared.changed.notify_all();
+        drop(state);
+        if let Some(old) = old {
+            retire(old);
+        }
+    }
+}
+
+fn take_closed(state: &mut LinkState) -> Option<Link> {
+    let closed = matches!(
+        &state.status,
+        ConnectionStatus::Connected(link) if link.client.is_closed()
+    );
+    if !closed {
+        return None;
+    }
+    let ConnectionStatus::Connected(link) =
+        std::mem::replace(&mut state.status, ConnectionStatus::Down)
+    else {
+        unreachable!("checked above")
+    };
+    state.last_error = Some(LinkError::connection_ended());
+    Some(link)
+}
+
+fn finish_opening(shared: Arc<SharedLink>, attempt: u64, cancel: Arc<AtomicBool>) {
+    let mut opened = Some((shared.open)(Arc::clone(&cancel)));
+    let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+    if state.opening.as_ref().map(|opening| opening.attempt) == Some(attempt) {
+        state.opening = None;
+    }
+    if matches!(state.status, ConnectionStatus::Connecting(current) if current == attempt) {
+        if cancel.load(Ordering::SeqCst) {
+            state.status = ConnectionStatus::Down;
+            state.last_error.get_or_insert_with(|| LinkError {
+                kind: io::ErrorKind::Interrupted,
+                message: crate::ssh::SshError::Cancelled.to_string(),
+                protocol: None,
+            });
+        } else {
+            match opened.take().expect("one opener result") {
+                Ok(link) => {
+                    state.status = ConnectionStatus::Connected(link);
+                    state.last_error = None;
+                    state.generation = state.generation.saturating_add(1);
+                }
+                Err(error) => {
+                    state.status = ConnectionStatus::Down;
+                    state.last_error = Some(LinkError::of(&error));
+                }
+            }
+        }
+    }
+    shared.changed.notify_all();
+    drop(state);
+    if let Some(Ok(link)) = opened {
+        retire(link);
+    }
+}
+
+/// Ends an obsolete ssh outside the state lock and outside a UI caller.
+fn retire(link: Link) {
+    if link.child.is_some() {
+        std::thread::spawn(move || drop(link));
     }
 }
 
@@ -240,7 +667,12 @@ impl HereFiles {
         let (link, running) = (Arc::clone(&self.link), Arc::clone(&self.running));
         std::thread::spawn(move || {
             let done = match link.client() {
-                Ok(_) => link.with(op),
+                Ok((client, fresh)) => match op(&client) {
+                    Err(e) if e.kind() == io::ErrorKind::ConnectionAborted && !fresh => {
+                        link.client().and_then(|(client, _)| op(&client))
+                    }
+                    other => other,
+                },
                 Err(e) => Err(io::Error::new(
                     io::ErrorKind::NotConnected,
                     t!("no robotou server on this machine: {e}", e),
@@ -472,6 +904,12 @@ fn no_links(path: &RelPath, is_link: impl Fn(&RelPath) -> io::Result<bool>) -> i
 }
 
 impl RemoteFiles for ServerFiles {
+    fn list_dir_now(&self, dir: &RelPath) -> io::Result<Vec<DirEntry>> {
+        self.link
+            .try_with(|c| c.fs_list(&self.root, dir.as_str(), false))
+            .map(entries)
+    }
+
     fn fetch(&self, path: &RelPath, limit: u64) -> io::Result<Fetched> {
         let target = self.path(path);
         let (data, mtime) = self.link.with(|c| c.fs_read(&target, limit))?;
@@ -645,6 +1083,271 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(20));
             }
         }
+    }
+
+    #[test]
+    fn a_foreground_server_opener_inherits_permission_to_ask() {
+        let (seen, permissions) = std::sync::mpsc::channel();
+        let link = HostLink::new(move || {
+            seen.send(crate::askpass::may_ask_now()).unwrap();
+            Err(io::Error::other("not connected"))
+        });
+
+        crate::askpass::may_ask(|| assert!(link.client().is_err()));
+        assert!(link.client().is_err());
+        assert!(permissions.recv_timeout(Duration::from_secs(1)).unwrap());
+        assert!(
+            !permissions.recv_timeout(Duration::from_secs(1)).unwrap(),
+            "a background reopen must not ask"
+        );
+    }
+
+    #[test]
+    fn a_waiting_worker_is_bounded_and_cancels_the_opener() {
+        let (entered, started) = std::sync::mpsc::channel();
+        let (cancelled, stopped) = std::sync::mpsc::channel();
+        let link = HostLink::new_cancelable(move |cancel| {
+            entered.send(()).unwrap();
+            while !cancel.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            cancelled.send(()).unwrap();
+            Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"))
+        });
+        let since = Instant::now();
+        let error = link
+            .client_wait(Duration::from_millis(50))
+            .err()
+            .expect("the wait is bounded");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(since.elapsed() < Duration::from_secs(1));
+        started.recv_timeout(Duration::from_secs(1)).unwrap();
+        stopped.recv_timeout(Duration::from_secs(1)).unwrap();
+    }
+
+    #[test]
+    fn waiters_wake_and_a_late_success_cannot_overwrite_the_handoff() {
+        let late_run = tempfile::tempdir().unwrap();
+        let late_place = Place::at(late_run.path().join("run"));
+        let late_server = Server::start(&late_place);
+        let late_client = Client::connect(&late_place).unwrap();
+        let (entered, started) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        let held = Mutex::new(held);
+        let shared = Arc::new(HostLink::new(move || {
+            entered.send(()).unwrap();
+            held.lock().unwrap().recv().unwrap();
+            Ok(Link::client(late_client.clone()))
+        }));
+        let opening = {
+            let shared = Arc::clone(&shared);
+            std::thread::spawn(move || shared.client().unwrap().0)
+        };
+        started.recv_timeout(Duration::from_secs(10)).unwrap();
+        let (finished, done) = std::sync::mpsc::channel();
+        let waiters: Vec<_> = (0..8)
+            .map(|_| {
+                let shared = Arc::clone(&shared);
+                let finished = finished.clone();
+                std::thread::spawn(move || {
+                    finished
+                        .send(shared.client().unwrap().0.list().is_ok())
+                        .unwrap()
+                })
+            })
+            .collect();
+        let run = tempfile::tempdir().unwrap();
+        let place = Place::at(run.path().join("run"));
+        let _server = Server::start(&place);
+        let fresh = HostLink::new(move || Client::connect(&place).map(Link::client));
+        fresh.client().unwrap();
+        assert!(shared.take_connection_from(&fresh));
+        for _ in 0..8 {
+            assert!(done.recv_timeout(Duration::from_secs(10)).unwrap());
+        }
+        release.send(()).unwrap();
+        let used = opening.join().unwrap();
+        for waiter in waiters {
+            waiter.join().unwrap();
+        }
+        drop(late_server);
+        assert!(
+            !used.is_closed(),
+            "the original caller must use the handoff, not its obsolete success"
+        );
+        assert!(shared.client().unwrap().0.list().is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pending_fetch_finishes_when_the_new_link_arrives() {
+        use std::os::unix::fs::PermissionsExt;
+        let login = tempfile::tempdir().unwrap();
+        let program = login.path().join("fake-ssh");
+        let ready = login.path().join("ready");
+        let release = login.path().join("release");
+        std::fs::write(
+            &program,
+            format!(
+            "#!/bin/sh\nprintf ready > '{}'\nwhile [ ! -f '{}' ]; do sleep 0.01; done\nexit 255\n",
+            ready.display(), release.display()
+        ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let shared = Arc::new(HostLink::over_ssh(
+            OpenSsh::new(crate::SshOptions {
+                program,
+                ..Default::default()
+            }),
+            "unused-host",
+            "/ignored-server",
+            false,
+        ));
+        let run = tempfile::tempdir().unwrap();
+        std::fs::write(run.path().join("note.txt"), b"kept text\n").unwrap();
+        let files = Arc::new(ServerFiles::on(
+            Arc::clone(&shared),
+            run.path().to_str().unwrap(),
+        ));
+        let path = RelPath::parse("note.txt").unwrap();
+        let (completed, result) = std::sync::mpsc::channel();
+        let worker = {
+            let files = Arc::clone(&files);
+            let path = path.clone();
+            std::thread::spawn(move || {
+                completed
+                    .send(files.fetch(&path, 100).map(|f| f.data))
+                    .unwrap()
+            })
+        };
+        let since = Instant::now();
+        while !ready.exists() {
+            assert!(since.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let place = Place::at(run.path().join("run"));
+        let _server = Server::start(&place);
+        let fresh = HostLink::new(move || Client::connect(&place).map(Link::client));
+        fresh.client().unwrap();
+        assert!(shared.take_connection_from(&fresh));
+        // New calls already use the replacement, so it is not the file or server that is stuck.
+        assert_eq!(files.fetch(&path, 100).unwrap().data, b"kept text\n");
+        let before_release = result.recv_timeout(Duration::from_secs(1));
+        std::fs::write(release, "").unwrap();
+        worker.join().unwrap();
+        if before_release.is_err() {
+            assert_eq!(
+                result
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap()
+                    .unwrap(),
+                b"kept text\n"
+            );
+        }
+        assert!(
+            before_release.is_ok(),
+            "the pending fetch is stuck in the obsolete SSH opener after handoff"
+        );
+    }
+
+    #[test]
+    fn replacing_a_link_does_not_wait_for_an_opening_connection() {
+        let (entered, started) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        let held = Mutex::new(held);
+        let shared = Arc::new(HostLink::new(move || {
+            entered.send(()).unwrap();
+            held.lock().unwrap().recv().unwrap();
+            Err(io::Error::other("the old login failed"))
+        }));
+        let opening = {
+            let shared = Arc::clone(&shared);
+            std::thread::spawn(move || shared.client().is_ok())
+        };
+        started.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        let run = tempfile::tempdir().unwrap();
+        let place = Place::at(run.path().join("run"));
+        let _server = Server::start(&place);
+        let fresh = HostLink::new(move || Client::connect(&place).map(Link::client));
+        fresh.client().unwrap();
+        let (finished, done) = std::sync::mpsc::channel();
+        let transfer = {
+            let shared = Arc::clone(&shared);
+            std::thread::spawn(move || {
+                let moved = shared.take_connection_from(&fresh);
+                finished.send(moved).unwrap();
+            })
+        };
+        let moved = done.recv_timeout(Duration::from_secs(1));
+        let works = moved
+            .as_ref()
+            .is_ok_and(|moved| *moved && shared.client().unwrap().0.list().is_ok());
+        release.send(()).unwrap();
+        assert!(
+            opening.join().unwrap(),
+            "the waiting caller did not use the new link"
+        );
+        transfer.join().unwrap();
+        assert!(moved.is_ok(), "handoff waited for the old login");
+        assert!(works, "the new link was not ready after the handoff");
+    }
+
+    #[test]
+    fn a_shared_link_keeps_a_live_connection_and_takes_over_one_after_it_closes() {
+        let old_run = tempfile::tempdir().unwrap();
+        let old_place = Place::at(old_run.path().join("run"));
+        let old_server = Server::start(&old_place);
+        let old_opens = Arc::new(AtomicUsize::new(0));
+        let shared = HostLink::new({
+            let place = old_place.clone();
+            let opens = Arc::clone(&old_opens);
+            move || {
+                if opens.fetch_add(1, Ordering::SeqCst) > 0 {
+                    return Err(io::Error::other("the old login was used again"));
+                }
+                Client::connect(&place).map(Link::client)
+            }
+        });
+        let (old_client, _) = shared.client().unwrap();
+        assert_eq!(shared.generation(), 1);
+
+        let fresh_run = tempfile::tempdir().unwrap();
+        let fresh_place = Place::at(fresh_run.path().join("run"));
+        let fresh_server = Server::start(&fresh_place);
+        let fresh = HostLink::new({
+            let place = fresh_place.clone();
+            move || Client::connect(&place).map(Link::client)
+        });
+        let (fresh_client, _) = fresh.client().unwrap();
+
+        shared.take_connection_from(&fresh);
+        drop(fresh_server);
+        let wait_closed = |client: &Client| {
+            let start = Instant::now();
+            while !client.is_closed() {
+                assert!(start.elapsed() < Duration::from_secs(10), "still connected");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        wait_closed(&fresh_client);
+        assert!(!shared.client().unwrap().1, "the live link was replaced");
+        assert_eq!(shared.generation(), 1);
+        assert_eq!(old_opens.load(Ordering::SeqCst), 1);
+
+        drop(old_server);
+        wait_closed(&old_client);
+        let _replacement = Server::start(&fresh_place);
+        let next = HostLink::new({
+            let place = fresh_place.clone();
+            move || Client::connect(&place).map(Link::client)
+        });
+        next.client().unwrap();
+        shared.take_connection_from(&next);
+        assert!(!shared.client().unwrap().1, "the old login was used");
+        assert_eq!(shared.generation(), 2);
+        assert_eq!(old_opens.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -845,6 +1548,7 @@ mod tests {
         let place = Place::at(run.path().join("run"));
         let _server = Server::start(&place);
         let link = HostLink::new(move || Client::connect(&place).map(Link::client));
+        link.client().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_string_lossy().replace('\\', "/");
         let root = if root.starts_with('/') {

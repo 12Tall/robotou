@@ -3,7 +3,7 @@
 
 use std::io;
 
-use robotou_core::workspace_fs::{FileSystemBackend, RelPath};
+use robotou_core::workspace_fs::{DirEntry, FileSystemBackend, RelPath};
 
 /// Which version of a remote file a local copy was made from: enough to tell, before saving
 /// over it, whether the host's file changed since.
@@ -75,6 +75,12 @@ impl std::fmt::Display for StoreError {
 /// The files of a remote workspace: listings, plus fetching a file to edit a local copy and
 /// saving it back.
 pub trait RemoteFiles: FileSystemBackend {
+    /// Lists a folder without waiting for a server connection; used while the UI opens a
+    /// workspace. Backends without a shared connection list normally.
+    fn list_dir_now(&self, dir: &RelPath) -> io::Result<Vec<DirEntry>> {
+        self.list_dir(dir)
+    }
+
     /// The contents of the regular file `path`; an error past `limit` bytes.
     fn fetch(&self, path: &RelPath, limit: u64) -> io::Result<Fetched>;
 

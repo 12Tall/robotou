@@ -25,14 +25,14 @@ pub fn start_on_host(
 ) -> io::Result<Started> {
     let cwd = crate::server_files::host_root(root);
     let process = if windows {
-        spawn(link, argv, &cwd, true)?
+        spawn(link, argv, &cwd, true, false)?
     } else {
         let words: Vec<&str> = argv.iter().map(String::as_str).collect();
         let line = crate::quote::sh_command(&words);
         let shell = ["sh", "-c", "exec \"${SHELL:-sh}\" -lc \"$1\"", "sh", &line]
             .map(String::from)
             .to_vec();
-        spawn(link, &shell, &cwd, false)?
+        spawn(link, &shell, &cwd, false, false)?
     };
     Ok(started(process))
 }
@@ -53,7 +53,7 @@ pub fn start_here(
         .to_string();
     let (link, argv) = (Arc::clone(link), argv.to_vec());
     within(START_LIMIT, move || {
-        spawn(&link, &argv, &cwd, cfg!(windows))
+        spawn(&link, &argv, &cwd, cfg!(windows), true)
     })
     .map(started)
 }
@@ -88,8 +88,15 @@ fn spawn(
     argv: &[String],
     cwd: &str,
     windows: bool,
+    wait_for_link: bool,
 ) -> io::Result<robotou_server::Process> {
-    let start = |argv: &[String]| link.with_once(|c| c.spawn(argv, cwd, &Default::default()));
+    let start = |argv: &[String]| {
+        if wait_for_link {
+            link.with_once(|c| c.spawn(argv, cwd, &Default::default()))
+        } else {
+            link.try_with_once(|c| c.spawn(argv, cwd, &Default::default()))
+        }
+    };
     match start(argv) {
         Err(e) if windows && e.kind() == io::ErrorKind::NotFound && !argv.is_empty() => {
             let mut again = argv.to_vec();

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::channel;
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
@@ -680,6 +680,140 @@ fn crash_sets_failed_state_and_restart_recovers() {
     h.manager.restart("rust", &root);
     wait_running(&mut h.manager);
     expect_log(&h.log, method_is("textDocument/didOpen"));
+}
+
+#[test]
+fn remote_recovery_starts_a_server_deferred_while_connecting() {
+    let root = project("deferred-remote-recovery");
+    let local: crate::Spawner = Box::new(|_, _, _, _| panic!("remote files stay remote"));
+    let mut manager = LspManager::with_spawner(config("rust-analyzer"), root.clone(), local);
+    let ready = Arc::new(AtomicBool::new(false));
+    let spawns = Arc::new(AtomicUsize::new(0));
+    let (log, messages) = channel();
+    let mut spawn = fake_spawner(FakeOpts::default(), log, Arc::clone(&spawns));
+    manager.set_remote(
+        root.clone(),
+        Box::new({
+            let ready = Arc::clone(&ready);
+            move |id, argv, cwd, events| {
+                if !ready.load(Ordering::SeqCst) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "connecting",
+                    ));
+                }
+                spawn(id, argv, cwd, events)
+            }
+        }),
+    );
+    let file = root.join("src/main.rs");
+    manager.sync(open(&file, 1, "// kept unsaved text\n"));
+    assert_eq!(spawns.load(Ordering::SeqCst), 0);
+
+    ready.store(true, Ordering::SeqCst);
+    manager.recover_remote();
+    assert_eq!(
+        spawns.load(Ordering::SeqCst),
+        1,
+        "the deferred server was not started"
+    );
+    wait_running(&mut manager);
+    let opened = expect_log(&messages, method_is("textDocument/didOpen"));
+    assert_eq!(
+        opened["params"]["textDocument"]["text"],
+        "// kept unsaved text\n"
+    );
+    manager.shutdown_all();
+}
+
+#[test]
+fn remote_recovery_restarts_only_the_failed_server() {
+    let root = project("selective-remote-recovery");
+    let config = LspConfig::from_toml(
+        "[lsp.rust]\ncommand = [\"rust-analyzer\"]\n\
+         [lsp.python]\ncommand = [\"pylsp\"]",
+    )
+    .unwrap();
+    let local: crate::Spawner = Box::new(|_, _, _, _| panic!("remote files stay remote"));
+    let mut manager = LspManager::with_spawner(config, root.clone(), local);
+    let (log, _messages) = channel();
+    let spawns = Arc::new(AtomicUsize::new(0));
+    manager.set_remote(
+        root.clone(),
+        fake_spawner(
+            FakeOpts {
+                crash_on_hover: true,
+                ..FakeOpts::default()
+            },
+            log,
+            Arc::clone(&spawns),
+        ),
+    );
+    let rust = root.join("src/main.rs");
+    let python = root.join("src/main.py");
+    manager.sync(open(&rust, 1, "fn main() {}\n"));
+    manager.sync(DocSync::Open {
+        path: python,
+        version: 1,
+        text: "print('ok')\n".into(),
+        language: "python".into(),
+    });
+    let since = Instant::now();
+    while manager
+        .status()
+        .iter()
+        .filter(|status| status.state == ServerState::Running)
+        .count()
+        != 2
+    {
+        manager.poll();
+        assert!(since.elapsed() < TIMEOUT, "servers never became ready");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(spawns.load(Ordering::SeqCst), 2);
+
+    manager.call(call(
+        &rust,
+        1,
+        LspCallKind::Hover {
+            pos: LspPos::new(0, 0),
+        },
+    ));
+    let since = Instant::now();
+    loop {
+        manager.poll();
+        if manager.status().iter().any(|status| {
+            status.language == "rust" && matches!(status.state, ServerState::Failed(_))
+        }) {
+            break;
+        }
+        assert!(since.elapsed() < TIMEOUT, "the server did not fail");
+        thread::sleep(Duration::from_millis(5));
+    }
+    manager.recover_remote();
+    assert_eq!(
+        spawns.load(Ordering::SeqCst),
+        3,
+        "the healthy server restarted"
+    );
+    assert!(manager
+        .status()
+        .iter()
+        .any(|status| status.language == "python" && status.state == ServerState::Running));
+    let since = Instant::now();
+    while !manager
+        .status()
+        .iter()
+        .all(|status| status.state == ServerState::Running)
+    {
+        manager.poll();
+        assert!(
+            since.elapsed() < TIMEOUT,
+            "the failed server did not recover"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    manager.shutdown_all();
 }
 
 #[test]

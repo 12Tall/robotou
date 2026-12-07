@@ -49,6 +49,12 @@ pub(crate) struct PendingOpen {
 /// The remote workspace that is open.
 pub struct RemoteWorkspace {
     pub destination: String,
+    /// The server executable this workspace was opened through.
+    server: Option<String>,
+    /// The shared server connection last handled by the app.
+    generation: u64,
+    /// Retry unsent copies once saves using the ended connection have all reported.
+    retry_unsent: bool,
     /// The profile id, or the destination: names the cache and the session.
     pub key: String,
     /// The terminal sub-tabs opened on the host, the first by `remote terminal`.
@@ -110,9 +116,6 @@ pub struct RemoteState {
     pub askpass: Option<Arc<robotou_remote::Askpass>>,
     /// `remote server install` / `remove`.
     pub deploy: crate::remote_server::ServerDeploy,
-    /// The connection was found down (unreachable) since it was last up: when it is up again,
-    /// files whose save did not reach the host are sent.
-    was_down: bool,
     /// The status text drawn last, so a redraw happens only when it changes.
     shown: Option<String>,
 }
@@ -147,7 +150,7 @@ impl RemoteState {
             linker: if cfg!(test) {
                 // Tests' hosts have no server: a link that is never dialled unless a test
                 // uses it; their files come from `open_files`.
-                Some(Arc::new(|_, _| {
+                Some(Arc::new(|_, _, _| {
                     Ok(Some(Arc::new(robotou_remote::HostLink::new(|| {
                         Err(std::io::Error::other("no server in this test"))
                     }))))
@@ -172,7 +175,6 @@ impl RemoteState {
             ssh,
             askpass,
             deploy: crate::remote_server::ServerDeploy::default(),
-            was_down: false,
             shown: None,
         }
     }
@@ -270,6 +272,55 @@ impl RemoteState {
         self.cache_base
             .clone()
             .or_else(|| robotou_core::config::data_dir().map(|d| d.join("remote")))
+    }
+
+    /// Gives a same-host reconnection to the link all of the workspace already shares.
+    fn share_workspace_link(&mut self) {
+        let Some(workspace) = self.workspace.as_ref() else {
+            return;
+        };
+        let Some(link) = workspace.files().host_link() else {
+            return;
+        };
+        let destination = workspace.destination.clone();
+        let server = workspace.server.clone();
+        let Some(conn) = self.connection.as_mut() else {
+            return;
+        };
+        let same_server = match conn.state() {
+            ConnectionState::Connected(caps) => {
+                conn.destination() == destination.as_str()
+                    && server.is_some()
+                    && caps.server.as_deref() == server.as_deref()
+            }
+            _ => false,
+        };
+        if same_server {
+            conn.use_shared_link(link);
+        }
+    }
+
+    /// Whether the workspace's server connection has a successor the app has not handled yet.
+    fn workspace_generation_changed(&mut self) -> bool {
+        let connection_generation = self.connection.as_ref().and_then(|connection| {
+            matches!(connection.state(), ConnectionState::Connected(_))
+                .then(|| connection.generation())
+        });
+        let Some(workspace) = self.workspace.as_mut() else {
+            return false;
+        };
+        let generation = match workspace.files().host_link() {
+            Some(link) => link.generation(),
+            None => match connection_generation {
+                Some(generation) => generation,
+                None => return false,
+            },
+        };
+        if generation == workspace.generation {
+            return false;
+        }
+        workspace.generation = generation;
+        true
     }
 }
 
@@ -554,17 +605,19 @@ impl App {
     /// Connects to `destination`, replacing (and cancelling) any earlier connection. A remote
     /// workspace on another host is closed.
     pub(crate) fn ssh_connect(&mut self, destination: &str) {
-        if self
+        let workspace_stays = self
             .remote
             .workspace
             .as_ref()
-            .is_some_and(|ws| ws.destination != destination)
-        {
+            .is_some_and(|ws| ws.destination == destination);
+        if self.remote.workspace.is_some() && !workspace_stays {
             self.remote_close();
         }
         self.remote.pending_open = None;
         self.remote.deploy.open_after = None;
-        self.stop_forwards();
+        if !workspace_stays {
+            self.stop_forwards();
+        }
         let conn = Connection::new(destination, Arc::clone(&self.remote.transport));
         // The real `ssh` probes and links in one login; a fake transport, or a test's own linker,
         // keeps the two steps.
@@ -623,6 +676,7 @@ impl App {
         };
         let link = conn.link();
         let destination = conn.destination().to_string();
+        let server = caps.server.clone();
         let typed = pending.root.as_deref().unwrap_or("");
         let windows = caps.is_windows();
         let root = if windows {
@@ -630,7 +684,9 @@ impl App {
         } else {
             host_folder(typed, &caps.home)
         };
-        if let Err(err) = self.open_workspace(&destination, &pending.key, &root, windows, link) {
+        if let Err(err) =
+            self.open_workspace(&destination, server, &pending.key, &root, windows, link)
+        {
             self.notify(t!("remote workspace not opened: {err}", err));
         }
     }
@@ -638,6 +694,7 @@ impl App {
     fn open_workspace(
         &mut self,
         destination: &str,
+        server: Option<String>,
         key: &str,
         root: &str,
         windows: bool,
@@ -650,9 +707,18 @@ impl App {
         private_dir(&base)
             .map_err(|e| t!("cannot create {base}: {e}", base = base.display(), e))?;
         let files = (self.remote.open_files)(link, root)?;
+        let generation = files.host_link().map_or_else(
+            || {
+                self.remote
+                    .connection
+                    .as_ref()
+                    .map_or(0, Connection::generation)
+            },
+            |link| link.generation(),
+        );
         // A mistyped folder is said so, not opened as an empty tree.
         files
-            .list_dir(&robotou_core::workspace_fs::RelPath::root())
+            .list_dir_now(&robotou_core::workspace_fs::RelPath::root())
             .map_err(|e| {
                 t!(
                     "cannot open {destination}:{root}: {e}",
@@ -715,7 +781,7 @@ impl App {
         // Terminals on the host are shown through its server when the files go through it.
         robotou_term::session::use_host(files.host_link().map(|link| {
             let dialer: robotou_term::session::HostDialer =
-                Arc::new(move || link.client().map(|(client, _)| client));
+                Arc::new(move || link.try_client().map(|(client, _)| client));
             dialer
         }));
         // New terminals are on the host from now on.
@@ -729,6 +795,9 @@ impl App {
         );
         self.remote.workspace = Some(RemoteWorkspace {
             destination: destination.to_string(),
+            server,
+            generation,
+            retry_unsent: false,
             key: key.to_string(),
             terminals: Vec::new(),
             root: root.to_string(),
@@ -1048,7 +1117,7 @@ impl App {
             return;
         };
         for name in names {
-            if let Err(e) = link.with_once(|c| c.kill(&name)) {
+            if let Err(e) = link.try_with_once(|c| c.kill(&name)) {
                 tracing::warn!("ending {name} on the host: {e}");
             }
         }
@@ -1114,25 +1183,24 @@ impl App {
         let mut dirty = false;
         if let Some(conn) = self.remote.connection.as_mut() {
             conn.poll();
-            match conn.state() {
-                ConnectionState::Unreachable(_) => self.remote.was_down = true,
-                ConnectionState::Connected(_) if self.remote.was_down => {
-                    self.remote.was_down = false;
-                    let unsent = self
-                        .remote
-                        .workspace
-                        .as_ref()
-                        .is_some_and(|ws| ws.copies.unsent() > 0);
-                    if unsent {
-                        self.remote_push();
-                        dirty = true;
-                    }
-                    // Servers behind the lost connection are gone; start them again.
-                    if self.remote.workspace.is_some() {
-                        self.lsp.restart_remote();
-                    }
-                }
-                _ => {}
+        }
+        self.remote.share_workspace_link();
+        if self.remote.workspace_generation_changed() {
+            dirty = true;
+            if let Some(workspace) = self.remote.workspace.as_mut() {
+                workspace.retry_unsent = true;
+            }
+            // Take an ended stream's notice first; healthy language servers stay alone.
+            dirty |= self.poll_lsp();
+            self.lsp.recover_remote();
+            self.run_on_terminal("term.connection_ready", &[]);
+            let mut ctx = robotou_core::Ctx::new();
+            if let Some(files) = self.panes.get_mut(&self.docks.files) {
+                files.run_command("files.connection_ready", &[], &mut ctx);
+            }
+            self.process_requests(ctx.take_requests());
+            for forward in &mut self.remote.forwards {
+                forward.connection_ready();
             }
         }
         dirty |= self.ask_for_login();
@@ -1142,6 +1210,21 @@ impl App {
             dirty |= before != self.remote.workspace.is_some();
         }
         dirty |= self.poll_remote_files();
+        let saves_reported = self
+            .remote
+            .workspace
+            .as_ref()
+            .is_some_and(|workspace| workspace.retry_unsent && workspace.copies.busy().1 == 0);
+        if saves_reported {
+            let unsent = self.remote.workspace.as_mut().is_some_and(|workspace| {
+                workspace.retry_unsent = false;
+                workspace.copies.unsent() > 0
+            });
+            if unsent {
+                self.remote_push();
+                dirty = true;
+            }
+        }
         dirty |= self.poll_server_deploy();
         let text = [
             self.remote.files_status(),
@@ -1209,6 +1292,9 @@ mod tests {
         let cache = std::env::temp_dir().join("robotou-terminal-command-test");
         RemoteWorkspace {
             destination: "deb@dev".into(),
+            server: None,
+            generation: 0,
+            retry_unsent: false,
             key: key.into(),
             terminals: Vec::new(),
             root: root.into(),

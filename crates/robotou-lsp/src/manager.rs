@@ -93,6 +93,8 @@ pub struct LspManager {
     docs: HashMap<PathBuf, Doc>,
     /// Servers (language and root) that could not be started this session; reported once.
     unavailable: HashSet<Key>,
+    /// Remote servers waiting for the host connection before another start is tried.
+    deferred: HashSet<Key>,
     /// The root of a remote workspace's cache and how its servers start (on the host): files
     /// under it belong to that root and its servers.
     remote: Option<(PathBuf, Spawner)>,
@@ -126,6 +128,7 @@ impl LspManager {
             client_keys: HashMap::new(),
             docs: HashMap::new(),
             unavailable: HashSet::new(),
+            deferred: HashSet::new(),
             remote: None,
             out: Vec::new(),
         }
@@ -210,6 +213,7 @@ impl LspManager {
             }
         }
         self.unavailable.remove(&key);
+        self.deferred.remove(&key);
         self.start(&key);
     }
 
@@ -240,11 +244,12 @@ impl LspManager {
             }
             self.unavailable.remove(&key);
         }
+        self.deferred.retain(|key| key.1 != root);
         self.docs.retain(|path, _| !path.starts_with(&root));
     }
 
-    /// Starts the remote workspace's servers again (after the connection came back), sending
-    /// their open documents anew.
+    /// Starts all of the remote workspace's known servers again, sending their open documents
+    /// anew (an explicit restart).
     pub fn restart_remote(&mut self) {
         let Some(root) = self.remote.as_ref().map(|(root, _)| root.clone()) else {
             return;
@@ -255,6 +260,33 @@ impl LspManager {
             .filter(|key| key.1 == root)
             .map(|key| key.0.clone())
             .collect();
+        for language in languages {
+            self.restart(&language, &root);
+        }
+    }
+
+    /// Recovers the remote workspace's ended or deferred servers after its connection came back.
+    /// Servers whose streams are still healthy stay alone.
+    pub fn recover_remote(&mut self) {
+        let Some(root) = self.remote.as_ref().map(|(root, _)| root.clone()) else {
+            return;
+        };
+        let mut languages: Vec<String> = self
+            .servers
+            .iter_mut()
+            .filter_map(|(key, server)| {
+                (key.1 == root
+                    && (matches!(server.state, ServerState::Failed(_))
+                        || server.client.as_mut().is_some_and(Client::ended)))
+                .then(|| key.0.clone())
+            })
+            .collect();
+        languages.extend(
+            self.deferred
+                .iter()
+                .filter(|key| key.1 == root)
+                .map(|key| key.0.clone()),
+        );
         for language in languages {
             self.restart(&language, &root);
         }
@@ -397,7 +429,7 @@ impl LspManager {
     /// be spawned (then a status reply says why, once per language).
     fn start(&mut self, key: &Key) -> bool {
         let language = key.0.clone();
-        if self.unavailable.contains(key) {
+        if self.unavailable.contains(key) || self.deferred.contains(key) {
             return false;
         }
         let argv = match self.config.server(&language) {
@@ -406,6 +438,7 @@ impl LspManager {
         };
         let id = self.next_client;
         self.next_client += 1;
+        let is_remote = self.remote.as_ref().is_some_and(|(root, _)| root == &key.1);
         let spawner = match &mut self.remote {
             Some((root, spawner)) if *root == key.1 => spawner,
             _ => &mut self.spawner,
@@ -440,7 +473,11 @@ impl LspManager {
                 true
             }
             Err(err) => {
-                self.unavailable.insert(key.clone());
+                if is_remote && err.kind() == io::ErrorKind::WouldBlock {
+                    self.deferred.insert(key.clone());
+                } else {
+                    self.unavailable.insert(key.clone());
+                }
                 let name = argv[0].clone();
                 let message = if err.kind() == io::ErrorKind::NotFound {
                     t!("{name} not found", name)
