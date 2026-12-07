@@ -7,8 +7,7 @@
 
 Status: **done**, and carried on by M8. The open boxes were checked against the code on 2026-12-07:
 each is ticked, with what covers it when that came later, or says what is missing. Still missing:
-searching a project's text from the UI (also in local workspaces), and a test on a real network
-fault. The master specification is
+a test on a real network fault. The master specification is
 [m7-remote-development-plan.md](m7-remote-development-plan.md); the architecture decision is
 [ADR 0001](../architecture/adr-0001-remote-transport.md) (accepted 2026-11-30).
 
@@ -228,9 +227,9 @@ go-to-file through a remote backend.
 - [x] Remote POSIX paths independent of the client OS; symlinks, permissions, encoding, large files.
       Limits: the editor takes UTF-8 up to 1 MiB and says so for anything else; a file is fetched up to
       16 MiB.
-- [ ] Remote search. Go-to-file lists the host's files, and the agent and plugins search their text
-      through the server (`search_text`). There is no search of a project's text in the UI, in local
-      workspaces neither (plan: FIND-IN-FILES).
+- [x] Remote search. Go-to-file lists the host's files, and the agent and plugins search their text
+      through the server (`search_text`). In the UI, `project find <text>` does, in local workspaces too
+      (2026-12-07).
 - [x] Local cache, unsaved-buffer journal and conflict-aware save.
   - [x] `RemoteFiles::store(path, data, base)`: `base` is the version the copy was fetched from
         (size, mtime and an FNV-1a hash of the contents), `New` or `Any`. The host's file is

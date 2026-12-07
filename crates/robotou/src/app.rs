@@ -275,6 +275,8 @@ pub struct App {
     pub(crate) agent_jobs: Vec<AgentJob>,
     /// Counts the commands the agent runs, for their end markers.
     /// The robotou server on this machine, for the commands and jobs of a local workspace.
+    /// A search of the project's text (`project find`) on its way.
+    pub(crate) finding: Option<crate::find_files::Finding>,
     pub(crate) local_link: Option<std::sync::Arc<robotou_remote::HostLink>>,
     /// The user was told that the local server runs on a thread of robotou.
     told_on_a_thread: bool,
@@ -371,6 +373,7 @@ impl App {
             lsp_rename: false,
             jumps_forward: Vec::new(),
             agent_jobs: Vec::new(),
+            finding: None,
             local_link: None,
             told_on_a_thread: false,
             browser_config: String::new(),
@@ -736,6 +739,7 @@ impl App {
         dirty |= self.poll_palette();
         dirty |= self.poll_remote();
         dirty |= self.poll_changes();
+        dirty |= self.poll_finding();
         dirty |= self.poll_lsp();
         dirty |= self.poll_debug();
         dirty |= self.poll_sessions();
@@ -1450,7 +1454,7 @@ impl App {
     }
 
     /// Opens the palette on a command line: `>` and `args` joined (a leading slash is dropped).
-    fn prefill_cmdline(&mut self, args: &[String]) {
+    pub(crate) fn prefill_cmdline(&mut self, args: &[String]) {
         let line = args.join(" ");
         let line = line.strip_prefix('/').unwrap_or(&line);
         // The focused pane's own commands are shown without its name, as they can be typed.
@@ -1622,6 +1626,7 @@ impl App {
             }
             id if id.starts_with("settings.") => self.run_settings_command(id, args)?,
             "goto.file" => self.open_palette(""),
+            "project.find" => self.find_in_files(&args),
             // `cmdline.open` and `menu.open` were the command line and the shortcut menu,
             // which the palette replaced; user keymaps may still name them.
             "palette.open" | "cmdline.open" | "menu.open" => {
@@ -2307,6 +2312,9 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("editor.prev_tab", "Editor: previous tab"),
         CommandSpec::new("editor.close_tab", "Editor: close tab").slash("editor close"),
         CommandSpec::new("goto.file", "Search everywhere: files, recent, actions"),
+        CommandSpec::new("project.find", "Find a text in the project's files")
+            .slash("project find")
+            .args("[--regex] <text>"),
         CommandSpec::new("editor.save", "Save file").slash("editor save"),
         CommandSpec::new("editor.overwrite", "Save file over changes made on disk")
             .slash("editor overwrite"),

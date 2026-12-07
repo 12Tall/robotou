@@ -66,6 +66,7 @@ fn entries(app: &App, index: usize) -> Vec<(&'static str, &'static str, Applies)
             ("Paste", "editor.paste", Text),
             ("Find", "editor.find", Text),
             ("Replace", "editor.replace", Text),
+            ("Find in files", "project.find", Always),
             ("Duplicate line", "editor.duplicate_line", Text),
             ("Comment", "editor.toggle_comment", Editor),
             ("Format", "lsp.format", Editor),

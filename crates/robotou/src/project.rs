@@ -72,7 +72,7 @@ impl App {
     }
 
     /// The project's files as its server gives them; `None` without a connection to it.
-    fn project_files(&self) -> Option<Arc<dyn RemoteFiles>> {
+    pub(crate) fn project_files(&self) -> Option<Arc<dyn RemoteFiles>> {
         match &self.remote.workspace {
             Some(ws) => Some(ws.files()),
             None => {
