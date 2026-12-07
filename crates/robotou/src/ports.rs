@@ -190,7 +190,7 @@ pub struct Choosing {
     free: Vec<u16>,
     /// Why the port entered last cannot be used.
     problem: Option<String>,
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     held: Option<TcpListener>,
 }
 
@@ -203,13 +203,13 @@ impl Choosing {
             untouched: true,
             free,
             problem: None,
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             held: None,
         }
     }
 
     /// Uses this already-held listener when its port is entered (parallel tests).
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn use_listener(&mut self, listener: TcpListener) {
         self.held = Some(listener);
     }
@@ -259,7 +259,7 @@ impl Choosing {
 
     /// Takes a listener for `port`, including one a test already holds against another process.
     fn listener(&mut self, port: u16) -> Result<TcpListener, String> {
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         if let Some(listener) = self.held.take() {
             if listener
                 .local_addr()
