@@ -364,7 +364,7 @@ impl App {
                         JobState::Lost => info.error.clone().unwrap_or_default(),
                     };
                     if matches!(info.state, JobState::Ended | JobState::Lost) {
-                        let _ = link.with(|c| c.job_forget(&job));
+                        let _ = link.with_once(|c| c.job_forget(&job));
                     }
                     (true, format!("{how}\n{}", last_lines(&text, OUTPUT_LINES)))
                 }
@@ -546,7 +546,7 @@ fn command_on_server(
                 (None, Some(why)) => why,
                 (None, None) => "unknown".into(),
             };
-            let _ = link.with(|c| c.job_forget(&job));
+            let _ = link.with_once(|c| c.job_forget(&job));
             (
                 true,
                 format!("exit code {code}\n{}", last_lines(&text, OUTPUT_LINES)),
@@ -566,7 +566,7 @@ fn command_on_server(
             )
         }
         Err(_) => {
-            let _ = link.with(|c| c.job_signal(&job, robotou_server::proto::Signal::Kill));
+            let _ = link.with_once(|c| c.job_signal(&job, robotou_server::proto::Signal::Kill));
             // What it wrote until then, which comes once it is stopped.
             let text = match rx.recv_timeout(STOP_WAIT) {
                 Ok(Ok((text, _))) => last_lines(&text, OUTPUT_LINES),

@@ -1048,7 +1048,7 @@ impl App {
             return;
         };
         for name in names {
-            if let Err(e) = link.with(|c| c.kill(&name)) {
+            if let Err(e) = link.with_once(|c| c.kill(&name)) {
                 tracing::warn!("ending {name} on the host: {e}");
             }
         }

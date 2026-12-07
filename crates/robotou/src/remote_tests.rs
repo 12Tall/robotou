@@ -3811,11 +3811,20 @@ fn the_ports_popup_lists_the_hosts_ports_and_forwards_and_stops_them() {
     };
     let said = st.choosing.as_ref().expect("still asking").rows();
     assert!(said.last().unwrap().contains("already in use"), "{said:?}");
-    let chosen = free_port();
-    type_text(&mut app, &chosen.to_string());
+    // Keep this port through Enter; finding then reopening one races parallel tests.
+    let chosen = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let chosen_port = chosen.local_addr().unwrap().port();
+    type_text(&mut app, &chosen_port.to_string());
+    let Mode::Ports(st) = &mut app.mode else {
+        panic!("the popup closed")
+    };
+    st.choosing
+        .as_mut()
+        .expect("still asking")
+        .use_listener(chosen);
     press(&mut app, KeyCode::Enter);
     assert_eq!(app.remote.forwards.len(), 1);
-    assert_eq!(app.remote.forwards[0].rule.local, chosen);
+    assert_eq!(app.remote.forwards[0].rule.local, chosen_port);
     assert_eq!(app.remote.forwards[0].rule.remote, open_here);
     let after = rows(&app);
     assert!(after[0].0.starts_with("⇄ "), "{after:?}");

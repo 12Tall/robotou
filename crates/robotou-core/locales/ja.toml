@@ -1792,6 +1792,7 @@
 "cannot interrupt {name}: {e}" = "{name} を中断できません: {e}"
 "cannot rename job {job}: {e}" = "ジョブ {job} の名前を変更できません: {e}"
 "cannot start {name} again: {e}" = "{name} を再実行できません: {e}"
+"the connection ended; it is not known whether {name} started again: {e}" = "接続が切れました。{name} が再実行されたかどうかわかりません: {e}"
 "no other terminal showed {name}" = "{name} を表示している他のターミナルはありません"
 "started {name} again as job {id}" = "{name} をジョブ {id} として再実行しました"
 "{name}: other terminals detached ({n})" = "{name}: 他のターミナルを切り離しました（{n} 個）"

@@ -387,10 +387,16 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_programs_usage_counts_what_it_started() {
-        let argv = ["sh", "-c", "sh -c 'while :; do :; done' & sleep 5"].map(String::from);
+        let argv = ["sh", "-c", "sh -c 'while :; do :; done' & sleep 10"].map(String::from);
         let (proc, _pipes) = Proc::spawn(&argv, "", &BTreeMap::new(), None).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(700));
-        let usage = proc.usage().expect("usage on Linux");
+        let since = std::time::Instant::now();
+        let usage = loop {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let usage = proc.usage().expect("usage on Linux");
+            if usage.cpu_ms >= 200 || since.elapsed() >= std::time::Duration::from_secs(5) {
+                break usage;
+            }
+        };
         proc.signal(Signal::Kill);
         let _ = proc.wait();
         assert!(usage.cpu_ms >= 200, "{usage:?}");

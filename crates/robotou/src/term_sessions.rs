@@ -71,7 +71,7 @@ fn host_sessions(
     link: &robotou_remote::HostLink,
     end: &[String],
 ) -> std::io::Result<(u64, Vec<KeptSession>)> {
-    link.with(|c| {
+    let list = |c: &robotou_server::Client| {
         for name in end {
             // Gone already is as good as ended.
             let _ = c.kill(name);
@@ -92,7 +92,12 @@ fn host_sessions(
             })
             .collect();
         Ok((now, sessions))
-    })
+    };
+    if end.is_empty() {
+        link.with(list)
+    } else {
+        link.with_once(list)
+    }
 }
 
 fn now_here() -> u64 {
@@ -162,7 +167,7 @@ impl App {
                     .context(t!("no connection to the robotou server"))?;
                 let tell = self.teller();
                 std::thread::spawn(move || {
-                    if let Err(e) = link.with(|c| c.job_rename(&job, &name)) {
+                    if let Err(e) = link.with_once(|c| c.job_rename(&job, &name)) {
                         let _ = tell.send(t!("cannot rename job {job}: {e}", job, e));
                     }
                 });
@@ -453,7 +458,7 @@ impl App {
                     .context(t!("no connection to the host's robotou server"))?;
                 let tell = self.teller();
                 std::thread::spawn(move || {
-                    let _ = tell.send(match link.with(|c| c.interrupt(&name)) {
+                    let _ = tell.send(match link.with_once(|c| c.interrupt(&name)) {
                         Ok(()) => t!("interrupted {name}", name),
                         Err(e) => t!("cannot interrupt {name}: {e}", name, e),
                     });
@@ -498,7 +503,7 @@ impl App {
                 let detached = name.clone();
                 let tell = self.teller();
                 std::thread::spawn(move || {
-                    let _ = tell.send(match link.with(|c| c.detach_others(&detached)) {
+                    let _ = tell.send(match link.with_once(|c| c.detach_others(&detached)) {
                         Ok(0) => t!("no other terminal showed {name}", name = detached),
                         Ok(n) => {
                             t!("{name}: other terminals detached ({n})", n, name = detached)
@@ -711,7 +716,7 @@ impl App {
             "sessions.job_interrupt" => {
                 let tell = self.teller();
                 std::thread::spawn(move || {
-                    if let Err(e) = link.with(|c| c.job_signal(&job, Signal::Interrupt)) {
+                    if let Err(e) = link.with_once(|c| c.job_signal(&job, Signal::Interrupt)) {
                         let _ = tell.send(t!("cannot interrupt job {job}: {e}", job, e));
                     }
                 });
@@ -720,12 +725,12 @@ impl App {
                 // Asked to end, then made to after 5 s.
                 let tell = self.teller();
                 std::thread::spawn(move || {
-                    if let Err(e) = link.with(|c| c.job_signal(&job, Signal::Terminate)) {
+                    if let Err(e) = link.with_once(|c| c.job_signal(&job, Signal::Terminate)) {
                         let _ = tell.send(t!("cannot end job {job}: {e}", job, e));
                         return;
                     }
                     std::thread::sleep(Duration::from_secs(5));
-                    let _ = link.with(|c| c.job_signal(&job, Signal::Kill));
+                    let _ = link.with_once(|c| c.job_signal(&job, Signal::Kill));
                 });
             }
             "sessions.job_again" => {
@@ -738,7 +743,7 @@ impl App {
                     .context(t!("no job {job}", job))?;
                 let tell = self.teller();
                 std::thread::spawn(move || {
-                    let started = link.with(|c| {
+                    let started = link.with_once(|c| {
                         c.job_start(
                             &info.argv,
                             &info.cwd,
@@ -749,6 +754,11 @@ impl App {
                     });
                     let _ = tell.send(match started {
                         Ok(id) => t!("started {name} again as job {id}", name = info.name, id),
+                        Err(e) if e.kind() == std::io::ErrorKind::ConnectionAborted => t!(
+                            "the connection ended; it is not known whether {name} started again: {e}",
+                            name = info.name,
+                            e
+                        ),
                         Err(e) => t!("cannot start {name} again: {e}", name = info.name, e),
                     });
                 });
@@ -771,7 +781,7 @@ impl App {
                 let tell = self.teller();
                 std::thread::spawn(move || {
                     for job in finished {
-                        if let Err(e) = link.with(|c| c.job_forget(&job)) {
+                        if let Err(e) = link.with_once(|c| c.job_forget(&job)) {
                             let _ = tell.send(t!("cannot forget job {job}: {e}", job, e));
                         }
                     }

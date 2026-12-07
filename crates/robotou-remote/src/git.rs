@@ -36,9 +36,9 @@ fn run_git(
         ("GIT_OPTIONAL_LOCKS".to_string(), "0".to_string()),
         ("GIT_PAGER".to_string(), "cat".to_string()),
     ]);
-    // Only the start is tried again on a new connection: a commit that ran is not run twice.
+    // A commit whose answer was lost must not run twice.
     let ran = link
-        .with(|c| c.spawn(&argv, cwd, &env))?
+        .with_once(|c| c.spawn(&argv, cwd, &env))?
         .finish(b"", timeout)?;
     Ok(GitOutput {
         code: ran.code.map(|c| c as i32),
