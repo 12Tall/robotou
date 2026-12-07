@@ -505,7 +505,7 @@ fn write_file_creates_a_new_file_through_the_editor() {
 
 #[cfg(unix)]
 #[test]
-fn run_command_without_a_terminal_captures_output_and_the_exit_code() {
+fn run_command_captures_output_and_the_exit_code() {
     let fixture = Fixture::new();
     let fake = Fake::new();
     fake.push(tool_reply(vec![(
@@ -515,6 +515,8 @@ fn run_command_without_a_terminal_captures_output_and_the_exit_code() {
     )]));
     fake.push(Reply::text(&["ok"]));
     let mut app = agent_app(&fixture, &fake);
+    let (_run, link) = crate::agent_remote::server_for_tests();
+    app.local_link = Some(link);
     type_text(&mut app, "run it");
     press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     let card = wait_for_text(&mut app, "[Approve all]");
@@ -809,4 +811,41 @@ fn ask_in_the_palette_is_sent_to_the_agent() {
         fake.requests()[0].messages[0].blocks,
         vec![Block::Text("look at this".into())]
     );
+}
+
+/// A command of a local workspace is a kept job: the Sessions tab lists it while it runs, and
+/// `job_output` reads it.
+#[cfg(unix)]
+#[test]
+fn a_local_command_is_a_job_of_the_sessions_tab() {
+    let fixture = Fixture::new();
+    let fake = Fake::new();
+    let mut app = agent_app(&fixture, &fake);
+    let (_run, link) = crate::agent_remote::server_for_tests();
+    app.local_link = Some(link.clone());
+    app.run_agent_tool(
+        7,
+        "c1".into(),
+        "run_command".into(),
+        json!({"command": "echo listed-here; sleep 30"}),
+    );
+    app.execute("sessions.open", Vec::new()).unwrap();
+    wait_for_text(&mut app, "Jobs");
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while app.sessions.jobs.is_empty() {
+        assert!(std::time::Instant::now() < until, "never listed");
+        app.tick();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(
+        app.sessions.jobs[0].name,
+        "agent: echo listed-here; sleep 30"
+    );
+    let (client, _) = link.client().unwrap();
+    let root = app.files_root().to_string_lossy().into_owned();
+    let jobs = client.jobs(Some(&root)).unwrap();
+    assert_eq!(jobs.len(), 1, "the workspace's own");
+    client
+        .job_signal(&jobs[0].id, robotou_server::proto::Signal::Kill)
+        .unwrap();
 }

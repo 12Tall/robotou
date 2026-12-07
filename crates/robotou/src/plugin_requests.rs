@@ -11,7 +11,6 @@ use std::path::Path;
 use robotou_plugin::Permission;
 use serde_json::{json, Value};
 
-use crate::agent_tools::{command_timeout, run_fallback};
 use crate::app::App;
 
 /// Chat ids from here up are plugins' requests, not the agent's.
@@ -169,17 +168,7 @@ impl App {
         );
         let call_id = format!("{name}:{method}");
         if tool == "run_command" {
-            // Out of sight, not in the terminal as the agent's commands are.
-            if self.remote.workspace.is_some() {
-                self.remote_command(chat_id, call_id, &input);
-            } else {
-                let root = self.files_root();
-                let command = input["command"].as_str().unwrap_or("").to_string();
-                let timeout = command_timeout(&input);
-                self.spawn_job(chat_id, call_id, move || {
-                    run_fallback(&root, &command, timeout)
-                });
-            }
+            self.start_command(chat_id, call_id, &input, "plugin");
         } else {
             self.run_agent_tool(chat_id, call_id, tool.to_string(), input);
         }

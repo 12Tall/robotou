@@ -155,12 +155,14 @@ fn main() -> Result<()> {
     if args.first().is_some_and(|a| a == "server") {
         std::process::exit(robotou_server::cli::main(&args[1..]));
     }
+    let mut local_link = None;
     if let Ok(exe) = std::env::current_exe() {
         robotou_term::kept::use_server(exe.clone());
         let link = std::sync::Arc::new(robotou_remote::HostLink::local(&exe));
         robotou_git::use_local_host(std::sync::Arc::new(
-            robotou_remote::git::LocalServerGit::new(link),
+            robotou_remote::git::LocalServerGit::new(std::sync::Arc::clone(&link)),
         ));
+        local_link = Some(link);
     }
     let opts = match parse_args(std::env::args().skip(1)) {
         Ok(Parsed::Run(opts)) => opts,
@@ -222,6 +224,7 @@ fn main() -> Result<()> {
             }
         }
         let mut app = persist::start(&next.session, fresh);
+        app.local_link = local_link.clone();
         fresh = false;
         workspaces::set_last_session(&next.session);
         workspaces::remember(workspaces::Place::Local(app.files_root()));

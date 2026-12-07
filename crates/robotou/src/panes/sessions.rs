@@ -278,10 +278,11 @@ impl SessionsPane {
         if self.view.jobs.is_some() {
             let jobs = self.jobs();
             lines.push(Line::raw(""));
-            let mut heading = if self.view.others {
-                t!("Jobs on the host · all workspaces")
-            } else {
-                t!("Jobs on the host")
+            let mut heading = match (self.view.host_heading.is_some(), self.view.others) {
+                (true, true) => t!("Jobs on the host · all workspaces"),
+                (true, false) => t!("Jobs on the host"),
+                (false, true) => t!("Jobs · all workspaces"),
+                (false, false) => t!("Jobs"),
             };
             if self.sort != JobSort::Newest {
                 heading = format!("{heading} · {}", self.sort.word());

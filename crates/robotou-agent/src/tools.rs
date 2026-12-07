@@ -201,7 +201,7 @@ fn builtin() -> Vec<ToolDef> {
         ),
         def(
             "run_command",
-            "Run a shell command in a terminal session of the project and return its output. The user must approve the exact command first. Use for builds and tests, not for long-running servers.",
+            "Run a shell command in the project's folder, without a terminal or input, and return its output. The user must approve the exact command first. Use for builds and tests, not for long-running servers.",
             json!({
                 "command": {"type": "string", "description": "The command line to run."},
                 "timeout_secs": {"type": "integer", "description": "Give up after this many seconds (the output so far is returned)."}
@@ -211,7 +211,7 @@ fn builtin() -> Vec<ToolDef> {
         ),
         def(
             "job_output",
-            "Read the output of a command that kept running on the host after run_command lost its connection (run_command names the job). Returns whether it still runs or how it ended, and the last lines of its output.",
+            "Read the output of a command that kept running after run_command lost its connection (run_command names the job). Returns whether it still runs or how it ended, and the last lines of its output.",
             json!({
                 "job": {"type": "string", "description": "The job id run_command gave."}
             }),

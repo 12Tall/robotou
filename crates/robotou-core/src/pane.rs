@@ -658,8 +658,6 @@ pub trait Pane {
     fn recent_output_in(&self, _name: &str, _lines: usize) -> Option<String> {
         None
     }
-    /// Sends Ctrl+C to the terminal session called `name`.
-    fn interrupt_session(&mut self, _name: &str) {}
     /// The terminal's sub-tabs kept in tmux here: `(sub-tab name, tmux session)`.
     fn kept_sessions(&self) -> Vec<(String, String)> {
         Vec::new()

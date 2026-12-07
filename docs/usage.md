@@ -325,13 +325,13 @@ stays shown; elsewhere one shown here is refused, as it would be detached here t
 it also lists sessions left under the names robotou used before each folder had its own
 (`robotou-<profile>`, `robotou-<profile>-2`), marked `old name`, so they can be ended.
 
-On a host with robotou's server the tab also lists the workspace's **kept jobs** (the agent's
-commands, and any started with the server's `job_start`), newest first: a mark (green: running;
+The tab also lists the workspace's **kept jobs**, on this machine or on the host (the agent's and
+plugins' commands, and any started with the server's `job_start`), newest first: a mark (green: running;
 red ✗: failed; grey ✓: exited 0), how it stands (`running`, `exited 0`, `failed 2`, or what ended
 it, such as `ended: host restarted`), how long it ran, when it started, how much it wrote, its
 name, command and folder; while it runs, also its share of a processor since the last listing
 (`150%` is one and a half processors busy) and the memory it and what it started use (on Linux
-and Windows hosts). On a job:
+and Windows). On a job:
 
 - Enter reads its whole output into an editor tab (a file under robotou's remote cache, with a
   first line saying how the job stands; a note says where output was cut past 16 MiB), to search,
@@ -773,6 +773,11 @@ Mentions attach `@file path`, `@selection`, `@problems`, `@terminal`, `@page` or
 database, the SQL draft and the first 50 rows of your last result).
 Read-only local tools run automatically; edits, shell commands and network tools require approval.
 Review the diff or exact command before approving. `agent log` shows the current chat's tool log.
+A command runs in your shell in the workspace's folder, as a **kept job** of the robotou server: not
+in a terminal, so it cannot ask you anything (a `sudo` password, say). `sessions` lists it while it
+runs, with its output. At its timeout it is stopped with what it started, and the agent gets the
+output so far; when robotou quits first, it goes on without a timeout, and `sessions` has it when
+you are back.
 
 With the mouse: the buttons of a card approve, reject or approve the tool for the chat. A click
 on a tool call's line (`✓ read_file a.rs · …`, or an approved or rejected call) shows its
