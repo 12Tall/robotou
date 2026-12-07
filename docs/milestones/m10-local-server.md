@@ -49,10 +49,11 @@ refusing to open a local project, are both wrong. So:
 
 - New requests are added without a new protocol version where possible. The welcome lists what
   the server can do, so robotou knows before it asks.
-- An older server that lacks something and keeps nothing is replaced, as a version 1 server is now.
-- One that keeps terminals goes on serving those. The new server starts **beside** it, in a place
-  of its own, and takes everything else. The old one goes when its last terminal ends. The Sessions
-  tab lists both.
+- An older server that lacks something is never stopped for it. It goes on serving the terminals,
+  new ones too, and the new server starts **beside** it, in a place of its own, and takes everything
+  else. Both know the same kept jobs. The old one goes by itself once its last terminal ends, and the
+  next robotou starts a new one in its place. So terminals are always in one server, and none
+  is ended by an upgrade.
 
 **A server that ends.** `HostLink` connects again on the next request and starts the server if it
 is gone. Language servers and watches are started again, as after a lost SSH connection. Kept jobs

@@ -283,3 +283,31 @@ fn a_kept_job_gets_the_clients_environment_and_it_is_in_no_file() {
     wait_until("the server stopped", || server(&dir, &["status"]).0 == 3);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+#[ignore = "starts a detached server process; run explicitly"]
+fn the_local_link_starts_the_server_and_starts_it_again_when_it_went() {
+    use robotou_remote::server_files::Link;
+    let dir = std::env::temp_dir().join(format!("robotou-link-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let place = robotou_server::Place::at(&dir);
+    let link = robotou_remote::HostLink::new(move || {
+        let environment = robotou_server::proto::Environment::here();
+        let local = robotou_server::local::connect_at(&place, Path::new(EXE), environment)?;
+        assert_eq!(local.on_a_thread, None);
+        Ok(Link::client(local.client))
+    });
+    let argv = ["git", "--version"].map(String::from);
+    let run = || {
+        let wait = Duration::from_secs(20);
+        let ran = link.with(|c| c.run(&argv, "", &Default::default(), b"", wait));
+        String::from_utf8_lossy(&ran.unwrap().stdout).into_owned()
+    };
+    assert!(run().starts_with("git version"));
+    assert_eq!(server(&dir, &["stop"]).0, 0);
+    wait_until("the server stopped", || server(&dir, &["status"]).0 == 3);
+    assert!(run().starts_with("git version"));
+    assert_eq!(server(&dir, &["stop"]).0, 0);
+    wait_until("the server stopped", || server(&dir, &["status"]).0 == 3);
+    let _ = std::fs::remove_dir_all(&dir);
+}

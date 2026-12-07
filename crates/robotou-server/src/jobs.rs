@@ -89,16 +89,12 @@ fn now() -> u64 {
         .unwrap_or(0)
 }
 
-fn jobs_dir(place: &Place) -> PathBuf {
-    place.dir().join("jobs")
-}
-
 fn job_dir(place: &Place, id: &str) -> io::Result<PathBuf> {
     // Ids are made here: letters, digits and `-`. Anything else is not a job of ours.
     if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a job id"));
     }
-    Ok(jobs_dir(place).join(id))
+    Ok(place.jobs_dir().join(id))
 }
 
 /// Reads a job's `job.json`.
@@ -218,7 +214,7 @@ fn new_id() -> String {
 /// removed on the way, and running ones whose keeper is gone are marked lost.
 pub fn list(place: &Place, workspace: Option<&str>) -> io::Result<Vec<JobInfo>> {
     let mut jobs = Vec::new();
-    let entries = match fs::read_dir(jobs_dir(place)) {
+    let entries = match fs::read_dir(place.jobs_dir()) {
         Ok(entries) => entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(jobs),
         Err(e) => return Err(e),
