@@ -16,7 +16,7 @@ use crate::place::Place;
 use crate::proto::WatchBatch;
 use crate::proto::{
     read_frame, write_frame, Closed, Frame, Hello, Kind, Op, Opened, Reply, Request, SessionInfo,
-    Welcome, CHUNK, VERSION,
+    Welcome, CHUNK, MAX_BODY, MAX_REPLY, VERSION,
 };
 use crate::window::{Taken, Window};
 use robotou_core::workspace_fs::{FileSystemBackend as _, LocalBackend, RelPath};
@@ -531,6 +531,8 @@ struct Conn {
     write: Mutex<()>,
     channels: Mutex<HashMap<u32, Chan>>,
     next_channel: AtomicU32,
+    /// The client takes long answers in parts.
+    parts: AtomicBool,
 }
 
 /// What a channel of a connection carries.
@@ -621,8 +623,27 @@ impl Conn {
         write_frame(&mut &self.stream, frame)
     }
 
+    /// Answers a request: in parts when that is too long for a frame and the client takes them,
+    /// else with an error. Never with nothing: the client waits for it.
     fn reply(&self, reply: &Reply) -> io::Result<()> {
-        self.send(&Frame::json(Kind::Reply, reply))
+        let frame = Frame::json(Kind::Reply, reply);
+        let long = frame.body.len();
+        if long <= MAX_BODY {
+            return self.send(&frame);
+        }
+        if long > MAX_REPLY || !self.parts.load(Ordering::Relaxed) {
+            let why = format!("the answer is too long to send ({long} bytes)");
+            return self.send(&Frame::json(
+                Kind::Reply,
+                &Reply::error(reply.id, "too_large", why),
+            ));
+        }
+        let mut parts = frame.body.chunks(CHUNK).peekable();
+        while let Some(part) = parts.next() {
+            // One at a time, so what else the connection carries goes on between them.
+            self.send(&Frame::part(reply.id, parts.peek().is_none(), part))?;
+        }
+        Ok(())
     }
 
     /// Ends `channel`; what it carried, if it was still open.
@@ -671,6 +692,7 @@ fn serve_client(server: &Arc<Server>, stream: Stream) {
         write: Mutex::new(()),
         channels: Mutex::new(HashMap::new()),
         next_channel: AtomicU32::new(1),
+        parts: AtomicBool::new(false),
     });
     let id = server.next_id.fetch_add(1, Ordering::Relaxed);
     lock(&server.conns).insert(id, Arc::clone(&conn));
@@ -792,6 +814,8 @@ fn welcome(server: &Server, conn: &Conn) -> bool {
         Some(_) => None,
     };
     let refused = error.is_some();
+    let parts = hello.is_some_and(|h| h.parts);
+    conn.parts.store(parts, Ordering::Relaxed);
     let info = (!refused).then(crate::host::info);
     let _ = conn.send(&Frame::json(
         Kind::Welcome,
