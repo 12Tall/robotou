@@ -288,8 +288,10 @@ impl Connection {
         let results = self.results_tx.clone();
         let linker = self.linker.clone();
         thread::spawn(move || {
-            let result = probe::run(transport.as_ref(), &destination, ATTEMPT_TIMEOUT, &cancel)
-                .and_then(|caps| reach(&destination, caps, linker.as_ref()));
+            let result = crate::askpass::may_ask(|| {
+                probe::run(transport.as_ref(), &destination, ATTEMPT_TIMEOUT, &cancel)
+                    .and_then(|caps| reach(&destination, caps, linker.as_ref()))
+            });
             let _ = results.send((attempt, result));
         });
     }

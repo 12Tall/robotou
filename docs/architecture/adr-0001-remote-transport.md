@@ -86,7 +86,9 @@ Add to `robotou-core`, with no dependency on remote code:
   only for the interactive terminal and reports `AuthRequired` elsewhere.
   *Revised 2026-12-07:* passwords are asked for in a popup and given to `ssh` through
   `SSH_ASKPASS`, with robotou as the helper (`robotou-remote/src/askpass.rs`), so every channel can
-  use them, on Windows too. They are held in memory only. Passphrases are still left to `ssh-add`.
+  use them, on Windows too. They are held in memory only. Passphrases of keys are
+  asked for and held the same way. A one-time code is given to the run of `ssh` that waits for it and
+  not held; only runs the user is waiting for may ask for one (`askpass::may_ask`).
   The same helper answers for a new host's key, with the fingerprint the user was shown and trusted.
 - **Multiplexing differs by platform.** On Linux/macOS robotou can use an `ssh` ControlMaster socket it
   owns, so the SFTP, exec and terminal channels share one authenticated connection. Windows OpenSSH

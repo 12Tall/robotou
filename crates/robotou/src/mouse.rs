@@ -467,10 +467,10 @@ impl App {
                 }
             }
             popup @ (Mode::Password(_) | Mode::HostKey(_)) => {
-                if contains(area, ev.column, ev.row) {
-                    self.mode = popup;
-                } else {
-                    self.cancel_login();
+                let inside = contains(area, ev.column, ev.row);
+                self.mode = popup;
+                if !inside {
+                    self.give_up_login();
                 }
             }
             _ => {}

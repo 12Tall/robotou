@@ -153,6 +153,12 @@ fn a_new_hosts_key_is_trusted_once_the_user_says_so() {
 
 #[test]
 #[ignore = "needs a Windows SSH server (CI)"]
+fn a_key_with_a_passphrase_is_unlocked() {
+    ssh_login::unlocks_a_key(&config(), "win-locked");
+}
+
+#[test]
+#[ignore = "needs a Windows SSH server (CI)"]
 fn a_windows_host_keeps_terminals_and_serves_files() {
     // What the Windows probe prints, for when it is not understood.
     let raw = run(&robotou_remote::windows::probe_command());

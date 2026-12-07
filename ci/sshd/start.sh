@@ -14,6 +14,8 @@
 #   alpha-new              alpha, with no key on record, where ssh asks whether to trust it
 #   alpha-wrong-user       alpha, as a user that does not exist
 #   alpha-password         alpha, as a user who takes no key, only the password in DIR/password
+#   alpha-locked           alpha, by a key whose passphrase is in DIR/passphrase
+#   alpha-code             alpha, as a user who needs the key and then a code of DIR/codes (each once)
 #   closed-port            a port where nothing listens
 set -eu
 dir=$(cd "$1" && pwd)
@@ -22,12 +24,19 @@ chmod 700 "$dir"
 
 ssh-keygen -q -t ed25519 -N '' -C robotou-test-client -f "$dir/client"
 : > "$dir/known_hosts"
+od -An -N16 -tx1 /dev/urandom | tr -d ' \n' > "$dir/passphrase"
+ssh-keygen -q -t ed25519 -N "$(cat "$dir/passphrase")" -C robotou-test-locked -f "$dir/client_locked"
+# Eight digits each, the first not 0.
+for i in 1 2 3 4 5; do
+  echo "$i$(od -An -N4 -tu4 /dev/urandom | tr -d ' \n' | awk '{ printf "%07d", $1 % 10000000 }')"
+done > "$dir/codes"
 od -An -N16 -tx1 /dev/urandom | tr -d ' \n' > "$dir/password"
 for host in alpha beta; do
   mkdir -p "$dir/$host"
   cp "$dir/password" "$dir/$host/password"
   ssh-keygen -q -t ed25519 -N '' -C "robotou-test-$host" -f "$dir/$host/host_ed25519"
-  cp "$dir/client.pub" "$dir/$host/authorized_keys"
+  cat "$dir/client.pub" "$dir/client_locked.pub" > "$dir/$host/authorized_keys"
+  cp "$dir/codes" "$dir/$host/codes"
   echo "robotou-$host $(cut -d' ' -f1,2 "$dir/$host/host_ed25519.pub")" >> "$dir/known_hosts"
 done
 
@@ -65,13 +74,22 @@ Host alpha-password
   Port 2201
   HostKeyAlias robotou-alpha
   User robotou-pw
+Host alpha-locked
+  Port 2201
+  HostKeyAlias robotou-alpha
+  IdentityFile $dir/client_locked
+Host alpha-code
+  Port 2201
+  HostKeyAlias robotou-alpha
+  User robotou-code
 Host closed-port
   Port 2209
   HostKeyAlias robotou-closed
+Host * !alpha-locked
+  IdentityFile $dir/client
 Host *
   HostName 127.0.0.1
   User robotou
-  IdentityFile $dir/client
   IdentitiesOnly yes
   IdentityAgent none
   UserKnownHostsFile $dir/known_hosts

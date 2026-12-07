@@ -247,6 +247,18 @@ fn a_new_hosts_key_is_trusted_once_the_user_says_so() {
     ssh_login::trusts_a_new_host(&config(), "alpha-new");
 }
 
+#[test]
+#[ignore = "needs ci/sshd/start.sh"]
+fn a_key_with_a_passphrase_is_unlocked() {
+    ssh_login::unlocks_a_key(&config(), "alpha-locked");
+}
+
+#[test]
+#[ignore = "needs ci/sshd/start.sh"]
+fn a_host_that_wants_a_code_is_answered_while_it_waits() {
+    ssh_login::takes_a_code(&config(), "alpha-code");
+}
+
 /// A connection to the host that links to its server over `ssh … server stdio`, as the app's,
 /// once it has settled.
 fn connect(transport: &OpenSsh) -> robotou_remote::Connection {
