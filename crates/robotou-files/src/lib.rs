@@ -826,6 +826,9 @@ impl FilesPane {
         let deleting = deleted.is_some();
         match result {
             Ok((message, select)) => {
+                // First, so that what the app says about a move (a host's copies that stayed) is
+                // not overwritten by this.
+                ctx.notify(message);
                 if let Some(path) = deleted {
                     ctx.removed(path);
                 }
@@ -843,7 +846,6 @@ impl FilesPane {
                     self.restore_selection = Some(path);
                     self.refresh();
                 }
-                ctx.notify(message);
             }
             Err(message) => {
                 // Part of a folder may be gone.

@@ -135,12 +135,39 @@ pub struct Copies {
     /// Agent calls answered when their file's upload ends.
     pub(crate) agent_waits: HashMap<PathBuf, AgentWait>,
     /// `remote diff`: the host's text being read, without touching the copy.
-    diffs: HashMap<PathBuf, Receiver<Result<Vec<u8>, String>>>,
+    pub(crate) diffs: HashMap<PathBuf, Receiver<Result<Vec<u8>, String>>>,
     /// Copies saved again while their upload was running: uploaded once more after it.
     again: HashSet<PathBuf>,
     /// Databases fetched for the SQL tab this session: connecting again uses the copy, which
     /// may be open (fetching would replace the file under the open connection).
-    databases: HashSet<PathBuf>,
+    pub(crate) databases: HashSet<PathBuf>,
+    /// Fetches, saves and diffs still running when their file moved, with the file's new path. The
+    /// worker uses the place the file left: its result is not recorded there.
+    left_behind: HashMap<PathBuf, PathBuf>,
+}
+
+impl CopyEntry {
+    /// Whether the host has this text, so that nothing is lost with the copy.
+    fn is_the_hosts(&self) -> bool {
+        self.state == CopyState::OnHost && !self.new_file
+    }
+}
+
+/// What moving the copies under a moved path did.
+#[derive(Default)]
+struct MoveOutcome {
+    /// Cache paths (old, new) of the copies that moved: the editors follow these.
+    moved: Vec<(PathBuf, PathBuf)>,
+    /// Workspace paths of copies that could not move and stay at the old place.
+    stayed: Vec<String>,
+    /// The first reason a copy stayed.
+    why: String,
+    /// Of those, the databases that are in use.
+    databases: Vec<String>,
+    /// Workspace paths where an older copy with unsent changes was put aside.
+    kept: Vec<String>,
+    /// Agent calls that were waiting for a save of a file that moved.
+    waiting: Vec<(u64, String)>,
 }
 
 impl Copies {
@@ -180,6 +207,7 @@ impl Copies {
                 diffs: HashMap::new(),
                 again: HashSet::new(),
                 databases: HashSet::new(),
+                left_behind: HashMap::new(),
             },
             problem,
         )
@@ -232,6 +260,177 @@ impl Copies {
     /// Saves `path` again once its save in progress ends (it changed meanwhile).
     pub(crate) fn again_after(&mut self, path: &Path) {
         self.again.insert(path.to_path_buf());
+    }
+
+    /// Whether a file at or under `path` is being fetched or saved.
+    fn in_flight_under(&self, path: &Path) -> bool {
+        let under = |key: &PathBuf| key.starts_with(path);
+        self.fetching.keys().any(under)
+            || self.uploading.keys().any(under)
+            || self.agent_waits.keys().any(under)
+    }
+
+    /// The workspace path `from` (a file or a folder) moved to `to` on the host: its copies move
+    /// to the new place in the cache, one by one, so one that cannot move does not hold the
+    /// others back. A copy that cannot move stays at the old place and is marked in conflict,
+    /// which keeps its text and stops a save from writing the old name on the host again.
+    fn follow_move(
+        &mut self,
+        from: &RelPath,
+        to: &RelPath,
+        open: &HashSet<PathBuf>,
+    ) -> MoveOutcome {
+        let mut out = MoveOutcome::default();
+        let (old_dir, new_dir) = (self.local(from.as_str()), self.local(to.as_str()));
+        self.leave_behind(&old_dir, &new_dir, &mut out);
+        let under = format!("{}/", from.as_str());
+        // An open file without an entry (a new one, or saved here only) follows too.
+        let opened = open.iter().filter_map(|path| self.rel(path));
+        let keys: std::collections::BTreeSet<String> = self
+            .entries
+            .keys()
+            .cloned()
+            .chain(opened.map(|rel| rel.as_str().to_string()))
+            .filter(|key| key.as_str() == from.as_str() || key.starts_with(&under))
+            .collect();
+        for key in keys {
+            let new_key = format!("{}{}", to.as_str(), &key[from.as_str().len()..]);
+            let (old, new) = (self.local(&key), self.local(&new_key));
+            if let Err(why) = self.move_copy(&key, &new_key, (&old, &new), open, &mut out) {
+                self.stay(&key, &new_key, why, &mut out);
+            }
+        }
+        remove_empty_dirs(&old_dir);
+        out
+    }
+
+    /// Moves one copy; the error says why it stays.
+    fn move_copy(
+        &mut self,
+        key: &str,
+        new_key: &str,
+        (old, new): (&Path, &Path),
+        open: &HashSet<PathBuf>,
+        out: &mut MoveOutcome,
+    ) -> Result<(), String> {
+        let entry = self.entries.get(key).cloned();
+        if self.databases.contains(old) {
+            // It may be open in the SQL tab, and a file moved under a connection is lost to it.
+            if !entry.as_ref().is_some_and(CopyEntry::is_the_hosts) {
+                return Err(t!("the database is in use in the SQL tab"));
+            }
+            out.databases.push(key.to_string());
+            return Ok(());
+        }
+        let on_disk = std::fs::symlink_metadata(old).is_ok();
+        if !on_disk && !open.contains(old) {
+            // Nothing is cached any more: there is nothing to move.
+            self.entries.remove(key);
+            return Ok(());
+        }
+        // On a disk that ignores case `a.rs` renamed to `A.rs` finds itself at the new place.
+        let itself = old
+            .canonicalize()
+            .ok()
+            .is_some_and(|old| new.canonicalize().ok() == Some(old));
+        if !itself && std::fs::symlink_metadata(new).is_ok() {
+            // The host had nothing at the new place (a rename never replaces), so this is left over
+            // from an earlier file of that name.
+            if open.contains(new) {
+                return Err(t!("a file open at the new place is in the way"));
+            }
+            // Without an entry it was saved here only: this is all there is of it.
+            let the_hosts = self
+                .entries
+                .get(new_key)
+                .is_some_and(CopyEntry::is_the_hosts);
+            if the_hosts {
+                std::fs::remove_file(new).map_err(|e| e.to_string())?;
+            } else {
+                let kept = self.set_aside(new_key, new).map_err(|e| e.to_string())?;
+                out.kept.push(kept);
+            }
+        }
+        if let Some(dir) = new.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        if on_disk {
+            std::fs::rename(old, new).map_err(|e| e.to_string())?;
+        }
+        self.entries.remove(key);
+        // Whatever was known of an earlier file of that name is not about this one.
+        self.entries.remove(new_key);
+        if let Some(entry) = entry {
+            self.entries.insert(new_key.to_string(), entry);
+        }
+        out.moved.push((old.to_path_buf(), new.to_path_buf()));
+        Ok(())
+    }
+
+    /// Renames the copy at `key` (`path`) to a free name next to it, with its journal entry.
+    /// Returns the workspace path it has now.
+    fn set_aside(&mut self, key: &str, path: &Path) -> std::io::Result<String> {
+        for n in 1.. {
+            let suffix = if n == 1 {
+                ".robotou-kept".to_string()
+            } else {
+                format!(".robotou-kept{n}")
+            };
+            let aside_key = format!("{key}{suffix}");
+            let aside = self.local(&aside_key);
+            if std::fs::symlink_metadata(&aside).is_ok() || self.entries.contains_key(&aside_key) {
+                continue;
+            }
+            std::fs::rename(path, &aside)?;
+            if let Some(entry) = self.entries.remove(key) {
+                self.entries.insert(aside_key.clone(), entry);
+            }
+            return Ok(aside_key);
+        }
+        unreachable!("an endless range")
+    }
+
+    /// The copy `key` stays where it is: its text is kept, and it is in conflict, so that a save
+    /// does not put the old name on the host again.
+    fn stay(&mut self, key: &str, new_key: &str, why: String, out: &mut MoveOutcome) {
+        if let Some(entry) = self.entries.get_mut(key) {
+            entry.new_file = false;
+            entry.state = CopyState::Conflict {
+                why: t!("moved on the host to {to}", to = new_key),
+            };
+        }
+        if out.why.is_empty() {
+            out.why = why;
+        }
+        out.stayed.push(key.to_string());
+    }
+
+    /// Marks what is running for files at or under `old_dir`: its result belongs to a place that
+    /// is gone. An agent call waiting for a save there is taken out to be answered.
+    fn leave_behind(&mut self, old_dir: &Path, new_dir: &Path, out: &mut MoveOutcome) {
+        let moved: Vec<(PathBuf, PathBuf)> = self
+            .uploading
+            .keys()
+            .chain(self.fetching.keys())
+            .chain(self.diffs.keys())
+            .filter_map(|path| {
+                let rest = path.strip_prefix(old_dir).ok()?;
+                Some((path.clone(), new_dir.join(rest)))
+            })
+            .collect();
+        self.left_behind.extend(moved);
+        self.again.retain(|path| !path.starts_with(old_dir));
+        let waits: Vec<PathBuf> = self
+            .agent_waits
+            .keys()
+            .filter(|path| path.starts_with(old_dir))
+            .cloned()
+            .collect();
+        for path in waits {
+            if let Some(wait) = self.agent_waits.remove(&path) {
+                out.waiting.push((wait.chat_id, wait.call_id));
+            }
+        }
     }
 
     /// Files being fetched or saved.
@@ -454,29 +653,86 @@ impl App {
         ws.copies.fetching.insert(path.to_path_buf(), (purpose, rx));
     }
 
-    /// The files panel moved or renamed `from` to `to`. Locally, editors follow it. On a host
-    /// the editor shows local copies, which keep their old place: say so for an open one.
+    /// `files.rename` and `files.move`: in a host's workspace they wait while a file under the entry
+    /// is being fetched or saved, since the worker would then use the place the file is leaving (a
+    /// save would write the old name on the host again). The pane does the move.
+    pub(crate) fn relocate_entry(&mut self, id: &str, args: &[String]) {
+        let at = args.iter().position(|w| w == "--to" || w == "--into");
+        let source = at.map(|at| args[..at].join(" "));
+        if let (Some(copies), Some(source)) = (self.copies(), source) {
+            let source = source.trim().trim_end_matches('/');
+            if let Ok(rel) = RelPath::parse(source).map(|rel| rel.to_local(&copies.cache_root)) {
+                if !source.is_empty() && copies.in_flight_under(&rel) {
+                    self.notify(t!(
+                        "not moved: files of {path} are being fetched or saved; try again in a moment",
+                        path = source
+                    ));
+                    return;
+                }
+            }
+        }
+        self.offer_to_panes(id, args);
+    }
+
+    /// The files panel moved or renamed `from` to `to`. Locally, editors follow it. On a host the
+    /// rename is done; the local copies follow it, and then the editors.
     pub(crate) fn moved(&mut self, from: PathBuf, to: PathBuf) {
         if self.remote.workspace.is_none() {
             self.broadcast(&PaneEvent::Moved { from, to });
             return;
         }
-        let Ok(rel) = robotou_core::workspace_fs::RelPath::from_local(&self.files_root(), &from)
-        else {
+        let root = self.files_root();
+        let (Ok(from_rel), Ok(to_rel)) = (
+            RelPath::from_local(&root, &from),
+            RelPath::from_local(&root, &to),
+        ) else {
             return;
         };
-        let under = format!("{}/", rel.as_str());
-        let open = self.copies().is_some_and(|copies| {
-            copies
-                .entries
-                .keys()
-                .any(|key| key == rel.as_str() || key.starts_with(&under))
-        });
-        if open {
-            self.notify(t!(
-                "{path} moved on the host: close its open files and open them again from the new place",
-                path = rel.as_str()
+        // A copy cannot replace an open file of the new place: it would be two buffers of one path.
+        let open: HashSet<PathBuf> = self
+            .panes
+            .values()
+            .flat_map(|pane| pane.open_file_paths())
+            .collect();
+        let Some(copies) = self.copies() else { return };
+        let outcome = copies.follow_move(&from_rel, &to_rel, &open);
+        let waiting = outcome.waiting;
+        if let Err(message) = copies.save() {
+            self.notify(message);
+        }
+        // Only what moved: a copy that stayed keeps its buffers on the old path, with their text.
+        for (from, to) in outcome.moved {
+            self.broadcast(&PaneEvent::Moved { from, to });
+        }
+        for (chat_id, call_id) in waiting {
+            let said = t!("the file moved on the host while it was being saved");
+            self.answer_agent(chat_id, call_id, false, said);
+        }
+        // One message: a later one would replace the earlier.
+        let mut said = Vec::new();
+        if !outcome.stayed.is_empty() {
+            said.push(t!(
+                "{files}: moved on the host, but the local copy stays at the old place ({why}); \
+                 your text is kept here and is not on the host: copy it into the file at the new place",
+                files = outcome.stayed.join(", "),
+                why = outcome.why
             ));
+        }
+        if !outcome.databases.is_empty() {
+            said.push(t!(
+                "{files}: moved on the host; the database copy is in use in the SQL tab and stays \
+                 where it is: connect to the new path to fetch it again",
+                files = outcome.databases.join(", ")
+            ));
+        }
+        if !outcome.kept.is_empty() {
+            said.push(t!(
+                "an older copy with changes not on the host was in the way of the move; kept as {files}",
+                files = outcome.kept.join(", ")
+            ));
+        }
+        if !said.is_empty() {
+            self.notify(said.join(" | "));
         }
     }
 
@@ -818,18 +1074,95 @@ impl App {
             return false;
         }
         for (path, result) in diffed {
-            self.diff_done(&path, result);
+            if self.left_behind(&path).is_none() {
+                self.diff_done(&path, result);
+            }
         }
         for (path, purpose, result) in fetched {
-            self.fetch_done(&path, purpose, result);
+            match self.left_behind(&path) {
+                Some(_) => self.fetch_left_behind(&path, purpose),
+                None => self.fetch_done(&path, purpose, result),
+            }
         }
         for (path, result) in uploaded {
-            self.upload_done(&path, result);
+            match self.left_behind(&path) {
+                Some(new) => self.upload_left_behind(&path, &new, result),
+                None => self.upload_done(&path, result),
+            }
+        }
+        if let Some(copies) = self.copies() {
+            // A note serves every job that was running for the file, so it goes with the last.
+            let Copies {
+                left_behind,
+                fetching,
+                uploading,
+                diffs,
+                ..
+            } = copies;
+            left_behind.retain(|path, _| {
+                fetching.contains_key(path)
+                    || uploading.contains_key(path)
+                    || diffs.contains_key(path)
+            });
         }
         if let Some(Err(err)) = self.copies().map(|c| c.save()) {
             self.notify(err);
         }
         true
+    }
+
+    /// Where `path` went when its file moved while a job for it was running.
+    fn left_behind(&mut self, path: &Path) -> Option<PathBuf> {
+        self.copies()?.left_behind.get(path).cloned()
+    }
+
+    /// A fetch ended for a file that moved on the host meanwhile. What it wrote at the old place
+    /// is removed, unless a copy lives there (it stayed), and nothing is recorded.
+    fn fetch_left_behind(&mut self, path: &Path, purpose: Purpose) {
+        let Some(copies) = self.copies() else { return };
+        let Some(rel) = copies.rel(path) else { return };
+        if !copies.entries.contains_key(rel.as_str()) {
+            let _ = std::fs::remove_file(path);
+        }
+        let said = t!(
+            "{rel}: it moved on the host while it was being read; open it again from the new place",
+            rel = rel.as_str()
+        );
+        if let Purpose::Agent {
+            chat_id, call_id, ..
+        } = purpose
+        {
+            return self.answer_agent(chat_id, call_id, false, said);
+        }
+        self.notify(said);
+    }
+
+    /// A save ended for a file that moved on the host meanwhile. It may have written the old name
+    /// on the host again, so what the host has under the new name is not known: the copy at the
+    /// new place is marked unsent, which `remote push` or a save sends, and checked then.
+    fn upload_left_behind(&mut self, path: &Path, new: &Path, result: Result<Version, StoreError>) {
+        let Some(copies) = self.copies() else { return };
+        let (Some(old_rel), Some(new_rel)) = (copies.rel(path), copies.rel(new)) else {
+            return;
+        };
+        let why = t!("it moved on the host while it was being saved");
+        if let Some(entry) = copies.entries.get_mut(new_rel.as_str()) {
+            // What the host stored is the base for the next save: it moved along with the file,
+            // unless the save made the old name again, which that save finds out.
+            if let Ok(version) = &result {
+                entry.base = *version;
+                entry.new_file = false;
+            }
+            if !matches!(entry.state, CopyState::Conflict { .. }) {
+                entry.state = CopyState::Unsent { why };
+            }
+        }
+        self.notify(t!(
+            "{new}: it moved while it was being saved; save it again or remote push, and check \
+             that {old} is not on the host",
+            new = new_rel.as_str(),
+            old = old_rel.as_str()
+        ));
     }
 
     fn fetch_done(&mut self, path: &Path, purpose: Purpose, result: FetchResult) {
@@ -1082,6 +1415,19 @@ fn finished_uploads(
         }
     });
     done
+}
+
+/// Removes the empty folders under `dir` and `dir` itself; a folder with anything in it stays.
+fn remove_empty_dirs(dir: &Path) {
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in read.flatten() {
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            remove_empty_dirs(&entry.path());
+        }
+    }
+    let _ = std::fs::remove_dir(dir);
 }
 
 /// Writes next to `path`, then renames into place, so a reader never sees half a file.
