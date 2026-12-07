@@ -124,11 +124,8 @@ const MAX_GLOB_PATHS: usize = 256;
 /// itself when it connects, so nothing but `Host` and `Include` is looked at. Patterns (`*`,
 /// `?`, `!`) name no single host and are left out, and `Match` names no alias at all.
 ///
-/// An `Include` inside a `Host` or `Match` block is followed like any other. `ssh` reads such a
-/// file only when the block applies, but a `Host` line in it starts a block of its own, so the
-/// aliases it names are real whatever the condition was. Listing them can only be wrong when
-/// the user's setup changed, and a suggestion that fails to connect says so, while hiding a
-/// host the user can reach would not.
+/// In a file included inside a `Host` block, `ssh` takes only the hosts that block applies to, so only
+/// those are listed. Whether a `Match` block applies is not known here: its hosts are listed.
 ///
 /// Anything that cannot be read (missing, a folder, a FIFO, too big, not UTF-8) is skipped.
 /// So is a path with a `%` token other than `%d` and `%%` (the others name the host or user,
@@ -140,7 +137,8 @@ fn collect_ssh_config_hosts(home: &Path, env: &dyn Fn(&str) -> Option<String>) -
         env,
         windows: cfg!(windows),
         hosts: Vec::new(),
-        seen: HashSet::new(),
+        reading: Vec::new(),
+        conditions: Vec::new(),
         files: 0,
     };
     let config = reader.ssh_dir.join("config");
@@ -156,8 +154,10 @@ struct ConfigReader<'a> {
     /// `\` separates path parts (else it escapes a glob character).
     windows: bool,
     hosts: Vec<String>,
-    /// Files read already. A file seen again adds no alias, and this ends include loops.
-    seen: HashSet<PathBuf>,
+    /// The files being read, each included by the one before: one of them again is a loop.
+    reading: Vec<PathBuf>,
+    /// The patterns of the `Host` blocks the file being read was included in.
+    conditions: Vec<Vec<String>>,
     files: usize,
 }
 
@@ -174,16 +174,20 @@ impl ConfigReader<'_> {
             return;
         }
         let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        if !self.seen.insert(key) {
+        if self.reading.contains(&key) {
             return;
         }
         self.files += 1;
         if let Ok(text) = std::fs::read_to_string(path) {
+            self.reading.push(key);
             self.read_text(&text, depth);
+            self.reading.pop();
         }
     }
 
     fn read_text(&mut self, text: &str, depth: usize) {
+        // The patterns of the `Host` block the line is in.
+        let mut block: Option<Vec<String>> = None;
         for line in text.lines() {
             let line = line.trim();
             if line.starts_with('#') {
@@ -196,20 +200,28 @@ impl ConfigReader<'_> {
             let keyword = &line[..at];
             let rest = line[at..].trim_start_matches(|c: char| c.is_whitespace() || c == '=');
             if keyword.eq_ignore_ascii_case("host") {
-                for alias in split_args(rest) {
-                    if alias.contains(['*', '?', '!']) || check_destination(&alias).is_err() {
+                let patterns = split_args(rest);
+                for alias in &patterns {
+                    if alias.contains(['*', '?', '!']) || check_destination(alias).is_err() {
                         continue;
                     }
-                    if !self.hosts.contains(&alias) {
-                        self.hosts.push(alias);
+                    let applies = self.conditions.iter().all(|c| block_applies(c, alias));
+                    if applies && !self.hosts.contains(alias) {
+                        self.hosts.push(alias.clone());
                     }
                 }
-            } else if keyword.eq_ignore_ascii_case("include") {
+                block = Some(patterns);
+            } else if keyword.eq_ignore_ascii_case("match") {
+                block = None;
+            } else if keyword.eq_ignore_ascii_case("include") && self.files < MAX_CONFIG_FILES {
+                let outside = self.conditions.len();
+                self.conditions.extend(block.clone());
                 for pattern in split_args(rest) {
                     for file in self.include_files(&pattern) {
                         self.read_file(&file, depth + 1);
                     }
                 }
+                self.conditions.truncate(outside);
             }
         }
     }
@@ -292,6 +304,33 @@ impl ConfigReader<'_> {
         out.push_str(rest);
         Some(out)
     }
+}
+
+/// Whether a `Host` line with `patterns` applies to `alias`: one matches, and none with `!` does.
+fn block_applies(patterns: &[String], alias: &str) -> bool {
+    let matches = |pattern: &str| name_match(pattern.as_bytes(), alias.as_bytes());
+    let refused = |p: &String| p.strip_prefix('!').is_some_and(matches);
+    !patterns.iter().any(refused) && patterns.iter().any(|p| !p.starts_with('!') && matches(p))
+}
+
+/// `ssh`'s own patterns for names: only `*` and `?` are special.
+fn name_match(pattern: &[u8], name: &[u8]) -> bool {
+    // Whether the pattern so far matches the first `n` bytes of the name.
+    let mut matched = vec![false; name.len() + 1];
+    matched[0] = true;
+    for &p in pattern {
+        if p == b'*' {
+            for n in 0..name.len() {
+                matched[n + 1] |= matched[n];
+            }
+        } else {
+            for n in (0..name.len()).rev() {
+                matched[n + 1] = matched[n] && (p == b'?' || p == name[n]);
+            }
+            matched[0] = false;
+        }
+    }
+    matched[name.len()]
 }
 
 /// `C:` at the start of a path.
@@ -556,7 +595,7 @@ HostName not-a-host
         home.write(
             ".ssh/config",
             &format!(
-                "Host first\nInclude rel\nInclude ~/tilde-file\nInclude {}\nHost last\n",
+                "Host first\nMatch all\nInclude rel\nInclude ~/tilde-file\nInclude {}\nHost last\n",
                 abs.display()
             ),
         );
@@ -608,7 +647,7 @@ HostName not-a-host
     fn include_follows_nested_files_relative_to_the_ssh_folder() {
         let home = Home::new();
         home.write(".ssh/config", "Include one\nHost end\n");
-        home.write(".ssh/one", "Host one\nInclude sub/two\n");
+        home.write(".ssh/one", "Host one\nMatch all\nInclude sub/two\n");
         home.write(".ssh/sub/two", "Include three\nHost two\n");
         home.write(".ssh/three", "Host three\n");
         // Not relative to the including file: `.ssh/sub/three` is never read.
@@ -619,9 +658,15 @@ HostName not-a-host
     #[test]
     fn include_loops_and_deep_nesting_end() {
         let home = Home::new();
-        home.write(".ssh/config", "Host top\nInclude config\nInclude a\n");
-        home.write(".ssh/a", "Host a\nInclude b\n");
-        home.write(".ssh/b", "Host b\nInclude a\nInclude ~/.ssh/config\n");
+        home.write(
+            ".ssh/config",
+            "Host top\nMatch all\nInclude config\nInclude a\n",
+        );
+        home.write(".ssh/a", "Host a\nMatch all\nInclude b\n");
+        home.write(
+            ".ssh/b",
+            "Host b\nMatch all\nInclude a\nInclude ~/.ssh/config\n",
+        );
         assert_eq!(home.hosts(), ["top", "a", "b"]);
 
         // A chain of 30 files: ssh stops at 16 levels, and so do we.
@@ -630,7 +675,7 @@ HostName not-a-host
         for i in 1..30 {
             home.write(
                 &format!(".ssh/n{i}"),
-                &format!("Host h{i}\nInclude n{}\n", i + 1),
+                &format!("Host h{i}\nMatch all\nInclude n{}\n", i + 1),
             );
         }
         let hosts = home.hosts();
@@ -649,7 +694,7 @@ HostName not-a-host
             "Include missing binary a-dir nope/*\nInclude *\nHost end\n",
         );
         // `*` matches `a-dir` (a folder) and `binary` (not UTF-8), both skipped, `config`
-        // itself (seen), and `zz`.
+        // itself (a loop), and `zz`.
         assert_eq!(home.hosts(), ["after", "end"]);
     }
 
@@ -692,24 +737,46 @@ HostName not-a-host
         home.write(".ssh/inc", "Host dev extra\n");
         home.write(
             ".ssh/config",
-            "Host dev\nInclude inc\nInclude inc\nHost extra late\n",
+            "Host dev\nMatch all\nInclude inc\nInclude inc\nHost extra late\n",
         );
         assert_eq!(home.hosts(), ["dev", "extra", "late"]);
     }
 
+    /// As `ssh -G` says for the same files.
     #[test]
-    fn an_include_inside_host_or_match_is_listed_too() {
+    fn a_file_included_in_a_host_block_gives_only_the_hosts_the_block_applies_to() {
         let home = Home::new();
-        home.write(".ssh/in-host", "Host from-host-block\n");
-        home.write(".ssh/in-match", "Host from-match-block\n    User x\n");
+        home.write(".ssh/inc", "Host bar work-a work-old\nInclude deeper\n");
+        home.write(".ssh/deeper", "Host work-a bar deep\n");
+        home.write(".ssh/in-match", "Host from-match\n");
         home.write(
             ".ssh/config",
-            "Host work\n    Include in-host\nMatch host *.corp\n    Include in-match\n",
+            "Host foo work-* !work-old\n    Include inc\nMatch host *.corp\n    Include in-match\n",
         );
-        assert_eq!(
-            home.hosts(),
-            ["work", "from-host-block", "from-match-block"]
+        assert_eq!(home.hosts(), ["foo", "work-a", "from-match"]);
+
+        // The same file again without a condition gives the rest.
+        home.write(
+            ".ssh/config",
+            "Host foo\nInclude inc\nHost *\nInclude inc\n",
         );
+        assert_eq!(home.hosts(), ["foo", "bar", "work-a", "work-old"]);
+    }
+
+    #[test]
+    fn names_match_with_stars_and_question_marks_only() {
+        for (pattern, name, want) in [
+            ("*", "a", true),
+            ("w*-?", "web-1", true),
+            ("w*-?", "web-12", false),
+            ("*a*b", "xayab", true),
+            ("[ab]", "a", false),
+            ("a", "ab", false),
+            ("", "a", false),
+        ] {
+            let matched = name_match(pattern.as_bytes(), name.as_bytes());
+            assert_eq!(matched, want, "{pattern} {name}");
+        }
     }
 
     #[test]
@@ -736,7 +803,8 @@ HostName not-a-host
             env: &|_| None,
             windows,
             hosts: Vec::new(),
-            seen: HashSet::new(),
+            reading: Vec::new(),
+            conditions: Vec::new(),
             files: 0,
         };
         // Nothing is on disk, so a path without wildcards comes back as built. Compared with

@@ -519,9 +519,7 @@ names and file names are never translated.
 Remote workspaces are being built (M7). You can connect to a host, browse a project on it, and
 edit and save its files, use a terminal on it that survives a lost connection, use git on it, run builds and tests on it, and let the agent work on it. Hosts are configured in
 `config.toml`; how to reach them (address, port, user, keys, jump hosts) stays in `~/.ssh/config`,
-which `ssh` reads itself. The host picker (`/remote open`) also offers the `Host` aliases of
-`~/.ssh/config` and of the files it names with `Include`, as a suggestion (patterns like `*` are left
-out; a path with a `%` token other than `%d`, or an unset `${VAR}`, is skipped):
+which `ssh` reads itself:
 
 ```toml
 [[remote.hosts]]
@@ -531,6 +529,10 @@ root = "/home/deb/project"   # absolute path on the host
 name = "Debian dev box"      # optional
 forwards = ["8080"]          # optional: ports forwarded while it is open
 ```
+
+The host picker also offers the `Host` names of `~/.ssh/config` and of the files it includes, without
+patterns like `*`. As for `ssh`, an `Include` below a `Host` line counts only for that line's hosts: put
+it at the top of the file.
 
 robotou runs the system `ssh`, and host key checking is never turned off. On the first connection to
 a host that is not in `known_hosts`, robotou shows its key's fingerprint; type `yes` to trust it, and
