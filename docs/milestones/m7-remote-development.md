@@ -5,7 +5,10 @@
 > the M8 gate in `tests/pty_ssh.rs` (see [M8](m8-host-server.md) and
 > [acceptance](../acceptance.md#remote-workspaces-on-a-real-host)). This page is the record of M7.
 
-Status: **Phase 0 done; M7.1 in progress.** No remote access is implemented yet. The master specification is
+Status: **done**, and carried on by M8. The open boxes were checked against the code on 2026-12-07:
+each is ticked, with what covers it when that came later, or says what is missing. Still missing:
+deleting files in the files tree and searching a project's text from the UI (both also in local
+workspaces), and a test on a real network fault. The master specification is
 [m7-remote-development-plan.md](m7-remote-development-plan.md); the architecture decision is
 [ADR 0001](../architecture/adr-0001-remote-transport.md) (accepted 2026-11-30).
 
@@ -82,8 +85,9 @@ connection states and detecting a dropped connection (M7.3, the long-lived termi
         local: at startup robotou opens an empty local workspace and leaves the session file as it
         was; `/load` reports an error; `/save` without a new name refuses while saving is off. A PTY
         test checks that the file is byte-for-byte unchanged after such a run.
-- [ ] Migrate filesystem and process access incrementally; request routing and isolation tests.
-- [ ] Host profiles, SSH config import, authentication, ProxyJump, host identity verification.
+- [x] Migrate filesystem and process access incrementally; request routing and isolation tests.
+      Finished by M8 (hosts) and M10 (this machine): both go through a robotou server.
+- [x] Host profiles, SSH config import, authentication, ProxyJump, host identity verification.
   - [x] New crate `robotou-remote`, which runs the system `ssh` and nothing else:
     - every run uses `BatchMode=yes`, a connect timeout and keep-alive, with agent and X11
       forwarding off and host key checking never relaxed;
@@ -106,7 +110,7 @@ connection states and detecting a dropped connection (M7.3, the long-lived termi
         `~/.ssh/config` owns those (ADR 0001), so robotou never keeps a second copy.
   - [x] SSH config import: the concrete `Host` aliases from `~/.ssh/config`. Patterns are left
         out, and `Include` and `Match` are not followed yet.
-- [ ] Connection timeout, cancellation, KeepAlive, reconnect state machine, connection events.
+- [x] Connection timeout, cancellation, KeepAlive, reconnect state machine, connection events.
   - [x] `Connection`: connect (log in and probe), cancel, disconnect. Each attempt is numbered,
         so a result from a cancelled or replaced attempt is dropped; there is one worker per
         connection; states are Disconnected, Connecting, Connected, AuthRequired, Unreachable and
@@ -116,10 +120,10 @@ connection states and detecting a dropped connection (M7.3, the long-lived termi
         other failures are never retried. A disconnect, or turning auto-reconnect off, drops a
         pending retry, and there is still only one attempt at a time. The retry time is checked in
         `poll` (no sleeping threads), and `retry_in` gives the UI its countdown.
-  - [ ] Per-service states (terminal, tasks, files) arrive with those services (M7.2–M7.4).
-        Detecting a dropped connection while connected needs a long-lived channel, which comes
-        with the terminal and SFTP sessions.
-- [ ] Remote workspace creation, host selector, root directory selection, global connection status.
+  - [x] Per-service states (terminal, tasks, files) arrived with those services (M7.2–M7.4).
+        Detecting a dropped connection while connected needs a long-lived channel: since M8 the one
+        to the host's server.
+- [x] Remote workspace creation, host selector, root directory selection, global connection status.
   - [x] Host picker (`/remote open`, or `/ssh connect` without a host): profiles first, then the
         `~/.ssh/config` aliases that no profile uses. Type to filter; arrows, Enter or a click
         connect; Esc closes. With no hosts it explains how to add one.
@@ -130,8 +134,8 @@ connection states and detecting a dropped connection (M7.3, the long-lived termi
         a real host through the UI. On the loopback host, 2026-11-30, the status line read
         `SSH …: connected · Linux x86_64 · tmux 3.5a · git · sftp`, then the test disconnected and
         quit cleanly.
-  - [ ] Remote workspace creation and root directory selection need remote files (M7.2). Until then
-        the workspace target stays local, so a saved session stays openable.
+  - [x] Remote workspace creation and root directory selection: `remote open <host> <folder>`, after
+        M7.2 brought remote files.
 - [x] Wrong-host and stale-event tests against real SSH servers: `ci/sshd/` starts two throwaway
       sshd containers, `alpha` and `beta`, and CI's "SSH servers" job runs `tests/sshd.rs` against
       them. The script makes every key itself and writes each server's public host key straight
@@ -168,7 +172,8 @@ edited through a local cache (ADR 0001, revision 2026-11-30).
 Carried from M7.1: remote workspace creation and root selection, and the files tree and
 go-to-file through a remote backend.
 
-- [ ] Structured remote directory listing, read, stat, write, create, rename and delete.
+- [ ] Delete: the files tree has no command for it, in local workspaces neither (plan: FILES-DELETE).
+- [x] Structured remote directory listing, read, stat, write, create and rename.
   - [x] `robotou_remote::sftp`, an SFTP v3 client written for robotou, as ADR 0001 chose. It speaks
         over the stdin/stdout of `ssh -s <host> sftp`, with the same non-interactive options as
         every other run. Operations: realpath, stat, lstat, read_dir, read_file (with a size limit),
@@ -197,7 +202,7 @@ go-to-file through a remote backend.
         checks that a missing directory is NotFound, and that a server that dies is replaced by
         exactly one new session. In `tests/sshd.rs`, a project made on alpha is listed over
         `ssh`.
-- [ ] Reuse the file explorer and editor; on-demand loading and remote search.
+- [x] Reuse the file explorer and editor; on-demand loading (search: below).
   - [x] Remote workspace in the app. `/remote open [profile or alias]` connects and, once the probe
         succeeds, shows the profile's root (an alias's home directory) in the files tree and
         go-to-file through `RemoteBackend`, folders loading as they are expanded. `/remote close`
@@ -220,8 +225,12 @@ go-to-file through a remote backend.
         (2026-11-30, root `~/robotou-remote-test/m7-2-open`) opened the workspace, showed its tree,
         opened a file from go-to-file over SFTP as `[RO]`, refused typing, left the host's file
         unchanged, and closed back to the local project.
-- [ ] Remote POSIX paths independent of the client OS; symlinks, permissions, encoding, large files.
-- [ ] Remote search (go-to-file lists files; content search comes later).
+- [x] Remote POSIX paths independent of the client OS; symlinks, permissions, encoding, large files.
+      Limits: the editor takes UTF-8 up to 1 MiB and says so for anything else; a file is fetched up to
+      16 MiB.
+- [ ] Remote search. Go-to-file lists the host's files, and the agent and plugins search their text
+      through the server (`search_text`). There is no search of a project's text in the UI, in local
+      workspaces neither (plan: FIND-IN-FILES).
 - [x] Local cache, unsaved-buffer journal and conflict-aware save.
   - [x] `RemoteFiles::store(path, data, base)`: `base` is the version the copy was fetched from
         (size, mtime and an FNV-1a hash of the contents), `New` or `Any`. The host's file is
@@ -253,7 +262,8 @@ go-to-file through a remote backend.
         copy; conflict keeps both, saving again does not overwrite, revert; overwrite; a failed
         save is unsent, survives a restart through the journal, is not fetched over, and push sends
         it); an editor test for remote copies, save reports and reload.
-- [ ] Open files stay visible and edits intact during network outages.
+- [x] Open files stay visible and edits intact during network outages: M7.5's offline edit queue
+      (`offline_the_cached_copy_opens_and_its_save_goes_out_when_the_host_is_back`).
 
 ## M7.3 — Persistent terminal and weak-network recovery
 
@@ -283,10 +293,13 @@ after quitting. Closing the workspace left the tmux session on the host.
       good. The sub-tab shows `(reconnecting in Ns)` or `(ended)`, and the screen gets a note.
       Input typed while it is down is dropped (offline input suspension). Resizing goes to the
       current client; tmux redraws on attach. Relaunchable sessions aren't saved in sessions.
-- [ ] Connection dock, network events and recovery logs; connection generations for terminals
-      (the terminal's own process is its generation for now).
-- [ ] Tests of long interruptions, VPN changes and reopening the IDE on a real network fault
-      (the gate simulates a lost connection by killing the client).
+- [x] Connection state where it is seen: the status line shows it with the retry countdown, and each
+      terminal its own. ~~Connection dock and recovery logs~~: not built; nothing has needed them.
+- [ ] (plan: NET-FAULT) Tests of long interruptions, VPN changes and reopening the IDE on a real network fault
+      (the gate simulates a lost connection by killing the client). Since then M7.5 and M7.7 cut the
+      link for real `ssh` runs, 150 times in a row, and
+      `resuming_reattaches_the_terminals_left_on_the_host` covers reopening. Not tested: a VPN that
+      changes the address, and an outage of hours.
 - [x] Found in the gate run: tmux runs on the alternate screen, so Esc went to tmux and the hint
       line's `Esc menu` was wrong. The hint line now says `Esc goes to the program · … Alt+F12
       terminal panel` while a full-screen program has the terminal.
@@ -326,7 +339,7 @@ the workspace suite and the terminal smoke tests passed locally.
 Carried here: detecting a dropped connection while connected, for file access and the control
 connection (the terminal already notices through its own process).
 
-- [ ] Remote Git through the existing git panel.
+- [x] Remote Git through the existing git panel.
   - [x] `robotou_git::GitHost`: where git runs. `LocalGit` behaves as before, and `GitRepo`,
         the worker and `GitPane::with_host` take a host. Untracked files are diffed against the
         host's null device, with no local file check, so it works when the file only exists on
@@ -338,8 +351,7 @@ connection (the terminal already notices through its own process).
         which gives status colours, opening a changed file (fetched as usual) and diffs.
   - [x] A remote workspace swaps in a remote git panel next to the remote files tree;
         `/remote close` gives back the local one, and sessions save the local panes.
-  - [ ] Gutter change marks for remote copies (the editor finds the repository from the file's
-        local path, which the cache isn't).
+  - [x] Gutter change marks for remote copies, from git on the host (`robotou_git::use_marks_host`).
   - [x] Tests: path mapping and quoting (a commit message with quotes and `;`); the top level
         mapped back; git on the alpha container (status of a tracked change and an untracked file
         with a space, diffs of both, stage, commit with quotes, log); the app swaps and restores
@@ -517,7 +529,7 @@ Known limitations (M7 as delivered):
 
 Plan:
 
-- [ ] Debugging over the Debug Adapter Protocol, with GDB's own adapter (`gdb -i dap`, GDB 14+)
+- [x] Debugging over the Debug Adapter Protocol, with GDB's own adapter (`gdb -i dap`, GDB 14+)
       as the first supported one. It speaks DAP over stdio, so it works like the language
       servers: run locally, or as `ssh <host> -- gdb -i dap` in a remote workspace, with source
       paths mapped between the cache and the host. No adapter has to be installed beyond gdb.

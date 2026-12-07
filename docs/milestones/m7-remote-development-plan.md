@@ -2,7 +2,7 @@
 
 - **Repository:** https://github.com/12Tall/robotou
 - **Proposed milestone:** M7 — Remote Development
-- **Status:** Proposed / not implemented
+- **Status:** Implemented. This is the specification as it was proposed, and its boxes are not kept up to date; what was built is in [m7-remote-development.md](m7-remote-development.md), then [M8](m8-host-server.md).
 - **Target stack:** Existing Rust/Ratatui architecture, OpenSSH, SFTP, tmux
 - **Primary reference:** [VS Code Remote SSH](https://code.visualstudio.com/docs/remote/ssh)
 - **Strategy:** Lightweight first; optional native remote server later.
