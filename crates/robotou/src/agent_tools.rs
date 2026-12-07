@@ -13,7 +13,6 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::time::Duration;
 
-use ignore::WalkBuilder;
 use robotou_agent::diff;
 use robotou_agent::tools::truncate_result;
 use robotou_agent::tools::{DEFAULT_COMMAND_TIMEOUT_SECS, MAX_COMMAND_TIMEOUT_SECS};
@@ -22,6 +21,7 @@ use robotou_core::workspace_fs::RelPath;
 use robotou_core::{Ctx, Diagnostic, PageLoad, PaneEvent, PaneId, PaneKind, Severity, SplitDir};
 use serde_json::Value;
 
+use crate::agent_remote::CommandPlace;
 use crate::app::{App, DockKind, Focus};
 
 /// Lines `read_file` returns in one call.
@@ -32,6 +32,8 @@ pub const LIST_ENTRIES: usize = 500;
 pub const SEARCH_DEFAULT: usize = 100;
 /// The most matches `search_text` returns.
 pub const SEARCH_MAX: usize = 1000;
+/// The largest file the agent reads.
+const READ_BYTES: u64 = 64 * 1024 * 1024;
 /// Lines of command output the agent gets.
 pub const OUTPUT_LINES: usize = 300;
 /// The answer of a `read_page` call: ok, the text, and the page when it was fetched.
@@ -125,35 +127,11 @@ pub fn number_lines(
     Ok(out.trim_end_matches('\n').to_string())
 }
 
-/// The entries of a directory: sub-directories end with `/`, sorted, respecting `.gitignore`.
-pub fn list_dir(dir: &Path) -> Result<String, String> {
-    if !dir.is_dir() {
-        return Err(format!("{} is not a directory", dir.display()));
-    }
-    let walk = WalkBuilder::new(dir)
-        .max_depth(Some(1))
-        .require_git(false)
-        .hidden(false)
-        .filter_entry(|e| e.file_name() != ".git")
-        .build();
-    let mut entries = Vec::new();
-    for entry in walk.flatten() {
-        if entry.depth() == 0 {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if entry.file_type().is_some_and(|t| t.is_dir()) {
-            entries.push(format!("{name}/"));
-        } else {
-            entries.push(name);
-        }
-    }
-    Ok(format_entries(entries))
-}
-
 /// A directory listing for the agent: names sorted (directories end in `/`), cut at
 /// [`LIST_ENTRIES`].
-pub fn format_entries(mut entries: Vec<String>) -> String {
+pub fn format_entries(entries: impl IntoIterator<Item = (String, bool)>) -> String {
+    let shown = |(name, is_dir)| if is_dir { format!("{name}/") } else { name };
+    let mut entries: Vec<String> = entries.into_iter().map(shown).collect();
     entries.sort();
     if entries.is_empty() {
         return "(empty directory)".to_string();
@@ -341,11 +319,25 @@ impl App {
         let answer = match name.as_str() {
             "read_file" => self.read_file_tool(&root, &input),
             "list_dir" => {
-                let path = str_arg(&input, "path").unwrap_or(".");
-                resolve(&root, path, false)
-                    .and_then(|dir| list_dir(&dir))
-                    .map(|text| (true, text))
-                    .unwrap_or_else(|e| (false, e))
+                let path = str_arg(&input, "path").unwrap_or(".").to_string();
+                match self.local_folder(&root, &path) {
+                    Ok((place, dir)) => {
+                        self.spawn_job(chat_id, call_id, move || {
+                            let list = |c: &robotou_server::Client| {
+                                c.fs_list(&place.root, dir.as_str(), false)
+                            };
+                            match place.link.with(list) {
+                                Ok(entries) => {
+                                    let entries = entries.into_iter().map(|e| (e.name, e.is_dir));
+                                    (true, format_entries(entries))
+                                }
+                                Err(e) => (false, format!("cannot list {path}: {e}")),
+                            }
+                        });
+                        return;
+                    }
+                    Err(e) => (false, e),
+                }
             }
             "get_diagnostics" => match input.get("path").and_then(Value::as_str) {
                 Some(path) => match resolve(&root, path, false) {
@@ -392,22 +384,12 @@ impl App {
                     .and_then(Value::as_u64)
                     .map_or(SEARCH_DEFAULT, |n| (n as usize).clamp(1, SEARCH_MAX));
                 let dir = str_arg(&input, "path").unwrap_or(".").to_string();
-                match resolve(&root, &dir, false) {
-                    Ok(dir) => {
-                        let Some(place) = self.command_place() else {
-                            let why = self.no_server().to_string();
-                            return self.answer_agent(chat_id, call_id, false, why);
-                        };
+                match self.local_folder(&root, &dir) {
+                    Ok((place, dir)) => {
                         self.spawn_job(chat_id, call_id, move || {
-                            // `resolve` gives the path where links lead.
-                            let real = fs::canonicalize(&root).unwrap_or(root);
-                            let found = RelPath::from_local(&real, &dir)
-                                .map_err(std::io::Error::other)
-                                .and_then(|dir| {
-                                    place.link.with(|c| {
-                                        c.fs_search(&place.root, dir.as_str(), &pattern, max)
-                                    })
-                                });
+                            let found = place
+                                .link
+                                .with(|c| c.fs_search(&place.root, dir.as_str(), &pattern, max));
                             match found {
                                 Ok(text) => (true, text),
                                 Err(e) => (false, e.to_string()),
@@ -574,6 +556,16 @@ impl App {
         });
     }
 
+    /// The folder `path` of a local workspace as its server is asked for it.
+    fn local_folder(&self, root: &Path, path: &str) -> Result<(CommandPlace, RelPath), String> {
+        let dir = resolve(root, path, false)?;
+        // `resolve` gives the path where links lead.
+        let real = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let dir = RelPath::from_local(&real, &dir).map_err(|e| e.to_string())?;
+        let place = self.command_place().ok_or_else(|| self.no_server())?;
+        Ok((place, dir))
+    }
+
     /// `read_file`: the open buffer when the file is open, else the disk.
     pub(crate) fn read_file_tool(&self, root: &Path, input: &Value) -> (bool, String) {
         let path = match str_arg(input, "path") {
@@ -584,9 +576,9 @@ impl App {
             Ok(file) => file,
             Err(e) => return (false, e),
         };
-        let text = match self.current_text(&file) {
-            Some(text) => text,
-            None => return (false, format!("cannot read {path}: no such file")),
+        let text = match self.read_current(&file) {
+            Ok(text) => text,
+            Err(why) => return (false, format!("cannot read {path}: {why}")),
         };
         let start = input
             .get("start_line")
@@ -608,10 +600,23 @@ impl App {
 
     /// The text of a file as the editor has it (unsaved text included), else as the disk has it.
     pub(crate) fn current_text(&self, file: &Path) -> Option<String> {
-        self.panes
-            .values()
-            .find_map(|pane| pane.open_file_text(file))
-            .or_else(|| fs::read_to_string(file).ok())
+        self.read_current(file).ok()
+    }
+
+    /// [`App::current_text`], or why there is none.
+    fn read_current(&self, file: &Path) -> Result<String, String> {
+        use robotou_editor::buffer::{read_text, OpenError};
+        let open = self.panes.values().find_map(|p| p.open_file_text(file));
+        if let Some(text) = open {
+            return Ok(text);
+        }
+        read_text(file, READ_BYTES).map_err(|e| match e {
+            OpenError::TooLarge => "larger than 64 MB".to_string(),
+            OpenError::Io(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                "no such file".to_string()
+            }
+            e => e.to_string(),
+        })
     }
 
     /// `open_in_editor`: shows the file at the line, and gives focus back to the agent.
@@ -665,7 +670,7 @@ impl App {
         let old = self.current_text(&file).unwrap_or_default();
         let changed = diff::changed_lines(&old, content);
         if let Some(parent) = file.parent() {
-            if let Err(e) = fs::create_dir_all(parent) {
+            if let Err(e) = robotou_editor::buffer::make_folders(parent) {
                 return (false, format!("cannot create {}: {e}", parent.display()));
             }
         }
@@ -692,8 +697,9 @@ impl App {
             Ok(file) => file,
             Err(e) => return (false, e),
         };
-        let Some(old) = self.current_text(&file) else {
-            return (false, format!("cannot read {path}: no such file"));
+        let old = match self.read_current(&file) {
+            Ok(old) => old,
+            Err(why) => return (false, format!("cannot read {path}: {why}")),
         };
         let count = old.matches(old_text).count();
         if count != 1 {
@@ -1004,23 +1010,6 @@ mod tests {
         assert!(shown.contains("2000│ l2000"));
         assert!(shown.ends_with("… 500 more lines: call read_file again with start_line 2001"));
         assert_eq!(number_lines("", None, None).unwrap(), "(empty file)");
-    }
-
-    #[test]
-    fn directories_list_dirs_with_a_slash_and_respect_gitignore() {
-        let root = dir("list");
-        fs::create_dir_all(root.join("src")).unwrap();
-        fs::write(root.join("a.txt"), "x").unwrap();
-        fs::write(root.join("secret.log"), "x").unwrap();
-        fs::write(root.join(".gitignore"), "*.log\n").unwrap();
-        let text = list_dir(&root).unwrap();
-        assert!(text.contains("src/"), "{text}");
-        assert!(text.contains("a.txt"));
-        assert!(
-            !text.contains("secret.log"),
-            "ignored entries are not listed: {text}"
-        );
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

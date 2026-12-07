@@ -458,6 +458,8 @@ fn a_file_is_opened_and_saved_through_the_server() {
     let refused = through.write(&file, WriteBase::Version(version), text.clone());
     assert!(refused.unwrap().is_err());
     assert_eq!(through.read(&file, 10).unwrap(), b"theirs");
+    through.make_folders(&dir.join("a/b/c")).unwrap();
+    assert!(dir.join("a/b/c").is_dir());
     let missing = through.read(&dir.join("missing"), 10).unwrap_err();
     assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
     let large = through.read(&file, 3).unwrap_err();

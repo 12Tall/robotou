@@ -143,6 +143,9 @@ pub trait TextFiles: Send + Sync {
         base: WriteBase,
         data: Vec<u8>,
     ) -> io::Result<Result<FileVersion, String>>;
+
+    /// Makes the folder `path` and those above it that are not there.
+    fn make_folders(&self, path: &Path) -> io::Result<()>;
 }
 
 /// [`TextFiles`] read and written by this process with the code the server uses, for tests.
@@ -166,6 +169,25 @@ impl TextFiles for Direct {
             Err(NotWritten::Conflict(why)) => Ok(Err(why)),
             Err(NotWritten::Failed(e)) => Err(e),
         }
+    }
+
+    fn make_folders(&self, path: &Path) -> io::Result<()> {
+        make_folders(path, &|path| mkdir(&path.to_string_lossy()))
+    }
+}
+
+/// Makes the folder `path` with `mkdir`, after those above it that are not there.
+pub fn make_folders(path: &Path, mkdir: &dyn Fn(&Path) -> io::Result<()>) -> io::Result<()> {
+    let made = match (mkdir(path), path.parent()) {
+        (Err(e), Some(parent)) if e.kind() == io::ErrorKind::NotFound => {
+            make_folders(parent, mkdir)?;
+            mkdir(path)
+        }
+        (made, _) => made,
+    };
+    match made {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        other => other,
     }
 }
 
@@ -568,6 +590,17 @@ mod tests {
         upload.write(b"half").unwrap();
         drop(upload);
         assert!(!file.exists());
+    }
+
+    #[test]
+    fn folders_are_made_with_those_above_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let deep = dir.path().join("a/b/c");
+        Direct.make_folders(&deep).unwrap();
+        assert!(deep.is_dir());
+        Direct.make_folders(&deep).unwrap();
+        fs::write(dir.path().join("file"), "").unwrap();
+        assert!(Direct.make_folders(&dir.path().join("file/b")).is_err());
     }
 
     #[test]

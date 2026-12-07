@@ -879,3 +879,47 @@ fn a_local_search_goes_through_the_server() {
         assert!(results[0].1.contains("src/main.rs:"), "{results:?}");
     }
 }
+
+/// The agent lists a folder through the robotou server, writes a file into folders that are not
+/// there yet, and is told why a file cannot be read.
+#[test]
+fn local_files_are_listed_written_and_read_by_the_agent() {
+    let fixture = Fixture::new();
+    let root = fixture.root();
+    std::fs::create_dir_all(root.join("docs/more")).unwrap();
+    std::fs::write(root.join("docs/a.txt"), "x").unwrap();
+    std::fs::write(root.join("docs/secret.log"), "x").unwrap();
+    std::fs::write(root.join("docs/blob"), [0xff, 0xfe]).unwrap();
+    std::fs::write(root.join(".gitignore"), "*.log\n").unwrap();
+    let fake = Fake::new();
+    fake.push(tool_reply(vec![
+        ("t1", "list_dir", json!({"path": "docs"})),
+        ("t2", "list_dir", json!({"path": "docs/a.txt"})),
+        ("t3", "read_file", json!({"path": "docs/none"})),
+        ("t4", "read_file", json!({"path": "docs/blob"})),
+    ]));
+    fake.push(Reply::text(&["ok"]));
+    let mut app = App::new_with_agent(&root, &fake);
+    app.ws.active_tab_mut().docks.agent = true;
+    app.focus = Focus::Dock(DockKind::Agent);
+    let (_run, link) = crate::agent_remote::server_for_tests();
+    app.local_link = Some(link);
+    type_text(&mut app, "look");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    wait_idle(&mut app);
+    let results = format!("{:?}", result_text(&fake, 1));
+    for expected in [
+        r"a.txt\nblob\nmore/",
+        "cannot list docs/a.txt: ",
+        "cannot read docs/none: no such file",
+        "cannot read docs/blob: not UTF-8 text",
+    ] {
+        assert!(results.contains(expected), "{expected}: {results}");
+    }
+    assert!(!results.contains("secret.log"), "{results}");
+    let input = json!({"path": "new/deep/b.txt", "content": "hello\n"});
+    let written = app.write_tool(&root, &input);
+    assert!(written.0, "{written:?}");
+    let on_disk = std::fs::read_to_string(root.join("new/deep/b.txt"));
+    assert_eq!(on_disk.unwrap(), "hello\n");
+}

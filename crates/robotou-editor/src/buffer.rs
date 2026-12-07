@@ -46,6 +46,20 @@ fn files() -> Arc<dyn TextFiles> {
     set.clone().unwrap_or_else(|| Arc::new(Direct))
 }
 
+/// Makes the folder `path` and those above it that are not there.
+pub fn make_folders(path: &Path) -> io::Result<()> {
+    files().make_folders(path)
+}
+
+/// The text of the file `path`, as it is on disk; `TooLarge` past `limit` bytes.
+pub fn read_text(path: &Path, limit: u64) -> Result<String, OpenError> {
+    let data = files().read(path, limit).map_err(|e| match e.kind() {
+        io::ErrorKind::FileTooLarge => OpenError::TooLarge,
+        _ => OpenError::Io(e),
+    })?;
+    String::from_utf8(data).map_err(|_| OpenError::NotUtf8)
+}
+
 /// The version of a file with the contents `data`. Without a time: what counts for a save is
 /// whether the text is still the same.
 fn version_of(data: &[u8]) -> FileVersion {
@@ -58,14 +72,8 @@ fn version_of(data: &[u8]) -> FileVersion {
 
 /// The text of the file `path`, and its version.
 pub(crate) fn read_file(path: &Path) -> Result<(String, FileVersion), OpenError> {
-    let data = files()
-        .read(path, MAX_FILE_BYTES)
-        .map_err(|e| match e.kind() {
-            io::ErrorKind::FileTooLarge => OpenError::TooLarge,
-            _ => OpenError::Io(e),
-        })?;
-    let version = version_of(&data);
-    let text = String::from_utf8(data).map_err(|_| OpenError::NotUtf8)?;
+    let text = read_text(path, MAX_FILE_BYTES)?;
+    let version = version_of(text.as_bytes());
     Ok((text, version))
 }
 
@@ -106,7 +114,7 @@ pub enum OpenError {
 
 impl OpenError {
     /// Whether the robotou server could not be asked, which says nothing about the file.
-    pub(crate) fn no_server(&self) -> bool {
+    pub fn no_server(&self) -> bool {
         use io::ErrorKind::{ConnectionAborted, NotConnected, TimedOut};
         matches!(self, OpenError::Io(e)
             if matches!(e.kind(), ConnectionAborted | NotConnected | TimedOut))

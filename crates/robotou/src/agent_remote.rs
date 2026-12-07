@@ -384,17 +384,8 @@ impl App {
         let files = ws.files();
         self.spawn_job(chat_id, call_id, move || match files.list_dir(&rel) {
             Ok(entries) => {
-                let names = entries
-                    .into_iter()
-                    .map(|e| {
-                        if e.is_dir {
-                            format!("{}/", e.name)
-                        } else {
-                            e.name
-                        }
-                    })
-                    .collect();
-                (true, format_entries(names))
+                let entries = entries.into_iter().map(|e| (e.name, e.is_dir));
+                (true, format_entries(entries))
             }
             Err(e) => (false, format!("cannot list {path}: {e}")),
         });

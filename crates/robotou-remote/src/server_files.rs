@@ -233,6 +233,15 @@ impl TextFiles for HereFiles {
         let path = full_path(path)?;
         self.run(move |c| c.fs_write_in_place(&path, base, &data))
     }
+
+    fn make_folders(&self, path: &Path) -> io::Result<()> {
+        let path = full_path(path)?;
+        self.run(move |c| {
+            robotou_server::files::make_folders(Path::new(&path), &|path| {
+                c.fs_mkdir(&path.to_string_lossy())
+            })
+        })
+    }
 }
 
 /// The files of one root folder on a host, through its server.
