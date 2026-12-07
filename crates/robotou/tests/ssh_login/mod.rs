@@ -39,6 +39,7 @@ impl Login {
 
     /// As [`Login::new`], with the connection the app makes: `ssh` probes the host and connects to
     /// its server.
+    #[cfg(unix)]
     fn linked(config: &Path, host: &str) -> Login {
         let mut login = Login::new(config, host);
         login.conn = Connection::new(host, Arc::new(login.ssh.clone())).with_ssh(login.ssh.clone());
