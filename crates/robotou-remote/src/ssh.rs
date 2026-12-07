@@ -1,18 +1,22 @@
 //! Running commands on a host with the system `ssh`.
 //!
-//! Every run is non-interactive (`BatchMode=yes`): a host key that is unknown or changed, or a
-//! login that needs a password, fails with a clear [`SshError`] instead of a prompt. Host key
-//! checking is never relaxed. Agent and X11 forwarding are turned off.
+//! Every run is non-interactive: a host key that is unknown or changed, or a login that needs
+//! something robotou does not have, fails with a clear [`SshError`] instead of a prompt
+//! (`BatchMode=yes`, or with [`SshOptions::askpass`] a helper that answers password questions
+//! only). Host key checking is never relaxed. Agent and X11 forwarding are turned off.
 
 use std::io::{self, Read};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use robotou_core::t;
 use thiserror::Error;
+
+use crate::askpass::{Askpass, Ticket};
 
 /// Connection settings passed to `ssh` on every run.
 #[derive(Debug, Clone)]
@@ -27,6 +31,8 @@ pub struct SshOptions {
     pub keepalive_count: u32,
     /// An SSH config file to use instead of `~/.ssh/config` (`ssh -F`); tests use their own.
     pub config_file: Option<PathBuf>,
+    /// Passwords for hosts that do not take a key; without it they are refused.
+    pub askpass: Option<Arc<Askpass>>,
 }
 
 impl Default for SshOptions {
@@ -37,6 +43,7 @@ impl Default for SshOptions {
             keepalive_interval: Duration::from_secs(15),
             keepalive_count: 3,
             config_file: None,
+            askpass: None,
         }
     }
 }
@@ -103,6 +110,9 @@ pub trait Transport: Send + Sync {
     ) -> Result<RunOutput, SshError>;
 }
 
+/// No questions at all: how `ssh` runs unless it can ask robotou for passwords.
+const BATCH: &str = "BatchMode=yes";
+
 /// The system OpenSSH client.
 #[derive(Debug, Clone, Default)]
 pub struct OpenSsh {
@@ -139,9 +149,38 @@ impl OpenSsh {
     /// The `ssh` command that starts the SFTP subsystem on `destination`, for [`crate::Sftp::spawn`].
     pub fn sftp_command(&self, destination: &str) -> Result<Command, SshError> {
         check_destination(destination)?;
+        Ok(self.command(destination, self.sftp_args(destination)).0)
+    }
+
+    /// The `ssh` command with `args` (from [`OpenSsh::args`] and the like), which may ask for the
+    /// passwords of `destination`; tell [`OpenSsh::done`] how it went.
+    pub(crate) fn command(
+        &self,
+        destination: &str,
+        mut args: Vec<String>,
+    ) -> (Command, Option<Ticket>) {
         let mut command = Command::new(&self.options.program);
-        command.args(self.sftp_args(destination));
-        Ok(command)
+        let ticket = self
+            .options
+            .askpass
+            .as_ref()
+            .and_then(|askpass| askpass.admit(destination, &mut command));
+        if ticket.is_some() {
+            if let Some(batch) = args.iter_mut().find(|arg| *arg == BATCH) {
+                *batch = "BatchMode=no".into();
+            }
+            // A wrong password is not sent again.
+            command.args(["-o", "NumberOfPasswordPrompts=1"]);
+        }
+        command.args(args);
+        (command, ticket)
+    }
+
+    /// A run of [`OpenSsh::command`] is over; with `refused`, because the login was.
+    pub(crate) fn done(&self, ticket: Option<Ticket>, refused: bool) {
+        if let (Some(askpass), Some(ticket)) = (&self.options.askpass, ticket) {
+            askpass.done(ticket, refused);
+        }
     }
 
     /// Options every run shares: non-interactive login, timeouts and keep-alive, no
@@ -155,7 +194,7 @@ impl OpenSsh {
         }
         args.extend([
             "-o".into(),
-            "BatchMode=yes".into(),
+            BATCH.into(),
             "-o".into(),
             format!("ConnectTimeout={}", o.connect_timeout.as_secs().max(1)),
             "-o".into(),
@@ -198,8 +237,9 @@ impl Transport for OpenSsh {
         cancel: &AtomicBool,
     ) -> Result<RunOutput, SshError> {
         check_destination(destination)?;
-        let mut child = Command::new(&self.options.program)
-            .args(self.args(destination, remote_command))
+        let (mut command, ticket) =
+            self.command(destination, self.args(destination, remote_command));
+        let mut child = command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -217,8 +257,11 @@ impl Transport for OpenSsh {
         let stderr = String::from_utf8_lossy(&stderr.join().unwrap_or_default()).into_owned();
         // 255 is ssh's own failure code: the connection or login failed.
         if status == Some(255) {
-            return Err(classify(&stderr));
+            let err = classify(&stderr);
+            self.done(ticket, matches!(err, SshError::AuthRequired(_)));
+            return Err(err);
         }
+        self.done(ticket, false);
         Ok(RunOutput {
             status,
             stdout,

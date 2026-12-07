@@ -12,6 +12,7 @@
 #   alpha-claiming-beta    alpha's address, but expecting beta's key: a wrong host
 #   alpha-unknown          alpha, with no key on record
 #   alpha-wrong-user       alpha, as a user that does not exist
+#   alpha-password         alpha, as a user who takes no key, only the password in DIR/password
 #   closed-port            a port where nothing listens
 set -eu
 dir=$(cd "$1" && pwd)
@@ -20,8 +21,10 @@ chmod 700 "$dir"
 
 ssh-keygen -q -t ed25519 -N '' -C robotou-test-client -f "$dir/client"
 : > "$dir/known_hosts"
+od -An -N16 -tx1 /dev/urandom | tr -d ' \n' > "$dir/password"
 for host in alpha beta; do
   mkdir -p "$dir/$host"
+  cp "$dir/password" "$dir/$host/password"
   ssh-keygen -q -t ed25519 -N '' -C "robotou-test-$host" -f "$dir/$host/host_ed25519"
   cp "$dir/client.pub" "$dir/$host/authorized_keys"
   echo "robotou-$host $(cut -d' ' -f1,2 "$dir/$host/host_ed25519.pub")" >> "$dir/known_hosts"
@@ -52,6 +55,10 @@ Host alpha-wrong-user
   Port 2201
   HostKeyAlias robotou-alpha
   User robotou-no-such-user
+Host alpha-password
+  Port 2201
+  HostKeyAlias robotou-alpha
+  User robotou-pw
 Host closed-port
   Port 2209
   HostKeyAlias robotou-closed

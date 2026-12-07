@@ -466,6 +466,13 @@ impl App {
                     self.pick_host(&host, open_workspace);
                 }
             }
+            Mode::Password(state) => {
+                if contains(area, ev.column, ev.row) {
+                    self.mode = Mode::Password(state);
+                } else {
+                    self.cancel_password();
+                }
+            }
             _ => {}
         }
     }

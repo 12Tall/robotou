@@ -3086,6 +3086,7 @@ name = "robotou-remote"
 version = "0.1.0"
 dependencies = [
  "directories",
+ "getrandom 0.2.17",
  "robotou-core",
  "robotou-git",
  "robotou-lsp",
@@ -3096,6 +3097,7 @@ dependencies = [
  "thiserror 2.0.21",
  "toml",
  "url",
+ "zeroize",
 ]
 
 [[package]]

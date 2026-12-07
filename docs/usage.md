@@ -518,8 +518,11 @@ name = "Debian dev box"      # optional
 forwards = ["8080"]          # optional: ports forwarded while it is open
 ```
 
-robotou runs the system `ssh` non-interactively: the host must already be in `known_hosts` and
-accept key or agent login without a prompt. Host key checking is never turned off.
+robotou runs the system `ssh`: the host must already be in `known_hosts`, and host key checking is
+never turned off. Keys and the agent are tried first. When the host does not take them but takes a
+password, robotou asks for it and connects again; a wrong one is asked for again, not resent. The
+password is kept in memory only, for reconnecting, until `ssh disconnect` or quitting. This needs
+OpenSSH 8.4 or newer here. A key's passphrase (use `ssh-add`) and one-time codes are not asked for.
 
 | Action | Command |
 | --- | --- |
@@ -539,7 +542,7 @@ accept key or agent login without a prompt. Host key checking is never turned of
 | Stop forwarding / list forwards | `remote unforward <port>` / `remote forwards` |
 | Connect only (pick a host) | `ssh connect` |
 | Connect to a host directly | `ssh connect <alias or user@host>` |
-| Disconnect | `ssh disconnect` |
+| Disconnect, and forget the host's password | `ssh disconnect` |
 | Show the connection | `ssh status` |
 
 While connected, the status line shows the host and what it has, e.g.
@@ -550,7 +553,7 @@ asks whether to put it there, and opens the folder after; or type `remote server
 command line (Alt+A), twice to confirm. An unreachable host, or one whose
 connection is lost, is tried again by itself up to 3 times with a countdown (1 s, 2 s, 4 s); then
 it gives up, says so, and `ssh connect <host>` tries again. An unknown or changed host key, or a login that
-needs a password, shows `action needed` and is never retried.
+is refused, shows `action needed` and is never retried by itself.
 
 In a remote workspace the files tree and the palette list the project on the host, with the same
 rules as locally (`.gitignore` applies, `.git` is hidden), loading folders as you expand them.

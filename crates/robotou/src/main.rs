@@ -29,6 +29,7 @@ mod remote_dirs;
 mod remote_files;
 mod remote_server;
 mod run;
+mod ssh_password;
 mod statusbar;
 mod term_sessions;
 mod term_setup;
@@ -149,6 +150,10 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String>
 }
 
 fn main() -> Result<()> {
+    // Started by `ssh` to ask for a host's password (see `robotou_remote::askpass`).
+    if let Some(code) = robotou_remote::askpass::help() {
+        std::process::exit(code);
+    }
     // Messages of the command line are in robotou's language too.
     persist::set_language(&persist::user_config_text());
     // `robotou server …`: the server that keeps terminals running (see `robotou_server`).

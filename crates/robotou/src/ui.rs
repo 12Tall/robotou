@@ -127,6 +127,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         Mode::HostPicker(state) => render_host_picker(frame, area, state),
         Mode::Ports(state) => render_ports(frame, area, app, state),
         Mode::Workspaces(state) => render_workspace_picker(frame, area, state),
+        Mode::Password(state) => render_password(frame, area, state),
         _ => {}
     }
     crate::tooltip::render(frame, area, app);
@@ -520,6 +521,19 @@ fn render_host_picker(frame: &mut Frame, screen: Rect, state: &HostPickerState) 
         &state.query,
         &rows,
         state.selected,
+    );
+}
+
+fn render_password(frame: &mut Frame, screen: Rect, state: &crate::ssh_password::PasswordState) {
+    let rows = state.rows();
+    // No row is chosen: they only say what is asked.
+    render_popup(
+        frame,
+        screen,
+        " SSH password ",
+        &state.shown(),
+        &rows,
+        rows.len(),
     );
 }
 
