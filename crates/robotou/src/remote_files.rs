@@ -262,12 +262,14 @@ impl Copies {
         self.again.insert(path.to_path_buf());
     }
 
-    /// Whether a file at or under `path` is being fetched or saved.
+    /// Whether a file at or under `path` is being fetched or saved, also from where it was before it
+    /// moved.
     fn in_flight_under(&self, path: &Path) -> bool {
         let under = |key: &PathBuf| key.starts_with(path);
         self.fetching.keys().any(under)
             || self.uploading.keys().any(under)
             || self.agent_waits.keys().any(under)
+            || self.left_behind.values().any(under)
     }
 
     /// The workspace path `from` (a file or a folder) moved to `to` on the host: its copies move
@@ -328,6 +330,10 @@ impl Copies {
             self.entries.remove(key);
             return Ok(());
         }
+        if self.databases.contains(new) {
+            // Left here by an earlier move and maybe still open: what is written to it would be lost.
+            return Err(t!("the database is in use in the SQL tab"));
+        }
         // An empty folder left by an earlier move is not in the way.
         let _ = std::fs::remove_dir(new);
         // On a disk that ignores case `a.rs` renamed to `A.rs` finds itself at the new place.
@@ -369,8 +375,9 @@ impl Copies {
         Ok(())
     }
 
-    /// Renames the copy at `key` (`path`) to a free name next to it, with its journal entry.
-    /// Returns the workspace path it has now.
+    /// Renames the copy at `key` (`path`) to a free name next to it. Its entry says that it is here
+    /// only, so that nothing sends it to the host or fetches over it. Returns the workspace path it has
+    /// now.
     fn set_aside(&mut self, key: &str, path: &Path) -> std::io::Result<String> {
         for n in 1.. {
             let suffix = if n == 1 {
@@ -384,9 +391,17 @@ impl Copies {
                 continue;
             }
             std::fs::rename(path, &aside)?;
-            if let Some(entry) = self.entries.remove(key) {
-                self.entries.insert(aside_key.clone(), entry);
-            }
+            let base = self.entries.remove(key).map(|entry| entry.base);
+            self.entries.insert(
+                aside_key.clone(),
+                CopyEntry {
+                    base: base.unwrap_or(Version::of(&[], None)),
+                    new_file: false,
+                    state: CopyState::Conflict {
+                        why: t!("kept from an earlier {name}", name = key),
+                    },
+                },
+            );
             return Ok(aside_key);
         }
         unreachable!("an endless range")

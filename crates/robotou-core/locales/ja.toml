@@ -1644,6 +1644,7 @@
 "an older copy with changes not on the host was in the way of the move; kept as {files}" = "移動先に未送信の変更を含む古いコピーがあったため、{files} として残しました"
 "the database is in use in the SQL tab" = "データベースは SQL タブで使用中です"
 "a file open at the new place is in the way" = "移動先で開いているファイルが妨げになっています"
+"kept from an earlier {name}" = "以前の {name} から残したもの"
 "moved on the host to {to}" = "ホスト上で {to} に移動しました"
 "{rel}: it moved on the host while it was being read; open it again from the new place" = "{rel}：読み込み中にホスト上で移動しました。新しい場所から開き直してください"
 "it moved on the host while it was being saved" = "保存中にホスト上で移動しました"

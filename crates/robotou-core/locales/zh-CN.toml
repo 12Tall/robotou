@@ -1644,6 +1644,7 @@
 "an older copy with changes not on the host was in the way of the move; kept as {files}" = "新位置上有一个带有未发送更改的旧副本，已另存为 {files}"
 "the database is in use in the SQL tab" = "数据库正在 SQL 标签页中使用"
 "a file open at the new place is in the way" = "新位置上有一个已打开的文件"
+"kept from an earlier {name}" = "保留自先前的 {name}"
 "moved on the host to {to}" = "已在主机上移动到 {to}"
 "{rel}: it moved on the host while it was being read; open it again from the new place" = "{rel}：读取时已在主机上移动；请从新位置重新打开"
 "it moved on the host while it was being saved" = "保存时已在主机上移动"

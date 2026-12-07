@@ -1311,8 +1311,11 @@ fn an_older_copy_at_the_new_place_is_replaced_but_one_with_unsent_changes_is_kep
     );
     assert!(matches!(
         state_of(&app, "y.txt.robotou-kept"),
-        Some(crate::remote_files::CopyState::Unsent { .. })
+        Some(crate::remote_files::CopyState::Conflict { .. })
     ));
+    app.execute("remote.push", Vec::new()).unwrap();
+    settle_files(&mut app);
+    assert!(!host.root.join("y.txt.robotou-kept").exists(), "not sent");
     assert_eq!(
         state_of(&app, "y.txt"),
         Some(crate::remote_files::CopyState::OnHost)
@@ -1434,6 +1437,9 @@ fn a_save_that_ends_after_the_move_does_not_record_or_recreate_the_old_place() {
     // move is told to the app directly).
     std::fs::rename(host.root.join("src"), host.root.join("code")).unwrap();
     app.moved(root.join("src"), root.join("code"));
+    // Moved again before the save ends, its result would not find the file.
+    let said = move_on_host(&mut app, "files.rename", &["code", "--to", "lib"]);
+    assert!(said.contains("being fetched or saved"), "{said}");
     host.hold_saves.store(false, Ordering::SeqCst);
     settle_files(&mut app);
 
@@ -1490,6 +1496,16 @@ fn a_database_in_use_and_a_copy_that_cannot_move_stay_where_they_are_with_their_
     assert!(!said.starts_with("not moved"), "{said}");
     assert!(db.is_file() && !root.join("moved.db").exists());
     wait_for_message(&mut app, "database copy is in use");
+
+    // Another file moved to the database's old name does not replace it.
+    std::fs::write(host.root.join("other.txt"), "other\n").unwrap();
+    app.open_file(root.join("other.txt"));
+    editor_text(&mut app, &root.join("other.txt"));
+    move_on_host(&mut app, "files.rename", &["other.txt", "--to", "data.db"]);
+    wait_for_message(&mut app, "the local copy stays at the old place");
+    assert_eq!(std::fs::read_to_string(&db).unwrap(), "db\n");
+    assert!(root.join("other.txt").is_file());
+    app.open_file(main.clone());
 
     // A file whose new place cannot be made (a file is where its folder would go): it stays,
     // with its text, and a save does not write the old name on the host.
