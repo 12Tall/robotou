@@ -76,6 +76,14 @@ impl Mode {
             }
             Mode::HostPicker(st) if st.open_workspace => vec![("Enter", "choose its folder")],
             Mode::HostPicker(_) => vec![("Enter", "connect")],
+            Mode::Ports(st) if st.choosing.is_some() => {
+                return vec![
+                    ("Enter", "forward"),
+                    ("↑↓", "choose"),
+                    ("type", "a port"),
+                    ("Esc", "back to the list"),
+                ]
+            }
             Mode::Ports(_) => vec![("Enter", "forward / stop"), ("type", "8080:3000")],
             Mode::Workspaces(_) => vec![("Enter", "open"), ("Del", "remove")],
         };

@@ -491,6 +491,16 @@ fn render_workspace_picker(
 }
 
 fn render_ports(frame: &mut Frame, screen: Rect, app: &App, state: &crate::ports::PortsState) {
+    if let Some(choosing) = &state.choosing {
+        return render_popup(
+            frame,
+            screen,
+            &choosing.title(),
+            &choosing.text,
+            &choosing.rows(),
+            choosing.selected(),
+        );
+    }
     let mut rows: Vec<String> = crate::ports::rows(state, &app.forward_rows())
         .into_iter()
         .map(|(label, _)| label)

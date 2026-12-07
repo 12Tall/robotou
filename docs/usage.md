@@ -594,9 +594,10 @@ half written, and it keeps its permissions. The status line says `saved to the h
 
 **Ports** (`ports`, Ctrl+Alt+P, or File → Ports) lists the TCP ports the host listens on (from
 `ss`, `netstat` or `lsof`, with the program when the host says), the forwards running first
-(⇄). Enter forwards a port to the same port here, or the next free one when something here holds
-it (looked at again when you press Enter), and stops a forward; the popup stays open. Typing
-filters, or types a rule such as `8080:3000`, which uses exactly the port typed.
+(⇄). Enter on a port asks which port on this machine to use: it suggests the same one, or the next
+free ones when something here holds it; pick one with ↑↓ or type another, and Enter forwards. A port
+in use is said so, and you choose again. Enter on a forward stops it; the popup stays open. Typing in
+the list filters, or types a rule such as `8080:3000` (port 8080 here to the host's 3000).
 
 **Port forwards** listen on `127.0.0.1` only, never on the network: `remote forward 8080` makes
 `http://127.0.0.1:8080` reach port 8080 on the host (`8080:3000` reaches its port 3000,

@@ -105,6 +105,9 @@ fn chrome() -> BTreeSet<String> {
             ..HostPickerState::default()
         }),
         Mode::Ports(crate::ports::PortsState::default()),
+        Mode::Ports(crate::ports::PortsState::choosing(
+            robotou_remote::forward::ForwardRule::parse("8080").unwrap(),
+        )),
         Mode::Password(crate::ssh_password::PasswordState::new(
             "dev",
             robotou_remote::Wanted {
