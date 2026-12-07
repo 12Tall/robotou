@@ -26,12 +26,15 @@ pub const CAN_PARTS: &str = "parts";
 /// [`Welcome::can`]: [`Op::FsWrite`] can write into the file itself (`in_place`).
 pub const CAN_WRITE_IN_PLACE: &str = "write-in-place";
 
+/// [`Welcome::can`]: there is [`Op::FsRemove`].
+pub const CAN_REMOVE: &str = "remove";
+
 /// What is between the paths of [`Op::FsWalk`]'s joined answer. No path holds it: they are relative
 /// and have no empty part.
 pub const BETWEEN_PATHS: &str = "//";
 
 /// What this server can do.
-pub const CAN: &[&str] = &[CAN_ENVIRONMENT, CAN_PARTS, CAN_WRITE_IN_PLACE];
+pub const CAN: &[&str] = &[CAN_ENVIRONMENT, CAN_PARTS, CAN_WRITE_IN_PLACE, CAN_REMOVE];
 
 /// A whole environment, for a program to run as if the client had started it. It can hold keys:
 /// it is never written to disk, and `Debug` shows only how many variables it has.

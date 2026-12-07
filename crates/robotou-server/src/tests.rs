@@ -1135,8 +1135,8 @@ fn programs_and_jobs_run_in_the_environment_of_the_client_that_gives_one() {
     assert_eq!(job.env, more, "only what was added is kept");
 }
 
-/// A server of this version from before [`crate::proto::CAN`], at `place`: it only greets.
-fn older_server(place: &Place) {
+/// A server of this version that can do only `can`, at `place`: it only greets.
+fn older_server(place: &Place, can: &'static [&'static str]) {
     use interprocess::local_socket::{prelude::*, ListenerOptions};
     place.create_dir().unwrap();
     let listener = ListenerOptions::new()
@@ -1152,7 +1152,7 @@ fn older_server(place: &Place) {
                 server: "older".into(),
                 error: None,
                 info: None,
-                can: Vec::new(),
+                can: can.iter().map(|c| c.to_string()).collect(),
             };
             let _ = write_frame(&mut &stream, &Frame::json(Kind::Welcome, &welcome));
             open.push(stream);
@@ -1184,7 +1184,7 @@ fn an_older_local_server_is_left_alone_and_a_new_one_runs_beside_it() {
     use crate::{local::connect_with, proto::Environment};
     let dir = tempfile::tempdir().unwrap();
     let place = Place::at(dir.path().join("run"));
-    older_server(&place);
+    older_server(&place, &[]);
     let local = connect_with(&place, Environment::here(), |at| {
         assert_eq!(*at, place.beside());
         serve_there(at)
@@ -1203,6 +1203,23 @@ fn an_older_local_server_is_left_alone_and_a_new_one_runs_beside_it() {
     job_output(&local.client, &id, 0, true);
     let jobs = crate::jobs::list(&place, Some("/w")).unwrap();
     assert_eq!(jobs.iter().map(|j| &j.id).collect::<Vec<_>>(), [&id]);
+    local.client.stop().unwrap();
+}
+
+/// One from before files could be deleted is an older one too: deleting would fail with it.
+#[test]
+fn a_local_server_that_cannot_delete_is_not_used() {
+    use crate::{local::connect_with, proto::Environment};
+    let dir = tempfile::tempdir().unwrap();
+    let place = Place::at(dir.path().join("run"));
+    older_server(&place, &["environment", "parts", "write-in-place"]);
+    let local = connect_with(&place, Environment::here(), serve_there).unwrap();
+    assert_ne!(local.client.welcome().server, "older");
+    let project = tempfile::tempdir().unwrap();
+    std::fs::write(project.path().join("a"), "x").unwrap();
+    let root = project.path().to_string_lossy().into_owned();
+    local.client.fs_remove(&root, "a").unwrap();
+    assert!(!project.path().join("a").exists());
     local.client.stop().unwrap();
 }
 
