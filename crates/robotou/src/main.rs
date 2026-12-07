@@ -22,6 +22,7 @@ mod persist;
 mod plugin_requests;
 mod plugins;
 mod ports;
+mod project;
 mod remember;
 mod remote;
 mod remote_dirs;

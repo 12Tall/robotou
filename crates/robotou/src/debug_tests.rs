@@ -249,6 +249,17 @@ fn enter_in_the_debug_pane_picks_frames_and_expands_variables() {
     });
 }
 
+/// The Sessions tab names what runs for a local workspace too, as for one on a host.
+#[test]
+fn a_local_debugger_is_listed_with_the_sessions() {
+    let (mut app, _main) = debug_app("listed");
+    let listed = |app: &App| app.attached_rows().iter().any(|r| r.kind == "debugger");
+    assert!(!listed(&app));
+    app.execute("debug.start", vec!["src/main.rs".into()])
+        .unwrap();
+    assert!(listed(&app));
+}
+
 #[test]
 fn a_debugger_that_cannot_start_says_so() {
     let (mut app, main) = debug_app("nostart");

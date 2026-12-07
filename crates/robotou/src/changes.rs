@@ -13,21 +13,6 @@ use crate::app::App;
 /// A diff on its way from a worker: the tab's title, and the text or why there is none.
 pub type ChangesJob = Receiver<(String, Result<String, String>)>;
 
-/// How a repository is reached from the worker.
-enum Repo {
-    Local(PathBuf),
-    Host(crate::agent_remote::HostAccess),
-}
-
-impl Repo {
-    fn open(&self) -> Option<robotou_git::GitRepo> {
-        match self {
-            Repo::Local(root) => robotou_git::GitRepo::discover(root),
-            Repo::Host(host) => host.git(),
-        }
-    }
-}
-
 /// The unified diff of an unsaved buffer against the file as saved, headed like git's.
 pub fn unsaved_diff(name: &str, saved: &str, buffer: &str) -> String {
     if saved == buffer {
@@ -73,10 +58,7 @@ impl App {
             Some(path) => format!("changes: {}", name(path)),
             None => "changes".to_string(),
         };
-        let repo = match self.host_access() {
-            Some(host) => Repo::Host(host),
-            None => Repo::Local(root),
-        };
+        let repo = self.project_git();
         let (tx, rx) = channel();
         std::thread::spawn(move || {
             let mut text = String::new();

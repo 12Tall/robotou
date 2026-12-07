@@ -17,11 +17,9 @@ use robotou_agent::diff;
 use robotou_agent::tools::truncate_result;
 use robotou_agent::tools::{DEFAULT_COMMAND_TIMEOUT_SECS, MAX_COMMAND_TIMEOUT_SECS};
 use robotou_browser::{Fetcher, Response};
-use robotou_core::workspace_fs::RelPath;
 use robotou_core::{Ctx, Diagnostic, PageLoad, PaneEvent, PaneId, PaneKind, Severity, SplitDir};
 use serde_json::Value;
 
-use crate::agent_remote::CommandPlace;
 use crate::app::{App, DockKind, Focus};
 
 /// Lines `read_file` returns in one call.
@@ -187,14 +185,8 @@ fn severity_word(severity: Severity) -> &'static str {
     }
 }
 
-/// The git status of the project: the branch and one line per changed path.
-pub fn git_status_text(root: &Path) -> Result<String, String> {
-    let repo = robotou_git::GitRepo::discover(root).ok_or("the project is not a git repository")?;
-    git_status_of(&repo)
-}
-
-/// [`git_status_text`] for a repository already found (on this machine or a remote host).
-pub fn git_status_of(repo: &robotou_git::GitRepo) -> Result<String, String> {
+/// The git status of `repo`: the branch and one line per changed path.
+pub fn git_status_text(repo: &robotou_git::GitRepo) -> Result<String, String> {
     let changes = repo.status().map_err(|e| format!("{e:#}"))?;
     let mut lines = Vec::new();
     if let Some(branch) = repo.branch() {
@@ -214,14 +206,8 @@ pub fn git_status_of(repo: &robotou_git::GitRepo) -> Result<String, String> {
     Ok(lines.join("\n"))
 }
 
-/// The uncommitted diff of one file, or of every changed file.
-pub fn git_diff_text(root: &Path, path: Option<&Path>) -> Result<String, String> {
-    let repo = robotou_git::GitRepo::discover(root).ok_or("the project is not a git repository")?;
-    git_diff_of(&repo, path)
-}
-
-/// [`git_diff_text`] for a repository already found (on this machine or a remote host).
-pub fn git_diff_of(repo: &robotou_git::GitRepo, path: Option<&Path>) -> Result<String, String> {
+/// The uncommitted diff of one file of `repo`, or of every changed file.
+pub fn git_diff_text(repo: &robotou_git::GitRepo, path: Option<&Path>) -> Result<String, String> {
     let mut out = String::new();
     match path {
         Some(path) => {
@@ -318,27 +304,7 @@ impl App {
         let root = self.files_root();
         let answer = match name.as_str() {
             "read_file" => self.read_file_tool(&root, &input),
-            "list_dir" => {
-                let path = str_arg(&input, "path").unwrap_or(".").to_string();
-                match self.local_folder(&root, &path) {
-                    Ok((place, dir)) => {
-                        self.spawn_job(chat_id, call_id, move || {
-                            let list = |c: &robotou_server::Client| {
-                                c.fs_list(&place.root, dir.as_str(), false)
-                            };
-                            match place.link.with(list) {
-                                Ok(entries) => {
-                                    let entries = entries.into_iter().map(|e| (e.name, e.is_dir));
-                                    (true, format_entries(entries))
-                                }
-                                Err(e) => (false, format!("cannot list {path}: {e}")),
-                            }
-                        });
-                        return;
-                    }
-                    Err(e) => (false, e),
-                }
-            }
+            "list_dir" => return self.list_tool(chat_id, call_id, &input),
             "get_diagnostics" => match input.get("path").and_then(Value::as_str) {
                 Some(path) => match resolve(&root, path, false) {
                     Ok(file) => (true, diagnostics_text(&root, &self.problems, Some(&file))),
@@ -349,57 +315,9 @@ impl App {
             "open_in_editor" => self.open_tool(&root, &input),
             "write_file" => self.write_tool(&root, &input),
             "edit_file" => self.edit_tool(&root, &input),
-            "git_status" => {
-                self.spawn_job(chat_id, call_id, move || {
-                    git_status_text(&root)
-                        .map(|t| (true, t))
-                        .unwrap_or_else(|e| (false, e))
-                });
-                return;
-            }
-            "git_diff" => {
-                let path = input
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-                let file = match path.as_deref().map(|p| resolve(&root, p, false)) {
-                    Some(Err(e)) => {
-                        self.answer_agent(chat_id, call_id, false, e);
-                        return;
-                    }
-                    Some(Ok(file)) => Some(file),
-                    None => None,
-                };
-                self.spawn_job(chat_id, call_id, move || {
-                    git_diff_text(&root, file.as_deref())
-                        .map(|t| (true, t))
-                        .unwrap_or_else(|e| (false, e))
-                });
-                return;
-            }
-            "search_text" => {
-                let pattern = str_arg(&input, "pattern").unwrap_or("").to_string();
-                let max = input
-                    .get("max_results")
-                    .and_then(Value::as_u64)
-                    .map_or(SEARCH_DEFAULT, |n| (n as usize).clamp(1, SEARCH_MAX));
-                let dir = str_arg(&input, "path").unwrap_or(".").to_string();
-                match self.local_folder(&root, &dir) {
-                    Ok((place, dir)) => {
-                        self.spawn_job(chat_id, call_id, move || {
-                            let found = place
-                                .link
-                                .with(|c| c.fs_search(&place.root, dir.as_str(), &pattern, max));
-                            match found {
-                                Ok(text) => (true, text),
-                                Err(e) => (false, e.to_string()),
-                            }
-                        });
-                        return;
-                    }
-                    Err(e) => (false, e),
-                }
-            }
+            "git_status" => return self.git_tool(chat_id, call_id, false, &input),
+            "git_diff" => return self.git_tool(chat_id, call_id, true, &input),
+            "search_text" => return self.search_tool(chat_id, call_id, &input),
             "run_command" => {
                 self.start_command(chat_id, call_id, &input, "agent");
                 return;
@@ -554,16 +472,6 @@ impl App {
             call_id,
             rx,
         });
-    }
-
-    /// The folder `path` of a local workspace as its server is asked for it.
-    fn local_folder(&self, root: &Path, path: &str) -> Result<(CommandPlace, RelPath), String> {
-        let dir = resolve(root, path, false)?;
-        // `resolve` gives the path where links lead.
-        let real = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-        let dir = RelPath::from_local(&real, &dir).map_err(|e| e.to_string())?;
-        let place = self.command_place().ok_or_else(|| self.no_server())?;
-        Ok((place, dir))
     }
 
     /// `read_file`: the open buffer when the file is open, else the disk.

@@ -94,15 +94,11 @@ impl App {
             return false;
         }
         self.git_badge.asked = Some(Instant::now());
-        let (access, root) = (self.host_access(), self.files_root());
+        let git = self.project_git();
         let (tx, rx) = channel();
         // The search for the repository too: it can have to start the server first.
         std::thread::spawn(move || {
-            let repo = match access {
-                Some(access) => access.git(),
-                None => robotou_git::GitRepo::discover(&root),
-            };
-            let badge = repo.and_then(|repo| {
+            let badge = git.open().and_then(|repo| {
                 let branch = repo.branch()?;
                 let (ahead, behind) = repo.ahead_behind().unwrap_or((0, 0));
                 Some(GitBadge {

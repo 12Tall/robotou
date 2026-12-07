@@ -547,12 +547,9 @@ impl App {
         }
     }
 
-    /// What runs for this robotou while connected to the workspace's host: language servers,
-    /// the debugger, forwards. Nothing in a local workspace.
-    fn attached_rows(&self) -> Vec<AttachedRow> {
-        if self.remote.workspace.is_none() {
-            return Vec::new();
-        }
+    /// What the workspace's server runs for this robotou while connected: language servers, the
+    /// debugger, forwards.
+    pub(crate) fn attached_rows(&self) -> Vec<AttachedRow> {
         let mut rows: Vec<AttachedRow> = self
             .lsp
             .status()
