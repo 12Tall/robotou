@@ -234,11 +234,12 @@ impl SessionsPane {
             confirm_lines(confirm, &mut lines);
         }
         if self.filtering || !self.filter.is_empty() {
-            let cursor = if self.filtering { "▏" } else { "" };
-            lines.push(Line::styled(
-                format!("/ {}{cursor}", self.filter),
-                Style::default().fg(Color::Yellow),
-            ));
+            let yellow = Style::default().fg(Color::Yellow);
+            let mut spans = vec![Span::styled(format!("/ {}", self.filter), yellow)];
+            if self.filtering {
+                spans.push(robotou_core::caret::bar(yellow));
+            }
+            lines.push(Line::from(spans));
         }
         let groups = [
             (

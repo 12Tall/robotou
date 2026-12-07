@@ -100,7 +100,7 @@ fn draw_address(p: &BrowserPane, area: Rect, buf: &mut Buffer) {
                 let idx = first + k;
                 let c = chars.get(idx).copied().unwrap_or(' ');
                 let style = if idx == edit.cursor {
-                    bar.add_modifier(Modifier::REVERSED)
+                    robotou_core::caret::on(bar)
                 } else {
                     bar
                 };
@@ -201,7 +201,7 @@ fn draw_field_edit(
         let idx = first + k;
         let c = chars.get(idx).copied().unwrap_or('_');
         let style = if idx == edit.cursor {
-            base.add_modifier(Modifier::REVERSED)
+            robotou_core::caret::on(base)
         } else {
             base
         };

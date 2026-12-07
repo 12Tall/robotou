@@ -531,7 +531,7 @@ impl Wizard {
             lines.push(Line::from(vec![
                 Span::styled(format!("{} ", tr(q)), bold),
                 Span::raw(input.shown()),
-                Span::styled("▏", dim),
+                robotou_core::caret::bar(dim),
             ]));
             if !note.is_empty() {
                 lines.push(Line::styled(tr(note).to_string(), dim));

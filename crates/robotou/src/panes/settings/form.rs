@@ -594,7 +594,7 @@ fn input_spans(input: &Input) -> Vec<Span<'static>> {
     let field = Style::default().bg(Color::DarkGray).fg(Color::White);
     vec![
         Span::styled(before, field),
-        Span::styled(at, field.add_modifier(Modifier::REVERSED)),
+        Span::styled(at, robotou_core::caret::on(field)),
         Span::styled(after, field),
     ]
 }

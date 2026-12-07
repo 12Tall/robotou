@@ -20,7 +20,6 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Paragraph, Widget};
 use robotou_core::clipboard::Clipboard;
 use robotou_core::i18n::tr;
 use robotou_core::path_complete::{self, Completion};
@@ -31,7 +30,7 @@ use robotou_otp::{
 };
 use zeroize::Zeroizing;
 
-use super::list::{enter, render_rows, rows_from, ListCursor, ListMouse};
+use super::list::{enter, render_rows, render_text, rows_from, ListCursor, ListMouse};
 
 /// How long the vault stays open without a key press in this tab.
 pub const AUTO_LOCK: Duration = Duration::from_secs(10 * 60);
@@ -600,7 +599,7 @@ impl OtpPane {
             lines.push(Line::from(vec![
                 Span::styled(format!("{q} "), bold),
                 Span::raw(input.shown()),
-                Span::styled("▏", dim),
+                robotou_core::caret::bar(dim),
             ]));
         };
         match &self.state {
@@ -652,10 +651,8 @@ impl OtpPane {
                         lines.push(Line::from(vec![
                             Span::styled("/", bold),
                             Span::raw(open.filter.clone()),
-                            Span::styled(
-                                format!("▏  {}", tr("Enter keeps it, Esc clears it")),
-                                dim,
-                            ),
+                            robotou_core::caret::bar(dim),
+                            Span::styled(format!("  {}", tr("Enter keeps it, Esc clears it")), dim),
                         ]));
                     }
                     Some(Prompt::Add(input)) => {
@@ -851,7 +848,7 @@ impl Pane for OtpPane {
         let (lines, selected) = self.lines();
         match (selected, self.open_mut()) {
             (Some(row), Some(open)) => render_rows(area, buf, lines, row, &mut open.cursor),
-            _ => Paragraph::new(lines).render(area, buf),
+            _ => render_text(area, buf, lines),
         }
     }
 

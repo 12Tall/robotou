@@ -102,15 +102,15 @@ impl ParamsForm {
         ];
         for (i, (name, value)) in self.names.iter().zip(&self.values).enumerate() {
             let focused = i == self.field;
-            let mut style = Style::default();
-            if focused {
-                style = style.add_modifier(Modifier::REVERSED);
-            }
-            lines.push(Line::from(vec![
+            let mut spans = vec![
                 Span::raw(if focused { "▸ " } else { "  " }),
                 Span::raw(format!("{}  ", pad(name, width))),
-                Span::styled(format!("{value}{}", if focused { "▏" } else { "" }), style),
-            ]));
+                Span::raw(value.to_string()),
+            ];
+            if focused {
+                spans.push(robotou_core::caret::bar(Style::default()));
+            }
+            lines.push(Line::from(spans));
         }
         lines.push(Line::raw(""));
         lines.push(Line::styled(

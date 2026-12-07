@@ -374,12 +374,29 @@ impl SqlPane {
                 {
                     style = Style::default().fg(Color::Black).bg(Color::Yellow);
                     // The end of the text, so the cursor stays in view.
-                    let chars: Vec<char> = format!("{}▏", edit.text)
+                    let chars: Vec<char> = edit
+                        .text
                         .chars()
                         .map(|c| if c.is_control() { ' ' } else { c })
                         .collect();
-                    let room = usize::from(cell_width);
-                    text = chars[chars.len().saturating_sub(room)..].iter().collect();
+                    let room = usize::from(cell_width).saturating_sub(1);
+                    let mut start = chars.len().saturating_sub(room);
+                    let width = |from: usize| {
+                        robotou_core::cells::width(&chars[from..].iter().collect::<String>())
+                    };
+                    while start < chars.len() && width(start) > room {
+                        start += 1;
+                    }
+                    let end: String = chars[start..].iter().collect();
+                    let line = Line::from(vec![
+                        ratatui::text::Span::raw(end),
+                        robotou_core::caret::bar(style),
+                    ]);
+                    Paragraph::new(line).style(style).render(
+                        Rect::new(x, results.y + 2 + offset as u16, cell_width, 1),
+                        buf,
+                    );
+                    continue;
                 }
                 Paragraph::new(text).style(style).render(
                     Rect::new(x, results.y + 2 + offset as u16, cell_width, 1),

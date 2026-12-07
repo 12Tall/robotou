@@ -85,6 +85,12 @@ pub fn render(frame: &mut Frame, app: &mut App) {
                 id == focused,
             ));
         }
+        // The terminal's cursor is where the focused pane is typed into. A pane without the focus
+        // shows none, and a popup takes the keys.
+        let caret = robotou_core::caret::take(frame.buffer_mut(), rect);
+        if let (Some(at), true, Mode::Normal) = (caret, id == focused, &app.mode) {
+            frame.set_cursor_position(at);
+        }
     }
 
     let mut words = Vec::new();
@@ -567,7 +573,16 @@ fn render_popup(
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let mut lines = vec![Line::from(format!("> {query}"))];
+    let room = usize::from(inner.width.saturating_sub(3));
+    let skip = query
+        .char_indices()
+        .map(|(i, _)| i)
+        .chain([query.len()])
+        .find(|i| query[*i..].width() <= room)
+        .unwrap_or(query.len());
+    let shown = format!("> {}", &query[skip..]);
+    frame.set_cursor_position((inner.x + shown.width() as u16, inner.y));
+    let mut lines = vec![Line::from(shown)];
     let visible = inner.height.saturating_sub(1) as usize;
     let first = popup_first(selected, visible);
     for (i, text) in rows.iter().enumerate().skip(first).take(visible) {

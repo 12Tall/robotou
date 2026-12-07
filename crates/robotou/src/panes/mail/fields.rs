@@ -173,7 +173,7 @@ impl Field {
     /// The field's lines, with the cursor drawn when `focused`.
     pub fn draw(&self, focused: bool) -> Vec<Line<'static>> {
         let shown = self.shown();
-        let cursor_style = Style::default().add_modifier(Modifier::REVERSED);
+        let cursor_style = robotou_core::caret::on(Style::default());
         let (row, col) = self.row_col();
         shown
             .split('\n')
@@ -183,13 +183,13 @@ impl Field {
                     return Line::raw(line.to_string());
                 }
                 let before: String = line.chars().take(col).collect();
-                let at: String = line.chars().nth(col).map_or(" ".into(), String::from);
+                // Not a space: wrapping drops those at the end of a row.
+                let at = match line.chars().nth(col) {
+                    Some(c) if !c.is_whitespace() => Span::styled(c.to_string(), cursor_style),
+                    _ => robotou_core::caret::bar(Style::default()),
+                };
                 let after: String = line.chars().skip(col + 1).collect();
-                Line::from(vec![
-                    Span::raw(before),
-                    Span::styled(at, cursor_style),
-                    Span::raw(after),
-                ])
+                Line::from(vec![Span::raw(before), at, Span::raw(after)])
             })
             .collect()
     }

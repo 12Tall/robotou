@@ -409,7 +409,7 @@ impl EditorPane {
 
     /// Draws the bar rows (find, replace, go-to prompt) into `area`.
     pub(crate) fn draw_bar(&self, area: Rect, screen: &mut Screen) {
-        let caret = Style::default().add_modifier(Modifier::REVERSED);
+        let caret = robotou_core::caret::on(Style::default());
         let dim = Style::default().fg(Color::DarkGray);
         let bold = Style::default().add_modifier(Modifier::BOLD);
         let mut lines: Vec<Line> = Vec::new();
