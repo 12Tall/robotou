@@ -14,6 +14,7 @@
 //! ```
 
 use std::collections::HashSet;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use robotou_core::t;
@@ -110,13 +111,17 @@ pub fn profiles_from_toml(text: &str) -> Result<Vec<HostProfile>, String> {
 
 /// The most levels of `Include` inside `Include` that `ssh` follows.
 const MAX_INCLUDE_DEPTH: usize = 16;
-/// Files read for one list. The palette asks for the list on every key, on the UI thread, so a
-/// config that includes a huge folder must not make typing slow.
+/// Files read for one list, so an unusually large Include cannot stall the UI for too long.
 const MAX_CONFIG_FILES: usize = 64;
 /// A longer file is not an SSH config worth reading for suggestions.
 const MAX_CONFIG_BYTES: u64 = 1 << 20;
-/// Folder entries looked at per glob part, and paths kept while a glob is walked.
+/// Longer paths, patterns, and host names are skipped before matching or expansion.
+const MAX_WORD_BYTES: usize = 1024;
+/// Include patterns handled for one list, including patterns that find nothing.
+const MAX_INCLUDE_PATTERNS: usize = 256;
+/// Folder entries looked at for one list, including entries that match no pattern.
 const MAX_GLOB_ENTRIES: usize = 4096;
+/// Paths kept while a glob is walked.
 const MAX_GLOB_PATHS: usize = 256;
 
 /// The concrete host aliases of `~/.ssh/config` and of the files it names with `Include`, in the
@@ -140,6 +145,8 @@ fn collect_ssh_config_hosts(home: &Path, env: &dyn Fn(&str) -> Option<String>) -
         reading: Vec::new(),
         conditions: Vec::new(),
         files: 0,
+        include_patterns: 0,
+        glob_entries: 0,
     };
     let config = reader.ssh_dir.join("config");
     reader.read_file(&config, 0);
@@ -159,6 +166,17 @@ struct ConfigReader<'a> {
     /// The patterns of the `Host` blocks the file being read was included in.
     conditions: Vec<Vec<String>>,
     files: usize,
+    include_patterns: usize,
+    glob_entries: usize,
+}
+
+fn read_config_text(reader: impl Read) -> Option<String> {
+    let mut text = String::new();
+    reader
+        .take(MAX_CONFIG_BYTES)
+        .read_to_string(&mut text)
+        .ok()?;
+    Some(text)
 }
 
 impl ConfigReader<'_> {
@@ -173,12 +191,22 @@ impl ConfigReader<'_> {
         if !meta.is_file() || meta.len() > MAX_CONFIG_BYTES {
             return;
         }
+        let Ok(file) = std::fs::File::open(path) else {
+            return;
+        };
+        // Check the handle too: the path could have changed after the first metadata call.
+        let Ok(meta) = file.metadata() else {
+            return;
+        };
+        if !meta.is_file() || meta.len() > MAX_CONFIG_BYTES {
+            return;
+        }
         let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         if self.reading.contains(&key) {
             return;
         }
         self.files += 1;
-        if let Ok(text) = std::fs::read_to_string(path) {
+        if let Some(text) = read_config_text(file) {
             self.reading.push(key);
             self.read_text(&text, depth);
             self.reading.pop();
@@ -201,11 +229,20 @@ impl ConfigReader<'_> {
             let rest = line[at..].trim_start_matches(|c: char| c.is_whitespace() || c == '=');
             if keyword.eq_ignore_ascii_case("host") {
                 let patterns = split_args(rest);
+                let negations: Vec<&str> = patterns
+                    .iter()
+                    .filter_map(|pattern| pattern.strip_prefix('!'))
+                    .collect();
                 for alias in &patterns {
                     if alias.contains(['*', '?', '!']) || check_destination(alias).is_err() {
                         continue;
                     }
-                    let applies = self.conditions.iter().all(|c| block_applies(c, alias));
+                    // This literal alias is its own positive match, so only test the negations.
+                    let refused = negations
+                        .iter()
+                        .any(|pattern| name_match(pattern.as_bytes(), alias.as_bytes()));
+                    let applies =
+                        !refused && self.conditions.iter().all(|c| block_applies(c, alias));
                     if applies && !self.hosts.contains(alias) {
                         self.hosts.push(alias.clone());
                     }
@@ -217,8 +254,17 @@ impl ConfigReader<'_> {
                 let outside = self.conditions.len();
                 self.conditions.extend(block.clone());
                 for pattern in split_args(rest) {
+                    if self.files >= MAX_CONFIG_FILES
+                        || self.include_patterns >= MAX_INCLUDE_PATTERNS
+                    {
+                        break;
+                    }
+                    self.include_patterns += 1;
                     for file in self.include_files(&pattern) {
                         self.read_file(&file, depth + 1);
+                        if self.files >= MAX_CONFIG_FILES {
+                            break;
+                        }
                     }
                 }
                 self.conditions.truncate(outside);
@@ -227,7 +273,7 @@ impl ConfigReader<'_> {
     }
 
     /// The paths an `Include` pattern names, in lexical order at each level.
-    fn include_files(&self, pattern: &str) -> Vec<PathBuf> {
+    fn include_files(&mut self, pattern: &str) -> Vec<PathBuf> {
         let Some(pattern) = self.expand_tokens(pattern) else {
             return Vec::new();
         };
@@ -251,17 +297,32 @@ impl ConfigReader<'_> {
             }
             let mut next = Vec::new();
             for dir in &paths {
-                let Ok(entries) = std::fs::read_dir(dir) else {
+                if self.glob_entries >= MAX_GLOB_ENTRIES {
+                    break;
+                }
+                let Ok(mut entries) = std::fs::read_dir(dir) else {
                     continue;
                 };
-                let mut names: Vec<String> = entries
-                    .take(MAX_GLOB_ENTRIES)
-                    .filter_map(|e| e.ok()?.file_name().into_string().ok())
-                    .filter(|name| glob_match(part, name, !self.windows))
-                    .collect();
+                let mut names = Vec::new();
+                while self.glob_entries < MAX_GLOB_ENTRIES {
+                    let Some(entry) = entries.next() else {
+                        break;
+                    };
+                    self.glob_entries += 1;
+                    let Some(name) = entry.ok().and_then(|e| e.file_name().into_string().ok())
+                    else {
+                        continue;
+                    };
+                    if glob_match(part, &name, !self.windows) {
+                        names.push(name);
+                    }
+                }
                 names.sort();
                 next.extend(names.into_iter().map(|name| dir.join(name)));
-                next.truncate(MAX_GLOB_PATHS);
+                if next.len() >= MAX_GLOB_PATHS {
+                    next.truncate(MAX_GLOB_PATHS);
+                    break;
+                }
             }
             paths = next;
         }
@@ -271,38 +332,59 @@ impl ConfigReader<'_> {
     /// `~`, `%d`, `%%` and `${VAR}` in an `Include` path; None for anything else with a `%`, or
     /// a variable that is not set.
     fn expand_tokens(&self, path: &str) -> Option<String> {
+        if path.len() > MAX_WORD_BYTES {
+            return None;
+        }
         let home = self.home.to_string_lossy();
         let mut rest = path;
         let mut out = String::new();
+        let mut append = |value: &str| {
+            if value.len() > MAX_WORD_BYTES - out.len() {
+                return false;
+            }
+            out.push_str(value);
+            true
+        };
         if let Some(after) = path.strip_prefix('~') {
             if after.is_empty() || after.starts_with('/') || self.windows && after.starts_with('\\')
             {
-                out.push_str(&home);
+                if !append(&home) {
+                    return None;
+                }
                 rest = after;
             }
         }
         while let Some(at) = rest.find(['%', '$']) {
-            out.push_str(&rest[..at]);
+            if !append(&rest[..at]) {
+                return None;
+            }
             let tail = &rest[at..];
             if let Some(after) = tail.strip_prefix("%%") {
-                out.push('%');
+                if !append("%") {
+                    return None;
+                }
                 rest = after;
             } else if let Some(after) = tail.strip_prefix("%d") {
-                out.push_str(&home);
+                if !append(&home) {
+                    return None;
+                }
                 rest = after;
             } else if tail.starts_with('%') {
                 return None;
             } else if let Some(after) = tail.strip_prefix("${") {
                 let (name, after) = after.split_once('}')?;
-                out.push_str(&(self.env)(name)?);
+                if !append(&(self.env)(name)?) {
+                    return None;
+                }
                 rest = after;
             } else {
-                out.push('$');
+                if !append("$") {
+                    return None;
+                }
                 rest = &tail[1..];
             }
         }
-        out.push_str(rest);
-        Some(out)
+        append(rest).then_some(out)
     }
 }
 
@@ -313,8 +395,17 @@ fn block_applies(patterns: &[String], alias: &str) -> bool {
     !patterns.iter().any(refused) && patterns.iter().any(|p| !p.starts_with('!') && matches(p))
 }
 
+#[cfg(test)]
+thread_local! {
+    // Count calls so the shared-line regression test does not depend on timing.
+    static NAME_MATCH_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// `ssh`'s own patterns for names: only `*` and `?` are special.
 fn name_match(pattern: &[u8], name: &[u8]) -> bool {
+    #[cfg(test)]
+    NAME_MATCH_CALLS.with(|calls| calls.set(calls.get() + 1));
+
     // Whether the pattern so far matches the first `n` bytes of the name.
     let mut matched = vec![false; name.len() + 1];
     matched[0] = true;
@@ -345,11 +436,23 @@ fn split_args(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut word = String::new();
     let mut in_word = false;
+    let mut too_long = false;
     let mut quote: Option<char> = None;
+    let push = |word: &mut String, too_long: &mut bool, c: char| {
+        if *too_long {
+            return;
+        }
+        if c.len_utf8() <= MAX_WORD_BYTES - word.len() {
+            word.push(c);
+        } else {
+            word.clear();
+            *too_long = true;
+        }
+    };
     for c in text.chars() {
         match (quote, c) {
             (Some(q), c) if c == q => quote = None,
-            (Some(_), c) => word.push(c),
+            (Some(_), c) => push(&mut word, &mut too_long, c),
             (None, '"' | '\'') => {
                 quote = Some(c);
                 in_word = true;
@@ -357,25 +460,29 @@ fn split_args(text: &str) -> Vec<String> {
             (None, '#') => break,
             (None, c) if c.is_whitespace() => {
                 if in_word {
-                    out.push(std::mem::take(&mut word));
+                    if !too_long {
+                        out.push(std::mem::take(&mut word));
+                    }
+                    word.clear();
                     in_word = false;
+                    too_long = false;
                 }
             }
             (None, c) => {
-                word.push(c);
+                push(&mut word, &mut too_long, c);
                 in_word = true;
             }
         }
     }
-    if in_word {
+    if in_word && !too_long {
         out.push(word);
     }
     out
 }
 
-/// glob(7) on one name: `*`, `?`, `[a-z]`, `[!a]` (or `[^a]`). A name starting with `.` is
-/// matched only by a pattern that starts with `.`. With `escapes`, `\` makes the next character
-/// literal.
+/// glob(7) on one name: `*`, `?`, `[a-z]`, `[!a]` (or `[^a]`) and ASCII POSIX classes. A name
+/// starting with `.` is matched only by a pattern that starts with `.`. With `escapes`, `\` makes
+/// the next character literal.
 fn glob_match(pattern: &str, name: &str, escapes: bool) -> bool {
     if name.starts_with('.') && !pattern.starts_with('.') {
         return false;
@@ -434,6 +541,19 @@ fn class_match(pat: &[char], c: char, escapes: bool) -> Option<(bool, usize)> {
         if lo == ']' && i > first {
             return Some((hit != negate, i + 1));
         }
+        if lo == '[' && pat.get(i + 1) == Some(&':') {
+            let end = pat[i + 2..]
+                .windows(2)
+                .position(|pair| pair == [':', ']'])
+                .map(|at| i + 2 + at);
+            if let Some((end, class_hit)) =
+                end.and_then(|end| posix_class(&pat[i + 2..end], c).map(|hit| (end, hit)))
+            {
+                hit |= class_hit;
+                i = end + 2;
+                continue;
+            }
+        }
         if lo == '\\' && escapes && i + 1 < pat.len() {
             i += 1;
             lo = pat[i];
@@ -446,6 +566,24 @@ fn class_match(pat: &[char], c: char, escapes: bool) -> Option<(bool, usize)> {
             hit |= lo == c;
         }
     }
+}
+
+fn posix_class(name: &[char], c: char) -> Option<bool> {
+    Some(match name {
+        ['a', 'l', 'n', 'u', 'm'] => c.is_ascii_alphanumeric(),
+        ['a', 'l', 'p', 'h', 'a'] => c.is_ascii_alphabetic(),
+        ['b', 'l', 'a', 'n', 'k'] => matches!(c, ' ' | '\t'),
+        ['c', 'n', 't', 'r', 'l'] => c.is_ascii_control(),
+        ['d', 'i', 'g', 'i', 't'] => c.is_ascii_digit(),
+        ['g', 'r', 'a', 'p', 'h'] => c.is_ascii_graphic(),
+        ['l', 'o', 'w', 'e', 'r'] => c.is_ascii_lowercase(),
+        ['p', 'r', 'i', 'n', 't'] => c == ' ' || c.is_ascii_graphic(),
+        ['p', 'u', 'n', 'c', 't'] => c.is_ascii_punctuation(),
+        ['s', 'p', 'a', 'c', 'e'] => c.is_ascii_whitespace() || c == '\u{b}',
+        ['u', 'p', 'p', 'e', 'r'] => c.is_ascii_uppercase(),
+        ['x', 'd', 'i', 'g', 'i', 't'] => c.is_ascii_hexdigit(),
+        _ => return None,
+    })
 }
 
 /// The host aliases of `~/.ssh/config` and what it includes; none when it is missing.
@@ -587,6 +725,14 @@ HostName not-a-host
     }
 
     #[test]
+    fn config_reads_stop_at_the_byte_limit() {
+        let mut bytes = std::io::Cursor::new(vec![b'#'; MAX_CONFIG_BYTES as usize + 1]);
+        let text = read_config_text(&mut bytes).unwrap();
+        assert_eq!(text.len(), MAX_CONFIG_BYTES as usize);
+        assert_eq!(bytes.position(), MAX_CONFIG_BYTES);
+    }
+
+    #[test]
     fn include_reads_relative_tilde_and_absolute_paths() {
         let home = Home::new();
         let abs = home.write("elsewhere/abs", "Host from-abs\n");
@@ -641,6 +787,59 @@ HostName not-a-host
             home.hosts(),
             ["a", "b", "c", "x1", "x9", "xz", "s1", "s2", "hidden"]
         );
+    }
+
+    #[test]
+    fn include_globs_match_posix_character_classes() {
+        let home = Home::new();
+        home.write(".ssh/conf.d/10-dev.conf", "Host dev\n");
+        home.write(".ssh/conf.d/web.conf", "Host wrong\n");
+        home.write(".ssh/config", "Include conf.d/[[:digit:]]*.conf\n");
+        assert_eq!(home.hosts(), ["dev"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn posix_space_includes_vertical_tabs() {
+        let home = Home::new();
+        home.write(".ssh/conf.d/\u{b}dev.conf", "Host dev\n");
+        home.write(".ssh/config", "Include conf.d/[[:space:]]*.conf\n");
+        assert_eq!(home.hosts(), ["dev"]);
+    }
+
+    #[test]
+    fn glob_entry_budget_is_shared_after_an_unsuccessful_glob() {
+        let home = Home::new();
+        home.write(".ssh/full/no.txt", "");
+        home.write(".ssh/later/wanted.conf", "Host wanted\n");
+        let env = |_: &str| None;
+        let mut reader = ConfigReader {
+            home: home.0.path(),
+            ssh_dir: home.0.path().join(".ssh"),
+            env: &env,
+            windows: false,
+            hosts: Vec::new(),
+            reading: Vec::new(),
+            conditions: Vec::new(),
+            files: 0,
+            include_patterns: 0,
+            glob_entries: MAX_GLOB_ENTRIES - 1,
+        };
+        assert!(reader.include_files("full/*.conf").is_empty());
+        assert_eq!(reader.glob_entries, MAX_GLOB_ENTRIES);
+        assert!(reader.include_files("later/*.conf").is_empty());
+    }
+
+    #[test]
+    fn include_patterns_stop_at_the_limit_even_when_they_find_nothing() {
+        let home = Home::new();
+        home.write(".ssh/wanted", "Host wanted\n");
+        let mut patterns = (0..MAX_INCLUDE_PATTERNS)
+            .map(|i| format!("missing-{i}"))
+            .collect::<Vec<_>>();
+        patterns.push("wanted".to_string());
+        home.write(".ssh/config", &format!("Include {}\n", patterns.join(" ")));
+        assert!(home.hosts().is_empty());
     }
 
     #[test]
@@ -732,6 +931,27 @@ HostName not-a-host
     }
 
     #[test]
+    fn a_host_line_negation_filters_its_own_aliases() {
+        let home = Home::new();
+        home.write(".ssh/inc", "Host kept retired !retired\n");
+        home.write(".ssh/config", "Include inc\n");
+        assert_eq!(home.hosts(), ["kept"]);
+    }
+
+    #[test]
+    fn aliases_on_one_host_line_only_match_its_negations() {
+        let home = Home::new();
+        let aliases: Vec<String> = (0..128).map(|i| format!("host-{i}")).collect();
+        home.write(
+            ".ssh/config",
+            &format!("Host {} !retired*\n", aliases.join(" ")),
+        );
+        NAME_MATCH_CALLS.with(|calls| calls.set(0));
+        assert_eq!(home.hosts(), aliases);
+        assert_eq!(NAME_MATCH_CALLS.with(std::cell::Cell::get), aliases.len());
+    }
+
+    #[test]
     fn an_alias_in_a_file_is_listed_once_in_the_order_ssh_reads_it() {
         let home = Home::new();
         home.write(".ssh/inc", "Host dev extra\n");
@@ -761,6 +981,18 @@ HostName not-a-host
             "Host foo\nInclude inc\nHost *\nInclude inc\n",
         );
         assert_eq!(home.hosts(), ["foo", "bar", "work-a", "work-old"]);
+    }
+
+    #[test]
+    fn host_patterns_and_names_over_the_word_limit_are_skipped() {
+        let home = Home::new();
+        let stem = "a".repeat(MAX_WORD_BYTES);
+        home.write(".ssh/inc", &format!("Host {stem}b\n"));
+        home.write(
+            ".ssh/config",
+            &format!("Host {stem}*\n    Include inc\nMatch all\nHost kept\n"),
+        );
+        assert_eq!(home.hosts(), ["kept"]);
     }
 
     #[test]
@@ -796,6 +1028,30 @@ HostName not-a-host
     }
 
     #[test]
+    fn token_expansion_stops_at_the_word_limit() {
+        let home = Home::new();
+        let value = "x".repeat(MAX_WORD_BYTES);
+        let env = |name: &str| (name == "X").then(|| value.clone());
+        let reader = ConfigReader {
+            home: home.0.path(),
+            ssh_dir: home.0.path().join(".ssh"),
+            env: &env,
+            windows: false,
+            hosts: Vec::new(),
+            reading: Vec::new(),
+            conditions: Vec::new(),
+            files: 0,
+            include_patterns: 0,
+            glob_entries: 0,
+        };
+        assert_eq!(
+            reader.expand_tokens("${X}").as_deref(),
+            Some(value.as_str())
+        );
+        assert!(reader.expand_tokens("${X}${X}").is_none());
+    }
+
+    #[test]
     fn include_splits_windows_paths_and_drives() {
         let reader = |windows| ConfigReader {
             home: Path::new("C:\\Users\\me"),
@@ -806,6 +1062,8 @@ HostName not-a-host
             reading: Vec::new(),
             conditions: Vec::new(),
             files: 0,
+            include_patterns: 0,
+            glob_entries: 0,
         };
         // Nothing is on disk, so a path without wildcards comes back as built. Compared with
         // one kind of separator, since the test also runs where `\` is no separator.

@@ -361,6 +361,7 @@ impl App {
     /// line ends in a space, so the host is typed in full.
     pub(crate) fn remote_open_completions(
         &mut self,
+        hosts: &[HostChoice],
         head: &str,
         rest: &str,
         spaced: bool,
@@ -370,11 +371,9 @@ impl App {
             other => other,
         };
         let Some((target, typed)) = split else {
-            let mut names: Vec<String> = self
-                .remote
-                .choices()
-                .into_iter()
-                .map(|h| h.profile.unwrap_or(h.destination))
+            let mut names: Vec<String> = hosts
+                .iter()
+                .map(|h| h.profile.as_ref().unwrap_or(&h.destination).clone())
                 .filter(|name| name.starts_with(rest) && name != rest)
                 .collect();
             names.dedup();
