@@ -675,6 +675,7 @@ fn files_go_both_ways_through_the_server_with_their_checks() {
     );
     let mut files = client.fs_walk(&root, 100).unwrap();
     files.sort();
+    let files: Vec<&str> = files.iter().map(|f| f.as_str()).collect();
     assert_eq!(files, [".gitignore", "big.bin", "src/empty"]);
     let found = client.fs_search(&root, "", "^small$", 10).unwrap();
     assert!(found.starts_with("big.bin:1:"), "{found}");
@@ -1242,7 +1243,8 @@ fn an_answer_too_long_for_a_frame_comes_in_parts() {
     }
     let root = project.path().to_string_lossy().into_owned();
     let client = Client::connect(&server.place).unwrap();
-    let mut listed = client.fs_walk(&root, 100_000).unwrap();
+    let listed = client.fs_walk(&root, 100_000).unwrap();
+    let mut listed: Vec<&str> = listed.iter().map(|f| f.as_str()).collect();
     listed.sort();
     names.sort();
     assert!(listed == names, "{} of {} files", listed.len(), names.len());

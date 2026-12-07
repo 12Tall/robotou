@@ -512,7 +512,10 @@ impl App {
             }),
             None => Some(CommandPlace {
                 link: self.local_link.clone()?,
-                root: plain_drive_path(&self.files_root().to_string_lossy()).to_string(),
+                root: robotou_remote::server_files::plain_drive_path(
+                    &self.files_root().to_string_lossy(),
+                )
+                .to_string(),
                 windows: cfg!(windows),
                 local: true,
             }),
@@ -540,7 +543,7 @@ impl App {
         });
     }
 
-    fn no_server(&self) -> &'static str {
+    pub(crate) fn no_server(&self) -> &'static str {
         if self.remote.workspace.is_some() {
             NO_SERVER
         } else {
@@ -612,23 +615,6 @@ fn command_argv(
         .map(String::from)
         .to_vec();
     (argv, BTreeMap::new())
-}
-
-/// `\\?\C:\p`, as Windows gives a folder's full name, as `C:\p`: `cmd` does not start in the former,
-/// but in the Windows folder instead.
-fn plain_drive_path(path: &str) -> &str {
-    match path.strip_prefix(r"\\?\") {
-        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest,
-        _ => path,
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn a_full_windows_name_is_made_plain_for_cmd() {
-    assert_eq!(plain_drive_path(r"\\?\C:\a b"), r"C:\a b");
-    assert_eq!(plain_drive_path(r"\\?\UNC\host\s"), r"\\?\UNC\host\s");
-    assert_eq!(plain_drive_path("/home/me"), "/home/me");
 }
 
 /// Where a command runs: a robotou server and the workspace's folder on its machine.

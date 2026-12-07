@@ -56,6 +56,14 @@ pub fn start(
         }
     }
 
+    // Before the app is made: its tree follows changes only when this is set by then.
+    let watch_notice = match files_watch(&config_text) {
+        Ok(watch) => {
+            robotou_files::tree::set_watch_new_trees(watch.unwrap_or(true));
+            None
+        }
+        Err(err) => Some(err),
+    };
     // Set when the saved session must not be written over (it is a remote workspace).
     let mut keep_saved = false;
     // The remote workspace that was open when this session was left.
@@ -109,13 +117,7 @@ pub fn start(
         }
         Err(err) => Some(err),
     };
-    let files_notice = match files_watch(&config_text) {
-        Ok(watch) => {
-            robotou_files::tree::set_watch_new_trees(watch.unwrap_or(true));
-            files_notice
-        }
-        Err(err) => files_notice.or(Some(err)),
-    };
+    let files_notice = files_notice.or(watch_notice);
     let hints_notice = match ui_hints(&config_text) {
         Ok(mode) => {
             if let Some(dir) = robotou_core::config::data_dir() {

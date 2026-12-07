@@ -23,6 +23,10 @@ pub const CAN_ENVIRONMENT: &str = "environment";
 /// [`Welcome::can`]: an answer too long for one frame comes in parts ([`Hello::parts`]).
 pub const CAN_PARTS: &str = "parts";
 
+/// What is between the paths of [`Op::FsWalk`]'s joined answer. No path holds it: they are relative
+/// and have no empty part.
+pub const BETWEEN_PATHS: &str = "//";
+
 /// What this server can do.
 pub const CAN: &[&str] = &[CAN_ENVIRONMENT, CAN_PARTS];
 
@@ -344,7 +348,14 @@ pub enum Op {
     },
     /// Every file under `root` with the same rules, relative and with `/`, after at most `cap`
     /// entries visited.
-    FsWalk { root: String, cap: usize },
+    FsWalk {
+        root: String,
+        cap: usize,
+        /// The files as one string, joined with [`BETWEEN_PATHS`], which is much quicker to pack
+        /// and read than a list. An older server does not know this and gives the list.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        joined: bool,
+    },
     /// Follows changes under `root` (M8-3b) on a new channel (the reply is [`Opened`]): each
     /// `Data` is one batch, the JSON of [`WatchBatch`]. The client closing the channel stops it;
     /// it ends with the connection, or with an error when the folder goes away.

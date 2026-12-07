@@ -18,6 +18,7 @@ use robotou_agent::diff;
 use robotou_agent::tools::truncate_result;
 use robotou_agent::tools::{DEFAULT_COMMAND_TIMEOUT_SECS, MAX_COMMAND_TIMEOUT_SECS};
 use robotou_browser::{Fetcher, Response};
+use robotou_core::workspace_fs::RelPath;
 use robotou_core::{Ctx, Diagnostic, PageLoad, PaneEvent, PaneId, PaneKind, Severity, SplitDir};
 use serde_json::Value;
 
@@ -27,7 +28,6 @@ use crate::app::{App, DockKind, Focus};
 pub const READ_LINES: usize = 2000;
 /// Entries `list_dir` returns.
 pub const LIST_ENTRIES: usize = 500;
-pub use robotou_core::text_search::search;
 /// Matches `search_text` returns when the call does not say.
 pub const SEARCH_DEFAULT: usize = 100;
 /// The most matches `search_text` returns.
@@ -394,10 +394,24 @@ impl App {
                 let dir = str_arg(&input, "path").unwrap_or(".").to_string();
                 match resolve(&root, &dir, false) {
                     Ok(dir) => {
+                        let Some(place) = self.command_place() else {
+                            let why = self.no_server().to_string();
+                            return self.answer_agent(chat_id, call_id, false, why);
+                        };
                         self.spawn_job(chat_id, call_id, move || {
-                            search(&root, &pattern, &dir, max)
-                                .map(|t| (true, t))
-                                .unwrap_or_else(|e| (false, e))
+                            // `resolve` gives the path where links lead.
+                            let real = fs::canonicalize(&root).unwrap_or(root);
+                            let found = RelPath::from_local(&real, &dir)
+                                .map_err(std::io::Error::other)
+                                .and_then(|dir| {
+                                    place.link.with(|c| {
+                                        c.fs_search(&place.root, dir.as_str(), &pattern, max)
+                                    })
+                                });
+                            match found {
+                                Ok(text) => (true, text),
+                                Err(e) => (false, e.to_string()),
+                            }
                         });
                         return;
                     }
@@ -907,6 +921,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use robotou_core::text_search::search;
 
     fn dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("robotou-tools-{name}-{}", std::process::id()));

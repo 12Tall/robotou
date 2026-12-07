@@ -849,3 +849,33 @@ fn a_local_command_is_a_job_of_the_sessions_tab() {
         .job_signal(&jobs[0].id, robotou_server::proto::Signal::Kill)
         .unwrap();
 }
+
+/// The agent's search in a local workspace goes through the robotou server, also when the project
+/// was opened by a link to it.
+#[cfg(unix)]
+#[test]
+fn a_local_search_goes_through_the_server() {
+    let fixture = Fixture::new();
+    let links = tempfile::tempdir().unwrap();
+    let by_link = links.path().join("project");
+    std::os::unix::fs::symlink(fixture.root(), &by_link).unwrap();
+    for root in [fixture.root(), by_link] {
+        let fake = Fake::new();
+        fake.push(tool_reply(vec![(
+            "t1",
+            "search_text",
+            json!({"pattern": "fn main", "path": "src"}),
+        )]));
+        fake.push(Reply::text(&["ok"]));
+        let mut app = App::new_with_agent(&root, &fake);
+        app.ws.active_tab_mut().docks.agent = true;
+        app.focus = Focus::Dock(DockKind::Agent);
+        let (_run, link) = crate::agent_remote::server_for_tests();
+        app.local_link = Some(link);
+        type_text(&mut app, "find it");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        wait_idle(&mut app);
+        let results = result_text(&fake, 1);
+        assert!(results[0].1.contains("src/main.rs:"), "{results:?}");
+    }
+}

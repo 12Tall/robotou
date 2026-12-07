@@ -13,7 +13,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use robotou_core::watch::{Changed, Watch};
-use robotou_core::workspace_fs::{DirEntry, FileSystemBackend, LocalBackend, RelPath};
+#[cfg(test)]
+use robotou_core::workspace_fs::LocalBackend;
+use robotou_core::workspace_fs::{DirEntry, FileSystemBackend, RelPath};
 
 /// Whether trees made from now on follow changes under their root (`[files] watch`). Off until
 /// the app sets it, so trees made in tests read only when asked.
@@ -186,8 +188,9 @@ impl Watching {
 }
 
 impl Tree {
-    /// A tree rooted at the local directory `root`. Its entries are requested at once and show up
-    /// after [`Tree::poll`].
+    /// A tree of the directory `root`, read by this process, for tests. Its entries are requested
+    /// at once and show up after [`Tree::poll`].
+    #[cfg(test)]
     pub fn new(root: &Path) -> Tree {
         Tree::with_backend(root, Arc::new(LocalBackend::new(root)))
     }
