@@ -395,6 +395,23 @@ impl FileSystemBackend for ServerFiles {
         let (source, target) = (self.path(from), self.path(to));
         self.link.with(|c| c.fs_rename(&source, &target))
     }
+
+    fn remove(&self, path: &RelPath) -> io::Result<()> {
+        // Asked again after a lost answer, it may be gone already.
+        let asked = std::cell::Cell::new(0);
+        let removed = self.link.with(|c| {
+            asked.set(asked.get() + 1);
+            c.fs_remove(&self.root, path.as_str())
+        });
+        match removed {
+            Err(e) if e.kind() == io::ErrorKind::NotFound && asked.get() > 1 => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => Err(io::Error::new(
+                e.kind(),
+                t!("the robotou server is too old to delete files; on a host, remote server install upgrades it"),
+            )),
+            other => other,
+        }
+    }
 }
 
 /// For a server that cannot say where links lead: refuses `path` when it or a folder above it is

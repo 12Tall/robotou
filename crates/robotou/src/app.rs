@@ -956,6 +956,7 @@ impl App {
                     self.plugin_file_saved(&path);
                 }
                 Request::Moved { from, to } => self.moved(from, to),
+                Request::Removed(path) => self.removed(&path),
                 Request::OpenAt { path, line, col } => {
                     let path = if path.is_absolute() {
                         path
@@ -1131,7 +1132,7 @@ impl App {
 
     /// Offers a command the app does not know to the focused pane, then to the code tab's
     /// editor. Returns true when a pane handled it.
-    fn offer_to_panes(&mut self, id: &str, args: &[String]) -> bool {
+    pub(crate) fn offer_to_panes(&mut self, id: &str, args: &[String]) -> bool {
         let mut targets = vec![self.focused_id()];
         targets.extend(self.editor_target());
         // The files panel's commands work from anywhere (the palette, the View menu), shown
@@ -1605,6 +1606,7 @@ impl App {
                 self.open_file(PathBuf::from(args.join(" ")));
             }
             "cmdline.prefill" => self.prefill_cmdline(&args),
+            "files.delete_now" => self.delete_entry(&args),
             id if id.starts_with("term.") => self.run_terminal_command(id, args)?,
             id if id.starts_with("git.") => self.run_git_command(id, args)?,
             id if id.starts_with("agent.") => self.run_agent_command(id, args)?,
@@ -2351,6 +2353,8 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("files.new_folder_prompt", "Files: new folder…"),
         CommandSpec::new("files.rename_prompt", "Files: rename the selected entry…"),
         CommandSpec::new("files.move_prompt", "Files: move the selected entry…"),
+        CommandSpec::new("files.delete", "Files: delete the selected entry (twice)")
+            .slash("files delete"),
         CommandSpec::new("files.download", "Files: download the selected file")
             .slash("files download")
             .args("[--overwrite] [local path]"),

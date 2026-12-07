@@ -489,6 +489,10 @@ impl robotou_core::workspace_fs::FileSystemBackend for DirFiles {
     fn list_files(&self, cap: usize) -> std::io::Result<Vec<robotou_core::workspace_fs::RelPath>> {
         robotou_core::workspace_fs::LocalBackend::new(&self.root).list_files(cap)
     }
+
+    fn remove(&self, path: &robotou_core::workspace_fs::RelPath) -> std::io::Result<()> {
+        robotou_core::workspace_fs::LocalBackend::new(&self.root).remove(path)
+    }
 }
 
 impl robotou_remote::RemoteFiles for DirFiles {
@@ -781,6 +785,57 @@ fn saving_a_remote_file_writes_it_on_the_host() {
     // A session does not reopen the copy as a local file.
     let session = serde_json::to_string(&app.capture()).unwrap();
     assert!(!session.contains("main.rs"), "{session}");
+}
+
+#[test]
+fn deleting_on_the_host_takes_the_copy_along_but_never_changes_it_does_not_have() {
+    let host = new_host("delete");
+    let mut app = remote_workspace_app(&scratch("local-del"), &scratch("cache-del"));
+    let copy = app.files_root().join("src").join("main.rs");
+    let folder = app.files_root().join("src").display().to_string();
+    let on_host = host.root.join("src/main.rs");
+    let delete = |app: &mut App| {
+        app.execute("files.delete_now", vec![folder.clone()])
+            .unwrap();
+        let start = Instant::now();
+        loop {
+            app.tick();
+            let said = status_line(app);
+            if said.contains("not deleted") || said.contains("deleted src") {
+                return said;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "{said}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    app.open_file(copy.clone());
+    editor_text(&mut app, &copy);
+
+    // Unsaved here.
+    app.execute("editor.insert_text", vec!["// mine\n".into()])
+        .unwrap();
+    let said = delete(&mut app);
+    assert!(said.contains("unsaved changes in main.rs"), "{said}");
+
+    // Saved here, and the host has something else.
+    std::fs::write(&on_host, "fn theirs() {}\n").unwrap();
+    app.execute("editor.save", Vec::new()).unwrap();
+    settle_files(&mut app);
+    let said = delete(&mut app);
+    assert!(said.contains("your changes to src/main.rs"), "{said}");
+    assert!(on_host.exists() && copy.exists());
+
+    app.execute("remote.revert", Vec::new()).unwrap();
+    settle_files(&mut app);
+    editor_text(&mut app, &copy);
+    let said = delete(&mut app);
+    assert!(said.contains("deleted src"), "{said}");
+    assert!(!host.root.join("src").exists() && !copy.exists());
+    assert!(state_of(&app, "src/main.rs").is_none());
+    assert!(app
+        .panes
+        .values()
+        .all(|p| p.open_file_text(&copy).is_none()));
 }
 
 #[test]

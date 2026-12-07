@@ -200,6 +200,12 @@ pub trait FileSystemBackend: Send + Sync {
         Err(unsupported(from))
     }
 
+    /// Deletes `path` for good, a folder with everything in it. A link is deleted, not what it leads
+    /// to. The root, `.git` and what is outside the root where links lead are refused.
+    fn remove(&self, path: &RelPath) -> io::Result<()> {
+        Err(unsupported(path))
+    }
+
     /// Changes under the root as they happen, for the files tree to follow (M8-3b); `None` when
     /// this backend cannot watch.
     fn watch(&self) -> io::Result<Option<crate::watch::Watch<RelPath>>> {
@@ -262,6 +268,45 @@ pub fn write_local(path: &Path, data: &[u8], overwrite: bool) -> io::Result<()> 
         let _ = std::fs::remove_file(&temp);
     }
     written
+}
+
+/// Deletes `path` under `root` on this machine; see [`FileSystemBackend::remove`].
+pub fn remove_local(root: &Path, path: &RelPath) -> io::Result<()> {
+    let refused = |why: String| Err(io::Error::new(io::ErrorKind::PermissionDenied, why));
+    let text = path.as_str();
+    if text.is_empty() {
+        return refused("the project's own folder is not deleted".into());
+    }
+    // `.GIT` is the same folder on some systems.
+    if text
+        .split('/')
+        .any(|part| part.eq_ignore_ascii_case(".git"))
+    {
+        return refused(format!("{text} belongs to git"));
+    }
+    let root = std::fs::canonicalize(root)?;
+    let target = path.to_local(&root);
+    // Where the folder it is in really is: the entry itself may be a link, which is what goes.
+    let parent = std::fs::canonicalize(target.parent().unwrap_or(&root))?;
+    let in_git = parent.strip_prefix(&root).map(|rest| {
+        rest.components()
+            .any(|c| c.as_os_str().eq_ignore_ascii_case(".git"))
+    });
+    match in_git {
+        Err(_) => return refused(format!("{text} is outside the project")),
+        Ok(true) => return refused(format!("{text} belongs to git")),
+        Ok(false) => {}
+    }
+    let kind = std::fs::symlink_metadata(&target)?.file_type();
+    if kind.is_dir() {
+        // Does not follow links inside it.
+        return std::fs::remove_dir_all(&target);
+    }
+    match std::fs::remove_file(&target) {
+        // A link to a folder is deleted as a folder on Windows.
+        Err(_) if cfg!(windows) && kind.is_symlink() => std::fs::remove_dir(&target),
+        other => other,
+    }
 }
 
 /// Moves or renames `from` to `to` on this machine, never over something else.
@@ -380,6 +425,10 @@ impl FileSystemBackend for LocalBackend {
         rename_local(&from.to_local(&self.root), &to.to_local(&self.root))
     }
 
+    fn remove(&self, path: &RelPath) -> io::Result<()> {
+        remove_local(&self.root, path)
+    }
+
     fn watch(&self) -> io::Result<Option<crate::watch::Watch<RelPath>>> {
         let root = self.root.clone();
         let watch = crate::watch::watch_dir(&self.root)?;
@@ -434,6 +483,49 @@ pub fn check_inside(root: &Path, path: &Path, shown: &str, writing: bool) -> io:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deleting_takes_the_entry_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for folder in ["a/b", ".git", "sub/.git"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        for file in ["a/b/x", "two  spaces", "two spaces", ".git/config"] {
+            std::fs::write(root.join(file), "x").unwrap();
+        }
+        std::fs::write(outside.path().join("keep"), "x").unwrap();
+        let backend = LocalBackend::new(root);
+        let remove = |path: &str| {
+            backend
+                .remove(&RelPath::parse(path).unwrap())
+                .map_err(|e| e.kind())
+        };
+        let denied = Err(io::ErrorKind::PermissionDenied);
+        for path in ["", ".git", ".GIT", ".git/config", "sub/.git"] {
+            assert_eq!(remove(path), denied, "{path:?}");
+        }
+        assert_eq!(remove("nothing"), Err(io::ErrorKind::NotFound));
+        assert_eq!(remove("two  spaces"), Ok(()));
+        assert!(root.join("two spaces").exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(outside.path(), root.join("out")).unwrap();
+            symlink(outside.path(), root.join("a/out")).unwrap();
+            symlink(".git", root.join("g")).unwrap();
+            assert_eq!(remove("out/keep"), denied);
+            assert_eq!(remove("g/config"), denied);
+            assert_eq!(remove("out"), Ok(()), "the link");
+            assert!(std::fs::symlink_metadata(root.join("out")).is_err());
+        }
+        assert_eq!(remove("a"), Ok(()), "with everything in it");
+        assert!(!root.join("a").exists());
+        assert!(outside.path().join("keep").exists());
+        assert!(root.join(".git/config").exists());
+    }
 
     #[test]
     fn parse_accepts_plain_relative_paths() {

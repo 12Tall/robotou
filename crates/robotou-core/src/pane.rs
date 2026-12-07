@@ -133,6 +133,8 @@ pub enum PaneEvent {
         /// Where it is now.
         to: PathBuf,
     },
+    /// The file or folder was deleted: an editor closes its files that have no unsaved changes.
+    Removed(PathBuf),
     /// A list of locations for the usages pane, with the text of each location's line.
     Locations {
         /// Heading of the list, e.g. `Usages` or `Definitions`.
@@ -221,6 +223,8 @@ pub enum Request {
         /// Where it is now.
         to: PathBuf,
     },
+    /// A file or folder of the workspace was deleted (by the files panel).
+    Removed(PathBuf),
     /// Open a read-only text buffer in the editor, e.g. a diff.
     OpenScratch {
         /// Title shown in the sub-tab, e.g. `diff: src/main.rs`.
@@ -306,6 +310,11 @@ impl Ctx {
             from: from.into(),
             to: to.into(),
         });
+    }
+
+    /// Says that the workspace's file or folder `path` was deleted.
+    pub fn removed(&mut self, path: impl Into<PathBuf>) {
+        self.requests.push(Request::Removed(path.into()));
     }
 
     /// Requests that a read-only scratch buffer is opened in the editor.

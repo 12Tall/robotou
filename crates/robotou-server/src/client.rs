@@ -598,6 +598,16 @@ impl Client {
         .map(drop)
     }
 
+    /// Deletes `path` under `root` for good, a folder with everything in it; `Unsupported` from a
+    /// server that cannot.
+    pub fn fs_remove(&self, root: &str, path: &str) -> io::Result<()> {
+        self.request(Op::FsRemove {
+            root: root.into(),
+            path: path.into(),
+        })
+        .map(drop)
+    }
+
     /// Follows changes under `root` (M8-3b): batches of paths relative to it, with `/`. Dropping
     /// the watch closes its channel, which stops it on the server; it ends with the connection.
     pub fn fs_watch(&self, root: &str) -> io::Result<robotou_core::watch::Watch<String>> {

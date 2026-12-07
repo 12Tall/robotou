@@ -934,6 +934,10 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
             in_background(conn, rid, move || crate::files::rename(&from, &to));
             Ok(())
         }
+        Op::FsRemove { root, path } => {
+            in_background(conn, rid, move || crate::files::remove(&root, &path));
+            Ok(())
+        }
         Op::FsSearch {
             root,
             dir,

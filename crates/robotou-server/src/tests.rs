@@ -679,6 +679,14 @@ fn files_go_both_ways_through_the_server_with_their_checks() {
     assert_eq!(files, [".gitignore", "big.bin", "src/empty"]);
     let found = client.fs_search(&root, "", "^small$", 10).unwrap();
     assert!(found.starts_with("big.bin:1:"), "{found}");
+    client.fs_remove(&root, "src").unwrap();
+    assert_eq!(client.fs_stat(&at("src/empty")).unwrap(), None);
+    for (path, kind) in [
+        ("src", std::io::ErrorKind::NotFound),
+        ("", std::io::ErrorKind::PermissionDenied),
+    ] {
+        assert_eq!(client.fs_remove(&root, path).unwrap_err().kind(), kind);
+    }
     // No temporary files were left beside the saved ones.
     let left = std::fs::read_dir(dir.path())
         .unwrap()

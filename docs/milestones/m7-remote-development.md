@@ -7,8 +7,8 @@
 
 Status: **done**, and carried on by M8. The open boxes were checked against the code on 2026-12-07:
 each is ticked, with what covers it when that came later, or says what is missing. Still missing:
-deleting files in the files tree and searching a project's text from the UI (both also in local
-workspaces), and a test on a real network fault. The master specification is
+searching a project's text from the UI (also in local workspaces), and a test on a real network
+fault. The master specification is
 [m7-remote-development-plan.md](m7-remote-development-plan.md); the architecture decision is
 [ADR 0001](../architecture/adr-0001-remote-transport.md) (accepted 2026-11-30).
 
@@ -172,7 +172,7 @@ edited through a local cache (ADR 0001, revision 2026-11-30).
 Carried from M7.1: remote workspace creation and root selection, and the files tree and
 go-to-file through a remote backend.
 
-- [ ] Delete: the files tree has no command for it, in local workspaces neither (plan: FILES-DELETE).
+- [x] Delete, in local workspaces too: Delete twice in the files tree (2026-12-07).
 - [x] Structured remote directory listing, read, stat, write, create and rename.
   - [x] `robotou_remote::sftp`, an SFTP v3 client written for robotou, as ADR 0001 chose. It speaks
         over the stdin/stdout of `ssh -s <host> sftp`, with the same non-interactive options as

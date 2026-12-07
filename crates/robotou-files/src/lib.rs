@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
 use ratatui::buffer::Buffer as Screen;
 use ratatui::crossterm::event::{
@@ -73,7 +74,16 @@ pub struct FilesPane {
     open_when_made: Option<PathBuf>,
     /// A move to tell the app about once it is done, so editors follow it.
     moving: Option<(PathBuf, PathBuf)>,
+    /// The entry Delete was pressed on once, and when it was pressed last.
+    delete_armed: Option<(PathBuf, Instant)>,
+    /// An entry being deleted, to tell the app about once it is gone.
+    deleting: Option<PathBuf>,
 }
+
+/// A second Delete sooner than this is the key held down.
+const HELD_DOWN: Duration = Duration::from_millis(600);
+/// How long the first Delete waits for the second.
+const CONFIRM_WITHIN: Duration = Duration::from_secs(10);
 
 type LocalFiles = dyn Fn(&Path) -> Arc<dyn FileSystemBackend> + Send + Sync;
 
@@ -136,6 +146,8 @@ impl FilesPane {
             dragging: None,
             open_when_made: None,
             moving: None,
+            delete_armed: None,
+            deleting: None,
         }
     }
 
@@ -361,6 +373,9 @@ impl FilesPane {
         {
             return Handled::No;
         }
+        if key.code != KeyCode::Delete {
+            self.delete_armed = None;
+        }
         let rows = self.tree.rows();
         let index = self.index_in(&rows);
         let current = &rows[index];
@@ -411,6 +426,7 @@ impl FilesPane {
             KeyCode::Char('N') => self.new_prompt("files new_folder ", ctx),
             KeyCode::F(2) => self.rename_prompt(ctx),
             KeyCode::Char('m') => self.move_prompt(ctx),
+            KeyCode::Delete => self.delete(ctx),
             _ => return Handled::No,
         }
         Handled::Yes
@@ -477,6 +493,58 @@ impl FilesPane {
         ctx.run(
             "cmdline.prefill",
             vec![format!("files rename {rel} --to {name}")],
+        );
+    }
+
+    /// Delete: asks, and a second one on the same entry deletes it. The app looks first whether
+    /// something unsaved would be lost, and comes back with `files.delete_now`.
+    fn delete(&mut self, ctx: &mut Ctx) {
+        let Some(rel) = self.selected_rel() else {
+            return ctx.notify(t!("select a file or a folder"));
+        };
+        let now = Instant::now();
+        if let Some((path, last)) = &mut self.delete_armed {
+            let since = now.duration_since(*last);
+            if *path == self.selected && since < CONFIRM_WITHIN {
+                if since < HELD_DOWN {
+                    *last = now;
+                    return;
+                }
+                self.delete_armed = None;
+                let path = self.selected.to_string_lossy().into_owned();
+                return ctx.run("files.delete_now", vec![path]);
+            }
+        }
+        self.delete_armed = Some((self.selected.clone(), now));
+        let folder = self.selected_file().is_none();
+        ctx.notify(if folder {
+            t!(
+                "Delete again deletes {path} for good, with everything in it, hidden files too",
+                path = rel
+            )
+        } else {
+            t!("Delete again deletes {path} for good", path = rel)
+        });
+    }
+
+    /// Deletes the entry at `path`, as it is: no command line has split it into words.
+    fn delete_now(&mut self, path: &Path, ctx: &mut Ctx) {
+        let rel = match RelPath::from_local(self.root(), path) {
+            Ok(rel) if !rel.as_str().is_empty() => rel,
+            _ => return ctx.notify(t!("select a file or a folder")),
+        };
+        if self.transfer.is_none() {
+            self.deleting = Some(path.to_path_buf());
+        }
+        let parent = path.parent().map(Path::to_path_buf);
+        let backend = self.backend.clone();
+        self.start(
+            ctx,
+            t!("deleting {path}…", path = rel),
+            move || match backend.remove(&rel) {
+                Ok(()) => Ok((t!("deleted {path}", path = rel), parent)),
+                Err(e) => Err(t!("not deleted: {e}", e)),
+            },
         );
     }
 
@@ -754,8 +822,13 @@ impl FilesPane {
         self.transfer = None;
         let open = self.open_when_made.take();
         let moved = self.moving.take();
+        let deleted = self.deleting.take();
+        let deleting = deleted.is_some();
         match result {
             Ok((message, select)) => {
+                if let Some(path) = deleted {
+                    ctx.removed(path);
+                }
                 if let Some((from, to)) = moved {
                     ctx.moved(from, to);
                 }
@@ -763,15 +836,22 @@ impl FilesPane {
                     ctx.open_file(path);
                 }
                 if let Some(path) = select {
-                    if let Some(dir) = path.parent() {
-                        self.tree.set_expanded(dir, true);
+                    if let Some(dir) = path.parent().filter(|dir| dir.starts_with(self.root())) {
+                        let dir = dir.to_path_buf();
+                        self.tree.set_expanded(&dir, true);
                     }
                     self.restore_selection = Some(path);
                     self.refresh();
                 }
                 ctx.notify(message);
             }
-            Err(message) => ctx.notify(message),
+            Err(message) => {
+                // Part of a folder may be gone.
+                if deleting {
+                    self.refresh();
+                }
+                ctx.notify(message);
+            }
         }
         true
     }
@@ -971,6 +1051,7 @@ impl Pane for FilesPane {
             ("N", "new folder…", "files.new_folder_prompt"),
             ("e", "rename… (F2)", "files.rename_prompt"),
             ("m", "move to…", "files.move_prompt"),
+            ("x", "delete… (Delete twice)", "files.delete"),
             ("r", "refresh", "files.refresh"),
             ("u", "upload a file here", "files.upload_prompt"),
             ("d", "download the file", "files.download_prompt"),
@@ -1063,6 +1144,11 @@ impl Pane for FilesPane {
             "files.rename" | "files.move" => self.relocate(args, ctx),
             "files.rename_prompt" => self.rename_prompt(ctx),
             "files.move_prompt" => self.move_prompt(ctx),
+            "files.delete" => self.delete(ctx),
+            "files.delete_now" => match args {
+                [path] => self.delete_now(Path::new(path), ctx),
+                _ => return false,
+            },
             _ => return false,
         }
         true
@@ -1569,6 +1655,81 @@ mod tests {
         // A row's tooltip: its path and what to do with it.
         let tip = pane.tooltip(1, row_of(&pane, "main.rs")).unwrap();
         assert_eq!(tip[0], "src/main.rs");
+    }
+
+    #[test]
+    fn an_entry_is_deleted_by_a_second_delete_and_not_by_a_key_held_down() {
+        let project = Project::new("delete");
+        let mut pane = ready(FilesPane::new(&project.0));
+        let later = |pane: &mut FilesPane| {
+            let (_, last) = pane.delete_armed.as_mut().expect("armed");
+            *last = last.checked_sub(HELD_DOWN).unwrap();
+        };
+        let runs = |requests: &[Request]| {
+            requests.iter().find_map(|r| match r {
+                Request::Run { command, args } => {
+                    Some((command.as_str().to_string(), args.clone()))
+                }
+                _ => None,
+            })
+        };
+        // Not the project itself.
+        assert_eq!(
+            notes(&press(&mut pane, KeyCode::Delete)),
+            ["select a file or a folder"]
+        );
+        let src = row_of(&pane, "src");
+        click(&mut pane, src, false);
+        let said = notes(&press(&mut pane, KeyCode::Delete));
+        assert!(
+            said[0].starts_with("Delete again deletes src for good, with"),
+            "{said:?}"
+        );
+        // Held down: nothing. Another key, or another entry: asked again.
+        assert!(press(&mut pane, KeyCode::Delete).is_empty());
+        later(&mut pane);
+        press(&mut pane, KeyCode::Down);
+        assert!(pane.delete_armed.is_none());
+        let row = row_of(&pane, "README.md");
+        click(&mut pane, row, false);
+        assert_eq!(
+            notes(&press(&mut pane, KeyCode::Delete)),
+            ["Delete again deletes README.md for good"]
+        );
+        later(&mut pane);
+        let readme = project.0.join("README.md");
+        assert_eq!(
+            runs(&press(&mut pane, KeyCode::Delete)),
+            Some((
+                "files.delete_now".into(),
+                vec![readme.display().to_string()]
+            ))
+        );
+        assert!(readme.exists(), "the app looks for unsaved changes first");
+
+        let mut ctx = Ctx::new();
+        pane.run_command(
+            "files.delete_now",
+            &[readme.display().to_string()],
+            &mut ctx,
+        );
+        pane.wait_transfer(&mut ctx);
+        let requests = ctx.take_requests();
+        assert!(
+            requests.contains(&Request::Removed(readme.clone())),
+            "{requests:?}"
+        );
+        assert_eq!(notes(&requests).last().unwrap(), "deleted README.md");
+        assert!(!readme.exists() && project.0.join("src").exists());
+        let said = copy(
+            &mut pane,
+            "files.delete_now",
+            &[&readme.display().to_string()],
+        );
+        assert!(
+            said.last().unwrap().starts_with("not deleted: "),
+            "{said:?}"
+        );
     }
 
     #[test]
