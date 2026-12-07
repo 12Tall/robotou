@@ -30,7 +30,14 @@ $password = 'Rb1-' + [guid]::NewGuid().ToString('N')
 Set-Content -NoNewline -Encoding ascii -Path (Join-Path $Dir 'password') -Value $password
 New-LocalUser -Name 'robotou-pw' -PasswordNeverExpires `
     -Password (ConvertTo-SecureString $password -AsPlainText -Force) | Out-Null
-Add-LocalGroupMember -Group 'Users' -Member 'robotou-pw' -ErrorAction SilentlyContinue
+# Windows Server 2025 lets only administrators and `OpenSSH Users` in (AllowGroups).
+foreach ($group in 'Users', 'OpenSSH Users') {
+    if (Get-LocalGroup $group -ErrorAction SilentlyContinue) {
+        Add-LocalGroupMember -Group $group -Member 'robotou-pw'
+    }
+}
+Select-String -Path "$env:ProgramData\ssh\sshd_config" -Pattern '^\s*(Allow|Deny|Password|Match)' |
+    ForEach-Object { $_.Line }
 
 $known = Join-Path $Dir 'known_hosts'
 for ($i = 0; $i -lt 30; $i++) {
@@ -60,3 +67,16 @@ Host win win-new win-password
 
 & ssh -F (Join-Path $Dir 'ssh_config') -o BatchMode=yes win -- echo ssh-ok
 if ($LASTEXITCODE -ne 0) { throw 'cannot log in to the local sshd' }
+
+# The password works without robotou, so that a test that fails is about robotou.
+$ask = Join-Path $Dir 'ask.cmd'
+"@type ""$(Join-Path $Dir 'password')""" | Set-Content -Encoding ascii $ask
+$env:SSH_ASKPASS = $ask
+$env:SSH_ASKPASS_REQUIRE = 'force'
+& ssh -F (Join-Path $Dir 'ssh_config') -o NumberOfPasswordPrompts=1 win-password -- echo password-ok
+$code = $LASTEXITCODE
+Remove-Item Env:SSH_ASKPASS, Env:SSH_ASKPASS_REQUIRE
+if ($code -ne 0) {
+    Get-WinEvent -LogName OpenSSH/Operational -MaxEvents 15 | Format-List TimeCreated, Message
+    throw 'robotou-pw cannot log in with its password'
+}
