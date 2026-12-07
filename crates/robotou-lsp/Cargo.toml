@@ -15,6 +15,10 @@ toml.workspace = true
 tracing.workspace = true
 anyhow.workspace = true
 
+[dev-dependencies]
+# This crate itself, for the tests in `tests/`.
+robotou-lsp = { path = ".", features = ["testing"] }
+
 [features]
 # Fake language server for tests of this crate and of the app.
 testing = []

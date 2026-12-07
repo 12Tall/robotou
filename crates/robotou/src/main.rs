@@ -206,6 +206,15 @@ fn main() -> Result<()> {
     }
 
     let _log = logging::init();
+    // Connected while the first screen is made: a language server is started from the UI's thread,
+    // which should not wait for the robotou server to start.
+    if let Some(link) = local_link.clone() {
+        std::thread::spawn(move || {
+            if let Err(e) = link.client() {
+                tracing::warn!("no robotou server on this machine: {e}");
+            }
+        });
+    }
     // The vaults' passphrase is remembered in the system's credential store, unless
     // `[vault] remember = false`.
     if remember::enabled(&persist::user_config_text()) {
@@ -223,8 +232,7 @@ fn main() -> Result<()> {
                 tracing::warn!("cannot enter {}: {e}", folder.display());
             }
         }
-        let mut app = persist::start(&next.session, fresh);
-        app.local_link = local_link.clone();
+        let mut app = persist::start(&next.session, fresh, local_link.clone());
         fresh = false;
         workspaces::set_last_session(&next.session);
         workspaces::remember(workspaces::Place::Local(app.files_root()));

@@ -2953,6 +2953,7 @@ name = "robotou-dap"
 version = "0.1.0"
 dependencies = [
  "robotou-core",
+ "robotou-dap",
  "robotou-lsp",
  "serde_json",
  "tracing",
@@ -3013,6 +3014,7 @@ dependencies = [
  "anyhow",
  "lsp-types",
  "robotou-core",
+ "robotou-lsp",
  "serde",
  "serde_json",
  "toml",

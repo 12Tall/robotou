@@ -1,9 +1,11 @@
 //! A started program for a language server or debug adapter: its pipes and how to stop it.
-//! A program on this machine is a [`Child`]; one on a host (through robotou's server) brings
-//! its own [`Process`].
+//! Programs are started by a robotou server, on this machine or a host, which brings the
+//! [`Process`]; only tests start one as a [`Child`].
 
 use std::io::{self, Read, Write};
+#[cfg(any(test, feature = "testing"))]
 use std::path::Path;
+#[cfg(any(test, feature = "testing"))]
 use std::process::Child;
 
 /// How a started program is watched and stopped.
@@ -14,6 +16,7 @@ pub trait Process: Send {
     fn kill(&mut self);
 }
 
+#[cfg(any(test, feature = "testing"))]
 impl Process for Child {
     fn ended(&mut self) -> io::Result<bool> {
         self.try_wait().map(|status| status.is_some())
@@ -33,7 +36,8 @@ pub struct Started {
     pub process: Box<dyn Process>,
 }
 
-/// Starts `argv` on this machine in `cwd` (see [`crate::client::spawn_process`]).
+/// Starts `argv` as a child in `cwd`, for tests (see [`crate::client::spawn_process`]).
+#[cfg(any(test, feature = "testing"))]
 pub fn start_local(argv: &[String], cwd: &Path) -> io::Result<Started> {
     let mut child = crate::client::spawn_process(argv, cwd)?;
     let stdin = child

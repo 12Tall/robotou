@@ -15,7 +15,7 @@ use robotou_core::{
     DockVisibility, HitMap, LspPos, Pane, PaneEvent, PaneId, PaneKind, Request, SplitDir, Tab,
     Workspace,
 };
-use robotou_lsp::{LspConfig, LspManager};
+use robotou_lsp::LspManager;
 use serde_json::Value;
 
 use crate::agent_tools::AgentJob;
@@ -362,7 +362,7 @@ impl App {
             press_target: None,
             last_click: None,
             clicks: 0,
-            lsp: LspManager::new(LspConfig::none(), PathBuf::from(".")),
+            lsp: LspManager::none(),
             problems: BTreeMap::new(),
             jumps_back: Vec::new(),
             lsp_origin: None,

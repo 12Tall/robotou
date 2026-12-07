@@ -7,6 +7,7 @@
 //! reverse.
 
 use std::io::{self, BufReader, Read, Write};
+#[cfg(any(test, feature = "testing"))]
 use std::path::Path;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -15,7 +16,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use robotou_lsp::framing::{read_message, write_message};
-use robotou_lsp::process::{start_local, Process, Started};
+#[cfg(any(test, feature = "testing"))]
+use robotou_lsp::process::start_local;
+use robotou_lsp::process::{Process, Started};
 use robotou_lsp::UriMap;
 use serde_json::{json, Value};
 
@@ -50,7 +53,8 @@ pub struct DapClient {
 }
 
 impl DapClient {
-    /// Starts `argv` in `cwd` and talks to it over its stdio.
+    /// Starts `argv` as a child in `cwd`, for tests, and talks to it over its stdio.
+    #[cfg(any(test, feature = "testing"))]
     pub fn spawn(argv: &[String], cwd: &Path, map: Option<Arc<UriMap>>) -> io::Result<DapClient> {
         Ok(DapClient::over(start_local(argv, cwd)?, map))
     }

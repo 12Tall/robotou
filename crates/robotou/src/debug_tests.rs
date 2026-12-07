@@ -27,7 +27,7 @@ fn debug_app(name: &str) -> (App, PathBuf) {
     let text: String = (1..=10).map(|n| format!("line {n}\n")).collect();
     std::fs::write(&main, text).unwrap();
     let mut app = App::new_with_root(&root);
-    app.debug.spawn = |_, _, map| Ok(robotou_dap::testing::fake_adapter_mapped(map).0);
+    app.debug.spawn = |_, _, _| Ok(robotou_dap::testing::fake_adapter_mapped(None).0);
     app.open_file(main.clone());
     wait(&mut app, "the file never opened", |app| {
         app.panes
@@ -286,7 +286,9 @@ fn the_app_debugs_a_real_program_with_gdb() {
     assert!(built.success());
 
     let mut app = App::new_with_root(&root);
-    app.debug.spawn = |argv, cwd, map| robotou_dap::DapClient::spawn(argv, cwd, map);
+    let (_run, link) = crate::agent_remote::server_for_tests();
+    app.local_link = Some(link);
+    app.debug.spawn = crate::debug::spawn_here;
     app.open_file(source.clone());
     wait(&mut app, "the file never opened", |app| {
         app.panes
@@ -338,4 +340,30 @@ fn the_app_debugs_a_real_program_with_gdb() {
     }
     assert!(screen(&mut app).contains("sum is 5"));
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A program on this machine (a language server, the debug adapter) is started by the robotou
+/// server: in its folder, talking over its streams, and gone when it is stopped.
+#[cfg(unix)]
+#[test]
+fn a_program_here_is_started_through_the_server() {
+    use std::io::{Read as _, Write as _};
+    let (run, link) = crate::agent_remote::server_for_tests();
+    let start = |argv: &[&str]| {
+        let argv: Vec<String> = argv.iter().map(|a| a.to_string()).collect();
+        robotou_remote::server_process::start_here(&link, &argv, run.path())
+    };
+    let mut started = start(&["sh", "-c", "pwd; cat"]).unwrap();
+    started.stdin.write_all(b"said\n").unwrap();
+    let want = format!("{}\nsaid\n", run.path().canonicalize().unwrap().display());
+    let mut got = vec![0; want.len()];
+    started.stdout.read_exact(&mut got).unwrap();
+    assert_eq!(String::from_utf8_lossy(&got), want);
+    assert!(!started.process.ended().unwrap());
+    started.process.kill();
+    assert_eq!(started.stdout.read(&mut [0; 8]).unwrap(), 0, "it ended");
+    assert!(started.process.ended().unwrap());
+
+    let missing = start(&["robotou-no-such-program"]).err().unwrap();
+    assert_eq!(missing.kind(), std::io::ErrorKind::NotFound, "{missing}");
 }

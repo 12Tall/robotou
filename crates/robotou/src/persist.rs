@@ -33,7 +33,11 @@ pub fn set_language(config_text: &str) -> Option<String> {
 
 /// Starts the app for real: keys from defaults plus the user keymap, then the saved session
 /// unless `fresh`. A session that cannot be read starts fresh with a message.
-pub fn start(session_name: &str, fresh: bool) -> App {
+pub fn start(
+    session_name: &str,
+    fresh: bool,
+    local_link: Option<std::sync::Arc<robotou_remote::HostLink>>,
+) -> App {
     // First, so that every message from here on is in it.
     let config_text = user_config_text();
     let language_notice = set_language(&config_text);
@@ -82,7 +86,12 @@ pub fn start(session_name: &str, fresh: bool) -> App {
     app.persist = !keep_saved;
     let (config, lsp_notice) = user_lsp_config();
     let root = app.files_root();
-    app = app.with_lsp(LspManager::new(config, root.clone()));
+    app.local_link = local_link.clone();
+    app = app.with_lsp(LspManager::with_spawner(
+        config,
+        root.clone(),
+        crate::remote::local_lsp_spawner(local_link),
+    ));
     // The agent reads its providers and `[agent]` section from the same config file.
     let config_text = user_config_text();
     let mut remote_notice = None;

@@ -2326,7 +2326,7 @@ fn remote_debugging_on_a_real_host() {
         "[[remote.hosts]]\nid = 'dbg'\ndestination = '{host}'\nroot = '{root}'\n"
     ))
     .unwrap();
-    app.debug.spawn = |argv, cwd, map| robotou_dap::DapClient::spawn(argv, cwd, map);
+    app.debug.spawn = |_, _, _| panic!("not started here");
     app.execute("remote.open", vec!["dbg".into()]).unwrap();
     wait_until(&mut app, "the workspace never opened", |app| {
         app.tick();

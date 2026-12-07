@@ -4,8 +4,12 @@
 //! forwards everything else to the manager through a shared channel.
 
 use std::collections::HashMap;
-use std::io::{self, BufRead, BufReader, Read, Write};
+#[cfg(any(test, feature = "testing"))]
+use std::io;
+use std::io::{BufRead, BufReader, Read, Write};
+#[cfg(any(test, feature = "testing"))]
 use std::path::Path;
+#[cfg(any(test, feature = "testing"))]
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::thread;
@@ -84,8 +88,9 @@ pub struct Client {
 }
 
 impl Client {
-    /// Starts a server process in `cwd`. On Windows a missing program is retried as `<name>.cmd`,
+    /// Starts a server process as a child in `cwd`, for tests. On Windows a missing program is retried as `<name>.cmd`,
     /// which is how npm installs servers such as typescript-language-server.
+    #[cfg(any(test, feature = "testing"))]
     pub fn spawn(
         id: ClientId,
         argv: &[String],
@@ -97,6 +102,7 @@ impl Client {
 
     /// [`Client::spawn`] for a server that sees the project under other paths (on a remote host,
     /// behind `ssh`): every message is rewritten by `map` on its way out and back.
+    #[cfg(any(test, feature = "testing"))]
     pub fn spawn_mapped(
         id: ClientId,
         argv: &[String],
@@ -142,7 +148,7 @@ impl Client {
         Client::from_io_mapped(id, reader, writer, events, None)
     }
 
-    /// [`Client::from_io`] with messages rewritten by `map` (see [`Client::spawn_mapped`]).
+    /// [`Client::from_io`] with messages rewritten by `map` (a server that sees the project under other paths).
     pub fn from_io_mapped(
         id: ClientId,
         reader: Box<dyn Read + Send>,
@@ -237,6 +243,7 @@ impl Drop for Client {
 
 /// Spawns `argv[0]` with `argv[1..]` as arguments, in `cwd`, with all three standard streams
 /// piped.
+#[cfg(any(test, feature = "testing"))]
 pub fn spawn_process(argv: &[String], cwd: &Path) -> io::Result<Child> {
     let Some(program) = argv.first() else {
         return Err(io::Error::new(
