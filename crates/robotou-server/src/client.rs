@@ -18,7 +18,7 @@ use crate::place::Place;
 use crate::proto::{
     read_frame, write_frame, Closed, Environment, FileEntry, FileStat, FileVersion, Frame, Hello,
     HostInfo, Kind, Op, Opened, Reply, Request, SessionInfo, Signal, Welcome, WriteBase,
-    CAN_ENVIRONMENT, CHUNK, VERSION,
+    CAN_ENVIRONMENT, CHUNK, MAX_REPLY, VERSION,
 };
 use crate::window::{Taken, Window};
 
@@ -183,6 +183,7 @@ fn handshake(
             &Hello {
                 version: VERSION,
                 token,
+                parts: true,
             },
         ),
     )
@@ -745,24 +746,48 @@ fn kind_of(code: &str) -> io::ErrorKind {
     }
 }
 
+/// Gives `reply` to the one waiting for it.
+fn hand_on(shared: &Shared, reply: Reply) {
+    // Registered before the reply is handed on, so the channel's first data, which may come right
+    // behind it, has somewhere to go.
+    for id in reply.opened() {
+        let (tx, rx) = channel();
+        let window = Arc::new(Window::default());
+        lock(&shared.channels).insert(id, ChannelEnd { tx, window });
+        lock(&shared.opened).insert(id, rx);
+    }
+    if let Some(waiter) = lock(&shared.replies).remove(&reply.id) {
+        let _ = waiter.send(reply);
+    }
+}
+
 /// Reads the connection until it ends, handing out what comes.
 fn read_all(shared: &Shared, mut reader: Box<dyn Read + Send>) {
+    // Long answers on their way, by request.
+    let mut parts: HashMap<u64, Vec<u8>> = HashMap::new();
     while let Ok(Some(frame)) = read_frame(&mut reader) {
         match frame.kind {
             Kind::Reply => {
                 let Ok(reply) = frame.parse::<Reply>() else {
                     break;
                 };
-                // Registered before the reply is handed on, so the channel's first data, which
-                // may come right behind it, has somewhere to go.
-                for id in reply.opened() {
-                    let (tx, rx) = channel();
-                    let window = Arc::new(Window::default());
-                    lock(&shared.channels).insert(id, ChannelEnd { tx, window });
-                    lock(&shared.opened).insert(id, rx);
+                hand_on(shared, reply);
+            }
+            Kind::Part => {
+                let Ok((id, last, bytes)) = frame.parse_part() else {
+                    break;
+                };
+                let whole = parts.entry(id).or_default();
+                if whole.len() + bytes.len() > MAX_REPLY {
+                    break;
                 }
-                if let Some(waiter) = lock(&shared.replies).remove(&reply.id) {
-                    let _ = waiter.send(reply);
+                whole.extend_from_slice(bytes);
+                if last {
+                    let whole = parts.remove(&id).unwrap_or_default();
+                    let Ok(reply) = serde_json::from_slice::<Reply>(&whole) else {
+                        break;
+                    };
+                    hand_on(shared, reply);
                 }
             }
             Kind::Data => {

@@ -224,6 +224,7 @@ fn an_unknown_request_is_refused_and_the_connection_goes_on() {
             &Hello {
                 version: VERSION,
                 token,
+                parts: false,
             },
         ),
     )
@@ -254,6 +255,7 @@ fn clients_without_the_token_or_of_another_version_are_refused() {
                 &Hello {
                     version,
                     token: token.into(),
+                    parts: false,
                 },
             ),
         )
@@ -1224,4 +1226,41 @@ fn a_server_is_started_once_the_one_stopping_has_let_go_of_the_place() {
     let local = connect_with(&place, Environment::here(), serve_there).unwrap();
     assert_eq!(local.on_a_thread, None);
     local.client.stop().unwrap();
+}
+
+/// A folder with more in it than one frame names: the answer comes in parts, or as an error to a
+/// client that does not take them. It used to be dropped, and the client waited for ever.
+#[test]
+fn an_answer_too_long_for_a_frame_comes_in_parts() {
+    let server = TestServer::start();
+    let project = tempfile::tempdir().unwrap();
+    let mut names: Vec<String> = (0..6000)
+        .map(|n| format!("{n:04}-{}", "long".repeat(50)))
+        .collect();
+    for name in &names {
+        std::fs::write(project.path().join(name), "").unwrap();
+    }
+    let root = project.path().to_string_lossy().into_owned();
+    let client = Client::connect(&server.place).unwrap();
+    let mut listed = client.fs_walk(&root, 100_000).unwrap();
+    listed.sort();
+    names.sort();
+    assert!(listed == names, "{} of {} files", listed.len(), names.len());
+    client.info().expect("the connection goes on");
+
+    let stream = server.place.connect().unwrap();
+    let hello = Hello {
+        version: VERSION,
+        token: server.place.read_token().unwrap(),
+        parts: false,
+    };
+    write_frame(&mut &stream, &Frame::json(Kind::Hello, &hello)).unwrap();
+    read_frame(&mut &stream).unwrap().unwrap();
+    let ask = serde_json::json!({"id": 7, "op": "fs_walk", "root": root, "cap": 100_000});
+    write_frame(&mut &stream, &Frame::json(Kind::Request, &ask)).unwrap();
+    let frame = read_frame(&mut &stream).unwrap().unwrap();
+    assert_eq!(frame.kind, Kind::Reply);
+    let refused: serde_json::Value = frame.parse().unwrap();
+    assert_eq!(refused["id"], 7);
+    assert_eq!(refused["error"]["code"], "too_large", "{refused}");
 }

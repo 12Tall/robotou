@@ -20,8 +20,11 @@ pub const VERSION: u32 = 2;
 /// [`Welcome::can`]: `Spawn` and `JobStart` take a whole environment.
 pub const CAN_ENVIRONMENT: &str = "environment";
 
+/// [`Welcome::can`]: an answer too long for one frame comes in parts ([`Hello::parts`]).
+pub const CAN_PARTS: &str = "parts";
+
 /// What this server can do.
-pub const CAN: &[&str] = &[CAN_ENVIRONMENT];
+pub const CAN: &[&str] = &[CAN_ENVIRONMENT, CAN_PARTS];
 
 /// A whole environment, for a program to run as if the client had started it. It can hold keys:
 /// it is never written to disk, and `Debug` shows only how many variables it has.
@@ -53,6 +56,9 @@ pub const DETACHED: &str = "detached";
 /// The largest body a frame may carry. A bigger one ends the connection.
 pub const MAX_BODY: usize = 1 << 20;
 
+/// The longest answer sent in parts.
+pub const MAX_REPLY: usize = 64 << 20;
+
 /// The most bytes one [`Kind::Data`] frame carries, so frames of different channels interleave.
 pub const CHUNK: usize = 64 * 1024;
 
@@ -81,6 +87,8 @@ pub enum Kind {
     Request = 3,
     /// Server → client: [`Reply`].
     Reply = 4,
+    /// Server → client: a part of a [`Reply`] too long for one frame (see [`Frame::part`]).
+    Part = 5,
     /// Either way: bytes on a channel (see [`Frame::data`]).
     Data = 8,
     /// Either way: the reader of a channel takes this many more bytes (see [`Frame::credit`]).
@@ -96,6 +104,7 @@ impl Kind {
             2 => Kind::Welcome,
             3 => Kind::Request,
             4 => Kind::Reply,
+            5 => Kind::Part,
             8 => Kind::Data,
             9 => Kind::Credit,
             10 => Kind::Close,
@@ -138,6 +147,23 @@ impl Frame {
         body.extend_from_slice(&channel.to_be_bytes());
         body.extend_from_slice(bytes);
         Frame::new(Kind::Data, body)
+    }
+
+    /// A part of the answer to request `id`: the 8-byte id, 1 when it is the last part, the bytes.
+    pub fn part(id: u64, last: bool, bytes: &[u8]) -> Frame {
+        let mut body = Vec::with_capacity(9 + bytes.len());
+        body.extend_from_slice(&id.to_be_bytes());
+        body.push(u8::from(last));
+        body.extend_from_slice(bytes);
+        Frame::new(Kind::Part, body)
+    }
+
+    /// A `Part` frame's request, whether it is the last, and its bytes.
+    pub fn parse_part(&self) -> io::Result<(u64, bool, &[u8])> {
+        match self.body.split_first_chunk::<8>() {
+            Some((id, [last, rest @ ..])) => Ok((u64::from_be_bytes(*id), *last != 0, rest)),
+            _ => Err(invalid("a bad part".into())),
+        }
     }
 
     /// The reader of `channel` takes `bytes` more: the id, then a 4-byte count.
@@ -226,6 +252,9 @@ pub struct Hello {
     /// `robotou server stdio`, which puts the token in on its way to the server.
     #[serde(default)]
     pub token: String,
+    /// The client takes an answer in parts ([`Kind::Part`]); an older one would end the connection.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub parts: bool,
 }
 
 /// The server's answer to [`Hello`].
@@ -609,6 +638,7 @@ mod tests {
             &Hello {
                 version: VERSION,
                 token: "ab".into(),
+                parts: false,
             },
         );
         write_frame(&mut wire, &hello).unwrap();

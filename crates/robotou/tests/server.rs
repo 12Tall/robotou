@@ -364,3 +364,46 @@ fn git_on_this_machine_runs_through_the_server() {
     });
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+#[ignore = "starts a detached server process; run explicitly"]
+fn a_large_tree_is_listed_through_the_server() {
+    use robotou_core::workspace_fs::{FileSystemBackend, LocalBackend};
+    use robotou_remote::server_files::{Link, ServerFiles};
+    let dir = std::env::temp_dir().join(format!("robotou-walk-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let project = dir.join("project");
+    for d in 0..500 {
+        let folder = project.join(format!("module-{:02}/part-{d:03}", d % 50));
+        std::fs::create_dir_all(&folder).unwrap();
+        for f in 0..100 {
+            std::fs::write(folder.join(format!("some_file_name_{f}.rs")), "").unwrap();
+        }
+    }
+    let place = robotou_server::Place::at(dir.join("run"));
+    let link = std::sync::Arc::new(robotou_remote::HostLink::new(move || {
+        let environment = robotou_server::proto::Environment::here();
+        robotou_server::local::connect_at(&place, Path::new(EXE), environment)
+            .map(|local| Link::client(local.client))
+    }));
+    let median = |files: &dyn FileSystemBackend| {
+        let mut took: Vec<Duration> = (0..11)
+            .map(|_| {
+                let since = std::time::Instant::now();
+                assert_eq!(files.list_files(100_000).unwrap().len(), 50_000);
+                since.elapsed()
+            })
+            .collect();
+        took.sort();
+        took[5]
+    };
+    let here = median(&LocalBackend::new(&project));
+    let through = median(&ServerFiles::on(link, &project.to_string_lossy()));
+    // Printed, not checked: CI's machines vary.
+    println!("50,000 files: {here:?} here, {through:?} through the server");
+    assert_eq!(server(&dir.join("run"), &["stop"]).0, 0);
+    wait_until("the server stopped", || {
+        server(&dir.join("run"), &["status"]).0 == 3
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
