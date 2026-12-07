@@ -61,6 +61,11 @@ kept jobs, terminals and port forwards; the server is required on hosts (opening
 or with an older one, offers to install or upgrade it), and Windows hosts get git and language
 servers. The Sessions tab manages a workspace's terminals and jobs here and on the host.
 
+## Next stage: M10 One architecture
+
+Started 2026-12-07; see [M10](milestones/m10-local-server.md). Local workspaces go through a robotou
+server on this machine, as remote ones do through their host's, and the separate local code is removed.
+
 ## Follow-up backlog
 
 ### Existing feature completeness
