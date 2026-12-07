@@ -9,7 +9,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
 
-use crate::proto::Signal;
+use crate::proto::{Environment, Signal};
 
 /// What a program and what it started use, all together.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,16 +164,20 @@ pub struct Pipes {
 }
 
 impl Proc {
-    /// Starts `argv` in `cwd` with `env` added.
+    /// Starts `argv` in `cwd` with `env` added to `environment`, or to this process's.
     pub fn spawn(
         argv: &[String],
         cwd: &str,
         env: &BTreeMap<String, String>,
+        environment: Option<&Environment>,
     ) -> io::Result<(Proc, Pipes)> {
         let (program, args) = argv
             .split_first()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "nothing to run"))?;
         let mut command = Command::new(program);
+        if let Some(whole) = environment {
+            command.env_clear().envs(&whole.0);
+        }
         command
             .args(args)
             .envs(env)
@@ -381,7 +385,7 @@ mod tests {
     #[test]
     fn a_programs_usage_counts_what_it_started() {
         let argv = ["sh", "-c", "sh -c 'while :; do :; done' & sleep 5"].map(String::from);
-        let (proc, _pipes) = Proc::spawn(&argv, "", &BTreeMap::new()).unwrap();
+        let (proc, _pipes) = Proc::spawn(&argv, "", &BTreeMap::new(), None).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(700));
         let usage = proc.usage().expect("usage on Linux");
         proc.signal(Signal::Kill);

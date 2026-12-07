@@ -800,6 +800,7 @@ fn welcome(server: &Server, conn: &Conn) -> bool {
             server: env!("CARGO_PKG_VERSION").to_string(),
             error,
             info,
+            can: crate::proto::CAN.iter().map(|c| c.to_string()).collect(),
         },
     ));
     !refused
@@ -953,8 +954,14 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
             std::thread::spawn(move || receive(&conn, channel, upload, &rx));
             Ok(())
         }
-        Op::Spawn { argv, cwd, env } => {
-            let (process, pipes) = match crate::process::Proc::spawn(&argv, &cwd, &env) {
+        Op::Spawn {
+            argv,
+            cwd,
+            env,
+            environment,
+        } => {
+            let started = crate::process::Proc::spawn(&argv, &cwd, &env, environment.as_ref());
+            let (process, pipes) = match started {
                 Ok(started) => started,
                 Err(e) => return conn.reply(&io_error(rid, &e)),
             };
@@ -981,12 +988,13 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
             argv,
             cwd,
             env,
+            environment,
             name,
             workspace,
         } => {
             let place = conn.place.clone();
             in_background(conn, rid, move || {
-                crate::jobs::start(&place, argv, cwd, env, name, workspace)
+                crate::jobs::start(&place, argv, cwd, env, environment, name, workspace)
                     .map(|id| serde_json::json!({ "id": id }))
             });
             Ok(())

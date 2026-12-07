@@ -226,3 +226,60 @@ fn a_kept_job_outlives_the_server_and_its_output_is_read_after() {
     wait_until("the server stopped", || server(&dir, &["status"]).0 == 3);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Whether a file under `dir` holds `text`.
+fn in_a_file(dir: &Path, text: &str) -> bool {
+    std::fs::read_dir(dir).unwrap().flatten().any(|entry| {
+        let path = entry.path();
+        if path.is_dir() {
+            return in_a_file(&path, text);
+        }
+        std::fs::read(&path).is_ok_and(|b| String::from_utf8_lossy(&b).contains(text))
+    })
+}
+
+#[test]
+#[ignore = "starts a detached server process; run explicitly"]
+fn a_kept_job_gets_the_clients_environment_and_it_is_in_no_file() {
+    let dir = std::env::temp_dir().join(format!("robotou-env-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let place = robotou_server::Place::at(&dir);
+    let key = "robotou-test-key-5521";
+    let mut environment = robotou_server::proto::Environment::here();
+    environment.0.insert("ROBOTOU_TEST_KEY".into(), key.into());
+    let client = robotou_server::Client::connect_or_start(&place, Path::new(EXE))
+        .and_then(|c| c.with_environment(environment))
+        .unwrap();
+    // Says whether it has the key, and runs on while the files are looked at.
+    let argv: Vec<String> = if cfg!(windows) {
+        [
+            "cmd",
+            "/c",
+            "(if defined ROBOTOU_TEST_KEY echo has-it)& ping -n 60 127.0.0.1 >nul",
+        ]
+        .map(String::from)
+        .to_vec()
+    } else {
+        ["sh", "-c", "echo ${ROBOTOU_TEST_KEY:+has-it}; sleep 60"]
+            .map(String::from)
+            .to_vec()
+    };
+    let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+    let id = client
+        .job_start(&argv, &cwd, &Default::default(), "env", "/w")
+        .unwrap();
+    wait_until("the job has the key", || {
+        server(&dir, &["logs", &id]).1.contains("has-it")
+    });
+    assert!(in_a_file(&dir, "has-it"), "its files are looked at");
+    assert!(!in_a_file(&dir, key), "the key was written to disk");
+    client
+        .job_signal(&id, robotou_server::proto::Signal::Kill)
+        .unwrap();
+    wait_until("the job ended", || {
+        !server(&dir, &["jobs"]).1.contains("running")
+    });
+    client.stop().unwrap();
+    wait_until("the server stopped", || server(&dir, &["status"]).0 == 3);
+    let _ = std::fs::remove_dir_all(&dir);
+}

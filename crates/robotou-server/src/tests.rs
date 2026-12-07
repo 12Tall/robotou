@@ -1024,6 +1024,7 @@ fn a_request_on_a_connection_that_ended_fails_instead_of_waiting_for_ever() {
         server: String::new(),
         error: None,
         info: None,
+        can: Vec::new(),
     };
     write_frame(&mut greeting, &Frame::json(Kind::Welcome, &welcome)).unwrap();
     let client = Client::over(std::io::Cursor::new(greeting), std::io::sink()).unwrap();
@@ -1032,6 +1033,13 @@ fn a_request_on_a_connection_that_ended_fails_instead_of_waiting_for_ever() {
         assert!(since.elapsed() < Duration::from_secs(10), "not ended");
         std::thread::sleep(Duration::from_millis(1));
     }
+    // It did not say it can: it would use its own environment without a word.
+    let environment = crate::proto::Environment::here();
+    let refused = client.clone().with_environment(environment);
+    assert_eq!(
+        refused.err().map(|e| e.kind()),
+        Some(std::io::ErrorKind::Unsupported)
+    );
     let (tx, rx) = channel();
     std::thread::spawn(move || tx.send(client.tcp("127.0.0.1", 1).map(drop)));
     let result = rx
@@ -1041,4 +1049,49 @@ fn a_request_on_a_connection_that_ended_fails_instead_of_waiting_for_ever() {
         result.unwrap_err().kind(),
         std::io::ErrorKind::ConnectionAborted
     );
+}
+
+#[test]
+fn programs_and_jobs_run_in_the_environment_of_the_client_that_gives_one() {
+    use crate::proto::Environment;
+    let server = TestServer::start();
+    // Set by cargo for this process, and so for the server in it.
+    let theirs = "CARGO_MANIFEST_DIR";
+    assert!(std::env::var_os(theirs).is_some());
+    let mut mine = Environment::here();
+    mine.0.remove(theirs);
+    mine.0.insert("ROBOTOU_TEST_KEY".into(), "k-31".into());
+    assert!(!format!("{mine:?}").contains("k-31"), "not in logs");
+    let line = if cfg!(windows) {
+        "echo [%ROBOTOU_TEST_KEY%] [%ROBOTOU_TEST_MORE%]& if defined CARGO_MANIFEST_DIR echo theirs"
+    } else {
+        "echo \"[$ROBOTOU_TEST_KEY] [$ROBOTOU_TEST_MORE] ${CARGO_MANIFEST_DIR:+theirs}\""
+    };
+    let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+    let more = std::collections::BTreeMap::from([("ROBOTOU_TEST_MORE".into(), "added".into())]);
+    let wait = Duration::from_secs(20);
+
+    let plain = server.client();
+    let ran = plain.run(&shell(line), &cwd, &more, b"", wait).unwrap();
+    let out = String::from_utf8_lossy(&ran.stdout).into_owned();
+    assert!(out.contains("theirs") && !out.contains("k-31"), "{out}");
+
+    let client = server.client().with_environment(mine).unwrap();
+    let ran = client.run(&shell(line), &cwd, &more, b"", wait).unwrap();
+    let out = String::from_utf8_lossy(&ran.stdout).into_owned();
+    assert!(
+        out.contains("[k-31] [added]") && !out.contains("theirs"),
+        "{out}"
+    );
+
+    let id = client
+        .job_start(&shell(line), &cwd, &more, "env", "/w")
+        .unwrap();
+    let (out, job) = job_output(&client, &id, 0, true);
+    let out = String::from_utf8_lossy(&out);
+    assert!(
+        out.contains("[k-31] [added]") && !out.contains("theirs"),
+        "{out}"
+    );
+    assert_eq!(job.env, more, "only what was added is kept");
 }

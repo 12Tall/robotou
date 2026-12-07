@@ -22,7 +22,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::place::Place;
-use crate::proto::Signal;
+use crate::proto::{Environment, Signal};
 
 /// Output kept per job, in bytes; past it the oldest part goes.
 pub const OUT_CAP: u64 = 16 << 20;
@@ -134,12 +134,14 @@ pub fn use_keeper(exe: PathBuf) {
     let _ = KEEPER_EXE.set(exe);
 }
 
-/// Starts `argv` in `cwd` as a job of `workspace` called `name`: its id.
+/// Starts `argv` in `cwd` as a job of `workspace` called `name`: its id. `environment` becomes the
+/// keeper's own, which the job inherits, so it is in no file.
 pub fn start(
     place: &Place,
     argv: Vec<String>,
     cwd: String,
     env: BTreeMap<String, String>,
+    environment: Option<Environment>,
     name: String,
     workspace: String,
 ) -> io::Result<String> {
@@ -189,12 +191,12 @@ pub fn start(
                 "--dir".into(),
                 place.dir().to_string_lossy().into_owned(),
             ];
-            crate::client::start_apart(exe, &args)?;
+            crate::client::start_apart(exe, &args, environment.as_ref())?;
         }
         None => {
             let place = place.clone();
             let id = id.clone();
-            std::thread::spawn(move || keep(&place, &id));
+            std::thread::spawn(move || keep(&place, &id, environment.as_ref()));
         }
     }
     Ok(id)
@@ -393,8 +395,9 @@ impl Out {
     }
 }
 
-/// The keeper of job `id`: runs it, writes its output and its end. Returns when it has ended.
-pub fn keep(place: &Place, id: &str) {
+/// The keeper of job `id`: runs it (in `environment`, or this process's), writes its output and its
+/// end. Returns when it has ended.
+pub fn keep(place: &Place, id: &str, environment: Option<&Environment>) {
     let Ok(dir) = job_dir(place, id) else {
         return;
     };
@@ -414,7 +417,8 @@ pub fn keep(place: &Place, id: &str) {
         info.keeper = None;
         let _ = write_info(&dir, &info);
     };
-    let (process, pipes) = match crate::process::Proc::spawn(&info.argv, &info.cwd, &info.env) {
+    let started = crate::process::Proc::spawn(&info.argv, &info.cwd, &info.env, environment);
+    let (process, pipes) = match started {
         Ok(started) => started,
         Err(e) => {
             let _ = fs::write(dir.join("out"), format!("{}: {e}\n", info.argv[0]));

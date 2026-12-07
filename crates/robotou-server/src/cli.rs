@@ -98,7 +98,7 @@ fn run(args: &[String]) -> Result<i32, String> {
         // The keeper of a job, started by the server (see `crate::jobs`).
         Some("keep") => {
             let id = rest.get(1).ok_or_else(usage)?;
-            crate::jobs::keep(&place, id);
+            crate::jobs::keep(&place, id, None);
             Ok(0)
         }
         Some("jobs") => {
