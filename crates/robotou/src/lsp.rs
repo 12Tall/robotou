@@ -382,6 +382,11 @@ impl App {
                 (loc, text)
             })
             .collect();
+        self.show_places(title, with_text);
+    }
+
+    /// The same for places whose lines are known.
+    pub(crate) fn show_places(&mut self, title: &str, items: Vec<(Location, String)>) {
         let id = match self.find_center_pane(&PaneKind::Usages) {
             Some(id) => id,
             None => self.open_center_pane(PaneKind::Usages),
@@ -391,7 +396,7 @@ impl App {
             id,
             &PaneEvent::Locations {
                 title: title.to_string(),
-                items: with_text,
+                items,
             },
         );
     }

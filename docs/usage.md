@@ -16,6 +16,7 @@ Alt+F12 for the terminal. Panes are separated by a line; the focused pane's titl
 | Pane sub-tabs | Alt+Left / Alt+Right |
 | Open file | Ctrl+Shift+N, or `open <path>` |
 | Find / replace | Ctrl+F / Ctrl+R |
+| Find a text in the project's files, here or on a host; Enter on a line opens it | Ctrl+Shift+F, or `project find <text>` (`project find --regex <pattern>`) |
 | Save file | Ctrl+S |
 | It changed on disk since you opened it, so it was not saved: save yours over it | `editor overwrite` |
 | The same: take the file on disk instead (undo brings yours back) | `editor revert` |
@@ -31,6 +32,11 @@ Alt+F12 for the terminal. Panes are separated by a line; the focused pane's titl
 | Quit, ending its terminals | `quit` (editor: Ctrl+Shift+Q or Alt+Q) |
 | Quit, leaving its terminals running (`robotou` resumes) | `detach` (Ctrl+Alt+D) |
 | Show bindings | `keys` |
+
+`project find <text>` lists the project's lines with that text, up to 1000. Capitals matter only when the text
+has one. It reads the files as they are saved, and leaves out what `.gitignore` does, files over 1 MiB
+and files that are not UTF-8 text. A new search replaces one still running. In a terminal that cannot
+tell Ctrl+Shift+F from Ctrl+F, use the Edit menu or type `project find`.
 
 The keys above are JetBrains'. For VS Code's, set the preset in `config.toml` (it is read at
 start; restart robotou after changing it):
