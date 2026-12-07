@@ -259,7 +259,7 @@ impl App {
         let ssh = self.remote.ssh.clone();
         let (tx, rx) = channel();
         std::thread::spawn(move || {
-            let result =
+            let result = robotou_remote::askpass::may_ask(|| {
                 install(&job, &transport, &ssh, &AtomicBool::new(false)).and_then(|path| {
                     if job.upgrade {
                         // The server running is the old one: stopped, the next connection starts
@@ -269,7 +269,8 @@ impl App {
                     } else {
                         Ok(t!("installed the robotou server: {path}", path))
                     }
-                });
+                })
+            });
             let _ = tx.send(result);
         });
         self.remote.deploy.running = Some((destination.clone(), rx));
@@ -312,12 +313,14 @@ impl App {
         {
             let destination = destination.clone();
             std::thread::spawn(move || {
-                let out = transport.run(
-                    &destination,
-                    &line,
-                    Duration::from_secs(60),
-                    &AtomicBool::new(false),
-                );
+                let out = robotou_remote::askpass::may_ask(|| {
+                    transport.run(
+                        &destination,
+                        &line,
+                        Duration::from_secs(60),
+                        &AtomicBool::new(false),
+                    )
+                });
                 let result = match out {
                     Ok(out) if out.status == Some(0) => Ok(t!(
                         "removed the robotou server from {destination}",

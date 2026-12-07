@@ -1,5 +1,5 @@
-//! What a login needs of the user: a host's password when it does not take a key, and trust in the
-//! key of a host not seen before. The popups, and connecting again with the answer. `ssh` gets it through [`robotou_remote::askpass`].
+//! What a login needs of the user: a host's password when it does not take a key, a key's passphrase,
+//! a one-time code, and trust in the key of a host not seen before. The popups, and connecting again with the answer. `ssh` gets it through [`robotou_remote::askpass`].
 
 use std::sync::{Arc, OnceLock};
 
@@ -7,7 +7,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use robotou_core::clipboard::Clipboard;
 use robotou_core::i18n::tr;
 use robotou_core::t;
-use robotou_remote::{Askpass, ConnectionState, NewKey, SshError, Wanted};
+use robotou_remote::{Askpass, CodeAsked, ConnectionState, NewKey, SshError, Wanted};
 use zeroize::Zeroizing;
 
 use crate::app::App;
@@ -24,10 +24,19 @@ pub(crate) fn shared() -> Option<Arc<Askpass>> {
         .clone()
 }
 
-/// The popup that asks for a password.
+/// What the popup asks for.
+#[derive(Debug)]
+enum Secret {
+    /// A password or passphrase: robotou connects again with it.
+    Kept(Wanted),
+    /// A code, for the run of `ssh` that waits for it.
+    Once(CodeAsked),
+}
+
+/// The popup that asks for a password, a passphrase or a code.
 pub struct PasswordState {
     destination: String,
-    wanted: Wanted,
+    secret: Secret,
     text: Zeroizing<String>,
 }
 
@@ -35,19 +44,41 @@ impl std::fmt::Debug for PasswordState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PasswordState")
             .field("destination", &self.destination)
-            .field("wanted", &self.wanted)
+            .field("secret", &self.secret)
             .finish_non_exhaustive()
     }
 }
 
 impl PasswordState {
     pub fn new(destination: &str, wanted: Wanted) -> PasswordState {
+        PasswordState::asking(destination, Secret::Kept(wanted))
+    }
+
+    /// The popup for a code.
+    pub fn code(destination: &str, asked: CodeAsked) -> PasswordState {
+        PasswordState::asking(destination, Secret::Once(asked))
+    }
+
+    fn asking(destination: &str, secret: Secret) -> PasswordState {
         PasswordState {
             destination: destination.into(),
-            wanted,
+            secret,
             // Room enough that typing does not leave copies behind as it grows.
             text: Zeroizing::new(String::with_capacity(256)),
         }
+    }
+
+    pub fn title(&self) -> &'static str {
+        match &self.secret {
+            Secret::Kept(wanted) if wanted.passphrase => " SSH key passphrase ",
+            Secret::Kept(_) => " SSH password ",
+            Secret::Once(_) => " SSH code ",
+        }
+    }
+
+    /// Whether Enter on nothing means something: to go on without the key.
+    fn may_be_empty(&self) -> bool {
+        matches!(&self.secret, Secret::Kept(wanted) if wanted.passphrase)
     }
 
     /// What was typed, as the popup shows it.
@@ -57,9 +88,34 @@ impl PasswordState {
 
     /// What the popup says below the input.
     pub fn rows(&self) -> Vec<String> {
-        let who = &self.wanted.who;
         let mut rows = vec![String::new()];
-        if self.wanted.wrong {
+        let wanted = match &self.secret {
+            Secret::Kept(wanted) => wanted,
+            Secret::Once(CodeAsked { who, prompt, .. }) => {
+                rows.push(t!("{who} asks:", who));
+                rows.push(format!("  {prompt}"));
+                rows.push(String::new());
+                rows.push(
+                    tr("Used once and not kept; each connection may ask for a new one").into(),
+                );
+                return rows;
+            }
+        };
+        let who = &wanted.who;
+        if wanted.passphrase {
+            rows.push(if wanted.wrong {
+                tr("That passphrase did not open the key; try again").into()
+            } else {
+                tr("The key has a passphrase:").into()
+            });
+            rows.push(format!("  {who}"));
+            rows.push(tr("Enter on nothing goes on without this key").into());
+        } else if wanted.wrong && wanted.with_code {
+            rows.push(t!(
+                "{who} refused the password or the code; type the password again",
+                who
+            ));
+        } else if wanted.wrong {
             rows.push(t!("{who} refused that password; try again", who));
         } else {
             rows.push(t!("{who} did not take a key: type its password", who));
@@ -120,15 +176,35 @@ impl HostKeyState {
 }
 
 impl App {
-    /// Opens a popup when the connection stopped for want of a password or of trust in the host's
-    /// key, once nothing else has the keyboard. True when it opened.
+    /// Opens a popup when the connection stopped for want of a password, a passphrase or trust in the
+    /// host's key, or waits for a code, once nothing else has the keyboard. Closes the one for a code
+    /// nobody waits for any more. True when something changed.
     pub(crate) fn ask_for_login(&mut self) -> bool {
+        if let Mode::Password(PasswordState {
+            secret: Secret::Once(asked),
+            ..
+        }) = &self.mode
+        {
+            let waiting = self
+                .remote
+                .askpass
+                .as_ref()
+                .is_some_and(|askpass| askpass.is_waiting(asked));
+            if !waiting {
+                self.mode = Mode::Normal;
+            }
+            return !waiting;
+        }
         let (Some(conn), Some(askpass), Mode::Normal) =
             (&self.remote.connection, &self.remote.askpass, &self.mode)
         else {
             return false;
         };
         let destination = conn.destination();
+        if let Some(asked) = askpass.code_asked(destination) {
+            self.mode = Mode::Password(PasswordState::code(destination, asked));
+            return true;
+        }
         let popup = match conn.state() {
             ConnectionState::AuthRequired(SshError::AuthRequired(_)) => askpass
                 .take_wanted(destination)
@@ -190,18 +266,15 @@ impl App {
         conn.connect();
     }
 
-    /// Keys of the password popup: Enter connects with it, Esc gives up.
+    /// Keys of the password popup: Enter goes on with it, Esc gives up.
     pub(crate) fn handle_password_key(&mut self, key: KeyEvent) {
         let Mode::Password(state) = &mut self.mode else {
             return;
         };
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
-            KeyCode::Esc => {
-                self.mode = Mode::Normal;
-                self.cancel_login();
-            }
-            KeyCode::Enter if !state.text.is_empty() => self.use_password(),
+            KeyCode::Esc => self.give_up_login(),
+            KeyCode::Enter if !state.text.is_empty() || state.may_be_empty() => self.use_password(),
             KeyCode::Backspace => {
                 state.text.pop();
             }
@@ -218,7 +291,7 @@ impl App {
         }
     }
 
-    /// Connects again with the password typed; a folder that was to open still does.
+    /// Gives the code typed to the `ssh` that waits, or connects again with the password; a folder that was to open still does.
     fn use_password(&mut self) {
         let Mode::Password(state) = std::mem::take(&mut self.mode) else {
             return;
@@ -231,8 +304,29 @@ impl App {
         if conn.destination() != state.destination {
             return;
         }
-        askpass.set(&state.destination, &state.wanted.who, state.text);
+        match state.secret {
+            Secret::Once(asked) => return askpass.give_code(&asked, Some(state.text)),
+            Secret::Kept(wanted) if wanted.passphrase => {
+                askpass.set_passphrase(&state.destination, &wanted.who, state.text)
+            }
+            Secret::Kept(wanted) => askpass.set(&state.destination, &wanted.who, state.text),
+        }
         conn.connect();
+    }
+
+    /// Closes the popup without an answer.
+    pub(crate) fn give_up_login(&mut self) {
+        if let (
+            Mode::Password(PasswordState {
+                secret: Secret::Once(asked),
+                ..
+            }),
+            Some(askpass),
+        ) = (std::mem::take(&mut self.mode), &self.remote.askpass)
+        {
+            askpass.give_code(&asked, None);
+        }
+        self.cancel_login();
     }
 
     /// No answer: the status line goes on saying what the login needs, and nothing opens by itself

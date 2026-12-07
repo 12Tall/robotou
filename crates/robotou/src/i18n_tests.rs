@@ -112,7 +112,7 @@ fn chrome() -> BTreeSet<String> {
             "dev",
             robotou_remote::Wanted {
                 who: "deb@dev".into(),
-                wrong: false,
+                ..Default::default()
             },
         )),
         Mode::HostKey(crate::ssh_password::HostKeyState::new(

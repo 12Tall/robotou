@@ -530,7 +530,15 @@ a host that is not in `known_hosts`, robotou shows its key's fingerprint; type `
 old key with `ssh-keygen -R <host>` and connect again. Keys and the agent are tried first. When the host does not take them but takes a
 password, robotou asks for it and connects again; a wrong one is asked for again, not resent. The
 password is kept in memory only, for reconnecting, until `ssh disconnect` or quitting. This needs
-OpenSSH 8.4 or newer here. A key's passphrase (use `ssh-add`) and one-time codes are not asked for.
+OpenSSH 8.4 or newer here.
+
+A key with a passphrase that is not in the agent is asked about the same way, and the passphrase is
+kept like a password; Enter on nothing goes on without that key. A host that wants a **one-time code**
+is answered while it waits, for about two minutes. A code is never kept, and robotou logs in more than
+once (to look at the host, then to reach its server), so it may ask for another one; when the host
+takes each code only once, wait for the next. On Linux and macOS, `ControlMaster auto` with
+`ControlPath` and `ControlPersist` in `~/.ssh/config` makes one login do. When such a connection
+drops, connect again with `ssh connect`: work in the background never asks for a code.
 
 | Action | Command |
 | --- | --- |
@@ -550,7 +558,7 @@ OpenSSH 8.4 or newer here. A key's passphrase (use `ssh-add`) and one-time codes
 | Stop forwarding / list forwards | `remote unforward <port>` / `remote forwards` |
 | Connect only (pick a host) | `ssh connect` |
 | Connect to a host directly | `ssh connect <alias or user@host>` |
-| Disconnect, and forget the host's password | `ssh disconnect` |
+| Disconnect, and forget the host's password and passphrases | `ssh disconnect` |
 | Show the connection | `ssh status` |
 
 While connected, the status line shows the host and what it has, e.g.
