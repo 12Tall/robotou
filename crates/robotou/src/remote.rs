@@ -372,6 +372,21 @@ fn server_lsp_spawner(
     })
 }
 
+/// Language servers on this machine, through its robotou server.
+pub(crate) fn local_lsp_spawner(
+    link: Option<Arc<robotou_remote::HostLink>>,
+) -> robotou_lsp::Spawner {
+    Box::new(move |id, argv, cwd, events| {
+        let link = link
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other(t!("no connection to the robotou server")))?;
+        let started = robotou_remote::server_process::start_here(link, argv, cwd)?;
+        Ok(robotou_lsp::Client::over(
+            id, started, &argv[0], events, None,
+        ))
+    })
+}
+
 /// Language servers for a workspace without a server link: each start fails with the reason.
 fn no_lsp_spawner() -> robotou_lsp::Spawner {
     Box::new(|_, _, _, _| {

@@ -1,9 +1,11 @@
-//! Programs that talk over their standard streams (language servers, the debug adapter),
-//! started on a host by its robotou server (M8-4b) on the connection the workspace's files use.
+//! Programs that talk over their standard streams (language servers, the debug adapter), started
+//! by a robotou server: on a host (M8-4b), on the connection the workspace's files use, or on this
+//! machine (M10-4).
 
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use robotou_lsp::process::{Process, Started};
 use robotou_server::proto::Signal;
@@ -22,25 +24,80 @@ pub fn start_on_host(
     windows: bool,
 ) -> io::Result<Started> {
     let cwd = crate::server_files::host_root(root);
-    let spawn = |argv: &[String]| link.with(|c| c.spawn(argv, &cwd, &Default::default()));
     let process = if windows {
-        match spawn(argv) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound && !argv.is_empty() => {
-                let mut again = argv.to_vec();
-                again[0] = format!("{}.cmd", argv[0]);
-                spawn(&again).map_err(|_| e)?
-            }
-            other => other?,
-        }
+        spawn(link, argv, &cwd, true)?
     } else {
         let words: Vec<&str> = argv.iter().map(String::as_str).collect();
         let line = crate::quote::sh_command(&words);
         let shell = ["sh", "-c", "exec \"${SHELL:-sh}\" -lc \"$1\"", "sh", &line]
             .map(String::from)
             .to_vec();
-        spawn(&shell)?
+        spawn(link, &shell, &cwd, false)?
     };
     Ok(started(process))
+}
+
+/// Starts `argv` on this machine in `cwd`, through its server on `link`, which gives it robotou's
+/// environment: no login shell is needed to find it. It is called on the UI's thread, so it waits
+/// at most [`START_LIMIT`]; a program that starts later is stopped.
+pub fn start_here(
+    link: &Arc<HostLink>,
+    argv: &[String],
+    cwd: &std::path::Path,
+) -> io::Result<Started> {
+    // The server is in a folder of its own.
+    let cwd = std::path::absolute(cwd)?;
+    let cwd = cwd
+        .to_str()
+        .ok_or_else(|| io::Error::other(format!("{} is not valid Unicode", cwd.display())))?
+        .to_string();
+    let (link, argv) = (Arc::clone(link), argv.to_vec());
+    within(START_LIMIT, move || {
+        spawn(&link, &argv, &cwd, cfg!(windows))
+    })
+    .map(started)
+}
+
+/// How long the start of a program on this machine may take.
+const START_LIMIT: Duration = Duration::from_secs(10);
+
+/// The program that `start` gives, when it does within `limit`; one that comes later is stopped.
+fn within(
+    limit: Duration,
+    start: impl FnOnce() -> io::Result<robotou_server::Process> + Send + 'static,
+) -> io::Result<robotou_server::Process> {
+    // Nothing is held in the channel: a program is taken at once, or comes back as not sent.
+    let (tx, rx) = std::sync::mpsc::sync_channel(0);
+    std::thread::spawn(move || {
+        if let Err(std::sync::mpsc::SendError(Ok(late))) = tx.send(start()) {
+            let late: robotou_server::Process = late;
+            let _ = late.signal(Signal::Kill);
+        }
+    });
+    rx.recv_timeout(limit).unwrap_or_else(|_| {
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "the robotou server does not answer",
+        ))
+    })
+}
+
+/// Starts `argv` in `cwd`, on Windows trying `<name>.cmd` too.
+fn spawn(
+    link: &HostLink,
+    argv: &[String],
+    cwd: &str,
+    windows: bool,
+) -> io::Result<robotou_server::Process> {
+    let start = |argv: &[String]| link.with(|c| c.spawn(argv, cwd, &Default::default()));
+    match start(argv) {
+        Err(e) if windows && e.kind() == io::ErrorKind::NotFound && !argv.is_empty() => {
+            let mut again = argv.to_vec();
+            again[0] = format!("{}.cmd", argv[0]);
+            start(&again).map_err(|_| e)
+        }
+        other => other,
+    }
 }
 
 /// The streams and handle of `process`.

@@ -11,6 +11,10 @@ robotou-lsp = { path = "../robotou-lsp" }
 serde_json.workspace = true
 tracing.workspace = true
 
+[dev-dependencies]
+# This crate itself, for the tests in `tests/`.
+robotou-dap = { path = ".", features = ["testing"] }
+
 [features]
 # A fake debug adapter for tests of this crate and of the app.
-testing = []
+testing = ["robotou-lsp/testing"]

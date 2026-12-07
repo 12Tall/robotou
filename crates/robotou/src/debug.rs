@@ -21,8 +21,10 @@ use robotou_lsp::UriMap;
 
 use crate::app::App;
 
-/// Starts a debug adapter: its command, the directory, the path map for a remote one.
-pub type SpawnAdapter = fn(&[String], &Path, Option<Arc<UriMap>>) -> io::Result<DapClient>;
+/// Starts a debug adapter on this machine, through its server: the link, the adapter's command,
+/// the directory.
+pub type SpawnAdapter =
+    fn(Option<&Arc<robotou_remote::HostLink>>, &[String], &Path) -> io::Result<DapClient>;
 
 /// Starts a debug adapter on the remote workspace's host, through its server: the link, the
 /// adapter's command, the folder on the host, whether it is Windows, the path map.
@@ -33,6 +35,17 @@ pub type SpawnOnHost = fn(
     bool,
     Option<Arc<UriMap>>,
 ) -> io::Result<DapClient>;
+
+/// Starts a debug adapter on this machine, through its server.
+pub fn spawn_here(
+    link: Option<&Arc<robotou_remote::HostLink>>,
+    argv: &[String],
+    cwd: &Path,
+) -> io::Result<DapClient> {
+    let link = link.ok_or_else(|| io::Error::other(t!("no connection to the robotou server")))?;
+    robotou_remote::server_process::start_here(link, argv, cwd)
+        .map(|started| DapClient::over(started, None))
+}
 
 /// The adapter used: gdb's built-in DAP server (GDB 14 or later).
 pub const GDB_DAP: [&str; 4] = ["gdb", "-q", "-i", "dap"];
@@ -70,7 +83,7 @@ impl DebugState {
                 // A test never starts a real debugger by accident.
                 |_, _, _| Err(io::Error::other("this test did not set DebugState::spawn"))
             } else {
-                |argv, cwd, map| DapClient::spawn(argv, cwd, map)
+                spawn_here
             },
             spawn_on_host: if cfg!(test) {
                 |_, _, _, _, _| {
@@ -309,7 +322,7 @@ impl App {
             Some((link, host_root, windows)) => {
                 (self.debug.spawn_on_host)(link, &self.debug.adapter, host_root, *windows, map)
             }
-            None => (self.debug.spawn)(&self.debug.adapter, &root, map),
+            None => (self.debug.spawn)(self.local_link.as_ref(), &self.debug.adapter, &root),
         };
         let client = match started {
             Ok(client) => client,

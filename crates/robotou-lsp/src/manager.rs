@@ -100,12 +100,19 @@ pub struct LspManager {
 }
 
 impl LspManager {
-    /// A manager that starts real server processes. `workspace` is the fallback project root.
+    /// A manager without servers.
+    pub fn none() -> LspManager {
+        let refuse: Spawner = Box::new(|_, _, _, _| Err(io::Error::other("no language servers")));
+        LspManager::with_spawner(LspConfig::none(), PathBuf::from("."), refuse)
+    }
+
+    /// A manager that starts servers as children, for tests.
+    #[cfg(any(test, feature = "testing"))]
     pub fn new(config: LspConfig, workspace: PathBuf) -> LspManager {
         LspManager::with_spawner(config, workspace, Box::new(Client::spawn))
     }
 
-    /// A manager with its own way of starting servers. Tests use this to plug in fake servers.
+    /// A manager that starts servers with `spawner`. `workspace` is the fallback project root.
     pub fn with_spawner(config: LspConfig, workspace: PathBuf, spawner: Spawner) -> LspManager {
         let (events_tx, events_rx) = channel();
         LspManager {
