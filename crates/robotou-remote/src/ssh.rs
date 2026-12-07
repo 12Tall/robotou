@@ -109,6 +109,12 @@ pub trait Transport: Send + Sync {
         timeout: Duration,
         cancel: &AtomicBool,
     ) -> Result<RunOutput, SshError>;
+
+    /// The system `ssh` behind this transport, when it is one: with it a connection probes the
+    /// host and connects to its server in one login ([`crate::login`]). Fakes have none.
+    fn open_ssh(&self) -> Option<&OpenSsh> {
+        None
+    }
 }
 
 /// No questions at all: how `ssh` runs unless it can ask robotou for passwords.
@@ -237,6 +243,10 @@ pub fn check_destination(destination: &str) -> Result<(), SshError> {
 }
 
 impl Transport for OpenSsh {
+    fn open_ssh(&self) -> Option<&OpenSsh> {
+        Some(self)
+    }
+
     fn run(
         &self,
         destination: &str,
@@ -300,7 +310,7 @@ fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> thread::JoinHandle<Vec<u8
 }
 
 /// Waits for `child`, killing it when `timeout` passes or `cancel` is set.
-fn wait(
+pub(crate) fn wait(
     child: &mut Child,
     timeout: Duration,
     cancel: &AtomicBool,

@@ -544,11 +544,13 @@ OpenSSH 8.4 or newer here.
 
 A key with a passphrase that is not in the agent is asked about the same way, and the passphrase is
 kept like a password; Enter on nothing goes on without that key. A host that wants a **one-time code**
-is answered while it waits, for about two minutes. A code is never kept, and robotou logs in more than
-once (to look at the host, then to reach its server), so it may ask for another one; when the host
-takes each code only once, wait for the next. On Linux and macOS, `ControlMaster auto` with
-`ControlPath` and `ControlPersist` in `~/.ssh/config` makes one login do. When such a connection
-drops, connect again with `ssh connect`: work in the background never asks for a code.
+is answered while it waits, for about two minutes. A code is never kept. Connecting to a host that
+has robotou's server takes one login, so one code: the same `ssh` looks at the host and then
+carries the server's traffic. A Windows host, a terminal on the host, a forwarded port and
+installing the server are logins of their own; when the host takes each code only once, wait for
+the next. On Linux and macOS, `ControlMaster auto` with `ControlPath` and `ControlPersist` in
+`~/.ssh/config` makes one login do for those too. When a connection drops, connect again with
+`ssh connect`: work in the background never asks for a code.
 
 | Action | Command |
 | --- | --- |

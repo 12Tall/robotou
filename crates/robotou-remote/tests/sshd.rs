@@ -36,10 +36,9 @@ fn settle(conn: &mut Connection) {
     }
 }
 
-/// A connection as the app makes it: the probe, then `server stdio` over ssh (M8-6).
+/// A connection as the app makes it: the probe, and `server stdio` over the same ssh.
 fn new_connection(destination: &str) -> Connection {
-    Connection::new(destination, Arc::new(ssh()))
-        .with_linker(robotou_remote::connection::ssh_linker(ssh()))
+    Connection::new(destination, Arc::new(ssh())).with_ssh(ssh())
 }
 
 fn connect(destination: &str) -> Connection {

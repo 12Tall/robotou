@@ -59,35 +59,51 @@ impl Capabilities {
     }
 }
 
-const BEGIN: &str = "robotou-probe-begin";
-const END: &str = "robotou-probe-end";
+pub(crate) const BEGIN: &str = "robotou-probe-begin";
+pub(crate) const END: &str = "robotou-probe-end";
 
-/// The POSIX script the probe runs. Every value is one `key=value` line.
-fn script() -> String {
+/// The POSIX script the probe runs. Every value is one `key=value` line. With `serve`, what
+/// follows the report is the robotou server it found, `server stdio`, started in place of the
+/// shell, so the same login carries on as the protocol (see [`crate::login`]): the shell's own
+/// standard input is kept for it, and nothing the probe runs can read it or write after the end
+/// marker.
+fn script(serve: bool) -> String {
+    let keep = if serve { "exec 3<&0 </dev/null\n" } else { "" };
+    let start = if serve {
+        "\nif [ -n \"$srv\" ]; then exec \"$srv\" server stdio <&3 3<&-; fi"
+    } else {
+        ""
+    };
     format!(
-        r#"echo {BEGIN}
+        r#"{keep}echo {BEGIN}
 echo "hostname=$(uname -n)"
 echo "os=$(uname -s)"
 echo "arch=$(uname -m)"
 echo "home=$HOME"
 echo "shell=$SHELL"
 if command -v git >/dev/null 2>&1; then echo "git=$(command -v git)"; fi
+srv=
 for p in "$HOME/.robotou/bin/robotou" "$(command -v robotou 2>/dev/null)"; do
   if [ -n "$p" ] && [ -x "$p" ]; then
     "$p" server status </dev/null >/dev/null 2>&1; s=$?
-    if [ "$s" = 0 ] || [ "$s" = 3 ]; then echo "server=$p"; break; fi
+    if [ "$s" = 0 ] || [ "$s" = 3 ]; then echo "server=$p"; srv=$p; break; fi
   fi
 done
 for p in /usr/lib/openssh/sftp-server /usr/libexec/openssh/sftp-server /usr/lib/ssh/sftp-server /usr/libexec/sftp-server; do
   if [ -x "$p" ]; then echo "sftp=$p"; break; fi
 done
-echo {END}"#
+echo {END}{start}"#
     )
 }
 
 /// The remote command line of the probe.
 pub fn command() -> String {
-    format!("sh -c {}", sh_quote(&script()))
+    format!("sh -c {}", sh_quote(&script(false)))
+}
+
+/// The remote command line of the probe that goes on as the robotou server it found.
+pub fn serving_command() -> String {
+    format!("sh -c {}", sh_quote(&script(true)))
 }
 
 /// Reads the probe's report. Lines outside the markers (a login banner, say) are ignored; a
@@ -134,20 +150,39 @@ pub fn run(
     cancel: &AtomicBool,
 ) -> Result<Capabilities, SshError> {
     match run_one(transport, destination, &command(), timeout, cancel) {
-        Err(SshError::Failed(posix)) => {
-            let windows = crate::windows::probe_command();
-            match run_one(transport, destination, &windows, timeout, cancel) {
-                Ok(mut caps) if caps.is_windows() => {
-                    crate::windows::normalize(&mut caps);
-                    Ok(caps)
-                }
-                Err(e @ (SshError::Cancelled | SshError::TimedOut)) => Err(e),
-                // Not Windows either: what the POSIX probe said is the better reason.
-                _ => Err(SshError::Failed(posix)),
-            }
-        }
+        Err(SshError::Failed(posix)) => run_windows(transport, destination, posix, timeout, cancel),
         other => other,
     }
+}
+
+/// The Windows probe, after the POSIX one failed with `posix`: a host that is not Windows
+/// either says what the POSIX probe did.
+pub fn run_windows(
+    transport: &dyn Transport,
+    destination: &str,
+    posix: String,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<Capabilities, SshError> {
+    let windows = crate::windows::probe_command();
+    match run_one(transport, destination, &windows, timeout, cancel) {
+        Ok(mut caps) if caps.is_windows() => {
+            crate::windows::normalize(&mut caps);
+            Ok(caps)
+        }
+        Err(e @ (SshError::Cancelled | SshError::TimedOut)) => Err(e),
+        // Not Windows either: what the POSIX probe said is the better reason.
+        _ => Err(SshError::Failed(posix)),
+    }
+}
+
+/// The failure of a probe that ended with `status` and `stderr`.
+pub(crate) fn exited(status: Option<i32>, stderr: &str) -> SshError {
+    SshError::Failed(t!(
+        "the probe exited with {status}: {stderr}",
+        status = status.map_or_else(|| t!("a signal"), |c| c.to_string()),
+        stderr = stderr.trim()
+    ))
 }
 
 fn run_one(
@@ -159,11 +194,7 @@ fn run_one(
 ) -> Result<Capabilities, SshError> {
     let out = transport.run(destination, command, timeout, cancel)?;
     if out.status != Some(0) {
-        return Err(SshError::Failed(t!(
-            "the probe exited with {status}: {stderr}",
-            status = out.status.map_or_else(|| t!("a signal"), |c| c.to_string()),
-            stderr = out.stderr.trim()
-        )));
+        return Err(exited(out.status, &out.stderr));
     }
     parse(&String::from_utf8_lossy(&out.stdout)).map_err(SshError::Failed)
 }
