@@ -145,7 +145,8 @@ that have it (`run` from the editor: did you mean `term run` or `sql run`?). Sub
 focused pane are `subtab new`, `subtab close`, `subtab next` and `subtab prev`.
 
 A pane of the main area can hold other panes as tabs, one shown at a time: its header then lists
-them (`untitled │ untitled`), a click shows one, a middle click closes it, and dragging one onto
+them (`untitled │ untitled`), a click shows one, its `×` or a middle click closes it (so do
+Alt+W and Ctrl+F4; unsaved text is asked about first), a right click opens its menu, and dragging one onto
 another puts it in that place. `stack new` opens an empty editor as a new tab of the focused
 pane; `stack next` and `stack prev` go through them, and Alt+←/→ go on to the next or previous
 one past the last or first file of the pane shown. The tabs are kept in the session. SQL

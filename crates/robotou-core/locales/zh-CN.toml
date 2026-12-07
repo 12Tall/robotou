@@ -154,6 +154,7 @@
 "cancels" = "取消"
 "cannot build the demo database {path}" = "无法创建演示数据库 {path}"
 "cannot cache {local}: {e}" = "无法缓存 {local}：{e}"
+"not saved: {files} — close it again to discard" = "未保存：{files} — 再次关闭则放弃"
 "cannot close the last pane" = "无法关闭最后一个窗格"
 "cannot create {base}: {e}" = "无法创建 {base}：{e}"
 "cannot create {cache_root}: {e}" = "无法创建 {cache_root}：{e}"

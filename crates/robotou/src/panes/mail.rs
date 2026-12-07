@@ -2329,6 +2329,19 @@ impl Pane for MailPane {
         }
     }
 
+    /// A message being written, under the rule by which Esc asks.
+    fn unsaved_files(&self) -> Vec<String> {
+        match &self.state {
+            State::Open(open) => match &open.view {
+                View::Compose(c) if c.sending || !c.form.get(BODY).trim().is_empty() => {
+                    vec![t!("new message")]
+                }
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        }
+    }
+
     fn save_state(&self) -> serde_json::Value {
         let mut state = self.part_state();
         // A folder tab may have moved to another folder (F).

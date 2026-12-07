@@ -123,7 +123,7 @@ impl App {
         let hit = self.hitmap.hit(ev.column, ev.row).cloned();
         let leaving = match &hit {
             Some(Hit::Tab(index)) => *index != self.ws.active,
-            Some(Hit::Pane(id)) | Some(Hit::StackTab(id)) | Some(Hit::Tool(id, _)) => {
+            Some(Hit::Pane(id) | Hit::StackTab(id) | Hit::StackClose(id) | Hit::Tool(id, _)) => {
                 *id != self.focused_id()
             }
             Some(Hit::DockToggle(_)) => true,
@@ -159,6 +159,10 @@ impl App {
             Some(Hit::StackTab(id)) => {
                 self.focus_pane(id);
                 self.moving = Some((Hit::StackTab(id), None));
+            }
+            Some(Hit::StackClose(id)) => {
+                self.focus_pane(id);
+                self.run_command("pane.close", Vec::new());
             }
             // A toolbar button runs its command with its pane focused.
             Some(Hit::Tool(id, index)) => {
@@ -234,7 +238,7 @@ impl App {
         let id = match self.hitmap.hit(ev.column, ev.row).cloned() {
             Some(Hit::Pane(id)) => id,
             // A stack's tab closes, as the close key closes the focused pane.
-            Some(Hit::StackTab(id)) => {
+            Some(Hit::StackTab(id) | Hit::StackClose(id)) => {
                 if id == self.focused_id() || self.allow_leave_focused() {
                     self.focus_pane(id);
                     self.run_command("pane.close", Vec::new());
@@ -258,13 +262,19 @@ impl App {
     /// A right press focuses the pane under it, lets the pane react (an editor moves its cursor
     /// there), then opens the pane's right-click menu at the pointer.
     fn mouse_right(&mut self, ev: MouseEvent) {
-        let Some(Hit::Pane(id)) = self.hitmap.hit(ev.column, ev.row).cloned() else {
-            return;
+        let (id, tab) = match self.hitmap.hit(ev.column, ev.row) {
+            Some(Hit::Pane(id)) => (*id, false),
+            Some(Hit::StackTab(id) | Hit::StackClose(id)) => (*id, true),
+            _ => return,
         };
         if id != self.focused_id() && !self.allow_leave_focused() {
             return;
         }
         self.focus_pane(id);
+        if tab {
+            self.open_tab_menu((ev.column, ev.row));
+            return;
+        }
         if self
             .pane_inner(id)
             .is_some_and(|inner| contains(inner, ev.column, ev.row))

@@ -190,7 +190,7 @@ fn row_line(state: &PaletteState, i: usize, width: usize) -> Line<'static> {
 }
 
 /// `text` cut to `width` cells, with `…` when cut.
-fn fit(text: &str, width: usize) -> String {
+pub(crate) fn fit(text: &str, width: usize) -> String {
     if text.width() <= width {
         return text.to_string();
     }
