@@ -1085,11 +1085,11 @@ fn a_host_session_is_shown_through_the_server_and_kept_when_hidden() {
     // shown again on its own; it keeps running on the host.
     assert_eq!(client.detach_others("host-1").unwrap(), 1);
     let since = Instant::now();
-    while !again.taken_elsewhere() {
+    // Its reader sets the one, then the other.
+    while !(again.taken_elsewhere() && again.exited()) {
         assert!(since.elapsed() < Duration::from_secs(10), "never told");
         std::thread::sleep(Duration::from_millis(30));
     }
-    assert!(again.exited());
     assert!(client.list().unwrap().iter().any(|s| s.name == "host-1"));
     let mut again =
         TermSession::spawn_argv("dev (remote)", dir.path(), (24, 80), HOST_PROGRAM, &args).unwrap();

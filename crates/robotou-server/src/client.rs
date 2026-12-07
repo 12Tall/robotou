@@ -23,7 +23,9 @@ use crate::proto::{
 use crate::window::{Taken, Window};
 
 /// How long a server just started has to begin accepting.
-const START_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const START_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a server started has to take its place before another is started.
+const START_AGAIN: Duration = Duration::from_secs(1);
 
 fn other(message: impl Into<String>) -> io::Error {
     io::Error::other(message.into())
@@ -280,17 +282,7 @@ impl Client {
                 _ => return Err(e),
             },
         }
-        start(place, exe)?;
-        let since = Instant::now();
-        loop {
-            match Client::connect(place) {
-                Ok(client) => return Ok(client),
-                Err(e) if no_server(&e) && since.elapsed() < START_TIMEOUT => {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                Err(e) => return Err(e),
-            }
-        }
+        start_and_connect(place, || start(place, exe))
     }
 
     /// Whether the connection has ended: every request on it fails.
@@ -993,9 +985,32 @@ impl Attached {
     }
 }
 
+/// Connects to a server at `place`, where none answers, starting it with `start`. One that is just
+/// stopping still holds the place, and a server started then goes at once, taking that one for
+/// serving: so it is started when the place is free, and again when nothing came of it.
+pub(crate) fn start_and_connect(
+    place: &Place,
+    start: impl Fn() -> io::Result<()>,
+) -> io::Result<Client> {
+    let since = Instant::now();
+    let mut started: Option<Instant> = None;
+    loop {
+        if started.is_none_or(|at| at.elapsed() > START_AGAIN) && !crate::daemon::holds(place) {
+            start()?;
+            started = Some(Instant::now());
+        }
+        match Client::connect(place) {
+            Err(e) if no_server(&e) && since.elapsed() < START_TIMEOUT => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            other => return other,
+        }
+    }
+}
+
 /// Starts `exe server run --dir <place>` apart from this process and its terminal, so it
 /// outlives both.
-fn start(place: &Place, exe: &Path) -> io::Result<()> {
+pub(crate) fn start(place: &Place, exe: &Path) -> io::Result<()> {
     let args = [
         "server".to_string(),
         "run".to_string(),

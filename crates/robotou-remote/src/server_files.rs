@@ -59,6 +59,17 @@ impl HostLink {
         }
     }
 
+    /// A link to the server on this machine, started from `exe` (robotou) when none runs that
+    /// will do; see [`robotou_server::local`]. What it starts runs in this process's environment.
+    pub fn local(exe: &std::path::Path) -> HostLink {
+        let exe = exe.to_path_buf();
+        HostLink::new(move || {
+            let environment = robotou_server::proto::Environment::here();
+            robotou_server::local::connect(&exe, environment)
+                .map(|local| Link::client(local.client))
+        })
+    }
+
     /// A link to the server `server` (its path on the host) on `destination`, through `ssh`.
     pub fn over_ssh(ssh: OpenSsh, destination: &str, server: &str, windows: bool) -> HostLink {
         let destination = destination.to_string();

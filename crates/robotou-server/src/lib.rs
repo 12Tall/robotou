@@ -12,6 +12,7 @@ pub mod files;
 pub mod host;
 pub mod jobs;
 pub mod legacy;
+pub mod local;
 pub mod place;
 pub mod process;
 pub mod proto;

@@ -21,6 +21,9 @@ pub fn default_dir() -> Option<PathBuf> {
     robotou_core::config::data_dir().map(|data| data.join("run"))
 }
 
+/// How the folder of [`Place::beside`] begins.
+const BESIDE: &str = "beside-";
+
 /// A server's place.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Place {
@@ -42,6 +45,22 @@ impl Place {
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// The place of a server beside an older one here. Named after what it can do, so servers that
+    /// can do different things never meet there.
+    pub fn beside(&self) -> Place {
+        let can = fnv(&crate::proto::CAN.join(" "));
+        Place::at(self.dir.join(format!("{BESIDE}{can:08x}")))
+    }
+
+    /// Where the jobs are: for a server beside another, with the other's, so both know them all.
+    pub fn jobs_dir(&self) -> PathBuf {
+        let beside = |name: &std::ffi::OsStr| name.to_string_lossy().starts_with(BESIDE);
+        match self.dir.parent() {
+            Some(main) if self.dir.file_name().is_some_and(beside) => main.join("jobs"),
+            _ => self.dir.join("jobs"),
+        }
     }
 
     /// The file holding the token every client must send.

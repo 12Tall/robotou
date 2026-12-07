@@ -1095,3 +1095,137 @@ fn programs_and_jobs_run_in_the_environment_of_the_client_that_gives_one() {
     );
     assert_eq!(job.env, more, "only what was added is kept");
 }
+
+/// A server of this version from before [`crate::proto::CAN`], at `place`: it only greets.
+fn older_server(place: &Place) {
+    use interprocess::local_socket::{prelude::*, ListenerOptions};
+    place.create_dir().unwrap();
+    let listener = ListenerOptions::new()
+        .name(place.name().unwrap())
+        .create_sync()
+        .unwrap();
+    std::thread::spawn(move || {
+        let mut open = Vec::new();
+        for stream in listener.incoming().flatten() {
+            let _ = read_frame(&mut &stream);
+            let welcome = Welcome {
+                version: VERSION,
+                server: "older".into(),
+                error: None,
+                info: None,
+                can: Vec::new(),
+            };
+            let _ = write_frame(&mut &stream, &Frame::json(Kind::Welcome, &welcome));
+            open.push(stream);
+        }
+    });
+}
+
+/// Serves at `place` on a thread, as a server started apart would.
+fn serve_there(place: &Place) -> std::io::Result<()> {
+    let place = place.clone();
+    std::thread::spawn(move || serve(&place, Duration::from_secs(600), || {}));
+    Ok(())
+}
+
+#[test]
+fn the_local_server_is_started_once_and_used_again() {
+    use crate::{local::connect_with, proto::Environment};
+    let dir = tempfile::tempdir().unwrap();
+    let place = Place::at(dir.path().join("run"));
+    let first = connect_with(&place, Environment::here(), serve_there).unwrap();
+    assert_eq!(first.on_a_thread, None);
+    let again = connect_with(&place, Environment::here(), |_| panic!("one runs already")).unwrap();
+    assert!(!place.beside().dir().exists());
+    again.client.stop().unwrap();
+}
+
+#[test]
+fn an_older_local_server_is_left_alone_and_a_new_one_runs_beside_it() {
+    use crate::{local::connect_with, proto::Environment};
+    let dir = tempfile::tempdir().unwrap();
+    let place = Place::at(dir.path().join("run"));
+    older_server(&place);
+    let local = connect_with(&place, Environment::here(), |at| {
+        assert_eq!(*at, place.beside());
+        serve_there(at)
+    })
+    .unwrap();
+    assert_eq!(local.on_a_thread, None);
+    // The older one still answers, and the next robotou uses the one beside it.
+    assert_eq!(Client::connect(&place).unwrap().welcome().server, "older");
+    connect_with(&place, Environment::here(), |_| panic!("one runs already")).unwrap();
+    // A job started through it is among the jobs of the place itself.
+    let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+    let id = local
+        .client
+        .job_start(&shell("echo hi"), &cwd, &Default::default(), "hi", "/w")
+        .unwrap();
+    job_output(&local.client, &id, 0, true);
+    let jobs = crate::jobs::list(&place, Some("/w")).unwrap();
+    assert_eq!(jobs.iter().map(|j| &j.id).collect::<Vec<_>>(), [&id]);
+    local.client.stop().unwrap();
+}
+
+#[test]
+fn where_no_server_can_run_apart_it_runs_on_a_thread() {
+    use crate::{local::connect_with, proto::Environment};
+    let dir = tempfile::tempdir().unwrap();
+    let place = Place::at(dir.path().join("run"));
+    let mut environment = Environment::here();
+    environment
+        .0
+        .insert("ROBOTOU_TEST_KEY".into(), "k-8".into());
+    let refuse = |_: &Place| Err(std::io::Error::other("no background programs here"));
+    let local = connect_with(&place, environment, refuse).unwrap();
+    let why = local.on_a_thread.unwrap();
+    assert!(why.contains("no background programs"), "{why}");
+    let line = if cfg!(windows) {
+        "echo %ROBOTOU_TEST_KEY%"
+    } else {
+        "echo $ROBOTOU_TEST_KEY"
+    };
+    let wait = Duration::from_secs(20);
+    let ran = local
+        .client
+        .run(&shell(line), "", &Default::default(), b"", wait)
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), "k-8");
+
+    // Nothing can be written (a folder cannot be made in a file): known without waiting for a
+    // server that could not start.
+    std::fs::write(dir.path().join("file"), "").unwrap();
+    let nowhere = Place::at(dir.path().join("file").join("run"));
+    let since = Instant::now();
+    let again = connect_with(&nowhere, Environment::here(), |_| Ok(())).unwrap();
+    assert!(again.on_a_thread.is_some());
+    assert!(since.elapsed() < Duration::from_secs(8), "waited for it");
+
+    // Its folder goes with it.
+    let folder = crate::local::thread_dir().unwrap();
+    assert!(folder.exists());
+    local.client.stop().unwrap();
+    let since = Instant::now();
+    while folder.exists() {
+        assert!(since.elapsed() < Duration::from_secs(10), "left behind");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_server_is_started_once_the_one_stopping_has_let_go_of_the_place() {
+    use crate::{local::connect_with, proto::Environment};
+    let dir = tempfile::tempdir().unwrap();
+    let place = Place::at(dir.path().join("run"));
+    place.create_dir().unwrap();
+    // As a server does that no longer listens and waits for its clients to go.
+    let stopping = std::fs::File::create(place.lock_path()).unwrap();
+    stopping.lock().unwrap();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        drop(stopping);
+    });
+    let local = connect_with(&place, Environment::here(), serve_there).unwrap();
+    assert_eq!(local.on_a_thread, None);
+    local.client.stop().unwrap();
+}
