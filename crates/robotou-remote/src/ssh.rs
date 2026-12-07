@@ -170,8 +170,15 @@ impl OpenSsh {
             if let Some(batch) = args.iter_mut().find(|arg| *arg == BATCH) {
                 *batch = "BatchMode=no".into();
             }
-            // A wrong password is not sent again.
-            command.args(["-o", "NumberOfPasswordPrompts=1"]);
+            // A wrong password is not sent again. With a passphrase, being asked twice is how to
+            // know that it did not open the key.
+            let passphrase = self
+                .options
+                .askpass
+                .as_ref()
+                .is_some_and(|askpass| askpass.has_passphrase(destination));
+            let prompts = if passphrase { 2 } else { 1 };
+            command.args(["-o", &format!("NumberOfPasswordPrompts={prompts}")]);
         }
         command.args(args);
         (command, ticket)
@@ -253,7 +260,18 @@ impl Transport for OpenSsh {
         // stall while we wait.
         let stdout = drain(child.stdout.take());
         let stderr = drain(child.stderr.take());
-        let status = wait(&mut child, timeout, cancel)?;
+        // The time the user takes to type a code does not count.
+        let asking = || match (&self.options.askpass, &ticket) {
+            (Some(askpass), Some(ticket)) => askpass.waits(ticket),
+            _ => false,
+        };
+        let status = match wait(&mut child, timeout, cancel, asking) {
+            Ok(status) => status,
+            Err(err) => {
+                self.done(ticket, false);
+                return Err(err);
+            }
+        };
         let stdout = stdout.join().unwrap_or_default();
         let stderr = String::from_utf8_lossy(&stderr.join().unwrap_or_default()).into_owned();
         // 255 is ssh's own failure code: the connection or login failed.
@@ -286,9 +304,16 @@ fn wait(
     child: &mut Child,
     timeout: Duration,
     cancel: &AtomicBool,
+    asking: impl Fn() -> bool,
 ) -> Result<Option<i32>, SshError> {
-    let start = Instant::now();
+    let mut left = timeout;
+    let mut last = Instant::now();
     loop {
+        let now = Instant::now();
+        if !asking() {
+            left = left.saturating_sub(now - last);
+        }
+        last = now;
         match child.try_wait() {
             Ok(Some(status)) => return Ok(status.code()),
             Ok(None) => {}
@@ -296,7 +321,7 @@ fn wait(
         }
         let stop = if cancel.load(Ordering::SeqCst) {
             Some(SshError::Cancelled)
-        } else if start.elapsed() >= timeout {
+        } else if left.is_zero() {
             Some(SshError::TimedOut)
         } else {
             None
@@ -436,6 +461,18 @@ mod tests {
         assert!(SshError::Unreachable(String::new()).is_transient());
         assert!(!SshError::HostKeyChanged(String::new()).is_transient());
         assert!(!SshError::AuthRequired(String::new()).is_transient());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_time_the_user_takes_does_not_count() {
+        let waited = |asking: bool| {
+            let mut child = Command::new("sleep").arg("0.5").spawn().unwrap();
+            let timeout = Duration::from_millis(100);
+            wait(&mut child, timeout, &AtomicBool::new(false), || asking)
+        };
+        assert_eq!(waited(true), Ok(Some(0)));
+        assert_eq!(waited(false), Err(SshError::TimedOut));
     }
 
     #[test]

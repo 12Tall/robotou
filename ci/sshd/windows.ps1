@@ -2,6 +2,7 @@
 # a fresh key, and writes an ssh_config with these hosts for it into $Dir:
 #   win            this user, by key
 #   win-new        the same, with no host key on record, where ssh asks whether to trust it
+#   win-locked     this user, by a key whose passphrase is in $Dir\passphrase
 #   win-password   the user robotou-pw, made here, who takes only the password in $Dir\password
 # Never run it on a machine of your own: it installs and starts a system service.
 param([Parameter(Mandatory = $true)][string]$Dir)
@@ -19,10 +20,15 @@ Start-Service sshd
 $key = Join-Path $Dir 'id_ed25519'
 & ssh-keygen -q -t ed25519 -N '' -f $key
 if ($LASTEXITCODE -ne 0) { throw 'ssh-keygen failed' }
+$phrase = [guid]::NewGuid().ToString('N')
+Set-Content -NoNewline -Encoding ascii -Path (Join-Path $Dir 'passphrase') -Value $phrase
+$locked = Join-Path $Dir 'id_locked'
+& ssh-keygen -q -t ed25519 -N $phrase -f $locked
+if ($LASTEXITCODE -ne 0) { throw 'ssh-keygen failed' }
 # The runner's user is an administrator: sshd reads its keys from ProgramData, which must be
 # writable by Administrators and SYSTEM only.
 $auth = "$env:ProgramData\ssh\administrators_authorized_keys"
-Get-Content "$key.pub" | Set-Content -Encoding ascii $auth
+Get-Content "$key.pub", "$locked.pub" | Set-Content -Encoding ascii $auth
 & icacls $auth /inheritance:r /grant 'Administrators:F' /grant 'SYSTEM:F' | Out-Null
 
 # Letters of both cases, digits and a sign, as Windows wants of a password.
@@ -56,10 +62,13 @@ Host win-new
   StrictHostKeyChecking ask
 Host win-password
   User robotou-pw
+Host win-locked
+  IdentityFile $(& $slash $locked)
 Host win win-new win-password
+  IdentityFile $(& $slash $key)
+Host win win-new win-password win-locked
   HostName localhost
   User $env:USERNAME
-  IdentityFile $(& $slash $key)
   IdentitiesOnly yes
   UserKnownHostsFile $(& $slash $known)
   StrictHostKeyChecking yes

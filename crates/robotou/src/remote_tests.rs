@@ -150,6 +150,7 @@ fn a_refused_key_asks_for_the_password_and_connects_again() {
     let wanted = |wrong| robotou_remote::Wanted {
         who: "deb@dev".into(),
         wrong,
+        ..Default::default()
     };
     let screen = |app: &mut App| {
         let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
@@ -190,6 +191,81 @@ fn a_refused_key_asks_for_the_password_and_connects_again() {
     app.tick();
     assert!(matches!(app.mode, Mode::Normal));
     assert!(app.remote.pending_open.is_none());
+}
+
+#[test]
+fn a_locked_key_asks_for_its_passphrase_or_goes_on_without_it() {
+    let (mut app, fake) = app_with(Err(SshError::AuthRequired("denied".into())));
+    let askpass = Arc::new(robotou_remote::Askpass::new("robotou".into()));
+    app.remote.askpass = Some(askpass.clone());
+    app.execute("remote.open", vec!["dev".into()]).unwrap();
+    settle(&mut app);
+    for text in ["open sesame", ""] {
+        let wanted = robotou_remote::Wanted {
+            who: "/home/deb/.ssh/id_ed25519".into(),
+            passphrase: true,
+            ..Default::default()
+        };
+        askpass.want("deb@dev", wanted);
+        app.tick();
+        let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
+        terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+        let shown = terminal.backend().to_string();
+        assert!(
+            shown.contains("SSH key passphrase") && shown.contains("/home/deb/.ssh/id_ed25519"),
+            "{shown}"
+        );
+        let before = fake.destinations.lock().unwrap().len();
+        type_text(&mut app, text);
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.mode, Mode::Normal));
+        assert!(app.remote.pending_open.is_some(), "the folder still opens");
+        settle(&mut app);
+        assert!(fake.destinations.lock().unwrap().len() > before);
+    }
+}
+
+#[test]
+fn a_code_goes_to_the_login_that_waits_for_it() {
+    let (mut app, fake) = app_with(probe_ok());
+    let askpass = Arc::new(robotou_remote::Askpass::new("robotou".into()));
+    app.remote.askpass = Some(askpass.clone());
+    app.execute("ssh.connect", vec!["deb@dev".into()]).unwrap();
+    settle(&mut app);
+    let question = "(deb@dev) Verification code: ";
+    let before = fake.destinations.lock().unwrap().len();
+
+    let code = askpass.ask_code("deb@dev", question);
+    app.tick();
+    let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
+    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    let shown = terminal.backend().to_string();
+    assert!(
+        shown.contains("deb@dev asks:") && shown.contains("Verification code:"),
+        "{shown}"
+    );
+    press(&mut app, KeyCode::Enter);
+    assert!(matches!(app.mode, Mode::Password(_)), "no empty code");
+    type_text(&mut app, "123456");
+    press(&mut app, KeyCode::Enter);
+    assert!(matches!(app.mode, Mode::Normal));
+    assert_eq!(code.try_recv().unwrap().as_str(), "123456");
+    // The login that waits goes on; no other is started.
+    assert_eq!(fake.destinations.lock().unwrap().len(), before);
+
+    // Esc refuses, and a popup whose login is over closes by itself.
+    let code = askpass.ask_code("deb@dev", question);
+    app.tick();
+    press(&mut app, KeyCode::Esc);
+    assert!(code.recv().is_err());
+    app.tick();
+    assert!(matches!(app.mode, Mode::Normal));
+    let _code = askpass.ask_code("deb@dev", question);
+    app.tick();
+    assert!(matches!(app.mode, Mode::Password(_)));
+    askpass.forget("deb@dev");
+    app.tick();
+    assert!(matches!(app.mode, Mode::Normal));
 }
 
 #[test]

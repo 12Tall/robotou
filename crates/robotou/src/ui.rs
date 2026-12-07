@@ -544,7 +544,7 @@ fn render_password(frame: &mut Frame, screen: Rect, state: &crate::ssh_password:
     render_popup(
         frame,
         screen,
-        " SSH password ",
+        state.title(),
         &state.shown(),
         &rows,
         rows.len(),
