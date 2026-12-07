@@ -2115,11 +2115,7 @@ fn a_narrow_top_row_folds_the_menus_into_the_menu_symbol() {
     assert!(top.ends_with(" a"), "{top}");
     assert!(top.contains("files") && !top.contains("agent"), "{top}");
     let toggle = rect_of(&app, &Hit::DockToggle("agent"));
-    assert_eq!(
-        toggle.right(),
-        60 - 1,
-        "the last word ends one cell before the edge"
-    );
+    assert_eq!(toggle.right(), 60, "with the space after the last word");
     let top = top_at(&mut app, 40);
     let last = top.split_whitespace().last().unwrap();
     assert_eq!(last.chars().count(), 1, "whole letters only: {top}");
@@ -2794,4 +2790,160 @@ fn a_server_on_a_thread_is_told_once() {
     let (text, _) = app.status.clone().unwrap();
     assert!(text.contains("end with robotou") && text.contains("read-only"));
     assert!(!app.tell_on_a_thread(Some("read-only")));
+}
+
+/// Every cell of every clickable thing is its own: nothing drawn later, such as a divider, covers it.
+fn assert_all_clickable(app: &App, when: &str) {
+    for (rect, hit) in &app.hitmap.entries {
+        if matches!(hit, Hit::Pane(_) | Hit::Divider(_)) {
+            continue;
+        }
+        for x in rect.left()..rect.right() {
+            let found = app.hitmap.hit(x, rect.y);
+            assert_eq!(found, Some(hit), "{when}: at {x},{}", rect.y);
+        }
+    }
+}
+
+#[test]
+fn buttons_and_tabs_are_not_covered_by_dividers() {
+    let mut app = App::new_default();
+    app.execute("pane.split_down", Vec::new()).unwrap();
+    app.execute("stack.new", Vec::new()).unwrap();
+    for panel in ["git", "db", "mail", "terminal", "agent"] {
+        app.execute(&format!("panel.toggle_{panel}"), Vec::new())
+            .unwrap();
+    }
+    for width in [100, 160, 200] {
+        screen_at(&mut app, width);
+        assert_all_clickable(&app, &format!("{width} columns"));
+    }
+}
+
+/// What is drawn in each part of the top row is what a click there gets, also with characters two
+/// cells wide, and there is no gap between two menus.
+#[test]
+fn the_top_row_is_clicked_where_it_is_drawn() {
+    let mut app = App::new_default();
+    app.ws.tabs[0].name = "代码".into();
+    app.ws.tabs[1].name = "网页".into();
+    for width in [60, 80, 95, 120, 200] {
+        let mut terminal = Terminal::new(TestBackend::new(width, 30)).unwrap();
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let text = |rect: Rect| -> String {
+            (rect.left()..rect.right())
+                .map(|x| buffer[(x, rect.y)].symbol())
+                .collect()
+        };
+        for (rect, hit) in app.hitmap.entries.iter().filter(|(r, _)| r.y == 0) {
+            let shown = text(*rect).replace(' ', "");
+            let expected = match hit {
+                Hit::Menu(index) => crate::menubar::MENUS[*index].0.to_string(),
+                Hit::MainMenu => "≡".to_string(),
+                Hit::Tab(index) => {
+                    let number = app.ws.tab_number(*index).unwrap().to_string();
+                    let full = format!("{number}{}", app.ws.tabs[*index].name);
+                    if shown == number {
+                        number
+                    } else {
+                        full
+                    }
+                }
+                Hit::DockToggle(name) if shown.len() == 1 => name[..1].to_string(),
+                Hit::DockToggle(name) => name.to_string(),
+                other => panic!("{other:?} in the top row"),
+            };
+            assert_eq!(shown, expected, "{hit:?} at {width} columns");
+        }
+        let menus: Vec<Rect> = (0..crate::menubar::MENUS.len())
+            .filter(|_| width >= crate::menubar::WORDS_FROM)
+            .map(|i| rect_of(&app, &Hit::Menu(i)))
+            .collect();
+        for pair in menus.windows(2) {
+            assert_eq!(pair[0].right(), pair[1].left(), "no gap");
+        }
+    }
+}
+
+/// Mail, a console and the like are closed with the `×` of their tab, Alt+W, or the tab's menu; the
+/// last one leaves an empty editor.
+#[test]
+fn tabs_opened_into_the_main_area_can_be_closed() {
+    let folder = || vec!["me@example.com".to_string(), "INBOX".to_string()];
+    for how in ["x", "alt+w", "menu", "ctrl+f4"] {
+        let mut app = App::new_default();
+        let editor = app.focused_id();
+        app.execute("mail.open_folder", folder()).unwrap();
+        let mail = app.focused_id();
+        let close = |app: &mut App, id| {
+            draw(app);
+            match how {
+                "x" => {
+                    let at = rect_of(app, &Hit::StackClose(id));
+                    click(app, at.x, at.y);
+                }
+                "alt+w" => press(app, KeyCode::Char('w'), KeyModifiers::ALT),
+                "ctrl+f4" => press(app, KeyCode::F(4), KeyModifiers::CONTROL),
+                _ => {
+                    let at = rect_of(app, &Hit::StackTab(id));
+                    let right = MouseEventKind::Down(MouseButton::Right);
+                    app.handle_mouse_at(mouse(right, at.x + 1, at.y), Instant::now());
+                    press(app, KeyCode::Char('c'), KeyModifiers::NONE);
+                }
+            }
+        };
+        close(&mut app, mail);
+        assert!(!app.panes.contains_key(&mail), "{how}");
+        assert_eq!(app.focused_id(), editor, "{how}");
+
+        // Alone in the main area: an empty editor takes its place.
+        app.execute("mail.open_folder", folder()).unwrap();
+        let mail = app.focused_id();
+        app.focus_pane(editor);
+        app.execute("pane.close", Vec::new()).unwrap();
+        assert_eq!(app.ws.active_tab().layout.pane_ids(), [mail], "{how}");
+        close(&mut app, mail);
+        assert!(!app.panes.contains_key(&mail), "{how}");
+        assert_eq!(app.focused_kind(), PaneKind::Editor, "{how}");
+        draw(&mut app);
+        assert!(app.execute("pane.close", Vec::new()).is_err(), "{how}");
+    }
+}
+
+#[test]
+fn closing_a_pane_with_unsaved_text_asks_first() {
+    let file = TempFile::new("closed.txt", "x\n");
+    let mut app = App::new_default();
+    app.execute("stack.new", Vec::new()).unwrap();
+    let path = file.path.to_string_lossy().into_owned();
+    app.execute("editor.open", vec![path]).unwrap();
+    let id = app.focused_id();
+    press(&mut app, KeyCode::Char('!'), KeyModifiers::NONE);
+    for left in [true, false] {
+        draw(&mut app);
+        let at = rect_of(&app, &Hit::StackClose(id));
+        click(&mut app, at.x, at.y);
+        assert_eq!(app.panes.contains_key(&id), left);
+    }
+}
+
+/// With more tabs than fit, the one shown is always there, and `‹` and `›` go to the others.
+#[test]
+fn every_tab_of_a_full_row_can_be_reached() {
+    let mut app = App::new_default();
+    for n in 0..12 {
+        let args = vec!["me@example.com".into(), format!("文件夹 {n}")];
+        app.execute("mail.open_folder", args).unwrap();
+    }
+    let stack = app.ws.active_tab().layout.stack_of(app.focused_id());
+    assert_eq!(stack.len(), 13);
+    for step in (0..12).rev() {
+        draw(&mut app);
+        assert_all_clickable(&app, "a full row");
+        rect_of(&app, &Hit::StackClose(app.focused_id()));
+        let at = rect_of(&app, &Hit::StackTab(stack[step]));
+        click(&mut app, at.x, at.y);
+        assert_eq!(app.focused_id(), stack[step]);
+    }
 }

@@ -1612,7 +1612,7 @@ impl App {
                 self.open_in_stack(make_pane(&PaneKind::Editor, &Value::Null));
             }
             "subtab.new" => self.send_subtab(PaneEvent::NewSubTab),
-            "subtab.close" => self.send_subtab(PaneEvent::CloseSubTab),
+            "subtab.close" => self.close_subtab()?,
             "pane.send_esc" => {
                 self.dispatch_to_pane(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
             }
@@ -1968,6 +1968,42 @@ impl App {
         Ok(())
     }
 
+    /// Whether the pane `id` of the main area can be closed. The last one of a workspace tab can
+    /// when it was opened into it; an empty editor takes its place.
+    pub(crate) fn can_close(&self, id: PaneId) -> bool {
+        let ids = self.ws.active_tab().layout.pane_ids();
+        ids.contains(&id) && (ids.len() > 1 || self.was_opened(id))
+    }
+
+    /// Whether the pane `id` was opened into its tab, not the one the tab is for.
+    fn was_opened(&self, id: PaneId) -> bool {
+        self.panes.get(&id).is_some_and(|pane| {
+            !matches!(
+                pane.kind(),
+                PaneKind::Editor
+                    | PaneKind::Browser
+                    | PaneKind::Otp
+                    | PaneKind::Settings
+                    | PaneKind::Placeholder(_)
+            )
+        })
+    }
+
+    /// `subtab.close`: the focused pane's sub-tab, or the pane when it is one of the main area
+    /// without any.
+    fn close_subtab(&mut self) -> anyhow::Result<()> {
+        let id = self.focused_id();
+        let whole = self.focus == Focus::Center
+            && self.focused_sub_tab_count() == 0
+            && self.focused_kind() != PaneKind::Settings
+            && self.can_close(id);
+        if whole {
+            return self.close_focused();
+        }
+        self.send_subtab(PaneEvent::CloseSubTab);
+        Ok(())
+    }
+
     fn close_focused(&mut self) -> anyhow::Result<()> {
         match self.focus {
             Focus::Dock(kind) => {
@@ -1990,12 +2026,31 @@ impl App {
                         "the console's draft is not saved: close it again to discard it"
                     ));
                 }
-                self.close_armed = None;
-                let tab = self.ws.active_tab_mut();
-                let ids = tab.layout.pane_ids();
-                if ids.len() <= 1 {
+                // So do unsaved files, a message being written, an open transaction.
+                let unsaved = self
+                    .panes
+                    .get(&id)
+                    .map(|p| p.unsaved_files())
+                    .unwrap_or_default();
+                if !self.can_close(id) {
                     bail!(t!("cannot close the last pane"));
                 }
+                if !unsaved.is_empty() && self.close_armed != Some(id) {
+                    self.close_armed = Some(id);
+                    bail!(t!(
+                        "not saved: {files} — close it again to discard",
+                        files = unsaved.join(", ")
+                    ));
+                }
+                self.close_armed = None;
+                if self.ws.active_tab().layout.pane_ids().len() == 1 {
+                    let editor = self.ws.alloc_pane_id();
+                    self.panes
+                        .insert(editor, make_pane(&PaneKind::Editor, &Value::Null));
+                    self.ws.active_tab_mut().layout.stack_onto(id, editor);
+                }
+                let tab = self.ws.active_tab_mut();
+                let ids = tab.layout.pane_ids();
                 let index = ids.iter().position(|p| *p == id).unwrap_or(0);
                 let stack = tab.layout.stack_of(id);
                 tab.layout.remove(id);

@@ -186,7 +186,7 @@ fn a_debug_run_pauses_at_breakpoints_steps_shows_variables_and_runs_again_with_f
     assert!(
         !shown
             .lines()
-            .any(|l| l.contains("▶ ") && !l.contains("Debug ─")),
+            .any(|l| l.contains("▶ ") && !l.contains("Debug ×")),
         "no paused line any more: {shown}"
     );
 

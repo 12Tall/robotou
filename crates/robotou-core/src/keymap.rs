@@ -405,6 +405,9 @@ impl Keymap {
         for scope in ["sql", "settings"] {
             add("ctrl+h", "editor.replace", Some(scope));
         }
+        for scope in ["sql", "mail", "problems", "usages", "sessions", "debug"] {
+            add("ctrl+w", "pane.close", Some(scope));
+        }
         for key in ["ctrl+b", "ctrl+p", "ctrl+w"] {
             add(key, "pane.key", Some("terminal"));
         }

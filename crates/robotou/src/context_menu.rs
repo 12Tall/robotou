@@ -184,6 +184,20 @@ impl App {
         });
     }
 
+    /// The right-click menu of the focused pane's tab.
+    pub(crate) fn open_tab_menu(&mut self, at: (u16, u16)) {
+        self.mode = Mode::Context(ContextMenu {
+            items: vec![MenuItem {
+                key: "c".into(),
+                label: "Close pane".into(),
+                command: "pane.close".into(),
+            }],
+            at,
+            keys: vec![self.chord_of("pane.close")],
+            ..Default::default()
+        });
+    }
+
     /// `≡` at the left of the top row (when it is too narrow for the menu words): the File
     /// menu, with ←/→ to the others.
     pub fn open_main_menu(&mut self, _at: (u16, u16)) {

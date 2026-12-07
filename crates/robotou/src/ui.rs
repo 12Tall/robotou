@@ -8,6 +8,7 @@ use ratatui::widgets::{Block, Clear, Paragraph, Widget};
 use ratatui::Frame;
 use robotou_core::hitmap::contains;
 use robotou_core::{Hit, HitMap, Pane, PaneId};
+use unicode_width::UnicodeWidthStr as _;
 
 use crate::app::{App, DockKind};
 use crate::hintbar::{self, HintAction};
@@ -59,11 +60,14 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     let focused = app.focused_id();
 
     let mut hits = HitMap::new();
+    // Tabs and buttons in the panes' headers.
+    let mut controls = Vec::new();
     for &(id, rect) in &rects {
         hits.push(rect, Hit::Pane(id));
-        // A stack's panes as tabs in the header.
+        // The panes of the main area as tabs in the header.
         let stack = app.ws.active_tab().layout.stack_of(id);
-        let tabs: Vec<(PaneId, String)> = if stack.len() > 1 {
+        let closable = app.can_close(id);
+        let tabs: Vec<(PaneId, String)> = if closable || stack.len() > 1 {
             stack
                 .iter()
                 .filter_map(|p| app.panes.get(p).map(|pane| (*p, pane.title())))
@@ -72,17 +76,14 @@ pub fn render(frame: &mut Frame, app: &mut App) {
             Vec::new()
         };
         if let Some(pane) = app.panes.get_mut(&id) {
-            let tab_hits = draw_pane(
+            controls.extend(draw_pane(
                 frame,
                 rect,
                 r.body,
                 pane.as_mut(),
                 (id, &tabs),
                 id == focused,
-            );
-            for (rect, hit) in tab_hits {
-                hits.push(rect, hit);
-            }
+            ));
         }
     }
 
@@ -94,9 +95,13 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         hits.push(rect, hit);
     }
     app.menu_words = words;
-    // Dividers go last so that they win over the borders they cover.
+    // Dividers win over the borders they cover, and what is in a header over the divider that the
+    // rest of its row is.
     for (id, boundary, _) in app.dividers(area) {
         hits.push(boundary, Hit::Divider(id));
+    }
+    for (rect, hit) in controls {
+        hits.push(rect, hit);
     }
     app.hitmap = hits;
 
@@ -159,9 +164,29 @@ pub fn chrome(rect: Rect, body: Rect) -> Chrome {
     }
 }
 
-/// Draws a pane with its header: its title, or for a pane of a stack (`stack`: the pane shown
-/// and every pane's title, in tab order) one tab per pane, and its toolbar at the right when
-/// there is room. Returns where each tab and button is.
+/// Which of a header's tabs are drawn, when they are `widths` wide with a cell between two and
+/// there are `room` cells: as many as fit, the tab at `shown` always among them. `‹` and `›` take a
+/// cell each where tabs are left out.
+fn tabs_shown(widths: &[usize], shown: usize, room: usize) -> std::ops::Range<usize> {
+    let fits = |range: &std::ops::Range<usize>| {
+        let arrows = usize::from(range.start > 0) + usize::from(range.end < widths.len());
+        let tabs = &widths[range.clone()];
+        tabs.iter().sum::<usize>() + tabs.len().saturating_sub(1) + arrows <= room
+    };
+    let mut range = shown..shown + 1;
+    loop {
+        let before = (range.start > 0).then(|| range.start - 1..range.end);
+        let after = (range.end < widths.len()).then(|| range.start..range.end + 1);
+        match [before, after].into_iter().flatten().find(fits) {
+            Some(wider) => range = wider,
+            None => return range,
+        }
+    }
+}
+
+/// Draws a pane with its header: its title, or for a pane of the main area (`stack`: the pane shown
+/// and the title of every pane of its stack, in tab order) one tab per pane with a `×`, and its
+/// toolbar at the right when there is room. Returns where each tab and button is.
 fn draw_pane(
     frame: &mut Frame,
     rect: Rect,
@@ -188,31 +213,51 @@ fn draw_pane(
     } else {
         Style::default().fg(Color::Gray)
     };
+    let has_corner = parts.border.is_some();
     let buf = frame.buffer_mut();
     if parts.header.height > 0 {
         let (shown, tabs) = stack;
         let mut spans = Vec::new();
         let mut used: u16 = 0;
         if tabs.is_empty() {
-            used = unicode_width::UnicodeWidthStr::width(label.as_str()) as u16;
+            used = label.width() as u16;
             spans.push(Span::styled(label, title_style));
         } else {
             let other = Style::default().fg(Color::Gray);
-            for (i, (id, title)) in tabs.iter().enumerate() {
-                if i > 0 {
-                    spans.push(Span::styled("│", line_style));
-                    used += 1;
+            let room = usize::from(parts.header.width.saturating_sub(u16::from(has_corner)));
+            // A title too long for the row is cut, so that its `×` is there.
+            let most = room.saturating_sub(2 + 5).max(1);
+            let titles: Vec<String> = tabs
+                .iter()
+                .map(|(_, title)| format!(" {} ", crate::palette_view::fit(title, most)))
+                .collect();
+            let close = "× ";
+            let widths: Vec<usize> = titles.iter().map(|t| t.width() + close.width()).collect();
+            let at = tabs.iter().position(|(id, _)| *id == shown).unwrap_or(0);
+            let range = tabs_shown(&widths, at, room);
+            let mut put = |text: &str, style: Style, hit: Option<Hit>| {
+                let width = text.width() as u16;
+                if let Some(hit) = hit {
+                    let x = parts.header.x + used;
+                    tab_hits.push((Rect::new(x, parts.header.y, width, 1), hit));
                 }
-                let text = format!(" {title} ");
-                let width = unicode_width::UnicodeWidthStr::width(text.as_str()) as u16;
-                if used + width > parts.header.width {
-                    break;
-                }
-                let x = parts.header.x + used;
-                tab_hits.push((Rect::new(x, parts.header.y, width, 1), Hit::StackTab(*id)));
-                let style = if *id == shown { title_style } else { other };
-                spans.push(Span::styled(text, style));
+                spans.push(Span::styled(text.to_string(), style));
                 used += width;
+            };
+            if range.start > 0 {
+                put("‹", other, Some(Hit::StackTab(tabs[range.start - 1].0)));
+            }
+            for i in range.clone() {
+                if i > range.start {
+                    put("│", line_style, None);
+                }
+                let id = tabs[i].0;
+                let style = if id == shown { title_style } else { other };
+                put(&titles[i], style, Some(Hit::StackTab(id)));
+                put(close, style, Some(Hit::StackClose(id)));
+            }
+            if range.end < tabs.len() {
+                put("›", other, Some(Hit::StackTab(tabs[range.end].0)));
             }
         }
         let mut rule = parts.header.width.saturating_sub(used) as usize;
@@ -227,10 +272,7 @@ fn draw_pane(
         });
         // The toolbar, right-aligned, when it fits with a piece of rule before it.
         let labels: Vec<String> = tools.iter().map(|t| format!(" {} ", t.label)).collect();
-        let width: usize = labels
-            .iter()
-            .map(|l| unicode_width::UnicodeWidthStr::width(l.as_str()))
-            .sum();
+        let width: usize = labels.iter().map(|l| l.width()).sum();
         let room = !tools.is_empty() && width + 2 <= rule;
         if room {
             rule -= width;
@@ -239,7 +281,7 @@ fn draw_pane(
         if room {
             let mut x = parts.header.x + used + rule as u16;
             for (i, (tool, label)) in tools.iter().zip(labels).enumerate() {
-                let w = unicode_width::UnicodeWidthStr::width(label.as_str()) as u16;
+                let w = label.width() as u16;
                 tab_hits.push((Rect::new(x, parts.header.y, w, 1), Hit::Tool(stack.0, i)));
                 x += w;
                 let style = if tool.enabled {
@@ -266,7 +308,8 @@ fn draw_pane(
     tab_hits
 }
 
-/// Adds one label followed by a space at column `x` of row `y`. Returns the column after it.
+/// Adds one label followed by a space at column `x` of row `y`; a click on either gets `hit`.
+/// Returns the column after them.
 fn push_label(
     spans: &mut Vec<Span<'_>>,
     hits: &mut Vec<(Rect, Hit)>,
@@ -274,22 +317,17 @@ fn push_label(
     y: u16,
     text: String,
     style: Style,
-    hit: Hit,
+    hit: Option<Hit>,
 ) -> u16 {
-    let width = text.chars().count() as u16;
-    hits.push((
-        Rect {
-            x,
-            y,
-            width,
-            height: 1,
-        },
-        hit,
-    ));
+    let width = text.width() as u16 + 1;
+    hits.extend(hit.map(|hit| (Rect::new(x, y, width, 1), hit)));
     spans.push(Span::styled(text, style));
     spans.push(Span::raw(" "));
-    x.saturating_add(width + 1)
+    x.saturating_add(width)
 }
+
+/// A label of the top row: its text, how it looks and what a click on it gets.
+type Label = (String, Style, Option<Hit>);
 
 /// Draws the tab bar and returns the rectangle of every tab label and dock toggle.
 fn render_tab_bar(frame: &mut Frame, area: Rect, app: &App) -> Vec<(Rect, Hit)> {
@@ -300,19 +338,15 @@ fn render_tab_bar(frame: &mut Frame, area: Rect, app: &App) -> Vec<(Rect, Hit)> 
             tabs.push((
                 format!("{lead}{}", tr(word)),
                 Style::default().add_modifier(Modifier::BOLD),
-                Hit::Menu(index),
+                Some(Hit::Menu(index)),
             ));
         }
-        tabs.push((
-            "│".to_string(),
-            Style::default().fg(Color::DarkGray),
-            Hit::MainMenu,
-        ));
+        tabs.push(("│".to_string(), Style::default().fg(Color::DarkGray), None));
     } else {
         tabs.push((
             " ≡ ".to_string(),
             Style::default().add_modifier(Modifier::BOLD),
-            Hit::MainMenu,
+            Some(Hit::MainMenu),
         ));
     }
     for index in app.ws.visible_indices() {
@@ -326,7 +360,7 @@ fn render_tab_bar(frame: &mut Frame, area: Rect, app: &App) -> Vec<(Rect, Hit)> 
         } else {
             Style::default().fg(Color::Gray)
         };
-        tabs.push((format!(" {number} {name} "), style, Hit::Tab(index)));
+        tabs.push((format!(" {number} {name} "), style, Some(Hit::Tab(index))));
     }
 
     let tab = app.ws.active_tab();
@@ -342,14 +376,14 @@ fn render_tab_bar(frame: &mut Frame, area: Rect, app: &App) -> Vec<(Rect, Hit)> 
         docks.push((
             format!(" {} ", kind.label()),
             style,
-            Hit::DockToggle(kind.label()),
+            Some(Hit::DockToggle(kind.label())),
         ));
     }
 
-    let width_of = |tabs: &[(String, Style, Hit)], docks: &[(String, Style, Hit)]| -> usize {
+    let width_of = |tabs: &[Label], docks: &[Label]| -> usize {
         tabs.iter()
             .chain(docks)
-            .map(|(text, _, _)| unicode_width::UnicodeWidthStr::width(text.as_str()) + 1)
+            .map(|(text, _, _)| text.width() + 1)
             .sum()
     };
     // Too wide: the tabs other than the active one shrink to their numbers, from the right,
@@ -358,7 +392,7 @@ fn render_tab_bar(frame: &mut Frame, area: Rect, app: &App) -> Vec<(Rect, Hit)> 
         if width_of(&tabs, &docks) <= area.width as usize {
             break;
         }
-        if let Hit::Tab(index) = tabs[at].2 {
+        if let Some(Hit::Tab(index)) = tabs[at].2 {
             if index != app.ws.active {
                 let number = app.ws.tab_number(index).unwrap_or(0);
                 tabs[at].0 = format!(" {number} ");

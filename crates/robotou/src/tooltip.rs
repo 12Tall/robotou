@@ -167,6 +167,7 @@ impl App {
                     tr("Click shows it, middle click closes it; drag it to move it").to_string(),
                 ]);
             }
+            Hit::StackClose(_) => with_key(tr("Close pane").to_string(), "pane.close"),
             Hit::DockToggle(name) => {
                 let command = format!("panel.toggle_{name}");
                 let command = match *name {

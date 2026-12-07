@@ -154,6 +154,7 @@
 "cancels" = "キャンセル"
 "cannot build the demo database {path}" = "デモデータベース {path} を作成できません"
 "cannot cache {local}: {e}" = "{local} をキャッシュできません：{e}"
+"not saved: {files} — close it again to discard" = "未保存：{files} — もう一度閉じると破棄します"
 "cannot close the last pane" = "最後のペインは閉じられません"
 "cannot create {base}: {e}" = "{base} を作成できません：{e}"
 "cannot create {cache_root}: {e}" = "{cache_root} を作成できません：{e}"
