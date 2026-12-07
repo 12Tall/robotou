@@ -311,3 +311,56 @@ fn the_local_link_starts_the_server_and_starts_it_again_when_it_went() {
     wait_until("the server stopped", || server(&dir, &["status"]).0 == 3);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+#[ignore = "starts a detached server process; run explicitly"]
+fn git_on_this_machine_runs_through_the_server() {
+    use robotou_git::{GitHost as _, GitRepo, LocalGit};
+    use robotou_remote::server_files::Link;
+    let dir = std::env::temp_dir().join(format!("robotou-git-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let repo = dir.join("a repo é");
+    std::fs::create_dir_all(&repo).unwrap();
+    let place = robotou_server::Place::at(dir.join("run"));
+    let link = robotou_remote::HostLink::new(move || {
+        let environment = robotou_server::proto::Environment::here();
+        let local = robotou_server::local::connect_at(&place, Path::new(EXE), environment)?;
+        assert_eq!(local.on_a_thread, None);
+        Ok(Link::client(local.client))
+    });
+    let git = std::sync::Arc::new(robotou_remote::git::LocalServerGit::new(
+        std::sync::Arc::new(link),
+    ));
+    assert!(git.available());
+    assert_eq!(git.run(&repo, &["init", "-q"]).unwrap().code, Some(0));
+    std::fs::write(repo.join("new.txt"), "one\n").unwrap();
+    let found = GitRepo::discover_with(&repo, git.clone()).expect("a repository");
+    assert!(robotou_core::same_file(&found.root, &repo));
+    let changes = found.status().unwrap();
+    assert_eq!(changes.len(), 1);
+    assert!(changes[0].path.ends_with("new.txt"));
+    assert!(git.run(&dir.join("absent"), &["status"]).is_err());
+
+    // How much longer than as a child of robotou (printed, not checked: CI's machines vary).
+    let median = |host: &dyn robotou_git::GitHost| {
+        let mut took: Vec<Duration> = (0..51)
+            .map(|_| {
+                let since = std::time::Instant::now();
+                let out = host.run(&repo, &["status", "--porcelain"]).unwrap();
+                assert_eq!(out.code, Some(0));
+                since.elapsed()
+            })
+            .collect();
+        took.sort();
+        took[25]
+    };
+    let (child, server_took) = (median(&LocalGit), median(&*git));
+    println!("git status: {child:?} as a child, {server_took:?} through the server");
+
+    drop((found, git));
+    assert_eq!(server(&dir.join("run"), &["stop"]).0, 0);
+    wait_until("the server stopped", || {
+        server(&dir.join("run"), &["status"]).0 == 3
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}

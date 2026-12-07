@@ -483,45 +483,7 @@ impl Client {
         input: &[u8],
         timeout: Duration,
     ) -> io::Result<Ran> {
-        let process = self.spawn(argv, cwd, env)?;
-        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let timed_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        {
-            let (process, done, timed_out) =
-                (process.clone(), Arc::clone(&done), Arc::clone(&timed_out));
-            std::thread::spawn(move || {
-                let since = Instant::now();
-                while since.elapsed() < timeout {
-                    if done.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                if !done.load(Ordering::Relaxed) {
-                    timed_out.store(true, Ordering::Relaxed);
-                    let _ = process.signal(Signal::Kill);
-                }
-            });
-        }
-        let errors = {
-            let stderr = process.stderr.clone();
-            std::thread::spawn(move || read_to_end(&stderr).map(|(bytes, _)| bytes))
-        };
-        if process.channel.send(input).is_ok() {
-            let _ = process.channel.close();
-        }
-        let (stdout, how) = read_to_end(&process.channel)?;
-        let stderr = errors.join().unwrap_or_else(|_| Ok(Vec::new()))?;
-        done.store(true, Ordering::Relaxed);
-        if timed_out.load(Ordering::Relaxed) {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "timed out"));
-        }
-        Ok(Ran {
-            code: how.code,
-            stdout,
-            stderr,
-            error: how.error,
-        })
+        self.spawn(argv, cwd, env)?.finish(input, timeout)
     }
 
     /// The machine the server runs on.
@@ -910,6 +872,51 @@ pub struct Process {
 }
 
 impl Process {
+    /// Gives the program `input` and waits for its end and all it says, at most `timeout`; then it
+    /// is stopped, and the error is `TimedOut`.
+    pub fn finish(&self, input: &[u8], timeout: Duration) -> io::Result<Ran> {
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let timed_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let (process, done, timed_out) =
+                (self.clone(), Arc::clone(&done), Arc::clone(&timed_out));
+            std::thread::spawn(move || {
+                let since = Instant::now();
+                while since.elapsed() < timeout {
+                    if done.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                if !done.load(Ordering::Relaxed) {
+                    timed_out.store(true, Ordering::Relaxed);
+                    let _ = process.signal(Signal::Kill);
+                }
+            });
+        }
+        let errors = {
+            let stderr = self.stderr.clone();
+            std::thread::spawn(move || read_to_end(&stderr).map(|(bytes, _)| bytes))
+        };
+        if self.channel.send(input).is_ok() {
+            let _ = self.channel.close();
+        }
+        let read = read_to_end(&self.channel);
+        let errors = errors.join().unwrap_or_else(|_| Ok(Vec::new()));
+        // Also when the connection ended: the thread above would wait on for all of `timeout`.
+        done.store(true, Ordering::Relaxed);
+        let ((stdout, how), stderr) = (read?, errors?);
+        if timed_out.load(Ordering::Relaxed) {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "timed out"));
+        }
+        Ok(Ran {
+            code: how.code,
+            stdout,
+            stderr,
+            error: how.error,
+        })
+    }
+
     /// Stops the program as `signal` says.
     pub fn signal(&self, signal: Signal) -> io::Result<()> {
         self.channel

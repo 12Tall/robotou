@@ -1204,12 +1204,8 @@ fn where_no_server_can_run_apart_it_runs_on_a_thread() {
     // Its folder goes with it.
     let folder = crate::local::thread_dir().unwrap();
     assert!(folder.exists());
-    local.client.stop().unwrap();
-    let since = Instant::now();
-    while folder.exists() {
-        assert!(since.elapsed() < Duration::from_secs(10), "left behind");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    crate::local::end();
+    assert!(!folder.exists(), "left behind");
 }
 
 #[test]

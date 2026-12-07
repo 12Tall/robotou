@@ -18,6 +18,69 @@ use crate::HostLink;
 /// How long one git run may take.
 const GIT_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// How long one may take on this machine: a commit's hooks can run a project's tests, and git was
+/// never stopped here.
+const LOCAL_GIT_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Runs `git args` in `cwd` (as the server's machine names it) through the server on `link`.
+fn run_git(
+    link: &HostLink,
+    cwd: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> std::io::Result<GitOutput> {
+    let mut argv = vec!["git".to_string()];
+    argv.extend(args.iter().map(|a| a.to_string()));
+    let env = std::collections::BTreeMap::from([
+        ("GIT_TERMINAL_PROMPT".to_string(), "0".to_string()),
+        ("GIT_OPTIONAL_LOCKS".to_string(), "0".to_string()),
+        ("GIT_PAGER".to_string(), "cat".to_string()),
+    ]);
+    // Only the start is tried again on a new connection: a commit that ran is not run twice.
+    let ran = link
+        .with(|c| c.spawn(&argv, cwd, &env))?
+        .finish(b"", timeout)?;
+    Ok(GitOutput {
+        code: ran.code.map(|c| c as i32),
+        stdout: ran.stdout,
+        stderr: ran.stderr,
+    })
+}
+
+/// Git on this machine, through its robotou server (M10): paths are the same on both sides.
+pub struct LocalServerGit {
+    link: Arc<HostLink>,
+}
+
+impl LocalServerGit {
+    pub fn new(link: Arc<HostLink>) -> LocalServerGit {
+        LocalServerGit { link }
+    }
+}
+
+impl GitHost for LocalServerGit {
+    fn run(&self, dir: &Path, args: &[&str]) -> std::io::Result<GitOutput> {
+        // The server is in a folder of its own.
+        let dir = std::path::absolute(dir)?;
+        let cwd = dir.to_str().ok_or_else(|| {
+            std::io::Error::other(format!("{} is not valid Unicode", dir.display()))
+        })?;
+        run_git(&self.link, cwd, args, LOCAL_GIT_TIMEOUT)
+    }
+
+    fn null_device(&self) -> &'static str {
+        if cfg!(windows) {
+            "NUL"
+        } else {
+            "/dev/null"
+        }
+    }
+
+    fn available(&self) -> bool {
+        run_git(&self.link, "", &["--version"], GIT_TIMEOUT).is_ok_and(|out| out.code == Some(0))
+    }
+}
+
 /// Git on a host, whose `remote_root` is seen here as `local_root`.
 pub struct HostGit {
     link: Arc<HostLink>,
@@ -38,20 +101,12 @@ impl HostGit {
 
     /// Runs `git args` in the host directory `dir` (SFTP form) through the server.
     fn run_on_server(link: &HostLink, dir: &str, args: &[&str]) -> std::io::Result<GitOutput> {
-        let mut argv = vec!["git".to_string()];
-        argv.extend(args.iter().map(|a| a.to_string()));
-        let env = std::collections::BTreeMap::from([
-            ("GIT_TERMINAL_PROMPT".to_string(), "0".to_string()),
-            ("GIT_OPTIONAL_LOCKS".to_string(), "0".to_string()),
-            ("GIT_PAGER".to_string(), "cat".to_string()),
-        ]);
-        let cwd = crate::server_files::host_root(dir);
-        let ran = link.with(|c| c.run(&argv, &cwd, &env, b"", GIT_TIMEOUT))?;
-        Ok(GitOutput {
-            code: ran.code.map(|c| c as i32),
-            stdout: ran.stdout,
-            stderr: ran.stderr,
-        })
+        run_git(
+            link,
+            &crate::server_files::host_root(dir),
+            args,
+            GIT_TIMEOUT,
+        )
     }
 
     /// The host's parts of the root, `/home/deb/p` → `[home, deb, p]`.

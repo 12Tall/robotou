@@ -8,7 +8,7 @@ use std::thread;
 
 use std::sync::Arc;
 
-use crate::repo::{Change, Commit, GitHost, GitRepo, LineMark, LocalGit};
+use crate::repo::{Change, Commit, GitHost, GitRepo, LineMark};
 use robotou_core::t;
 
 /// Commits loaded by a refresh.
@@ -103,7 +103,7 @@ pub struct GitWorker {
 impl GitWorker {
     /// Starts a thread that discovers the repository containing `start` and serves jobs.
     pub fn spawn(start: PathBuf) -> GitWorker {
-        GitWorker::spawn_with(start, Arc::new(LocalGit))
+        GitWorker::spawn_with(start, crate::repo::local_host())
     }
 
     /// [`GitWorker::spawn`] with git running on `host`.

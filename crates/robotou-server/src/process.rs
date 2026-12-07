@@ -275,12 +275,15 @@ impl Proc {
 
     /// Waits for the program to end.
     pub fn wait(&self) -> io::Result<ExitStatus> {
-        // Polled, so a signal from another thread can take the lock meanwhile.
+        // Polled, so a signal from another thread can take the lock meanwhile. Often at first: it is
+        // called when the program has closed its output, and most end right then.
+        let mut pause = std::time::Duration::from_millis(1);
         loop {
             if let Some(status) = self.child().try_wait()? {
                 return Ok(status);
             }
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::thread::sleep(pause);
+            pause = (pause * 2).min(std::time::Duration::from_millis(20));
         }
     }
 }

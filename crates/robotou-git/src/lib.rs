@@ -32,9 +32,11 @@ use serde_json::Value;
 
 pub use changes::{Row, RowKind, Section};
 pub use graph::{layout_graph, GraphRow};
+#[cfg(any(test, feature = "testing"))]
+pub use repo::{git_available, LocalGit};
 pub use repo::{
-    git_available, line_marks_for, parse_hunks, parse_log, parse_porcelain, use_marks_host, Change,
-    Commit, GitHost, GitOutput, GitRepo, LineMark, LocalGit, MarkKind,
+    line_marks_for, local_host, parse_hunks, parse_log, parse_porcelain, use_local_host,
+    use_marks_host, Change, Commit, GitHost, GitOutput, GitRepo, LineMark, MarkKind,
 };
 pub use view::relative_time;
 pub use worker::{GitJob, GitResult, GitWorker};
@@ -118,7 +120,7 @@ pub struct GitPane {
 impl GitPane {
     /// A panel for the repository containing `root`. Nothing runs until the first render.
     pub fn new(root: &Path) -> Self {
-        GitPane::with_host(root, std::sync::Arc::new(LocalGit))
+        GitPane::with_host(root, local_host())
     }
 
     /// A panel whose git runs on `host`, for the repository containing the local path `root`
