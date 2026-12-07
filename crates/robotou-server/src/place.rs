@@ -54,6 +54,18 @@ impl Place {
         Place::at(self.dir.join(format!("{BESIDE}{can:08x}")))
     }
 
+    /// The places beside this one where a server runs, of whatever robotou.
+    pub fn running_beside(&self) -> Vec<Place> {
+        std::fs::read_dir(&self.dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(BESIDE))
+            .map(|e| Place::at(e.path()))
+            .filter(crate::daemon::holds)
+            .collect()
+    }
+
     /// Where the jobs are: for a server beside another, with the other's, so both know them all.
     pub fn jobs_dir(&self) -> PathBuf {
         let beside = |name: &std::ffi::OsStr| name.to_string_lossy().starts_with(BESIDE);

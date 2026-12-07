@@ -276,6 +276,8 @@ pub struct App {
     /// Counts the commands the agent runs, for their end markers.
     /// The robotou server on this machine, for the commands and jobs of a local workspace.
     pub(crate) local_link: Option<std::sync::Arc<robotou_remote::HostLink>>,
+    /// The user was told that the local server runs on a thread of robotou.
+    told_on_a_thread: bool,
     /// The `config.toml` text the browser reads its `[browser]` section from.
     pub(crate) browser_config: String,
     /// Whether pages the agent reads are shown in a background browser tab (`[agent] show_pages`).
@@ -370,6 +372,7 @@ impl App {
             jumps_forward: Vec::new(),
             agent_jobs: Vec::new(),
             local_link: None,
+            told_on_a_thread: false,
             browser_config: String::new(),
             show_pages: true,
             remote: crate::remote::RemoteState::new(),
@@ -729,6 +732,7 @@ impl App {
             // The forwards' states change too (starting, up, retrying): redraw now and then.
             dirty |= state.poll();
         }
+        dirty |= self.tell_on_a_thread(robotou_server::local::why_on_a_thread());
         dirty |= self.poll_palette();
         dirty |= self.poll_remote();
         dirty |= self.poll_changes();
@@ -1474,6 +1478,19 @@ impl App {
             .unwrap_or(line);
         // Values at once, e.g. the folders of `workspace open ~/`.
         self.open_palette(&format!(">{line}"));
+    }
+
+    /// Says once that the local server had to run on a thread of robotou, and `why`.
+    pub(crate) fn tell_on_a_thread(&mut self, why: Option<&str>) -> bool {
+        let Some(why) = why.filter(|_| !self.told_on_a_thread) else {
+            return false;
+        };
+        self.told_on_a_thread = true;
+        self.notify(t!(
+            "terminals and jobs end with robotou: its server cannot run apart here ({why})",
+            why
+        ));
+        true
     }
 
     /// The project files, listed on a worker thread: of the remote workspace when one is open.

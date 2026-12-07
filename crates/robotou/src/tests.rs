@@ -2784,3 +2784,14 @@ fn a_place_from_the_terminal_opens_from_the_workspace_root_or_says_it_is_missing
         "{said}"
     );
 }
+
+#[test]
+fn a_server_on_a_thread_is_told_once() {
+    let fixture = Fixture::new();
+    let mut app = App::new_with_root(&fixture.root());
+    assert!(!app.tell_on_a_thread(None));
+    assert!(app.tell_on_a_thread(Some("read-only")));
+    let (text, _) = app.status.clone().unwrap();
+    assert!(text.contains("end with robotou") && text.contains("read-only"));
+    assert!(!app.tell_on_a_thread(Some("read-only")));
+}
