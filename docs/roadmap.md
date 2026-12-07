@@ -65,7 +65,7 @@ servers. The Sessions tab manages a workspace's terminals and jobs here and on t
 
 Built (2026-12-07, #197–#209); see [M10](milestones/m10-local-server.md), also for what is left. Local
 workspaces go through a robotou server on this machine, as remote ones do through their host's, and the
-separate local code is removed. Its speed on Windows is not measured yet.
+separate local code is removed. Its speed is measured on Linux and Windows.
 
 ## Follow-up backlog
 

@@ -1,6 +1,6 @@
 # M10 — One architecture: local workspaces through the server
 
-Status: every step of the plan below is built (2026-12-07, #197–#209); speed on Windows is not measured (see [Speed](#speed)). Follows [M8](m8-host-server.md), whose decision "local workspaces stay in-process" it replaces.
+Status: every step of the plan below is built (2026-12-07, #197–#209); measured on Linux and Windows (see [Speed](#speed)). Follows [M8](m8-host-server.md), whose decision "local workspaces stay in-process" it replaces.
 
 ## Why
 
@@ -101,7 +101,7 @@ Measured before and after each step, on Linux and Windows, and written in the st
 
 A step that misses its limit is not merged until it meets it, or the user accepts the cost.
 
-Measured on one Linux machine (medians); **nothing is measured on Windows yet**:
+Measured on one Linux machine (medians):
 
 | What | Before | Through the server |
 | --- | --- | --- |
@@ -111,6 +111,23 @@ Measured on one Linux machine (medians); **nothing is measured on Windows yet**:
 | Saving a 1 MB file | 1.5 ms | 2.4–2.5 ms |
 | `git status` of a tiny repository (debug build) | 1.4–1.8 ms | 2.6–2.7 ms |
 | Listing every file of a tree of 50,000 | 47 ms | 43 ms |
+
+Measured on GitHub's machines after the last step (medians, release builds, [run](https://github.com/12Tall/robotou/actions/runs/47749677961)).
+The starts compare the version before M10 with this one; the other rows compare this version's own
+code called directly and through the server:
+
+| What | Windows, without | Windows, with | Linux, without | Linux, with |
+| --- | --- | --- | --- | --- |
+| Start to the first screen, server running | 35.1 ms | 34.2 ms | 6.8 ms | 6.9 ms |
+| Start to the first screen, server to be started | 37.0 ms | 33.8 ms | 6.9 ms | 7.4 ms |
+| Reading a 1 MB file | 0.33 ms | 2.9 ms | 0.05 ms | 0.61 ms |
+| `git status` of this repository | 32.0 ms | 41.5 ms | 3.4 ms | 4.1 ms |
+| Listing every file of a tree of 50,000 | 173 ms | 184 ms | 36 ms | 45 ms |
+
+Windows is within every limit, `git status` only just (9.5 ms more of 10). On Linux the listing costs
+25 % more than the same code called directly, over the 20 %; against the version before M10, which the
+limit is about, it was faster on the machine above (47 ms before). That version's listing was not
+measured on GitHub's machines.
 
 ## Plan
 
