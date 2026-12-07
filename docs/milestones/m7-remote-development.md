@@ -107,8 +107,15 @@ connection states and detecting a dropped connection (M7.3, the long-lived termi
         unknown keys refused) when settings are saved, and documented in `docs/usage.md`.
         **Deviation from the plan's §5 example:** no address, port, user or authentication keys.
         `~/.ssh/config` owns those (ADR 0001), so robotou never keeps a second copy.
-  - [x] SSH config import: the concrete `Host` aliases from `~/.ssh/config`. Patterns are left
-        out, and `Include` and `Match` are not followed yet.
+  - [x] SSH config import: the concrete `Host` aliases from `~/.ssh/config` and from the files it
+        names with `Include` (several patterns, quotes, `~`, `%d`, `${VAR}`, `*` `?` `[...]`
+        globs in lexical order, relative to `~/.ssh`, nested up to 16 levels, loops ended). They
+        are listed in the order `ssh` reads them, without repeats; patterns are left out and
+        `Match` is not interpreted. An `Include` inside `Host` or `Match` is followed too (the
+        included file's own `Host` lines are real aliases whatever the condition). Missing,
+        unreadable, non-UTF-8, over 1 MiB and non-regular files (a FIFO is never opened) are
+        skipped, at most 64 files are read, and no new dependency is used (a small matcher).
+        These are only suggestions: `ssh` reads the config itself when it connects.
 - [x] Connection timeout, cancellation, KeepAlive, reconnect state machine, connection events.
   - [x] `Connection`: connect (log in and probe), cancel, disconnect. Each attempt is numbered,
         so a result from a cancelled or replaced attempt is dropped; there is one worker per

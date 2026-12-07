@@ -14,7 +14,7 @@
 //! ```
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use robotou_core::t;
 use serde::Deserialize;
@@ -108,52 +108,313 @@ pub fn profiles_from_toml(text: &str) -> Result<Vec<HostProfile>, String> {
     Ok(hosts)
 }
 
-/// The concrete host aliases of an SSH config text, in file order without repeats. Patterns
-/// (`*`, `?`, `!`) are left out since they name no single host. `Include` and `Match` blocks
-/// are not followed.
-pub fn ssh_config_hosts(text: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.starts_with('#') {
-            continue;
+/// The most levels of `Include` inside `Include` that `ssh` follows.
+const MAX_INCLUDE_DEPTH: usize = 16;
+/// Files read for one list. The palette asks for the list on every key, on the UI thread, so a
+/// config that includes a huge folder must not make typing slow.
+const MAX_CONFIG_FILES: usize = 64;
+/// A longer file is not an SSH config worth reading for suggestions.
+const MAX_CONFIG_BYTES: u64 = 1 << 20;
+/// Folder entries looked at per glob part, and paths kept while a glob is walked.
+const MAX_GLOB_ENTRIES: usize = 4096;
+const MAX_GLOB_PATHS: usize = 256;
+
+/// The concrete host aliases of `~/.ssh/config` and of the files it names with `Include`, in the
+/// order `ssh` reads them and without repeats. They are only suggestions: `ssh` reads the config
+/// itself when it connects, so nothing but `Host` and `Include` is looked at. Patterns (`*`,
+/// `?`, `!`) name no single host and are left out, and `Match` names no alias at all.
+///
+/// An `Include` inside a `Host` or `Match` block is followed like any other. `ssh` reads such a
+/// file only when the block applies, but a `Host` line in it starts a block of its own, so the
+/// aliases it names are real whatever the condition was. Listing them can only be wrong when
+/// the user's setup changed, and a suggestion that fails to connect says so, while hiding a
+/// host the user can reach would not.
+///
+/// Anything that cannot be read (missing, a folder, a FIFO, too big, not UTF-8) is skipped.
+/// So is a path with a `%` token other than `%d` and `%%` (the others name the host or user,
+/// which are not known here) or with an unset `${VAR}`.
+fn collect_ssh_config_hosts(home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
+    let mut reader = ConfigReader {
+        home,
+        ssh_dir: home.join(".ssh"),
+        env,
+        windows: cfg!(windows),
+        hosts: Vec::new(),
+        seen: HashSet::new(),
+        files: 0,
+    };
+    let config = reader.ssh_dir.join("config");
+    reader.read_file(&config, 0);
+    reader.hosts
+}
+
+struct ConfigReader<'a> {
+    home: &'a Path,
+    /// What a relative `Include` is relative to.
+    ssh_dir: PathBuf,
+    env: &'a dyn Fn(&str) -> Option<String>,
+    /// `\` separates path parts (else it escapes a glob character).
+    windows: bool,
+    hosts: Vec<String>,
+    /// Files read already. A file seen again adds no alias, and this ends include loops.
+    seen: HashSet<PathBuf>,
+    files: usize,
+}
+
+impl ConfigReader<'_> {
+    fn read_file(&mut self, path: &Path, depth: usize) {
+        if depth > MAX_INCLUDE_DEPTH || self.files >= MAX_CONFIG_FILES {
+            return;
         }
-        // `Host a b`, `Host=a`, keyword in any case.
-        let (keyword, rest) = match line.find(|c: char| c.is_whitespace() || c == '=') {
-            Some(at) => (
-                &line[..at],
-                line[at..].trim_start_matches(|c: char| c.is_whitespace() || c == '='),
-            ),
-            None => continue,
+        // Look before opening: opening a FIFO would block. `metadata` follows symlinks.
+        let Ok(meta) = std::fs::metadata(path) else {
+            return;
         };
-        if !keyword.eq_ignore_ascii_case("host") {
-            continue;
+        if !meta.is_file() || meta.len() > MAX_CONFIG_BYTES {
+            return;
         }
-        for alias in rest.split_whitespace() {
-            let alias = alias.trim_matches('"');
-            if alias.contains(['*', '?', '!']) || check_destination(alias).is_err() {
+        let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if !self.seen.insert(key) {
+            return;
+        }
+        self.files += 1;
+        if let Ok(text) = std::fs::read_to_string(path) {
+            self.read_text(&text, depth);
+        }
+    }
+
+    fn read_text(&mut self, text: &str, depth: usize) {
+        for line in text.lines() {
+            let line = line.trim();
+            if line.starts_with('#') {
                 continue;
             }
-            if !out.iter().any(|known| known == alias) {
-                out.push(alias.to_string());
+            // `Host a b`, `Host=a`, keyword in any case.
+            let Some(at) = line.find(|c: char| c.is_whitespace() || c == '=') else {
+                continue;
+            };
+            let keyword = &line[..at];
+            let rest = line[at..].trim_start_matches(|c: char| c.is_whitespace() || c == '=');
+            if keyword.eq_ignore_ascii_case("host") {
+                for alias in split_args(rest) {
+                    if alias.contains(['*', '?', '!']) || check_destination(&alias).is_err() {
+                        continue;
+                    }
+                    if !self.hosts.contains(&alias) {
+                        self.hosts.push(alias);
+                    }
+                }
+            } else if keyword.eq_ignore_ascii_case("include") {
+                for pattern in split_args(rest) {
+                    for file in self.include_files(&pattern) {
+                        self.read_file(&file, depth + 1);
+                    }
+                }
             }
         }
+    }
+
+    /// The paths an `Include` pattern names, in lexical order at each level.
+    fn include_files(&self, pattern: &str) -> Vec<PathBuf> {
+        let Some(pattern) = self.expand_tokens(pattern) else {
+            return Vec::new();
+        };
+        let is_sep = |c: char| c == '/' || (self.windows && c == '\\');
+        let mut parts: Vec<&str> = pattern.split(is_sep).collect();
+        // Where the walk starts: the root of an absolute pattern, else `~/.ssh`.
+        let start = if pattern.starts_with(is_sep) {
+            PathBuf::from(if self.windows { "\\" } else { "/" })
+        } else if self.windows && has_drive(&pattern) {
+            PathBuf::from(format!("{}\\", parts.remove(0)))
+        } else {
+            self.ssh_dir.clone()
+        };
+        let mut paths = vec![start];
+        for part in parts.into_iter().filter(|p| !p.is_empty() && *p != ".") {
+            if !part.contains(['*', '?', '[']) {
+                for path in &mut paths {
+                    path.push(part);
+                }
+                continue;
+            }
+            let mut next = Vec::new();
+            for dir in &paths {
+                let Ok(entries) = std::fs::read_dir(dir) else {
+                    continue;
+                };
+                let mut names: Vec<String> = entries
+                    .take(MAX_GLOB_ENTRIES)
+                    .filter_map(|e| e.ok()?.file_name().into_string().ok())
+                    .filter(|name| glob_match(part, name, !self.windows))
+                    .collect();
+                names.sort();
+                next.extend(names.into_iter().map(|name| dir.join(name)));
+                next.truncate(MAX_GLOB_PATHS);
+            }
+            paths = next;
+        }
+        paths
+    }
+
+    /// `~`, `%d`, `%%` and `${VAR}` in an `Include` path; None for anything else with a `%`, or
+    /// a variable that is not set.
+    fn expand_tokens(&self, path: &str) -> Option<String> {
+        let home = self.home.to_string_lossy();
+        let mut rest = path;
+        let mut out = String::new();
+        if let Some(after) = path.strip_prefix('~') {
+            if after.is_empty() || after.starts_with('/') || self.windows && after.starts_with('\\')
+            {
+                out.push_str(&home);
+                rest = after;
+            }
+        }
+        while let Some(at) = rest.find(['%', '$']) {
+            out.push_str(&rest[..at]);
+            let tail = &rest[at..];
+            if let Some(after) = tail.strip_prefix("%%") {
+                out.push('%');
+                rest = after;
+            } else if let Some(after) = tail.strip_prefix("%d") {
+                out.push_str(&home);
+                rest = after;
+            } else if tail.starts_with('%') {
+                return None;
+            } else if let Some(after) = tail.strip_prefix("${") {
+                let (name, after) = after.split_once('}')?;
+                out.push_str(&(self.env)(name)?);
+                rest = after;
+            } else {
+                out.push('$');
+                rest = &tail[1..];
+            }
+        }
+        out.push_str(rest);
+        Some(out)
+    }
+}
+
+/// `C:` at the start of a path.
+fn has_drive(path: &str) -> bool {
+    let b = path.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
+/// The words of a config line's value: separated by white space, `"` or `'` groups words with
+/// spaces, an unquoted `#` starts a comment. A backslash stays as it is (a Windows path).
+fn split_args(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut quote: Option<char> = None;
+    for c in text.chars() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), c) => word.push(c),
+            (None, '"' | '\'') => {
+                quote = Some(c);
+                in_word = true;
+            }
+            (None, '#') => break,
+            (None, c) if c.is_whitespace() => {
+                if in_word {
+                    out.push(std::mem::take(&mut word));
+                    in_word = false;
+                }
+            }
+            (None, c) => {
+                word.push(c);
+                in_word = true;
+            }
+        }
+    }
+    if in_word {
+        out.push(word);
     }
     out
 }
 
-/// The host aliases of `~/.ssh/config`, or none when it is missing or unreadable.
+/// glob(7) on one name: `*`, `?`, `[a-z]`, `[!a]` (or `[^a]`). A name starting with `.` is
+/// matched only by a pattern that starts with `.`. With `escapes`, `\` makes the next character
+/// literal.
+fn glob_match(pattern: &str, name: &str, escapes: bool) -> bool {
+    if name.starts_with('.') && !pattern.starts_with('.') {
+        return false;
+    }
+    let pat: Vec<char> = pattern.chars().collect();
+    let name: Vec<char> = name.chars().collect();
+    let (mut p, mut n) = (0, 0);
+    // The last `*`, and how much of the name it has swallowed.
+    let mut star: Option<(usize, usize)> = None;
+    while n < name.len() {
+        // How many pattern chars match `name[n]`.
+        let step = match pat.get(p) {
+            Some('*') => {
+                star = Some((p, n));
+                p += 1;
+                continue;
+            }
+            Some('?') => Some(1),
+            Some('[') => match class_match(&pat[p..], name[n], escapes) {
+                Some((hit, len)) => hit.then_some(len),
+                None => (name[n] == '[').then_some(1),
+            },
+            Some('\\') if escapes && p + 1 < pat.len() => (pat[p + 1] == name[n]).then_some(2),
+            Some(&c) => (c == name[n]).then_some(1),
+            None => None,
+        };
+        match (step, star) {
+            (Some(len), _) => {
+                p += len;
+                n += 1;
+            }
+            (None, Some((sp, sn))) => {
+                p = sp + 1;
+                n = sn + 1;
+                star = Some((sp, sn + 1));
+            }
+            (None, None) => return false,
+        }
+    }
+    pat[p..].iter().all(|&c| c == '*')
+}
+
+/// Whether `c` is in the bracket expression at the start of `pat`, and how long it is. None
+/// when it has no closing `]`, so the `[` is an ordinary character.
+fn class_match(pat: &[char], c: char, escapes: bool) -> Option<(bool, usize)> {
+    let mut i = 1;
+    let negate = matches!(pat.get(i), Some('!' | '^'));
+    if negate {
+        i += 1;
+    }
+    let first = i;
+    let mut hit = false;
+    loop {
+        let mut lo = *pat.get(i)?;
+        // A `]` right after the opening is a member.
+        if lo == ']' && i > first {
+            return Some((hit != negate, i + 1));
+        }
+        if lo == '\\' && escapes && i + 1 < pat.len() {
+            i += 1;
+            lo = pat[i];
+        }
+        i += 1;
+        if pat.get(i) == Some(&'-') && pat.get(i + 1).is_some_and(|&h| h != ']') {
+            hit |= lo <= c && c <= pat[i + 1];
+            i += 2;
+        } else {
+            hit |= lo == c;
+        }
+    }
+}
+
+/// The host aliases of `~/.ssh/config` and what it includes; none when it is missing.
 pub fn user_ssh_config_hosts() -> Vec<String> {
     let Some(dirs) = directories::BaseDirs::new() else {
         return Vec::new();
     };
-    read_ssh_config_hosts(&dirs.home_dir().join(".ssh").join("config"))
-}
-
-fn read_ssh_config_hosts(path: &Path) -> Vec<String> {
-    std::fs::read_to_string(path)
-        .map(|text| ssh_config_hosts(&text))
-        .unwrap_or_default()
+    collect_ssh_config_hosts(dirs.home_dir(), &|name| std::env::var(name).ok())
 }
 
 #[cfg(test)]
@@ -229,25 +490,299 @@ root = "/srv/app"
         }
     }
 
+    /// A temporary home folder to write SSH config files in.
+    struct Home(tempfile::TempDir);
+
+    impl Home {
+        fn new() -> Home {
+            Home(tempfile::tempdir().unwrap())
+        }
+
+        /// Writes `text` at `rel` under the home folder, and returns the path.
+        fn write(&self, rel: &str, text: &str) -> PathBuf {
+            self.write_bytes(rel, text.as_bytes())
+        }
+
+        fn write_bytes(&self, rel: &str, bytes: &[u8]) -> PathBuf {
+            let path = self.0.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, bytes).unwrap();
+            path
+        }
+
+        fn hosts_with(&self, env: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
+            collect_ssh_config_hosts(self.0.path(), env)
+        }
+
+        fn hosts(&self) -> Vec<String> {
+            self.hosts_with(&|_| None)
+        }
+    }
+
     #[test]
     fn ssh_config_aliases_skip_patterns_and_repeats() {
-        let text = "\
+        let home = Home::new();
+        home.write(
+            ".ssh/config",
+            "\
 # my hosts
 Host dev dev-2
     HostName 10.0.0.9
     User deb
 host=pi
 Host *.internal !bastion web?
-Host \"quoted\" dev
+Host \"quoted\" dev # a comment
 Match host prod
     User root
 HostName not-a-host
-";
-        assert_eq!(ssh_config_hosts(text), ["dev", "dev-2", "pi", "quoted"]);
+",
+        );
+        assert_eq!(home.hosts(), ["dev", "dev-2", "pi", "quoted"]);
     }
 
     #[test]
     fn a_missing_ssh_config_gives_no_hosts() {
-        assert!(read_ssh_config_hosts(Path::new("/nonexistent/robotou/ssh_config")).is_empty());
+        assert!(Home::new().hosts().is_empty());
+        let missing = Path::new("/nonexistent/robotou/home");
+        assert!(collect_ssh_config_hosts(missing, &|_| None).is_empty());
+    }
+
+    #[test]
+    fn include_reads_relative_tilde_and_absolute_paths() {
+        let home = Home::new();
+        let abs = home.write("elsewhere/abs", "Host from-abs\n");
+        home.write(".ssh/rel", "Host from-rel\n");
+        home.write("tilde-file", "Host from-tilde\n");
+        home.write(
+            ".ssh/config",
+            &format!(
+                "Host first\nInclude rel\nInclude ~/tilde-file\nInclude {}\nHost last\n",
+                abs.display()
+            ),
+        );
+        assert_eq!(
+            home.hosts(),
+            ["first", "from-rel", "from-tilde", "from-abs", "last"]
+        );
+    }
+
+    #[test]
+    fn include_accepts_equals_any_case_quotes_and_several_patterns() {
+        let home = Home::new();
+        home.write(".ssh/a", "Host a\n");
+        home.write(".ssh/b c", "Host b\n");
+        home.write(".ssh/d", "Host d\n");
+        home.write(".ssh/e", "Host e\n");
+        home.write(
+            ".ssh/config",
+            "INCLUDE=a\ninclude \"b c\" d # note\nInclude = 'e'\n",
+        );
+        assert_eq!(home.hosts(), ["a", "b", "d", "e"]);
+    }
+
+    #[test]
+    fn include_globs_match_in_lexical_order_and_skip_dot_files() {
+        let home = Home::new();
+        home.write(".ssh/conf.d/20-b.conf", "Host b\n");
+        home.write(".ssh/conf.d/10-a.conf", "Host a\n");
+        home.write(".ssh/conf.d/30-c.conf", "Host c\n");
+        home.write(".ssh/conf.d/.hidden.conf", "Host hidden\n");
+        home.write(".ssh/conf.d/notes.txt", "Host notes\n");
+        home.write(".ssh/conf.d/x1", "Host x1\n");
+        home.write(".ssh/conf.d/x9", "Host x9\n");
+        home.write(".ssh/conf.d/xz", "Host xz\n");
+        home.write(".ssh/sub1/f", "Host s1\n");
+        home.write(".ssh/sub2/f", "Host s2\n");
+        home.write(
+            ".ssh/config",
+            "Include conf.d/*.conf\nInclude conf.d/x[1-5] conf.d/x[!1-8] conf.d/?z\nInclude sub*/f\nInclude conf.d/.h*\n",
+        );
+        // `x[1-5]` gives x1, `x[!1-8]` gives x9 and xz, and `?z` gives xz again (a repeat).
+        assert_eq!(
+            home.hosts(),
+            ["a", "b", "c", "x1", "x9", "xz", "s1", "s2", "hidden"]
+        );
+    }
+
+    #[test]
+    fn include_follows_nested_files_relative_to_the_ssh_folder() {
+        let home = Home::new();
+        home.write(".ssh/config", "Include one\nHost end\n");
+        home.write(".ssh/one", "Host one\nInclude sub/two\n");
+        home.write(".ssh/sub/two", "Include three\nHost two\n");
+        home.write(".ssh/three", "Host three\n");
+        // Not relative to the including file: `.ssh/sub/three` is never read.
+        home.write(".ssh/sub/three", "Host wrong\n");
+        assert_eq!(home.hosts(), ["one", "three", "two", "end"]);
+    }
+
+    #[test]
+    fn include_loops_and_deep_nesting_end() {
+        let home = Home::new();
+        home.write(".ssh/config", "Host top\nInclude config\nInclude a\n");
+        home.write(".ssh/a", "Host a\nInclude b\n");
+        home.write(".ssh/b", "Host b\nInclude a\nInclude ~/.ssh/config\n");
+        assert_eq!(home.hosts(), ["top", "a", "b"]);
+
+        // A chain of 30 files: ssh stops at 16 levels, and so do we.
+        let home = Home::new();
+        home.write(".ssh/config", "Include n1\n");
+        for i in 1..30 {
+            home.write(
+                &format!(".ssh/n{i}"),
+                &format!("Host h{i}\nInclude n{}\n", i + 1),
+            );
+        }
+        let hosts = home.hosts();
+        assert_eq!(hosts.len(), MAX_INCLUDE_DEPTH);
+        assert_eq!(hosts.last().unwrap(), "h16");
+    }
+
+    #[test]
+    fn include_skips_what_cannot_be_read_and_keeps_the_rest() {
+        let home = Home::new();
+        home.write_bytes(".ssh/binary", b"Host bad\n\xff\xfe\n");
+        std::fs::create_dir_all(home.0.path().join(".ssh/a-dir")).unwrap();
+        home.write(".ssh/zz", "Host after\n");
+        home.write(
+            ".ssh/config",
+            "Include missing binary a-dir nope/*\nInclude *\nHost end\n",
+        );
+        // `*` matches `a-dir` (a folder) and `binary` (not UTF-8), both skipped, `config`
+        // itself (seen), and `zz`.
+        assert_eq!(home.hosts(), ["after", "end"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn include_never_opens_a_fifo() {
+        let home = Home::new();
+        std::fs::create_dir_all(home.0.path().join(".ssh")).unwrap();
+        let fifo = home.0.path().join(".ssh/pipe");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        if !made.map(|s| s.success()).unwrap_or(false) {
+            return;
+        }
+        home.write(".ssh/config", "Include pipe\nInclude p*\nHost end\n");
+        assert_eq!(home.hosts(), ["end"]);
+    }
+
+    #[test]
+    fn include_skips_files_that_are_too_big_and_stops_after_many_files() {
+        let home = Home::new();
+        let big = format!(
+            "Host big\n{}",
+            "# x\n".repeat(MAX_CONFIG_BYTES as usize / 4)
+        );
+        home.write(".ssh/big", &big);
+        for i in 0..MAX_CONFIG_FILES + 10 {
+            home.write(&format!(".ssh/many/f{i:03}"), &format!("Host h{i:03}\n"));
+        }
+        home.write(".ssh/config", "Include big\nInclude many/*\n");
+        let hosts = home.hosts();
+        assert!(!hosts.contains(&"big".to_string()));
+        // The config itself counts as one file.
+        assert_eq!(hosts.len(), MAX_CONFIG_FILES - 1);
+        assert_eq!(hosts[0], "h000");
+    }
+
+    #[test]
+    fn an_alias_in_a_file_is_listed_once_in_the_order_ssh_reads_it() {
+        let home = Home::new();
+        home.write(".ssh/inc", "Host dev extra\n");
+        home.write(
+            ".ssh/config",
+            "Host dev\nInclude inc\nInclude inc\nHost extra late\n",
+        );
+        assert_eq!(home.hosts(), ["dev", "extra", "late"]);
+    }
+
+    #[test]
+    fn an_include_inside_host_or_match_is_listed_too() {
+        let home = Home::new();
+        home.write(".ssh/in-host", "Host from-host-block\n");
+        home.write(".ssh/in-match", "Host from-match-block\n    User x\n");
+        home.write(
+            ".ssh/config",
+            "Host work\n    Include in-host\nMatch host *.corp\n    Include in-match\n",
+        );
+        assert_eq!(
+            home.hosts(),
+            ["work", "from-host-block", "from-match-block"]
+        );
+    }
+
+    #[test]
+    fn include_paths_with_tokens_are_expanded_or_skipped() {
+        let home = Home::new();
+        home.write(".ssh/from-var", "Host var\n");
+        home.write(".ssh/100%", "Host percent\n");
+        home.write("home-file", "Host home-d\n");
+        home.write(".ssh/for-host-h", "Host unknown-token\n");
+        home.write(
+            ".ssh/config",
+            "Include ${ROBOTOU_DIR}/from-var\nInclude ${UNSET}/x\nInclude for-host-%h\nInclude 100%%\nInclude %d/home-file\n",
+        );
+        let dir = home.0.path().join(".ssh").display().to_string();
+        let hosts = home.hosts_with(&|name| (name == "ROBOTOU_DIR").then(|| dir.clone()));
+        assert_eq!(hosts, ["var", "percent", "home-d"]);
+    }
+
+    #[test]
+    fn include_splits_windows_paths_and_drives() {
+        let reader = |windows| ConfigReader {
+            home: Path::new("C:\\Users\\me"),
+            ssh_dir: PathBuf::from("C:\\Users\\me\\.ssh"),
+            env: &|_| None,
+            windows,
+            hosts: Vec::new(),
+            seen: HashSet::new(),
+            files: 0,
+        };
+        // Nothing is on disk, so a path without wildcards comes back as built. Compared with
+        // one kind of separator, since the test also runs where `\` is no separator.
+        let paths = |pattern: &str| -> Vec<String> {
+            reader(true)
+                .include_files(pattern)
+                .iter()
+                .map(|p| p.to_string_lossy().replace('\\', "/").replace("//", "/"))
+                .collect()
+        };
+        assert_eq!(paths("~\\x\\y"), ["C:/Users/me/x/y"]);
+        assert_eq!(paths("C:/x/y"), ["C:/x/y"]);
+        assert_eq!(paths("C:\\x"), ["C:/x"]);
+        assert_eq!(paths("rel\\f"), ["C:/Users/me/.ssh/rel/f"]);
+        assert!(has_drive("c:/x") && !has_drive("/x") && !has_drive("x"));
+        // Elsewhere a backslash is not a separator.
+        assert_eq!(
+            reader(false).include_files("a\\b"),
+            [PathBuf::from("C:\\Users\\me\\.ssh").join("a\\b")]
+        );
+    }
+
+    #[test]
+    fn glob_matches_like_glob_7() {
+        let yes = |p: &str, n: &str| glob_match(p, n, true);
+        assert!(yes("*", "a") && yes("a*c", "abbc") && yes("a*", "a") && yes("*a*b*", "xaxbx"));
+        assert!(!yes("a*c", "abbd") && !yes("?", "") && !yes("?", "ab"));
+        assert!(yes("[a-c]x", "bx") && !yes("[a-c]x", "dx") && yes("[!a-c]x", "dx"));
+        assert!(yes("[^a]", "b") && yes("[]]", "]") && yes("[a-]", "-") && yes("[a\\]]", "]"));
+        // No closing bracket: an ordinary character.
+        assert!(yes("[a", "[a") && !yes("[a", "a"));
+        assert!(yes("a\\*", "a*") && !yes("a\\*", "ab"));
+        // Without escapes (Windows) a backslash is an ordinary character.
+        assert!(glob_match("a\\*", "a\\x", false));
+        // A leading dot is matched only by a dot.
+        assert!(!yes("*", ".a") && !yes("?a", ".a") && !yes("[.]a", ".a") && yes(".*", ".a"));
+    }
+
+    #[test]
+    fn config_values_split_into_words_like_ssh() {
+        assert_eq!(split_args("a  b\tc"), ["a", "b", "c"]);
+        assert_eq!(split_args("\"a b\" c 'd e'"), ["a b", "c", "d e"]);
+        assert_eq!(split_args("a # b"), ["a"]);
+        assert_eq!(split_args("\"\" x"), ["", "x"]);
+        assert_eq!(split_args("C:\\x\\y"), ["C:\\x\\y"]);
+        assert!(split_args("  ").is_empty());
     }
 }

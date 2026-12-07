@@ -519,7 +519,9 @@ names and file names are never translated.
 Remote workspaces are being built (M7). You can connect to a host, browse a project on it, and
 edit and save its files, use a terminal on it that survives a lost connection, use git on it, run builds and tests on it, and let the agent work on it. Hosts are configured in
 `config.toml`; how to reach them (address, port, user, keys, jump hosts) stays in `~/.ssh/config`,
-which `ssh` reads itself:
+which `ssh` reads itself. The host picker (`/remote open`) also offers the `Host` aliases of
+`~/.ssh/config` and of the files it names with `Include`, as a suggestion (patterns like `*` are left
+out; a path with a `%` token other than `%d`, or an unset `${VAR}`, is skipped):
 
 ```toml
 [[remote.hosts]]
