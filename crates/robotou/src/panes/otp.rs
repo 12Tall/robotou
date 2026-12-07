@@ -715,7 +715,7 @@ impl OtpPane {
                 }
                 let width = visible
                     .iter()
-                    .map(|&i| open.vault.entries[i].label().chars().count())
+                    .map(|&i| robotou_core::cells::width(&open.vault.entries[i].label()))
                     .max()
                     .unwrap_or(0)
                     .min(40);
@@ -815,14 +815,7 @@ fn entry_line(entry: &Entry, now: u64, width: usize) -> Line<'static> {
         Some(s) => Span::styled(format!("{s:>3}s"), dim),
         None => Span::styled(format!(" #{}", entry.params.counter), dim),
     };
-    let mut label = entry.label();
-    if label.chars().count() > width {
-        label = label
-            .chars()
-            .take(width.saturating_sub(1))
-            .collect::<String>()
-            + "…";
-    }
+    let label = robotou_core::cells::cut(&entry.label(), width);
     Line::from(vec![
         Span::raw("  "),
         Span::styled(

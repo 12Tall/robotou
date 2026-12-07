@@ -10,6 +10,8 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Line;
 use ratatui::widgets::{Block, Clear, Paragraph, Widget};
+use robotou_core::cells;
+use robotou_core::i18n::pad;
 use robotou_core::theme::style_for_capture;
 use robotou_core::{Diagnostic, Severity};
 use robotou_git::{LineMark, MarkKind};
@@ -402,12 +404,8 @@ pub fn list_popup(
     if rows.is_empty() || area.width < 8 || area.height < 3 {
         return;
     }
-    let widest = rows
-        .iter()
-        .map(|row| row.chars().count())
-        .max()
-        .unwrap_or(0);
-    let wanted = widest.max(title.chars().count()) + 4;
+    let widest = rows.iter().map(|row| cells::width(row)).max().unwrap_or(0);
+    let wanted = widest.max(cells::width(title)) + 4;
     let width = (wanted as u16).min(area.width);
     let height = (rows.len() as u16 + 2).min(area.height);
     let ax = anchor.0.clamp(area.x, area.right() - 1);
@@ -430,8 +428,8 @@ pub fn list_popup(
         .iter()
         .enumerate()
         .map(|(index, row)| {
-            let text: String = row.chars().take(fitted).collect();
-            let text = format!("{text:<fitted$}");
+            let text: String = row.chars().take(cells::char_at(row, fitted)).collect();
+            let text = pad(&text, fitted);
             if selected == Some(index) {
                 Line::from(ratatui::text::Span::styled(
                     text,
@@ -457,7 +455,7 @@ pub fn signature_popup(
     if area.width < 8 || area.height < 3 {
         return;
     }
-    let width = ((shown.label.chars().count() + 2) as u16).min(area.width);
+    let width = ((cells::width(&shown.label) + 2) as u16).min(area.width);
     let height = 3;
     let ax = anchor.0.clamp(area.x, area.right() - 1);
     let ay = anchor.1.clamp(area.y, area.bottom() - 1);
@@ -489,18 +487,34 @@ pub fn signature_popup(
     Paragraph::new(line).render(inner, screen);
 }
 
-/// Splits text into lines of at most `width` chars, keeping the existing line breaks.
+/// Splits text into lines of at most `width` cells, keeping the existing line breaks.
 pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     let mut out = Vec::new();
     for line in text.lines() {
         let chars: Vec<char> = line.chars().collect();
-        if chars.is_empty() {
-            out.push(String::new());
-        }
-        for chunk in chars.chunks(width) {
-            out.push(chunk.iter().collect());
+        for row in cells::rows(line, width) {
+            out.push(chars[row].iter().collect());
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A popup with Chinese text is as wide as the text is drawn, its right border in one column.
+    #[test]
+    fn popups_fit_wide_characters() {
+        let area = Rect::new(0, 0, 40, 10);
+        let mut screen = Screen::empty(area);
+        let rows = ["重命名变量".to_string(), "plain".to_string()];
+        list_popup(area, &mut screen, (0, 0), "操作", &rows, Some(0));
+        // The widest row (10 cells) and 4.
+        for y in 2..4 {
+            assert_eq!(screen[(13, y)].symbol(), "│", "row {y}");
+        }
+        assert_eq!(wrap_text("中文字 ab", 4), ["中文", "字 a", "b"]);
+    }
 }

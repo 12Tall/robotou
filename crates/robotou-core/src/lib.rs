@@ -7,6 +7,7 @@
 /// reconnect by hand.
 pub const RECONNECT_TRIES: u32 = 3;
 
+pub mod cells;
 pub mod clipboard;
 pub mod cmdline;
 pub mod command;

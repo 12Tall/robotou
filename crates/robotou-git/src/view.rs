@@ -8,6 +8,7 @@ use ratatui::style::{Color, Modifier, Style};
 use crate::changes::{Row, RowKind};
 use crate::graph::GraphRow;
 use crate::repo::Commit;
+use robotou_core::cells;
 use robotou_core::t;
 
 /// `3h ago`, `2d ago` and so on, for a commit time `time` seen at `now` (seconds since the
@@ -119,7 +120,7 @@ pub fn draw_log(
         .unwrap_or(0);
     let date_width = commits
         .iter()
-        .map(|c| relative_time(c.time, now).chars().count())
+        .map(|c| cells::width(&relative_time(c.time, now)))
         .max()
         .unwrap_or(0) as u16;
     let date_x = area.right().saturating_sub(date_width + 1);

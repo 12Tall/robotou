@@ -26,7 +26,9 @@ use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Constraint, Layout, Rect};
 use robotou_core::clipboard::{copied_note, Clipboard};
 use robotou_core::t;
-use robotou_core::{find_place_at, find_url_at, Ctx, Handled, MenuItem, Pane, PaneEvent, PaneKind};
+use robotou_core::{
+    cells, find_place_at, find_url_at, Ctx, Handled, MenuItem, Pane, PaneEvent, PaneKind,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use vt100::MouseProtocolMode;
@@ -746,7 +748,7 @@ impl TerminalPane {
                 let widths: Vec<usize> = self
                     .tab_labels()
                     .iter()
-                    .map(|(text, _)| text.chars().count())
+                    .map(|(text, _)| cells::width(text))
                     .collect();
                 if let Some(index) = mouse::strip_index(&widths, ev.column) {
                     self.active = index;
@@ -777,7 +779,9 @@ impl TerminalPane {
                 let cols = s.size().1.get();
                 s.rows(0, cols).nth(usize::from(body.row))
             });
-            let column = usize::from(body.column);
+            let column = line
+                .as_deref()
+                .map_or(0, |text| cells::char_at(text, usize::from(body.column)));
             if let Some(url) = line.as_deref().and_then(|text| find_url_at(text, column)) {
                 ctx.run("browser.new_tab", vec![url]);
                 return Handled::Yes;
@@ -1068,7 +1072,7 @@ impl Pane for TerminalPane {
             return None;
         }
         let line = self.body_line(row - 1)?;
-        let column = usize::from(column);
+        let column = cells::char_at(&line, usize::from(column));
         if let Some(url) = find_url_at(&line, column) {
             return Some(vec![url, t!("Ctrl+click opens it in the browser")]);
         }

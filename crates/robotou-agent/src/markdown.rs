@@ -43,7 +43,7 @@ fn render_with(
     first: Span<'static>,
     markdown: bool,
 ) -> Vec<Line<'static>> {
-    let prefix_w = first.content.chars().count();
+    let prefix_w = first.width();
     let body_w = width.saturating_sub(prefix_w).max(1);
     // Rows of cells, before the prefix is added.
     let mut rows: Vec<(Vec<Cell>, bool)> = Vec::new(); // (cells, is_code)
