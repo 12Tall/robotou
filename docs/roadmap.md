@@ -22,7 +22,8 @@ opens URLs rather than LSP definitions. LSP and Agent use worker threads, not an
 
 See [M6: SQL v1 and settings v1](milestones/m6-sql-settings.md). Confirmed scope: local SQLite first,
 settings apply on restart, SQL and settings delivered separately. SQL is merged with Linux/Windows
-CI passing. Settings is merged with Linux/Windows CI passing; human terminal acceptance remains.
+CI passing. Settings is merged with Linux/Windows CI passing. The user accepted both in real
+terminals on 2026-12-07.
 
 - [x] Agree on SQL v1 scope and acceptance criteria.
 - [x] Replace the SQL placeholder with a database/query/results workflow.
@@ -31,7 +32,7 @@ CI passing. Settings is merged with Linux/Windows CI passing; human terminal acc
 - [x] Replace the settings placeholder with validated configuration editing.
 - [x] Add settings documentation, deterministic tests and Linux real-PTY smoke.
 - [x] Confirm Settings Linux/Windows CI for its submitted revision ([PR run](https://github.com/12Tall/robotou/actions/runs/45974272219), [merged run](https://github.com/12Tall/robotou/actions/runs/46240421797)).
-- [ ] Complete human visual/interactive terminal acceptance on Linux and Windows
+- [x] Complete human visual/interactive terminal acceptance on Linux and Windows
       ([checklist](acceptance.md)).
 
 ## Next stage: M7 Remote Development
@@ -80,7 +81,7 @@ separate local code is removed. Its speed is measured on Linux and Windows.
       DeepSeek (`kind = "openai"`; `deepseek-flash` and `deepseek-v4-pro`) passed `live_providers`
       (see [acceptance](acceptance.md)) on 2026-12-07. The presets have not been run: no keys.
 - [x] Record Linux/Windows/macOS interactive smoke tests: a scripted PTY run of the real binary (open,
-      edit, save, quit) in CI ([merged run](https://github.com/12Tall/robotou/actions/runs/46326330491)). Human visual acceptance is still tracked under M6.
+      edit, save, quit) in CI ([merged run](https://github.com/12Tall/robotou/actions/runs/46326330491)). Human visual acceptance was done under M6.
 - [x] Add a credential-store/keyring design: [ADR 0002](architecture/adr-0002-credential-store.md)
       `api_key_command` is implemented; the optional OS keyring is not.
 

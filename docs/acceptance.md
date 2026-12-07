@@ -70,6 +70,7 @@ Start with `sql demo`.
 | Date | OS | Terminal (version) | Result / issues |
 | --- | --- | --- | --- |
 | 2026-12-06 | Debian 13, Linux 6.12, x86_64 | tmux 3.5a, xterm-256color, driven by Claude (keys and SGR mouse sent with `send-keys`, screens read with `capture-pane -e`); **not** a human look | Fixed: F2 did not reach the SQL draft's error (`problems.next` was not passed on); below 60 columns the top row cut the last panel word (`a` of agent): the words now shrink to letters. Checked: alignment and the 🔑/⚡ tree rows, resize to 60×20, clicks and unfolding in the tree, Ctrl+Enter, the red underline, Alt+8, Alt+B, a multi-line bracketed paste keeping its indent, quit restores the alternate screen, mouse modes and cursor. Not checked: colours on light and dark themes, other terminals, Windows. |
+| 2026-12-07 | Linux and Windows (versions not recorded) | Looked at by the user, who was asked to check light and dark themes, a VTE terminal, one of kitty/Alacritty/WezTerm/Konsole, and Windows Terminal (versions not recorded) | Accepted: "all is fine". |
 
 ## Agent providers against real endpoints
 
