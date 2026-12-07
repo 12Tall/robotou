@@ -303,6 +303,26 @@ fn a_host_without_the_key_takes_a_password() {
     );
 }
 
+/// What this machine's `ssh` says and asks its helper on the way to `host`, for a failed test.
+fn what_ssh_asks(host: &str) -> String {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let helper = dir.path().join("ask");
+    std::fs::write(&helper, "#!/bin/sh\necho \"ASKED [$1]\" >&2\nexit 1\n").unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let out = Command::new("ssh")
+        .arg("-v")
+        .arg("-F")
+        .arg(config())
+        .args(["-o", "BatchMode=no", host, "true"])
+        .env("SSH_ASKPASS", &helper)
+        .env("SSH_ASKPASS_REQUIRE", "force")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
 /// A host that is not in `known_hosts` is asked about, and `ssh` adds the key the user trusted, not
 /// another one.
 #[test]
@@ -338,7 +358,9 @@ fn a_new_hosts_key_is_trusted_once_the_user_says_so() {
 
     let state = connect();
     assert!(unknown(&state), "{state:?}");
-    let key = askpass.take_new_key(HOST).expect("a key to trust");
+    let key = askpass
+        .take_new_key(HOST)
+        .unwrap_or_else(|| panic!("no key to trust: {state:?}\n{}", what_ssh_asks(HOST)));
     assert!(key.fingerprint.starts_with("SHA256:"), "{key:?}");
 
     let other = NewKey {
