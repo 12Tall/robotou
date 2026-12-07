@@ -29,7 +29,7 @@ runs there for terminals (M7.6); it learns files, search, processes and forwards
 | --- | --- |
 | What goes through the server | Everything: files, search, processes (git, tasks, agent shell, language servers, gdb), terminals, port forwards, host information |
 | A host without the server | **Required.** robotou offers to install it (the M7.6-4 flow, asked twice); without it the host does not open as a workspace. SFTP, the `sh`/`cmd` probes and remote tmux go away |
-| Local workspaces | Stay in-process, as now. Only local terminals use the local server, as today |
+| Local workspaces | Stay in-process, as now. Only local terminals use the local server, as today. (Replaced on 2026-12-07 by [M10](m10-local-server.md)) |
 
 ## Shape
 
