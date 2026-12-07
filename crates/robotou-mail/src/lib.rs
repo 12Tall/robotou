@@ -10,6 +10,7 @@ pub mod imap;
 pub mod message;
 pub mod net;
 pub mod oauth;
+pub mod page;
 pub mod smtp;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;

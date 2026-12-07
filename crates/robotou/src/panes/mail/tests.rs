@@ -413,7 +413,7 @@ fn sibling(p: &MailPane, part: Option<serde_json::Value>) -> MailPane {
         .sharing(p.keyring.clone(), None);
     q.open_url = no_browser;
     match part {
-        Some(state) => q.set_part(&state),
+        Some(state) => q.set_state(&state),
         None => q.part = Part::Panel,
     }
     wait(&mut q, "the shared key", |q| {
@@ -443,7 +443,7 @@ fn ask(command: &str, args: &[&str]) -> Vec<(String, Vec<String>)> {
 }
 
 #[test]
-fn the_panel_opens_folders_and_they_open_messages_and_drafts_as_tabs() {
+fn the_panel_says_what_the_one_mail_tab_shows() {
     let dir = tempfile::tempdir().unwrap();
     let (imap, _) = fake_imap(imap_answers);
     let (smtp, _) = fake_smtp("PLAIN", true);
@@ -478,7 +478,7 @@ fn the_panel_opens_folders_and_they_open_messages_and_drafts_as_tabs() {
         asked(&mut panel, KeyCode::Char('c')),
         ask("mail.compose", &["me@example.com"])
     );
-    // The panel's toolbar writes from the selected account; folder tabs have none.
+    // The panel's toolbar writes from the selected account; the tab has none in a list.
     let tools = panel.toolbar();
     assert_eq!(tools.len(), 2);
     assert!(tools.iter().all(|t| t.enabled));
@@ -500,46 +500,56 @@ fn the_panel_opens_folders_and_they_open_messages_and_drafts_as_tabs() {
     assert!(!text(&panel).contains("Trash"));
     assert!(text(&panel).contains("▸ me@example.com"));
 
-    // A folder tab lists the folder; Enter and r ask for tabs of their own.
-    let state =
-        serde_json::json!({"part": "folder", "account": "me@example.com", "folder": "INBOX"});
-    let mut folder = sibling(&p, Some(state.clone()));
-    wait(&mut folder, "the folder", |q| text(q).contains("Lunch"));
-    assert_eq!(folder.title(), "me@example.com: INBOX (1)");
-    assert!(folder.toolbar().is_empty());
-    assert!(!folder.run_command("mail.write", &[], &mut Ctx::new()));
-    assert_eq!(folder.save_state(), state);
-    assert_eq!(
-        asked(&mut folder, KeyCode::Enter),
-        ask("mail.open_message", &["me@example.com", "INBOX", "7"])
+    // The tab, from its saved state, does it all in place.
+    let state = serde_json::json!({"account": "me@example.com", "folder": "Sent"});
+    let mut tab = sibling(&p, Some(state.clone()));
+    wait(&mut tab, "the folder", |q| text(q).contains("Lunch"));
+    assert!(text(&tab).contains("me@example.com ▸ Sent"));
+    assert_eq!(tab.save_state(), state);
+    assert!(tab.toolbar().is_empty());
+    assert!(!tab.run_command("mail.write", &[], &mut Ctx::new()));
+    let go = |tab: &mut MailPane, command: &str, args: &[&str]| {
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        assert!(tab.run_command(command, &args, &mut Ctx::new()));
+    };
+    go(&mut tab, "mail.open_folder", &["me@example.com", "INBOX"]);
+    assert_eq!(tab.save_state()["folder"], "INBOX");
+    wait(&mut tab, "the inbox", |q| text(q).contains("Lunch"));
+    assert_eq!(asked(&mut tab, KeyCode::Enter), []);
+    wait(&mut tab, "the message", |q| text(q).contains("Noon?"));
+    assert!(tab.wants_esc());
+    press(&mut tab, KeyCode::Esc);
+    assert!(text(&tab).contains("▸ INBOX"), "{}", text(&tab));
+    go(
+        &mut tab,
+        "mail.open_message",
+        &["me@example.com", "INBOX", "7"],
     );
-    assert_eq!(
-        asked(&mut folder, KeyCode::Char('r')),
-        ask("mail.compose", &["me@example.com", "INBOX", "7", "reply"])
-    );
+    wait(&mut tab, "the message", |q| text(q).contains("Noon?"));
 
-    // A message tab fetches and shows its message; Esc is not its to take.
-    let mut message = sibling(
-        &p,
-        Some(
-            serde_json::json!({"part": "message", "account": "me@example.com", "folder": "INBOX", "uid": 7}),
-        ),
+    // A reply is kept when the panel asks for something else; discarded, the tab goes there.
+    go(
+        &mut tab,
+        "mail.compose",
+        &["me@example.com", "INBOX", "7", "reply"],
     );
-    wait(&mut message, "the message", |q| text(q).contains("Noon?"));
-    assert_eq!(message.title(), "Lunch");
-    assert!(!message.wants_esc());
-    assert_eq!(press(&mut message, KeyCode::Esc), Handled::No);
-    assert!(text(&message).contains("Noon?"));
-
-    // A reply tab fetches the message answered and starts the draft.
-    let mut reply = sibling(
-        &p,
-        Some(
-            serde_json::json!({"part": "compose", "account": "me@example.com", "answer": ["INBOX", 7, "reply"]}),
-        ),
-    );
-    wait(&mut reply, "the draft", |q| text(q).contains("Re: Lunch"));
-    assert!(text(&reply).contains("> Noon?"), "{}", text(&reply));
+    wait(&mut tab, "the draft", |q| text(q).contains("Re: Lunch"));
+    assert!(text(&tab).contains("> Noon?"), "{}", text(&tab));
+    assert_eq!(tab.unsaved_files().len(), 1);
+    go(&mut tab, "mail.open_folder", &["me@example.com", "Sent"]);
+    let shown = text(&tab);
+    assert!(shown.contains("finish this first") && shown.contains("Re: Lunch"));
+    press(&mut tab, KeyCode::Esc);
+    press(&mut tab, KeyCode::Char('y'));
+    go(&mut tab, "mail.open_folder", &["me@example.com", "Sent"]);
+    assert!(text(&tab).contains("▸ Sent"), "{}", text(&tab));
+    go(&mut tab, "mail.compose", &["me@example.com"]);
+    assert!(text(&tab).contains("New message from me@example.com"));
+    go(&mut tab, "mail.add_account", &[]);
+    assert!(text(&tab).contains("Add a mail account"));
+    go(&mut tab, "mail.open_folder", &["gone@example.com", "INBOX"]);
+    assert!(text(&tab).contains("no longer in the mail vault"));
+    drop(tab);
 
     // Removed in the panel: the vault on disk loses it, and the other pane follows.
     press(&mut panel, KeyCode::Home);
@@ -553,4 +563,101 @@ fn the_panel_opens_folders_and_they_open_messages_and_drafts_as_tabs() {
     wait(&mut p, "the account to go", |p| {
         text(p).contains("No accounts yet")
     });
+}
+
+/// The addresses given to [`page_browser`].
+static PAGES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn page_browser(url: &str) -> bool {
+    PAGES.lock().unwrap().push(url.to_string());
+    true
+}
+
+#[test]
+fn a_message_with_html_is_shown_in_the_browser() {
+    fn answers(c: &str) -> Vec<String> {
+        if !c.starts_with("UID FETCH") {
+            return imap_answers(c);
+        }
+        let mail = "Subject: Page\r\nContent-Type: text/html\r\n\r\n<p>Hi <b>you</b></p>\r\n";
+        vec![format!(
+            "* 1 FETCH (UID 7 BODY[] {{{}}}\r\n{mail})",
+            mail.len()
+        )]
+    }
+    for (answers, has_page) in [
+        (answers as fn(&str) -> Vec<String>, true),
+        (imap_answers, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (imap, _) = fake_imap(answers);
+        let mut p = opened(dir.path());
+        p.open_url = page_browser;
+        press(&mut p, KeyCode::Char('A'));
+        typed(&mut p, "me@example.com");
+        press(&mut p, KeyCode::Tab);
+        let f = form(&mut p);
+        f.set(IMAP_HOST, "127.0.0.1");
+        f.set(IMAP_PORT, &imap.port.to_string());
+        f.choose(IMAP_SECURITY, PLAIN);
+        f.set(PASSWORD, "pw-secret");
+        ctrl(&mut p, 's');
+        wait(&mut p, "the inbox", |p| text(p).contains("Lunch"));
+        press(&mut p, KeyCode::Enter);
+        wait(&mut p, "the message", |p| p.wants_esc());
+        assert_eq!(p.toolbar().len(), usize::from(has_page));
+        press(&mut p, KeyCode::Char('o'));
+        assert!(p.wants_esc(), "the message stays");
+        let shown = text(&p);
+        if has_page {
+            assert!(shown.contains("without pictures"), "{shown}");
+            assert!(p.run_command("mail.page", &[], &mut Ctx::new()));
+        } else {
+            assert!(shown.contains("text only"), "{shown}");
+        }
+    }
+    let pages = PAGES.lock().unwrap();
+    assert_eq!(pages.len(), 2);
+    assert!(pages.iter().all(|u| u.starts_with("http://127.0.0.1:")));
+}
+
+/// New tokens that come while a message is written neither move the accounts under it nor bring
+/// back one removed in the panel.
+#[test]
+fn a_message_being_written_keeps_its_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let (imap, _) = fake_imap(imap_answers);
+    let mut p = opened(dir.path());
+    for address in ["first@example.com", "second@example.com"] {
+        press(&mut p, KeyCode::Char('A'));
+        typed(&mut p, address);
+        press(&mut p, KeyCode::Tab);
+        let f = form(&mut p);
+        f.set(IMAP_HOST, "127.0.0.1");
+        f.set(IMAP_PORT, &imap.port.to_string());
+        f.choose(IMAP_SECURITY, PLAIN);
+        f.set(PASSWORD, "pw-secret");
+        ctrl(&mut p, 's');
+    }
+    let first = p.open_mut().unwrap().vault.accounts[0].clone();
+    let second = p.open_mut().unwrap().vault.accounts[1].clone();
+    press(&mut p, KeyCode::Char('c'));
+    assert!(text(&p).contains("New message from second@example.com"));
+
+    let mut panel = sibling(&p, None);
+    press(&mut panel, KeyCode::Home);
+    press(&mut panel, KeyCode::Char('X'));
+    press(&mut panel, KeyCode::Char('y'));
+    for (index, account) in [(0, first), (1, second)] {
+        p.take_reply(index, Reply::Account(Box::new(account)));
+        assert!(text(&p).contains("New message from second@example.com"));
+    }
+    press(&mut p, KeyCode::Esc);
+    p.tick();
+    let left = |p: &mut MailPane| -> Vec<String> {
+        let accounts = &p.open_mut().unwrap().vault.accounts;
+        accounts.iter().map(|a| a.address.clone()).collect()
+    };
+    assert_eq!(left(&mut p), ["second@example.com"]);
+    assert_eq!(left(&mut sibling(&p, None)), ["second@example.com"]);
 }

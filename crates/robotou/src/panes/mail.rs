@@ -9,7 +9,7 @@
 //!
 //! Keys in the list: ↑↓ choose, Enter read, c write, r reply, R reply to all, f forward,
 //! d delete, u read/unread, s star, g refresh, M more, F folders, Tab next account,
-//! A add an account, X remove it, L lock.
+//! A add an account, X remove it, L lock. While reading, o shows the message in the browser.
 
 mod fields;
 
@@ -150,6 +150,7 @@ pub fn texts() -> Vec<&'static str> {
         "next account",
         "add account",
         "save attachment",
+        "browser",
         "next field",
         "copy address",
         "use the pasted address",
@@ -175,7 +176,7 @@ fn security_of(name: &str) -> Security {
 
 /// What to do once a message being fetched arrives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Then {
+pub enum Then {
     Read,
     Reply,
     ReplyAll,
@@ -199,40 +200,76 @@ impl Then {
     }
 }
 
-/// What a mail pane is: the panel of the left column, or one of the tabs it opens. Each holds
-/// its own copy of the vault, opened with the key the keyring shares, and threads for only the
-/// accounts it shows.
-#[derive(Clone, Debug, PartialEq)]
+/// What a mail pane is. Each holds its own copy of the vault, opened with the key the keyring
+/// shares, and a thread per account.
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Part {
-    /// Every account in one pane, listing, reading and writing in place: the tab that adds an
-    /// account (which then shows its inbox).
+    /// The mail tab: every account, listing, reading and writing in place.
     Whole,
-    /// The mail panel: accounts and their folders.
+    /// The mail panel: accounts and their folders. What is chosen there the tab shows.
     Panel,
-    /// One account's folder: its messages.
-    Folder { account: String, folder: String },
-    /// One message.
+}
+
+/// Where the mail tab is sent, by the panel or a command.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Go {
+    Folder {
+        account: String,
+        folder: String,
+    },
     Message {
         account: String,
         folder: String,
         uid: u32,
+        then: Then,
     },
-    /// A message being written: new, or answering the message `uid` of `folder`.
+    /// A new message.
     Compose {
         account: String,
-        answer: Option<(String, u32, Then)>,
     },
+    AddAccount,
 }
 
-impl Part {
-    /// The one account a tab shows; the panel and the whole pane show them all.
-    fn account(&self) -> Option<&str> {
-        match self {
-            Part::Whole | Part::Panel => None,
-            Part::Folder { account, .. }
-            | Part::Message { account, .. }
-            | Part::Compose { account, .. } => Some(account),
+impl Go {
+    /// `mail.open_folder <account> <folder>`, `mail.open_message <account> <folder> <uid>`,
+    /// `mail.compose <account> [<folder> <uid> reply|reply_all|forward]` and `mail.add_account`.
+    pub fn parse(id: &str, args: &[String]) -> Result<Self, String> {
+        let message = |account: &String, folder: &String, uid: &String, then| {
+            Ok(Go::Message {
+                account: account.clone(),
+                folder: folder.clone(),
+                uid: uid
+                    .parse()
+                    .map_err(|_| t!("not a message number: {text}", text = uid))?,
+                then,
+            })
+        };
+        match (id, args) {
+            ("mail.open_folder", [account, folder]) => {
+                return Ok(Go::Folder {
+                    account: account.clone(),
+                    folder: folder.clone(),
+                })
+            }
+            ("mail.open_message", [account, folder, uid]) => {
+                return message(account, folder, uid, Then::Read)
+            }
+            ("mail.compose", [account]) => {
+                return Ok(Go::Compose {
+                    account: account.clone(),
+                })
+            }
+            ("mail.compose", [account, folder, uid, then]) => {
+                if let Some(then) = Then::named(then) {
+                    return message(account, folder, uid, then);
+                }
+            }
+            ("mail.add_account", []) => return Ok(Go::AddAccount),
+            _ => {}
         }
+        Err(t!(
+            "usage: mail open_folder <account> <folder>, mail open_message <account> <folder> <uid>, mail compose <account>"
+        ))
     }
 }
 
@@ -243,6 +280,8 @@ static VAULT_SAVES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 enum Change {
     /// Adds the account, or replaces the one with its address.
     Put(Box<Account>),
+    /// New tokens for the account; nothing when it was removed meanwhile.
+    Renew(Box<Account>),
     /// Removes the account with this address.
     Remove(String),
 }
@@ -272,10 +311,6 @@ struct Mailbox {
 }
 
 impl Mailbox {
-    fn start(account: Account) -> Self {
-        Self::open_on(account, "INBOX", true, true)
-    }
-
     /// A thread for `account` on `folder`, asking for its folders and the folder's messages.
     fn open_on(account: Account, folder: &str, folders: bool, list: bool) -> Self {
         let worker = Worker::spawn(account);
@@ -299,18 +334,19 @@ impl Mailbox {
         b
     }
 
-    /// The thread a pane of `part` needs for `account`.
-    fn for_part(part: &Part, account: Account) -> Self {
-        match part {
-            Part::Whole => Self::start(account),
-            Part::Panel => Self::open_on(account, "INBOX", true, false),
-            Part::Folder { folder, .. } => Self::open_on(account, folder, true, true),
-            Part::Message { folder, .. } => Self::open_on(account, folder, false, false),
-            Part::Compose { answer, .. } => {
-                let folder = answer.as_ref().map_or("INBOX", |(f, _, _)| f.as_str());
-                Self::open_on(account, folder, false, false)
-            }
-        }
+    /// The thread a pane of `part` needs for `account`: the panel lists no messages.
+    fn for_part(part: Part, account: Account) -> Self {
+        Self::open_on(account, "INBOX", true, part == Part::Whole)
+    }
+
+    /// Shows `folder`, from its newest messages.
+    fn go_to(&mut self, folder: &str) {
+        self.folder = folder.to_string();
+        self.messages.clear();
+        self.total = 0;
+        self.count = PAGE;
+        self.cursor = ListCursor::default();
+        self.refresh();
     }
 
     fn refresh(&mut self) {
@@ -347,6 +383,8 @@ struct Reading {
     uid: u32,
     raw: Vec<u8>,
     message: Box<Message>,
+    /// It has an HTML version, for the browser.
+    has_page: bool,
     scroll: usize,
     /// Saving an attachment: its number and the path being typed.
     save: Option<(usize, Field)>,
@@ -415,12 +453,12 @@ enum State {
     NoPlace,
 }
 
-/// The mail panel, or a folder, message or new message of it in a tab.
+/// The mail panel or the mail tab.
 pub struct MailPane {
     part: Part,
-    /// The tab that adds an account opens on its form.
-    adding: bool,
-    /// Commands for the app (open a folder or a message in a tab), sent with the next key.
+    /// Where the tab goes once the vault is open.
+    go: Option<Go>,
+    /// Commands for the app (the panel's: what the tab shall show), sent with the next key.
     asks: Vec<(String, Vec<String>)>,
     /// [`VAULT_SAVES`] as last read.
     saves_seen: u64,
@@ -493,7 +531,7 @@ impl MailPane {
     pub fn with(path: Option<PathBuf>, cost: Cost, clipboard: Clipboard) -> Self {
         let mut pane = Self {
             part: Part::Whole,
-            adding: false,
+            go: None,
             asks: Vec::new(),
             saves_seen: VAULT_SAVES.load(std::sync::atomic::Ordering::SeqCst),
             folded: Default::default(),
@@ -521,66 +559,139 @@ impl MailPane {
         pane
     }
 
-    /// A tab, from its saved state or from what the panel asked for: `{"part": "folder",
-    /// "account": …, "folder": …}`, `"message"` (with `"uid"`), `"compose"` (with `"answer":
-    /// [folder, uid, "reply"]`), or `"add"`, the tab that adds an account. Anything else, and
-    /// an older session's mail tab, is the whole pane.
+    /// The tab, from its saved state: `{"account": …, "folder": …}`. (Older sessions had a tab for
+    /// each folder, message and draft; those go to the folder.)
     pub fn from_state(state: &serde_json::Value) -> Self {
         let mut pane = Self::new();
-        pane.set_part(state);
+        pane.set_state(state);
         pane
     }
 
-    fn set_part(&mut self, state: &serde_json::Value) {
-        let text = |key: &str| state[key].as_str().map(str::to_string);
-        let account = text("account").unwrap_or_default();
-        let folder = text("folder").unwrap_or_else(|| "INBOX".into());
-        let uid = state["uid"].as_u64().and_then(|u| u32::try_from(u).ok());
-        self.part = match (state["part"].as_str(), uid) {
-            (Some("folder"), _) if !account.is_empty() => Part::Folder { account, folder },
-            (Some("message"), Some(uid)) if !account.is_empty() => Part::Message {
-                account,
-                folder,
-                uid,
-            },
-            (Some("compose"), _) if !account.is_empty() => {
-                let answer = &state["answer"];
-                let answer = match (
-                    answer[0].as_str(),
-                    answer[1].as_u64().and_then(|u| u32::try_from(u).ok()),
-                    answer[2].as_str().and_then(Then::named),
-                ) {
-                    (Some(f), Some(u), Some(t)) => Some((f.to_string(), u, t)),
-                    _ => None,
-                };
-                Part::Compose { account, answer }
-            }
-            (Some("add"), _) => {
-                self.adding = true;
-                Part::Whole
-            }
-            _ => Part::Whole,
-        };
+    fn set_state(&mut self, state: &serde_json::Value) {
+        if let Some(account) = state["account"].as_str() {
+            self.go = Some(Go::Folder {
+                account: account.to_string(),
+                folder: state["folder"].as_str().unwrap_or("INBOX").to_string(),
+            });
+        }
     }
 
-    /// What [`MailPane::from_state`] reads back.
-    fn part_state(&self) -> serde_json::Value {
-        use serde_json::json;
-        match &self.part {
-            Part::Whole | Part::Panel => serde_json::Value::Null,
-            Part::Folder { account, folder } => {
-                json!({"part": "folder", "account": account, "folder": folder})
+    /// The account and folder shown, or to be shown once the vault is open.
+    fn place(&self) -> Option<(String, String)> {
+        match (&self.state, &self.go) {
+            (State::Open(open), _) => {
+                let account = open.vault.accounts.get(open.current)?;
+                let b = open.boxes.get(open.current)?;
+                Some((account.address.clone(), b.folder.clone()))
             }
-            Part::Message {
-                account,
-                folder,
-                uid,
-            } => json!({"part": "message", "account": account, "folder": folder, "uid": uid}),
-            Part::Compose { account, answer } => json!({
-                "part": "compose",
-                "account": account,
-                "answer": answer.as_ref().map(|(f, u, t)| json!([f, u, t.name()])),
+            (
+                _,
+                Some(
+                    Go::Folder { account, folder }
+                    | Go::Message {
+                        account, folder, ..
+                    },
+                ),
+            ) => Some((account.clone(), folder.clone())),
+            (_, Some(Go::Compose { account })) => Some((account.clone(), "INBOX".into())),
+            _ => None,
+        }
+    }
+
+    /// What going elsewhere would lose.
+    fn busy(&self) -> bool {
+        let State::Open(open) = &self.state else {
+            return false;
+        };
+        match &open.view {
+            View::Compose(c) => c.sending || !c.form.get(BODY).trim().is_empty(),
+            View::AddAccount(form) => !form.get(ADDRESS).trim().is_empty(),
+            View::SigningIn(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Shows what was asked for, now or once the vault is open. A message being written stays.
+    fn go(&mut self, go: Go) {
+        if self.busy() {
+            self.warn(t!(
+                "finish this first, or leave it with Esc: the mail tab shows one thing at a time"
+            ));
+            return;
+        }
+        if !matches!(self.state, State::Open(_)) {
+            self.go = Some(go);
+            return;
+        }
+        self.message = None;
+        if let Some(open) = self.open_mut() {
+            open.view = View::List;
+            open.confirm = None;
+            // A message still on its way does not take the place of what is asked for now.
+            for b in &mut open.boxes {
+                b.opening = None;
+            }
+        }
+        // An account just added elsewhere.
+        self.follow_saves();
+        let Some(open) = self.open_mut() else { return };
+        let (Go::Folder { account, .. } | Go::Message { account, .. } | Go::Compose { account }) =
+            &go
+        else {
+            open.view = View::AddAccount(Box::new(Self::account_form()));
+            return;
+        };
+        let Some(index) = open
+            .vault
+            .accounts
+            .iter()
+            .position(|a| a.address.eq_ignore_ascii_case(account))
+        else {
+            self.warn(t!("{account} is no longer in the mail vault", account));
+            return;
+        };
+        open.current = index;
+        let b = &mut open.boxes[index];
+        match go {
+            Go::Folder { folder, .. } if b.folder == folder => {
+                if !b.loading {
+                    b.refresh();
+                }
+            }
+            Go::Folder { folder, .. } => b.go_to(&folder),
+            Go::Message {
+                folder, uid, then, ..
+            } => {
+                if b.folder != folder {
+                    b.go_to(&folder);
+                }
+                b.opening = Some((uid, then));
+                b.worker.send(Request::Read { folder, uid });
+                self.say(t!("opening…"));
+            }
+            Go::Compose { .. } => self.compose(index, Draft::default(), None),
+            Go::AddAccount => {}
+        }
+    }
+
+    /// Shows the message being read in the system's browser.
+    fn show_page(&mut self, pictures: bool) {
+        let State::Open(open) = &self.state else {
+            return;
+        };
+        let View::Read(r) = &open.view else { return };
+        let Some(html) = robotou_mail::page::html(&r.raw) else {
+            self.warn(t!("this message is text only: all of it is shown here"));
+            return;
+        };
+        match robotou_mail::page::serve(&html, pictures) {
+            Ok(url) if (self.open_url)(&url) => self.say(if pictures {
+                t!("opened in the browser")
+            } else {
+                t!("opened in the browser without pictures from the network; O loads them too")
             }),
+            Ok(_) => self.warn(t!("no browser could be started here")),
+            Err(e) => self.warn(t!("cannot show the page: {e}", e)),
         }
     }
 
@@ -632,6 +743,11 @@ impl MailPane {
 
     fn lock_here(&mut self) {
         if matches!(self.state, State::Open(_) | State::Unlocking(..)) {
+            // Unlocked again, the tab is where it was.
+            if self.part == Part::Whole && matches!(self.state, State::Open(_)) {
+                let place = self.place();
+                self.go = place.map(|(account, folder)| Go::Folder { account, folder });
+            }
             // Dropping the workers ends their threads (and signs out).
             self.state = self.start();
             self.say(t!("locked"));
@@ -715,12 +831,11 @@ impl MailPane {
     }
 
     /// Makes `change` to the vault as it is on disk, read again first: another mail pane may
-    /// have saved since this one opened it. A pane of all the accounts then takes them as saved;
-    /// a tab of one account changes only its own and never writes its copy over the others.
+    /// have saved since this one opened it.
     fn persist(&mut self, change: Change) {
         let unlocked = self.keyring.get().0;
         let path = self.path.clone();
-        let part = self.part.clone();
+        let part = self.part;
         let Some(open) = self.open_mut() else { return };
         let apply = |accounts: &mut Vec<Account>| match &change {
             Change::Put(a) => match accounts
@@ -730,6 +845,12 @@ impl MailPane {
                 Some(i) => accounts[i] = (**a).clone(),
                 None => accounts.push((**a).clone()),
             },
+            Change::Renew(a) => {
+                let mut all = accounts.iter_mut();
+                if let Some(o) = all.find(|o| o.address.eq_ignore_ascii_case(&a.address)) {
+                    *o = (**a).clone();
+                }
+            }
             Change::Remove(address) => {
                 accounts.retain(|o| !o.address.eq_ignore_ascii_case(address))
             }
@@ -742,92 +863,53 @@ impl MailPane {
             Some(mut fresh) => {
                 apply(&mut fresh.accounts);
                 let saved = fresh.save();
-                if saved.is_ok() && part.account().is_none() {
-                    follow_accounts(open, fresh, &part);
+                if saved.is_ok() && !holds_account(&open.view) {
+                    follow_accounts(open, fresh, part);
                 } else {
                     apply(&mut open.vault.accounts);
                 }
                 saved
             }
-            None if part.account().is_none() => open.vault.save(),
-            None => Ok(()),
+            None => open.vault.save(),
         };
         match result {
             Ok(()) => {
-                self.saves_seen = VAULT_SAVES.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                let holds = holds_account(&open.view);
+                let saves = VAULT_SAVES.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                // Otherwise the vault is read again once the message is closed.
+                if !holds {
+                    self.saves_seen = saves;
+                }
             }
             Err(e) => self.warn(t!("not saved: {e}", e)),
         }
     }
 
     /// Reads the vault again when another mail pane saved it, for the accounts added or removed
-    /// there (the panel and the whole pane; a tab keeps its one account).
+    /// there.
     fn follow_saves(&mut self) -> bool {
         let saves = VAULT_SAVES.load(std::sync::atomic::Ordering::SeqCst);
         if saves == self.saves_seen {
             return false;
         }
-        // A message read or written refers to its account by place in the list: the accounts
-        // change once it is closed.
-        if matches!(&self.state, State::Open(o) if !matches!(o.view, View::List | View::Folders(_)))
-        {
+        if matches!(&self.state, State::Open(o) if holds_account(&o.view)) {
             return false;
         }
         self.saves_seen = saves;
-        if self.part.account().is_some() {
-            return false;
-        }
         let unlocked = self.keyring.get().0;
         let (Some(u), Some(path)) = (unlocked, self.path.clone()) else {
             return false;
         };
-        let part = self.part.clone();
+        let part = self.part;
         let Some(open) = self.open_mut() else {
             return false;
         };
         match Vault::open_unlocked(&path, &u) {
             Ok(fresh) => {
-                follow_accounts(open, fresh, &part);
+                follow_accounts(open, fresh, part);
                 true
             }
             Err(_) => false,
-        }
-    }
-
-    /// What a pane does once its vault is open: a tab goes to its folder, message or draft.
-    fn after_open(&mut self) {
-        let part = self.part.clone();
-        let adding = std::mem::take(&mut self.adding);
-        let Some(open) = self.open_mut() else { return };
-        if let Some(account) = part.account() {
-            if open.boxes.is_empty() {
-                self.warn(t!("{account} is no longer in the mail vault", account));
-                return;
-            }
-        }
-        let fetch = |open: &mut Open, uid: u32, then: Then| {
-            let b = &mut open.boxes[0];
-            b.opening = Some((uid, then));
-            b.worker.send(Request::Read {
-                folder: b.folder.clone(),
-                uid,
-            });
-        };
-        match part {
-            Part::Whole if adding => open.view = View::AddAccount(Box::new(Self::account_form())),
-            Part::Message { uid, .. } => {
-                fetch(open, uid, Then::Read);
-                self.say(t!("opening…"));
-            }
-            Part::Compose {
-                answer: Some((_, uid, then)),
-                ..
-            } => {
-                fetch(open, uid, then);
-                self.say(t!("opening…"));
-            }
-            Part::Compose { answer: None, .. } => self.compose(0, Draft::default(), None),
-            _ => {}
         }
     }
 
@@ -1121,11 +1203,12 @@ impl MailPane {
         {
             // The same address again: its settings are replaced.
             open.vault.accounts[i] = account.clone();
-            open.boxes[i] = Mailbox::start(account.clone());
+            open.boxes[i] = Mailbox::for_part(Part::Whole, account.clone());
             open.current = i;
         } else {
             open.vault.accounts.push(account.clone());
-            open.boxes.push(Mailbox::start(account.clone()));
+            open.boxes
+                .push(Mailbox::for_part(Part::Whole, account.clone()));
             open.current = open.boxes.len() - 1;
         }
         open.view = View::List;
@@ -1324,8 +1407,6 @@ impl MailPane {
     }
 
     fn list_key(&mut self, key: &KeyEvent) -> Handled {
-        // A folder tab opens messages and drafts in tabs of their own.
-        let tab = matches!(self.part, Part::Folder { .. });
         let Some(open) = self.open_mut() else {
             return Handled::No;
         };
@@ -1353,42 +1434,7 @@ impl MailPane {
         {
             return Handled::No;
         }
-        let address = open
-            .vault
-            .accounts
-            .get(current)
-            .map(|a| a.address.clone())
-            .unwrap_or_default();
-        let b = &open.boxes[current];
-        let target = b
-            .selected()
-            .map(|m| vec![address.clone(), b.folder.clone(), m.uid.to_string()]);
-        let answer = |then: Then| {
-            target.clone().map(|mut args| {
-                args.push(then.name().to_string());
-                args
-            })
-        };
         match key.code {
-            KeyCode::Enter if tab => {
-                if let Some(args) = target.clone() {
-                    self.ask("mail.open_message", args);
-                }
-            }
-            KeyCode::Char(c @ ('r' | 'R' | 'f')) if tab => {
-                let then = match c {
-                    'r' => Then::Reply,
-                    'R' => Then::ReplyAll,
-                    _ => Then::Forward,
-                };
-                if let Some(args) = answer(then) {
-                    self.ask("mail.compose", args);
-                }
-            }
-            KeyCode::Char('c') if tab => self.ask("mail.compose", vec![address]),
-            KeyCode::Tab | KeyCode::BackTab | KeyCode::Char('A' | 'X') if tab => {
-                return Handled::No
-            }
             KeyCode::Enter => self.open_selected(Then::Read),
             KeyCode::Char('r') => self.open_selected(Then::Reply),
             KeyCode::Char('R') => self.open_selected(Then::ReplyAll),
@@ -1469,13 +1515,6 @@ impl MailPane {
         let account = reading.account;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
-            // A message tab has nothing to go back to.
-            KeyCode::Esc if matches!(self.part, Part::Message { .. }) => {
-                if let Some(open) = self.open_mut() {
-                    open.view = View::Read(reading);
-                }
-                return Handled::No;
-            }
             KeyCode::Esc => {
                 if let Some(open) = self.open_mut() {
                     open.view = View::List;
@@ -1509,6 +1548,13 @@ impl MailPane {
                         uid: reading.uid,
                     });
                 }
+            }
+            KeyCode::Char(c @ ('o' | 'O')) if !ctrl => {
+                if let Some(open) = self.open_mut() {
+                    open.view = View::Read(reading);
+                }
+                self.show_page(c == 'O');
+                return Handled::Yes;
             }
             KeyCode::Char('S') => {
                 if reading.message.attachments.is_empty() {
@@ -1581,11 +1627,8 @@ impl MailPane {
                 match key.code {
                     KeyCode::Enter => {
                         if let Some(f) = b.folders.get(cursor.selected) {
-                            b.folder = f.name.clone();
-                            b.messages.clear();
-                            b.count = PAGE;
-                            b.cursor = ListCursor::default();
-                            b.refresh();
+                            let name = f.name.clone();
+                            b.go_to(&name);
                         }
                     }
                     KeyCode::Esc => {}
@@ -1860,6 +1903,7 @@ impl MailPane {
                     .map(|a| a.address.clone())
                     .unwrap_or_default();
                 let reading = Box::new(Reading {
+                    has_page: robotou_mail::page::html(&raw).is_some(),
                     account: index,
                     folder,
                     uid,
@@ -1915,7 +1959,7 @@ impl MailPane {
             Reply::Account(account) => {
                 if let Some(slot) = open.vault.accounts.get_mut(index) {
                     *slot = (*account).clone();
-                    self.persist(Change::Put(account));
+                    self.persist(Change::Renew(account));
                 }
             }
             Reply::Failed { request, error } => {
@@ -2123,16 +2167,6 @@ impl MailPane {
                 (!b.folders.is_empty()).then_some(first + cursor.selected)
             }
             View::List if self.part == Part::Panel => self.panel_lines(open, lines),
-            // A message or draft tab once its message is gone or sent.
-            View::List if matches!(self.part, Part::Message { .. } | Part::Compose { .. }) => {
-                if b.is_some_and(|b| b.opening.is_none()) {
-                    lines.push(Line::styled(
-                        tr("Nothing open here: Ctrl+F4 closes the tab."),
-                        dim,
-                    ));
-                }
-                None
-            }
             View::List => {
                 let Some(b) = b else {
                     lines.push(Line::styled(tr("No accounts yet: A adds one."), dim));
@@ -2209,9 +2243,15 @@ impl MailPane {
     }
 }
 
+/// Whether the view must keep the accounts as they are: a message read or written refers to its
+/// account by place in the list. They change once it is closed.
+fn holds_account(view: &View) -> bool {
+    !matches!(view, View::List | View::Folders(_))
+}
+
 /// Takes the accounts of `fresh` (the vault as saved), keeping the threads of those already
 /// shown and starting threads for new ones.
-fn follow_accounts(open: &mut Open, fresh: Vault, part: &Part) {
+fn follow_accounts(open: &mut Open, fresh: Vault, part: Part) {
     let shown = open
         .vault
         .accounts
@@ -2307,7 +2347,16 @@ impl Pane for MailPane {
     fn toolbar(&self) -> Vec<robotou_core::Tool> {
         use robotou_core::Tool;
         if self.part != Part::Panel {
-            return Vec::new();
+            let reading = matches!(&self.state, State::Open(o) if matches!(&o.view, View::Read(r) if r.has_page));
+            return if reading {
+                vec![Tool::new(
+                    "↗",
+                    "mail.page",
+                    "Show this message in the system's browser",
+                )]
+            } else {
+                Vec::new()
+            };
         }
         let open = matches!(self.state, State::Open(_));
         vec![
@@ -2343,45 +2392,17 @@ impl Pane for MailPane {
     }
 
     fn save_state(&self) -> serde_json::Value {
-        let mut state = self.part_state();
-        // A folder tab may have moved to another folder (F).
-        if let (Part::Folder { .. }, State::Open(open)) = (&self.part, &self.state) {
-            if let Some(b) = open.boxes.first() {
-                state["folder"] = b.folder.clone().into();
+        match self.place() {
+            Some((account, folder)) if self.part == Part::Whole => {
+                serde_json::json!({"account": account, "folder": folder})
             }
+            _ => serde_json::Value::Null,
         }
-        state
     }
 
     fn title(&self) -> String {
-        let open = match &self.state {
-            State::Open(open) => Some(open),
-            _ => None,
-        };
-        match &self.part {
-            Part::Panel => return "mail".into(),
-            Part::Folder { account, .. } => {
-                let Some(b) = open.and_then(|o| o.boxes.first()) else {
-                    return t!("{account} (locked)", account);
-                };
-                let unread = b.messages.iter().filter(|m| !m.seen).count();
-                let name = format!("{account}: {}", b.shown_folder());
-                return if unread > 0 {
-                    format!("{name} ({unread})")
-                } else {
-                    name
-                };
-            }
-            Part::Message { .. } => {
-                return match open.map(|o| &o.view) {
-                    Some(View::Read(r)) if !r.message.subject.is_empty() => {
-                        fit(&r.message.subject, 40).trim_end().to_string()
-                    }
-                    _ => t!("message"),
-                };
-            }
-            Part::Compose { .. } => return t!("new message"),
-            Part::Whole => {}
+        if self.part == Part::Panel {
+            return "mail".into();
         }
         match &self.state {
             State::Open(open) => {
@@ -2468,12 +2489,7 @@ impl Pane for MailPane {
     fn wants_esc(&self) -> bool {
         match &self.state {
             State::Open(open) if open.confirm.is_some() => true,
-            State::Open(open) => match &open.view {
-                View::List => false,
-                // A message tab has nothing to go back to: Esc is the app's.
-                View::Read(r) => r.save.is_some() || !matches!(self.part, Part::Message { .. }),
-                _ => true,
-            },
+            State::Open(open) => !matches!(open.view, View::List),
             State::Create { again, .. } => again.is_some(),
             _ => false,
         }
@@ -2511,6 +2527,19 @@ impl Pane for MailPane {
                 self.lock_on_purpose();
                 true
             }
+            "mail.page" if self.part == Part::Whole => {
+                self.show_page(false);
+                true
+            }
+            _ if self.part == Part::Whole => match Go::parse(id, args) {
+                Ok(go) => {
+                    self.last_key = Instant::now();
+                    self.keyring.touch();
+                    self.go(go);
+                    true
+                }
+                Err(_) => false,
+            },
             _ => false,
         }
     }
@@ -2645,18 +2674,12 @@ impl MailPane {
                         }
                     }
                     self.keyring.touch();
-                    // A tab holds only its account.
-                    if let Some(account) = self.part.account() {
-                        vault
-                            .accounts
-                            .retain(|a| a.address.eq_ignore_ascii_case(account));
-                    }
-                    let part = self.part.clone();
+                    let part = self.part;
                     let boxes = vault
                         .accounts
                         .iter()
                         .cloned()
-                        .map(|a| Mailbox::for_part(&part, a))
+                        .map(|a| Mailbox::for_part(part, a))
                         .collect();
                     let n = vault.accounts.len();
                     self.state = State::Open(Box::new(Open {
@@ -2668,10 +2691,12 @@ impl MailPane {
                     }));
                     self.last_key = Instant::now();
                     self.saves_seen = VAULT_SAVES.load(std::sync::atomic::Ordering::SeqCst);
-                    if part.account().is_none() {
+                    if let Some(go) = self.go.take() {
+                        self.go(go);
+                    }
+                    if self.message.is_none() {
                         self.say(t!("unlocked: {n} accounts", n));
                     }
-                    self.after_open();
                 }
                 Ok(Err(e)) => {
                     let by_key = typed.is_none();
@@ -2730,7 +2755,6 @@ impl MailPane {
     }
 
     fn mail_hints(&self) -> Vec<(String, String)> {
-        let tab = matches!(self.part, Part::Folder { .. } | Part::Message { .. });
         let pairs: &[(&str, &str)] = match &self.state {
             State::Open(open) if open.confirm.is_some() => &[("y", "yes"), ("other", "no")],
             State::Open(open) if self.part == Part::Panel && matches!(open.view, View::List) => &[
@@ -2742,27 +2766,6 @@ impl MailPane {
                 ("g", "refresh"),
                 ("L", "lock"),
             ],
-            State::Open(open) if tab && matches!(open.view, View::List) => &[
-                ("Enter", "read"),
-                ("c", "write"),
-                ("r", "reply"),
-                ("R", "reply all"),
-                ("f", "forward"),
-                ("d", "delete"),
-                ("u", "read/unread"),
-                ("s", "star"),
-                ("g", "refresh"),
-                ("F", "folders"),
-            ],
-            State::Open(open) if tab && matches!(&open.view, View::Read(r) if r.save.is_none()) => {
-                &[
-                    ("r", "reply"),
-                    ("R", "reply all"),
-                    ("f", "forward"),
-                    ("d", "delete"),
-                    ("1-9", "save attachment"),
-                ]
-            }
             State::Open(open) => match &open.view {
                 View::List if open.boxes.is_empty() => &[("A", "add account"), ("L", "lock")],
                 View::List => &[
@@ -2786,6 +2789,7 @@ impl MailPane {
                     ("R", "reply all"),
                     ("f", "forward"),
                     ("d", "delete"),
+                    ("o", "browser"),
                     ("1-9", "save attachment"),
                     ("Esc", "back"),
                 ],
