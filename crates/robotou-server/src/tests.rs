@@ -867,8 +867,10 @@ fn job_output(
         match channel.recv().unwrap() {
             Some(crate::ChannelEvent::Data(bytes)) => out.extend_from_slice(&bytes),
             Some(crate::ChannelEvent::Closed(how)) => {
-                let job = serde_json::from_value(how.result.expect("the job")).unwrap();
-                return (out, job);
+                let Some(job) = how.result else {
+                    panic!("no job: {:?}", how.error);
+                };
+                return (out, serde_json::from_value(job).unwrap());
             }
             None => panic!("the connection ended"),
         }

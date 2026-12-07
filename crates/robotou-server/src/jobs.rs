@@ -97,11 +97,30 @@ fn job_dir(place: &Place, id: &str) -> io::Result<PathBuf> {
     Ok(place.jobs_dir().join(id))
 }
 
-/// Reads a job's `job.json`.
+/// Does `op`, on Windows again for up to a second while it is refused: there a file cannot be opened
+/// or replaced in the moment another thread or process replaces or reads it.
+fn patiently<T>(op: impl Fn() -> io::Result<T>) -> io::Result<T> {
+    const SHARING_VIOLATION: i32 = 32;
+    let since = std::time::Instant::now();
+    loop {
+        match op() {
+            Err(e)
+                if cfg!(windows)
+                    && (e.kind() == io::ErrorKind::PermissionDenied
+                        || e.raw_os_error() == Some(SHARING_VIOLATION))
+                    && since.elapsed() < Duration::from_secs(1) =>
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            other => return other,
+        }
+    }
+}
+
 /// Reads a job's `job.json`, with the name given by [`rename`] (kept in `name`, a file only
 /// `rename` writes, so a keeper writing the job meanwhile cannot undo it).
 fn read_info(dir: &Path) -> io::Result<JobInfo> {
-    let text = fs::read(dir.join("job.json"))?;
+    let text = patiently(|| fs::read(dir.join("job.json")))?;
     let mut info: JobInfo =
         serde_json::from_slice(&text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     if let Ok(name) = fs::read_to_string(dir.join("name")) {
@@ -118,7 +137,7 @@ fn write_info(dir: &Path, info: &JobInfo) -> io::Result<()> {
         &temp,
         serde_json::to_vec_pretty(info).map_err(io::Error::other)?,
     )?;
-    fs::rename(&temp, dir.join("job.json"))
+    patiently(|| fs::rename(&temp, dir.join("job.json")))
 }
 
 /// How a new job is started: as a process of its own (`<exe> server keep`), or (when the
@@ -309,7 +328,7 @@ pub fn read(place: &Place, id: &str, from: u64, max: usize) -> io::Result<(Vec<u
     // `out` may be cut between reading `trimmed` and the file: then read again.
     for _ in 0..5 {
         let info = read_info(&dir)?;
-        let mut file = fs::File::open(dir.join("out"))?;
+        let mut file = patiently(|| fs::File::open(dir.join("out")))?;
         let start = from.max(info.trimmed);
         file.seek(SeekFrom::Start(start - info.trimmed))?;
         let mut bytes = Vec::new();
@@ -381,7 +400,7 @@ impl Out {
         // The position first, so a reader that sees the new file knows where it starts: it
         // checks `trimmed` again after reading.
         info.trimmed += drop;
-        fs::rename(&temp, self.dir.join("out"))?;
+        patiently(|| fs::rename(&temp, self.dir.join("out")))?;
         write_info(&self.dir, &info)?;
         self.file = fs::OpenOptions::new()
             .append(true)
@@ -539,5 +558,35 @@ pub fn follow(
             continue;
         }
         std::thread::sleep(POLL);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_jobs_record_is_read_while_it_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let info: JobInfo = serde_json::from_value(serde_json::json!({
+            "id": "a-b", "name": "n", "workspace": "/w", "argv": ["x"], "cwd": "/", "env": {},
+            "started": 1, "state": "running", "code": null, "error": null, "ended": null,
+            "trimmed": 0, "keeper": 1, "written": 0, "usage": null
+        }))
+        .unwrap();
+        write_info(dir.path(), &info).unwrap();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for _ in 0..3 {
+                scope.spawn(|| {
+                    while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                        read_info(dir.path()).expect("read");
+                    }
+                });
+            }
+            let written = (0..500).try_for_each(|_| write_info(dir.path(), &info));
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            written.expect("written");
+        });
     }
 }
