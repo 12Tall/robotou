@@ -1,7 +1,7 @@
 //! The host picker, `/ssh` commands and the connection on the status line, with a fake `ssh`.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -57,6 +57,19 @@ fn app_with(answer: Result<RunOutput, SshError>) -> (App, Arc<FakeSsh>) {
     .unwrap();
     app.remote.ssh_aliases = || vec!["deb@dev".into(), "pi".into()];
     (app, fake)
+}
+
+static PICKER_ALIAS_READS: AtomicUsize = AtomicUsize::new(0);
+static PALETTE_ALIAS_READS: AtomicUsize = AtomicUsize::new(0);
+
+fn counted_picker_aliases() -> Vec<String> {
+    PICKER_ALIAS_READS.fetch_add(1, Ordering::SeqCst);
+    vec!["alpha".into()]
+}
+
+fn counted_palette_aliases() -> Vec<String> {
+    PALETTE_ALIAS_READS.fetch_add(1, Ordering::SeqCst);
+    vec!["alpha".into()]
 }
 
 fn settle(app: &mut App) {
@@ -140,6 +153,24 @@ fn the_picker_lists_profiles_then_new_aliases_and_connects_the_choice() {
     settle(&mut app);
     assert_eq!(*fake.destinations.lock().unwrap(), ["pi"]);
     assert!(status_line(&mut app).contains("SSH pi: connected"));
+}
+
+#[test]
+fn the_host_picker_reads_aliases_once_until_it_closes() {
+    PICKER_ALIAS_READS.store(0, Ordering::SeqCst);
+    let (mut app, _) = app_with(probe_ok());
+    app.remote.ssh_aliases = counted_picker_aliases;
+
+    app.execute("ssh.connect", Vec::new()).unwrap();
+    type_text(&mut app, "alpha");
+    for _ in 0..3 {
+        status_line(&mut app);
+    }
+    assert_eq!(PICKER_ALIAS_READS.load(Ordering::SeqCst), 1);
+
+    press(&mut app, KeyCode::Esc);
+    app.execute("ssh.connect", Vec::new()).unwrap();
+    assert_eq!(PICKER_ALIAS_READS.load(Ordering::SeqCst), 2);
 }
 
 #[test]
@@ -2992,6 +3023,26 @@ fn suggestions_when(app: &mut App, wanted: usize) -> Vec<(String, String)> {
         app.tick();
         std::thread::sleep(Duration::from_millis(2));
     }
+}
+
+#[test]
+fn the_palette_reads_aliases_once_until_it_closes() {
+    PALETTE_ALIAS_READS.store(0, Ordering::SeqCst);
+    let (mut app, _) = app_with(probe_ok());
+    app.remote.ssh_aliases = counted_palette_aliases;
+
+    app.execute("cmdline.prefill", vec!["remote open ".into()])
+        .unwrap();
+    type_text(&mut app, "alpha");
+    for _ in 0..3 {
+        status_line(&mut app);
+    }
+    assert_eq!(PALETTE_ALIAS_READS.load(Ordering::SeqCst), 1);
+
+    press(&mut app, KeyCode::Esc);
+    app.execute("cmdline.prefill", vec!["remote open ".into()])
+        .unwrap();
+    assert_eq!(PALETTE_ALIAS_READS.load(Ordering::SeqCst), 2);
 }
 
 #[test]

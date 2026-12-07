@@ -14,7 +14,7 @@ use robotou_core::t;
 use serde::{Deserialize, Serialize};
 
 use crate::app::App;
-use crate::modes::{goto_matches, Mode};
+use crate::modes::{goto_matches, HostChoice, Mode};
 use robotou_core::{LspCall, LspCallKind, LspPos, PaneKind, SymbolC};
 
 /// The most rows of one kind (files, argument values) offered at once.
@@ -51,6 +51,8 @@ pub struct PaletteState {
     pub loading: bool,
     /// Said instead of rows: why there are none yet (no file open, no language server, …).
     pub notice: Option<String>,
+    /// Hosts read for `remote open`, kept until this palette closes.
+    host_choices: Option<Vec<HostChoice>>,
 }
 
 impl PaletteState {
@@ -543,12 +545,13 @@ impl App {
             "remote.open" => {
                 let spaced = query.ends_with(char::is_whitespace);
                 let host_typed = rest.contains(char::is_whitespace) || spaced && !rest.is_empty();
+                let choices = st.host_choices.get_or_insert_with(|| self.remote.choices());
                 // A host typed in full, or a folder typed by hand, runs as typed.
-                let known = self.remote.choices().into_iter().any(|h| {
+                let known = choices.iter().any(|h| {
                     h.destination == rest.trim() || h.profile.as_deref() == Some(rest.trim())
                 });
                 st.typed_wins = host_typed || known;
-                self.remote_open_completions(&head, rest, spaced)
+                self.remote_open_completions(choices, &head, rest, spaced)
             }
             _ => {
                 let typed = rest.trim_matches('"');

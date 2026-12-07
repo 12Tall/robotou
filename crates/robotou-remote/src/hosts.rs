@@ -110,8 +110,7 @@ pub fn profiles_from_toml(text: &str) -> Result<Vec<HostProfile>, String> {
 
 /// The most levels of `Include` inside `Include` that `ssh` follows.
 const MAX_INCLUDE_DEPTH: usize = 16;
-/// Files read for one list. The palette asks for the list on every key, on the UI thread, so a
-/// config that includes a huge folder must not make typing slow.
+/// Files read for one list, so an unusually large Include cannot stall the UI for too long.
 const MAX_CONFIG_FILES: usize = 64;
 /// A longer file is not an SSH config worth reading for suggestions.
 const MAX_CONFIG_BYTES: u64 = 1 << 20;
