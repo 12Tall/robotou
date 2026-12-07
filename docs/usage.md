@@ -533,6 +533,10 @@ name = "Debian dev box"      # optional
 forwards = ["8080"]          # optional: ports forwarded while it is open
 ```
 
+The host picker also offers the `Host` names of `~/.ssh/config` and of the files it includes, without
+patterns like `*`. As for `ssh`, an `Include` below a `Host` line counts only for that line's hosts: put
+it at the top of the file.
+
 robotou runs the system `ssh`, and host key checking is never turned off. On the first connection to
 a host that is not in `known_hosts`, robotou shows its key's fingerprint; type `yes` to trust it, and
 `ssh` adds it. A host whose key **changed** is refused: find out why, and if it is right, remove the
