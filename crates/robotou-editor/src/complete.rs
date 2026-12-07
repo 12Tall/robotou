@@ -3,6 +3,8 @@
 //! Each popup is a small state on [`EditorPane`]; keys reach it through [`EditorPane::popup_key`]
 //! and it closes itself when the text under it moves away.
 
+use robotou_core::cells;
+use robotou_core::i18n::pad;
 use std::ops::Range;
 use std::path::Path;
 
@@ -152,16 +154,18 @@ impl Completion {
             .collect();
         let label_width = items
             .iter()
-            .map(|item| item.label.chars().count())
+            .map(|item| cells::width(&item.label))
             .max()
             .unwrap_or(0)
             .min(40);
         items
             .iter()
             .map(|item| {
-                let label: String = item.label.chars().take(label_width).collect();
+                let fits = cells::char_at(&item.label, label_width);
+                let label: String = item.label.chars().take(fits).collect();
                 format!(
-                    "{label:<label_width$}  {kind:<11}{detail}",
+                    "{}  {kind:<11}{detail}",
+                    pad(&label, label_width),
                     kind = item.kind,
                     detail = item.detail
                 )

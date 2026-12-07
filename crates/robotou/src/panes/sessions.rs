@@ -15,6 +15,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget};
+use robotou_core::cells;
 use robotou_core::clipboard::Clipboard;
 use robotou_core::i18n::{pad, tr};
 use robotou_core::sessions::{
@@ -267,7 +268,7 @@ impl SessionsPane {
             }
             let width = rows
                 .iter()
-                .map(|r| r.session.name.chars().count())
+                .map(|r| cells::width(&r.session.name))
                 .max()
                 .unwrap_or(0);
             for row in rows {
@@ -295,7 +296,7 @@ impl SessionsPane {
             }
             let width = jobs
                 .iter()
-                .map(|j| j.name.chars().count())
+                .map(|j| cells::width(&j.name))
                 .max()
                 .unwrap_or(0)
                 .min(32);
@@ -429,7 +430,7 @@ fn session_line(row: &SessionRow, width: usize) -> Line<'static> {
             format!("{:<8} ", row.session.command),
             Style::default().fg(Color::Cyan),
         ),
-        Span::raw(format!("{:<width$}  ", row.session.name)),
+        Span::raw(format!("{}  ", pad(&row.session.name, width))),
         Span::styled(row.session.dir.clone(), dim),
     ];
     if row.old {

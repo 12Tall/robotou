@@ -229,7 +229,7 @@ fn draw_pane(
             let most = room.saturating_sub(2 + 5).max(1);
             let titles: Vec<String> = tabs
                 .iter()
-                .map(|(_, title)| format!(" {} ", crate::palette_view::fit(title, most)))
+                .map(|(_, title)| format!(" {} ", robotou_core::cells::cut(title, most)))
                 .collect();
             let close = "× ";
             let widths: Vec<usize> = titles.iter().map(|t| t.width() + close.width()).collect();

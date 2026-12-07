@@ -968,3 +968,35 @@ fn a_host_session_is_shown_through_the_server_and_kept_when_hidden() {
         "no host without a connection"
     );
 }
+
+/// Chinese characters take two cells: clicks go by cells, not by characters.
+#[test]
+fn clicks_after_wide_characters_land_where_the_text_is_drawn() {
+    use robotou_core::cells;
+    let mut pane = detached();
+    let mut ctx = Ctx::new();
+    pane.handle_event(&PaneEvent::NewSubTab, &mut ctx);
+    pane.run_command("term.rename", &["编译服务器".into()], &mut ctx);
+    pane.handle_event(&PaneEvent::NewSubTab, &mut ctx);
+    let first = cells::width(&pane.tab_labels()[0].0) as u16;
+    for (column, shown) in [(first - 1, 0), (first + 1, 1)] {
+        pane.handle_mouse(
+            mouse(MouseEventKind::Down(MouseButton::Left), column, 0),
+            &mut ctx,
+        );
+        assert_eq!(pane.active_index(), shown, "column {column}");
+    }
+
+    let line = "错误 在 src/main.rs:12 见 https://x.org/a";
+    pane.run_command("term.paste", &[line.into()], &mut ctx);
+    for (word, says) in [
+        ("src/main.rs:12", "src/main.rs:12"),
+        ("https://x.org/a", "https://x.org/a"),
+    ] {
+        let start = cells::width(&line[..line.find(word).unwrap()]) as u16;
+        let end = start + word.len() as u16;
+        assert_eq!(pane.tooltip(start, 1).unwrap()[0], says);
+        assert_eq!(pane.tooltip(end - 1, 1).unwrap()[0], says);
+        assert_eq!(pane.tooltip(end, 1), None, "after {word}");
+    }
+}

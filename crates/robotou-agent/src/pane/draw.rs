@@ -9,6 +9,8 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget};
+use robotou_core::cells;
+use robotou_core::i18n::pad;
 use robotou_core::t;
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -191,7 +193,7 @@ fn compact_row(chat: &Chat) -> Vec<Span<'static>> {
 
 /// Cells the spans take on screen.
 fn spans_width(spans: &[Span<'_>]) -> usize {
-    spans.iter().map(|s| s.content.chars().count()).sum()
+    spans.iter().map(Span::width).sum()
 }
 
 /// Clickable card buttons: (line, first column, last column, action).
@@ -485,7 +487,7 @@ fn approval_card(label: &str, preview: &[String], width: usize, call_id: &str) -
     let inner = box_w - 4;
     let border = Style::default().fg(Color::Cyan);
     let title = fit(&format!(" {label} "), box_w.saturating_sub(4));
-    let fill = box_w.saturating_sub(title.chars().count() + 3);
+    let fill = box_w.saturating_sub(cells::width(&title) + 3);
     let mut lines = vec![Line::from(Span::styled(
         format!("╭─{title}{}╮", "─".repeat(fill)),
         border,
@@ -567,15 +569,9 @@ fn approval_card(label: &str, preview: &[String], width: usize, call_id: &str) -
     Card { lines, buttons }
 }
 
-/// `text` cut or padded to exactly `width` chars.
+/// `text` cut or padded to exactly `width` cells.
 fn fit(text: &str, width: usize) -> String {
-    let count = text.chars().count();
-    if count > width {
-        let head: String = text.chars().take(width.saturating_sub(1)).collect();
-        format!("{head}…")
-    } else {
-        format!("{text}{}", " ".repeat(width - count))
-    }
+    pad(&cells::cut(text, width), width)
 }
 
 /// The spinner line shown while a reply has no text yet.
@@ -627,9 +623,14 @@ fn draw_input(
         }
         Paragraph::new(Line::from(spans)).render(row, buf);
         if focused && index == cursor_row {
-            let x = area.x
-                + 2
-                + (chat.cursor - start).min(area.width.saturating_sub(3) as usize) as u16;
+            let before: String = chat
+                .input
+                .chars()
+                .skip(start)
+                .take(chat.cursor - start)
+                .collect();
+            let x =
+                area.x + 2 + cells::width(&before).min(area.width.saturating_sub(3).into()) as u16;
             if let Some(cell) = buf.cell_mut((x, row.y)) {
                 cell.set_style(Style::default().add_modifier(Modifier::REVERSED));
             }
@@ -638,27 +639,15 @@ fn draw_input(
 }
 
 /// The visual rows of an input text wrapped to `width` cells, as `(start, end)` char ranges.
-/// Lines are separated by `\n`; a long line is cut every `width` chars.
+/// Lines are separated by `\n`; a long line is cut where it does not fit.
 pub fn input_rows(text: &str, width: usize) -> Vec<(usize, usize)> {
     let width = width.max(1);
     let mut rows = Vec::new();
     let mut start = 0;
     for line in text.split('\n') {
-        let len = line.chars().count();
-        if len == 0 {
-            rows.push((start, start));
-        } else {
-            let mut at = 0;
-            while at < len {
-                let end = (at + width).min(len);
-                rows.push((start + at, start + end));
-                at = end;
-            }
-        }
-        start += len + 1;
-    }
-    if rows.is_empty() {
-        rows.push((0, 0));
+        let cut = cells::rows(line, width);
+        rows.extend(cut.iter().map(|r| (start + r.start, start + r.end)));
+        start += line.chars().count() + 1;
     }
     rows
 }
@@ -679,6 +668,7 @@ mod tests {
         assert_eq!(input_rows("", 4), vec![(0, 0)]);
         assert_eq!(input_rows("abcdef\ngh", 4), vec![(0, 4), (4, 6), (7, 9)]);
         assert_eq!(input_rows("a\n\nb", 4), vec![(0, 1), (2, 2), (3, 4)]);
+        assert_eq!(input_rows("中文字\n你", 4), vec![(0, 2), (2, 3), (4, 5)]);
     }
 
     #[test]
@@ -714,7 +704,7 @@ mod tests {
     fn card_buttons_take_clicks_where_their_translated_labels_are_drawn() {
         use robotou_core::i18n::{with_lang, Lang};
         with_lang(Lang::ZhCn, || {
-            let card = approval_card("edit", &["x".to_string()], 60, "c1");
+            let card = approval_card("编辑文件", &["x".to_string()], 60, "c1");
             let row = card.buttons[0].0;
             let text: String = card.lines[row]
                 .spans

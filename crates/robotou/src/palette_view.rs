@@ -7,6 +7,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 use ratatui::Frame;
+use robotou_core::cells::cut;
 use robotou_core::i18n::tr;
 use unicode_width::UnicodeWidthStr;
 
@@ -94,7 +95,7 @@ pub fn render(frame: &mut Frame, screen: Rect, state: &PaletteState) -> (Rect, V
     let cursor_x = inner.x + (prompt.width() + before.width() - skip) as u16;
     frame.set_cursor_position((cursor_x.min(inner.right().saturating_sub(1)), inner.y));
     if let Some(signature) = &state.signature {
-        lines.push(Line::styled(fit(&format!(" {signature}"), width), dim));
+        lines.push(Line::styled(cut(&format!(" {signature}"), width), dim));
     }
     if state.loading {
         lines.push(Line::styled(format!(" {}", tr("loading files…")), dim));
@@ -176,36 +177,17 @@ fn row_line(state: &PaletteState, i: usize, width: usize) -> Line<'static> {
         format!(" {} ", row.key)
     };
     let room = width.saturating_sub(key.width());
-    let label = fit(&format!(" {}", row.label), room);
+    let label = cut(&format!(" {}", row.label), room);
     let mut used = label.width();
     let mut spans = vec![Span::styled(label, base.add_modifier(Modifier::BOLD))];
     if !row.detail.is_empty() && used + 3 < room {
-        let detail = fit(&format!("  {}", row.detail), room - used);
+        let detail = cut(&format!("  {}", row.detail), room - used);
         used += detail.width();
         spans.push(Span::styled(detail, detail_style));
     }
     spans.push(Span::styled(" ".repeat(room.saturating_sub(used)), base));
     spans.push(Span::styled(key, key_style));
     Line::from(spans)
-}
-
-/// `text` cut to `width` cells, with `…` when cut.
-pub(crate) fn fit(text: &str, width: usize) -> String {
-    if text.width() <= width {
-        return text.to_string();
-    }
-    let mut out = String::new();
-    let mut used = 0;
-    for c in text.chars() {
-        let w = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
-        if used + w + 1 > width {
-            break;
-        }
-        out.push(c);
-        used += w;
-    }
-    out.push('…');
-    out
 }
 
 /// `text` without its first `cells` cells.
