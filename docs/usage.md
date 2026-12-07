@@ -150,7 +150,7 @@ Alt+W and Ctrl+F4; unsaved text is asked about first), a right click opens its m
 another puts it in that place. `stack new` opens an empty editor as a new tab of the focused
 pane; `stack next` and `stack prev` go through them, and Alt+←/→ go on to the next or previous
 one past the last or first file of the pane shown. The tabs are kept in the session. SQL
-consoles and mail folders, messages and drafts open here. The numbered tabs of the top row are
+consoles and the mail tab open here. The numbered tabs of the top row are
 dragged the same way (their numbers follow their places).
 
 **Tooltips.** Resting the pointer for a moment on a toolbar button, a tab, a panel word of the
@@ -1075,11 +1075,11 @@ secret unencrypted.
 
 The **mail panel** reads and sends mail over IMAP and SMTP: `mail` in the top row, Alt+7 in the
 JetBrains keys, View → Mail panel, or `mail` / `tab mail` in the palette. It shows your accounts
-and their folders in the left column, under files, git and db. Enter on a folder opens its
-messages as a tab of the code tab's main area (`me@example.com: INBOX`), next to the open
-files; Enter on a message there opens it in a tab of its own, and `c`, `r`, `R` and `f` write in
-a new tab. Opening the same folder or message again goes to its tab. The tabs are kept with the
-session. Like the `otp` tab, mail belongs to you, not to a workspace: it is the same in a local
+and their folders in the left column, under files, git and db. Enter on a folder shows it in the
+**mail tab**, one tab in the code tab's main area next to the open files. Everything happens in
+that tab: the list, the message read, the one being written, and adding an account. Esc goes
+back, and what you choose in the panel takes its place, except that a message being written stays
+until it is sent or discarded. The tab and its folder are kept with the session. Like the `otp` tab, mail belongs to you, not to a workspace: it is the same in a local
 and a remote workspace, and it connects from the machine robotou runs on.
 
 | In the panel | Action |
@@ -1087,7 +1087,7 @@ and a remote workspace, and it connects from the machine robotou runs on.
 | ↑↓, Enter | Choose; open the folder (Enter on an account folds it) |
 | →, ← | Unfold, fold (← on a folder goes to its account) |
 | `c` | Write a new message from this account |
-| `A`, `X` | Add an account (in a tab), remove this one (after `y`) |
+| `A`, `X` | Add an account (in the mail tab), remove this one (after `y`) |
 | `g` | Refresh the folders |
 | `L` | Lock |
 
@@ -1101,7 +1101,7 @@ lock again after 10 minutes without a key press in them (not while you are writi
 
 ### Adding an account
 
-`A` (or `+ add account` in the panel) opens the account form in a tab. Type the address: for Gmail, Outlook.com/Hotmail, iCloud, Yahoo,
+`A` (or `+ add account` in the panel) opens the account form in the mail tab. Type the address: for Gmail, Outlook.com/Hotmail, iCloud, Yahoo,
 Fastmail, QQ, 163/126/yeah.net and Aliyun the servers are filled in, and the form says what to
 sign in with; for other domains it guesses `imap.<domain>` (TLS, 993) and `smtp.<domain>`
 (TLS, 465), which you can change. Tab and Shift+Tab move between fields, ←→ change a choice,
@@ -1137,7 +1137,7 @@ and `⟳` reads the folders again (as `g`); they are dimmed while the vault is l
 
 ### Reading and writing
 
-In a folder tab:
+In the mail tab:
 
 | Key | Action |
 | --- | --- |
@@ -1151,12 +1151,19 @@ In a folder tab:
 | `s` | Star |
 | `g` | Refresh |
 | `M` | Show 50 more |
-| `F` | Show another folder in this tab |
+| `F` | Show another folder |
+| Tab, Shift+Tab | Next, previous account |
 
 A message is shown as text; mail with only HTML is shown as its text. Its attachments are listed
 with numbers: `1` to `9` save one (the path is asked, `~/Downloads` by default; existing files
-are not overwritten). While reading, `r`, `R`, `f` and `d` work as in the list; a reply written
-from a message tab returns to the message when sent or discarded.
+are not overwritten). While reading, `r`, `R`, `f` and `d` work as in the list, and a reply
+returns to the message when sent or discarded.
+
+`o` (or `↗` in the tab's title row) shows a message that has an HTML version in your system's
+browser, as its sender laid it out. It runs no scripts and loads nothing from the network: a
+picture fetched from there tells the sender that you read the message. `O` loads those pictures
+too. The page is given out by robotou on this machine only, for two minutes, and is not written
+to a file by robotou; over SSH the browser of your own computer cannot reach it.
 
 While writing, Tab moves between To, Cc, Bcc, Subject and the message; addresses are separated
 with commas. `Ctrl+S` (or `Ctrl+Enter`) sends, Esc asks before discarding. A sent message is

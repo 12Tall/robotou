@@ -405,6 +405,22 @@ fn restore_parts(file: SessionFile) -> (Workspace, HashMap<PaneId, Box<dyn Pane>
     }
     // The SQL tab became console tabs of the code tab, drafts and connections kept.
     ws.fold_tab_into("sql", "code");
+    // Mail had a tab for each folder, message and draft; now it has one.
+    let mail: Vec<PaneId> = ws
+        .pane_ids()
+        .into_iter()
+        .filter(|id| {
+            let mut found = records.iter();
+            found.any(|r| r.id == *id && r.kind == PaneKind::Mail)
+        })
+        .collect();
+    for id in mail.iter().skip(1) {
+        for tab in &mut ws.tabs {
+            if tab.layout.contains(*id) {
+                tab.layout.remove(*id);
+            }
+        }
+    }
     let mut panes: HashMap<PaneId, Box<dyn Pane>> = HashMap::new();
     for record in &records {
         panes.insert(record.id, make_pane(&record.kind, &record.state));

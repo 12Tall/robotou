@@ -2160,7 +2160,7 @@ fn workspace_open_completes_folders_on_the_command_line() {
 }
 
 #[test]
-fn mail_is_a_panel_whose_folders_and_messages_open_as_tabs_of_the_code_tab() {
+fn mail_is_a_panel_and_one_tab_of_the_code_tab() {
     let mut app = App::new_default();
     assert!(!app.ws.tabs.iter().any(|t| t.name == "mail"));
     // `mail`, `tab mail` and Alt+7 show the panel and focus it.
@@ -2174,37 +2174,47 @@ fn mail_is_a_panel_whose_folders_and_messages_open_as_tabs_of_the_code_tab() {
     app.execute("tab.goto", vec!["sql".into()]).unwrap();
     assert_eq!(app.focus, Focus::Dock(DockKind::Db));
 
-    // What the panel asks for opens as a tab of the code tab; the same folder again goes to it.
+    // Whatever the panel asks for is shown in the one mail tab of the code tab.
     app.execute("tab.goto", vec!["web".into()]).unwrap();
-    let folder = vec!["me@example.com".to_string(), "INBOX".to_string()];
-    app.execute("mail.open_folder", folder.clone()).unwrap();
+    let args = |list: &[&str]| list.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+    let me = "me@example.com";
+    app.execute("mail.open_folder", args(&[me, "INBOX"]))
+        .unwrap();
     assert_eq!(active_name(&app), "code");
     let tab = app.focused_id();
     assert_eq!(app.panes[&tab].kind(), PaneKind::Mail);
-    assert_eq!(app.panes[&tab].title(), "me@example.com (locked)");
-    let message = vec!["me@example.com".into(), "INBOX".into(), "7".into()];
-    app.execute("mail.open_message", message).unwrap();
-    let stack = app.ws.active_tab().layout.stack_of(app.focused_id());
-    assert_eq!(stack.len(), 3, "editor, folder, message");
-    app.execute("mail.open_folder", folder).unwrap();
-    assert_eq!(app.focused_id(), tab);
-    assert_eq!(app.ws.active_tab().layout.stack_of(tab).len(), 3);
-    assert!(app
-        .execute(
-            "mail.open_message",
-            vec!["x".into(), "INBOX".into(), "seven".into()]
-        )
-        .is_err());
+    assert_eq!(app.panes[&tab].title(), "Mail (locked)");
+    for (command, with) in [
+        ("mail.open_message", args(&[me, "INBOX", "7"])),
+        ("mail.compose", args(&[me])),
+        ("mail.compose", args(&[me, "INBOX", "7", "reply"])),
+        ("mail.add_account", args(&[])),
+        ("mail.open_folder", args(&[me, "Sent"])),
+    ] {
+        app.execute("tab.goto", vec!["web".into()]).unwrap();
+        app.execute(command, with).unwrap();
+        assert_eq!(app.focused_id(), tab, "{command}");
+        assert_eq!(app.ws.active_tab().layout.stack_of(tab).len(), 2);
+    }
+    for wrong in [args(&[me, "INBOX", "seven"]), args(&[me])] {
+        assert!(app.execute("mail.open_message", wrong).is_err());
+    }
 
-    // Saved and restored with the session.
+    // Kept with the session; one saved with a tab for each folder and message has one now.
+    let state = serde_json::json!({"part": "message", "account": me, "folder": "INBOX", "uid": 7});
+    app.open_in_stack(crate::panes::make_pane(&PaneKind::Mail, &state));
     let back = App::from_session(app.capture(), "test", Keymap::defaults());
     let states: Vec<_> = back
         .panes
         .values()
         .filter(|p| p.kind() == PaneKind::Mail)
-        .map(|p| p.save_state()["part"].clone())
+        .map(|p| p.save_state())
         .collect();
-    assert_eq!(states.len(), 2, "{states:?}");
+    assert_eq!(
+        states,
+        [serde_json::json!({"account": me, "folder": "Sent"})]
+    );
+    assert_eq!(back.ws.active_tab().layout.pane_ids().len(), 2);
 
     app.execute("mail.lock", Vec::new()).unwrap();
 }
@@ -2933,8 +2943,8 @@ fn closing_a_pane_with_unsaved_text_asks_first() {
 fn every_tab_of_a_full_row_can_be_reached() {
     let mut app = App::new_default();
     for n in 0..12 {
-        let args = vec!["me@example.com".into(), format!("文件夹 {n}")];
-        app.execute("mail.open_folder", args).unwrap();
+        let name = format!("数据库 {n}.db");
+        app.execute("sql.open_console", vec![name]).unwrap();
     }
     let stack = app.ws.active_tab().layout.stack_of(app.focused_id());
     assert_eq!(stack.len(), 13);

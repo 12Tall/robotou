@@ -1313,61 +1313,37 @@ impl App {
         Ok(())
     }
 
-    /// The mail panel's tabs in the code tab's main area: `mail.open_folder <account> <folder>`,
-    /// `mail.open_message <account> <folder> <uid>`, `mail.compose <account> [<folder> <uid>
-    /// reply|reply_all|forward]` and `mail.add_account`. The same folder or message again goes
-    /// to its tab.
+    /// What the mail panel or a command asks for (see [`crate::panes::mail::Go`]), in the one mail
+    /// tab: opened in the code tab's main area when there is none.
     fn open_mail_tab(&mut self, id: &str, args: &[String]) -> anyhow::Result<()> {
-        use serde_json::json;
-        let uid = |text: &str| {
-            text.parse::<u32>()
-                .with_context(|| t!("not a message number: {text}", text))
-        };
-        let state = match (id, args) {
-            ("mail.open_folder", [account, folder]) => {
-                json!({"part": "folder", "account": account, "folder": folder})
-            }
-            ("mail.open_message", [account, folder, n]) => {
-                json!({"part": "message", "account": account, "folder": folder, "uid": uid(n)?})
-            }
-            ("mail.compose", [account]) => {
-                json!({"part": "compose", "account": account, "answer": null})
-            }
-            ("mail.compose", [account, folder, n, then]) => json!({
-                "part": "compose",
-                "account": account,
-                "answer": [folder, uid(n)?, then],
-            }),
-            ("mail.add_account", []) => json!({"part": "add"}),
-            _ => bail!(t!(
-                "usage: mail open_folder <account> <folder>, mail open_message <account> <folder> <uid>, mail compose <account>"
-            )),
-        };
-        if matches!(id, "mail.open_folder" | "mail.open_message") {
-            let found = self.ws.tabs.iter().enumerate().find_map(|(index, tab)| {
-                tab.layout
-                    .pane_ids()
-                    .into_iter()
-                    .find(|p| {
-                        self.panes.get(p).is_some_and(|pane| {
-                            pane.kind() == PaneKind::Mail && pane.save_state() == state
-                        })
-                    })
-                    .map(|p| (index, p))
-            });
-            if let Some((index, pane)) = found {
+        if let Err(e) = crate::panes::mail::Go::parse(id, args) {
+            bail!(e);
+        }
+        let found = self.ws.tabs.iter().enumerate().find_map(|(index, tab)| {
+            let mut ids = tab.layout.pane_ids().into_iter();
+            ids.find(|p| self.panes.get(p).map(|p| p.kind()) == Some(PaneKind::Mail))
+                .map(|p| (index, p))
+        });
+        match found {
+            Some((index, pane)) => {
                 if index != self.ws.active {
                     self.ws.active = index;
                     self.after_tab_change();
                 }
                 self.focus_pane(pane);
-                return Ok(());
+            }
+            None => {
+                if self.ws.select_tab_named("code") {
+                    self.after_tab_change();
+                }
+                self.open_in_stack(make_pane(&PaneKind::Mail, &Value::Null));
             }
         }
-        if self.ws.select_tab_named("code") {
-            self.after_tab_change();
+        let mut ctx = Ctx::new();
+        if let Some(pane) = self.panes.get_mut(&self.focused_id()) {
+            pane.run_command(id, args, &mut ctx);
         }
-        self.open_in_stack(make_pane(&PaneKind::Mail, &state));
+        self.process_requests(ctx.take_requests());
         Ok(())
     }
 
