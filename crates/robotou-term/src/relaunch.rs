@@ -45,6 +45,8 @@ pub struct Relaunch {
     /// It ended because its program did (the user typed `exit`, the tmux session was closed), not
     /// because the connection was lost: its sub-tab can go.
     pub ended_by_itself: bool,
+    /// It is waiting, or gave up, only because the connection was unavailable.
+    retry_when_connected: bool,
 }
 
 impl Relaunch {
@@ -60,6 +62,7 @@ impl Relaunch {
             launches: 1,
             once: false,
             ended_by_itself: false,
+            retry_when_connected: false,
         }
     }
 
@@ -70,6 +73,7 @@ impl Relaunch {
     pub fn taken(&mut self) -> String {
         let how =
             t!("another robotou took this terminal; it runs on (Sessions shows it here again)");
+        self.retry_when_connected = false;
         self.state = RelaunchState::Ended(how.clone());
         format!("\r\n[robotou: {how}]\r\n")
     }
@@ -78,11 +82,13 @@ impl Relaunch {
         let lost = signal.is_some() || code == 255;
         if self.once && lost {
             let how = t!("the connection was lost, and this shell cannot come back");
+            self.retry_when_connected = false;
             self.state = RelaunchState::Ended(how.clone());
             return format!("\r\n[robotou: {how}]\r\n");
         }
         if !lost {
             self.ended_by_itself = true;
+            self.retry_when_connected = false;
             let how = if code == 0 {
                 t!("the session ended")
             } else {
@@ -91,6 +97,7 @@ impl Relaunch {
             self.state = RelaunchState::Ended(how.clone());
             return format!("\r\n[robotou: {how}]\r\n");
         }
+        self.retry_when_connected = true;
         if now.duration_since(self.started) >= STABLE {
             self.failures = 0;
         }
@@ -123,13 +130,24 @@ impl Relaunch {
         self.state = RelaunchState::Running;
         self.started = now;
         self.launches += 1;
+        self.retry_when_connected = false;
     }
 
     /// The command could not be started at `now`: wait longer and try again.
     pub fn launch_failed(&mut self, now: Instant) {
+        self.retry_when_connected = true;
         self.failures += 1;
         if self.give_up().is_none() {
             self.state = RelaunchState::Waiting(now + self.delay());
+        }
+    }
+
+    /// A connection is ready: a terminal waiting for only that tries on the next tick, including
+    /// one that had given up. A session that ended or was taken stays ended.
+    pub fn connection_ready(&mut self, now: Instant) {
+        if self.retry_when_connected && !self.once {
+            self.failures = 0;
+            self.state = RelaunchState::Waiting(now);
         }
     }
 
@@ -232,6 +250,29 @@ mod tests {
             s.launch_failed(now);
         }
         assert!(matches!(s.state, RelaunchState::Ended(_)));
+    }
+
+    #[test]
+    fn a_ready_connection_revives_only_a_terminal_that_gave_up_on_it() {
+        let mut now = Instant::now();
+        let mut lost = Relaunch::new("robotou:host", &[], Duration::from_secs(1));
+        for _ in 0..=robotou_core::RECONNECT_TRIES {
+            lost.launch_failed(now);
+            now += Duration::from_secs(60);
+        }
+        assert!(matches!(lost.state, RelaunchState::Ended(_)));
+        lost.connection_ready(now);
+        assert!(lost.due(now));
+
+        let mut ended = Relaunch::new("robotou:host", &[], Duration::from_secs(1));
+        ended.ended(0, None, now);
+        ended.connection_ready(now);
+        assert!(matches!(ended.state, RelaunchState::Ended(_)));
+
+        let mut taken = Relaunch::new("robotou:host", &[], Duration::from_secs(1));
+        taken.taken();
+        taken.connection_ready(now);
+        assert!(matches!(taken.state, RelaunchState::Ended(_)));
     }
 
     #[test]

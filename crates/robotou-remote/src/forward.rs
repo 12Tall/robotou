@@ -150,6 +150,14 @@ impl Forward {
         &self.state
     }
 
+    /// The shared server connection came back. The listener already uses it for every new local
+    /// connection; only the obsolete diagnostic needs clearing.
+    pub fn connection_ready(&mut self) {
+        if let Some(tunnel) = &self.tunnel {
+            tunnel.clear_error();
+        }
+    }
+
     /// Stops the forward.
     pub fn stop(&mut self) {
         if let Some(tunnel) = self.tunnel.take() {
@@ -213,6 +221,10 @@ impl Tunnel {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    fn clear_error(&self) {
+        *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// Stops listening (connections already carried finish by themselves).

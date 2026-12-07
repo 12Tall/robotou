@@ -24,7 +24,14 @@ fn server() -> (tempfile::TempDir, HostLink) {
     });
     started.recv_timeout(Duration::from_secs(10)).unwrap();
     let link = HostLink::new(move || Client::connect(&place).map(Link::client));
+    link.client().unwrap();
     (run, link)
+}
+
+#[test]
+fn the_server_helper_returns_a_ready_link() {
+    let (_run, link) = server();
+    link.try_client().unwrap();
 }
 
 /// The root as SFTP names it (`/C:/…` on Windows).

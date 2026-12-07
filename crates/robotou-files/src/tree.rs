@@ -316,6 +316,21 @@ impl Tree {
         }
     }
 
+    /// The backend's connection came back: read the known folders and start its ended watch now,
+    /// instead of waiting through the watch backoff.
+    pub fn connection_ready(&mut self) {
+        if !self.watching.on {
+            return;
+        }
+        self.refresh();
+        self.watching.error = None;
+        self.watching.retry_at = None;
+        if self.watching.starting.is_none() {
+            self.watching.watch = None;
+            self.start_watch();
+        }
+    }
+
     /// Whether changes are being followed: asked for, and the watch runs.
     pub fn is_watching(&self) -> bool {
         self.watching.watch.is_some()

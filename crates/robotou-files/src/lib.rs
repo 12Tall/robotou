@@ -1134,6 +1134,7 @@ impl Pane for FilesPane {
     fn run_command(&mut self, id: &str, args: &[String], ctx: &mut Ctx) -> bool {
         match id {
             "files.refresh" => self.refresh(),
+            "files.connection_ready" => self.tree.connection_ready(),
             "files.upload" => self.upload(args, ctx),
             "files.download" => self.download(args, ctx),
             "files.upload_prompt" => self.upload_prompt(ctx),

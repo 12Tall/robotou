@@ -101,6 +101,8 @@ pub struct TerminalPane {
     /// A left button press started `selection` and has not been released yet.
     selecting: bool,
     clipboard: Clipboard,
+    /// A dialer private to this pane, instead of the process-wide host dialer.
+    host_dialer: Option<session::HostDialer>,
     /// A remote workspace is open: new sessions are terminals on its host, which the app opens
     /// (`remote.terminal_new`), and no local shell starts by itself.
     remote: bool,
@@ -133,6 +135,7 @@ impl TerminalPane {
             selection: None,
             selecting: false,
             clipboard: Clipboard::new(),
+            host_dialer: None,
             remote: false,
             want_remote: None,
             asked_remote: false,
@@ -150,6 +153,12 @@ impl TerminalPane {
         pane.started = true;
         pane.clipboard = Clipboard::internal_only();
         pane
+    }
+
+    /// Uses `dialer` for this pane's host sessions instead of the process-wide one.
+    #[doc(hidden)]
+    pub fn set_host_dialer(&mut self, dialer: session::HostDialer) {
+        self.host_dialer = Some(dialer);
     }
 
     /// Rebuilds the sessions from a saved state. Shells start lazily, on the first render, in
@@ -347,7 +356,15 @@ impl TerminalPane {
         let mut session = if self.detached {
             TermSession::detached(name, &self.root, self.size)
         } else {
-            TermSession::spawn_argv(name, &self.root, self.size, program, args).map_err(|err| {
+            TermSession::spawn_argv_with_host(
+                name,
+                &self.root,
+                self.size,
+                program,
+                args,
+                self.host_dialer.as_ref(),
+            )
+            .map_err(|err| {
                 t!(
                     "cannot start {program}: {err}",
                     program,
@@ -395,6 +412,7 @@ impl TerminalPane {
     fn relaunch_due(&mut self, now: Instant) -> bool {
         let mut changed = false;
         let (root, size) = (self.root.clone(), self.size);
+        let host_dialer = self.host_dialer.clone();
         for session in &mut self.sessions {
             let Some(mut r) = session.relaunch.take() else {
                 continue;
@@ -412,7 +430,14 @@ impl TerminalPane {
                 }
             }
             if r.due(now) {
-                match TermSession::spawn_argv(&session.name, &root, size, &r.program, &r.args) {
+                match TermSession::spawn_argv_with_host(
+                    &session.name,
+                    &root,
+                    size,
+                    &r.program,
+                    &r.args,
+                    host_dialer.as_ref(),
+                ) {
                     Ok(mut fresh) => {
                         r.relaunched(now);
                         fresh.unread = session.unread;
@@ -429,6 +454,24 @@ impl TerminalPane {
                 changed = true;
             }
             session.relaunch = Some(r);
+        }
+        changed
+    }
+
+    /// Makes host terminals waiting for the connection retry on the next tick.
+    fn connection_ready(&mut self) -> bool {
+        let now = Instant::now();
+        let mut changed = false;
+        for session in &mut self.sessions {
+            let Some(relaunch) = session.relaunch.as_mut() else {
+                continue;
+            };
+            if relaunch.program != session::HOST_PROGRAM {
+                continue;
+            }
+            let before = relaunch.state.clone();
+            relaunch.connection_ready(now);
+            changed |= relaunch.state != before;
         }
         changed
     }
@@ -1241,6 +1284,11 @@ impl Pane for TerminalPane {
             // The app opened or closed a remote workspace.
             "term.remote_mode" => {
                 self.set_remote(args.first().is_some_and(|a| a == "on"));
+                Ok(())
+            }
+            // The host's shared server connection came back.
+            "term.connection_ready" => {
+                self.connection_ready();
                 Ok(())
             }
             "term.scroll_bottom" => {

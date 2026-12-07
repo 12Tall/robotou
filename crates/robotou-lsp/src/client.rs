@@ -203,6 +203,13 @@ impl Client {
         self.pending.len()
     }
 
+    /// Whether the process stream has ended, before its reader's notice is handled.
+    pub(crate) fn ended(&mut self) -> bool {
+        self.child
+            .as_mut()
+            .is_some_and(|child| child.ended().unwrap_or(true))
+    }
+
     /// Shuts the server down: `shutdown` and `exit`, then waits up to `grace` for the process to
     /// end, and kills it if it does not.
     pub fn stop(mut self, grace: Duration) {

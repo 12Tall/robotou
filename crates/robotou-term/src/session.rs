@@ -132,8 +132,19 @@ impl TermSession {
         program: &str,
         args: &[String],
     ) -> Result<TermSession> {
+        TermSession::spawn_argv_with_host(name, cwd, size, program, args, None)
+    }
+
+    pub(crate) fn spawn_argv_with_host(
+        name: &str,
+        cwd: &Path,
+        size: Size,
+        program: &str,
+        args: &[String],
+        host: Option<&HostDialer>,
+    ) -> Result<TermSession> {
         if program == HOST_PROGRAM {
-            return TermSession::on_host(name, cwd, size, args);
+            return TermSession::on_host(name, cwd, size, args, host.cloned());
         }
         let size = clamp_size(size);
         let pair = native_pty_system()
@@ -196,15 +207,24 @@ impl TermSession {
 
     /// The session `args[0]` on the host, made in `args[1]` when it is not there, shown through
     /// the host's server (see [`use_host`]).
-    fn on_host(name: &str, cwd: &Path, size: Size, args: &[String]) -> Result<TermSession> {
+    fn on_host(
+        name: &str,
+        cwd: &Path,
+        size: Size,
+        args: &[String],
+        host: Option<HostDialer>,
+    ) -> Result<TermSession> {
         let [session, dir, ..] = args else {
             anyhow::bail!("{HOST_PROGRAM} needs a session name and a folder");
         };
-        let dialer = HOST
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!(t!("no connection to the host's robotou server")))?;
+        let dialer = match host {
+            Some(dialer) => dialer,
+            None => HOST
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!(t!("no connection to the host's robotou server")))?,
+        };
         let size = clamp_size(size);
         let attached = dialer()
             .and_then(|client| client.attach(session, dir, "", size.0, size.1))
