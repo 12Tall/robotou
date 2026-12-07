@@ -65,11 +65,10 @@ impl App {
                 .to_string_lossy()
                 .replace('\\', "/")
         };
-        let mut text = String::new();
-        for (path, buffer) in &unsaved {
-            let saved = std::fs::read_to_string(path).unwrap_or_default();
-            text.push_str(&unsaved_diff(&name(path), &saved, buffer));
-        }
+        let unsaved: Vec<(String, PathBuf, String)> = unsaved
+            .into_iter()
+            .map(|(path, buffer)| (name(&path), path, buffer))
+            .collect();
         let title = match &file {
             Some(path) => format!("changes: {}", name(path)),
             None => "changes".to_string(),
@@ -80,6 +79,22 @@ impl App {
         };
         let (tx, rx) = channel();
         std::thread::spawn(move || {
+            let mut text = String::new();
+            for (name, path, buffer) in &unsaved {
+                use robotou_editor::buffer::{read_text, OpenError, MAX_FILE_BYTES};
+                let saved = match read_text(path, MAX_FILE_BYTES) {
+                    Ok(saved) => saved,
+                    Err(OpenError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                        String::new()
+                    }
+                    Err(err) => {
+                        let why = t!("cannot open {name}: {err}", name, err);
+                        let _ = tx.send((title, Err(why)));
+                        return;
+                    }
+                };
+                text.push_str(&unsaved_diff(name, &saved, buffer));
+            }
             let committed = match repo.open() {
                 Some(git) => git
                     .diff_since_head(file.as_deref())

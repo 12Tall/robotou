@@ -162,11 +162,11 @@ fn lines_label(n: usize) -> String {
 
 /// Reads a file of the project for `@file`: refused when it is larger than [`MAX_FILE_BYTES`].
 pub fn read_limited(path: &std::path::Path, label: &str) -> Result<String, String> {
-    let meta = std::fs::metadata(path).map_err(|e| t!("cannot read {label}: {e}", label, e))?;
-    if meta.len() > MAX_FILE_BYTES {
-        return Err(t!("{label} is larger than 200 KB", label));
-    }
-    std::fs::read_to_string(path).map_err(|e| t!("cannot read {label}: {e}", label, e))
+    use robotou_editor::buffer::{read_text, OpenError};
+    read_text(path, MAX_FILE_BYTES).map_err(|e| match e {
+        OpenError::TooLarge => t!("{label} is larger than 200 KB", label),
+        e => t!("cannot read {label}: {e}", label, e),
+    })
 }
 
 #[cfg(test)]

@@ -354,6 +354,17 @@ impl App {
     /// Shows a list of locations in the Usages pane, replacing what it held.
     fn show_locations(&mut self, title: &str, items: Vec<Location>) {
         let mut disk: HashMap<PathBuf, Option<String>> = HashMap::new();
+        // Without an answer from the server the other files are not asked for, each with a wait.
+        let mut no_server = false;
+        let mut read = |path: &Path| {
+            if no_server {
+                return None;
+            }
+            let text =
+                robotou_editor::buffer::read_text(path, robotou_editor::buffer::MAX_FILE_BYTES);
+            no_server = text.as_ref().is_err_and(|e| e.no_server());
+            text.ok()
+        };
         let with_text: Vec<(Location, String)> = items
             .into_iter()
             .map(|loc| {
@@ -362,7 +373,7 @@ impl App {
                     .open_line_text(&loc.path, line)
                     .or_else(|| {
                         disk.entry(loc.path.clone())
-                            .or_insert_with(|| std::fs::read_to_string(&loc.path).ok())
+                            .or_insert_with(|| read(&loc.path))
                             .as_deref()
                             .and_then(|text| text.lines().nth(line as usize))
                             .map(str::to_string)
