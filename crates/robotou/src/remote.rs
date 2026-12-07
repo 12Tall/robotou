@@ -565,10 +565,16 @@ impl App {
         self.remote.pending_open = None;
         self.remote.deploy.open_after = None;
         self.stop_forwards();
-        let mut conn = Connection::new(destination, Arc::clone(&self.remote.transport))
-            .with_linker(self.remote.linker.clone().unwrap_or_else(|| {
-                robotou_remote::connection::ssh_linker(self.remote.ssh.clone())
-            }));
+        let conn = Connection::new(destination, Arc::clone(&self.remote.transport));
+        // The real `ssh` probes and links in one login; a fake transport, or a test's own linker,
+        // keeps the two steps.
+        let mut conn = match (self.remote.linker.clone(), self.remote.transport.open_ssh()) {
+            (Some(linker), _) => conn.with_linker(linker),
+            (None, Some(ssh)) => conn.with_ssh(ssh.clone()),
+            (None, None) => conn.with_linker(robotou_remote::connection::ssh_linker(
+                self.remote.ssh.clone(),
+            )),
+        };
         conn.connect();
         // The status line shows the connection from now on, so no separate message.
         self.remote.connection = Some(conn);

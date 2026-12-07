@@ -28,6 +28,15 @@ pub struct Link {
 }
 
 impl Link {
+    /// A connection to the server at the other end of `child`'s pipes, which the link now owns
+    /// and ends with.
+    pub fn over_child(client: Client, child: Child) -> Link {
+        Link {
+            client,
+            child: Some(child),
+        }
+    }
+
     /// A connection that is only the client (tests, or a server on this machine).
     pub fn client(client: Client) -> Link {
         Link {
@@ -56,6 +65,52 @@ fn exit_code(child: &mut Child) -> Option<i32> {
         std::thread::sleep(Duration::from_millis(10));
     }
     None
+}
+
+/// Makes connections to the server `server` on `destination`: one `ssh … server stdio` each.
+fn ssh_opener(
+    ssh: OpenSsh,
+    destination: &str,
+    server: &str,
+    windows: bool,
+) -> impl Fn() -> io::Result<Link> + Send + Sync + 'static {
+    let destination = destination.to_string();
+    let line = if windows {
+        crate::windows::cmd_call(server, &["server", "stdio"])
+    } else {
+        crate::quote::sh_command(&[server, "server", "stdio"])
+    };
+    move || {
+        crate::ssh::check_destination(&destination).map_err(|e| io::Error::other(e.to_string()))?;
+        let (mut command, ticket) = ssh.command(&destination, ssh.args(&destination, &line));
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = command.spawn()?;
+        let stdin = child.stdin.take().expect("piped stdin");
+        let stdout = child.stdout.take().expect("piped stdout");
+        match Client::over(stdout, stdin) {
+            Ok(client) => {
+                ssh.done(ticket, false);
+                Ok(Link::over_child(client, child))
+            }
+            Err(e) => {
+                // A password the host no longer takes must not be sent with every request
+                // that tries to connect again. 255 is ssh's own failure.
+                ssh.done(ticket, exit_code(&mut child) == Some(255));
+                let _ = child.kill();
+                let _ = child.wait();
+                Err(e)
+            }
+        }
+    }
 }
 
 type Opener = Box<dyn Fn() -> io::Result<Link> + Send + Sync>;
@@ -88,47 +143,22 @@ impl HostLink {
 
     /// A link to the server `server` (its path on the host) on `destination`, through `ssh`.
     pub fn over_ssh(ssh: OpenSsh, destination: &str, server: &str, windows: bool) -> HostLink {
-        let destination = destination.to_string();
-        let line = if windows {
-            crate::windows::cmd_call(server, &["server", "stdio"])
-        } else {
-            crate::quote::sh_command(&[server, "server", "stdio"])
-        };
-        HostLink::new(move || {
-            crate::ssh::check_destination(&destination)
-                .map_err(|e| io::Error::other(e.to_string()))?;
-            let (mut command, ticket) = ssh.command(&destination, ssh.args(&destination, &line));
-            command
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null());
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt as _;
-                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                command.creation_flags(CREATE_NO_WINDOW);
-            }
-            let mut child = command.spawn()?;
-            let stdin = child.stdin.take().expect("piped stdin");
-            let stdout = child.stdout.take().expect("piped stdout");
-            match Client::over(stdout, stdin) {
-                Ok(client) => {
-                    ssh.done(ticket, false);
-                    Ok(Link {
-                        client,
-                        child: Some(child),
-                    })
-                }
-                Err(e) => {
-                    // A password the host no longer takes must not be sent with every request
-                    // that tries to connect again. 255 is ssh's own failure.
-                    ssh.done(ticket, exit_code(&mut child) == Some(255));
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    Err(e)
-                }
-            }
-        })
+        HostLink::new(ssh_opener(ssh, destination, server, windows))
+    }
+
+    /// As [`HostLink::over_ssh`], with `first` as the connection already made (by the login
+    /// that also probed the host); a later connection is made by `ssh` as usual.
+    pub fn over_ssh_from(
+        first: Link,
+        ssh: OpenSsh,
+        destination: &str,
+        server: &str,
+        windows: bool,
+    ) -> HostLink {
+        HostLink {
+            open: Box::new(ssh_opener(ssh, destination, server, windows)),
+            link: Mutex::new(Some(first)),
+        }
     }
 
     fn link(&self) -> MutexGuard<'_, Option<Link>> {

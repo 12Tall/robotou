@@ -9,6 +9,7 @@ pub mod deploy;
 pub mod forward;
 pub mod git;
 pub mod hosts;
+pub mod login;
 pub mod probe;
 pub mod quote;
 pub mod server_files;

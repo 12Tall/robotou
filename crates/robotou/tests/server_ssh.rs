@@ -259,24 +259,17 @@ fn a_host_that_wants_a_code_is_answered_while_it_waits() {
     ssh_login::takes_a_code(&config(), "alpha-code");
 }
 
+#[test]
+#[ignore = "needs ci/sshd/start.sh"]
+fn a_host_that_wants_a_code_is_connected_to_its_server_with_one() {
+    ssh_login::takes_one_code_for_the_server(&config(), "alpha-code");
+}
+
 /// A connection to the host that links to its server over `ssh … server stdio`, as the app's,
 /// once it has settled.
 fn connect(transport: &OpenSsh) -> robotou_remote::Connection {
-    let ssh = transport.clone();
-    let linker: robotou_remote::connection::Linker =
-        std::sync::Arc::new(move |destination, caps| {
-            let server = caps.server.as_deref().unwrap();
-            let link = std::sync::Arc::new(robotou_remote::HostLink::over_ssh(
-                ssh.clone(),
-                destination,
-                server,
-                caps.is_windows(),
-            ));
-            link.client()?;
-            Ok(Some(link))
-        });
     let mut conn = robotou_remote::Connection::new(HOST, std::sync::Arc::new(transport.clone()))
-        .with_linker(linker);
+        .with_ssh(transport.clone());
     conn.connect();
     wait_until("the connection settles", || {
         conn.poll();
