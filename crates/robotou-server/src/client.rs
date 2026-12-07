@@ -1,5 +1,5 @@
-//! Talking to a server: the handshake, requests, and channels, all on one connection. A thread
-//! reads the connection and hands each reply to the request that waits for it and each channel's
+//! Talking to a server: the handshake, requests, and channels, all on one connection. One thread
+//! reads frames and another hands each reply to the request that waits for it and each channel's
 //! data to the channel, which hands the bytes back as credit once it has given them out.
 
 use std::collections::HashMap;
@@ -7,7 +7,7 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -27,6 +27,8 @@ use robotou_core::workspace_fs::RelPath;
 pub(crate) const START_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a server started has to take its place before another is started.
 const START_AGAIN: Duration = Duration::from_secs(1);
+/// How long complete frames may drain after a write fails.
+const FAILED_WRITE_DRAIN: Duration = Duration::from_millis(500);
 
 fn other(message: impl Into<String>) -> io::Error {
     io::Error::other(message.into())
@@ -105,9 +107,16 @@ struct ChannelEnd {
     window: Arc<Window>,
 }
 
+enum ReadEvent {
+    Frame(Frame),
+    ReaderEnded,
+    WriteFailed(Instant),
+}
+
 /// The connection, shared by the client's handles and its reading thread.
 struct Shared {
     writer: Mutex<Box<dyn Write + Send>>,
+    reads: SyncSender<ReadEvent>,
     next_id: AtomicU64,
     replies: Mutex<HashMap<u64, Sender<Reply>>>,
     channels: Mutex<HashMap<u32, ChannelEnd>>,
@@ -120,10 +129,20 @@ struct Shared {
 
 impl Shared {
     fn send(&self, frame: &Frame) -> io::Result<()> {
-        let sent = write_frame(&mut *lock(&self.writer), frame);
-        // Mark a failed write now, so it is not reused before the reader notices.
-        if sent.is_err() && frame.body.len() <= MAX_BODY {
-            self.end();
+        let mut writer = lock(&self.writer);
+        if self.ended.load(Ordering::Relaxed) {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "the connection ended",
+            ));
+        }
+        let sent = write_frame(&mut *writer, frame);
+        // Leave replies and channels for the reader to finish handing on.
+        if sent.is_err()
+            && frame.body.len() <= MAX_BODY
+            && !self.ended.swap(true, Ordering::Release)
+        {
+            let _ = self.reads.try_send(ReadEvent::WriteFailed(Instant::now()));
         }
         sent
     }
@@ -146,7 +165,7 @@ impl Shared {
         sent
     }
 
-    /// The connection ended: every waiter hears it.
+    /// The reader reached the connection's end: every waiter hears it.
     fn end(&self) {
         self.ended.store(true, Ordering::Relaxed);
         lock(&self.replies).clear();
@@ -257,8 +276,10 @@ impl Client {
         writer: Box<dyn Write + Send>,
         welcome: Welcome,
     ) -> Client {
+        let (read_tx, read_rx) = sync_channel(1);
         let shared = Arc::new(Shared {
             writer: Mutex::new(writer),
+            reads: read_tx.clone(),
             next_id: AtomicU64::new(1),
             replies: Mutex::new(HashMap::new()),
             channels: Mutex::new(HashMap::new()),
@@ -268,8 +289,9 @@ impl Client {
         });
         {
             let shared = Arc::clone(&shared);
-            std::thread::spawn(move || read_all(&shared, reader));
+            std::thread::spawn(move || read_all(&shared, read_rx));
         }
+        std::thread::spawn(move || read_frames(read_tx, reader));
         Client {
             _goodbye: Arc::new(Goodbye(Arc::clone(&shared))),
             environment: None,
@@ -818,11 +840,45 @@ fn hand_on(shared: &Shared, reply: Reply) {
     }
 }
 
-/// Reads the connection until it ends, handing out what comes.
-fn read_all(shared: &Shared, mut reader: Box<dyn Read + Send>) {
+/// Reads complete frames without owning the waiters they will answer.
+fn read_frames(reads: SyncSender<ReadEvent>, mut reader: Box<dyn Read + Send>) {
+    while let Ok(Some(frame)) = read_frame(&mut reader) {
+        if reads.send(ReadEvent::Frame(frame)).is_err() {
+            return;
+        }
+    }
+    let _ = reads.send(ReadEvent::ReaderEnded);
+}
+
+/// Hands frames on until the connection or its write-failure drain ends.
+fn read_all(shared: &Shared, reads: Receiver<ReadEvent>) {
     // Long answers on their way, by request.
     let mut parts: HashMap<u64, Vec<u8>> = HashMap::new();
-    while let Ok(Some(frame)) = read_frame(&mut reader) {
+    let mut write_failed: Option<Instant> = None;
+    loop {
+        let event = if let Some(at) = write_failed {
+            let left = FAILED_WRITE_DRAIN.saturating_sub(at.elapsed());
+            if left.is_zero() {
+                break;
+            }
+            match reads.recv_timeout(left) {
+                Ok(event) => event,
+                Err(_) => break,
+            }
+        } else {
+            match reads.recv() {
+                Ok(event) => event,
+                Err(_) => break,
+            }
+        };
+        let frame = match event {
+            ReadEvent::Frame(frame) => frame,
+            ReadEvent::ReaderEnded => break,
+            ReadEvent::WriteFailed(at) => {
+                write_failed = Some(at);
+                continue;
+            }
+        };
         match frame.kind {
             Kind::Reply => {
                 let Ok(reply) = frame.parse::<Reply>() else {
@@ -873,6 +929,10 @@ fn read_all(shared: &Shared, mut reader: Box<dyn Read + Send>) {
                 }
             }
             _ => break,
+        }
+        if write_failed.is_none() && shared.ended.load(Ordering::Acquire) {
+            // The failure notice can lose a race with the one queued frame.
+            write_failed = Some(Instant::now());
         }
     }
     shared.end();
@@ -1185,10 +1245,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_failed_write_ends_the_client_before_its_reader_notices() {
-        let (reader, keep_open) = std::io::pipe().unwrap();
-        let client = Client::start(
+    fn client_with_gone_writer(reader: impl Read + Send + 'static) -> Client {
+        Client::start(
             Box::new(reader),
             Box::new(Gone),
             Welcome {
@@ -1198,10 +1256,102 @@ mod tests {
                 error: None,
                 info: None,
             },
-        );
+        )
+    }
+
+    #[test]
+    fn a_failed_write_ends_the_client_before_its_reader_notices() {
+        let (reader, keep_open) = std::io::pipe().unwrap();
+        let client = client_with_gone_writer(reader);
 
         assert!(client.request(Op::Info).is_err());
         assert!(client.is_closed());
+        assert_eq!(
+            client.notify(Op::Info).unwrap_err().kind(),
+            io::ErrorKind::ConnectionAborted
+        );
         drop(keep_open);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pending_request_is_released_after_the_write_half_fails() {
+        use std::net::Shutdown;
+        use std::os::unix::net::UnixStream;
+
+        let (socket, mut server) = UnixStream::pair().unwrap();
+        write_frame(
+            &mut server,
+            &Frame::json(
+                Kind::Welcome,
+                &Welcome {
+                    can: Vec::new(),
+                    version: VERSION,
+                    server: String::new(),
+                    error: None,
+                    info: None,
+                },
+            ),
+        )
+        .unwrap();
+        let client = Client::over(socket.try_clone().unwrap(), socket).unwrap();
+        assert_eq!(read_frame(&mut server).unwrap().unwrap().kind, Kind::Hello);
+
+        let (tx, rx) = channel();
+        let requester = client.clone();
+        let worker = std::thread::spawn(move || tx.send(requester.request(Op::Info)).unwrap());
+        assert_eq!(
+            read_frame(&mut server).unwrap().unwrap().kind,
+            Kind::Request
+        );
+        server.shutdown(Shutdown::Read).unwrap();
+        assert_eq!(
+            client.notify(Op::Info).unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+
+        let before_eof = rx.recv_timeout(Duration::from_secs(1));
+        drop(server);
+        if before_eof.is_err() {
+            assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok());
+        }
+        worker.join().unwrap();
+        let reply = before_eof.expect("the pending request waited for read EOF");
+        assert_eq!(reply.unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
+    }
+
+    #[test]
+    fn a_close_on_its_way_is_handed_on_after_a_credit_write_fails() {
+        let (reader, mut server) = std::io::pipe().unwrap();
+        let client = client_with_gone_writer(reader);
+        let (tx, rx) = channel();
+        let window = Arc::new(Window::default());
+        lock(&client.shared.channels).insert(
+            7,
+            ChannelEnd {
+                tx,
+                window: Arc::clone(&window),
+            },
+        );
+        let channel = Channel {
+            client: client.clone(),
+            id: 7,
+            rx: Arc::new(Mutex::new(rx)),
+            window,
+        };
+
+        write_frame(&mut server, &Frame::data(7, b"before")).unwrap();
+        assert_eq!(
+            channel.recv().unwrap(),
+            Some(ChannelEvent::Data(b"before".to_vec()))
+        );
+        assert!(client.is_closed());
+        let closed = Closed {
+            code: Some(0),
+            ..Closed::default()
+        };
+        write_frame(&mut server, &Frame::close(7, &closed)).unwrap();
+        drop(server);
+        assert_eq!(channel.recv().unwrap(), Some(ChannelEvent::Closed(closed)));
     }
 }

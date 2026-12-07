@@ -89,7 +89,7 @@ fn spawn(
     cwd: &str,
     windows: bool,
 ) -> io::Result<robotou_server::Process> {
-    let start = |argv: &[String]| link.with(|c| c.spawn(argv, cwd, &Default::default()));
+    let start = |argv: &[String]| link.with_once(|c| c.spawn(argv, cwd, &Default::default()));
     match start(argv) {
         Err(e) if windows && e.kind() == io::ErrorKind::NotFound && !argv.is_empty() => {
             let mut again = argv.to_vec();

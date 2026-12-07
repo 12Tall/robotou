@@ -231,6 +231,7 @@ fn carry(
     port: u16,
 ) -> std::io::Result<()> {
     use std::io::Write as _;
+    // Opened twice does no harm: nothing has been sent over it yet.
     let channel = match link.with(|c| c.tcp(host, port)) {
         Ok(channel) => channel,
         Err(e) => {

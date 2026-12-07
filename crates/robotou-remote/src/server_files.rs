@@ -181,8 +181,8 @@ impl HostLink {
         Ok((client, true))
     }
 
-    /// Runs `op` on the connection. When an older connection turns out to have ended, `op` is
-    /// tried once more on a new one; a new connection that fails is not tried again. The
+    /// Runs repeatable `op` on the connection. When an older connection turns out to have ended,
+    /// `op` is tried once more on a new one; a new connection that fails is not tried again. The
     /// connection is not held while `op` runs, so requests of several threads share it.
     pub fn with<T>(&self, op: impl Fn(&Client) -> io::Result<T>) -> io::Result<T> {
         let (client, fresh) = self.client()?;
@@ -193,6 +193,13 @@ impl HostLink {
             }
             other => other,
         }
+    }
+
+    /// Runs `op` once. A connection already known to have ended is replaced before it runs; an
+    /// end reported by `op` is not retried because the request may have reached the server.
+    pub fn with_once<T>(&self, op: impl Fn(&Client) -> io::Result<T>) -> io::Result<T> {
+        let (client, _) = self.client()?;
+        op(&client)
     }
 }
 
@@ -418,12 +425,12 @@ impl FileSystemBackend for ServerFiles {
 
     fn create_dir(&self, path: &RelPath) -> io::Result<()> {
         let target = self.path(path);
-        self.link.with(|c| c.fs_mkdir(&target))
+        self.link.with_once(|c| c.fs_mkdir(&target))
     }
 
     fn rename(&self, from: &RelPath, to: &RelPath) -> io::Result<()> {
         let (source, target) = (self.path(from), self.path(to));
-        self.link.with(|c| c.fs_rename(&source, &target))
+        self.link.with_once(|c| c.fs_rename(&source, &target))
     }
 
     fn remove(&self, path: &RelPath) -> io::Result<()> {
@@ -527,6 +534,53 @@ impl RemoteFiles for ServerFiles {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct OneWrite(bool);
+
+    impl std::io::Write for OneWrite {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if std::mem::replace(&mut self.0, true) {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "gone"))
+            } else {
+                Ok(bytes.len())
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn an_operation_run_once_is_not_repeated_after_a_connection_breaks() {
+        let (reader, mut server) = std::io::pipe().unwrap();
+        let welcome = robotou_server::proto::Welcome {
+            version: robotou_server::proto::VERSION,
+            server: String::new(),
+            error: None,
+            info: None,
+            can: Vec::new(),
+        };
+        robotou_server::proto::write_frame(
+            &mut server,
+            &robotou_server::proto::Frame::json(robotou_server::proto::Kind::Welcome, &welcome),
+        )
+        .unwrap();
+        let client = Client::over(reader, OneWrite(false)).unwrap();
+        let opened = client.clone();
+        let link = HostLink::new(move || Ok(Link::client(opened.clone())));
+        link.client().unwrap();
+        let calls = std::cell::Cell::new(0);
+
+        let result = link.with_once(|client| {
+            calls.set(calls.get() + 1);
+            client.info().map(drop)
+        });
+
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
+        assert_eq!(calls.get(), 1);
+        drop(server);
+    }
 
     #[test]
     fn a_file_is_not_waited_for_without_end() {

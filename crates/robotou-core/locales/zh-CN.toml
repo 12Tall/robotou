@@ -1792,6 +1792,7 @@
 "cannot interrupt {name}: {e}" = "无法中断 {name}：{e}"
 "cannot rename job {job}: {e}" = "无法重命名作业 {job}：{e}"
 "cannot start {name} again: {e}" = "无法再次运行 {name}：{e}"
+"the connection ended; it is not known whether {name} started again: {e}" = "连接已中断；无法确定 {name} 是否已再次运行：{e}"
 "no other terminal showed {name}" = "没有其他终端在显示 {name}"
 "started {name} again as job {id}" = "已再次运行 {name}，作业 {id}"
 "{name}: other terminals detached ({n})" = "{name}：已断开其他终端（{n} 个）"
