@@ -250,8 +250,11 @@ unsaved changes, or changes that have not reached the host. Open files of a dele
 whose robotou server is older needs `remote server install` first.
 
 A file open in the editor follows when it (or its folder) is moved or renamed, so a save goes to
-the new place. In a remote workspace open files are local copies, which do not follow: the status
-bar says to close and reopen them.
+the new place. This works in a remote workspace too, also with unsaved text and changes that have not
+reached the host; while a file there is being fetched or saved, the move is refused: try again in a
+moment. A database opened in the SQL tab does not follow: connect to its new path. When robotou still
+has unsent text of an earlier file with the new name, it keeps it as `<name>.robotou-kept`, on this
+computer.
 Resting the pointer on an entry shows its path from the top and its git state.
 
 ### Git panel

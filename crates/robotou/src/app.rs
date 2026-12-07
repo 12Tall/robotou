@@ -1611,6 +1611,7 @@ impl App {
             }
             "cmdline.prefill" => self.prefill_cmdline(&args),
             "files.delete_now" => self.delete_entry(&args),
+            "files.rename" | "files.move" => self.relocate_entry(id, &args),
             id if id.starts_with("term.") => self.run_terminal_command(id, args)?,
             id if id.starts_with("git.") => self.run_git_command(id, args)?,
             id if id.starts_with("agent.") => self.run_agent_command(id, args)?,

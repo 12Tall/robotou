@@ -550,6 +550,8 @@ struct DirFiles {
     fetches: Mutex<Vec<String>>,
     /// While set, saving fails as if the host were unreachable.
     offline: AtomicBool,
+    /// While set, a save waits before it looks at the host's file.
+    hold_saves: AtomicBool,
     /// The host's robotou server, when the test has one.
     link: Mutex<Option<Arc<robotou_remote::HostLink>>>,
 }
@@ -568,6 +570,14 @@ impl robotou_core::workspace_fs::FileSystemBackend for DirFiles {
 
     fn remove(&self, path: &robotou_core::workspace_fs::RelPath) -> std::io::Result<()> {
         robotou_core::workspace_fs::LocalBackend::new(&self.root).remove(path)
+    }
+
+    fn rename(
+        &self,
+        from: &robotou_core::workspace_fs::RelPath,
+        to: &robotou_core::workspace_fs::RelPath,
+    ) -> std::io::Result<()> {
+        robotou_core::workspace_fs::LocalBackend::new(&self.root).rename(from, to)
     }
 }
 
@@ -626,6 +636,9 @@ impl robotou_remote::RemoteFiles for DirFiles {
                 "sftp channel closed: connection lost",
             )));
         }
+        while self.hold_saves.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let file = path.to_local(&self.root);
         let current = std::fs::read(&file).ok();
         let fine = match (base, &current) {
@@ -658,6 +671,7 @@ fn new_host(name: &str) -> Arc<DirFiles> {
         root,
         fetches: Mutex::new(Vec::new()),
         offline: AtomicBool::new(false),
+        hold_saves: AtomicBool::new(false),
         link: Mutex::new(None),
     });
     HOST.with(|h| *h.borrow_mut() = Some(host.clone()));
@@ -1087,6 +1101,436 @@ fn a_failed_save_keeps_the_text_survives_closing_and_push_sends_it() {
         state_of(&app, "src/main.rs"),
         Some(crate::remote_files::CopyState::OnHost)
     );
+}
+
+/// Asks the files panel for `files.rename`/`files.move` with `args` and waits for its answer.
+fn move_on_host(app: &mut App, command: &str, args: &[&str]) -> String {
+    app.status = None;
+    app.execute(command, args.iter().map(|a| a.to_string()).collect())
+        .unwrap();
+    let start = Instant::now();
+    loop {
+        app.tick();
+        let said = message(app);
+        if said.contains("moved") || said.contains("kept as") {
+            return said;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "{said}");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn is_open(app: &App, path: &std::path::Path) -> bool {
+    app.panes.values().any(|p| p.open_file_text(path).is_some())
+}
+
+#[test]
+fn an_open_file_follows_a_rename_on_the_host_and_saves_to_the_new_place() {
+    let host = new_host("rename-open");
+    let mut app = remote_workspace_app(&scratch("local-mv1"), &scratch("cache-mv1"));
+    let old = app.files_root().join("src").join("main.rs");
+    let new = app.files_root().join("src").join("app.rs");
+    app.open_file(old.clone());
+    editor_text(&mut app, &old);
+
+    let said = move_on_host(&mut app, "files.rename", &["src/main.rs", "--to", "app.rs"]);
+    assert!(said.starts_with("moved "), "{said}");
+    assert!(!old.exists() && new.is_file());
+    assert!(is_open(&app, &new) && !is_open(&app, &old));
+    assert_eq!(state_of(&app, "src/main.rs"), None);
+    assert_eq!(
+        state_of(&app, "src/app.rs"),
+        Some(crate::remote_files::CopyState::OnHost)
+    );
+
+    app.execute("editor.insert_text", vec!["// after the move\n".into()])
+        .unwrap();
+    app.execute("editor.save", Vec::new()).unwrap();
+    settle_files(&mut app);
+    assert_eq!(
+        std::fs::read_to_string(host.root.join("src/app.rs")).unwrap(),
+        "// after the move\nfn main() {}\n"
+    );
+    assert!(!host.root.join("src/main.rs").exists(), "not made again");
+    assert!(!old.exists(), "no copy at the old place");
+    assert_eq!(
+        state_of(&app, "src/app.rs"),
+        Some(crate::remote_files::CopyState::OnHost),
+        "no false conflict"
+    );
+    assert_eq!(host.fetches.lock().unwrap().len(), 1, "not fetched again");
+}
+
+#[test]
+fn a_folder_move_takes_a_file_with_unsaved_text_along_and_leaves_a_sibling_with_a_common_prefix() {
+    let host = new_host("move-folder");
+    std::fs::create_dir_all(host.root.join("src2")).unwrap();
+    std::fs::write(host.root.join("src2/other.rs"), "fn other() {}\n").unwrap();
+    std::fs::create_dir_all(host.root.join("lib")).unwrap();
+    let mut app = remote_workspace_app(&scratch("local-mv2"), &scratch("cache-mv2"));
+    let root = app.files_root();
+    let (old, sibling) = (root.join("src/main.rs"), root.join("src2/other.rs"));
+    let new = root.join("lib/src/main.rs");
+    for path in [&old, &sibling] {
+        app.open_file(path.clone());
+        editor_text(&mut app, path);
+    }
+    app.open_file(old.clone());
+    app.execute("editor.insert_text", vec!["// unsaved\n".into()])
+        .unwrap();
+
+    let said = move_on_host(&mut app, "files.move", &["src", "--into", "lib"]);
+    assert!(said.starts_with("moved "), "{said}");
+    assert!(new.is_file(), "the copy is at the new place");
+    assert!(!old.exists(), "the copy left the old place");
+    // Windows may keep the folder, empty.
+    let left = std::fs::read_dir(root.join("src")).map_or(0, |dir| dir.count());
+    assert_eq!(left, 0, "something is left in the old folder");
+    assert!(cfg!(windows) || !root.join("src").exists());
+    assert_eq!(
+        std::fs::read_to_string(&new).unwrap(),
+        "fn main() {}\n",
+        "the copy on disk is the host's file"
+    );
+    assert!(editor_text(&mut app, &new).starts_with("// unsaved\n"));
+    assert!(sibling.is_file() && is_open(&app, &sibling));
+    assert!(state_of(&app, "src2/other.rs").is_some());
+    assert!(state_of(&app, "lib/src/main.rs").is_some());
+
+    app.execute("editor.save", Vec::new()).unwrap();
+    settle_files(&mut app);
+    assert_eq!(
+        std::fs::read_to_string(host.root.join("lib/src/main.rs")).unwrap(),
+        "// unsaved\nfn main() {}\n"
+    );
+    assert!(!host.root.join("src").exists());
+}
+
+#[test]
+fn an_unsent_copy_moves_when_the_host_is_back_and_is_then_pushed_to_the_new_place() {
+    let host = new_host("move-unsent");
+    let (local, cache) = (scratch("local-mv3"), scratch("cache-mv3"));
+    let mut app = remote_workspace_app(&local, &cache);
+    let old = app.files_root().join("src").join("main.rs");
+    app.open_file(old.clone());
+    editor_text(&mut app, &old);
+    host.offline.store(true, Ordering::SeqCst);
+    app.execute("editor.insert_text", vec!["// offline\n".into()])
+        .unwrap();
+    app.execute("editor.save", Vec::new()).unwrap();
+    settle_files(&mut app);
+    assert!(matches!(
+        state_of(&app, "src/main.rs"),
+        Some(crate::remote_files::CopyState::Unsent { .. })
+    ));
+    host.offline.store(false, Ordering::SeqCst);
+
+    let said = move_on_host(&mut app, "files.rename", &["src/main.rs", "--to", "run.rs"]);
+    assert!(said.starts_with("moved "), "{said}");
+    assert_eq!(state_of(&app, "src/main.rs"), None);
+    assert!(matches!(
+        state_of(&app, "src/run.rs"),
+        Some(crate::remote_files::CopyState::Unsent { .. })
+    ));
+    let new = app.files_root().join("src").join("run.rs");
+    assert!(editor_text(&mut app, &new).starts_with("// offline\n"));
+
+    app.execute("remote.push", Vec::new()).unwrap();
+    settle_files(&mut app);
+    assert_eq!(
+        std::fs::read_to_string(host.root.join("src/run.rs")).unwrap(),
+        "// offline\nfn main() {}\n"
+    );
+    assert!(!host.root.join("src/main.rs").exists());
+    assert_eq!(
+        state_of(&app, "src/run.rs"),
+        Some(crate::remote_files::CopyState::OnHost)
+    );
+
+    // The journal of the next start names the new path only.
+    app.execute("remote.close", Vec::new()).unwrap();
+    drop(app);
+    let app = remote_workspace_app(&local, &cache);
+    assert_eq!(
+        state_of(&app, "src/run.rs"),
+        Some(crate::remote_files::CopyState::OnHost)
+    );
+    assert_eq!(state_of(&app, "src/main.rs"), None);
+}
+
+#[test]
+fn an_older_copy_at_the_new_place_is_replaced_but_one_with_unsent_changes_is_kept() {
+    let host = new_host("move-stale");
+    std::fs::write(host.root.join("a.txt"), "moved\n").unwrap();
+    std::fs::write(host.root.join("b.txt"), "moved\n").unwrap();
+    let mut app = remote_workspace_app(&scratch("local-mv4"), &scratch("cache-mv4"));
+    let root = app.files_root();
+    // Left from earlier files of these names: `old.txt` is the host's, `kept.txt` was not sent.
+    let stale = |app: &mut App, name: &str, state: crate::remote_files::CopyState| {
+        std::fs::write(root.join(name), "stale\n").unwrap();
+        let ws = app.remote.workspace.as_mut().unwrap();
+        ws.copies.entries.insert(
+            name.to_string(),
+            crate::remote_files::CopyEntry {
+                base: robotou_remote::Version::of(b"stale\n", Some(7)),
+                new_file: false,
+                state,
+            },
+        );
+    };
+    stale(&mut app, "x.txt", crate::remote_files::CopyState::OnHost);
+    stale(
+        &mut app,
+        "y.txt",
+        crate::remote_files::CopyState::Unsent {
+            why: "offline".into(),
+        },
+    );
+    for name in ["a.txt", "b.txt"] {
+        app.open_file(root.join(name));
+        editor_text(&mut app, &root.join(name));
+    }
+
+    move_on_host(&mut app, "files.rename", &["a.txt", "--to", "x.txt"]);
+    assert_eq!(
+        std::fs::read_to_string(root.join("x.txt")).unwrap(),
+        "moved\n"
+    );
+    assert!(!root.join("x.txt.robotou-kept").exists());
+
+    let said = move_on_host(&mut app, "files.rename", &["b.txt", "--to", "y.txt"]);
+    assert!(!said.starts_with("not moved"), "{said}");
+    wait_for_message(&mut app, "kept as y.txt.robotou-kept");
+    assert_eq!(
+        std::fs::read_to_string(root.join("y.txt")).unwrap(),
+        "moved\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("y.txt.robotou-kept")).unwrap(),
+        "stale\n"
+    );
+    assert!(matches!(
+        state_of(&app, "y.txt.robotou-kept"),
+        Some(crate::remote_files::CopyState::Conflict { .. })
+    ));
+    app.execute("remote.push", Vec::new()).unwrap();
+    settle_files(&mut app);
+    assert!(!host.root.join("y.txt.robotou-kept").exists(), "not sent");
+    assert_eq!(
+        state_of(&app, "y.txt"),
+        Some(crate::remote_files::CopyState::OnHost)
+    );
+}
+
+#[test]
+fn files_saved_here_only_are_kept_by_a_move_and_open_ones_follow() {
+    let host = new_host("move-untracked");
+    std::fs::write(host.root.join("a.txt"), "moved\n").unwrap();
+    let mut app = remote_workspace_app(&scratch("local-mv8"), &scratch("cache-mv8"));
+    let root = app.files_root();
+    app.open_file(root.join("a.txt"));
+    editor_text(&mut app, &root.join("a.txt"));
+    // No journal entry: the text is nowhere else.
+    std::fs::write(root.join("x.txt"), "only here\n").unwrap();
+    move_on_host(&mut app, "files.rename", &["a.txt", "--to", "x.txt"]);
+    wait_for_message(&mut app, "kept as x.txt.robotou-kept");
+    assert_eq!(
+        std::fs::read_to_string(root.join("x.txt.robotou-kept")).unwrap(),
+        "only here\n"
+    );
+
+    // An empty folder of that name, left by an earlier move, is not kept.
+    std::fs::create_dir(root.join("y.txt")).unwrap();
+    move_on_host(&mut app, "files.rename", &["x.txt", "--to", "y.txt"]);
+    assert_eq!(
+        std::fs::read_to_string(root.join("y.txt")).unwrap(),
+        "moved\n"
+    );
+    assert!(!root.join("y.txt.robotou-kept").exists());
+
+    // An open file loses its entry and its copy on disk: its buffer still follows.
+    let (old, new) = (root.join("src/main.rs"), root.join("code/main.rs"));
+    app.open_file(old.clone());
+    editor_text(&mut app, &old);
+    app.execute("editor.insert_text", vec!["// mine\n".into()])
+        .unwrap();
+    let ws = app.remote.workspace.as_mut().unwrap();
+    ws.copies.entries.remove("src/main.rs");
+    std::fs::remove_file(&old).unwrap();
+    move_on_host(&mut app, "files.rename", &["src", "--to", "code"]);
+    assert!(is_open(&app, &new) && !is_open(&app, &old));
+    assert!(editor_text(&mut app, &new).starts_with("// mine\n"));
+}
+
+#[test]
+fn a_diff_that_ends_first_does_not_hide_the_move_from_a_save() {
+    let host = new_host("move-diff");
+    let mut app = remote_workspace_app(&scratch("local-mv9"), &scratch("cache-mv9"));
+    let root = app.files_root();
+    let old = root.join("src/main.rs");
+    app.open_file(old.clone());
+    editor_text(&mut app, &old);
+    host.hold_saves.store(true, Ordering::SeqCst);
+    app.execute("editor.insert_text", vec!["// racing\n".into()])
+        .unwrap();
+    app.execute("editor.save", Vec::new()).unwrap();
+    app.execute("remote.diff", Vec::new()).unwrap();
+    std::fs::rename(host.root.join("src"), host.root.join("code")).unwrap();
+    app.moved(root.join("src"), root.join("code"));
+    wait_until(&mut app, "the diff did not end", |app| {
+        let ws = app.remote.workspace.as_ref().unwrap();
+        ws.copies.diffs.is_empty()
+    });
+    host.hold_saves.store(false, Ordering::SeqCst);
+    settle_files(&mut app);
+    assert_eq!(state_of(&app, "src/main.rs"), None);
+    assert!(matches!(
+        state_of(&app, "code/main.rs"),
+        Some(crate::remote_files::CopyState::Unsent { .. })
+    ));
+}
+
+#[test]
+fn a_move_waits_while_a_file_under_it_is_being_saved() {
+    let host = new_host("move-busy");
+    let mut app = remote_workspace_app(&scratch("local-mv5"), &scratch("cache-mv5"));
+    let old = app.files_root().join("src").join("main.rs");
+    app.open_file(old.clone());
+    editor_text(&mut app, &old);
+    host.hold_saves.store(true, Ordering::SeqCst);
+    app.execute("editor.insert_text", vec!["// slow\n".into()])
+        .unwrap();
+    app.execute("editor.save", Vec::new()).unwrap();
+
+    let said = move_on_host(&mut app, "files.rename", &["src", "--to", "code"]);
+    assert!(said.contains("being fetched or saved"), "{said}");
+    assert!(host.root.join("src").is_dir() && !host.root.join("code").exists());
+
+    host.hold_saves.store(false, Ordering::SeqCst);
+    settle_files(&mut app);
+    assert_eq!(
+        std::fs::read_to_string(host.root.join("src/main.rs")).unwrap(),
+        "// slow\nfn main() {}\n"
+    );
+    let said = move_on_host(&mut app, "files.rename", &["src", "--to", "code"]);
+    assert!(said.starts_with("moved "), "{said}");
+    assert!(is_open(
+        &app,
+        &app.files_root().join("code").join("main.rs")
+    ));
+}
+
+#[test]
+fn a_save_that_ends_after_the_move_does_not_record_or_recreate_the_old_place() {
+    let host = new_host("move-race");
+    let mut app = remote_workspace_app(&scratch("local-mv6"), &scratch("cache-mv6"));
+    let root = app.files_root();
+    let old = root.join("src").join("main.rs");
+    let new = root.join("code").join("main.rs");
+    app.open_file(old.clone());
+    editor_text(&mut app, &old);
+    host.hold_saves.store(true, Ordering::SeqCst);
+    app.execute("editor.insert_text", vec!["// racing\n".into()])
+        .unwrap();
+    app.execute("editor.save", Vec::new()).unwrap();
+    // The move reached the host after the save started (the panel would have refused it, so the
+    // move is told to the app directly).
+    std::fs::rename(host.root.join("src"), host.root.join("code")).unwrap();
+    app.moved(root.join("src"), root.join("code"));
+    // Moved again before the save ends, its result would not find the file.
+    // Read at once: the end of the save is said at the next tick.
+    let again = ["code", "--to", "lib"].map(String::from).to_vec();
+    app.execute("files.rename", again).unwrap();
+    let said = message(&app);
+    assert!(said.contains("being fetched or saved"), "{said}");
+    host.hold_saves.store(false, Ordering::SeqCst);
+    settle_files(&mut app);
+
+    assert!(
+        !host.root.join("src").exists(),
+        "the old place is not made again"
+    );
+    assert!(!old.exists());
+    assert_eq!(state_of(&app, "src/main.rs"), None);
+    assert!(matches!(
+        state_of(&app, "code/main.rs"),
+        Some(crate::remote_files::CopyState::Unsent { .. })
+    ));
+    assert!(editor_text(&mut app, &new).starts_with("// racing\n"));
+
+    app.execute("remote.push", Vec::new()).unwrap();
+    settle_files(&mut app);
+    assert_eq!(
+        std::fs::read_to_string(host.root.join("code/main.rs")).unwrap(),
+        "// racing\nfn main() {}\n"
+    );
+    assert!(!host.root.join("src").exists());
+    assert_eq!(
+        state_of(&app, "code/main.rs"),
+        Some(crate::remote_files::CopyState::OnHost)
+    );
+}
+
+#[test]
+fn a_database_in_use_and_a_copy_that_cannot_move_stay_where_they_are_with_their_text() {
+    let host = new_host("move-stay");
+    std::fs::write(host.root.join("data.db"), "db\n").unwrap();
+    let mut app = remote_workspace_app(&scratch("local-mv7"), &scratch("cache-mv7"));
+    let root = app.files_root();
+    let (db, main) = (root.join("data.db"), root.join("src").join("main.rs"));
+    app.open_file(main.clone());
+    editor_text(&mut app, &main);
+    app.execute("editor.insert_text", vec!["// mine\n".into()])
+        .unwrap();
+    app.execute("editor.save", Vec::new()).unwrap();
+    settle_files(&mut app);
+    app.record_copy(&db, robotou_remote::Version::of(b"db\n", Some(7)));
+    std::fs::write(&db, "db\n").unwrap();
+    app.remote
+        .workspace
+        .as_mut()
+        .unwrap()
+        .copies
+        .databases
+        .insert(db.clone());
+
+    // The database is clean: it stays where it is and the move goes on.
+    let said = move_on_host(&mut app, "files.rename", &["data.db", "--to", "moved.db"]);
+    assert!(!said.starts_with("not moved"), "{said}");
+    assert!(db.is_file() && !root.join("moved.db").exists());
+    wait_for_message(&mut app, "database copy is in use");
+
+    // Another file moved to the database's old name does not replace it.
+    std::fs::write(host.root.join("other.txt"), "other\n").unwrap();
+    app.open_file(root.join("other.txt"));
+    editor_text(&mut app, &root.join("other.txt"));
+    move_on_host(&mut app, "files.rename", &["other.txt", "--to", "data.db"]);
+    wait_for_message(&mut app, "the local copy stays at the old place");
+    assert_eq!(std::fs::read_to_string(&db).unwrap(), "db\n");
+    assert!(root.join("other.txt").is_file());
+    app.open_file(main.clone());
+
+    // A file whose new place cannot be made (a file is where its folder would go): it stays,
+    // with its text, and a save does not write the old name on the host.
+    std::fs::create_dir_all(host.root.join("docs")).unwrap();
+    std::fs::write(root.join("docs"), "in the way").unwrap();
+    let said = move_on_host(&mut app, "files.move", &["src/main.rs", "--into", "docs"]);
+    assert!(!said.starts_with("not moved"), "{said}");
+    wait_for_message(&mut app, "the local copy stays at the old place");
+    assert!(main.is_file() && is_open(&app, &main));
+    assert!(matches!(
+        state_of(&app, "src/main.rs"),
+        Some(crate::remote_files::CopyState::Conflict { .. })
+    ));
+    app.execute("editor.insert_text", vec!["// more\n".into()])
+        .unwrap();
+    app.execute("editor.save", Vec::new()).unwrap();
+    settle_files(&mut app);
+    assert!(std::fs::read_to_string(&main)
+        .unwrap()
+        .starts_with("// mine\n// more\n"));
+    assert!(!host.root.join("src/main.rs").exists(), "not made again");
+    assert!(host.root.join("docs/main.rs").is_file());
 }
 
 #[test]
