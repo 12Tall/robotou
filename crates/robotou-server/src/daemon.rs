@@ -969,8 +969,17 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
             std::thread::spawn(move || download(&conn, rid, &path, limit));
             Ok(())
         }
-        Op::FsWrite { path, base } => {
-            let upload = match crate::files::Upload::start(&path, base) {
+        Op::FsWrite {
+            path,
+            base,
+            in_place,
+        } => {
+            let upload = if in_place {
+                Ok(crate::files::Upload::in_place(&path, base))
+            } else {
+                crate::files::Upload::start(&path, base)
+            };
+            let upload = match upload {
                 Ok(upload) => upload,
                 Err(e) => return conn.reply(&io_error(rid, &e)),
             };

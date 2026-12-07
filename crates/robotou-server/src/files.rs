@@ -130,12 +130,25 @@ pub fn search(root: &str, dir: &str, pattern: &str, max: usize) -> Result<String
     robotou_core::text_search::search(root, pattern, &dir, max)
 }
 
-/// A file being written: the temporary file beside its target, removed unless committed.
+/// The most an [`Upload::in_place`] holds in memory.
+const MAX_IN_PLACE: usize = 256 * 1024 * 1024;
+
+/// A file being written.
 pub struct Upload {
     target: PathBuf,
-    temp: PathBuf,
-    file: Option<fs::File>,
     base: WriteBase,
+    to: To,
+}
+
+/// Where the bytes of an [`Upload`] are until it is committed.
+enum To {
+    /// In a temporary file beside the target, removed unless committed.
+    Beside {
+        temp: PathBuf,
+        file: Option<fs::File>,
+    },
+    /// In memory, to be written into the target itself.
+    Memory(Vec<u8>),
 }
 
 /// How a write ended without replacing the file.
@@ -165,16 +178,37 @@ impl Upload {
             .open(&temp)?;
         Ok(Upload {
             target,
-            temp,
-            file: Some(file),
             base,
+            to: To::Beside {
+                temp,
+                file: Some(file),
+            },
         })
     }
 
+    /// Starts writing into the file `path` itself, which must still be `base` when the write ends.
+    pub fn in_place(path: &str, base: WriteBase) -> Upload {
+        Upload {
+            target: PathBuf::from(path),
+            base,
+            to: To::Memory(Vec::new()),
+        }
+    }
+
     pub fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
-        match &mut self.file {
-            Some(file) => file.write_all(bytes),
-            None => Err(io::Error::other("written already")),
+        match &mut self.to {
+            To::Beside {
+                file: Some(file), ..
+            } => file.write_all(bytes),
+            To::Beside { file: None, .. } => Err(io::Error::other("written already")),
+            To::Memory(held) if held.len() + bytes.len() > MAX_IN_PLACE => Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                format!("over the limit of {MAX_IN_PLACE} bytes"),
+            )),
+            To::Memory(held) => {
+                held.extend_from_slice(bytes);
+                Ok(())
+            }
         }
     }
 
@@ -183,11 +217,21 @@ impl Upload {
     /// when sent again: that is not a conflict.
     pub fn commit(mut self) -> Result<FileVersion, NotWritten> {
         let failed = NotWritten::Failed;
-        let file = self.file.take().expect("not committed twice");
-        file.sync_all().map_err(failed)?;
-        drop(file);
-        let data = fs::read(&self.temp).map_err(failed)?;
-        let current = match fs::symlink_metadata(&self.target) {
+        let (temp, data) = match &mut self.to {
+            To::Beside { temp, file } => {
+                let file = file.take().expect("not committed twice");
+                file.sync_all().map_err(failed)?;
+                drop(file);
+                (Some(temp.clone()), fs::read(temp).map_err(failed)?)
+            }
+            To::Memory(held) => (None, std::mem::take(held)),
+        };
+        // In place, links are followed.
+        let current = match &temp {
+            Some(_) => fs::symlink_metadata(&self.target),
+            None => fs::metadata(&self.target),
+        };
+        let current = match current {
             Ok(meta) => Some(meta),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(failed(e)),
@@ -199,9 +243,10 @@ impl Upload {
                 ))));
             }
             if !meta.is_file() {
-                return Err(failed(io::Error::other(t!(
-                    "it is not a regular file on the host"
-                ))));
+                return Err(failed(io::Error::other(match &temp {
+                    Some(_) => t!("it is not a regular file on the host"),
+                    None => t!("it is not a regular file"),
+                })));
             }
         }
         if let Some(why) = self.conflict(current.as_ref())? {
@@ -222,11 +267,16 @@ impl Upload {
                 hash: fnv1a(&data),
             });
         }
-        #[cfg(unix)]
-        if let Some(meta) = &current {
-            let _ = fs::set_permissions(&self.temp, meta.permissions());
+        match &temp {
+            Some(temp) => {
+                #[cfg(unix)]
+                if let Some(meta) = &current {
+                    let _ = fs::set_permissions(temp, meta.permissions());
+                }
+                fs::rename(temp, &self.target).map_err(failed)?;
+            }
+            None => fs::write(&self.target, &data).map_err(failed)?,
         }
-        fs::rename(&self.temp, &self.target).map_err(failed)?;
         let mtime = fs::metadata(&self.target).ok().as_ref().and_then(mtime);
         Ok(FileVersion {
             size: data.len() as u64,
@@ -237,16 +287,33 @@ impl Upload {
 
     /// Why the target is not the expected version, or `None` when it is.
     fn conflict(&self, current: Option<&fs::Metadata>) -> Result<Option<String>, NotWritten> {
+        let here = matches!(self.to, To::Memory(_));
         let expected = match (self.base, current) {
             (WriteBase::Any, _) | (WriteBase::New, None) => return Ok(None),
             (WriteBase::New, Some(_)) => {
-                return Ok(Some(t!("a file of that name was made on the host")))
+                return Ok(Some(if here {
+                    t!("a file of that name was made meanwhile")
+                } else {
+                    t!("a file of that name was made on the host")
+                }))
             }
-            (WriteBase::Version(_), None) => return Ok(Some(t!("it was deleted on the host"))),
+            (WriteBase::Version(_), None) => {
+                return Ok(Some(if here {
+                    t!("it was deleted on disk")
+                } else {
+                    t!("it was deleted on the host")
+                }))
+            }
             (WriteBase::Version(v), Some(_)) => v,
         };
         let meta = current.expect("matched Some above");
-        let changed = || Ok(Some(t!("it changed on the host since it was opened")));
+        let changed = || {
+            Ok(Some(if here {
+                t!("it changed on disk since it was opened")
+            } else {
+                t!("it changed on the host since it was opened")
+            }))
+        };
         if meta.len() != expected.size
             || (expected.mtime.is_some() && mtime(meta) != expected.mtime)
         {
@@ -265,7 +332,9 @@ impl Upload {
 impl Drop for Upload {
     fn drop(&mut self) {
         // Not committed (or the rename failed): the temporary file goes.
-        let _ = fs::remove_file(&self.temp);
+        if let To::Beside { temp, .. } = &self.to {
+            let _ = fs::remove_file(temp);
+        }
     }
 }
 
@@ -341,6 +410,125 @@ mod tests {
         drop(Upload::start(&path, WriteBase::Any).unwrap());
         let left: Vec<_> = fs::read_dir(dir.path()).unwrap().flatten().collect();
         assert_eq!(left.len(), 1, "{left:?}");
+    }
+
+    fn write_in_place(
+        path: &Path,
+        base: WriteBase,
+        data: &[u8],
+    ) -> Result<FileVersion, NotWritten> {
+        let mut upload = Upload::in_place(&s(path), base);
+        upload.write(data).unwrap();
+        upload.commit()
+    }
+
+    /// What `save` makes of every kind of file an editor meets: whether it worked, and the folder
+    /// after it.
+    fn saved_by(save: impl Fn(&Path, &[u8]) -> bool) -> Vec<String> {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        let mut seen = Vec::new();
+        for name in ["plain", "run.sh", "read-only", "linked"] {
+            fs::write(at(name), "old and longer than the new text").unwrap();
+        }
+        fs::hard_link(at("linked"), at("linked too")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt as _};
+            let mode = |name: &str, mode| {
+                fs::set_permissions(at(name), fs::Permissions::from_mode(mode)).unwrap();
+            };
+            mode("plain", 0o640);
+            mode("run.sh", 0o755);
+            fs::write(at("target"), "old").unwrap();
+            symlink("target", at("link")).unwrap();
+            symlink("not there yet", at("dangling")).unwrap();
+            // A file that may be written in a folder that may not.
+            fs::create_dir(at("closed")).unwrap();
+            fs::write(at("closed/file"), "old").unwrap();
+            mode("closed", 0o555);
+        }
+        let mut read_only = fs::metadata(at("read-only")).unwrap().permissions();
+        read_only.set_readonly(true);
+        fs::set_permissions(at("read-only"), read_only).unwrap();
+        let mut names = vec!["plain", "run.sh", "read-only", "linked", "new", "no/folder"];
+        if cfg!(unix) {
+            names.extend(["link", "dangling", "closed/file", "closed/new"]);
+        }
+        for name in names {
+            // Windows and Unix line endings, and none at the end.
+            let worked = save(&at(name), format!("{name}\r\ntwo\nthree").as_bytes());
+            seen.push(format!("{name}: {worked}"));
+        }
+        for folder in ["", "closed"] {
+            let Ok(entries) = fs::read_dir(at(folder)) else {
+                continue;
+            };
+            let mut entries: Vec<_> = entries.map(|e| e.unwrap().path()).collect();
+            entries.sort();
+            for path in entries {
+                let name = path.strip_prefix(dir.path()).unwrap().display();
+                let meta = fs::symlink_metadata(&path).unwrap();
+                #[cfg(unix)]
+                let more = {
+                    use std::os::unix::fs::MetadataExt as _;
+                    format!("{:o}, {} names", meta.mode(), meta.nlink())
+                };
+                #[cfg(not(unix))]
+                let more = format!("read-only {}", meta.permissions().readonly());
+                seen.push(format!("{name}: {more}, {:?}", fs::read(&path).ok()));
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(at("closed"), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        seen
+    }
+
+    #[test]
+    fn a_write_in_place_does_what_writing_the_file_directly_does() {
+        let directly = saved_by(|path, data| fs::write(path, data).is_ok());
+        let in_place = saved_by(|path, data| write_in_place(path, WriteBase::Any, data).is_ok());
+        assert_eq!(in_place, directly);
+    }
+
+    #[test]
+    fn a_write_in_place_is_checked_against_the_version_where_links_lead() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        #[cfg(unix)]
+        let path = {
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(&file, &link).unwrap();
+            link
+        };
+        #[cfg(not(unix))]
+        let path = file.clone();
+        let conflict = |base, data: &[u8]| {
+            matches!(
+                write_in_place(&path, base, data),
+                Err(NotWritten::Conflict(_))
+            )
+        };
+        let v1 = write_in_place(&path, WriteBase::New, b"one").unwrap();
+        assert!(conflict(WriteBase::New, b"other"));
+        // Changed by another program, also when its size and time stay the same.
+        fs::write(&file, "two").unwrap();
+        assert!(conflict(WriteBase::Version(v1), b"mine"));
+        assert_eq!(fs::read(&file).unwrap(), b"two");
+        // The same bytes are there already: not a conflict.
+        let v2 = write_in_place(&path, WriteBase::Version(v1), b"two").unwrap();
+        let v3 = write_in_place(&path, WriteBase::Version(v2), b"three").unwrap();
+        fs::remove_file(&file).unwrap();
+        assert!(conflict(WriteBase::Version(v3), b"mine"));
+        assert!(!file.exists());
+        // Dropped before its end: nothing is written.
+        let mut upload = Upload::in_place(&s(&path), WriteBase::Any);
+        upload.write(b"half").unwrap();
+        drop(upload);
+        assert!(!file.exists());
     }
 
     #[test]

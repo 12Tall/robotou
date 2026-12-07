@@ -18,7 +18,7 @@ use crate::place::Place;
 use crate::proto::{
     read_frame, write_frame, Closed, Environment, FileEntry, FileStat, FileVersion, Frame, Hello,
     HostInfo, Kind, Op, Opened, Reply, Request, SessionInfo, Signal, Welcome, WriteBase,
-    BETWEEN_PATHS, CAN_ENVIRONMENT, CHUNK, MAX_REPLY, VERSION,
+    BETWEEN_PATHS, CAN_ENVIRONMENT, CAN_WRITE_IN_PLACE, CHUNK, MAX_REPLY, VERSION,
 };
 use crate::window::{Taken, Window};
 use robotou_core::workspace_fs::RelPath;
@@ -687,9 +687,37 @@ impl Client {
         base: WriteBase,
         data: &[u8],
     ) -> io::Result<Result<FileVersion, String>> {
+        self.write(path, base, data, false)
+    }
+
+    /// As [`Client::fs_write`], but into the file itself, where links lead, as an editor on the
+    /// same machine does. `Unsupported` from a server that cannot: it would replace the file.
+    pub fn fs_write_in_place(
+        &self,
+        path: &str,
+        base: WriteBase,
+        data: &[u8],
+    ) -> io::Result<Result<FileVersion, String>> {
+        if !self.can(CAN_WRITE_IN_PLACE) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the robotou server is too old to write into a file",
+            ));
+        }
+        self.write(path, base, data, true)
+    }
+
+    fn write(
+        &self,
+        path: &str,
+        base: WriteBase,
+        data: &[u8],
+        in_place: bool,
+    ) -> io::Result<Result<FileVersion, String>> {
         let (channel, _) = self.open(Op::FsWrite {
             path: path.into(),
             base,
+            in_place,
         })?;
         // A failed send is explained by the channel's end, read below.
         if channel.send(data).is_ok() {
