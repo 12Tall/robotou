@@ -1478,21 +1478,8 @@ impl App {
 
     /// The project files, listed on a worker thread: of the remote workspace when one is open.
     pub(crate) fn project_listing(&self) -> FileListing {
-        if let Some(ws) = &self.remote.workspace {
-            let files = ws.files();
-            return FileListing::loading(move || {
-                let mut paths: Vec<PathBuf> = files
-                    .list_files(PROJECT_FILE_CAP)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|rel| rel.to_local(std::path::Path::new("")))
-                    .collect();
-                paths.sort();
-                paths
-            });
-        }
-        let root = self.files_root();
-        FileListing::loading(move || robotou_files::project_files(&root, PROJECT_FILE_CAP))
+        let files = self.listed_files();
+        FileListing::loading(move || robotou_files::project_files(&*files, PROJECT_FILE_CAP))
     }
 
     /// Runs the command `id` with its arguments.

@@ -88,18 +88,18 @@ pub fn use_local_files(
 
 /// The files under `root` on this machine, as [`use_local_files`] says; in tests, which do not
 /// call it, read by this process with the code the server uses.
-fn local_files(root: &Path) -> Arc<dyn FileSystemBackend> {
+pub fn local_files(root: &Path) -> Arc<dyn FileSystemBackend> {
     match &*LOCAL_FILES.read().unwrap_or_else(|e| e.into_inner()) {
         Some(files) => files(root),
         None => Arc::new(LocalBackend::new(root)),
     }
 }
 
-/// Lists the files under `root`, relative to it and sorted, for the go-to-file popup. Stops
+/// Lists every file of `files`, relative to their root and sorted, for the go-to-file popup. Stops
 /// after `cap` entries have been visited, and skips `.git` and git-ignored paths. This walks the
 /// disk, so the app calls it off the UI thread.
-pub fn project_files(root: &Path, cap: usize) -> Vec<PathBuf> {
-    let mut files: Vec<PathBuf> = local_files(root)
+pub fn project_files(files: &dyn FileSystemBackend, cap: usize) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = files
         .list_files(cap)
         .unwrap_or_default()
         .iter()
@@ -1292,7 +1292,7 @@ mod tests {
     #[test]
     fn project_files_lists_relative_files_only() {
         let project = Project::new("files");
-        let files = project_files(&project.0, 20_000);
+        let files = project_files(&*local_files(&project.0), 20_000);
         assert_eq!(
             files,
             vec![

@@ -358,7 +358,7 @@ that ends while the tab is not in front is told on the status line: `job ended: 
 (failed 101)`, or `3 jobs ended (1 failed)`, and the tab's title counts them (`Sessions •2`)
 until it is looked at; while the tab is closed robotou looks every 10
 seconds as long as one it saw is running. Under the jobs, **Attached while connected** lists what
-runs for the workspace only while robotou is connected: language servers, the debugger and port
+runs for the workspace (here or on a host) only while robotou is connected: language servers, the debugger and port
 forwards, with how each stands; `c` copies one, `R` restarts a language server, and each is
 stopped with its own command (`lsp`, `debug`, `ports`).
 

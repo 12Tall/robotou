@@ -923,3 +923,51 @@ fn local_files_are_listed_written_and_read_by_the_agent() {
     let on_disk = std::fs::read_to_string(root.join("new/deep/b.txt"));
     assert_eq!(on_disk.unwrap(), "hello\n");
 }
+
+/// The agent's git tools in a local workspace, also when the project was opened by a link to it.
+#[cfg(unix)]
+#[test]
+fn local_git_tools_take_a_file_also_by_a_link() {
+    let fixture = Fixture::new();
+    let root = fixture.root();
+    let git = |args: &[&str]| {
+        let done = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@test.invalid"])
+            .args(args)
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert!(done.status.success(), "{done:?}");
+    };
+    std::fs::write(root.join("one.txt"), "old\n").unwrap();
+    std::fs::write(root.join("two.txt"), "old\n").unwrap();
+    git(&["init", "-q"]);
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "init"]);
+    std::fs::write(root.join("one.txt"), "new one\n").unwrap();
+    std::fs::write(root.join("two.txt"), "new two\n").unwrap();
+    let links = tempfile::tempdir().unwrap();
+    let by_link = links.path().join("project");
+    std::os::unix::fs::symlink(&root, &by_link).unwrap();
+    for root in [root.clone(), by_link] {
+        let fake = Fake::new();
+        fake.push(tool_reply(vec![
+            ("t1", "git_status", json!({})),
+            ("t2", "git_diff", json!({"path": "one.txt"})),
+            ("t3", "git_diff", json!({"path": "../x"})),
+        ]));
+        fake.push(Reply::text(&["ok"]));
+        let mut app = App::new_with_agent(&root, &fake);
+        app.ws.active_tab_mut().docks.agent = true;
+        app.focus = Focus::Dock(DockKind::Agent);
+        type_text(&mut app, "look");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        wait_idle(&mut app);
+        let results = result_text(&fake, 1);
+        let all = format!("{results:?}");
+        assert!(all.contains("two.txt"), "{all}");
+        assert!(all.contains("+new one"), "{all}");
+        assert!(!all.contains("+new two"), "{all}");
+        assert!(all.contains("outside"), "{all}");
+    }
+}

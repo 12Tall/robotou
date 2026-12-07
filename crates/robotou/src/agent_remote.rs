@@ -21,36 +21,12 @@ use robotou_core::workspace_fs::RelPath;
 use robotou_remote::Base;
 use serde_json::Value;
 
-use crate::agent_tools::{
-    command_timeout, format_entries, git_diff_of, git_status_of, last_lines, resolve, str_arg,
-    OUTPUT_LINES, SEARCH_DEFAULT, SEARCH_MAX,
-};
+use crate::agent_tools::{command_timeout, last_lines, resolve, str_arg, OUTPUT_LINES};
 use crate::app::App;
 use crate::remote_files::{AgentWait, CopyState, Purpose};
 
-/// What a tool needs to reach the host, taken from the workspace for a worker thread.
-pub(crate) struct HostAccess {
-    /// The host's robotou server; `None` only when the workspace's files do not go through
-    /// one (tests' hosts).
-    link: Option<Arc<robotou_remote::HostLink>>,
-    root: String,
-    cache_root: PathBuf,
-}
-
 /// What a tool says when the workspace has no link to the host's server.
 const NO_SERVER: &str = "no connection to the host's robotou server";
-
-impl HostAccess {
-    /// The project's repository on the host, through its server.
-    pub(crate) fn git(&self) -> Option<robotou_git::GitRepo> {
-        let host = Arc::new(robotou_remote::git::HostGit::through_server(
-            Arc::clone(self.link.as_ref()?),
-            &self.cache_root,
-            &self.root,
-        ));
-        robotou_git::GitRepo::discover_with(&self.cache_root, host)
-    }
-}
 
 /// A call of the agent or a plugin, waiting for the host to check its path.
 pub struct PathCheck {
@@ -63,15 +39,6 @@ pub struct PathCheck {
 }
 
 impl App {
-    pub(crate) fn host_access(&self) -> Option<HostAccess> {
-        let ws = self.remote.workspace.as_ref()?;
-        Some(HostAccess {
-            link: ws.files().host_link(),
-            root: ws.root.clone(),
-            cache_root: self.files_root(),
-        })
-    }
-
     /// The workspace path of the agent's `path`, and its copy in the cache. An error when it
     /// leaves the project (or, with `writing`, is in `.git`).
     fn remote_target(&self, path: &str, writing: bool) -> Result<(RelPath, PathBuf), String> {
@@ -208,9 +175,10 @@ impl App {
             "read_file" | "write_file" | "edit_file" | "open_in_editor" => {
                 self.remote_file_tool(chat_id, call_id, name, input)
             }
-            "list_dir" => self.remote_list_dir(chat_id, call_id, input),
-            "search_text" => self.remote_search(chat_id, call_id, input),
-            "git_status" | "git_diff" => self.remote_git(chat_id, call_id, name, input),
+            "list_dir" => self.list_tool(chat_id, call_id, input),
+            "search_text" => self.search_tool(chat_id, call_id, input),
+            "git_status" => self.git_tool(chat_id, call_id, false, input),
+            "git_diff" => self.git_tool(chat_id, call_id, true, input),
             "get_diagnostics" => {
                 let (ok, text) = self.remote_diagnostics(input);
                 self.answer_agent(chat_id, call_id, ok, text)
@@ -366,91 +334,6 @@ impl App {
             return self.answer_agent(chat_id, call_id, false, why);
         }
         self.remote_file_tool(chat_id, call_id, tool, input);
-    }
-
-    fn remote_list_dir(&mut self, chat_id: u64, call_id: String, input: &Value) {
-        let path = str_arg(input, "path").unwrap_or(".").trim().to_string();
-        let rel = if path.is_empty() || path == "." {
-            RelPath::root()
-        } else {
-            match self.remote_target(&path, false) {
-                Ok((rel, _)) => rel,
-                Err(e) => return self.answer_agent(chat_id, call_id, false, e),
-            }
-        };
-        let Some(ws) = self.remote.workspace.as_ref() else {
-            return;
-        };
-        let files = ws.files();
-        self.spawn_job(chat_id, call_id, move || match files.list_dir(&rel) {
-            Ok(entries) => {
-                let entries = entries.into_iter().map(|e| (e.name, e.is_dir));
-                (true, format_entries(entries))
-            }
-            Err(e) => (false, format!("cannot list {path}: {e}")),
-        });
-    }
-
-    fn remote_search(&mut self, chat_id: u64, call_id: String, input: &Value) {
-        let pattern = str_arg(input, "pattern").unwrap_or("").to_string();
-        if pattern.is_empty() {
-            return self.answer_agent(chat_id, call_id, false, "missing pattern".into());
-        }
-        let max = input
-            .get("max_results")
-            .and_then(Value::as_u64)
-            .map_or(SEARCH_DEFAULT, |n| (n as usize).clamp(1, SEARCH_MAX));
-        let dir = str_arg(input, "path").unwrap_or(".").trim().to_string();
-        let dir = if dir.is_empty() || dir == "." {
-            ".".to_string()
-        } else {
-            match self.remote_target(&dir, false) {
-                Ok((rel, _)) => rel.as_str().to_string(),
-                Err(e) => return self.answer_agent(chat_id, call_id, false, e),
-            }
-        };
-        let Some(ws) = self.remote.workspace.as_ref() else {
-            return;
-        };
-        let files = ws.files();
-        let rel =
-            RelPath::parse(if dir == "." { "" } else { &dir }).unwrap_or_else(|_| RelPath::root());
-        self.spawn_job(chat_id, call_id, move || {
-            // Through the host's robotou server: the same search as on this machine.
-            match files.search(&rel, &pattern, max) {
-                Some(Ok(text)) => (true, text),
-                Some(Err(e)) => (false, format!("search on the host failed: {e}")),
-                None => (false, NO_SERVER.into()),
-            }
-        });
-    }
-
-    fn remote_git(&mut self, chat_id: u64, call_id: String, name: &str, input: &Value) {
-        let file = match input.get("path").and_then(Value::as_str) {
-            Some(path) => match self.remote_target(path, false) {
-                Ok((_, local)) => Some(local),
-                Err(e) => return self.answer_agent(chat_id, call_id, false, e),
-            },
-            None => None,
-        };
-        let Some(host) = self.host_access() else {
-            return;
-        };
-        let diff = name == "git_diff";
-        self.spawn_job(chat_id, call_id, move || {
-            let Some(repo) = host.git() else {
-                return (
-                    false,
-                    "the project on the host is not a git repository".into(),
-                );
-            };
-            let result = if diff {
-                git_diff_of(&repo, file.as_deref())
-            } else {
-                git_status_of(&repo)
-            };
-            result.map(|t| (true, t)).unwrap_or_else(|e| (false, e))
-        });
     }
 
     /// `job_output`: a kept job's state and the last lines of its output; an ended job read

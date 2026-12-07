@@ -1,6 +1,6 @@
 # M10 — One architecture: local workspaces through the server
 
-Status: design (2026-12-07). Follows [M8](m8-host-server.md), whose decision "local workspaces stay in-process" it replaces.
+Status: every step of the plan below is built (2026-12-07, #197–#209); speed on Windows is not measured (see [Speed](#speed)). Follows [M8](m8-host-server.md), whose decision "local workspaces stay in-process" it replaces.
 
 ## Why
 
@@ -101,6 +101,17 @@ Measured before and after each step, on Linux and Windows, and written in the st
 
 A step that misses its limit is not merged until it meets it, or the user accepts the cost.
 
+Measured on one Linux machine (medians); **nothing is measured on Windows yet**:
+
+| What | Before | Through the server |
+| --- | --- | --- |
+| Start to the first screen, server running | 6.5 ms | 6.6 ms |
+| Start to the first screen, server to be started | 6.4 ms | 6.7 ms |
+| Opening a 1 MB file | 0.13 ms | 0.5–0.6 ms |
+| Saving a 1 MB file | 1.5 ms | 2.4–2.5 ms |
+| `git status` of a tiny repository (debug build) | 1.4–1.8 ms | 2.6–2.7 ms |
+| Listing every file of a tree of 50,000 | 47 ms | 43 ms |
+
 ## Plan
 
 Each step is a PR (or a few), keeps local workspaces working, and removes the local code it
@@ -115,6 +126,22 @@ replaces once CI is green on both systems. No step leaves a setting to go back.
 | M10-5 | the tree, go to file, search and watch |
 | M10-6 | open and save, with the conflict check; the agent's and plugins' file tools |
 | M10-7 | one workspace type: the branches on "is it remote" that are left are about the cache and SSH only; local tmux removed; docs and acceptance |
+
+## What still differs
+
+`App::project_git`, `App::project_files` and `App::command_place` say where a workspace's git, files
+and commands are; the tools above them do not ask. The code still asks whether a workspace is remote:
+
+- for the **cache**: a host's file is fetched before it is opened, saved back after, and has a path
+  here and another there (the editor, `@file`, databases, the agent's file tools, the debugger);
+- for **SSH**: connecting, reconnecting, port forwards, terminals on the host, asking git less often;
+- to **name the place**: the menu, the status line, what plugins are told.
+
+## Known gaps
+
+- `robotou server stop`, `status` and `uninstall` do not know a server running beside an older one.
+- When the server runs on a thread, robotou does not say yet that terminals and jobs end with it.
+- A file whose name is not valid Unicode cannot be opened.
 
 ## Risks
 
