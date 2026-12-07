@@ -158,8 +158,8 @@ impl App {
                     bail!(t!("usage: sessions rename <job> <name>"));
                 }
                 let (link, _) = self
-                    .host_jobs_link()
-                    .context(t!("jobs are kept only on a host with robotou's server"))?;
+                    .jobs_link()
+                    .context(t!("no connection to the robotou server"))?;
                 let tell = self.teller();
                 std::thread::spawn(move || {
                     if let Err(e) = link.with(|c| c.job_rename(&job, &name)) {
@@ -230,7 +230,7 @@ impl App {
             .as_ref()
             .map(|ws| ws.files().host_link());
         let end = std::mem::take(&mut self.sessions.end_on_host);
-        let jobs_of = self.host_jobs_link();
+        let jobs_of = self.jobs_link();
         let others = self.sessions.others;
         let (tx, rx) = channel();
         std::thread::spawn(move || {
@@ -362,7 +362,7 @@ impl App {
         view.others = self.sessions.others;
         match listing.jobs {
             Some(Ok(jobs)) => {
-                let root = self.remote.workspace.as_ref().map(|ws| ws.root.clone());
+                let root = self.jobs_root();
                 view.jobs = Some(
                     jobs.iter()
                         .map(|job| job_row(job, host_now, root.as_deref()))
@@ -532,6 +532,20 @@ impl App {
         Some((ws.files().host_link()?, ws.root.clone()))
     }
 
+    /// The server that keeps the workspace's jobs, on the host or this machine, and the workspace's
+    /// root there.
+    fn jobs_link(&self) -> Option<(Arc<robotou_remote::HostLink>, String)> {
+        self.command_place().map(|place| (place.link, place.root))
+    }
+
+    /// The root that the workspace's jobs carry.
+    fn jobs_root(&self) -> Option<String> {
+        match self.remote.workspace.as_ref() {
+            Some(ws) => Some(ws.root.clone()),
+            None => self.jobs_link().map(|(_, root)| root),
+        }
+    }
+
     /// What runs for this robotou while connected to the workspace's host: language servers,
     /// the debugger, forwards. Nothing in a local workspace.
     fn attached_rows(&self) -> Vec<AttachedRow> {
@@ -578,7 +592,7 @@ impl App {
     /// Tells the workspace's jobs that were seen running and have ended now, unless the tab is
     /// in front (its rows say so).
     fn note_job_ends(&mut self, jobs: &[JobInfo]) {
-        let Some(root) = self.remote.workspace.as_ref().map(|ws| ws.root.clone()) else {
+        let Some(root) = self.jobs_root() else {
             return;
         };
         let mine = jobs.iter().filter(|j| j.workspace == root);
@@ -636,7 +650,7 @@ impl App {
         {
             return false;
         }
-        let Some((link, root)) = self.host_jobs_link() else {
+        let Some((link, root)) = self.jobs_link() else {
             return false;
         };
         self.sessions.notices_asked = Some(Instant::now());
@@ -678,8 +692,8 @@ impl App {
     fn job_action(&mut self, id: &str, job: &str) -> anyhow::Result<()> {
         use robotou_server::proto::Signal;
         let (link, _) = self
-            .host_jobs_link()
-            .context(t!("jobs are kept only on a host with robotou's server"))?;
+            .jobs_link()
+            .context(t!("no connection to the robotou server"))?;
         let job = job.to_string();
         match id {
             "sessions.job_show" => {
@@ -744,7 +758,7 @@ impl App {
             "sessions.job_forget" => {
                 // Every finished job of this workspace (only: others' are forgotten one at a
                 // time, from their rows).
-                let root = self.remote.workspace.as_ref().map(|ws| ws.root.clone());
+                let root = self.jobs_root();
                 let finished: Vec<String> = if job == "--finished" {
                     self.sessions
                         .jobs

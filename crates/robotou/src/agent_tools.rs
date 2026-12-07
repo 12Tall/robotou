@@ -1,18 +1,17 @@
 //! The tools of the agent, run by the app: it owns the files root, the editors, the terminal, the
 //! diagnostics and git. Paths are relative to the files root and refused when they leave it.
-//! Reads that are quick run on the spot. Searches, git and commands run on a short-lived thread
-//! (commands in a terminal session when there is one) and their answers are delivered from `tick`.
+//! Reads that are quick run on the spot. Searches, git and commands are waited for on a
+//! short-lived thread (commands are kept jobs of the robotou server, see `agent_remote`) and their
+//! answers are delivered from `tick`.
 //!
 //! Every answer goes back to the agent pane as `PaneEvent::AgentToolResult`. The pure helpers here
 //! (path rules, numbering, listing, searching, marker parsing) need no app and are unit tested.
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, TryRecvError};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::time::Duration;
 
 use ignore::WalkBuilder;
 use robotou_agent::diff;
@@ -35,8 +34,6 @@ pub const SEARCH_DEFAULT: usize = 100;
 pub const SEARCH_MAX: usize = 1000;
 /// Lines of command output the agent gets.
 pub const OUTPUT_LINES: usize = 300;
-/// Lines of terminal scrollback read when looking for a command's end.
-const SCROLLBACK_LINES: usize = 5000;
 /// The answer of a `read_page` call: ok, the text, and the page when it was fetched.
 type ReadAnswer = (bool, String, Option<Response>);
 
@@ -54,16 +51,6 @@ pub enum AgentJob {
         chat_id: u64,
         call_id: String,
         rx: Receiver<ReadAnswer>,
-    },
-    /// A command typed into a terminal session. Its output is read until the end marker shows up,
-    /// or until the timeout, when the command is interrupted.
-    Terminal {
-        chat_id: u64,
-        call_id: String,
-        session: String,
-        marker: String,
-        started: Instant,
-        timeout: Duration,
     },
 }
 
@@ -285,161 +272,6 @@ pub fn git_diff_of(repo: &robotou_git::GitRepo, path: Option<&Path>) -> Result<S
     }
 }
 
-/// Runs `command` with the platform shell in `root`, without a terminal. Output over the timeout
-/// is cut off by killing the process. The answer is `(ok, text)`: the exit code and the last
-/// [`OUTPUT_LINES`] lines of output. A timed-out command is an error.
-pub fn run_fallback(root: &Path, command: &str, timeout: Duration) -> (bool, String) {
-    let (shell, flag) = if cfg!(windows) {
-        ("cmd", "/C")
-    } else {
-        ("sh", "-c")
-    };
-    let mut command_line = Command::new(shell);
-    command_line
-        .arg(flag)
-        .arg(command)
-        .current_dir(root)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        // Its own process group, so a timeout stops the commands the shell started too.
-        command_line.process_group(0);
-    }
-    let mut child = match command_line.spawn() {
-        Ok(child) => child,
-        Err(err) => return (false, format!("cannot start {shell}: {err}")),
-    };
-    let out_reader = child.stdout.take().map(read_chunks);
-    let err_reader = child.stderr.take().map(read_chunks);
-    let started = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if started.elapsed() >= timeout => {
-                kill_tree(&mut child);
-                break None;
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-            Err(_) => break None,
-        }
-    };
-    let mut output = collect_output(out_reader);
-    output.push_str(&collect_output(err_reader));
-    let body = last_lines(&output, OUTPUT_LINES);
-    match status {
-        Some(status) => {
-            let code = status
-                .code()
-                .map_or_else(|| "unknown".to_string(), |c| c.to_string());
-            (true, format!("exit code {code}\n{body}"))
-        }
-        None => (
-            false,
-            format!(
-                "timed out after {} s; the command was stopped\n{body}",
-                timeout.as_secs()
-            ),
-        ),
-    }
-}
-
-/// Reads a pipe on a thread, sending each chunk of bytes as it comes.
-fn read_chunks<R: Read + Send + 'static>(mut reader: R) -> Receiver<Vec<u8>> {
-    let (tx, rx) = channel();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 8192];
-        loop {
-            match reader.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if tx.send(buf[..n].to_vec()).is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-    });
-    rx
-}
-
-/// The text of a pipe. It ends when the pipe closes, or after a short wait with no more output,
-/// so a grandchild that keeps the pipe open cannot hold the answer back.
-fn collect_output(reader: Option<Receiver<Vec<u8>>>) -> String {
-    let Some(rx) = reader else {
-        return String::new();
-    };
-    let mut bytes = Vec::new();
-    let deadline = Instant::now() + Duration::from_millis(500);
-    loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            break;
-        }
-        match rx.recv_timeout(left.min(Duration::from_millis(50))) {
-            Ok(chunk) => bytes.extend_from_slice(&chunk),
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
-        }
-    }
-    String::from_utf8_lossy(&bytes).into_owned()
-}
-
-/// Kills a command and the processes its shell started (on unix: its process group).
-fn kill_tree(child: &mut std::process::Child) {
-    #[cfg(unix)]
-    {
-        let _ = Command::new("kill")
-            .arg("-KILL")
-            .arg(format!("-{}", child.id()))
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
-/// The command line typed into a terminal session: it prints `begin`, runs `command` and prints
-/// `end` followed by the exit code, so the output between them can be read back.
-pub fn wrap_for_terminal(marker: &str, command: &str, shell: &str) -> String {
-    if cfg!(windows) {
-        let shell = shell.to_ascii_lowercase();
-        if shell.contains("powershell") || shell.contains("pwsh") {
-            format!(
-                "Write-Output '__ROBOTOU_BEGIN_{marker}__'; {command}; Write-Output ('__ROBOTOU_END_{marker}__ ' + $LASTEXITCODE)"
-            )
-        } else {
-            format!("echo __ROBOTOU_BEGIN_{marker}__ & {command} & echo __ROBOTOU_END_{marker}__ %ERRORLEVEL%")
-        }
-    } else {
-        format!("echo __ROBOTOU_BEGIN_{marker}__; {command}; echo __ROBOTOU_END_{marker}__ $?")
-    }
-}
-
-/// The exit code and the output between the markers of a wrapped command, once the end marker is
-/// on screen. `None` while the command has not finished.
-pub fn parse_marked(output: &str, marker: &str) -> Option<(i32, String)> {
-    let begin = format!("__ROBOTOU_BEGIN_{marker}__");
-    let end_prefix = format!("__ROBOTOU_END_{marker}__ ");
-    let lines: Vec<&str> = output.lines().collect();
-    let start = lines.iter().position(|l| l.trim() == begin)?;
-    let (end, code) = lines
-        .iter()
-        .enumerate()
-        .skip(start + 1)
-        .find_map(|(i, l)| {
-            let rest = l.trim().strip_prefix(&end_prefix)?;
-            rest.trim().parse::<i32>().ok().map(|code| (i, code))
-        })?;
-    Some((
-        code,
-        last_lines(&lines[start + 1..end].join("\n"), OUTPUT_LINES),
-    ))
-}
-
 /// The lines of `text` after the first `count` from the end.
 pub(crate) fn last_lines(text: &str, count: usize) -> String {
     let lines: Vec<&str> = text.lines().collect();
@@ -483,26 +315,6 @@ pub(crate) fn command_timeout(input: &Value) -> Duration {
         .unwrap_or(DEFAULT_COMMAND_TIMEOUT_SECS)
         .clamp(1, MAX_COMMAND_TIMEOUT_SECS);
     Duration::from_secs(secs)
-}
-
-/// A marker unique to one command: the time and a counter.
-fn new_marker(seq: u64) -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    format!("{nanos:x}{seq:x}")
-}
-
-/// The session name a command runs in: `agent`, or the first `agent N` no command is using.
-fn session_name(busy: &[String]) -> String {
-    if !busy.iter().any(|s| s == "agent") {
-        return "agent".to_string();
-    }
-    (2..)
-        .map(|n| format!("agent {n}"))
-        .find(|name| !busy.contains(name))
-        .unwrap_or_else(|| "agent".to_string())
 }
 
 impl App {
@@ -593,7 +405,7 @@ impl App {
                 }
             }
             "run_command" => {
-                self.start_command(chat_id, call_id, &root, &input);
+                self.start_command(chat_id, call_id, &input, "agent");
                 return;
             }
             "web_search" => match str_arg(&input, "query").map(str::trim) {
@@ -627,13 +439,10 @@ impl App {
                 }
                 _ => (false, "missing url".to_string()),
             },
-            // Kept jobs are run_command's on a host with robotou's server.
-            "job_output" => (
-                false,
-                "no such job: commands keep running as jobs only on a remote host with \
-                 robotou's server"
-                    .to_string(),
-            ),
+            "job_output" => {
+                self.job_output(chat_id, call_id, &input);
+                return;
+            }
             other => (false, format!("unknown tool: {other}")),
         };
         self.answer_agent(chat_id, call_id, answer.0, answer.1);
@@ -960,57 +769,6 @@ impl App {
         self.focus = Focus::Dock(DockKind::Agent);
     }
 
-    /// `run_command`: typed into a terminal session named `agent` (or a free `agent N`) when the
-    /// terminal can be used; otherwise run by the shell on a thread.
-    fn start_command(&mut self, chat_id: u64, call_id: String, root: &Path, input: &Value) {
-        let command = match str_arg(input, "command") {
-            Ok(command) => command.to_string(),
-            Err(e) => {
-                self.answer_agent(chat_id, call_id, false, e);
-                return;
-            }
-        };
-        let timeout = command_timeout(input);
-        let busy: Vec<String> = self
-            .agent_jobs
-            .iter()
-            .filter_map(|job| match job {
-                AgentJob::Terminal { session, .. } => Some(session.clone()),
-                AgentJob::Thread { .. } | AgentJob::Read { .. } => None,
-            })
-            .collect();
-        let session = session_name(&busy);
-        self.agent_marker_seq += 1;
-        let marker = new_marker(self.agent_marker_seq);
-        let line = wrap_for_terminal(&marker, &command, &robotou_term::default_shell());
-        let terminal = self.docks.terminal;
-        let sent = self
-            .panes
-            .get_mut(&terminal)
-            .and_then(|pane| pane.run_in_named_session(&session, &line));
-        match sent {
-            Some(Ok(())) => {
-                DockKind::Terminal.set_visible(self.ws.active_tab_mut(), true);
-                self.agent_jobs.push(AgentJob::Terminal {
-                    chat_id,
-                    call_id,
-                    session,
-                    marker,
-                    started: Instant::now(),
-                    timeout,
-                });
-            }
-            Some(Err(e)) => self.answer_agent(chat_id, call_id, false, e),
-            None => {
-                let root = root.to_path_buf();
-                self.spawn_job(chat_id, call_id, move || {
-                    run_fallback(&root, &command, timeout)
-                });
-            }
-        }
-    }
-
-    /// The preview a call that needs approval shows: the diff for `write_file` and `edit_file`.
     /// `run_command` previews are made by the agent pane itself.
     pub(crate) fn agent_preview(&self, name: &str, input: &Value) -> Vec<String> {
         let root = self.files_root();
@@ -1090,7 +848,6 @@ impl App {
 
     /// Reads the answers of the jobs that finished, and delivers them. Called from `tick`.
     pub(crate) fn poll_agent_jobs(&mut self) -> bool {
-        let terminal = self.docks.terminal;
         let mut finished: Vec<(u64, String, bool, String)> = Vec::new();
         let mut keep = Vec::new();
         for job in std::mem::take(&mut self.agent_jobs) {
@@ -1136,54 +893,6 @@ impl App {
                         "the tool stopped unexpectedly".to_string(),
                     )),
                 },
-                AgentJob::Terminal {
-                    chat_id,
-                    call_id,
-                    session,
-                    marker,
-                    started,
-                    timeout,
-                } => {
-                    let output = self
-                        .panes
-                        .get(&terminal)
-                        .and_then(|pane| pane.recent_output_in(&session, SCROLLBACK_LINES));
-                    if let Some((code, body)) =
-                        output.as_deref().and_then(|o| parse_marked(o, &marker))
-                    {
-                        finished.push((
-                            chat_id,
-                            call_id,
-                            true,
-                            format!("exit code {code}\n{body}"),
-                        ));
-                    } else if started.elapsed() >= timeout {
-                        if let Some(pane) = self.panes.get_mut(&terminal) {
-                            pane.interrupt_session(&session);
-                        }
-                        let body = output
-                            .map(|o| last_lines(&o, OUTPUT_LINES))
-                            .unwrap_or_default();
-                        finished.push((
-                            chat_id,
-                            call_id,
-                            false,
-                            format!(
-                                "timed out after {} s; the command was interrupted\n{body}",
-                                timeout.as_secs()
-                            ),
-                        ));
-                    } else {
-                        keep.push(AgentJob::Terminal {
-                            chat_id,
-                            call_id,
-                            session,
-                            marker,
-                            started,
-                            timeout,
-                        });
-                    }
-                }
             }
         }
         self.agent_jobs = keep;
@@ -1327,25 +1036,6 @@ mod tests {
     }
 
     #[test]
-    fn markers_wrap_the_command_and_parse_back() {
-        let line = wrap_for_terminal("abc", "cargo test", "/bin/zsh");
-        if !cfg!(windows) {
-            assert_eq!(
-                line,
-                "echo __ROBOTOU_BEGIN_abc__; cargo test; echo __ROBOTOU_END_abc__ $?"
-            );
-        }
-        let screen = "$ echo __ROBOTOU_BEGIN_abc__; cargo test; echo __ROBOTOU_END_abc__ $?\n__ROBOTOU_BEGIN_abc__\nrunning 3 tests\nok\n__ROBOTOU_END_abc__ 0\n$ ";
-        assert_eq!(
-            parse_marked(screen, "abc"),
-            Some((0, "running 3 tests\nok".to_string()))
-        );
-        let unfinished = "__ROBOTOU_BEGIN_abc__\nstill running";
-        assert_eq!(parse_marked(unfinished, "abc"), None);
-        assert_eq!(parse_marked(screen, "other"), None);
-    }
-
-    #[test]
     fn edit_snippets_show_three_lines_around_the_change() {
         let text = "1\n2\n3\n4\n5\n6\n7\n8";
         let snippet = edit_snippet(text, 3, 1);
@@ -1353,39 +1043,6 @@ mod tests {
         assert!(
             snippet.starts_with("   1│ 1") && snippet.ends_with("   7│ 7"),
             "{snippet}"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn the_fallback_captures_output_and_exit_code_and_times_out() {
-        let root = dir("fallback");
-        let (ok, text) = run_fallback(
-            &root,
-            "echo hello; echo oops 1>&2; exit 3",
-            Duration::from_secs(20),
-        );
-        assert!(ok);
-        assert!(text.starts_with("exit code 3\n"), "{text}");
-        assert!(text.contains("hello") && text.contains("oops"), "{text}");
-        let started = Instant::now();
-        let (ok, text) = run_fallback(&root, "sleep 30", Duration::from_secs(1));
-        assert!(!ok, "{text}");
-        assert!(text.contains("timed out after 1 s"), "{text}");
-        assert!(
-            started.elapsed() < Duration::from_secs(15),
-            "the process was killed"
-        );
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn sessions_are_reused_only_when_idle() {
-        assert_eq!(session_name(&[]), "agent");
-        assert_eq!(session_name(&["agent".to_string()]), "agent 2");
-        assert_eq!(
-            session_name(&["agent".to_string(), "agent 2".to_string()]),
-            "agent 3"
         );
     }
 

@@ -274,7 +274,8 @@ pub struct App {
     /// Tool calls of the agent that are still running.
     pub(crate) agent_jobs: Vec<AgentJob>,
     /// Counts the commands the agent runs, for their end markers.
-    pub(crate) agent_marker_seq: u64,
+    /// The robotou server on this machine, for the commands and jobs of a local workspace.
+    pub(crate) local_link: Option<std::sync::Arc<robotou_remote::HostLink>>,
     /// The `config.toml` text the browser reads its `[browser]` section from.
     pub(crate) browser_config: String,
     /// Whether pages the agent reads are shown in a background browser tab (`[agent] show_pages`).
@@ -368,7 +369,7 @@ impl App {
             lsp_rename: false,
             jumps_forward: Vec::new(),
             agent_jobs: Vec::new(),
-            agent_marker_seq: 0,
+            local_link: None,
             browser_config: String::new(),
             show_pages: true,
             remote: crate::remote::RemoteState::new(),

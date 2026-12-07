@@ -215,8 +215,8 @@ impl App {
                 let (ok, text) = self.remote_diagnostics(input);
                 self.answer_agent(chat_id, call_id, ok, text)
             }
-            "run_command" => self.remote_command(chat_id, call_id, input),
-            "job_output" => self.remote_job_output(chat_id, call_id, input),
+            "run_command" => self.start_command(chat_id, call_id, input, "agent"),
+            "job_output" => self.job_output(chat_id, call_id, input),
             _ => return false,
         }
         true
@@ -463,17 +463,14 @@ impl App {
     }
 
     /// `job_output`: a kept job's state and the last lines of its output; an ended job read
-    /// whole is forgotten on the host.
-    fn remote_job_output(&mut self, chat_id: u64, call_id: String, input: &Value) {
+    /// whole is forgotten.
+    pub(crate) fn job_output(&mut self, chat_id: u64, call_id: String, input: &Value) {
         let job = match str_arg(input, "job") {
             Ok(job) => job.to_string(),
             Err(e) => return self.answer_agent(chat_id, call_id, false, e),
         };
-        let Some(host) = self.host_access() else {
-            return;
-        };
-        let Some(link) = host.link.clone() else {
-            return self.answer_agent(chat_id, call_id, false, NO_SERVER.into());
+        let Some(CommandPlace { link, .. }) = self.command_place() else {
+            return self.answer_agent(chat_id, call_id, false, self.no_server().into());
         };
         self.spawn_job(chat_id, call_id, move || {
             let read = link.with(|c| {
@@ -503,22 +500,52 @@ impl App {
         });
     }
 
-    pub(crate) fn remote_command(&mut self, chat_id: u64, call_id: String, input: &Value) {
+    /// Where commands run and jobs are kept: the host of a remote workspace, else this machine.
+    /// `None` without a connection to its robotou server.
+    pub(crate) fn command_place(&self) -> Option<CommandPlace> {
+        match self.remote.workspace.as_ref() {
+            Some(ws) => Some(CommandPlace {
+                link: ws.files().host_link()?,
+                root: ws.root.clone(),
+                windows: ws.windows,
+                local: false,
+            }),
+            None => Some(CommandPlace {
+                link: self.local_link.clone()?,
+                root: plain_drive_path(&self.files_root().to_string_lossy()).to_string(),
+                windows: cfg!(windows),
+                local: true,
+            }),
+        }
+    }
+
+    /// `run_command`, for `who` (`agent` or `plugin`): a kept job in the workspace's folder.
+    pub(crate) fn start_command(
+        &mut self,
+        chat_id: u64,
+        call_id: String,
+        input: &Value,
+        who: &'static str,
+    ) {
         let command = match str_arg(input, "command") {
             Ok(command) => command.to_string(),
             Err(e) => return self.answer_agent(chat_id, call_id, false, e),
         };
         let timeout = command_timeout(input);
-        let windows = self.remote.workspace.as_ref().is_some_and(|ws| ws.windows);
-        let Some(host) = self.host_access() else {
-            return;
-        };
-        let Some(link) = host.link else {
-            return self.answer_agent(chat_id, call_id, false, NO_SERVER.into());
+        let Some(place) = self.command_place() else {
+            return self.answer_agent(chat_id, call_id, false, self.no_server().into());
         };
         self.spawn_job(chat_id, call_id, move || {
-            command_on_server(&link, &host.root, &command, windows, timeout)
+            command_on_server(&place, &command, who, timeout)
         });
+    }
+
+    fn no_server(&self) -> &'static str {
+        if self.remote.workspace.is_some() {
+            NO_SERVER
+        } else {
+            "no connection to the robotou server on this machine"
+        }
     }
 
     /// For the approval preview: a note when the file is not in the cache yet, so the preview
@@ -556,12 +583,19 @@ fn read_job(
 /// The variable that carries the agent's command to `cmd` on a Windows host.
 const WINDOWS_COMMAND_VAR: &str = "ROBOTOU_AGENT_COMMAND";
 
-/// How the agent's `command` is started on a host: on Unix in the login shell, so the user's
-/// PATH applies; on Windows in `cmd`, as in its terminal. `cmd` does not take its command line
-/// apart the way programs are given their arguments, so a command with quotes would arrive
-/// mangled as an argument: it comes in a variable instead, which `cmd` expands before it reads
-/// the line, so quotes, `&&` and redirections work as typed.
-fn agent_argv(command: &str, windows: bool) -> (Vec<String>, BTreeMap<String, String>) {
+/// How `command` is started: on a Unix host in the login shell, so the user's PATH applies; on
+/// this machine, where robotou's environment has it, in the user's shell without its login files,
+/// or for a plugin in `sh`, whose syntax its permissions are checked against. On Windows in `cmd`,
+/// as in its terminal. `cmd` does not take its command line apart the way programs are given their
+/// arguments, so a command with quotes would arrive mangled as an argument: it comes in a variable
+/// instead, which `cmd` expands before it reads the line, so quotes, `&&` and redirections work as
+/// typed.
+fn command_argv(
+    command: &str,
+    windows: bool,
+    local: bool,
+    who: &str,
+) -> (Vec<String>, BTreeMap<String, String>) {
     if windows {
         let argv = ["cmd", "/c", &format!("%{WINDOWS_COMMAND_VAR}%")]
             .map(String::from)
@@ -569,39 +603,65 @@ fn agent_argv(command: &str, windows: bool) -> (Vec<String>, BTreeMap<String, St
         let env = BTreeMap::from([(WINDOWS_COMMAND_VAR.to_string(), command.to_string())]);
         return (argv, env);
     }
-    let argv = [
-        "sh",
-        "-c",
-        "exec \"${SHELL:-sh}\" -lc \"$1\"",
-        "sh",
-        command,
-    ]
-    .map(String::from)
-    .to_vec();
+    let start = match (local, who) {
+        (true, "plugin") => "exec sh -c \"$1\"",
+        (true, _) => "exec \"${SHELL:-sh}\" -c \"$1\"",
+        (false, _) => "exec \"${SHELL:-sh}\" -lc \"$1\"",
+    };
+    let argv = ["sh", "-c", start, "sh", command]
+        .map(String::from)
+        .to_vec();
     (argv, BTreeMap::new())
 }
 
-/// The agent's `run_command` on a host through its robotou server: a kept job (M8-5b), started
-/// as [`agent_argv`] says, in the workspace root. When the connection breaks it keeps running,
-/// and the agent is told its id for `job_output`; at the timeout it is stopped with what it
-/// started.
-fn command_on_server(
-    link: &robotou_remote::HostLink,
-    root: &str,
-    command: &str,
+/// `\\?\C:\p`, as Windows gives a folder's full name, as `C:\p`: `cmd` does not start in the former,
+/// but in the Windows folder instead.
+fn plain_drive_path(path: &str) -> &str {
+    match path.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest,
+        _ => path,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_full_windows_name_is_made_plain_for_cmd() {
+    assert_eq!(plain_drive_path(r"\\?\C:\a b"), r"C:\a b");
+    assert_eq!(plain_drive_path(r"\\?\UNC\host\s"), r"\\?\UNC\host\s");
+    assert_eq!(plain_drive_path("/home/me"), "/home/me");
+}
+
+/// Where a command runs: a robotou server and the workspace's folder on its machine.
+pub(crate) struct CommandPlace {
+    pub(crate) link: std::sync::Arc<robotou_remote::HostLink>,
+    /// The folder, which is also the workspace its jobs belong to.
+    pub(crate) root: String,
     windows: bool,
+    /// On this machine.
+    local: bool,
+}
+
+/// `run_command` through a robotou server: a kept job (M8-5b), started as [`command_argv`] says, in
+/// the workspace's folder. When the connection breaks, or robotou quits, it keeps running, and the
+/// agent is told its id for `job_output`; at the timeout it is stopped with what it started.
+fn command_on_server(
+    place: &CommandPlace,
+    command: &str,
+    who: &str,
     timeout: std::time::Duration,
 ) -> (bool, String) {
-    let (argv, env) = agent_argv(command, windows);
+    let (link, root) = (&place.link, &place.root);
+    let on_the_host = if place.local { "" } else { " on the host" };
+    let (argv, env) = command_argv(command, place.windows, place.local, who);
     let cwd = robotou_remote::server_files::host_root(root);
-    let name = format!("agent: {command}");
+    let name = format!("{who}: {command}");
     // Started once: a retry on a new connection would start it twice.
     let job = match link
         .client()
         .and_then(|(c, _)| c.job_start(&argv, &cwd, &env, &name, root))
     {
         Ok(job) => job,
-        Err(e) => return (false, format!("not run on the host: {e}")),
+        Err(e) => return (false, format!("not run{on_the_host}: {e}")),
     };
     let channel = match link.with(|c| c.job_attach(&job, 0, true)) {
         Ok((channel, _)) => channel,
@@ -609,7 +669,7 @@ fn command_on_server(
             return (
                 false,
                 format!(
-                    "started as job {job} on the host, which keeps it running; its output \
+                    "started as job {job}{on_the_host}, which keeps running; its output \
                      could not be read ({e}): job_output reads it"
                 ),
             )
@@ -637,7 +697,7 @@ fn command_on_server(
             (
                 false,
                 format!(
-                    "the connection broke; job {job} keeps running on the host (job_output \
+                    "the connection broke; job {job} keeps running{on_the_host} (job_output \
                      reads it)\n{}",
                     last_lines(&text, OUTPUT_LINES)
                 )
@@ -647,15 +707,47 @@ fn command_on_server(
         }
         Err(_) => {
             let _ = link.with(|c| c.job_signal(&job, robotou_server::proto::Signal::Kill));
+            // What it wrote until then, which comes once it is stopped.
+            let text = match rx.recv_timeout(STOP_WAIT) {
+                Ok(Ok((text, _))) => last_lines(&text, OUTPUT_LINES),
+                _ => String::new(),
+            };
             (
                 false,
                 format!(
-                    "timed out after {} s; job {job} was stopped on the host",
+                    "timed out after {} s; job {job} was stopped{on_the_host}\n{text}",
                     timeout.as_secs()
-                ),
+                )
+                .trim_end()
+                .to_string(),
             )
         }
     }
+}
+
+/// How long to wait for the output of a command stopped at its timeout.
+const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// A link to a robotou server of its own on a thread, for tests; its folder goes with the first.
+#[cfg(test)]
+pub(crate) fn server_for_tests() -> (tempfile::TempDir, std::sync::Arc<robotou_remote::HostLink>) {
+    use robotou_remote::server_files::Link;
+    let run = tempfile::tempdir().unwrap();
+    let place = robotou_server::Place::at(run.path().join("run"));
+    let (ready, started) = std::sync::mpsc::channel();
+    let at = place.clone();
+    std::thread::spawn(move || {
+        robotou_server::daemon::serve(&at, std::time::Duration::from_secs(600), move || {
+            let _ = ready.send(());
+        })
+    });
+    started
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+    let link = robotou_remote::HostLink::new(move || {
+        robotou_server::Client::connect(&place).map(Link::client)
+    });
+    (run, std::sync::Arc::new(link))
 }
 
 // Its one test needs an in-process server, which these tests start on Unix only.
@@ -667,46 +759,34 @@ mod tests {
     /// forgotten once read; stopped at the timeout.
     #[test]
     fn an_agent_command_runs_as_a_kept_job() {
-        use robotou_remote::server_files::Link;
-        let run = tempfile::tempdir().unwrap();
-        let place = robotou_server::Place::at(run.path().join("run"));
-        let (ready, started) = std::sync::mpsc::channel();
-        let at = place.clone();
-        std::thread::spawn(move || {
-            robotou_server::daemon::serve(&at, std::time::Duration::from_secs(600), move || {
-                let _ = ready.send(());
-            })
-        });
-        started
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .unwrap();
-        let dial = place.clone();
-        let link = robotou_remote::HostLink::new(move || {
-            robotou_server::Client::connect(&dial).map(Link::client)
-        });
-        let root = run.path().to_string_lossy().into_owned();
+        let (run, link) = server_for_tests();
+        let at = CommandPlace {
+            link,
+            root: run.path().to_string_lossy().into_owned(),
+            windows: false,
+            local: true,
+        };
         let (ok, text) = command_on_server(
-            &link,
-            &root,
+            &at,
             "echo hello-$((6*7)); exit 4",
-            false,
+            "agent",
             std::time::Duration::from_secs(20),
         );
         assert!(ok, "{text}");
         assert!(text.starts_with("exit code 4\n"), "{text}");
         assert!(text.contains("hello-42"), "{text}");
-        let (client, _) = link.client().unwrap();
+        let (client, _) = at.link.client().unwrap();
         assert!(client.jobs(None).unwrap().is_empty(), "forgotten once read");
 
         let since = std::time::Instant::now();
         let (ok, text) = command_on_server(
-            &link,
-            &root,
-            "sleep 30",
-            false,
-            std::time::Duration::from_millis(500),
+            &at,
+            "echo so-far; sleep 30",
+            "agent",
+            std::time::Duration::from_millis(1500),
         );
         assert!(!ok && text.contains("timed out"), "{text}");
+        assert!(text.contains("so-far"), "{text}");
         assert!(since.elapsed() < std::time::Duration::from_secs(10));
         let jobs = client.jobs(None).unwrap();
         let since = std::time::Instant::now();
@@ -730,7 +810,7 @@ mod windows_tests {
     fn an_agent_command_reaches_cmd_as_typed() {
         let dir = tempfile::tempdir().unwrap();
         let command = r#"echo "two  spaces" > "out file.txt" && type "out file.txt" && exit /b 3"#;
-        let (argv, env) = agent_argv(command, true);
+        let (argv, env) = command_argv(command, true, true, "agent");
         let out = std::process::Command::new(&argv[0])
             .args(&argv[1..])
             .envs(&env)

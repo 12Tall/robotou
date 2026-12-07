@@ -1014,12 +1014,6 @@ impl Pane for TerminalPane {
             .collect()
     }
 
-    fn interrupt_session(&mut self, name: &str) {
-        if let Some(session) = self.sessions.iter_mut().find(|s| s.name == name) {
-            session.write(&[0x03]);
-        }
-    }
-
     fn handle_event(&mut self, ev: &PaneEvent, ctx: &mut Ctx) {
         let result = match ev {
             PaneEvent::SubTab(step) => {

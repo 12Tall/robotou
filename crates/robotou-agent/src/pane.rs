@@ -497,7 +497,7 @@ impl AgentPane {
              terminal, git and this chat pane.\nProject root: {root}\nOperating system: {os}.\nAnswer \
              concisely.\n\nTools: read_file, list_dir, search_text, get_diagnostics, git_status \
              and git_diff read the project; open_in_editor shows a file to the user; write_file \
-             and edit_file change files and run_command runs a command in a terminal. Changes and \
+             and edit_file change files and run_command runs a command. Changes and \
              commands need the user's approval: a rejected call comes back as an error, so adapt. \
              Paths are relative to the project root. Prefer edit_file over write_file for existing \
              files. web_search and read_page fetch web pages: each request needs the user's approval \

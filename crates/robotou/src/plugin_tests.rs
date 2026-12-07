@@ -573,6 +573,8 @@ fn a_plugin_reads_writes_and_runs_as_its_permissions_allow() {
         assert!(Instant::now() < until, "the edit was not saved");
         std::thread::sleep(Duration::from_millis(5));
     }
+    let (_run, link) = crate::agent_remote::server_for_tests();
+    app.local_link = Some(link);
     ask(
         &mut app,
         "works",
