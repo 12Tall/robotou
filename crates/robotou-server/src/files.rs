@@ -115,6 +115,11 @@ pub fn rename(from: &str, to: &str) -> io::Result<()> {
     robotou_core::workspace_fs::rename_local(Path::new(from), Path::new(to))
 }
 
+/// Deletes `path` under `root`.
+pub fn remove(root: &str, path: &str) -> io::Result<()> {
+    robotou_core::workspace_fs::remove_local(Path::new(root), &rel(path)?)
+}
+
 /// Whether `path` under `root` stays there where links lead, for the agent and plugins; with
 /// `writing`, also outside `.git`. A `denied` error when not.
 pub fn inside(root: &str, path: &str, writing: bool) -> io::Result<()> {

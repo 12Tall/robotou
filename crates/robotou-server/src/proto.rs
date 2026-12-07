@@ -393,6 +393,9 @@ pub enum Op {
     FsMkdir { path: String },
     /// Moves `from` to `to`, never over something: an `exists` error then.
     FsRename { from: String, to: String },
+    /// Deletes `path` (relative) under `root` for good, a folder with everything in it; a link, not
+    /// what it leads to. An older server answers `unsupported`.
+    FsRemove { root: String, path: String },
     /// Starts the program `argv[0]` (found on the server's `PATH`) with the rest as its
     /// arguments, in `cwd`, with `env` added to the server's environment, or to `environment`
     /// when given ([`CAN_ENVIRONMENT`]). The reply is

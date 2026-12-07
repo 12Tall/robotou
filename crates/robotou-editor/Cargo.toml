@@ -26,4 +26,5 @@ regex.workspace = true
 nucleo-matcher.workspace = true
 
 [dev-dependencies]
+tempfile.workspace = true
 insta.workspace = true

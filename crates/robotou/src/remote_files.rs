@@ -454,7 +454,6 @@ impl App {
         ws.copies.fetching.insert(path.to_path_buf(), (purpose, rx));
     }
 
-    /// The editor saved `path`: when it is a remote copy, send it to the host.
     /// The files panel moved or renamed `from` to `to`. Locally, editors follow it. On a host
     /// the editor shows local copies, which keep their old place: say so for an open one.
     pub(crate) fn moved(&mut self, from: PathBuf, to: PathBuf) {
@@ -481,6 +480,86 @@ impl App {
         }
     }
 
+    /// `files.delete_now <path>`, the second Delete in the files panel: deletes it, unless text that
+    /// is nowhere else would be lost.
+    pub(crate) fn delete_entry(&mut self, args: &[String]) {
+        let [path] = args else { return };
+        let gone = Path::new(path);
+        let name = |path: &Path| {
+            path.file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        };
+        let unsaved: Vec<String> = self
+            .unsaved_under(gone)
+            .iter()
+            .map(|path| name(path))
+            .collect();
+        if !unsaved.is_empty() {
+            self.notify(t!(
+                "not deleted: unsaved changes in {files}; save or close first",
+                files = unsaved.join(", ")
+            ));
+            return;
+        }
+        let unsent: Vec<String> = self.copies().map_or_else(Vec::new, |copies| {
+            let mut unsent: Vec<String> = copies
+                .entries
+                .iter()
+                .filter(|(key, entry)| {
+                    let local = copies.cache_root.join(key);
+                    local.starts_with(gone)
+                        && (entry.state != CopyState::OnHost || copies.uploading_now(&local))
+                })
+                .map(|(key, _)| key.clone())
+                .collect();
+            unsent.sort();
+            unsent
+        });
+        if !unsent.is_empty() {
+            self.notify(t!(
+                "not deleted: your changes to {files} are not on the host; remote push or remote revert first",
+                files = unsent.join(", ")
+            ));
+            return;
+        }
+        self.offer_to_panes("files.delete_now", args);
+    }
+
+    /// Files at or under `path` with unsaved changes in an editor.
+    fn unsaved_under(&self, path: &Path) -> Vec<PathBuf> {
+        self.panes
+            .values()
+            .flat_map(|pane| pane.unsaved_texts())
+            .map(|(file, _)| file)
+            .filter(|file| file.starts_with(path))
+            .collect()
+    }
+
+    /// The files panel deleted `path`: its open files close, and a host's local copies go.
+    pub(crate) fn removed(&mut self, path: &Path) {
+        self.broadcast(&PaneEvent::Removed(path.to_path_buf()));
+        // Typed while it was being deleted: that copy is all there is.
+        if !self.unsaved_under(path).is_empty() {
+            return;
+        }
+        let Some(copies) = self.copies() else { return };
+        let Some(rel) = copies.rel(path) else { return };
+        let root = copies.cache_root.clone();
+        copies
+            .entries
+            .retain(|key, _| !root.join(key).starts_with(path));
+        // A database may still be open in the SQL tab.
+        if !copies.databases.iter().any(|db| db.starts_with(path)) {
+            let _ = robotou_core::workspace_fs::remove_local(&root, &rel);
+        }
+        if let Err(message) = copies.save() {
+            self.notify(message);
+        }
+    }
+
+    /// The editor saved `path`: when it is a remote copy, send it to the host.
     pub(crate) fn remote_file_saved(&mut self, path: &Path) {
         let Some(copies) = self.copies() else {
             return;

@@ -237,6 +237,12 @@ anything already there:
   file or folder onto a folder (or onto a file, for its folder) marks the folder green, and the
   drop puts the move on the command line: Enter moves, Esc leaves it.
 
+Delete, pressed twice, deletes the selected file or folder for good, with everything in it: there is
+no trash. The first press says what would go; holding the key down does not count as the second. A
+link is deleted, not what it leads to, and `.git` is refused. Nothing is deleted while a file there has
+unsaved changes, or changes that have not reached the host. Open files of a deleted entry close. A host
+whose robotou server is older needs `remote server install` first.
+
 A file open in the editor follows when it (or its folder) is moved or renamed, so a save goes to
 the new place. In a remote workspace open files are local copies, which do not follow: the status
 bar says to close and reopen them.

@@ -1196,6 +1196,7 @@ impl Pane for AgentPane {
             PaneEvent::GitStatus(_)
             | PaneEvent::Lsp(_)
             | PaneEvent::Moved { .. }
+            | PaneEvent::Removed(_)
             | PaneEvent::Locations { .. }
             | PaneEvent::DebugMarks(_)
             | PaneEvent::Debug(_)

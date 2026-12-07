@@ -1030,6 +1030,7 @@ impl Pane for TerminalPane {
             PaneEvent::GitStatus(_)
             | PaneEvent::Lsp(_)
             | PaneEvent::Moved { .. }
+            | PaneEvent::Removed(_)
             | PaneEvent::Locations { .. }
             | PaneEvent::AgentSendExpanded { .. }
             | PaneEvent::AgentToolResult { .. }

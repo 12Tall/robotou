@@ -843,6 +843,18 @@ impl EditorPane {
         }
     }
 
+    /// The file or folder `gone` was deleted: its files close. One with unsaved changes stays, the
+    /// only place they are.
+    fn close_removed(&mut self, gone: &Path, ctx: &mut Ctx) {
+        for index in (0..self.buffers.len()).rev() {
+            let buf = &self.buffers[index];
+            if !buf.dirty() && buf.path.as_ref().is_some_and(|p| p.starts_with(gone)) {
+                self.close_popups();
+                self.close_at(index, ctx);
+            }
+        }
+    }
+
     /// A triple click: the whole line, with its line break, so a drag or a copy takes lines.
     fn select_line_at(&mut self, pos: buffer::Pos) {
         let Some(buf) = self.buffers.get_mut(self.active) else {
@@ -1154,6 +1166,7 @@ impl Pane for EditorPane {
             | PaneEvent::Sessions(_) => {}
             PaneEvent::DebugMarks(marks) => self.debug_marks = Arc::clone(marks),
             PaneEvent::Moved { from, to } => self.follow_move(from, to, ctx),
+            PaneEvent::Removed(path) => self.close_removed(path, ctx),
         }
     }
 
@@ -1889,6 +1902,25 @@ mod find_tests {
         pane.pointer_rest(12, 2, &mut ctx);
         assert!(!Pane::pointer_left(&mut pane));
         assert!(pane.hover.as_ref().is_some_and(|h| h.at.is_none()));
+    }
+
+    #[test]
+    fn a_deleted_files_buffer_closes_unless_it_has_unsaved_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        std::fs::create_dir(at("src")).unwrap();
+        for name in ["src/a.rs", "src/b.rs", "src.rs"] {
+            std::fs::write(at(name), "x\n").unwrap();
+        }
+        let mut pane = pane_on(&at("src/a.rs"));
+        pane.open(&at("src.rs")).unwrap();
+        pane.open(&at("src/b.rs")).unwrap();
+        let mut ctx = Ctx::new();
+        pane.run_command("editor.insert_text", &["mine".into()], &mut ctx);
+        pane.handle_event(&PaneEvent::Removed(at("src")), &mut ctx);
+        let left: Vec<_> = pane.buffers.iter().filter_map(|b| b.path.clone()).collect();
+        assert_eq!(left, [at("src.rs"), at("src/b.rs")]);
+        assert_eq!(pane.active_path(), Some(at("src/b.rs").as_path()));
     }
 
     #[test]
