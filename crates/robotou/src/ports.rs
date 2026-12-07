@@ -190,6 +190,8 @@ pub struct Choosing {
     free: Vec<u16>,
     /// Why the port entered last cannot be used.
     problem: Option<String>,
+    #[cfg(test)]
+    held: Option<TcpListener>,
 }
 
 impl Choosing {
@@ -201,7 +203,15 @@ impl Choosing {
             untouched: true,
             free,
             problem: None,
+            #[cfg(test)]
+            held: None,
         }
+    }
+
+    /// Uses this already-held listener when its port is entered (parallel tests).
+    #[cfg(test)]
+    pub fn use_listener(&mut self, listener: TcpListener) {
+        self.held = Some(listener);
     }
 
     pub fn title(&self) -> String {
@@ -247,11 +257,25 @@ impl Choosing {
         self.problem = None;
     }
 
+    /// Takes a listener for `port`, including one a test already holds against another process.
+    fn listener(&mut self, port: u16) -> Result<TcpListener, String> {
+        #[cfg(test)]
+        if let Some(listener) = self.held.take() {
+            if listener
+                .local_addr()
+                .is_ok_and(|address| address.port() == port)
+            {
+                return Ok(listener);
+            }
+        }
+        hold(port)
+    }
+
     /// The forward with the port entered, and the listener that holds the port, so nothing takes
     /// it before it is used. Says why when the port cannot be had.
     fn take(&mut self) -> Option<(ForwardRule, TcpListener)> {
         let held = match self.text.parse::<u16>() {
-            Ok(port) if port > 0 => hold(port).map(|listener| (port, listener)),
+            Ok(port) if port > 0 => self.listener(port).map(|listener| (port, listener)),
             _ => Err(t!("not a port: {port}", port = format!("{:?}", self.text))),
         };
         match held {

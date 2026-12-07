@@ -18,7 +18,7 @@ use crate::place::Place;
 use crate::proto::{
     read_frame, write_frame, Closed, Environment, FileEntry, FileStat, FileVersion, Frame, Hello,
     HostInfo, Kind, Op, Opened, Reply, Request, SessionInfo, Signal, Welcome, WriteBase,
-    BETWEEN_PATHS, CAN_ENVIRONMENT, CAN_WRITE_IN_PLACE, CHUNK, MAX_REPLY, VERSION,
+    BETWEEN_PATHS, CAN_ENVIRONMENT, CAN_WRITE_IN_PLACE, CHUNK, MAX_BODY, MAX_REPLY, VERSION,
 };
 use crate::window::{Taken, Window};
 use robotou_core::workspace_fs::RelPath;
@@ -120,7 +120,12 @@ struct Shared {
 
 impl Shared {
     fn send(&self, frame: &Frame) -> io::Result<()> {
-        write_frame(&mut *lock(&self.writer), frame)
+        let sent = write_frame(&mut *lock(&self.writer), frame);
+        // Mark a failed write now, so it is not reused before the reader notices.
+        if sent.is_err() && frame.body.len() <= MAX_BODY {
+            self.end();
+        }
+        sent
     }
 
     fn send_request(&self, op: Op, waiter: Option<Sender<Reply>>) -> io::Result<()> {
@@ -1161,5 +1166,42 @@ struct CloseOnDrop(Channel);
 impl Drop for CloseOnDrop {
     fn drop(&mut self) {
         let _ = self.0.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Gone;
+
+    impl Write for Gone {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "gone"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_failed_write_ends_the_client_before_its_reader_notices() {
+        let (reader, keep_open) = std::io::pipe().unwrap();
+        let client = Client::start(
+            Box::new(reader),
+            Box::new(Gone),
+            Welcome {
+                can: Vec::new(),
+                version: VERSION,
+                server: String::new(),
+                error: None,
+                info: None,
+            },
+        );
+
+        assert!(client.request(Op::Info).is_err());
+        assert!(client.is_closed());
+        drop(keep_open);
     }
 }
