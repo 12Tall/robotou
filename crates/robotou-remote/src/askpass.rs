@@ -257,9 +257,12 @@ fn new_key(question: &str) -> Option<NewKey> {
         .trim_start()
         .strip_prefix("The authenticity of host '")?;
     let (host, rest) = rest.split_once("' can't be established")?;
-    let (before, after) = rest.split_once(" key fingerprint is ")?;
+    let (before, after) = rest.split_once(" key fingerprint is")?;
     let word = |text: Option<&str>| text.filter(|t| !t.is_empty()).map(str::to_string);
-    let fingerprint = word(after.split_whitespace().next()?.strip_suffix('.'))?;
+    // `is SHA256:….` up to OpenSSH 10.0, `is: SHA256:…` in 10.2.
+    let after = after.strip_prefix(':').unwrap_or(after);
+    let fingerprint = word(after.split_whitespace().next())?;
+    let fingerprint = fingerprint.trim_end_matches('.').to_string();
     fingerprint.starts_with("SHA256:").then_some(NewKey {
         host: host.to_string(),
         kind: word(before.split_whitespace().last())?,
@@ -454,6 +457,13 @@ mod tests {
         assert_ne!(askpass.take_new_key("dev").unwrap(), key);
         askpass.forget("dev");
         assert_eq!(says(&askpass, &run, NEW_HOST), None);
+
+        // As OpenSSH 10.2 asks: the same key.
+        let newer = NEW_HOST
+            .replace("fingerprint is ", "fingerprint is: ")
+            .replace("TcRI. ", "TcRI ");
+        assert_ne!(newer, NEW_HOST);
+        assert_eq!(new_key(&newer), Some(key));
 
         // What ssh says when the answer was not the key's fingerprint, and a host's own prompt.
         for question in [
