@@ -126,12 +126,13 @@ fn private_dir() -> io::Result<PathBuf> {
     getrandom::getrandom(&mut bytes).map_err(|e| io::Error::other(e.to_string()))?;
     let name: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
     let dir = std::env::temp_dir().join(format!("robotou-{name}"));
-    let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt as _;
-        builder.mode(0o700);
+        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
     }
-    builder.create(&dir)?;
+    // On Windows the user's temporary folder is private already.
+    #[cfg(not(unix))]
+    std::fs::create_dir(&dir)?;
     Ok(dir)
 }
