@@ -2969,6 +2969,7 @@ dependencies = [
  "regex",
  "robotou-core",
  "robotou-git",
+ "robotou-server",
  "ropey",
  "serde",
  "serde_json",

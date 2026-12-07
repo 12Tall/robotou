@@ -2265,6 +2265,9 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("editor.close_tab", "Editor: close tab").slash("editor close"),
         CommandSpec::new("goto.file", "Search everywhere: files, recent, actions"),
         CommandSpec::new("editor.save", "Save file").slash("editor save"),
+        CommandSpec::new("editor.overwrite", "Save file over changes made on disk")
+            .slash("editor overwrite"),
+        CommandSpec::new("editor.revert", "Take the file as it is on disk").slash("editor revert"),
         CommandSpec::new("editor.undo", "Undo"),
         CommandSpec::new("editor.redo", "Redo"),
         CommandSpec::new("editor.duplicate_line", "Duplicate line"),

@@ -130,6 +130,45 @@ pub fn search(root: &str, dir: &str, pattern: &str, max: usize) -> Result<String
     robotou_core::text_search::search(root, pattern, &dir, max)
 }
 
+/// How an editor reads and writes the files of this machine, by their full paths.
+pub trait TextFiles: Send + Sync {
+    /// The regular file `path`, where links lead; `FileTooLarge` past `limit` bytes.
+    fn read(&self, path: &Path, limit: u64) -> io::Result<Vec<u8>>;
+
+    /// Writes `data` into `path` if it is still `base`: the new version, or `Ok(Err(why))` when it
+    /// is not (nothing changed then).
+    fn write(
+        &self,
+        path: &Path,
+        base: WriteBase,
+        data: Vec<u8>,
+    ) -> io::Result<Result<FileVersion, String>>;
+}
+
+/// [`TextFiles`] read and written by this process with the code the server uses, for tests.
+pub struct Direct;
+
+impl TextFiles for Direct {
+    fn read(&self, path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+        read(&path.to_string_lossy(), limit).map(|(data, _)| data)
+    }
+
+    fn write(
+        &self,
+        path: &Path,
+        base: WriteBase,
+        data: Vec<u8>,
+    ) -> io::Result<Result<FileVersion, String>> {
+        let mut upload = Upload::in_place(&path.to_string_lossy(), base);
+        upload.write(&data)?;
+        match upload.commit() {
+            Ok(version) => Ok(Ok(version)),
+            Err(NotWritten::Conflict(why)) => Ok(Err(why)),
+            Err(NotWritten::Failed(e)) => Err(e),
+        }
+    }
+}
+
 /// The most an [`Upload::in_place`] holds in memory.
 const MAX_IN_PLACE: usize = 256 * 1024 * 1024;
 

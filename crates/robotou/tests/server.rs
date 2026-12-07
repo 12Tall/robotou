@@ -407,3 +407,64 @@ fn a_large_tree_is_listed_through_the_server() {
     });
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+#[ignore = "starts a detached server process; run explicitly"]
+fn a_file_is_opened_and_saved_through_the_server() {
+    use robotou_remote::server_files::{HereFiles, Link};
+    use robotou_server::files::{Direct, TextFiles};
+    use robotou_server::proto::WriteBase;
+    let dir = std::env::temp_dir().join(format!("robotou-open-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("big.txt");
+    let text = vec![b'x'; 1024 * 1024];
+    let place = robotou_server::Place::at(dir.join("run"));
+    let link = std::sync::Arc::new(robotou_remote::HostLink::new(move || {
+        let environment = robotou_server::proto::Environment::here();
+        robotou_server::local::connect_at(&place, Path::new(EXE), environment)
+            .map(|local| Link::client(local.client))
+    }));
+    let through = HereFiles::new(link);
+    let version = through.write(&file, WriteBase::New, text.clone());
+    let version = version.unwrap().unwrap();
+    assert!(std::fs::read(&file).unwrap() == text);
+    let times = |files: &dyn TextFiles| {
+        let median = |op: &dyn Fn()| {
+            let mut took: Vec<Duration> = (0..21)
+                .map(|_| {
+                    let since = Instant::now();
+                    op();
+                    since.elapsed()
+                })
+                .collect();
+            took.sort();
+            took[10]
+        };
+        let read = median(&|| assert!(files.read(&file, 2_000_000).unwrap() == text));
+        let write = median(&|| {
+            let written = files.write(&file, WriteBase::Any, text.clone());
+            assert!(written.unwrap().is_ok());
+        });
+        (read, write)
+    };
+    // Printed, not checked: CI's machines vary.
+    println!("1 MB, opened and saved: {:?} here", times(&Direct));
+    println!("1 MB, opened and saved: {:?} through it", times(&through));
+
+    // The server stopped meanwhile: it is started again, and the check still holds.
+    assert_eq!(server(&dir.join("run"), &["stop"]).0, 0);
+    std::fs::write(&file, "theirs").unwrap();
+    let refused = through.write(&file, WriteBase::Version(version), text.clone());
+    assert!(refused.unwrap().is_err());
+    assert_eq!(through.read(&file, 10).unwrap(), b"theirs");
+    let missing = through.read(&dir.join("missing"), 10).unwrap_err();
+    assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
+    let large = through.read(&file, 3).unwrap_err();
+    assert_eq!(large.kind(), std::io::ErrorKind::FileTooLarge);
+    assert_eq!(server(&dir.join("run"), &["stop"]).0, 0);
+    wait_until("the server stopped", || {
+        server(&dir.join("run"), &["status"]).0 == 3
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -6,11 +6,15 @@
 //! A host without a server that answers `server stdio` does not open as a workspace (M8-6).
 
 use std::io;
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use robotou_core::t;
 use robotou_core::workspace_fs::{DirEntry, FileSystemBackend, RelPath};
+use robotou_server::files::TextFiles;
 use robotou_server::proto::{FileVersion, WriteBase};
 use robotou_server::Client;
 
@@ -142,6 +146,92 @@ impl HostLink {
             }
             other => other,
         }
+    }
+}
+
+/// How long the UI waits for a file of this machine to be read or written.
+const FILE_WAIT: Duration = Duration::from_secs(10);
+/// The same while an earlier one still has no answer.
+const FILE_WAIT_AGAIN: Duration = Duration::from_secs(1);
+
+/// The files of this machine by their full paths, through its server, for the editor: each is
+/// waited for, but not longer than [`FILE_WAIT`].
+pub struct HereFiles {
+    link: Arc<HostLink>,
+    /// Requests without an answer yet.
+    running: Arc<AtomicUsize>,
+    wait: Duration,
+}
+
+impl HereFiles {
+    pub fn new(link: Arc<HostLink>) -> HereFiles {
+        HereFiles {
+            link,
+            running: Arc::default(),
+            wait: FILE_WAIT,
+        }
+    }
+
+    /// `op` on the server; `NotConnected` when there is none, `TimedOut` when it takes too long
+    /// (it may still be done then).
+    fn run<T: Send + 'static>(
+        &self,
+        op: impl Fn(&Client) -> io::Result<T> + Send + 'static,
+    ) -> io::Result<T> {
+        let wait = match self.running.fetch_add(1, Ordering::SeqCst) {
+            0 => self.wait,
+            _ => self.wait.min(FILE_WAIT_AGAIN),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (link, running) = (Arc::clone(&self.link), Arc::clone(&self.running));
+        std::thread::spawn(move || {
+            let done = match link.client() {
+                Ok(_) => link.with(op),
+                Err(e) => Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    t!("no robotou server on this machine: {e}", e),
+                )),
+            };
+            running.fetch_sub(1, Ordering::SeqCst);
+            let _ = tx.send(done);
+        });
+        rx.recv_timeout(wait).unwrap_or_else(|_| {
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                t!(
+                    "no answer from the robotou server in {seconds} s",
+                    seconds = wait.as_secs()
+                ),
+            ))
+        })
+    }
+}
+
+/// `path` in full, since the server is in another folder, as the text it is sent as.
+fn full_path(path: &Path) -> io::Result<String> {
+    let path = std::path::absolute(path)?;
+    path.to_str().map(String::from).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            t!("its name is not valid Unicode"),
+        )
+    })
+}
+
+impl TextFiles for HereFiles {
+    fn read(&self, path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+        let path = full_path(path)?;
+        self.run(move |c| c.fs_read(&path, limit).map(|(data, _)| data))
+    }
+
+    fn write(
+        &self,
+        path: &Path,
+        base: WriteBase,
+        data: Vec<u8>,
+    ) -> io::Result<Result<FileVersion, String>> {
+        let path = full_path(path)?;
+        self.run(move |c| c.fs_write_in_place(&path, base, &data))
     }
 }
 
@@ -364,6 +454,27 @@ impl RemoteFiles for ServerFiles {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_is_not_waited_for_without_end() {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        let link = HostLink::new(move || {
+            let _ = held.lock().unwrap().recv();
+            Err(io::Error::other("gone"))
+        });
+        let mut files = HereFiles::new(Arc::new(link));
+        files.wait = Duration::from_millis(100);
+        let read = |files: &HereFiles| files.read(Path::new("a"), 10).unwrap_err().kind();
+        assert_eq!(read(&files), io::ErrorKind::TimedOut);
+        // Once it answers that there is no server, that is said.
+        drop(release);
+        while files.running.load(Ordering::SeqCst) > 0 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        files.wait = Duration::from_secs(10);
+        assert_eq!(read(&files), io::ErrorKind::NotConnected);
+    }
 
     #[test]
     fn a_full_windows_name_is_made_plain() {
