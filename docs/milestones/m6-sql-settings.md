@@ -1,8 +1,8 @@
 # Milestone 6: SQL v1 and settings v1
 
 Status: **SQL and Settings merged and CI validated**. Both have local automated and Linux
-real-PTY scripted smoke coverage. Human visual terminal acceptance remains outstanding. M6 as a
-whole is not fully accepted.
+real-PTY scripted smoke coverage. The user accepted M6 in real terminals on 2026-12-07
+([results](../acceptance.md#results)).
 
 ## Confirmed scope
 
@@ -58,7 +58,7 @@ Checked items below mean implemented with local automated coverage, not complete
       long values and binary values have bounded, documented display behaviour.
 - [x] A documented row cap bounds retained result payload and clearly indicates truncation.
 - [x] Query execution runs off the UI thread; Linux PTY smoke verified tab switching during a long query
-      and subsequent cancellation (human visual UX check pending).
+      and subsequent cancellation.
 - [x] Read-only mode rejects writes at the database layer; writable mode is visibly identified.
 - [x] Lock/busy, syntax and I/O errors leave the pane usable and do not report false success.
 - [x] Session restore preserves connection paths and SQL draft text, but not results or live handles;
@@ -81,7 +81,7 @@ Use temporary SQLite databases; no network or developer-specific files.
       then runs another query. The original 2,000-statement crash was also rechecked through the real TUI.
 - [x] SQL Linux and Windows CI passed for merged commit `3cde3a9`
       ([run](https://github.com/12Tall/robotou/actions/runs/45969242185)).
-- [ ] Human visual/interactive terminal acceptance on Linux and Windows.
+- [x] Human visual/interactive terminal acceptance on Linux and Windows (2026-12-07).
 
 ## Settings v1 scope
 
