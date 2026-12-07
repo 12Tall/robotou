@@ -1014,3 +1014,31 @@ fn a_running_job_is_renamed_and_its_use_is_listed() {
     assert_eq!(ended.name, "busy loop");
     assert_eq!(ended.usage, None);
 }
+
+/// The other end can be gone while what is sent still goes somewhere (a pipe's buffer).
+#[test]
+fn a_request_on_a_connection_that_ended_fails_instead_of_waiting_for_ever() {
+    let mut greeting = Vec::new();
+    let welcome = Welcome {
+        version: VERSION,
+        server: String::new(),
+        error: None,
+        info: None,
+    };
+    write_frame(&mut greeting, &Frame::json(Kind::Welcome, &welcome)).unwrap();
+    let client = Client::over(std::io::Cursor::new(greeting), std::io::sink()).unwrap();
+    let since = Instant::now();
+    while !client.is_closed() {
+        assert!(since.elapsed() < Duration::from_secs(10), "not ended");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let (tx, rx) = channel();
+    std::thread::spawn(move || tx.send(client.tcp("127.0.0.1", 1).map(drop)));
+    let result = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the request never came back");
+    assert_eq!(
+        result.unwrap_err().kind(),
+        std::io::ErrorKind::ConnectionAborted
+    );
+}

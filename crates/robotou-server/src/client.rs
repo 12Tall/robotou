@@ -122,7 +122,13 @@ impl Shared {
     fn send_request(&self, op: Op, waiter: Option<Sender<Reply>>) -> io::Result<()> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         if let Some(waiter) = waiter {
-            lock(&self.replies).insert(id, waiter);
+            let mut replies = lock(&self.replies);
+            // Looked at under the lock: [`Shared::end`] sets it before it clears the waiters, so
+            // one added here is either refused or cleared, never left waiting.
+            if self.ended.load(Ordering::Relaxed) {
+                return Err(other("the connection ended"));
+            }
+            replies.insert(id, waiter);
         }
         let sent = self.send(&Frame::json(Kind::Request, &Request { id, op }));
         if sent.is_err() {
