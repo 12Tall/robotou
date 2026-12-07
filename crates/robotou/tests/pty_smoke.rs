@@ -147,3 +147,43 @@ fn the_tree_follows_changes_also_after_the_server_went() {
     let _ = fs::remove_dir_all(&home);
     assert!(succeeded);
 }
+
+/// Where the robotou server cannot run apart (its folder cannot be made), robotou says so, shows the
+/// files, and a terminal still opens and runs commands.
+#[test]
+#[ignore = "starts the binary in a pseudo terminal; run explicitly"]
+fn a_terminal_opens_where_no_server_can_run_apart() {
+    let project = scratch_dir("no-server-project");
+    let home = scratch_dir("no-server-home");
+    fs::write(project.join("there.txt"), "").unwrap();
+    // A folder cannot be made in a file.
+    let file = home.join("file");
+    fs::write(&file, "").unwrap();
+    let session = format!("pty-no-server-{}", std::process::id());
+    let nowhere = file.join("run");
+    let env = [("ROBOTOU_SERVER_DIR", nowhere.as_path())];
+    let mut app = App::start_with(&project, &home, &session, true, &env);
+    app.wait_for("end with robotou");
+    app.wait_for("there.txt");
+    // Alt+F12: the terminal. What is typed before the shell reads is kept for it.
+    app.send(b"\x1b[24;3~");
+    app.wait_for(" terminal ");
+    app.send(b"echo made > made.txt\r");
+    let made = project.join("made.txt");
+    let since = Instant::now();
+    while !made.is_file() {
+        assert!(
+            since.elapsed() < TIMEOUT,
+            "the terminal ran nothing:\n{}",
+            app.contents()
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    app.send(b"\x1bq");
+    let succeeded = app.wait_exit();
+    let screen = app.contents();
+    drop(app);
+    let _ = fs::remove_dir_all(&project);
+    let _ = fs::remove_dir_all(&home);
+    assert!(succeeded, "robotou exited with an error:\n{screen}");
+}
