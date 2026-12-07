@@ -142,6 +142,56 @@ fn the_picker_lists_profiles_then_new_aliases_and_connects_the_choice() {
     assert!(status_line(&mut app).contains("SSH pi: connected"));
 }
 
+#[test]
+fn a_refused_key_asks_for_the_password_and_connects_again() {
+    let (mut app, fake) = app_with(Err(SshError::AuthRequired("denied".into())));
+    let askpass = Arc::new(robotou_remote::Askpass::new("robotou".into()));
+    app.remote.askpass = Some(askpass.clone());
+    let wanted = |wrong| robotou_remote::Wanted {
+        who: "deb@dev".into(),
+        wrong,
+    };
+    let screen = |app: &mut App| {
+        let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
+        terminal.draw(|frame| ui::render(frame, app)).unwrap();
+        terminal.backend().to_string()
+    };
+
+    // A host that takes no password either: nothing is asked.
+    app.execute("remote.open", vec!["dev".into()]).unwrap();
+    settle(&mut app);
+    assert!(matches!(app.mode, Mode::Normal), "{:?}", app.mode);
+
+    askpass.want("deb@dev", wanted(false));
+    app.tick();
+    assert!(screen(&mut app).contains("deb@dev did not take a key"));
+    // An empty password is not sent.
+    press(&mut app, KeyCode::Enter);
+    assert!(matches!(app.mode, Mode::Password(_)));
+    type_text(&mut app, "s3c");
+    app.handle_paste("ret\n");
+    let shown = screen(&mut app);
+    assert!(shown.contains("> ••••••"), "{shown}");
+    assert!(!shown.contains("s3c"), "{shown}");
+    assert!(!format!("{:?}", app.mode).contains("s3c"));
+
+    let before = fake.destinations.lock().unwrap().len();
+    press(&mut app, KeyCode::Enter);
+    assert!(matches!(app.mode, Mode::Normal));
+    assert!(app.remote.pending_open.is_some(), "the folder still opens");
+    settle(&mut app);
+    assert!(fake.destinations.lock().unwrap().len() > before);
+
+    // Refused: asked again, and Esc gives up.
+    askpass.want("deb@dev", wanted(true));
+    app.tick();
+    assert!(screen(&mut app).contains("refused that password"));
+    press(&mut app, KeyCode::Esc);
+    app.tick();
+    assert!(matches!(app.mode, Mode::Normal));
+    assert!(app.remote.pending_open.is_none());
+}
+
 /// The text in the palette, when it is open, without its `>`.
 fn cmdline_text(app: &App) -> String {
     match &app.mode {

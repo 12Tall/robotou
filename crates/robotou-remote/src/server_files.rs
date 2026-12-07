@@ -7,10 +7,10 @@
 
 use std::io;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use robotou_core::t;
 use robotou_core::workspace_fs::{DirEntry, FileSystemBackend, RelPath};
@@ -44,6 +44,18 @@ impl Drop for Link {
             let _ = child.wait();
         }
     }
+}
+
+/// The exit code of a child that closed its output, so is about to end; `None` if it does not.
+fn exit_code(child: &mut Child) -> Option<i32> {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(500) {
+        if let Ok(Some(status)) = child.try_wait() {
+            return status.code();
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    None
 }
 
 type Opener = Box<dyn Fn() -> io::Result<Link> + Send + Sync>;
@@ -85,9 +97,8 @@ impl HostLink {
         HostLink::new(move || {
             crate::ssh::check_destination(&destination)
                 .map_err(|e| io::Error::other(e.to_string()))?;
-            let mut command = Command::new(&ssh.options.program);
+            let (mut command, ticket) = ssh.command(&destination, ssh.args(&destination, &line));
             command
-                .args(ssh.args(&destination, &line))
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null());
@@ -101,11 +112,17 @@ impl HostLink {
             let stdin = child.stdin.take().expect("piped stdin");
             let stdout = child.stdout.take().expect("piped stdout");
             match Client::over(stdout, stdin) {
-                Ok(client) => Ok(Link {
-                    client,
-                    child: Some(child),
-                }),
+                Ok(client) => {
+                    ssh.done(ticket, false);
+                    Ok(Link {
+                        client,
+                        child: Some(child),
+                    })
+                }
                 Err(e) => {
+                    // A password the host no longer takes must not be sent with every request
+                    // that tries to connect again. 255 is ssh's own failure.
+                    ssh.done(ticket, exit_code(&mut child) == Some(255));
                     let _ = child.kill();
                     let _ = child.wait();
                     Err(e)

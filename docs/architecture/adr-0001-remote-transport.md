@@ -84,6 +84,9 @@ Add to `robotou-core`, with no dependency on remote code:
 - **Authentication must be non-interactive for background channels** (ssh-agent or unencrypted /
   agent-loaded keys). Password and passphrase prompts need a PTY-driven login step; M7.1 offers that
   only for the interactive terminal and reports `AuthRequired` elsewhere.
+  *Revised 2026-12-07:* passwords are asked for in a popup and given to `ssh` through
+  `SSH_ASKPASS`, with robotou as the helper (`robotou-remote/src/askpass.rs`), so every channel can
+  use them, on Windows too. They are held in memory only. Passphrases are still left to `ssh-add`.
 - **Multiplexing differs by platform.** On Linux/macOS robotou can use an `ssh` ControlMaster socket it
   owns, so the SFTP, exec and terminal channels share one authenticated connection. Windows OpenSSH
   does not support ControlMaster, so each channel is its own `ssh` process and authenticates separately.

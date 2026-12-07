@@ -106,6 +106,8 @@ pub struct RemoteState {
     /// connection's checks and git go through `transport`); a stand-in or a test's own config in
     /// tests.
     pub ssh: robotou_remote::OpenSsh,
+    /// The hosts' passwords, which both of these ask for; none in tests that do not set it.
+    pub askpass: Option<Arc<robotou_remote::Askpass>>,
     /// `remote server install` / `remove`.
     pub deploy: crate::remote_server::ServerDeploy,
     /// The connection was found down (unreachable) since it was last up: when it is up again,
@@ -118,10 +120,15 @@ pub struct RemoteState {
 impl RemoteState {
     /// No profiles, the user's SSH config, and the system `ssh`.
     pub fn new() -> RemoteState {
+        let askpass = crate::ssh_password::shared();
+        let ssh = robotou_remote::OpenSsh::new(robotou_remote::SshOptions {
+            askpass: askpass.clone(),
+            ..robotou_remote::SshOptions::default()
+        });
         RemoteState {
             hosts: Vec::new(),
             ssh_aliases: robotou_remote::hosts::user_ssh_config_hosts,
-            transport: Arc::new(robotou_remote::OpenSsh::default()),
+            transport: Arc::new(ssh.clone()),
             open_files: if cfg!(test) {
                 // A test never reaches a real host or the real data directory by accident.
                 |_, _| Err("this test did not set RemoteState::open_files".into())
@@ -162,7 +169,8 @@ impl RemoteState {
             path_checks: Default::default(),
             pending_open: None,
             forwards: Vec::new(),
-            ssh: robotou_remote::OpenSsh::default(),
+            ssh,
+            askpass,
             deploy: crate::remote_server::ServerDeploy::default(),
             was_down: false,
             shown: None,
@@ -577,6 +585,9 @@ impl App {
         match self.remote.connection.take() {
             Some(mut conn) => {
                 conn.disconnect();
+                if let Some(askpass) = &self.remote.askpass {
+                    askpass.forget(conn.destination());
+                }
                 self.notify(format!("SSH {}: disconnected", conn.destination()));
             }
             None => self.notify(t!("SSH: not connected")),
@@ -1118,6 +1129,7 @@ impl App {
                 _ => {}
             }
         }
+        dirty |= self.ask_for_password();
         if self.remote.pending_open.is_some() {
             let before = self.remote.workspace.is_some();
             self.open_pending_workspace();

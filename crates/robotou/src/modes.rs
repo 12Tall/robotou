@@ -29,6 +29,8 @@ pub enum Mode {
     Context(crate::context_menu::ContextMenu),
     /// The workspace picker is open.
     Workspaces(crate::workspaces::PickerState),
+    /// A host's password is asked for.
+    Password(crate::ssh_password::PasswordState),
 }
 
 impl Mode {
@@ -42,6 +44,7 @@ impl Mode {
             Mode::Ports(_) => "PORTS",
             Mode::Context(_) => "MENU",
             Mode::Workspaces(_) => "WORKSPACES",
+            Mode::Password(_) => "PASSWORD",
         }
     }
 
@@ -67,6 +70,9 @@ impl Mode {
                     ("?", "what to type"),
                     ("Esc", "close"),
                 ]
+            }
+            Mode::Password(_) => {
+                return vec![("Enter", "connect"), ("Ctrl+U", "clear"), ("Esc", "close")]
             }
             Mode::HostPicker(st) if st.open_workspace => vec![("Enter", "choose its folder")],
             Mode::HostPicker(_) => vec![("Enter", "connect")],

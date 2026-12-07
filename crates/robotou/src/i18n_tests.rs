@@ -105,6 +105,13 @@ fn chrome() -> BTreeSet<String> {
             ..HostPickerState::default()
         }),
         Mode::Ports(crate::ports::PortsState::default()),
+        Mode::Password(crate::ssh_password::PasswordState::new(
+            "dev",
+            robotou_remote::Wanted {
+                who: "deb@dev".into(),
+                wrong: false,
+            },
+        )),
     ];
     app.open_main_menu((0, 0));
     modes.push(std::mem::take(&mut app.mode));

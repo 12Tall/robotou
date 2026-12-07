@@ -778,6 +778,7 @@ impl App {
             Mode::Ports(_) => self.handle_ports_key(key),
             Mode::Workspaces(_) => self.handle_workspace_picker_key(key),
             Mode::Context(_) => self.handle_context_key(key),
+            Mode::Password(_) => self.handle_password_key(key),
         }
         self.note_editor_focus();
     }
@@ -807,6 +808,10 @@ impl App {
         self.changed = true;
         if matches!(self.mode, Mode::Palette(_)) {
             self.paste_in_palette(text);
+            return;
+        }
+        if let Mode::Password(state) = &mut self.mode {
+            state.paste(text);
             return;
         }
         if !matches!(self.mode, Mode::Normal) {

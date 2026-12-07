@@ -233,6 +233,76 @@ fn a_host_shell_outlives_a_dropped_connection() {
     assert!(conn.state().label().contains("remote server install"));
 }
 
+/// A host that refuses the key is asked about, a wrong password is not kept, and the right one
+/// also serves the runs after it. robotou itself is the helper `ssh` asks.
+#[test]
+#[ignore = "needs ci/sshd/start.sh"]
+fn a_host_without_the_key_takes_a_password() {
+    use robotou_remote::{Askpass, Connection, ConnectionState, SshError};
+    use std::sync::Arc;
+
+    const HOST: &str = "alpha-password";
+    let password = std::fs::read_to_string(config().with_file_name("password")).unwrap();
+    let askpass = Arc::new(Askpass::new(env!("CARGO_BIN_EXE_robotou").into()));
+    let transport = OpenSsh::new(SshOptions {
+        config_file: Some(config()),
+        askpass: Some(Arc::clone(&askpass)),
+        ..SshOptions::default()
+    });
+    let mut conn = Connection::new(HOST, Arc::new(transport.clone()));
+    let mut connect = || {
+        conn.connect();
+        wait_until("the connection settles", || {
+            conn.poll();
+            conn.state() != &ConnectionState::Connecting
+        });
+        conn.state().clone()
+    };
+    let refused = |state: &ConnectionState| {
+        matches!(
+            state,
+            ConnectionState::AuthRequired(SshError::AuthRequired(_))
+        )
+    };
+
+    let state = connect();
+    assert!(refused(&state), "{state:?}");
+    let wanted = askpass.take_wanted(HOST).expect("a password is wanted");
+    assert!(wanted.who.starts_with("robotou-pw@"), "{wanted:?}");
+    assert!(!wanted.wrong);
+
+    askpass.set(HOST, &wanted.who, "not it".to_string().into());
+    let state = connect();
+    assert!(refused(&state), "{state:?}");
+    assert!(askpass.take_wanted(HOST).expect("wanted again").wrong);
+
+    askpass.set(HOST, &wanted.who, password.into());
+    let state = connect();
+    let ConnectionState::Connected(caps) = &state else {
+        panic!("{state:?}");
+    };
+    assert_eq!(caps.home, "/home/robotou-pw");
+    assert_eq!(askpass.take_wanted(HOST), None);
+    // Files are a run of `ssh` of their own.
+    Sftp::spawn(transport.sftp_command(HOST).unwrap()).unwrap();
+
+    // An unknown host key is still refused, never put to the helper's user.
+    let mut unknown = Connection::new("alpha-unknown", Arc::new(transport));
+    unknown.connect();
+    wait_until("the connection settles", || {
+        unknown.poll();
+        unknown.state() != &ConnectionState::Connecting
+    });
+    assert!(
+        matches!(
+            unknown.state(),
+            ConnectionState::AuthRequired(SshError::HostKeyUnknown(_))
+        ),
+        "{:?}",
+        unknown.state()
+    );
+}
+
 /// A connection to the host that links to its server over `ssh … server stdio`, as the app's,
 /// once it has settled.
 fn connect(transport: &OpenSsh) -> robotou_remote::Connection {
