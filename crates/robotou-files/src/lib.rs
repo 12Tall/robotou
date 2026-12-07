@@ -9,7 +9,7 @@ pub mod tree;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use ratatui::buffer::Buffer as Screen;
 use ratatui::crossterm::event::{
@@ -75,11 +75,31 @@ pub struct FilesPane {
     moving: Option<(PathBuf, PathBuf)>,
 }
 
+type LocalFiles = dyn Fn(&Path) -> Arc<dyn FileSystemBackend> + Send + Sync;
+
+static LOCAL_FILES: RwLock<Option<Box<LocalFiles>>> = RwLock::new(None);
+
+/// Sets how the files of a folder on this machine are reached: through its robotou server.
+pub fn use_local_files(
+    files: impl Fn(&Path) -> Arc<dyn FileSystemBackend> + Send + Sync + 'static,
+) {
+    *LOCAL_FILES.write().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(files));
+}
+
+/// The files under `root` on this machine, as [`use_local_files`] says; in tests, which do not
+/// call it, read by this process with the code the server uses.
+fn local_files(root: &Path) -> Arc<dyn FileSystemBackend> {
+    match &*LOCAL_FILES.read().unwrap_or_else(|e| e.into_inner()) {
+        Some(files) => files(root),
+        None => Arc::new(LocalBackend::new(root)),
+    }
+}
+
 /// Lists the files under `root`, relative to it and sorted, for the go-to-file popup. Stops
 /// after `cap` entries have been visited, and skips `.git` and git-ignored paths. This walks the
 /// disk, so the app calls it off the UI thread.
 pub fn project_files(root: &Path, cap: usize) -> Vec<PathBuf> {
-    let mut files: Vec<PathBuf> = LocalBackend::new(root)
+    let mut files: Vec<PathBuf> = local_files(root)
         .list_files(cap)
         .unwrap_or_default()
         .iter()
@@ -97,7 +117,7 @@ impl FilesPane {
     /// A pane showing the tree under `root`, with the root expanded and its first entry
     /// selected.
     pub fn new(root: &Path) -> Self {
-        FilesPane::with_backend(root, Arc::new(LocalBackend::new(root)))
+        FilesPane::with_backend(root, local_files(root))
     }
 
     /// A pane whose listings come from `backend` (a remote host's, say). The rows are named by

@@ -18,9 +18,10 @@ use crate::place::Place;
 use crate::proto::{
     read_frame, write_frame, Closed, Environment, FileEntry, FileStat, FileVersion, Frame, Hello,
     HostInfo, Kind, Op, Opened, Reply, Request, SessionInfo, Signal, Welcome, WriteBase,
-    CAN_ENVIRONMENT, CHUNK, MAX_REPLY, VERSION,
+    BETWEEN_PATHS, CAN_ENVIRONMENT, CHUNK, MAX_REPLY, VERSION,
 };
 use crate::window::{Taken, Window};
+use robotou_core::workspace_fs::RelPath;
 
 /// How long a server just started has to begin accepting.
 pub(crate) const START_TIMEOUT: Duration = Duration::from_secs(10);
@@ -547,10 +548,23 @@ impl Client {
     }
 
     /// Every file under `root`, relative, after at most `cap` entries visited.
-    pub fn fs_walk(&self, root: &str, cap: usize) -> io::Result<Vec<String>> {
-        self.typed(Op::FsWalk {
+    pub fn fs_walk(&self, root: &str, cap: usize) -> io::Result<Vec<RelPath>> {
+        let answer = self.request(Op::FsWalk {
             root: root.into(),
             cap,
+            joined: true,
+        })?;
+        // A path this machine does not take is left out.
+        let path = |text: &str| RelPath::parse(text).ok();
+        Ok(match &answer {
+            Value::String(files) if files.is_empty() => Vec::new(),
+            Value::String(files) => files.split(BETWEEN_PATHS).filter_map(path).collect(),
+            // An older server.
+            Value::Array(files) => {
+                let files = files.iter().filter_map(Value::as_str);
+                files.filter_map(path).collect()
+            }
+            _ => return Err(other("the server did not answer with files")),
         })
     }
 

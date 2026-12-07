@@ -899,8 +899,17 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
             in_background(conn, rid, move || crate::files::list(&root, &dir, all));
             Ok(())
         }
-        Op::FsWalk { root, cap } => {
-            in_background(conn, rid, move || crate::files::walk(&root, cap));
+        Op::FsWalk { root, cap, joined } => {
+            in_background(conn, rid, move || {
+                let files = crate::files::walk(&root, cap)?;
+                Ok(if joined {
+                    let files: Vec<&str> = files.iter().map(RelPath::as_str).collect();
+                    files.join(crate::proto::BETWEEN_PATHS).into()
+                } else {
+                    let files = files.iter().map(|f| f.as_str().into()).collect();
+                    serde_json::Value::Array(files)
+                })
+            });
             Ok(())
         }
         Op::FsStat { path } => {

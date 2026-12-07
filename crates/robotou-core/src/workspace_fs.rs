@@ -46,7 +46,7 @@ impl RelPath {
         if text.starts_with('/') {
             return Err(RelPathError::Absolute(text.to_string()));
         }
-        if text.split('/').any(|part| !valid_component(part)) {
+        if !valid_components(text) {
             return Err(RelPathError::BadComponent(text.to_string()));
         }
         Ok(RelPath(text.to_string()))
@@ -86,6 +86,14 @@ impl RelPath {
     /// The workspace path of a local `path` under `root`. Only plain components are accepted,
     /// so `..` or a path outside `root` gives an error rather than a path that escapes.
     pub fn from_local(root: &Path, path: &Path) -> Result<RelPath, RelPathError> {
+        // The usual case, quickly: a large tree has many. Anything else is taken apart below.
+        #[cfg(unix)]
+        if let (Some(root), Some(path)) = (root.to_str(), path.to_str()) {
+            let rest = path.strip_prefix(root).and_then(|r| r.strip_prefix('/'));
+            if let Some(rest) = rest.filter(|rest| valid_components(rest)) {
+                return Ok(RelPath(rest.to_string()));
+            }
+        }
         let shown = || path.display().to_string();
         let rest = path
             .strip_prefix(root)
@@ -111,6 +119,21 @@ impl fmt::Display for RelPath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(if self.0.is_empty() { "." } else { &self.0 })
     }
+}
+
+/// Whether every part of `text` between `/` is a [`valid_component`], in one pass.
+fn valid_components(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let valid = |part: &[u8]| !matches!(part, [] | [b'.'] | [b'.', b'.'] | [_, b':']);
+    let mut start = 0;
+    for (at, byte) in bytes.iter().enumerate() {
+        match byte {
+            b'/' if valid(&bytes[start..at]) => start = at + 1,
+            b'/' | b'\\' | 0 => return false,
+            _ => {}
+        }
+    }
+    valid(&bytes[start..])
 }
 
 fn valid_component(part: &str) -> bool {
@@ -241,6 +264,25 @@ pub fn write_local(path: &Path, data: &[u8], overwrite: bool) -> io::Result<()> 
     written
 }
 
+/// Moves or renames `from` to `to` on this machine, never over something else.
+pub fn rename_local(from: &Path, to: &Path) -> io::Result<()> {
+    // `fs::rename` replaces a file on Unix: check first (a race with another program is possible,
+    // as in any file manager). On a case-insensitive disk `README.md` is already there when
+    // renaming `readme.md`: the same file, which may change case.
+    let same = || {
+        from.canonicalize()
+            .ok()
+            .is_some_and(|from| to.canonicalize().ok() == Some(from))
+    };
+    if std::fs::symlink_metadata(to).is_ok() && !same() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{} already exists", to.display()),
+        ));
+    }
+    std::fs::rename(from, to)
+}
+
 /// The backend for a root on this machine. Listings apply `.gitignore` rules, even outside a
 /// git repository, and always hide `.git`; other dotfiles are shown.
 #[derive(Debug, Clone)]
@@ -335,22 +377,7 @@ impl FileSystemBackend for LocalBackend {
     }
 
     fn rename(&self, from: &RelPath, to: &RelPath) -> io::Result<()> {
-        let (source, target) = (from.to_local(&self.root), to.to_local(&self.root));
-        // `fs::rename` replaces a file on Unix: check first (a race with another program is
-        // possible, as in any file manager). On a case-insensitive disk `README.md` is already
-        // there when renaming `readme.md`: the same file, which may change case.
-        let same = |a: &Path, b: &Path| {
-            a.canonicalize()
-                .ok()
-                .is_some_and(|a| b.canonicalize().ok() == Some(a))
-        };
-        if std::fs::symlink_metadata(&target).is_ok() && !same(&source, &target) {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!("{to} already exists"),
-            ));
-        }
-        std::fs::rename(source, target)
+        rename_local(&from.to_local(&self.root), &to.to_local(&self.root))
     }
 
     fn watch(&self) -> io::Result<Option<crate::watch::Watch<RelPath>>> {
@@ -436,6 +463,21 @@ mod tests {
     }
 
     #[test]
+    fn the_check_in_one_pass_agrees_with_the_one_by_part() {
+        let parts = [
+            "", ".", "..", "...", "a", "ab", "C:", "é:", "a:b", ":", ".git", "a\\b", "\0", "é",
+        ];
+        for a in parts {
+            assert_eq!(valid_components(a), valid_component(a), "{a:?}");
+            for b in parts {
+                let text = format!("{a}/{b}");
+                let by_part = valid_component(a) && valid_component(b);
+                assert_eq!(valid_components(&text), by_part, "{text:?}");
+            }
+        }
+    }
+
+    #[test]
     fn join_takes_one_component() {
         let src = RelPath::root().join("src").unwrap();
         assert_eq!(src.join("lib.rs").unwrap().as_str(), "src/lib.rs");
@@ -452,6 +494,9 @@ mod tests {
         assert_eq!(RelPath::from_local(root, &local).unwrap(), rel);
         assert_eq!(RelPath::from_local(root, root).unwrap(), RelPath::root());
         assert!(RelPath::from_local(root, Path::new("/work/other")).is_err());
+        assert!(RelPath::from_local(root, Path::new("/work/project2/a")).is_err());
+        let odd = RelPath::from_local(root, Path::new("/work/project/./src//main.rs"));
+        assert_eq!(odd.unwrap(), rel);
         assert!(RelPath::from_local(root, &root.join("..").join("other")).is_err());
     }
 

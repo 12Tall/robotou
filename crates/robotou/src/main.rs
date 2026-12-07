@@ -162,6 +162,11 @@ fn main() -> Result<()> {
         robotou_git::use_local_host(std::sync::Arc::new(
             robotou_remote::git::LocalServerGit::new(std::sync::Arc::clone(&link)),
         ));
+        let files = std::sync::Arc::clone(&link);
+        robotou_files::use_local_files(move |root| {
+            let link = std::sync::Arc::clone(&files);
+            std::sync::Arc::new(robotou_remote::server_files::ServerFiles::here(link, root))
+        });
         local_link = Some(link);
     }
     let opts = match parse_args(std::env::args().skip(1)) {

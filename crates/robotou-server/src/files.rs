@@ -35,9 +35,8 @@ pub fn list(root: &str, dir: &str, all: bool) -> io::Result<Vec<FileEntry>> {
 }
 
 /// Every file under `root`.
-pub fn walk(root: &str, cap: usize) -> io::Result<Vec<String>> {
-    let files = LocalBackend::new(Path::new(root)).list_files(cap)?;
-    Ok(files.into_iter().map(|f| f.as_str().to_string()).collect())
+pub fn walk(root: &str, cap: usize) -> io::Result<Vec<RelPath>> {
+    LocalBackend::new(Path::new(root)).list_files(cap)
 }
 
 fn mtime(meta: &fs::Metadata) -> Option<u32> {
@@ -113,10 +112,7 @@ pub fn mkdir(path: &str) -> io::Result<()> {
 
 /// Moves `from` to `to`, never over something.
 pub fn rename(from: &str, to: &str) -> io::Result<()> {
-    if fs::symlink_metadata(to).is_ok() {
-        return Err(exists(to));
-    }
-    fs::rename(from, to)
+    robotou_core::workspace_fs::rename_local(Path::new(from), Path::new(to))
 }
 
 /// Whether `path` under `root` stays there where links lead, for the agent and plugins; with
@@ -306,6 +302,7 @@ mod tests {
         assert!(all.contains(&"target".to_string()) && !all.contains(&".git".to_string()));
         let mut files = walk(&s(root), 100).unwrap();
         files.sort();
+        let files: Vec<&str> = files.iter().map(RelPath::as_str).collect();
         assert_eq!(files, [".gitignore", "src/main.rs"]);
         let found = search(&s(root), "src", "fn main", 10).unwrap();
         assert!(found.contains("src/main.rs:1:"), "{found}");

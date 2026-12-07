@@ -100,3 +100,50 @@ fn a_remote_session_is_refused_and_left_as_it_was() {
     assert!(succeeded, "robotou exited with an error:\n{screen}");
     assert_eq!(after, remote, "the remote session was written over");
 }
+
+/// The tree of the folder robotou was started in shows files made by other programs, also after
+/// the robotou server, which watches for it, was stopped and had to be started again.
+#[test]
+#[ignore = "starts the binary in a pseudo terminal; run explicitly"]
+fn the_tree_follows_changes_also_after_the_server_went() {
+    let project = scratch_dir("watch-project");
+    let home = scratch_dir("watch-home");
+    fs::write(project.join("there.txt"), "").unwrap();
+    let session = format!("pty-watch-{}", std::process::id());
+    let mut app = App::start(&project, &home, &session, true);
+    app.wait_for("there.txt");
+    // The watch starts in the background: a file made before it has is not seen.
+    let shows_new = |app: &mut App, name: &str| {
+        let since = Instant::now();
+        for n in 0.. {
+            fs::write(project.join(format!("{name}{n}")), "").unwrap();
+            thread::sleep(Duration::from_millis(500));
+            if app.contents().contains(name) {
+                return;
+            }
+            assert!(
+                since.elapsed() < Duration::from_secs(40),
+                "{name} is not shown:\n{}",
+                app.contents()
+            );
+        }
+    };
+    shows_new(&mut app, "first");
+    let stopped = std::process::Command::new(env!("CARGO_BIN_EXE_robotou"))
+        .args(["server", "stop"])
+        .env("ROBOTOU_HOME", &home)
+        .output()
+        .unwrap();
+    assert!(stopped.status.success(), "{stopped:?}");
+    shows_new(&mut app, "second");
+    app.send(b"\x1bq");
+    let succeeded = app.wait_exit();
+    drop(app);
+    let _ = std::process::Command::new(env!("CARGO_BIN_EXE_robotou"))
+        .args(["server", "stop"])
+        .env("ROBOTOU_HOME", &home)
+        .output();
+    let _ = fs::remove_dir_all(&project);
+    let _ = fs::remove_dir_all(&home);
+    assert!(succeeded);
+}

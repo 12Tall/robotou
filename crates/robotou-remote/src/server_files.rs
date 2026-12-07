@@ -166,6 +166,11 @@ impl ServerFiles {
         }
     }
 
+    /// The files of `root` on this machine, through its server on `link`.
+    pub fn here(link: Arc<HostLink>, root: &std::path::Path) -> ServerFiles {
+        ServerFiles::on(link, plain_drive_path(&root.to_string_lossy()))
+    }
+
     /// The files of `root` on `destination` through the server at `server` there, connected
     /// now, so a host whose robotou cannot serve them is known at once.
     pub fn connect(
@@ -187,6 +192,15 @@ impl ServerFiles {
         } else {
             format!("{}/{}", self.root.trim_end_matches('/'), rel.as_str())
         }
+    }
+}
+
+/// `\\?\C:\p`, as Windows gives a folder's full name, as `C:\p`: in the former `/` is no separator,
+/// and `cmd` does not start there but in the Windows folder.
+pub fn plain_drive_path(path: &str) -> &str {
+    match path.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest,
+        _ => path,
     }
 }
 
@@ -228,11 +242,7 @@ impl FileSystemBackend for ServerFiles {
     }
 
     fn list_files(&self, cap: usize) -> io::Result<Vec<RelPath>> {
-        let files = self.link.with(|c| c.fs_walk(&self.root, cap))?;
-        Ok(files
-            .iter()
-            .filter_map(|f| RelPath::parse(f).ok())
-            .collect())
+        self.link.with(|c| c.fs_walk(&self.root, cap))
     }
 
     fn read_file(&self, path: &RelPath, limit: u64) -> io::Result<Vec<u8>> {
@@ -354,6 +364,13 @@ impl RemoteFiles for ServerFiles {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_full_windows_name_is_made_plain() {
+        assert_eq!(plain_drive_path(r"\\?\C:\a b"), r"C:\a b");
+        assert_eq!(plain_drive_path(r"\\?\UNC\host\s"), r"\\?\UNC\host\s");
+        assert_eq!(plain_drive_path("/home/me"), "/home/me");
+    }
     use robotou_server::Place;
     use std::time::Duration;
 
