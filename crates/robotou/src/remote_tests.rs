@@ -1438,7 +1438,10 @@ fn a_save_that_ends_after_the_move_does_not_record_or_recreate_the_old_place() {
     std::fs::rename(host.root.join("src"), host.root.join("code")).unwrap();
     app.moved(root.join("src"), root.join("code"));
     // Moved again before the save ends, its result would not find the file.
-    let said = move_on_host(&mut app, "files.rename", &["code", "--to", "lib"]);
+    // Read at once: the end of the save is said at the next tick.
+    let again = ["code", "--to", "lib"].map(String::from).to_vec();
+    app.execute("files.rename", again).unwrap();
+    let said = message(&app);
     assert!(said.contains("being fetched or saved"), "{said}");
     host.hold_saves.store(false, Ordering::SeqCst);
     settle_files(&mut app);
