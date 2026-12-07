@@ -466,11 +466,11 @@ impl App {
                     self.pick_host(&host, open_workspace);
                 }
             }
-            Mode::Password(state) => {
+            popup @ (Mode::Password(_) | Mode::HostKey(_)) => {
                 if contains(area, ev.column, ev.row) {
-                    self.mode = Mode::Password(state);
+                    self.mode = popup;
                 } else {
-                    self.cancel_password();
+                    self.cancel_login();
                 }
             }
             _ => {}

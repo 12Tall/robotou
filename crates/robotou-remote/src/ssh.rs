@@ -2,8 +2,8 @@
 //!
 //! Every run is non-interactive: a host key that is unknown or changed, or a login that needs
 //! something robotou does not have, fails with a clear [`SshError`] instead of a prompt
-//! (`BatchMode=yes`, or with [`SshOptions::askpass`] a helper that answers password questions
-//! only). Host key checking is never relaxed. Agent and X11 forwarding are turned off.
+//! (`BatchMode=yes`, or with [`SshOptions::askpass`] a helper that answers with passwords typed and
+//! new host keys trusted by the user). Host key checking is never relaxed. Agent and X11 forwarding are turned off.
 
 use std::io::{self, Read};
 use std::path::PathBuf;
@@ -31,7 +31,8 @@ pub struct SshOptions {
     pub keepalive_count: u32,
     /// An SSH config file to use instead of `~/.ssh/config` (`ssh -F`); tests use their own.
     pub config_file: Option<PathBuf>,
-    /// Passwords for hosts that do not take a key; without it they are refused.
+    /// Passwords for hosts that do not take a key, and trust in new hosts; without it both are
+    /// refused.
     pub askpass: Option<Arc<Askpass>>,
 }
 

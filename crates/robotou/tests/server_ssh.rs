@@ -303,6 +303,60 @@ fn a_host_without_the_key_takes_a_password() {
     );
 }
 
+/// A host that is not in `known_hosts` is asked about, and `ssh` adds the key the user trusted, not
+/// another one.
+#[test]
+#[ignore = "needs ci/sshd/start.sh"]
+fn a_new_hosts_key_is_trusted_once_the_user_says_so() {
+    use robotou_remote::{Askpass, Connection, ConnectionState, NewKey, SshError};
+    use std::sync::Arc;
+
+    const HOST: &str = "alpha-new";
+    let known = config().with_file_name("known_new");
+    let _ = std::fs::remove_file(&known);
+    let askpass = Arc::new(Askpass::new(env!("CARGO_BIN_EXE_robotou").into()));
+    let transport = OpenSsh::new(SshOptions {
+        config_file: Some(config()),
+        askpass: Some(Arc::clone(&askpass)),
+        ..SshOptions::default()
+    });
+    let mut conn = Connection::new(HOST, Arc::new(transport));
+    let mut connect = || {
+        conn.connect();
+        wait_until("the connection settles", || {
+            conn.poll();
+            conn.state() != &ConnectionState::Connecting
+        });
+        conn.state().clone()
+    };
+    let unknown = |state: &ConnectionState| {
+        matches!(
+            state,
+            ConnectionState::AuthRequired(SshError::HostKeyUnknown(_))
+        )
+    };
+
+    let state = connect();
+    assert!(unknown(&state), "{state:?}");
+    let key = askpass.take_new_key(HOST).expect("a key to trust");
+    assert!(key.fingerprint.starts_with("SHA256:"), "{key:?}");
+
+    let other = NewKey {
+        fingerprint: "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+        ..key.clone()
+    };
+    askpass.trust(HOST, other);
+    let state = connect();
+    assert!(unknown(&state), "{state:?}");
+    assert!(!known.exists() || std::fs::read(&known).unwrap().is_empty());
+
+    askpass.trust(HOST, key);
+    let state = connect();
+    assert!(matches!(state, ConnectionState::Connected(_)), "{state:?}");
+    let added = std::fs::read_to_string(&known).unwrap();
+    assert!(added.contains("ssh-ed25519"), "{added:?}");
+}
+
 /// A connection to the host that links to its server over `ssh … server stdio`, as the app's,
 /// once it has settled.
 fn connect(transport: &OpenSsh) -> robotou_remote::Connection {

@@ -518,8 +518,10 @@ name = "Debian dev box"      # optional
 forwards = ["8080"]          # optional: ports forwarded while it is open
 ```
 
-robotou runs the system `ssh`: the host must already be in `known_hosts`, and host key checking is
-never turned off. Keys and the agent are tried first. When the host does not take them but takes a
+robotou runs the system `ssh`, and host key checking is never turned off. On the first connection to
+a host that is not in `known_hosts`, robotou shows its key's fingerprint; type `yes` to trust it, and
+`ssh` adds it. A host whose key **changed** is refused: find out why, and if it is right, remove the
+old key with `ssh-keygen -R <host>` and connect again. Keys and the agent are tried first. When the host does not take them but takes a
 password, robotou asks for it and connects again; a wrong one is asked for again, not resent. The
 password is kept in memory only, for reconnecting, until `ssh disconnect` or quitting. This needs
 OpenSSH 8.4 or newer here. A key's passphrase (use `ssh-add`) and one-time codes are not asked for.

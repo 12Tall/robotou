@@ -128,6 +128,10 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         Mode::Ports(state) => render_ports(frame, area, app, state),
         Mode::Workspaces(state) => render_workspace_picker(frame, area, state),
         Mode::Password(state) => render_password(frame, area, state),
+        Mode::HostKey(state) => {
+            let rows = state.rows();
+            render_popup(frame, area, " New host ", &state.text, &rows, rows.len());
+        }
         _ => {}
     }
     crate::tooltip::render(frame, area, app);

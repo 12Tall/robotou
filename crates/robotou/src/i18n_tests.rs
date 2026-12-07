@@ -115,6 +115,14 @@ fn chrome() -> BTreeSet<String> {
                 wrong: false,
             },
         )),
+        Mode::HostKey(crate::ssh_password::HostKeyState::new(
+            "dev",
+            robotou_remote::NewKey {
+                host: "dev".into(),
+                kind: "ED25519".into(),
+                fingerprint: "SHA256:x".into(),
+            },
+        )),
     ];
     app.open_main_menu((0, 0));
     modes.push(std::mem::take(&mut app.mode));

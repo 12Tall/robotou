@@ -1,5 +1,5 @@
-//! Asking for a host's password when it does not take a key: the popup, and connecting again with
-//! what was typed. `ssh` gets it through [`robotou_remote::askpass`].
+//! What a login needs of the user: a host's password when it does not take a key, and trust in the
+//! key of a host not seen before. The popups, and connecting again with the answer. `ssh` gets it through [`robotou_remote::askpass`].
 
 use std::sync::{Arc, OnceLock};
 
@@ -7,7 +7,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use robotou_core::clipboard::Clipboard;
 use robotou_core::i18n::tr;
 use robotou_core::t;
-use robotou_remote::{Askpass, ConnectionState, SshError, Wanted};
+use robotou_remote::{Askpass, ConnectionState, NewKey, SshError, Wanted};
 use zeroize::Zeroizing;
 
 use crate::app::App;
@@ -74,26 +74,120 @@ impl PasswordState {
     }
 }
 
+/// The popup that asks whether to trust a new host's key. `yes` is typed in full, so that a key
+/// pressed for something else never trusts a host.
+#[derive(Debug)]
+pub struct HostKeyState {
+    destination: String,
+    key: NewKey,
+    pub text: String,
+    /// Enter was pressed on something else than `yes`.
+    unclear: bool,
+}
+
+impl HostKeyState {
+    pub fn new(destination: &str, key: NewKey) -> HostKeyState {
+        HostKeyState {
+            destination: destination.into(),
+            key,
+            text: String::new(),
+            unclear: false,
+        }
+    }
+
+    /// What the popup says below the input.
+    pub fn rows(&self) -> Vec<String> {
+        let NewKey {
+            host,
+            kind,
+            fingerprint,
+        } = &self.key;
+        let mut rows = vec![
+            String::new(),
+            t!("First connection to {host}", host),
+            t!("Its {kind} key:", kind),
+            format!("  {fingerprint}"),
+            String::new(),
+            tr("Compare it with the host's own, then type yes to trust it").into(),
+            tr("ssh adds it to known_hosts").into(),
+        ];
+        if self.unclear {
+            rows.push(String::new());
+            rows.push(tr("Not trusted: type yes, or Esc to give up").into());
+        }
+        rows
+    }
+}
+
 impl App {
-    /// Opens the popup when the connection stopped for want of a password, once nothing else has
-    /// the keyboard. True when it opened.
-    pub(crate) fn ask_for_password(&mut self) -> bool {
+    /// Opens a popup when the connection stopped for want of a password or of trust in the host's
+    /// key, once nothing else has the keyboard. True when it opened.
+    pub(crate) fn ask_for_login(&mut self) -> bool {
         let (Some(conn), Some(askpass), Mode::Normal) =
             (&self.remote.connection, &self.remote.askpass, &self.mode)
         else {
             return false;
         };
-        if !matches!(
-            conn.state(),
-            ConnectionState::AuthRequired(SshError::AuthRequired(_))
-        ) {
-            return false;
-        }
-        let Some(wanted) = askpass.take_wanted(conn.destination()) else {
+        let destination = conn.destination();
+        let popup = match conn.state() {
+            ConnectionState::AuthRequired(SshError::AuthRequired(_)) => askpass
+                .take_wanted(destination)
+                .map(|wanted| Mode::Password(PasswordState::new(destination, wanted))),
+            ConnectionState::AuthRequired(SshError::HostKeyUnknown(_)) => askpass
+                .take_new_key(destination)
+                .map(|key| Mode::HostKey(HostKeyState::new(destination, key))),
+            _ => None,
+        };
+        let Some(popup) = popup else {
             return false;
         };
-        self.mode = Mode::Password(PasswordState::new(conn.destination(), wanted));
+        self.mode = popup;
         true
+    }
+
+    /// Keys of the host key popup: `yes` and Enter trusts it and connects, Esc gives up.
+    pub(crate) fn handle_host_key_key(&mut self, key: KeyEvent) {
+        let Mode::HostKey(state) = &mut self.mode else {
+            return;
+        };
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => {
+                self.mode = Mode::Normal;
+                self.cancel_login();
+            }
+            KeyCode::Enter if state.text.trim().eq_ignore_ascii_case("yes") => {
+                self.trust_host_key()
+            }
+            KeyCode::Enter => {
+                state.unclear = true;
+                state.text.clear();
+            }
+            KeyCode::Backspace => {
+                state.text.pop();
+            }
+            KeyCode::Char('u') if ctrl => state.text.clear(),
+            KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
+                state.text.push(c)
+            }
+            _ => {}
+        }
+    }
+
+    /// Connects again, trusting the key shown; a folder that was to open still does.
+    fn trust_host_key(&mut self) {
+        let Mode::HostKey(state) = std::mem::take(&mut self.mode) else {
+            return;
+        };
+        let (Some(conn), Some(askpass)) = (&mut self.remote.connection, &self.remote.askpass)
+        else {
+            return;
+        };
+        if conn.destination() != state.destination {
+            return;
+        }
+        askpass.trust(&state.destination, state.key);
+        conn.connect();
     }
 
     /// Keys of the password popup: Enter connects with it, Esc gives up.
@@ -105,7 +199,7 @@ impl App {
         match key.code {
             KeyCode::Esc => {
                 self.mode = Mode::Normal;
-                self.cancel_password();
+                self.cancel_login();
             }
             KeyCode::Enter if !state.text.is_empty() => self.use_password(),
             KeyCode::Backspace => {
@@ -141,9 +235,9 @@ impl App {
         conn.connect();
     }
 
-    /// No password: the status line goes on saying that the login needs one, and nothing opens
-    /// by itself later.
-    pub(crate) fn cancel_password(&mut self) {
+    /// No answer: the status line goes on saying what the login needs, and nothing opens by itself
+    /// later.
+    pub(crate) fn cancel_login(&mut self) {
         self.remote.pending_open = None;
     }
 }
