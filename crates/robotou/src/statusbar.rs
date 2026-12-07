@@ -94,24 +94,22 @@ impl App {
             return false;
         }
         self.git_badge.asked = Some(Instant::now());
-        let repo = match self.host_access() {
-            Some(access) => access.git(),
-            None => robotou_git::GitRepo::discover(&self.files_root()),
-        };
-        let Some(repo) = repo else {
-            let changed = self.git_badge.badge.is_some();
-            self.git_badge.badge = None;
-            return changed;
-        };
+        let (access, root) = (self.host_access(), self.files_root());
         let (tx, rx) = channel();
+        // The search for the repository too: it can have to start the server first.
         std::thread::spawn(move || {
-            let badge = repo.branch().map(|branch| {
+            let repo = match access {
+                Some(access) => access.git(),
+                None => robotou_git::GitRepo::discover(&root),
+            };
+            let badge = repo.and_then(|repo| {
+                let branch = repo.branch()?;
                 let (ahead, behind) = repo.ahead_behind().unwrap_or((0, 0));
-                GitBadge {
+                Some(GitBadge {
                     branch,
                     ahead,
                     behind,
-                }
+                })
             });
             let _ = tx.send(badge);
         });

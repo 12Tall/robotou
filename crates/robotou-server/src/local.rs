@@ -119,6 +119,23 @@ fn on_a_thread() -> io::Result<Client> {
     Ok(client)
 }
 
+/// Stops the server on a thread of this process, if one runs, and waits for its folder to go: for
+/// when robotou quits.
+pub fn end() {
+    let running = RUNNING
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    let Some(place) = running else { return };
+    if let Ok(client) = Client::connect(&place) {
+        let _ = client.stop();
+    }
+    let since = std::time::Instant::now();
+    while place.dir().exists() && since.elapsed() < std::time::Duration::from_secs(2) {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 /// A new folder of this process's own among the temporary files, which others cannot have made
 /// before.
 fn private_dir() -> io::Result<PathBuf> {

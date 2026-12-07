@@ -53,6 +53,7 @@ insta.workspace = true
 portable-pty.workspace = true
 vt100.workspace = true
 robotou-agent = { path = "../robotou-agent", features = ["testing"] }
+robotou-git = { path = "../robotou-git", features = ["testing"] }
 robotou-plugin = { path = "../robotou-plugin", features = ["testing"] }
 robotou-mail = { path = "../robotou-mail", features = ["testing"] }
 robotou-browser = { path = "../robotou-browser", features = ["testing"] }

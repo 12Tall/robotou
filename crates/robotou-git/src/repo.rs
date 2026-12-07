@@ -3,6 +3,7 @@
 //! touches the screen; the worker thread calls these methods and sends the results back.
 
 use std::path::{Path, PathBuf};
+#[cfg(any(test, feature = "testing"))]
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
@@ -68,7 +69,7 @@ pub struct GitOutput {
     pub stderr: Vec<u8>,
 }
 
-/// Where git runs: this machine ([`LocalGit`]), or a remote host whose working tree is seen here
+/// Where git runs: this machine (see [`use_local_host`]), or a remote host whose working tree is seen here
 /// through a local cache. Directories are always given, and returned, as local paths.
 pub trait GitHost: Send + Sync {
     /// Runs `git args` in `dir`, never prompting, without a pager or optional locks.
@@ -92,10 +93,49 @@ pub trait GitHost: Send + Sync {
     fn available(&self) -> bool;
 }
 
-/// Git on this machine.
+/// Git on this machine, as robotou set it at its start.
+static LOCAL_HOST: std::sync::RwLock<Option<Arc<dyn GitHost>>> = std::sync::RwLock::new(None);
+
+/// Sets how git runs on this machine: through its robotou server.
+pub fn use_local_host(host: Arc<dyn GitHost>) {
+    *LOCAL_HOST.write().unwrap_or_else(|e| e.into_inner()) = Some(host);
+}
+
+/// How git runs on this machine.
+pub fn local_host() -> Arc<dyn GitHost> {
+    let set = LOCAL_HOST.read().unwrap_or_else(|e| e.into_inner()).clone();
+    #[cfg(any(test, feature = "testing"))]
+    let unset = LocalGit;
+    #[cfg(not(any(test, feature = "testing")))]
+    let unset = NoGit;
+    set.unwrap_or_else(|| Arc::new(unset))
+}
+
+/// Before [`use_local_host`]: no git.
+#[cfg(not(any(test, feature = "testing")))]
+struct NoGit;
+
+#[cfg(not(any(test, feature = "testing")))]
+impl GitHost for NoGit {
+    fn run(&self, _: &Path, _: &[&str]) -> std::io::Result<GitOutput> {
+        Err(std::io::Error::other("git is not set up"))
+    }
+
+    fn null_device(&self) -> &'static str {
+        "/dev/null"
+    }
+
+    fn available(&self) -> bool {
+        false
+    }
+}
+
+/// Git as a child of this process, for tests.
+#[cfg(any(test, feature = "testing"))]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LocalGit;
 
+#[cfg(any(test, feature = "testing"))]
 impl GitHost for LocalGit {
     fn run(&self, dir: &Path, args: &[&str]) -> std::io::Result<GitOutput> {
         let out = Command::new("git")
@@ -149,7 +189,7 @@ impl GitRepo {
     /// The repository that contains `path` (a file or a directory) on this machine, or `None`
     /// when there is no repository or no `git` program.
     pub fn discover(path: &Path) -> Option<GitRepo> {
-        GitRepo::discover_with(path, Arc::new(LocalGit))
+        GitRepo::discover_with(path, local_host())
     }
 
     /// The repository that contains the local path `path` as `host` sees it.
@@ -412,7 +452,8 @@ fn failure_text(args: &[&str], out: &GitOutput) -> String {
     format!("git {}: {detail}", args.first().unwrap_or(&""))
 }
 
-/// True when a `git` program can be run at all.
+/// True when a `git` program can be run at all, for tests.
+#[cfg(any(test, feature = "testing"))]
 pub fn git_available() -> bool {
     Command::new("git")
         .arg("--version")

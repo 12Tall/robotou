@@ -156,7 +156,11 @@ fn main() -> Result<()> {
         std::process::exit(robotou_server::cli::main(&args[1..]));
     }
     if let Ok(exe) = std::env::current_exe() {
-        robotou_term::kept::use_server(exe);
+        robotou_term::kept::use_server(exe.clone());
+        let link = std::sync::Arc::new(robotou_remote::HostLink::local(&exe));
+        robotou_git::use_local_host(std::sync::Arc::new(
+            robotou_remote::git::LocalServerGit::new(link),
+        ));
     }
     let opts = match parse_args(std::env::args().skip(1)) {
         Ok(Parsed::Run(opts)) => opts,
@@ -239,6 +243,7 @@ fn main() -> Result<()> {
     };
     // The screen is the shell's again before saying anything.
     drop(guard);
+    robotou_server::local::end();
     if detached && result.is_ok() {
         println!(
             "{}",
