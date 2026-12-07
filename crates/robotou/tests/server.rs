@@ -151,7 +151,7 @@ fn a_kept_shell_outlives_its_attach_and_shows_again() {
     // The shell runs on, shown nowhere.
     wait_until("the session is not listed unshown", || {
         let (code, out) = server(&dir, &["list"]);
-        let list = robotou_core::tmux::parse_list(&out);
+        let list = robotou_core::sessions::parse_list(&out);
         code == 0 && list.iter().any(|s| s.name == "kept-1" && s.clients == 0)
     });
 
@@ -468,5 +468,80 @@ fn a_file_is_opened_and_saved_through_the_server() {
     wait_until("the server stopped", || {
         server(&dir.join("run"), &["status"]).0 == 3
     });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A terminal pane as robotou has it, with its shells kept, drawn once so that they start.
+fn kept_pane(state: Option<&serde_json::Value>, root: &Path) -> robotou_term::TerminalPane {
+    use robotou_core::Pane as _;
+    let mut pane = match state {
+        Some(state) => robotou_term::TerminalPane::from_state(state),
+        None => robotou_term::TerminalPane::new(root.to_path_buf()),
+    };
+    let mut ctx = robotou_core::Ctx::new();
+    pane.run_command("term.keep_running", &["on".into()], &mut ctx);
+    let area = ratatui::layout::Rect::new(0, 0, 100, 24);
+    pane.render(area, &mut ratatui::buffer::Buffer::empty(area), true);
+    pane
+}
+
+#[test]
+#[ignore = "starts a detached server process; run explicitly"]
+fn kept_shells_outlive_their_pane_and_are_not_shared() {
+    use robotou_core::Pane as _;
+    let dir = std::env::temp_dir().join(format!("robotou-kept-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let project = dir.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let run = dir.join("run");
+    robotou_term::kept::use_server_at(robotou_server::Place::at(run.clone()), EXE.into());
+    let mut ctx = robotou_core::Ctx::new();
+    let names = |pane: &robotou_term::TerminalPane| -> Vec<String> {
+        pane.kept_sessions().into_iter().map(|(_, k)| k).collect()
+    };
+    let alive = |name: &str| robotou_term::kept::list().iter().any(|s| s.name == name);
+    let shows = |pane: &mut robotou_term::TerminalPane| {
+        pane.tick();
+        let shown = pane.recent_output(20).unwrap_or_default();
+        shown.contains("kept-marker")
+    };
+
+    let mut first = kept_pane(None, &project);
+    let name = names(&first)[0].clone();
+    wait_until("the shell is shown", || {
+        first.tick();
+        robotou_term::kept::attached(&name)
+    });
+    first.run_command("term.paste", &["echo kept-marker".into()], &mut ctx);
+    wait_until("the shell echoes", || shows(&mut first));
+    let state = first.save_state();
+
+    // A second robotou in the same folder, resuming the same session, gets a shell of its own.
+    let mut second = kept_pane(Some(&state), &project);
+    let other = names(&second)[0].clone();
+    assert_ne!(other, name, "the shell the first one shows is left to it");
+    // Asked for by name (the Sessions tab), it is shown there too, in one sub-tab.
+    for _ in 0..2 {
+        second.run_command("term.attach_kept", std::slice::from_ref(&name), &mut ctx);
+        assert_eq!(names(&second), [other.clone(), name.clone()]);
+    }
+    wait_until("it is shown in both", || shows(&mut second));
+
+    // Both go, as with `detach`: the shells stay, and the next start shows the first one again.
+    drop(first);
+    drop(second);
+    wait_until("nothing shows it", || !robotou_term::kept::attached(&name));
+    assert!(alive(&name) && alive(&other));
+    let mut again = kept_pane(Some(&state), &project);
+    assert_eq!(names(&again), std::slice::from_ref(&name));
+    wait_until("its screen is back", || shows(&mut again));
+
+    // `quit` ends its shells, not another robotou's.
+    again.run_command("term.end_kept", &[], &mut ctx);
+    wait_until("the shell ended", || !alive(&name));
+    assert!(alive(&other));
+    drop(again);
+    assert_eq!(server(&run, &["stop"]).0, 0);
+    wait_until("the server stopped", || server(&run, &["status"]).0 == 3);
     let _ = std::fs::remove_dir_all(&dir);
 }

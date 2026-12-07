@@ -209,7 +209,7 @@ fn a_windows_host_keeps_terminals_and_serves_files() {
     );
     let list = || {
         let out = run(&format!("{} 2>nul", cmd_call(&server, &["server", "list"])));
-        robotou_core::tmux::parse_list(&text(&out))
+        robotou_core::sessions::parse_list(&text(&out))
     };
     let mut first = Attach::start(&attach);
     first.send("set /a 6*7+1000\r");

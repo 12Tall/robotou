@@ -1,5 +1,5 @@
 //! The Sessions tab (`sessions`, ≡ → Terminal sessions): what robotou keeps for the workspace.
-//! Its terminal sessions kept in tmux, here and on its host, with whether a terminal shows them,
+//! Its kept terminal sessions, here and on its host, with whether a terminal shows them,
 //! how long they have been idle, the program in front and the folder; its kept jobs on the host
 //! (M8-5c), with how they stand, how long they ran and how much they wrote; and what runs for it
 //! while connected (language servers, the debugger, port forwards). Enter shows a session in the
@@ -17,10 +17,10 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget};
 use robotou_core::clipboard::Clipboard;
 use robotou_core::i18n::{pad, tr};
-use robotou_core::t;
-use robotou_core::tmux::{
+use robotou_core::sessions::{
     short_duration, short_size, AttachedRow, JobRow, SessionPlace, SessionRow, SessionsView,
 };
+use robotou_core::t;
 use robotou_core::{Ctx, Handled, Pane, PaneEvent, PaneKind};
 
 use super::list::{enter, menu_item, render_rows, row_tip, ListCursor, ListMouse, OPEN};
@@ -785,13 +785,13 @@ impl Pane for SessionsPane {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use robotou_core::tmux::TmuxSession;
+    use robotou_core::sessions::KeptSession;
     use robotou_core::Request;
 
     fn row(place: SessionPlace, name: &str, here: bool, clients: u32) -> SessionRow {
         SessionRow {
             place,
-            session: TmuxSession {
+            session: KeptSession {
                 name: name.into(),
                 clients,
                 activity: 0,

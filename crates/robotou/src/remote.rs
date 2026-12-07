@@ -49,7 +49,7 @@ pub(crate) struct PendingOpen {
 /// The remote workspace that is open.
 pub struct RemoteWorkspace {
     pub destination: String,
-    /// The profile id, or the destination: names the cache and the tmux session.
+    /// The profile id, or the destination: names the cache and the session.
     pub key: String,
     /// The terminal sub-tabs opened on the host, the first by `remote terminal`.
     pub terminals: Vec<String>,
@@ -271,10 +271,10 @@ impl Default for RemoteState {
     }
 }
 
-/// The tmux session on the host of a workspace's terminal: `robotou-<key>-<folder>-<hash>`, or
+/// The session on the host of a workspace's terminal: `robotou-<key>-<folder>-<hash>`, or
 /// with the extra part of its name (`…-<hash>-<extra>`). The folder and a hash of the whole root
 /// are in it, so two workspaces on one host (in one robotou or two) never share a shell.
-pub(crate) fn host_tmux_name(key: &str, root: &str, extra: Option<&str>) -> String {
+pub(crate) fn host_session_name(key: &str, root: &str, extra: Option<&str>) -> String {
     // FNV-1a: stable across builds, unlike the standard hasher, so a session is found again.
     let mut hash: u32 = 0x811c_9dc5;
     for byte in root.bytes() {
@@ -290,15 +290,14 @@ pub(crate) fn host_tmux_name(key: &str, root: &str, extra: Option<&str>) -> Stri
         None => base,
         Some(extra) => format!("{base}-{}", safe_name(extra)),
     };
-    // As tmux stores it: it turns `.` and `:` into `_` (they separate window and pane in a
-    // target), so a host such as `100.96.0.2` is found again by this name.
+    // As tmux, which kept these before, stored it, so that names stay the same.
     name.replace(['.', ':'], "_")
 }
 
 /// Whether `name` is one of the workspace's terminals on the host (`key`, `root`): the first or
-/// another one (see [`host_tmux_name`]). Its extra part, `""` for the first.
-pub(crate) fn host_tmux_extra<'a>(key: &str, root: &str, name: &'a str) -> Option<&'a str> {
-    let base = host_tmux_name(key, root, None);
+/// another one (see [`host_session_name`]). Its extra part, `""` for the first.
+pub(crate) fn host_session_extra<'a>(key: &str, root: &str, name: &'a str) -> Option<&'a str> {
+    let base = host_session_name(key, root, None);
     let rest = name.strip_prefix(&base)?;
     match rest {
         "" => Some(""),
@@ -309,7 +308,7 @@ pub(crate) fn host_tmux_extra<'a>(key: &str, root: &str, name: &'a str) -> Optio
 /// Whether `name` is a terminal of `key`'s host under the names robotou gave before each folder
 /// had its own (`robotou-<key>`, `robotou-<key>-<extra>`): one for no folder, which nothing
 /// reattaches now. Another folder's session (`…-<folder>-<8 hex>`) is not one.
-pub(crate) fn old_host_tmux_name(key: &str, name: &str) -> bool {
+pub(crate) fn old_host_session_name(key: &str, name: &str) -> bool {
     let base = format!("robotou-{}", safe_name(key)).replace(['.', ':'], "_");
     let Some(rest) = name.strip_prefix(&base) else {
         return false;
@@ -332,7 +331,7 @@ pub(crate) fn terminal_extra(key: &str, name: &str) -> Option<String> {
 /// (M8-5): `[name, robotou:host, <session>, <folder>]`. `extra` names any but the first
 /// terminal (`2`, `3`, or a name of the user's): its sub-tab and its own session.
 fn host_terminal(ws: &RemoteWorkspace, extra: Option<&str>) -> Vec<String> {
-    let session = host_tmux_name(&ws.key, &ws.root, extra);
+    let session = host_session_name(&ws.key, &ws.root, extra);
     let dir = if ws.windows {
         robotou_remote::windows::native_path(&ws.root)
     } else {
@@ -774,7 +773,7 @@ impl App {
     }
 
     /// `remote terminal`: a terminal on the host in the workspace's root, kept by the host's
-    /// robotou server as the workspace's own session (see [`host_tmux_name`]), made or shown
+    /// robotou server as the workspace's own session (see [`host_session_name`]), made or shown
     /// again: what runs in it keeps running when the connection drops, and the terminal shows it
     /// again by itself once the host is back.
     pub(crate) fn remote_terminal(&mut self) {
@@ -877,7 +876,7 @@ impl App {
     }
 
     /// Closes a workspace's terminal sub-tabs on the host, and makes new terminals local again.
-    /// tmux keeps the sessions on the host, so `remote terminal` reattaches to them later.
+    /// The host's server keeps the sessions, so `remote terminal` reattaches to them later.
     fn close_remote_terminals(&mut self, terminals: &[String]) {
         for name in terminals {
             self.run_on_terminal("term.close_named", std::slice::from_ref(name));
@@ -1021,7 +1020,7 @@ impl App {
             .drain(..)
             .filter_map(|name| terminal_extra(&ws.key, &name))
             .map(|extra| {
-                host_tmux_name(
+                host_session_name(
                     &ws.key,
                     &ws.root,
                     (!extra.is_empty()).then_some(extra.as_str()),
@@ -1210,7 +1209,7 @@ mod tests {
         let args = host_terminal(&ws, None);
         assert_eq!(args[0], "dev (remote)");
         assert_eq!(args[1], robotou_term::session::HOST_PROGRAM);
-        assert_eq!(args[2], host_tmux_name("dev", "/srv/p", None));
+        assert_eq!(args[2], host_session_name("dev", "/srv/p", None));
         assert_eq!(args[3], "/srv/p");
         let mut ws = workspace("dev", "/C:/Users/me/my proj");
         ws.windows = true;

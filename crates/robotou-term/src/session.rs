@@ -114,7 +114,7 @@ pub struct TermSession {
     status: Option<portable_pty::ExitStatus>,
     /// Set for a session that is started again after a lost connection (a remote terminal).
     pub relaunch: Option<crate::relaunch::Relaunch>,
-    /// The local tmux session its shell is kept in (see [`crate::kept`]).
+    /// The local session its shell is kept in (see [`crate::kept`]).
     pub kept: Option<String>,
 }
 
@@ -145,8 +145,7 @@ impl TermSession {
             cmd.cwd(cwd);
         }
         cmd.env("TERM", "xterm-256color");
-        // robotou may itself run inside tmux; its own tmux client must not take that for
-        // nesting by mistake.
+        // robotou may itself run inside tmux, but what runs in this terminal does not.
         cmd.env_remove("TMUX");
         let child = pair
             .slave

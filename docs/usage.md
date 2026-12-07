@@ -300,8 +300,11 @@ needs it, it keeps the shells (and what runs in them) with their screens, and it
 minute after its last shell ends. `robotou server list`, `kill <name>`, `stop` and `status` work
 from any terminal; `robotou server uninstall` stops it and removes its files. A server left by an
 older robotou (before M8) is replaced when it keeps no shells; while it keeps some, new shells say
-so, and `robotou server stop` ends them (`status` counts them). Shells that robotou kept in tmux
-before (`tmux -L robotou`) stay there and are still reattached and listed:
+so, and `robotou server stop` ends them (`status` counts them). Shells that a much older robotou
+kept in tmux are left running there but not shown any more; while there are some, robotou says so at
+start. See them with `tmux -L robotou attach`, or end them all with `tmux -L robotou kill-server`.
+
+With the shells kept:
 
 - `detach` (Ctrl+Alt+D) quits and leaves the shells running, here and on a host; what runs in
   them goes on;
@@ -360,7 +363,7 @@ forwards, with how each stands; `c` copies one, `R` restarts a language server, 
 stopped with its own command (`lsp`, `debug`, `ports`).
 
 A kept shell scrolls back in the pane as any other; after a reattach the scrollback starts at the
-screen it shows again (a shell still in tmux uses tmux's copy mode instead). `[terminal]
+screen it shows again. `[terminal]
 keep_running = false` in `config.toml` turns keeping off: shells then end with robotou, as do
 debug sessions and language servers.
 
@@ -662,8 +665,7 @@ While a remote workspace is open:
 files workspaces. robotou notices a host without `sh` and asks it again as Windows. Give the root as
 `C:\work\app`, `~\src` or a folder under your profile. The files tree, editing and saving,
 `remote server install` (`%USERPROFILE%\.robotou\bin\robotou.exe`, Windows x86_64) and
-`remote server remove` work as above. The terminal is kept by robotou's server (Windows has no
-tmux). The files go through the server, and the git panel, language servers (found on the
+`remote server remove` work as above. The terminal is kept by robotou's server. The files go through the server, and the git panel, language servers (found on the
 host's PATH, `<name>.cmd` too), the debugger, and the agent's `search_text`, `git_status` and
 `git_diff` work too, and the agent's `run_command` runs its command in `cmd` there (the agent is
 told so). A host whose default shell is PowerShell is not supported yet.

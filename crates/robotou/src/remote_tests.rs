@@ -2814,7 +2814,7 @@ fn workspace_with_two_terminals(tag: &str) -> (App, robotou_server::Client) {
     let (_link, client, run) = host_with_server(tag);
     let cwd = run.to_string_lossy().into_owned();
     for extra in [None, Some("2")] {
-        let name = crate::remote::host_tmux_name("dev", "/home/deb/p", extra);
+        let name = crate::remote::host_session_name("dev", "/home/deb/p", extra);
         // Kept by the server once made; the app's sub-tabs show them.
         client.attach(&name, &cwd, "sh", 24, 80).unwrap().detach();
     }
@@ -2852,8 +2852,8 @@ fn detach_leaves_the_hosts_terminals_running_and_remembers_them() {
 }
 
 #[test]
-fn host_tmux_names_are_as_tmux_stores_them() {
-    let name = crate::remote::host_tmux_name("me@10.0.0.2", "/srv/my.app", Some("v1.2"));
+fn host_session_names_are_safe_to_type() {
+    let name = crate::remote::host_session_name("me@10.0.0.2", "/srv/my.app", Some("v1.2"));
     assert!(name.starts_with("robotou-me_10_0_0_2-my_app-"), "{name}");
     assert!(name.ends_with("-v1_2"), "{name}");
     assert!(!name.contains(['.', ':']), "{name}");
@@ -2861,14 +2861,22 @@ fn host_tmux_names_are_as_tmux_stores_them() {
 
 #[test]
 fn two_workspaces_on_one_host_never_share_a_terminal() {
-    use crate::remote::host_tmux_name;
-    let a = host_tmux_name("dev", "/home/deb/a", None);
-    assert_eq!(a, host_tmux_name("dev", "/home/deb/a", None), "found again");
-    assert_ne!(a, host_tmux_name("dev", "/home/deb/b", None));
-    assert_ne!(a, host_tmux_name("dev", "/srv/a", None), "same folder name");
-    assert_ne!(a, host_tmux_name("dev", "/home/deb/a", Some("2")));
-    assert_ne!(a, host_tmux_name("prod", "/home/deb/a", None));
-    assert!(host_tmux_name("dev", "/", None).starts_with("robotou-dev-root-"));
+    use crate::remote::host_session_name;
+    let a = host_session_name("dev", "/home/deb/a", None);
+    assert_eq!(
+        a,
+        host_session_name("dev", "/home/deb/a", None),
+        "found again"
+    );
+    assert_ne!(a, host_session_name("dev", "/home/deb/b", None));
+    assert_ne!(
+        a,
+        host_session_name("dev", "/srv/a", None),
+        "same folder name"
+    );
+    assert_ne!(a, host_session_name("dev", "/home/deb/a", Some("2")));
+    assert_ne!(a, host_session_name("prod", "/home/deb/a", None));
+    assert!(host_session_name("dev", "/", None).starts_with("robotou-dev-root-"));
 }
 
 #[cfg(unix)]
@@ -2892,7 +2900,7 @@ fn resuming_reattaches_the_terminals_left_on_the_host() {
     let (_link, client, run) = host_with_server("resume");
     let cwd = run.to_string_lossy().into_owned();
     for extra in [None, Some("2")] {
-        let name = crate::remote::host_tmux_name("dev", "/home/deb/p", extra);
+        let name = crate::remote::host_session_name("dev", "/home/deb/p", extra);
         client.attach(&name, &cwd, "sh", 24, 80).unwrap().detach();
     }
     let mut app = App::new_with_root(&scratch("local-resume"));
@@ -3136,12 +3144,12 @@ fn a_database_on_the_host_opens_from_the_files_tree_and_from_the_sql_form() {
 #[cfg(unix)]
 #[test]
 fn the_sessions_tab_lists_the_workspaces_host_terminals_and_ends_one_after_asking() {
-    use crate::remote::host_tmux_name;
+    use crate::remote::host_session_name;
     let (_link, client, run) = host_with_server("sessions-tab");
     let cwd = run.to_string_lossy().into_owned();
-    let first = host_tmux_name("dev", "/home/deb/p", None);
-    let second = host_tmux_name("dev", "/home/deb/p", Some("2"));
-    let other_folder = host_tmux_name("dev", "/home/deb/q", None);
+    let first = host_session_name("dev", "/home/deb/p", None);
+    let second = host_session_name("dev", "/home/deb/p", Some("2"));
+    let other_folder = host_session_name("dev", "/home/deb/q", None);
     for name in [
         &first,
         &second,
@@ -3199,24 +3207,33 @@ fn the_sessions_tab_lists_the_workspaces_host_terminals_and_ends_one_after_askin
 
 #[test]
 fn host_sessions_are_told_apart_by_workspace_and_old_names() {
-    use crate::remote::{host_tmux_extra, host_tmux_name, old_host_tmux_name};
-    let first = host_tmux_name("dev", "/home/deb/p", None);
-    let named = host_tmux_name("dev", "/home/deb/p", Some("build"));
-    assert_eq!(host_tmux_extra("dev", "/home/deb/p", &first), Some(""));
-    assert_eq!(host_tmux_extra("dev", "/home/deb/p", &named), Some("build"));
-    assert_eq!(host_tmux_extra("dev", "/home/deb/q", &first), None);
+    use crate::remote::{host_session_extra, host_session_name, old_host_session_name};
+    let first = host_session_name("dev", "/home/deb/p", None);
+    let named = host_session_name("dev", "/home/deb/p", Some("build"));
+    assert_eq!(host_session_extra("dev", "/home/deb/p", &first), Some(""));
     assert_eq!(
-        host_tmux_extra("dev", "/home/deb/p", &format!("{first}x")),
+        host_session_extra("dev", "/home/deb/p", &named),
+        Some("build")
+    );
+    assert_eq!(host_session_extra("dev", "/home/deb/q", &first), None);
+    assert_eq!(
+        host_session_extra("dev", "/home/deb/p", &format!("{first}x")),
         None
     );
 
-    assert!(old_host_tmux_name("dev", "robotou-dev"));
-    assert!(old_host_tmux_name("dev", "robotou-dev-2"));
-    assert!(old_host_tmux_name("100.96.0.2", "robotou-100_96_0_2-build"));
-    assert!(!old_host_tmux_name("dev", &first), "a folder's own");
-    assert!(!old_host_tmux_name("dev", &named));
-    assert!(!old_host_tmux_name("dev", "robotou-devbox"), "another host");
-    assert!(!old_host_tmux_name("dev", "work"));
+    assert!(old_host_session_name("dev", "robotou-dev"));
+    assert!(old_host_session_name("dev", "robotou-dev-2"));
+    assert!(old_host_session_name(
+        "100.96.0.2",
+        "robotou-100_96_0_2-build"
+    ));
+    assert!(!old_host_session_name("dev", &first), "a folder's own");
+    assert!(!old_host_session_name("dev", &named));
+    assert!(
+        !old_host_session_name("dev", "robotou-devbox"),
+        "another host"
+    );
+    assert!(!old_host_session_name("dev", "work"));
 }
 
 /// A host with neither tmux nor a robotou server, and one with the server robotou installs.
