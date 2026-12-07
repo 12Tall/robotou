@@ -1,5 +1,8 @@
 # Starts OpenSSH Server on a throwaway Windows machine (a CI runner) for the current user, with
-# a fresh key, and writes an ssh_config with a `Host win` entry for it into $Dir.
+# a fresh key, and writes an ssh_config with these hosts for it into $Dir:
+#   win            this user, by key
+#   win-new        the same, with no host key on record, where ssh asks whether to trust it
+#   win-password   the user robotou-pw, made here, who takes only the password in $Dir\password
 # Never run it on a machine of your own: it installs and starts a system service.
 param([Parameter(Mandatory = $true)][string]$Dir)
 $ErrorActionPreference = 'Stop'
@@ -22,6 +25,13 @@ $auth = "$env:ProgramData\ssh\administrators_authorized_keys"
 Get-Content "$key.pub" | Set-Content -Encoding ascii $auth
 & icacls $auth /inheritance:r /grant 'Administrators:F' /grant 'SYSTEM:F' | Out-Null
 
+# Letters of both cases, digits and a sign, as Windows wants of a password.
+$password = 'Rb1-' + [guid]::NewGuid().ToString('N')
+Set-Content -NoNewline -Encoding ascii -Path (Join-Path $Dir 'password') -Value $password
+New-LocalUser -Name 'robotou-pw' -PasswordNeverExpires `
+    -Password (ConvertTo-SecureString $password -AsPlainText -Force) | Out-Null
+Add-LocalGroupMember -Group 'Users' -Member 'robotou-pw' -ErrorAction SilentlyContinue
+
 $known = Join-Path $Dir 'known_hosts'
 for ($i = 0; $i -lt 30; $i++) {
     $keys = & ssh-keyscan -t ed25519 localhost 2>$null
@@ -33,7 +43,13 @@ $keys | Set-Content -Encoding ascii $known
 
 $slash = { param($p) $p -replace '\\', '/' }
 @"
-Host win
+Host win-new
+  HostKeyAlias robotou-new
+  UserKnownHostsFile $(& $slash (Join-Path $Dir 'known_new'))
+  StrictHostKeyChecking ask
+Host win-password
+  User robotou-pw
+Host win win-new win-password
   HostName localhost
   User $env:USERNAME
   IdentityFile $(& $slash $key)

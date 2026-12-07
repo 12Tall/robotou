@@ -13,6 +13,8 @@
 
 #![cfg(windows)]
 
+mod ssh_login;
+
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -135,6 +137,18 @@ fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
         assert!(start.elapsed() < TIMEOUT, "{what}");
         std::thread::sleep(Duration::from_millis(300));
     }
+}
+
+#[test]
+#[ignore = "needs a Windows SSH server (CI)"]
+fn a_host_without_the_key_takes_a_password() {
+    ssh_login::takes_a_password(&config(), "win-password");
+}
+
+#[test]
+#[ignore = "needs a Windows SSH server (CI)"]
+fn a_new_hosts_key_is_trusted_once_the_user_says_so() {
+    ssh_login::trusts_a_new_host(&config(), "win-new");
 }
 
 #[test]
