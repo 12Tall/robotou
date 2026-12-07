@@ -1,16 +1,17 @@
 //! The ports popup (`ports`, Ctrl+Alt+P, ≡ → Ports…): the ports the connected host listens on
-//! and the forwards running, in one list. Enter forwards a listed port to the same port here,
-//! or stops a forward; typing filters, and a typed rule (`8080`, `8080:3000`,
+//! and the forwards running, in one list. Enter on a listed port asks which port here it is
+//! forwarded to, and on a forward stops it; typing filters, and a typed rule (`8080`, `8080:3000`,
 //! `15432:db:5432`) is a row of its own.
 
 use std::collections::BTreeMap;
+use std::net::TcpListener;
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::Duration;
 
 use robotou_core::i18n::tr;
 use robotou_core::t;
-use robotou_remote::forward::ForwardRule;
+use robotou_remote::forward::{ForwardRule, LOOPBACK};
 use robotou_remote::ConnectionState;
 
 use crate::app::App;
@@ -46,8 +47,7 @@ pub struct Listening {
 pub enum PortAction {
     /// Forward this rule as typed (`8080`, `8080:3000`, …).
     Forward(String),
-    /// Forward the host's port to the same port here, or the next free one when something here
-    /// holds it: chosen when Enter is pressed, so a port taken since the list was made is not.
+    /// Forward the host's port, after asking which port here to use.
     ForwardPort(u16),
     /// Stop the forward from this local port.
     Stop(u16),
@@ -63,9 +63,20 @@ pub struct PortsState {
     /// Why the listing failed, or that it is on its way.
     pub note: Option<String>,
     pending: Option<Receiver<Result<Vec<Listening>, String>>>,
+    /// The port here is being chosen, in place of the list.
+    pub choosing: Option<Choosing>,
 }
 
 impl PortsState {
+    /// The popup while the port here for `rule` is chosen.
+    #[cfg(test)]
+    pub fn choosing(rule: ForwardRule) -> PortsState {
+        PortsState {
+            choosing: Some(Choosing::new(rule)),
+            ..PortsState::default()
+        }
+    }
+
     /// Takes the listing when it has arrived; true when something changed.
     pub fn poll(&mut self) -> bool {
         let Some(rx) = &self.pending else {
@@ -123,14 +134,11 @@ pub fn rows(state: &PortsState, forwards: &[(ForwardRule, String)]) -> Vec<(Stri
         } else {
             format!("  {}", l.program)
         };
-        // The same port here, or the next free one when something here holds it (chosen again
-        // on Enter).
-        let local = free_here(l.port);
         rows.push((
             format!(
                 "  {:<6}{program}  · {}",
                 l.port,
-                t!("Enter forwards to localhost:{local}", local)
+                tr("Enter chooses the port here")
             ),
             PortAction::ForwardPort(l.port),
         ));
@@ -156,22 +164,125 @@ pub fn rows(state: &PortsState, forwards: &[(ForwardRule, String)]) -> Vec<(Stri
     rows
 }
 
-/// The first port from `port` up that nothing here listens on (127.0.0.1), else `port`. A
-/// port below 1024 needs root here, so its search starts at `port + 10000` (22 → 10022).
-fn free_here(port: u16) -> u16 {
-    hold_here(port).0
-}
-
-/// The port [`free_here`] gives, with the listener that holds it, so nothing takes it before it is
-/// used; no listener when none is free.
-fn hold_here(port: u16) -> (u16, Option<std::net::TcpListener>) {
+/// The first ports from `port` up that nothing here listens on (127.0.0.1). A port below 1024 needs
+/// root here, so its search starts at `port + 10000` (22 → 10022).
+fn free_here(port: u16) -> Vec<u16> {
     let start = if port < 1024 { port + 10000 } else { port };
     (start..=start.saturating_add(100))
-        .find_map(|p| {
-            let listener = std::net::TcpListener::bind(("127.0.0.1", p)).ok()?;
-            Some((p, Some(listener)))
-        })
-        .unwrap_or((start, None))
+        .filter(|p| robotou_remote::forward::local_port_free(*p))
+        .take(SUGGESTED)
+        .collect()
+}
+
+/// How many free ports are offered.
+const SUGGESTED: usize = 5;
+
+/// Choosing the port here that a forward listens on.
+#[derive(Debug)]
+pub struct Choosing {
+    /// The forward; its local port is the one asked for at first.
+    rule: ForwardRule,
+    /// The port as typed or picked.
+    pub text: String,
+    /// Nothing was typed yet: the first digit replaces the suggestion.
+    untouched: bool,
+    /// Free ports to pick from.
+    free: Vec<u16>,
+    /// Why the port entered last cannot be used.
+    problem: Option<String>,
+}
+
+impl Choosing {
+    pub fn new(rule: ForwardRule) -> Choosing {
+        let free = free_here(rule.local);
+        Choosing {
+            text: free.first().unwrap_or(&rule.local).to_string(),
+            rule,
+            untouched: true,
+            free,
+            problem: None,
+        }
+    }
+
+    pub fn title(&self) -> String {
+        let target = format!("{}:{}", self.rule.host, self.rule.remote);
+        t!("Port on this machine for the host's {target}", target)
+    }
+
+    /// The free ports, then what is wrong with the one entered.
+    pub fn rows(&self) -> Vec<String> {
+        let mut rows: Vec<String> = self
+            .free
+            .iter()
+            .map(|port| format!("  {port:<6} · {}", tr("free")))
+            .collect();
+        if let Some(problem) = &self.problem {
+            rows.push(String::new());
+            rows.push(format!("  {problem}"));
+        }
+        rows
+    }
+
+    /// The row of the port in the input; past the rows when it is none of them.
+    pub fn selected(&self) -> usize {
+        self.free
+            .iter()
+            .position(|port| port.to_string() == self.text)
+            .unwrap_or(self.rows().len())
+    }
+
+    /// Picks the free port `delta` rows on from the one in the input.
+    fn step(&mut self, delta: isize) {
+        let Some(last) = self.free.len().checked_sub(1) else {
+            return;
+        };
+        let at = self.selected();
+        let next = if at > last {
+            0
+        } else {
+            at.saturating_add_signed(delta).min(last)
+        };
+        self.text = self.free[next].to_string();
+        self.untouched = true;
+        self.problem = None;
+    }
+
+    /// The forward with the port entered, and the listener that holds the port, so nothing takes
+    /// it before it is used. Says why when the port cannot be had.
+    fn take(&mut self) -> Option<(ForwardRule, TcpListener)> {
+        let held = match self.text.parse::<u16>() {
+            Ok(port) if port > 0 => hold(port).map(|listener| (port, listener)),
+            _ => Err(t!("not a port: {port}", port = format!("{:?}", self.text))),
+        };
+        match held {
+            Ok((local, listener)) => {
+                let rule = ForwardRule {
+                    local,
+                    ..self.rule.clone()
+                };
+                Some((rule, listener))
+            }
+            Err(why) => {
+                self.problem = Some(why);
+                self.free = free_here(self.rule.local);
+                self.untouched = true;
+                None
+            }
+        }
+    }
+}
+
+/// Listens on the loopback port `port`, or says why that cannot be.
+fn hold(port: u16) -> Result<TcpListener, String> {
+    TcpListener::bind((LOOPBACK, port)).map_err(|e| {
+        let address = format!("{LOOPBACK}:{port}");
+        match e.kind() {
+            std::io::ErrorKind::AddrInUse => {
+                t!("{address} is already in use on this machine", address)
+            }
+            _ => format!("{address}: {e}"),
+        }
+    })
 }
 
 /// Reads the listening TCP ports out of `ss -ltnp`, `netstat -ltnp` or `lsof -iTCP` output:
@@ -259,6 +370,59 @@ impl App {
             .collect()
     }
 
+    /// Keys while the port here is chosen: type it or pick a free one, Enter forwards, Esc goes
+    /// back to the list.
+    fn handle_choosing_key(
+        &mut self,
+        st: &mut PortsState,
+        key: ratatui::crossterm::event::KeyEvent,
+    ) {
+        use ratatui::crossterm::event::{KeyCode, KeyModifiers};
+        let Some(mut choosing) = st.choosing.take() else {
+            return;
+        };
+        match key.code {
+            KeyCode::Esc => return,
+            KeyCode::Enter => return self.forward_chosen(st, choosing),
+            KeyCode::Up => choosing.step(-1),
+            KeyCode::Down => choosing.step(1),
+            KeyCode::Backspace => {
+                choosing.text.pop();
+                choosing.untouched = false;
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                choosing.text.clear();
+            }
+            KeyCode::Char(c) if c.is_ascii_digit() => {
+                if std::mem::take(&mut choosing.untouched) {
+                    choosing.text.clear();
+                }
+                if choosing.text.len() < 5 {
+                    choosing.text.push(c);
+                }
+                choosing.problem = None;
+            }
+            _ => {}
+        }
+        st.choosing = Some(choosing);
+    }
+
+    /// Forwards to the port chosen and goes back to the list, or goes on asking.
+    fn forward_chosen(&mut self, st: &mut PortsState, mut choosing: Choosing) {
+        let Some((rule, listener)) = choosing.take() else {
+            st.choosing = Some(choosing);
+            return;
+        };
+        let local = rule.local;
+        self.forward_rule(rule, Some(listener));
+        st.query.clear();
+        // The highlight goes to the new forward, so a second Enter stops it again.
+        let now = rows(st, &self.forward_rows());
+        if let Some(at) = now.iter().position(|(_, a)| *a == PortAction::Stop(local)) {
+            st.selected = at;
+        }
+    }
+
     /// Keys of the ports popup: type to filter (or a rule), arrows to move, Enter forwards or
     /// stops and the popup stays, Esc closes.
     pub fn handle_ports_key(&mut self, key: ratatui::crossterm::event::KeyEvent) {
@@ -270,39 +434,36 @@ impl App {
                 return;
             }
         };
+        if st.choosing.is_some() {
+            self.handle_choosing_key(&mut st, key);
+            self.mode = Mode::Ports(st);
+            return;
+        }
         let list = rows(&st, &self.forward_rows());
         match key.code {
             KeyCode::Esc => return,
             KeyCode::Enter => {
                 if let Some((_, action)) = list.get(st.selected).cloned() {
-                    let local = match &action {
+                    match action {
                         PortAction::Forward(spec) => {
-                            self.remote_forward(spec);
-                            ForwardRule::parse(spec).ok().map(|r| r.local)
+                            if let Ok(rule) = ForwardRule::parse(&spec) {
+                                // As typed, or asked again when that port cannot be had.
+                                let mut choosing = Choosing::new(rule);
+                                choosing.text = choosing.rule.local.to_string();
+                                self.forward_chosen(&mut st, choosing);
+                            }
                         }
                         PortAction::ForwardPort(port) => {
-                            let (local, listener) = hold_here(*port);
-                            let rule = ForwardRule {
-                                local,
+                            st.choosing = Some(Choosing::new(ForwardRule {
+                                local: port,
                                 host: "localhost".into(),
-                                remote: *port,
-                            };
-                            self.forward_rule(rule, listener);
-                            Some(local)
+                                remote: port,
+                            }));
                         }
                         PortAction::Stop(port) => {
                             self.remote_unforward(&port.to_string());
-                            None
+                            st.query.clear();
                         }
-                    };
-                    st.query.clear();
-                    // The highlight stays on what was acted on: the new forward (listed first),
-                    // so a second Enter stops it again; after a stop, where it was.
-                    let now = rows(&st, &self.forward_rows());
-                    if let Some(at) = local.and_then(|local| {
-                        now.iter().position(|(_, a)| *a == PortAction::Stop(local))
-                    }) {
-                        st.selected = at;
                     }
                 }
             }
@@ -337,14 +498,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_port_chosen_stays_held_until_it_is_used() {
-        let taken = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    fn a_port_in_use_is_refused_and_a_free_one_is_held() {
+        let taken = TcpListener::bind((LOOPBACK, 0)).unwrap();
         let port = taken.local_addr().unwrap().port();
-        let (local, listener) = hold_here(port);
-        let listener = listener.expect("one of the next hundred is free");
-        assert_ne!(local, port);
-        assert_eq!(listener.local_addr().unwrap().port(), local);
-        assert!(std::net::TcpListener::bind(("127.0.0.1", local)).is_err());
+        let mut choosing = Choosing::new(ForwardRule::parse(&port.to_string()).unwrap());
+        assert!(!choosing.free.contains(&port), "{choosing:?}");
+        assert_eq!(choosing.text, choosing.free[0].to_string());
+
+        choosing.text = port.to_string();
+        assert!(choosing.take().is_none());
+        assert!(choosing.rows().last().unwrap().contains("already in use"));
+        for bad in ["", "0", "70000"] {
+            choosing.text = bad.into();
+            assert!(choosing.take().is_none(), "{bad:?}");
+            assert!(choosing.rows().last().unwrap().contains("not a port"));
+        }
+
+        // Another test may take a free one meanwhile: any of them will do.
+        choosing.step(1);
+        let (rule, listener) = (0..SUGGESTED)
+            .find_map(|_| {
+                let taken = choosing.take();
+                choosing.step(1);
+                taken
+            })
+            .expect("one of them is free");
+        assert_eq!(rule.remote, port);
+        assert_eq!(listener.local_addr().unwrap().port(), rule.local);
+        assert!(hold(rule.local).is_err());
     }
 
     #[test]

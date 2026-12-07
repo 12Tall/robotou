@@ -3120,14 +3120,9 @@ fn the_ports_popup_lists_the_hosts_ports_and_forwards_and_stops_them() {
     let listed = rows(&app);
     assert_eq!(listed.len(), 2, "{listed:?}");
     assert!(listed.iter().any(|(label, _)| label.contains("node")));
-    // The port held here goes to the next free one.
-    let moved = listed.iter().find(|(label, a)| {
-        *a == crate::ports::PortAction::ForwardPort(taken)
-            && !label.contains(&format!("localhost:{taken}"))
-    });
-    assert!(moved.is_some(), "{listed:?}");
 
-    // Enter forwards the first; the popup stays and shows it as a forward, first.
+    // Enter asks for the port here; one in use is refused, and another can be typed. Then the
+    // list is back and shows the forward first.
     let first = listed
         .iter()
         .position(|(label, _)| label.contains("node"))
@@ -3136,15 +3131,33 @@ fn the_ports_popup_lists_the_hosts_ports_and_forwards_and_stops_them() {
         app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
     }
     app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.remote.forwards.is_empty(), "asked first");
+    type_text(&mut app, &taken.to_string());
+    press(&mut app, KeyCode::Enter);
+    assert!(app.remote.forwards.is_empty());
+    let Mode::Ports(st) = &app.mode else {
+        panic!("the popup closed")
+    };
+    let said = st.choosing.as_ref().expect("still asking").rows();
+    assert!(said.last().unwrap().contains("already in use"), "{said:?}");
+    let chosen = free_port();
+    type_text(&mut app, &chosen.to_string());
+    press(&mut app, KeyCode::Enter);
     assert_eq!(app.remote.forwards.len(), 1);
-    // To the host's port; here the same one, unless another test took it meanwhile, when the
-    // next free one is chosen at Enter rather than failing.
+    assert_eq!(app.remote.forwards[0].rule.local, chosen);
     assert_eq!(app.remote.forwards[0].rule.remote, open_here);
     let after = rows(&app);
     assert!(after[0].0.starts_with("⇄ "), "{after:?}");
     // The highlight followed it, so Enter again stops it.
     app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert!(app.remote.forwards.is_empty());
+    // A typed rule whose port is in use asks for another; Esc goes back to the list.
+    type_text(&mut app, &format!("{taken}:{open_here}"));
+    press(&mut app, KeyCode::Enter);
+    assert!(app.remote.forwards.is_empty());
+    assert!(matches!(&app.mode, Mode::Ports(st) if st.choosing.is_some()));
+    press(&mut app, KeyCode::Esc);
+    assert!(matches!(&app.mode, Mode::Ports(st) if st.choosing.is_none()));
     drop(held);
 }
 
