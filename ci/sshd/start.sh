@@ -11,6 +11,7 @@
 #   alpha, beta            the two servers, each checked against its own key
 #   alpha-claiming-beta    alpha's address, but expecting beta's key: a wrong host
 #   alpha-unknown          alpha, with no key on record
+#   alpha-new              alpha, with no key on record, where ssh asks whether to trust it
 #   alpha-wrong-user       alpha, as a user that does not exist
 #   alpha-password         alpha, as a user who takes no key, only the password in DIR/password
 #   closed-port            a port where nothing listens
@@ -51,6 +52,11 @@ Host alpha-claiming-beta
 Host alpha-unknown
   Port 2201
   HostKeyAlias robotou-unknown
+Host alpha-new
+  Port 2201
+  HostKeyAlias robotou-new
+  UserKnownHostsFile $dir/known_new
+  StrictHostKeyChecking ask
 Host alpha-wrong-user
   Port 2201
   HostKeyAlias robotou-alpha

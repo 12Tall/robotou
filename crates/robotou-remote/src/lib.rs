@@ -17,7 +17,7 @@ pub mod sftp;
 pub mod ssh;
 pub mod windows;
 
-pub use askpass::{Askpass, Wanted};
+pub use askpass::{Askpass, NewKey, Wanted};
 pub use backend::{Base, Fetched, RemoteFiles, StoreError, Version};
 pub use connection::{Connection, ConnectionState};
 pub use hosts::HostProfile;

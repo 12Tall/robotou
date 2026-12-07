@@ -1,15 +1,17 @@
-//! Passwords for hosts that do not take a key. `ssh` asks a helper program for them
+//! Passwords for hosts that do not take a key, and the keys of hosts not seen before. `ssh` asks a helper program
 //! (`SSH_ASKPASS`), and robotou is that helper: started by `ssh`, it asks the robotou that started
 //! `ssh` over a loopback connection, named by a token made for that one run.
 //!
 //! - Passwords are in memory only: never on disk, a command line or in an environment.
 //! - Each belongs to a destination and to the `user@host` that `ssh` names when it asks, so a jump
 //!   host is never given the password of the host behind it.
-//! - Only password questions are answered. A host key to trust, a key's passphrase or a one-time
-//!   code is refused, as `BatchMode` does.
+//! - A new host's key is trusted only once the user has seen its fingerprint and said so. The answer
+//!   is that fingerprint, never `yes`, so `ssh` itself refuses any other key. A changed key is never
+//!   asked about: `ssh` refuses it.
+//! - Anything else (a key's passphrase, a one-time code) is refused, as `BatchMode` does.
 //! - A password is given once per run, and forgotten when the host refuses it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -37,6 +39,17 @@ pub struct Wanted {
     pub wrong: bool,
 }
 
+/// The key of a host that is not in `known_hosts`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct NewKey {
+    /// The host, as `ssh` names it: `dev (10.0.0.9)`.
+    pub host: String,
+    /// `ED25519`, `RSA`, …
+    pub kind: String,
+    /// `SHA256:…`
+    pub fingerprint: String,
+}
+
 /// One run of `ssh`, which may ask for passwords.
 #[derive(Debug)]
 pub struct Ticket(String);
@@ -57,6 +70,11 @@ struct State {
     runs: HashMap<String, Run>,
     /// By destination.
     wanted: HashMap<String, Wanted>,
+    /// The key `ssh` asked about and the user has not trusted, by destination.
+    new_keys: HashMap<String, NewKey>,
+    /// Keys the user trusted, by destination. `ssh` adds them to `known_hosts`; when it cannot, it
+    /// asks again.
+    trusted: HashSet<(String, NewKey)>,
 }
 
 /// Keeps the passwords and answers the helper.
@@ -98,11 +116,29 @@ impl Askpass {
             .insert((destination.into(), who.into()), password);
     }
 
+    /// The user trusts `key` on the way to `destination`.
+    pub fn trust(&self, destination: &str, key: NewKey) {
+        lock(&self.state).trusted.insert((destination.into(), key));
+    }
+
+    /// The new key `ssh` asked about on the way to `destination`, told once.
+    pub fn take_new_key(&self, destination: &str) -> Option<NewKey> {
+        lock(&self.state).new_keys.remove(destination)
+    }
+
+    /// Says that `destination` has a new key, as a run of `ssh` does by asking; for tests.
+    #[doc(hidden)]
+    pub fn ask_about(&self, destination: &str, key: NewKey) {
+        lock(&self.state).new_keys.insert(destination.into(), key);
+    }
+
     /// Forgets the passwords of `destination`.
     pub fn forget(&self, destination: &str) {
         let mut state = lock(&self.state);
         state.passwords.retain(|(d, _), _| d != destination);
         state.wanted.remove(destination);
+        state.new_keys.remove(destination);
+        state.trusted.retain(|(d, _)| d != destination);
     }
 
     /// Says that `destination` needs a password, as a run of `ssh` does by asking; for tests.
@@ -214,6 +250,26 @@ fn asked_for(question: &str) -> Option<&str> {
     (who.contains('@') && !who.contains(char::is_whitespace)).then_some(who)
 }
 
+/// The key `question` asks whether to trust. A prompt of a host's own never passes for this one:
+/// `ssh` puts `(user@host) ` before those.
+fn new_key(question: &str) -> Option<NewKey> {
+    let rest = question
+        .trim_start()
+        .strip_prefix("The authenticity of host '")?;
+    let (host, rest) = rest.split_once("' can't be established")?;
+    let (before, after) = rest.split_once(" key fingerprint is")?;
+    let word = |text: Option<&str>| text.filter(|t| !t.is_empty()).map(str::to_string);
+    // `is SHA256:….` up to OpenSSH 10.0, `is: SHA256:…` in 10.2.
+    let after = after.strip_prefix(':').unwrap_or(after);
+    let fingerprint = word(after.split_whitespace().next())?;
+    let fingerprint = fingerprint.trim_end_matches('.').to_string();
+    fingerprint.starts_with("SHA256:").then_some(NewKey {
+        host: host.to_string(),
+        kind: word(before.split_whitespace().last())?,
+        fingerprint,
+    })
+}
+
 /// The answer to `question` from the run `token`.
 fn answer(state: &Mutex<State>, token: &str, question: &str) -> Option<Zeroizing<String>> {
     let mut state = lock(state);
@@ -221,10 +277,20 @@ fn answer(state: &Mutex<State>, token: &str, question: &str) -> Option<Zeroizing
         passwords,
         runs,
         wanted,
+        new_keys,
+        trusted,
     } = &mut *state;
     let run = runs
         .get_mut(token)
         .filter(|run| run.until > Instant::now())?;
+    if let Some(key) = new_key(question) {
+        let asked = (run.destination.clone(), key);
+        if trusted.contains(&asked) {
+            return Some(Zeroizing::new(asked.1.fingerprint));
+        }
+        new_keys.insert(asked.0, asked.1);
+        return None;
+    }
     let Some(who) = asked_for(question) else {
         run.other |= !run.given.is_empty();
         return None;
@@ -365,6 +431,46 @@ mod tests {
             ("", None),
         ] {
             assert_eq!(asked_for(question), who, "{question:?}");
+        }
+    }
+
+    /// As OpenSSH 10.0 asks, after the helper made it one line.
+    const NEW_HOST: &str = "The authenticity of host '[127.0.0.1]:22922 ([127.0.0.1]:22922)' can't be established. ED25519 key fingerprint is SHA256:xvZrVJicM5d0fZdSNwbDzd+ztdQv0/X80Ex1wZ8TcRI. This key is not known by any other names. Are you sure you want to continue connecting (yes/no/[fingerprint])? ";
+
+    #[test]
+    fn a_new_key_is_trusted_by_its_fingerprint_once_the_user_says_so() {
+        let (askpass, run) = with_run();
+        assert_eq!(says(&askpass, &run, NEW_HOST), None);
+        let key = askpass.take_new_key("dev").unwrap();
+        assert_eq!(key.host, "[127.0.0.1]:22922 ([127.0.0.1]:22922)");
+        assert_eq!(key.kind, "ED25519");
+        assert_eq!(askpass.take_new_key("dev"), None, "told once");
+
+        askpass.trust("dev", key.clone());
+        assert_eq!(
+            says(&askpass, &run, NEW_HOST),
+            Some(key.fingerprint.clone())
+        );
+        // Another key than the one shown, or the same on the way elsewhere, is asked about.
+        let other = NEW_HOST.replace("xvZr", "AAAA");
+        assert_eq!(says(&askpass, &run, &other), None);
+        assert_ne!(askpass.take_new_key("dev").unwrap(), key);
+        askpass.forget("dev");
+        assert_eq!(says(&askpass, &run, NEW_HOST), None);
+
+        // As OpenSSH 10.2 asks: the same key.
+        let newer = NEW_HOST
+            .replace("fingerprint is ", "fingerprint is: ")
+            .replace("TcRI. ", "TcRI ");
+        assert_ne!(newer, NEW_HOST);
+        assert_eq!(new_key(&newer), Some(key));
+
+        // What ssh says when the answer was not the key's fingerprint, and a host's own prompt.
+        for question in [
+            "Please type 'yes', 'no' or the fingerprint: ".to_string(),
+            format!("(deb@dev) {NEW_HOST}"),
+        ] {
+            assert_eq!(new_key(&question), None, "{question}");
         }
     }
 

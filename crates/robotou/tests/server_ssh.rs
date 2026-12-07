@@ -303,6 +303,82 @@ fn a_host_without_the_key_takes_a_password() {
     );
 }
 
+/// What this machine's `ssh` says and asks its helper on the way to `host`, for a failed test.
+fn what_ssh_asks(host: &str) -> String {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let helper = dir.path().join("ask");
+    std::fs::write(&helper, "#!/bin/sh\necho \"ASKED [$1]\" >&2\nexit 1\n").unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let out = Command::new("ssh")
+        .arg("-v")
+        .arg("-F")
+        .arg(config())
+        .args(["-o", "BatchMode=no", host, "true"])
+        .env("SSH_ASKPASS", &helper)
+        .env("SSH_ASKPASS_REQUIRE", "force")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+/// A host that is not in `known_hosts` is asked about, and `ssh` adds the key the user trusted, not
+/// another one.
+#[test]
+#[ignore = "needs ci/sshd/start.sh"]
+fn a_new_hosts_key_is_trusted_once_the_user_says_so() {
+    use robotou_remote::{Askpass, Connection, ConnectionState, NewKey, SshError};
+    use std::sync::Arc;
+
+    const HOST: &str = "alpha-new";
+    let known = config().with_file_name("known_new");
+    let _ = std::fs::remove_file(&known);
+    let askpass = Arc::new(Askpass::new(env!("CARGO_BIN_EXE_robotou").into()));
+    let transport = OpenSsh::new(SshOptions {
+        config_file: Some(config()),
+        askpass: Some(Arc::clone(&askpass)),
+        ..SshOptions::default()
+    });
+    let mut conn = Connection::new(HOST, Arc::new(transport));
+    let mut connect = || {
+        conn.connect();
+        wait_until("the connection settles", || {
+            conn.poll();
+            conn.state() != &ConnectionState::Connecting
+        });
+        conn.state().clone()
+    };
+    let unknown = |state: &ConnectionState| {
+        matches!(
+            state,
+            ConnectionState::AuthRequired(SshError::HostKeyUnknown(_))
+        )
+    };
+
+    let state = connect();
+    assert!(unknown(&state), "{state:?}");
+    let key = askpass
+        .take_new_key(HOST)
+        .unwrap_or_else(|| panic!("no key to trust: {state:?}\n{}", what_ssh_asks(HOST)));
+    assert!(key.fingerprint.starts_with("SHA256:"), "{key:?}");
+
+    let other = NewKey {
+        fingerprint: "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+        ..key.clone()
+    };
+    askpass.trust(HOST, other);
+    let state = connect();
+    assert!(unknown(&state), "{state:?}");
+    assert!(!known.exists() || std::fs::read(&known).unwrap().is_empty());
+
+    askpass.trust(HOST, key);
+    let state = connect();
+    assert!(matches!(state, ConnectionState::Connected(_)), "{state:?}");
+    let added = std::fs::read_to_string(&known).unwrap();
+    assert!(added.contains("ssh-ed25519"), "{added:?}");
+}
+
 /// A connection to the host that links to its server over `ssh … server stdio`, as the app's,
 /// once it has settled.
 fn connect(transport: &OpenSsh) -> robotou_remote::Connection {

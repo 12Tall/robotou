@@ -31,6 +31,8 @@ pub enum Mode {
     Workspaces(crate::workspaces::PickerState),
     /// A host's password is asked for.
     Password(crate::ssh_password::PasswordState),
+    /// Whether to trust a new host's key is asked.
+    HostKey(crate::ssh_password::HostKeyState),
 }
 
 impl Mode {
@@ -45,6 +47,7 @@ impl Mode {
             Mode::Context(_) => "MENU",
             Mode::Workspaces(_) => "WORKSPACES",
             Mode::Password(_) => "PASSWORD",
+            Mode::HostKey(_) => "HOST KEY",
         }
     }
 
@@ -73,6 +76,9 @@ impl Mode {
             }
             Mode::Password(_) => {
                 return vec![("Enter", "connect"), ("Ctrl+U", "clear"), ("Esc", "close")]
+            }
+            Mode::HostKey(_) => {
+                return vec![("yes + Enter", "trust and connect"), ("Esc", "close")]
             }
             Mode::HostPicker(st) if st.open_workspace => vec![("Enter", "choose its folder")],
             Mode::HostPicker(_) => vec![("Enter", "connect")],

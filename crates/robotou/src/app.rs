@@ -779,6 +779,7 @@ impl App {
             Mode::Workspaces(_) => self.handle_workspace_picker_key(key),
             Mode::Context(_) => self.handle_context_key(key),
             Mode::Password(_) => self.handle_password_key(key),
+            Mode::HostKey(_) => self.handle_host_key_key(key),
         }
         self.note_editor_focus();
     }

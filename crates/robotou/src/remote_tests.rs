@@ -192,6 +192,51 @@ fn a_refused_key_asks_for_the_password_and_connects_again() {
     assert!(app.remote.pending_open.is_none());
 }
 
+#[test]
+fn a_new_hosts_key_is_shown_and_trusted_only_by_typing_yes() {
+    let (mut app, fake) = app_with(Err(SshError::HostKeyUnknown("failed".into())));
+    let askpass = Arc::new(robotou_remote::Askpass::new("robotou".into()));
+    app.remote.askpass = Some(askpass.clone());
+    let key = robotou_remote::NewKey {
+        host: "dev (10.0.0.9)".into(),
+        kind: "ED25519".into(),
+        fingerprint: "SHA256:abc".into(),
+    };
+    app.execute("remote.open", vec!["dev".into()]).unwrap();
+    settle(&mut app);
+    askpass.ask_about("deb@dev", key.clone());
+    app.tick();
+    let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
+    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    let shown = terminal.backend().to_string();
+    assert!(
+        shown.contains("dev (10.0.0.9)") && shown.contains("SHA256:abc"),
+        "{shown}"
+    );
+
+    // Enter alone, or anything but yes, trusts nothing.
+    let before = fake.destinations.lock().unwrap().len();
+    press(&mut app, KeyCode::Enter);
+    type_text(&mut app, "y");
+    press(&mut app, KeyCode::Enter);
+    assert!(matches!(app.mode, Mode::HostKey(_)));
+    assert_eq!(fake.destinations.lock().unwrap().len(), before);
+
+    type_text(&mut app, "yes");
+    press(&mut app, KeyCode::Enter);
+    assert!(matches!(app.mode, Mode::Normal));
+    assert!(app.remote.pending_open.is_some(), "the folder still opens");
+    settle(&mut app);
+    assert!(fake.destinations.lock().unwrap().len() > before);
+
+    askpass.ask_about("deb@dev", key);
+    app.tick();
+    press(&mut app, KeyCode::Esc);
+    app.tick();
+    assert!(matches!(app.mode, Mode::Normal));
+    assert!(app.remote.pending_open.is_none());
+}
+
 /// The text in the palette, when it is open, without its `>`.
 fn cmdline_text(app: &App) -> String {
     match &app.mode {

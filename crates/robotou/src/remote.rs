@@ -106,7 +106,7 @@ pub struct RemoteState {
     /// connection's checks and git go through `transport`); a stand-in or a test's own config in
     /// tests.
     pub ssh: robotou_remote::OpenSsh,
-    /// The hosts' passwords, which both of these ask for; none in tests that do not set it.
+    /// The hosts' passwords and the trusted new keys, which both of these ask for; none in tests that do not set it.
     pub askpass: Option<Arc<robotou_remote::Askpass>>,
     /// `remote server install` / `remove`.
     pub deploy: crate::remote_server::ServerDeploy,
@@ -1129,7 +1129,7 @@ impl App {
                 _ => {}
             }
         }
-        dirty |= self.ask_for_password();
+        dirty |= self.ask_for_login();
         if self.remote.pending_open.is_some() {
             let before = self.remote.workspace.is_some();
             self.open_pending_workspace();
