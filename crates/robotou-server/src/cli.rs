@@ -142,36 +142,61 @@ fn run(args: &[String]) -> Result<i32, String> {
                 .map_err(|e| e.to_string())?;
             Ok(0)
         }
-        Some("stop") => match Client::connect(&place) {
-            Ok(client) => client.stop().map(|()| 0).map_err(|e| e.to_string()),
-            Err(e) if no_server(&e) => Ok(0),
-            Err(e) if other_version(&e).is_some_and(|v| v < crate::proto::VERSION) => {
-                crate::legacy::stop(&place)
-                    .map(|()| 0)
-                    .map_err(|e| e.to_string())
+        Some("stop") => {
+            // Each is asked, also when another cannot be stopped.
+            let mut stopped = stop(&place);
+            for beside in place.running_beside() {
+                stopped = stopped.and(stop(&beside));
             }
-            Err(e) => Err(e.to_string()),
-        },
-        Some("status") => match Client::connect(&place) {
-            Ok(client) => {
-                let n = client.list().map_err(|e| e.to_string())?.len();
-                println!("{}", t!("running: {n} sessions", n));
-                Ok(0)
+            stopped.map(|()| 0)
+        }
+        Some("status") => {
+            let (lines, code) = status(&place)?;
+            for line in lines {
+                println!("{line}");
             }
-            Err(e) if no_server(&e) => {
-                println!("{}", t!("not running"));
-                Ok(3)
-            }
-            Err(e) if other_version(&e).is_some_and(|v| v < crate::proto::VERSION) => {
-                let n = crate::legacy::sessions(&place).map_err(|e| e.to_string())?;
-                println!("{}", t!("an older server is running: {n} sessions", n));
-                Ok(0)
-            }
-            Err(e) => Err(e.to_string()),
-        },
+            Ok(code)
+        }
         Some("uninstall") => uninstall(&place, &exe),
         _ => Err(usage()),
     }
+}
+
+/// Stops the server at `place`, if one runs; its sessions end.
+fn stop(place: &Place) -> Result<(), String> {
+    match Client::connect(place) {
+        Ok(client) => client.stop(),
+        Err(e) if no_server(&e) => Ok(()),
+        Err(e) if other_version(&e).is_some_and(|v| v < crate::proto::VERSION) => {
+            crate::legacy::stop(place)
+        }
+        Err(e) => Err(e),
+    }
+    .map_err(|e| e.to_string())
+}
+
+/// What `robotou server status` prints, and its exit code: 3 when no server runs.
+fn status(place: &Place) -> Result<(Vec<String>, i32), String> {
+    let mut lines = match Client::connect(place) {
+        Ok(client) => {
+            let n = client.list().map_err(|e| e.to_string())?.len();
+            vec![t!("running: {n} sessions", n)]
+        }
+        Err(e) if no_server(&e) => Vec::new(),
+        Err(e) if other_version(&e).is_some_and(|v| v < crate::proto::VERSION) => {
+            let n = crate::legacy::sessions(place).map_err(|e| e.to_string())?;
+            vec![t!("an older server is running: {n} sessions", n)]
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    for beside in place.running_beside() {
+        let path = beside.dir().display();
+        lines.push(t!("running beside an older server: {path}", path));
+    }
+    if lines.is_empty() {
+        return Ok((vec![t!("not running")], 3));
+    }
+    Ok((lines, 0))
 }
 
 /// Serves at `place`, starting jobs' keepers as `exe server keep`.
@@ -187,23 +212,23 @@ fn serve_with_keepers(
 /// be renamed but not removed (`robotou_remote::deploy::install`); `uninstall` removes them.
 pub const REPLACED_PREFIX: &str = ".robotou.old-";
 
-/// `robotou server uninstall`: stops the server (its sessions end), removes its folder and, when
-/// this robotou is the one robotou installed on a host (`~/.robotou/bin`), this binary too.
+/// `robotou server uninstall`: stops the server (its sessions end) and any beside it, removes its
+/// folder and, when this robotou is the one robotou installed on a host (`~/.robotou/bin`), this
+/// binary too.
 fn uninstall(place: &Place, exe: &std::path::Path) -> Result<i32, String> {
     // Only a running server is asked: with none, nothing waits on a pipe.
+    let mut running = place.running_beside();
     if crate::daemon::holds(place) {
-        match Client::connect(place) {
-            Ok(client) => client.stop().map_err(|e| e.to_string())?,
-            Err(e) if no_server(&e) => {}
-            Err(e) if other_version(&e).is_some() => {
-                crate::legacy::stop(place).map_err(|e| e.to_string())?;
-            }
-            Err(e) => return Err(e.to_string()),
-        }
+        running.push(place.clone());
     }
-    // The server lets go of its folder as it ends.
+    for place in &running {
+        stop(place)?;
+    }
+    // A server lets go of its folder as it ends.
     let since = std::time::Instant::now();
-    while crate::daemon::holds(place) && since.elapsed() < std::time::Duration::from_secs(10) {
+    while running.iter().any(crate::daemon::holds)
+        && since.elapsed() < std::time::Duration::from_secs(10)
+    {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     match std::fs::remove_dir_all(place.dir()) {
@@ -300,29 +325,61 @@ mod tests {
         )));
     }
 
+    fn serve(place: &Place) {
+        let place = place.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            crate::daemon::serve(&place, Duration::from_secs(600), move || {
+                let _ = tx.send(());
+            })
+        });
+        rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    }
+
+    fn wait_for_end(place: &Place) {
+        let start = std::time::Instant::now();
+        while crate::daemon::holds(place) {
+            assert!(start.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     #[test]
-    fn uninstall_stops_the_server_and_removes_its_folder() {
+    fn status_and_stop_know_a_server_beside_another() {
         let dir = tempfile::tempdir().unwrap();
         let place = Place::at(dir.path().join("run"));
-        let thread = {
-            let place = place.clone();
-            let (tx, rx) = std::sync::mpsc::channel();
-            let thread = std::thread::spawn(move || {
-                crate::daemon::serve(&place, std::time::Duration::from_secs(600), move || {
-                    let _ = tx.send(());
-                })
-            });
-            rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
-            thread
+        let args = |what: &str| {
+            let dir = place.dir().to_string_lossy().into_owned();
+            [what.to_string(), "--dir".into(), dir]
         };
+        assert_eq!(status(&place).unwrap().1, 3);
+        serve(&place);
+        assert_eq!(status(&place).unwrap().0.len(), 1);
+        serve(&place.beside());
+        let (lines, code) = status(&place).unwrap();
+        assert_eq!((lines.len(), code), (2, 0), "{lines:?}");
+        assert!(lines[1].contains("beside-"), "{lines:?}");
+        assert_eq!(run(&args("stop")), Ok(0));
+        wait_for_end(&place);
+        wait_for_end(&place.beside());
+        assert_eq!(status(&place).unwrap().1, 3);
+
+        // The older one is gone already.
+        serve(&place.beside());
+        assert_eq!(status(&place).unwrap().1, 0);
+        assert_eq!(run(&args("stop")), Ok(0));
+        wait_for_end(&place.beside());
+    }
+
+    #[test]
+    fn uninstall_stops_the_servers_and_removes_their_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let place = Place::at(dir.path().join("run"));
+        serve(&place);
+        serve(&place.beside());
         let exe = dir.path().join("robotou");
         assert_eq!(uninstall(&place, &exe), Ok(0));
         assert!(!place.dir().exists());
-        let start = std::time::Instant::now();
-        while !thread.is_finished() {
-            assert!(start.elapsed() < std::time::Duration::from_secs(20));
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
         assert_eq!(uninstall(&place, &exe), Ok(0), "again: nothing to do");
     }
 }

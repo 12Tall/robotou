@@ -38,9 +38,16 @@ fn client() -> Option<Client> {
     Client::connect(&server()?.place).ok()
 }
 
-/// Whether terminals can be kept here.
+/// Whether terminals can be kept here: whether a server runs, or can, apart from this process.
 pub fn available() -> bool {
-    server().is_some()
+    let Some(server) = server() else {
+        return false;
+    };
+    match robotou_server::local::why_on_a_thread() {
+        // One that runs already, such as an older one, still keeps them.
+        Some(_) => client().is_some(),
+        None => server.place.create_dir().is_ok(),
+    }
 }
 
 /// Whether shells an older robotou kept in tmux (`tmux -L robotou`) still run: whether its tmux

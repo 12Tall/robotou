@@ -5,7 +5,7 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use crate::client::{no_server, start_and_connect, Client, START_TIMEOUT};
 use crate::place::Place;
@@ -46,10 +46,10 @@ pub(crate) fn connect_with(
     let apart = match at(place) {
         Found::Good(client) => Ok(client),
         Found::Nothing => start_at(place),
-        Found::Other => match at(&place.beside()) {
+        Found::Other(_) => match at(&place.beside()) {
             Found::Good(client) => Ok(client),
             Found::Nothing => start_at(&place.beside()),
-            Found::Other => Err(io::Error::other("the robotou server does not answer")),
+            Found::Other(why) => Err(why),
         },
     };
     finish(apart, environment)
@@ -59,7 +59,10 @@ pub(crate) fn connect_with(
 fn finish(apart: io::Result<Client>, environment: Environment) -> io::Result<Local> {
     let (client, on_a_thread) = match apart {
         Ok(client) => (client, None),
-        Err(why) => (on_a_thread()?, Some(why.to_string())),
+        Err(why) => {
+            let client = on_a_thread()?;
+            (client, Some(WHY.get_or_init(|| why.to_string()).clone()))
+        }
     };
     Ok(Local {
         client: client.with_environment(environment)?,
@@ -71,8 +74,8 @@ fn finish(apart: io::Result<Client>, environment: Environment) -> io::Result<Loc
 enum Found {
     /// A server that can do all this robotou's can.
     Good(Client),
-    /// One that cannot, or does not answer as it should.
-    Other,
+    /// One that cannot, or does not answer as it should: why not.
+    Other(io::Error),
     Nothing,
 }
 
@@ -80,8 +83,17 @@ fn at(place: &Place) -> Found {
     match Client::connect(place) {
         Ok(client) if CAN.iter().all(|what| client.can(what)) => Found::Good(client),
         Err(e) if no_server(&e) => Found::Nothing,
-        Ok(_) | Err(_) => Found::Other,
+        Ok(_) => Found::Other(io::Error::other("the robotou server here is an older one")),
+        Err(e) => Found::Other(e),
     }
+}
+
+/// Why this process first had to run the server on a thread.
+static WHY: OnceLock<String> = OnceLock::new();
+
+/// Why the server runs on a thread of this process, once it had to; never waits.
+pub fn why_on_a_thread() -> Option<&'static str> {
+    WHY.get().map(String::as_str)
 }
 
 /// Where the server on a thread of this process is.

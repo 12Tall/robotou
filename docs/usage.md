@@ -298,7 +298,10 @@ hides the terminal panel; showing it again starts a fresh shell.
 alike, so it can outlive robotou. The server is `robotou server`: robotou starts it when it first
 needs it, it keeps the shells (and what runs in them) with their screens, and it exits by itself a
 minute after its last shell ends. `robotou server list`, `kill <name>`, `stop` and `status` work
-from any terminal; `robotou server uninstall` stops it and removes its files. A server left by an
+from any terminal; `robotou server uninstall` stops it and removes its files. After an
+upgrade a second server can run beside one that still keeps shells; `status` names it, and `stop` and
+`uninstall` stop both. Where no server can run apart from robotou (its data folder cannot be
+written, say), robotou says so: everything works, but shells and jobs end with it. A server left by an
 older robotou (before M8) is replaced when it keeps no shells; while it keeps some, new shells say
 so, and `robotou server stop` ends them (`status` counts them). Shells that a much older robotou
 kept in tmux are left running there but not shown any more; while there are some, robotou says so at

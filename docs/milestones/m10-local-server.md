@@ -139,8 +139,6 @@ and commands are; the tools above them do not ask. The code still asks whether a
 
 ## Known gaps
 
-- `robotou server stop`, `status` and `uninstall` do not know a server running beside an older one.
-- When the server runs on a thread, robotou does not say yet that terminals and jobs end with it.
 - A file whose name is not valid Unicode cannot be opened.
 
 ## Risks

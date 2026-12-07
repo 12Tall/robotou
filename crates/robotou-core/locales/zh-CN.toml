@@ -1646,6 +1646,8 @@
 "Write a message from the selected account" = "用所选账户写邮件"
 "an older robotou server runs here with {n} sessions; `robotou server stop` ends them" = "有一个旧版 robotou 服务器正在运行，含 {n} 个会话；`robotou server stop` 可结束它们"
 "an older server is running: {n} sessions" = "旧版服务器正在运行：{n} 个会话"
+"running beside an older server: {path}" = "在旧版服务器旁运行：{path}"
+"terminals and jobs end with robotou: its server cannot run apart here ({why})" = "终端和作业会随 robotou 一起结束：其服务器无法在此独立运行（{why}）"
 "{path} grew past the limit of {limit} bytes" = "{path} 增长到超过 {limit} 字节的上限"
 "{path} is {size} bytes, over the limit of {limit}" = "{path} 有 {size} 字节，超过 {limit} 的上限"
 "cannot show the terminal on the host" = "无法显示主机上的终端"
