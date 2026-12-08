@@ -233,7 +233,7 @@ impl App {
             .remote
             .workspace
             .as_ref()
-            .map(|ws| ws.files().host_link());
+            .map(|ws| ws.file_ops.host_link());
         let end = std::mem::take(&mut self.sessions.end_on_host);
         let jobs_of = self.jobs_link();
         let others = self.sessions.others;
@@ -535,7 +535,7 @@ impl App {
     /// through the server.
     fn host_jobs_link(&self) -> Option<(Arc<robotou_remote::HostLink>, String)> {
         let ws = self.remote.workspace.as_ref()?;
-        Some((ws.files().host_link()?, ws.root.clone()))
+        Some((ws.file_ops.host_link()?, ws.root.clone()))
     }
 
     /// The server that keeps the workspace's jobs, on the host or this machine, and the workspace's

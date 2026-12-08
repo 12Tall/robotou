@@ -424,6 +424,9 @@ fn host_folders_resolve_against_home() {
     assert_eq!(host_folder("p", "/home/deb"), "/home/deb/p");
     assert_eq!(host_folder("/srv/x/", "/home/deb"), "/srv/x");
     assert_eq!(host_folder("/", "/home/deb"), "/");
+    assert_eq!(host_folder("/.", "/home/deb"), "/");
+    assert_eq!(host_folder("./p/./src/.", "/home/deb"), "/home/deb/p/src");
+    assert_eq!(host_folder("~/.config", "/home/deb"), "/home/deb/.config");
     assert_eq!(host_folder("\"/a b\"", "/home/deb"), "/a b");
 }
 
@@ -585,6 +588,22 @@ struct DirFiles {
     store_failed: AtomicBool,
     /// While set, a save waits before it looks at the host's file.
     hold_saves: AtomicBool,
+    /// Whether a save reached the host backend after reading its local source.
+    store_started: AtomicBool,
+    /// While set, a move waits before changing the host.
+    hold_moves: AtomicBool,
+    /// While set, a move that changed the host waits before answering.
+    hold_move_replies: AtomicBool,
+    /// Makes a completed move answer as a lost connection.
+    lose_move_reply: AtomicBool,
+    /// While set, a fetch waits after reading the host's bytes.
+    hold_fetches: AtomicBool,
+    /// Whether a held fetch has reached its wait.
+    fetch_started: AtomicBool,
+    /// While set, a delete waits before changing the host.
+    hold_removes: AtomicBool,
+    /// Whether a held delete has reached its wait.
+    remove_started: AtomicBool,
     /// The host's robotou server, when the test has one.
     link: Mutex<Option<Arc<robotou_remote::HostLink>>>,
 }
@@ -597,11 +616,31 @@ impl robotou_core::workspace_fs::FileSystemBackend for DirFiles {
         robotou_core::workspace_fs::LocalBackend::new(&self.root).list_dir(dir)
     }
 
+    fn list_dir_all(
+        &self,
+        dir: &robotou_core::workspace_fs::RelPath,
+    ) -> std::io::Result<Vec<robotou_core::workspace_fs::DirEntry>> {
+        if self.offline.load(Ordering::SeqCst) {
+            return Err(std::io::ErrorKind::ConnectionAborted.into());
+        }
+        robotou_core::workspace_fs::LocalBackend::new(&self.root).list_dir_all(dir)
+    }
+
     fn list_files(&self, cap: usize) -> std::io::Result<Vec<robotou_core::workspace_fs::RelPath>> {
         robotou_core::workspace_fs::LocalBackend::new(&self.root).list_files(cap)
     }
 
+    fn create_dir(&self, path: &robotou_core::workspace_fs::RelPath) -> std::io::Result<()> {
+        robotou_core::workspace_fs::LocalBackend::new(&self.root).create_dir(path)
+    }
+
     fn remove(&self, path: &robotou_core::workspace_fs::RelPath) -> std::io::Result<()> {
+        if self.hold_removes.load(Ordering::SeqCst) {
+            self.remove_started.store(true, Ordering::SeqCst);
+            while self.hold_removes.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
         robotou_core::workspace_fs::LocalBackend::new(&self.root).remove(path)
     }
 
@@ -610,7 +649,20 @@ impl robotou_core::workspace_fs::FileSystemBackend for DirFiles {
         from: &robotou_core::workspace_fs::RelPath,
         to: &robotou_core::workspace_fs::RelPath,
     ) -> std::io::Result<()> {
-        robotou_core::workspace_fs::LocalBackend::new(&self.root).rename(from, to)
+        while self.hold_moves.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let result = robotou_core::workspace_fs::LocalBackend::new(&self.root).rename(from, to);
+        while self.hold_move_replies.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if result.is_ok() && self.lose_move_reply.load(Ordering::SeqCst) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "the move reply was lost",
+            ));
+        }
+        result
     }
 }
 
@@ -650,6 +702,12 @@ impl robotou_remote::RemoteFiles for DirFiles {
         }
         let data = std::fs::read(path.to_local(&self.root))?;
         assert!(data.len() as u64 <= limit);
+        if self.hold_fetches.load(Ordering::SeqCst) {
+            self.fetch_started.store(true, Ordering::SeqCst);
+            while self.hold_fetches.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
         Ok(robotou_remote::Fetched {
             version: robotou_remote::Version::of(&data, Some(7)),
             data,
@@ -670,6 +728,7 @@ impl robotou_remote::RemoteFiles for DirFiles {
                 "sftp channel closed: connection lost",
             )));
         }
+        self.store_started.store(true, Ordering::SeqCst);
         while self.hold_saves.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -708,14 +767,7 @@ fn new_host(name: &str) -> Arc<DirFiles> {
     std::fs::create_dir_all(root.join("src")).unwrap();
     std::fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
     std::fs::write(root.join("README.md"), "remote readme\n").unwrap();
-    let host = Arc::new(DirFiles {
-        root,
-        fetches: Mutex::new(Vec::new()),
-        offline: AtomicBool::new(false),
-        store_failed: AtomicBool::new(false),
-        hold_saves: AtomicBool::new(false),
-        link: Mutex::new(None),
-    });
+    let host = Arc::new(dir_files(root));
     HOST.with(|h| *h.borrow_mut() = Some(host.clone()));
     host
 }
@@ -751,11 +803,52 @@ fn open_host_files_on_connection(
     Ok(host)
 }
 
+fn dir_files(root: PathBuf) -> DirFiles {
+    DirFiles {
+        root,
+        fetches: Mutex::new(Vec::new()),
+        offline: AtomicBool::new(false),
+        store_failed: AtomicBool::new(false),
+        hold_saves: AtomicBool::new(false),
+        store_started: AtomicBool::new(false),
+        hold_moves: AtomicBool::new(false),
+        hold_move_replies: AtomicBool::new(false),
+        lose_move_reply: AtomicBool::new(false),
+        hold_fetches: AtomicBool::new(false),
+        fetch_started: AtomicBool::new(false),
+        hold_removes: AtomicBool::new(false),
+        remove_started: AtomicBool::new(false),
+        link: Mutex::new(None),
+    }
+}
+
+fn open_host_subfolder(
+    _: Option<Arc<robotou_remote::HostLink>>,
+    root: &str,
+) -> Result<Arc<dyn robotou_remote::RemoteFiles>, String> {
+    assert_eq!(root, "/home/deb/p/src");
+    let parent = HOST.with(|host| host.borrow().clone()).unwrap();
+    Ok(Arc::new(dir_files(parent.root.join("src"))))
+}
+
 /// An app connected to the profile `dev` with its root open as the workspace, the local
 /// project at `local`, and the cache under `cache`.
 fn remote_workspace_app(local: &std::path::Path, cache: &std::path::Path) -> App {
     let (_, fake) = app_with(probe_ok());
     remote_workspace_app_with(local, cache, fake)
+}
+
+fn test_workspace(tag: &str) -> (Arc<DirFiles>, App) {
+    let host = new_host(tag);
+    let app = remote_workspace_app(
+        &scratch(&format!("{tag}-local")),
+        &scratch(&format!("{tag}-cache")),
+    );
+    (host, app)
+}
+
+fn host_text(host: &DirFiles, path: &str) -> String {
+    std::fs::read_to_string(host.root.join(path)).unwrap()
 }
 
 /// [`remote_workspace_app`] with `ssh` run by `transport`.
@@ -809,7 +902,7 @@ fn editor_text(app: &mut App, path: &std::path::Path) -> String {
             app.remote
                 .workspace
                 .as_ref()
-                .map(|ws| (ws.copies.entries.clone(), ws.copies.busy()))
+                .map(|ws| (ws.copies.entries.clone(), ws.file_ops.busy()))
         );
         app.tick();
         std::thread::sleep(Duration::from_millis(2));
@@ -820,15 +913,48 @@ fn editor_text(app: &mut App, path: &std::path::Path) -> String {
         .unwrap()
 }
 
+fn open_copy(app: &mut App, path: &std::path::Path) {
+    app.open_file(path.to_path_buf());
+    editor_text(app, path);
+}
+
+fn open_main(app: &mut App) -> PathBuf {
+    let copy = app.files_root().join("src/main.rs");
+    open_copy(app, &copy);
+    copy
+}
+
+fn insert_and_save(app: &mut App, text: &str) {
+    app.execute("editor.insert_text", vec![text.into()])
+        .unwrap();
+    app.execute("editor.save", Vec::new()).unwrap();
+}
+
 /// Opens `src/main.rs` of the workspace, types `text` at its start and saves.
 fn edit_and_save(app: &mut App, text: &str) -> PathBuf {
     let copy = app.files_root().join("src").join("main.rs");
     app.open_file(copy.clone());
     editor_text(app, &copy);
-    app.execute("editor.insert_text", vec![text.into()])
-        .unwrap();
-    app.execute("editor.save", Vec::new()).unwrap();
+    insert_and_save(app, text);
     copy
+}
+
+fn files_idle(app: &App) -> bool {
+    app.remote
+        .workspace
+        .as_ref()
+        .is_none_or(|ws| !ws.file_ops.has_running())
+}
+
+fn move_idle(app: &App) -> bool {
+    app.remote
+        .workspace
+        .as_ref()
+        .is_none_or(|ws| !ws.file_ops.move_in_progress())
+}
+
+fn moved_save_done(app: &App, host: &DirFiles) -> bool {
+    files_idle(app) && host_text(host, "code/main.rs").starts_with("// saved while moving")
 }
 
 /// Ticks until no file is being fetched or saved.
@@ -837,7 +963,7 @@ fn settle_files(app: &mut App) {
         app.remote
             .workspace
             .as_ref()
-            .is_none_or(|ws| ws.copies.busy() == (0, 0))
+            .is_none_or(|ws| ws.file_ops.busy() == (0, 0))
     });
 }
 
@@ -873,7 +999,7 @@ fn a_save_failure_that_reports_after_reconnect_is_retried() {
     app.execute("editor.insert_text", vec!["// late save\n".into()])
         .unwrap();
     app.execute("editor.save", Vec::new()).unwrap();
-    assert_eq!(app.remote.workspace.as_ref().unwrap().copies.busy().1, 1);
+    assert_eq!(app.remote.workspace.as_ref().unwrap().file_ops.busy().1, 1);
 
     old_client.stop().unwrap();
     let start = Instant::now();
@@ -895,7 +1021,7 @@ fn a_save_failure_that_reports_after_reconnect_is_retried() {
     }
     app.poll_remote();
     assert_eq!(shared.generation(), 2);
-    assert_eq!(app.remote.workspace.as_ref().unwrap().copies.busy().1, 1);
+    assert_eq!(app.remote.workspace.as_ref().unwrap().file_ops.busy().1, 1);
 
     host.offline.store(true, Ordering::SeqCst);
     host.hold_saves.store(false, Ordering::SeqCst);
@@ -926,7 +1052,7 @@ fn reconnect_leaves_unsent_and_unsaved_text_and_queued_saves_alone() {
         &scratch("kept-text-reconnect-cache"),
     );
     *host.link.lock().unwrap() = app.remote.connection.as_ref().unwrap().link();
-    let files = app.remote.workspace.as_ref().unwrap().files();
+    let shared = app.remote.workspace.as_ref().unwrap().host_link().unwrap();
     let cached = app.files_root().join("src/main.rs");
     app.open_file(cached.clone());
     editor_text(&mut app, &cached);
@@ -952,8 +1078,8 @@ fn reconnect_leaves_unsent_and_unsaved_text_and_queued_saves_alone() {
     app.execute("ssh.connect", vec!["deb@dev".into()]).unwrap();
     settle(&mut app);
     assert!(Arc::ptr_eq(
-        &files,
-        &app.remote.workspace.as_ref().unwrap().files()
+        &shared,
+        &app.remote.workspace.as_ref().unwrap().host_link().unwrap()
     ));
     assert_eq!(editor_text(&mut app, &copy), dirty_text);
     assert_eq!(std::fs::read(&copy).unwrap(), saved_text);
@@ -966,7 +1092,7 @@ fn reconnect_leaves_unsent_and_unsaved_text_and_queued_saves_alone() {
     app.execute("editor.save", Vec::new()).unwrap();
     app.execute("ssh.connect", vec!["deb@dev".into()]).unwrap();
     settle(&mut app);
-    assert_eq!(app.remote.workspace.as_ref().unwrap().copies.busy().1, 1);
+    assert_eq!(app.remote.workspace.as_ref().unwrap().file_ops.busy().1, 1);
     host.hold_saves.store(false, Ordering::SeqCst);
     settle_files(&mut app);
     assert_eq!(
@@ -1168,8 +1294,9 @@ fn a_background_reopen_does_not_leave_language_servers_failed() {
     app.poll_lsp();
     assert!(matches!(app.lsp.status()[0].state, ServerState::Failed(_)));
     // A file/git/forward worker can reopen the shared link before the manual login finishes.
-    assert!(shared.client().unwrap().1);
-    assert!(shared.client().unwrap().0.list().is_ok());
+    let (reopened, _) = shared.client().unwrap();
+    assert!(reopened.list().is_ok());
+    assert_eq!(shared.generation(), 2);
     assert_eq!(opens.load(Ordering::SeqCst), 2);
     let (_fresh_run, fresh) = crate::agent_remote::server_for_tests();
     let (fresh_client, _) = fresh.client().unwrap();
@@ -1218,8 +1345,7 @@ fn reconnecting_a_workspaces_server_reuses_its_shared_link() {
     app.execute("remote.open", vec!["dev".into()]).unwrap();
     settle(&mut app);
 
-    let files = app.remote.workspace.as_ref().unwrap().files();
-    let shared = files.host_link().unwrap();
+    let shared = app.remote.workspace.as_ref().unwrap().host_link().unwrap();
     let connected = app.remote.connection.as_ref().unwrap().link().unwrap();
     assert!(Arc::ptr_eq(&shared, &connected));
     let listener = std::net::TcpListener::bind((robotou_remote::forward::LOOPBACK, 0)).unwrap();
@@ -1239,8 +1365,8 @@ fn reconnecting_a_workspaces_server_reuses_its_shared_link() {
     assert!(Arc::ptr_eq(&shared, &reconnected));
     assert_eq!(app.remote.forwards.len(), 1);
     assert!(Arc::ptr_eq(
-        &files,
-        &app.remote.workspace.as_ref().unwrap().files()
+        &shared,
+        &app.remote.workspace.as_ref().unwrap().host_link().unwrap()
     ));
 
     let other_report = REPORT.replace(
@@ -1261,13 +1387,7 @@ fn reconnecting_a_workspaces_server_reuses_its_shared_link() {
     assert!(!Arc::ptr_eq(&shared, &other_server));
     assert!(Arc::ptr_eq(
         &shared,
-        &app.remote
-            .workspace
-            .as_ref()
-            .unwrap()
-            .files()
-            .host_link()
-            .unwrap()
+        &app.remote.workspace.as_ref().unwrap().host_link().unwrap()
     ));
 }
 
@@ -1386,6 +1506,30 @@ fn remote_open_shows_the_hosts_tree_and_close_brings_back_the_local_one() {
     assert!(app.remote.workspace.is_none());
     assert_eq!(app.files_root(), local);
     assert!(app.remote.connection.is_some(), "the connection stays");
+}
+
+#[test]
+fn gate_review_loading_a_local_session_does_not_fetch_host_bytes_over_its_files() {
+    let (host, mut app) = test_workspace("local-session");
+    let other = scratch("loaded-local-session");
+    std::fs::create_dir_all(other.join("src")).unwrap();
+    let file = other.join("src/main.rs");
+    std::fs::write(&file, "ONLY IN THE LOCAL PROJECT\r\n").unwrap();
+
+    app.apply_session(App::new_with_root(&other).capture());
+    let (ok, text) = agent_call(
+        &mut app,
+        "read_file",
+        serde_json::json!({"path":"src/main.rs"}),
+    );
+    assert!(ok, "{text}");
+    assert!(app.remote.workspace.is_none());
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "ONLY IN THE LOCAL PROJECT\r\n"
+    );
+    assert!(host.fetches.lock().unwrap().is_empty());
+    assert!(text.contains("ONLY IN THE LOCAL PROJECT"));
 }
 
 #[test]
@@ -1569,6 +1713,98 @@ fn deleting_on_the_host_takes_the_copy_along_but_never_changes_it_does_not_have(
 }
 
 #[test]
+fn remote_create_upload_and_download_use_the_workspace_owner() {
+    let (host, mut app) = test_workspace("owned-tree-operations");
+    app.execute("files.new_folder", vec!["made".into()])
+        .unwrap();
+    wait_until(&mut app, "the host folder was not created", |app| {
+        host.root.join("made").is_dir() && files_idle(app)
+    });
+    app.execute("files.new_file", vec!["made/empty.txt".into()])
+        .unwrap();
+    wait_until(&mut app, "the host file was not created", |app| {
+        host.root.join("made/empty.txt").is_file() && files_idle(app)
+    });
+
+    let source = scratch("owned-tree-upload").join("sent.txt");
+    std::fs::write(&source, "through the owner\n").unwrap();
+    let target = app.files_root().join("made/sent.txt");
+    app.remote_workspace_file_operation(robotou_core::WorkspaceFileOperation::Upload {
+        source,
+        target: target.clone(),
+        overwrite: false,
+    });
+    wait_until(&mut app, "the upload did not finish", |app| {
+        host.root.join("made/sent.txt").is_file() && files_idle(app)
+    });
+
+    let downloaded = scratch("owned-tree-download").join("received.txt");
+    app.remote_workspace_file_operation(robotou_core::WorkspaceFileOperation::Download {
+        source: target,
+        target: downloaded.clone(),
+        overwrite: false,
+    });
+    wait_until(&mut app, "the download did not finish", |app| {
+        downloaded.is_file() && files_idle(app)
+    });
+    assert_eq!(
+        std::fs::read_to_string(downloaded).unwrap(),
+        "through the owner\n"
+    );
+}
+
+#[test]
+fn a_save_during_delete_is_kept_after_the_host_file_is_gone() {
+    let (host, mut app) = test_workspace("delete-save-race");
+    let copy = open_main(&mut app);
+    host.hold_removes.store(true, Ordering::SeqCst);
+    app.execute(
+        "files.delete_now",
+        vec![copy.to_string_lossy().into_owned()],
+    )
+    .unwrap();
+    wait_until(&mut app, "the delete did not start", |_| {
+        host.remove_started.load(Ordering::SeqCst)
+    });
+
+    insert_and_save(&mut app, "// saved during delete\n");
+    host.hold_removes.store(false, Ordering::SeqCst);
+    wait_until(&mut app, "the delete did not finish", |app| files_idle(app));
+    assert!(!host.root.join("src/main.rs").exists());
+    assert_eq!(
+        std::fs::read_to_string(&copy).unwrap(),
+        "// saved during delete\nfn main() {}\n"
+    );
+    assert!(matches!(
+        state_of(&app, "src/main.rs"),
+        Some(crate::remote_files::CopyState::Conflict { .. })
+    ));
+    assert!(is_open(&app, &copy));
+}
+
+fn make_conflict_with_tree_upload(app: &mut App, copy: &std::path::Path) {
+    app.execute(
+        "editor.insert_text",
+        vec!["saved before resolving\n".into()],
+    )
+    .unwrap();
+    let source = scratch("conflicting-upload").join("main.rs");
+    std::fs::write(&source, "host's conflicting text\n").unwrap();
+    app.remote_workspace_file_operation(robotou_core::WorkspaceFileOperation::Upload {
+        source,
+        target: copy.to_path_buf(),
+        overwrite: true,
+    });
+    settle_files(app);
+    app.execute("editor.save", Vec::new()).unwrap();
+    settle_files(app);
+    assert!(matches!(
+        state_of(app, "src/main.rs"),
+        Some(crate::remote_files::CopyState::Conflict { .. })
+    ));
+}
+
+#[test]
 fn a_change_on_the_host_is_a_conflict_and_nothing_is_overwritten() {
     let host = new_host("conflict");
     let mut app = remote_workspace_app(&scratch("local-f"), &scratch("cache-f"));
@@ -1689,6 +1925,56 @@ fn overwrite_replaces_the_hosts_file_after_a_conflict() {
 }
 
 #[test]
+fn gate_review_a_save_after_starting_revert_of_a_conflict_is_not_erased() {
+    let (host, mut app) = test_workspace("conflict-revert-generation");
+    let copy = open_main(&mut app);
+    make_conflict_with_tree_upload(&mut app, &copy);
+
+    host.fetch_started.store(false, Ordering::SeqCst);
+    host.hold_fetches.store(true, Ordering::SeqCst);
+    app.execute("remote.revert", Vec::new()).unwrap();
+    wait_until(&mut app, "revert did not read the host", |_| {
+        host.fetch_started.load(Ordering::SeqCst)
+    });
+    insert_and_save(&mut app, "SAVED AFTER REVERT STARTED\n");
+    let saved = std::fs::read(&copy).unwrap();
+
+    host.hold_fetches.store(false, Ordering::SeqCst);
+    settle_files(&mut app);
+    app.execute("editor.close_tab", Vec::new()).unwrap();
+    assert_eq!(
+        std::fs::read(&copy).unwrap(),
+        saved,
+        "revert erased text saved after it started"
+    );
+}
+
+#[test]
+fn gate_review_a_save_after_starting_overwrite_of_a_conflict_is_sent() {
+    let (host, mut app) = test_workspace("conflict-overwrite-generation");
+    let copy = open_main(&mut app);
+    make_conflict_with_tree_upload(&mut app, &copy);
+
+    host.store_started.store(false, Ordering::SeqCst);
+    host.hold_saves.store(true, Ordering::SeqCst);
+    app.execute("remote.overwrite", Vec::new()).unwrap();
+    wait_until(&mut app, "overwrite did not read the saved text", |_| {
+        host.store_started.load(Ordering::SeqCst)
+    });
+    insert_and_save(&mut app, "SAVED AFTER OVERWRITE STARTED\n");
+    let saved = std::fs::read(&copy).unwrap();
+
+    host.hold_saves.store(false, Ordering::SeqCst);
+    settle_files(&mut app);
+    assert_eq!(std::fs::read(host.root.join("src/main.rs")).unwrap(), saved);
+    app.execute("editor.close_tab", Vec::new()).unwrap();
+    app.open_file(copy.clone());
+    editor_text(&mut app, &copy);
+    settle_files(&mut app);
+    assert_eq!(std::fs::read(&copy).unwrap(), saved);
+}
+
+#[test]
 fn a_failed_save_keeps_the_text_survives_closing_and_push_sends_it() {
     let host = new_host("offline");
     let local = scratch("local-h");
@@ -1743,6 +2029,11 @@ fn a_failed_save_keeps_the_text_survives_closing_and_push_sends_it() {
     );
 }
 
+fn start_rename(app: &mut App, from: &str, to: &str) {
+    app.execute("files.rename", vec![from.into(), "--to".into(), to.into()])
+        .unwrap();
+}
+
 /// Asks the files panel for `files.rename`/`files.move` with `args` and waits for its answer.
 fn move_on_host(app: &mut App, command: &str, args: &[&str]) -> String {
     app.status = None;
@@ -1750,12 +2041,12 @@ fn move_on_host(app: &mut App, command: &str, args: &[&str]) -> String {
         .unwrap();
     let start = Instant::now();
     loop {
-        app.tick();
         let said = message(app);
         if said.contains("moved") || said.contains("kept as") {
             return said;
         }
         assert!(start.elapsed() < Duration::from_secs(10), "{said}");
+        app.tick();
         std::thread::sleep(Duration::from_millis(2));
     }
 }
@@ -2003,31 +2294,15 @@ fn files_saved_here_only_are_kept_by_a_move_and_open_ones_follow() {
 }
 
 #[test]
-fn a_diff_that_ends_first_does_not_hide_the_move_from_a_save() {
-    let host = new_host("move-diff");
-    let mut app = remote_workspace_app(&scratch("local-mv9"), &scratch("cache-mv9"));
-    let root = app.files_root();
-    let old = root.join("src/main.rs");
-    app.open_file(old.clone());
-    editor_text(&mut app, &old);
-    host.hold_saves.store(true, Ordering::SeqCst);
-    app.execute("editor.insert_text", vec!["// racing\n".into()])
-        .unwrap();
-    app.execute("editor.save", Vec::new()).unwrap();
+fn a_move_waits_for_a_diff_at_its_source() {
+    let (_, mut app) = test_workspace("move-diff");
+    open_main(&mut app);
     app.execute("remote.diff", Vec::new()).unwrap();
-    std::fs::rename(host.root.join("src"), host.root.join("code")).unwrap();
-    app.moved(root.join("src"), root.join("code"));
-    wait_until(&mut app, "the diff did not end", |app| {
-        let ws = app.remote.workspace.as_ref().unwrap();
-        ws.copies.diffs.is_empty()
-    });
-    host.hold_saves.store(false, Ordering::SeqCst);
-    settle_files(&mut app);
-    assert_eq!(state_of(&app, "src/main.rs"), None);
-    assert!(matches!(
-        state_of(&app, "code/main.rs"),
-        Some(crate::remote_files::CopyState::Unsent { .. })
-    ));
+
+    let said = move_on_host(&mut app, "files.rename", &["src", "--to", "code"]);
+    assert!(said.contains("being fetched or saved"), "{said}");
+    assert!(app.files_root().join("src").is_dir());
+    assert!(!app.files_root().join("code").exists());
 }
 
 #[test]
@@ -2061,53 +2336,464 @@ fn a_move_waits_while_a_file_under_it_is_being_saved() {
 }
 
 #[test]
-fn a_save_that_ends_after_the_move_does_not_record_or_recreate_the_old_place() {
-    let host = new_host("move-race");
-    let mut app = remote_workspace_app(&scratch("local-mv6"), &scratch("cache-mv6"));
+fn a_move_waits_for_a_save_at_its_destination_and_keeps_that_copy() {
+    let (host, mut app) = test_workspace("move-busy-destination");
+    std::fs::write(host.root.join("a.txt"), "source\n").unwrap();
+    std::fs::write(host.root.join("b.txt"), "destination\n").unwrap();
     let root = app.files_root();
-    let old = root.join("src").join("main.rs");
-    let new = root.join("code").join("main.rs");
-    app.open_file(old.clone());
-    editor_text(&mut app, &old);
+    let (source, destination) = (root.join("a.txt"), root.join("b.txt"));
+    for path in [&source, &destination] {
+        open_copy(&mut app, path);
+    }
+    std::fs::remove_file(host.root.join("b.txt")).unwrap();
     host.hold_saves.store(true, Ordering::SeqCst);
-    app.execute("editor.insert_text", vec!["// racing\n".into()])
-        .unwrap();
-    app.execute("editor.save", Vec::new()).unwrap();
-    // The move reached the host after the save started (the panel would have refused it, so the
-    // move is told to the app directly).
-    std::fs::rename(host.root.join("src"), host.root.join("code")).unwrap();
-    app.moved(root.join("src"), root.join("code"));
-    // Moved again before the save ends, its result would not find the file.
-    // Read at once: the end of the save is said at the next tick.
-    let again = ["code", "--to", "lib"].map(String::from).to_vec();
-    app.execute("files.rename", again).unwrap();
-    let said = message(&app);
+    insert_and_save(&mut app, "only here\n");
+    app.execute("editor.close_tab", Vec::new()).unwrap();
+    assert!(!is_open(&app, &destination));
+
+    let said = move_on_host(&mut app, "files.rename", &["a.txt", "--to", "b.txt"]);
     assert!(said.contains("being fetched or saved"), "{said}");
+    assert!(host.root.join("a.txt").is_file());
+    assert!(!host.root.join("b.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(&destination).unwrap(),
+        "only here\ndestination\n"
+    );
+
     host.hold_saves.store(false, Ordering::SeqCst);
     settle_files(&mut app);
-
-    assert!(
-        !host.root.join("src").exists(),
-        "the old place is not made again"
+    assert_eq!(
+        std::fs::read_to_string(&destination).unwrap(),
+        "only here\ndestination\n"
     );
-    assert!(!old.exists());
-    assert_eq!(state_of(&app, "src/main.rs"), None);
     assert!(matches!(
-        state_of(&app, "code/main.rs"),
-        Some(crate::remote_files::CopyState::Unsent { .. })
+        state_of(&app, "b.txt"),
+        Some(crate::remote_files::CopyState::Conflict { .. })
     ));
-    assert!(editor_text(&mut app, &new).starts_with("// racing\n"));
+}
 
-    app.execute("remote.push", Vec::new()).unwrap();
+fn start_move_with_reply_held(app: &mut App, host: &DirFiles) -> (PathBuf, PathBuf) {
+    let old = open_main(app);
+    let new = app.files_root().join("code/main.rs");
+    host.hold_move_replies.store(true, Ordering::SeqCst);
+    start_rename(app, "src", "code");
+    wait_until(app, "the host did not move the folder", |app| {
+        app.remote_path_held(&old) && host.root.join("code/main.rs").is_file()
+    });
+    (old, new)
+}
+
+#[test]
+fn a_save_during_a_move_is_sent_to_the_new_place_without_a_watch_overwriting_it() {
+    let (host, mut app) = test_workspace("move-race");
+    host.hold_saves.store(true, Ordering::SeqCst);
+    let (_, new) = start_move_with_reply_held(&mut app, &host);
+
+    insert_and_save(&mut app, "// racing\n");
+    assert_eq!(
+        app.remote.workspace.as_ref().unwrap().file_ops.busy(),
+        (0, 0),
+        "the save waits for the move"
+    );
+
+    host.hold_move_replies.store(false, Ordering::SeqCst);
+    wait_until(&mut app, "the copy did not follow the move", |app| {
+        is_open(app, &new) && move_idle(app)
+    });
+    app.execute("files.changed", vec![new.to_string_lossy().into_owned()])
+        .unwrap();
+    for _ in 0..5 {
+        app.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(
+        std::fs::read_to_string(&new).unwrap(),
+        "// racing\nfn main() {}\n",
+        "the watch did not fetch over the saved copy"
+    );
+
+    host.hold_saves.store(false, Ordering::SeqCst);
     settle_files(&mut app);
     assert_eq!(
-        std::fs::read_to_string(host.root.join("code/main.rs")).unwrap(),
+        host_text(&host, "code/main.rs"),
         "// racing\nfn main() {}\n"
     );
     assert!(!host.root.join("src").exists());
     assert_eq!(
         state_of(&app, "code/main.rs"),
         Some(crate::remote_files::CopyState::OnHost)
+    );
+}
+
+#[test]
+fn a_connection_error_does_not_release_a_move_with_a_deferred_save() {
+    let (host, mut app) = test_workspace("move-connection-race");
+    let (old, new) = start_move_with_reply_held(&mut app, &host);
+
+    host.offline.store(true, Ordering::SeqCst);
+    app.open_file(app.files_root().join("README.md"));
+    settle_files(&mut app);
+    assert!(
+        app.remote_path_held(&old),
+        "an unrelated connection error must not retire the move"
+    );
+
+    host.offline.store(false, Ordering::SeqCst);
+    host.hold_saves.store(true, Ordering::SeqCst);
+    app.open_file(old.clone());
+    insert_and_save(&mut app, "// saved during move\n");
+    host.hold_move_replies.store(false, Ordering::SeqCst);
+    wait_until(&mut app, "the editor did not follow the move", |app| {
+        is_open(app, &new) && move_idle(app)
+    });
+
+    app.execute("files.changed", vec![new.to_string_lossy().into_owned()])
+        .unwrap();
+    for _ in 0..5 {
+        app.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    host.hold_saves.store(false, Ordering::SeqCst);
+    settle_files(&mut app);
+    app.execute("editor.close_tab", Vec::new()).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&new).unwrap(),
+        "// saved during move\nfn main() {}\n"
+    );
+    assert_eq!(
+        host_text(&host, "code/main.rs"),
+        "// saved during move\nfn main() {}\n"
+    );
+}
+
+#[test]
+fn a_workspace_does_not_close_before_a_deferred_save_follows_its_move() {
+    let (host, mut app) = test_workspace("move-close");
+    let old = open_main(&mut app);
+    host.hold_moves.store(true, Ordering::SeqCst);
+    start_rename(&mut app, "src", "code");
+    wait_until(&mut app, "the move was not held", |app| {
+        app.remote_path_held(&old)
+    });
+    insert_and_save(&mut app, "// saved before close\n");
+
+    app.execute("remote.close", Vec::new()).unwrap();
+    assert!(
+        app.remote.workspace.is_some(),
+        "the close waits for the move"
+    );
+    assert!(message(&app).contains("wait for the operation"));
+
+    host.hold_moves.store(false, Ordering::SeqCst);
+    wait_until(&mut app, "the move did not finish", |app| {
+        !app.remote_path_held(&old)
+    });
+    settle_files(&mut app);
+    assert_eq!(
+        host_text(&host, "code/main.rs"),
+        "// saved before close\nfn main() {}\n"
+    );
+    app.execute("editor.close_tab", Vec::new()).unwrap();
+    app.execute("remote.close", Vec::new()).unwrap();
+    assert!(app.remote.workspace.is_none());
+}
+
+#[test]
+fn two_overwrites_cannot_replace_the_running_upload_seen_by_a_move() {
+    let (host, mut app) = test_workspace("move-two-overwrites");
+    open_main(&mut app);
+    host.hold_saves.store(true, Ordering::SeqCst);
+    app.execute("remote.overwrite", Vec::new()).unwrap();
+    wait_until(&mut app, "the first overwrite did not start", |app| {
+        app.remote.workspace.as_ref().unwrap().file_ops.busy().1 == 1
+    });
+
+    app.execute("remote.overwrite", Vec::new()).unwrap();
+    assert!(
+        message(&app).contains("wait for the operation"),
+        "a second overwrite must not replace the first worker"
+    );
+    let said = move_on_host(&mut app, "files.rename", &["src/main.rs", "--to", "new.rs"]);
+    assert!(said.contains("being fetched or saved"), "{said}");
+    assert!(host.root.join("src/main.rs").is_file());
+    assert!(!host.root.join("src/new.rs").exists());
+
+    host.hold_saves.store(false, Ordering::SeqCst);
+    settle_files(&mut app);
+}
+
+#[test]
+fn a_save_during_a_failed_move_is_sent_to_the_old_place() {
+    let (host, mut app) = test_workspace("move-failed-save");
+    std::fs::write(host.root.join("a.txt"), "source\n").unwrap();
+    let source = app.files_root().join("a.txt");
+    open_copy(&mut app, &source);
+    host.hold_moves.store(true, Ordering::SeqCst);
+    start_rename(&mut app, "a.txt", "b.txt");
+    wait_until(&mut app, "the move was not held", |app| {
+        app.remote_path_held(&source)
+    });
+    insert_and_save(&mut app, "saved\n");
+    std::fs::write(host.root.join("b.txt"), "in the way\n").unwrap();
+
+    host.hold_moves.store(false, Ordering::SeqCst);
+    wait_until(
+        &mut app,
+        "the failed move did not release its paths",
+        |app| !app.remote_path_held(&source),
+    );
+    settle_files(&mut app);
+    assert_eq!(host_text(&host, "a.txt"), "saved\nsource\n");
+    assert_eq!(host_text(&host, "b.txt"), "in the way\n");
+    assert_eq!(
+        state_of(&app, "a.txt"),
+        Some(crate::remote_files::CopyState::OnHost)
+    );
+}
+
+#[test]
+fn a_source_save_cannot_change_the_base_of_the_destination_copy_kept_aside() {
+    let (host, mut app) = test_workspace("move-stayed-base");
+    std::fs::write(host.root.join("a.txt"), "source\n").unwrap();
+    std::fs::write(host.root.join("b.txt"), "destination\n").unwrap();
+    let root = app.files_root();
+    let (source, destination) = (root.join("a.txt"), root.join("b.txt"));
+    open_copy(&mut app, &destination);
+    let destination_base = app.remote.workspace.as_ref().unwrap().copies.entries["b.txt"].base;
+    std::fs::remove_file(host.root.join("b.txt")).unwrap();
+    app.execute("editor.insert_text", vec!["mine\n".into()])
+        .unwrap();
+    open_copy(&mut app, &source);
+
+    host.hold_moves.store(true, Ordering::SeqCst);
+    start_rename(&mut app, "a.txt", "b.txt");
+    wait_until(&mut app, "the move was not held", |app| {
+        app.remote_path_held(&source)
+    });
+    insert_and_save(&mut app, "saved source\n");
+    assert_eq!(
+        app.remote.workspace.as_ref().unwrap().file_ops.busy(),
+        (0, 0),
+        "the source save waits"
+    );
+
+    host.hold_moves.store(false, Ordering::SeqCst);
+    wait_until(&mut app, "the move did not finish", |app| {
+        !app.remote_path_held(&source) && host.root.join("b.txt").is_file()
+    });
+    settle_files(&mut app);
+    assert_eq!(
+        host_text(&host, "b.txt"),
+        "saved source\nsource\n",
+        "the source save follows the host move"
+    );
+    let kept = root.join("b.txt.robotou-kept");
+    assert_eq!(
+        app.remote.workspace.as_ref().unwrap().copies.entries["b.txt.robotou-kept"].base,
+        destination_base,
+        "the source's save did not become the destination copy's base"
+    );
+    assert!(matches!(
+        state_of(&app, "b.txt.robotou-kept"),
+        Some(crate::remote_files::CopyState::Conflict { .. })
+    ));
+    app.open_file(kept.clone());
+    assert!(editor_text(&mut app, &kept).starts_with("mine\n"));
+    app.execute("editor.save", Vec::new()).unwrap();
+    settle_files(&mut app);
+    assert_eq!(
+        host_text(&host, "b.txt"),
+        "saved source\nsource\n",
+        "the unrelated destination copy cannot overwrite it"
+    );
+}
+
+fn saved_while_move_reply_waits(tag: &str) -> (App, Arc<DirFiles>, PathBuf, PathBuf) {
+    let (host, mut app) = test_workspace(tag);
+    let (old, new) = start_move_with_reply_held(&mut app, &host);
+    insert_and_save(&mut app, "// saved while moving\n");
+    (app, host, old, new)
+}
+
+#[test]
+fn quitting_waits_for_a_remote_file_result() {
+    let (mut app, host, _, new) = saved_while_move_reply_waits("quit-file-operation");
+    app.execute("app.quit", Vec::new()).unwrap();
+    assert!(!app.quit, "the operation owner must not be dropped");
+    assert!(message(&app).contains("wait for the operation"));
+
+    host.hold_move_replies.store(false, Ordering::SeqCst);
+    wait_until(
+        &mut app,
+        "the deferred save did not follow the move",
+        |app| moved_save_done(app, &host),
+    );
+    assert!(is_open(&app, &new));
+    app.execute("app.quit", Vec::new()).unwrap();
+    assert!(app.quit);
+}
+
+#[test]
+fn quitting_twice_leaves_a_move_the_host_never_answers_about() {
+    let (mut app, host, old, _) = saved_while_move_reply_waits("quit-unanswered-move");
+    host.offline.store(true, Ordering::SeqCst);
+    host.lose_move_reply.store(true, Ordering::SeqCst);
+    app.execute("app.quit", Vec::new()).unwrap();
+    app.execute("app.quit", Vec::new()).unwrap();
+    assert!(!app.quit, "the host may still answer");
+
+    host.hold_move_replies.store(false, Ordering::SeqCst);
+    wait_until(&mut app, "the answer was not lost", |app| {
+        message(app).contains("checking whether")
+    });
+    app.execute("app.quit", Vec::new()).unwrap();
+    assert!(!app.quit);
+    assert!(message(&app).contains("again"), "{}", message(&app));
+    app.execute("app.quit", Vec::new()).unwrap();
+    assert!(app.quit, "a host that is gone must not keep robotou open");
+
+    // What was saved meanwhile is here, and the journal says that the host does not have it.
+    assert!(std::fs::read_to_string(&old)
+        .unwrap()
+        .starts_with("// saved while moving\n"));
+    let root = app.files_root();
+    let (copies, problem) = crate::remote_files::Copies::load(&root);
+    assert!(problem.is_none());
+    assert_eq!(copies.not_on_host(), 1);
+}
+
+#[test]
+fn switching_workspaces_waits_for_a_remote_file_result() {
+    let (mut app, host, _, _) = saved_while_move_reply_waits("switch-file-operation");
+    let other = scratch("switch-file-operation-other");
+    app.execute("workspace.open", vec![other.to_string_lossy().into_owned()])
+        .unwrap();
+    assert!(!app.quit && app.switch_to.is_none());
+    assert!(message(&app).contains("wait for the operation"));
+
+    host.hold_move_replies.store(false, Ordering::SeqCst);
+    wait_until(
+        &mut app,
+        "the deferred save did not follow the move",
+        |app| moved_save_done(app, &host),
+    );
+    app.execute("workspace.open", vec![other.to_string_lossy().into_owned()])
+        .unwrap();
+    assert!(!app.quit && app.switch_to.is_none());
+    assert!(message(&app).contains("code/main.rs"));
+    app.execute("editor.close_tab", Vec::new()).unwrap();
+    app.execute("workspace.open", vec![other.to_string_lossy().into_owned()])
+        .unwrap();
+    assert!(app.quit && app.switch_to.is_some());
+}
+
+#[test]
+fn loading_a_session_waits_for_a_remote_file_result() {
+    let (mut app, host, old, _) = saved_while_move_reply_waits("session-file-operation");
+    let mut session = App::new_default().capture();
+    session.tabs[0].name = "loaded after file operation".into();
+    app.apply_session(session.clone());
+    assert_ne!(app.ws.tabs[0].name, session.tabs[0].name);
+    assert!(app.remote_path_held(&old));
+    assert!(message(&app).contains("wait for the operation"));
+
+    host.hold_move_replies.store(false, Ordering::SeqCst);
+    wait_until(
+        &mut app,
+        "the deferred save did not follow the move",
+        |app| moved_save_done(app, &host),
+    );
+    app.apply_session(session.clone());
+    assert_ne!(app.ws.tabs[0].name, session.tabs[0].name);
+    assert!(message(&app).contains("code/main.rs"));
+    app.execute("editor.close_tab", Vec::new()).unwrap();
+    app.apply_session(session.clone());
+    assert_eq!(app.ws.tabs[0].name, session.tabs[0].name);
+}
+
+#[test]
+fn a_lost_move_reply_is_reconciled_before_the_save_is_sent() {
+    let (mut app, host, _, new) = saved_while_move_reply_waits("lost-move-reply");
+    host.lose_move_reply.store(true, Ordering::SeqCst);
+    host.hold_move_replies.store(false, Ordering::SeqCst);
+
+    wait_until(&mut app, "the uncertain move was not reconciled", |app| {
+        files_idle(app)
+    });
+    assert!(is_open(&app, &new));
+    assert_eq!(
+        host_text(&host, "code/main.rs"),
+        "// saved while moving\nfn main() {}\n"
+    );
+    assert!(!host.root.join("src").exists());
+}
+
+#[test]
+fn a_fetch_cannot_overwrite_text_saved_while_it_was_running() {
+    let (host, mut app) = test_workspace("fetch-save-race");
+    let file = open_main(&mut app);
+    host.fetch_started.store(false, Ordering::SeqCst);
+    host.hold_fetches.store(true, Ordering::SeqCst);
+    app.execute("remote.revert", Vec::new()).unwrap();
+    wait_until(&mut app, "the fetch did not start", |_| {
+        host.fetch_started.load(Ordering::SeqCst)
+    });
+
+    insert_and_save(&mut app, "// newest\n");
+    assert!(std::fs::read_to_string(&file)
+        .unwrap()
+        .starts_with("// newest"));
+    host.hold_fetches.store(false, Ordering::SeqCst);
+    wait_until(&mut app, "the newest text did not reach the host", |_| {
+        std::fs::read_to_string(host.root.join("src/main.rs"))
+            .is_ok_and(|text| text.starts_with("// newest"))
+    });
+    assert!(std::fs::read_to_string(&file)
+        .unwrap()
+        .starts_with("// newest"));
+}
+
+#[test]
+fn a_fetching_kept_name_cannot_erase_the_copy_put_aside() {
+    let (host, mut app) = test_workspace("kept-fetch");
+    std::fs::write(host.root.join("a.txt"), "source\n").unwrap();
+    std::fs::write(host.root.join("b.txt"), "destination\n").unwrap();
+    std::fs::write(host.root.join("b.txt.robotou-kept"), "unrelated\n").unwrap();
+    let root = app.files_root();
+    let (a, b) = (root.join("a.txt"), root.join("b.txt"));
+    open_copy(&mut app, &b);
+    host.offline.store(true, Ordering::SeqCst);
+    insert_and_save(&mut app, "ONLY SAVED HERE\n");
+    settle_files(&mut app);
+    host.offline.store(false, Ordering::SeqCst);
+    std::fs::remove_file(host.root.join("b.txt")).unwrap();
+    open_copy(&mut app, &a);
+
+    host.hold_moves.store(true, Ordering::SeqCst);
+    start_rename(&mut app, "a.txt", "b.txt");
+    host.fetch_started.store(false, Ordering::SeqCst);
+    host.hold_fetches.store(true, Ordering::SeqCst);
+    app.open_file(root.join("b.txt.robotou-kept"));
+    wait_until(&mut app, "the kept-name fetch did not start", |_| {
+        host.fetch_started.load(Ordering::SeqCst)
+    });
+    host.hold_moves.store(false, Ordering::SeqCst);
+    host.hold_fetches.store(false, Ordering::SeqCst);
+    // Let both workers answer before the app polls them; their reservations still apply one by one.
+    std::thread::sleep(Duration::from_millis(20));
+    wait_until(&mut app, "the move did not finish", |app| {
+        !app.remote_path_held(&a)
+    });
+
+    let kept = root.join("b.txt.robotou-kept2");
+    assert_eq!(
+        std::fs::read_to_string(&kept).unwrap(),
+        "ONLY SAVED HERE\ndestination\n"
+    );
+    settle_files(&mut app);
+    assert_eq!(
+        std::fs::read_to_string(&kept).unwrap(),
+        "ONLY SAVED HERE\ndestination\n"
     );
 }
 
@@ -2130,9 +2816,8 @@ fn a_database_in_use_and_a_copy_that_cannot_move_stay_where_they_are_with_their_
         .workspace
         .as_mut()
         .unwrap()
-        .copies
-        .databases
-        .insert(db.clone());
+        .file_ops
+        .record_database(db.clone());
 
     // The database is clean: it stays where it is and the move goes on.
     let said = move_on_host(&mut app, "files.rename", &["data.db", "--to", "moved.db"]);
@@ -2174,6 +2859,50 @@ fn a_database_in_use_and_a_copy_that_cannot_move_stay_where_they_are_with_their_
 }
 
 #[test]
+fn a_file_moved_to_a_retained_folder_does_not_displace_its_live_database() {
+    let (host, mut app) = test_workspace("move-database-folder");
+    std::fs::create_dir_all(host.root.join("d")).unwrap();
+    std::fs::write(host.root.join("d/db.sqlite"), "database\n").unwrap();
+    std::fs::write(host.root.join("other.txt"), "other\n").unwrap();
+    let root = app.files_root();
+    let database = root.join("d/db.sqlite");
+    app.record_copy(
+        &database,
+        robotou_remote::Version::of(b"database\n", Some(7)),
+    );
+    std::fs::create_dir_all(database.parent().unwrap()).unwrap();
+    std::fs::write(&database, "database\n").unwrap();
+    app.remote
+        .workspace
+        .as_mut()
+        .unwrap()
+        .file_ops
+        .record_database(database.clone());
+
+    move_on_host(&mut app, "files.rename", &["d", "--to", "e"]);
+    wait_for_message(&mut app, "database copy is in use");
+    assert!(
+        database.is_file(),
+        "the live database stays at its old path"
+    );
+
+    let other = root.join("other.txt");
+    open_copy(&mut app, &other);
+    move_on_host(&mut app, "files.rename", &["other.txt", "--to", "d"]);
+    wait_for_message(&mut app, "the local copy stays at the old place");
+    assert_eq!(std::fs::read_to_string(&database).unwrap(), "database\n");
+    assert!(other.is_file());
+    assert!(!root.join("d.robotou-kept").exists());
+    assert!(app
+        .remote
+        .workspace
+        .as_ref()
+        .unwrap()
+        .file_ops
+        .has_database(&database));
+}
+
+#[test]
 fn go_to_file_lists_the_remote_project() {
     new_host("goto");
     let local = scratch("local-c");
@@ -2208,6 +2937,81 @@ fn agent_call(app: &mut App, tool: &str, input: serde_json::Value) -> (bool, Str
     app.panes.remove(&id);
     let answer = seen.lock().unwrap()[0].clone();
     answer
+}
+
+#[test]
+fn gate_review_an_agent_save_during_a_move_is_local_immediately_and_follows_it() {
+    let (host, mut app) = test_workspace("agent-save-during-move");
+    let old = open_main(&mut app);
+    host.hold_moves.store(true, Ordering::SeqCst);
+    start_rename(&mut app, "src", "code");
+    assert!(app.remote_path_held(&old));
+
+    let answer = agent_call(
+        &mut app,
+        "edit_file",
+        serde_json::json!({
+            "path":"src/main.rs",
+            "old_text":"fn main() {}",
+            "new_text":"fn edited_by_agent() {}"
+        }),
+    );
+    let saved = std::fs::read_to_string(&old).unwrap();
+    assert!(answer.0, "{answer:?}");
+    assert_eq!(saved, "fn edited_by_agent() {}\n");
+
+    host.hold_moves.store(false, Ordering::SeqCst);
+    wait_until(
+        &mut app,
+        "the move and deferred save did not finish",
+        |app| files_idle(app),
+    );
+    assert_eq!(host_text(&host, "code/main.rs"), saved);
+}
+
+#[test]
+fn an_agents_calls_about_one_open_file_run_in_order() {
+    let (host, mut app) = test_workspace("agent-order-open");
+    open_main(&mut app);
+    agent_calls_run_in_order(&host, &mut app);
+}
+
+#[test]
+fn an_agents_calls_about_one_file_not_here_yet_run_in_order() {
+    let (host, mut app) = test_workspace("agent-order-fetched");
+    agent_calls_run_in_order(&host, &mut app);
+}
+
+/// Makes several calls at once, as the agent does.
+fn agent_calls_run_in_order(host: &DirFiles, app: &mut App) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let id = app.ws.alloc_pane_id();
+    app.panes.insert(id, Box::new(Recorder(seen.clone())));
+    let calls = [
+        ("read_file", serde_json::json!({"path":"src/main.rs"})),
+        (
+            "write_file",
+            serde_json::json!({"path":"src/main.rs","content":"one\n"}),
+        ),
+        (
+            "edit_file",
+            serde_json::json!({"path":"src/main.rs","old_text":"one","new_text":"two"}),
+        ),
+        ("read_file", serde_json::json!({"path":"src/main.rs"})),
+    ];
+    for (n, (tool, input)) in calls.into_iter().enumerate() {
+        app.run_agent_tool(1, format!("c{n}"), tool.into(), input);
+    }
+    wait_until(app, "the agent's calls were not all answered", |app| {
+        seen.lock().unwrap().len() == 4 && files_idle(app)
+    });
+    let seen = seen.lock().unwrap();
+    assert!(seen.iter().all(|(ok, _)| *ok), "{seen:?}");
+    assert!(
+        seen.iter().any(|(_, text)| text.contains("two")),
+        "{seen:?}"
+    );
+    assert_eq!(host_text(host, "src/main.rs"), "two\n");
 }
 
 #[test]
@@ -3594,8 +4398,9 @@ fn in_a_remote_workspace_gdb_runs_on_the_host_with_host_paths() {
         "/home/deb/p/src/main.rs"
     );
 
-    // Closing the workspace stops the session on the host, and F5 does not start the host's
-    // program here.
+    // Once its editor lets go, closing the workspace stops the session on the host, and F5 does
+    // not start the host's program here.
+    app.execute("editor.close_tab", Vec::new()).unwrap();
     app.execute("remote.close", Vec::new()).unwrap();
     assert!(app.debug.session.as_ref().is_some_and(|s| s.ended()));
     app.execute("debug.continue", Vec::new()).unwrap();
@@ -4287,6 +5092,52 @@ fn make_database(path: &std::path::Path) {
         .unwrap();
     db.execute("INSERT INTO items VALUES ('pen')", token())
         .unwrap();
+}
+
+fn database_rows(path: &std::path::Path) -> usize {
+    robotou_sql::Database::open(path, robotou_sql::OpenMode::ReadOnly)
+        .unwrap()
+        .execute(
+            "SELECT name FROM items ORDER BY name",
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap()
+        .rows
+        .len()
+}
+
+#[test]
+fn gate_review_closing_a_remote_workspace_cannot_drop_a_committed_sql_write() {
+    let (mut app, host, copy) = committed_sql_write(
+        "sql-close-committed",
+        "INSERT INTO items VALUES ('NEW SAVED ROW')",
+    );
+    assert_eq!(database_rows(&host.root.join("shop.db")), 1);
+
+    app.execute("remote.close", Vec::new()).unwrap();
+    assert!(
+        app.remote.workspace.is_some(),
+        "the SQL result must be journaled before closing"
+    );
+    wait_until(&mut app, "SQL result was not applied", |app| {
+        sql_status(app).contains("1 changes")
+    });
+    wait_until(&mut app, "SQL write did not reach the host", |app| {
+        files_idle(app) && database_rows(&host.root.join("shop.db")) == 2
+    });
+
+    app.execute("sql.disconnect", Vec::new()).unwrap();
+    app.tick();
+    app.execute("pane.close", Vec::new()).unwrap();
+    app.execute("remote.close", Vec::new()).unwrap();
+    assert!(app.remote.workspace.is_none());
+    app.execute("remote.open", vec!["dev".into()]).unwrap();
+    settle(&mut app);
+    app.execute("sql.connect", vec!["shop.db".into()]).unwrap();
+    wait_until(&mut app, "database never reopened", |app| {
+        sql_status(app).starts_with("Connected")
+    });
+    assert_eq!(database_rows(&copy), 2);
 }
 
 #[test]
@@ -5080,7 +5931,10 @@ fn the_sessions_tab_shows_use_renames_marks_interrupts_and_detaches() {
         .unwrap();
     read_until("<detached>");
     wait_until(&mut app, "the detach was never told", |app| {
-        status_line(app).contains("hs-shell: other terminals detached (1)")
+        // Not in the status line: the interrupt's message may come after it.
+        app.messages
+            .iter()
+            .any(|(text, _)| text.contains("hs-shell: other terminals detached (1)"))
     });
     let listed = client.list().unwrap();
     assert!(
@@ -5089,4 +5943,590 @@ fn the_sessions_tab_shows_use_renames_marks_interrupts_and_detaches() {
             .any(|s| s.name == "hs-shell" && s.clients == 0),
         "it runs on, shown nowhere: {listed:?}"
     );
+}
+
+fn fix_review_move_readme(app: &mut App) {
+    start_rename(app, "README.md", "NOTES.md");
+    wait_until(app, "unrelated move did not finish", |app| move_idle(app));
+}
+
+#[test]
+fn fix_review_an_unrelated_move_cannot_erase_a_save_during_revert() {
+    let (host, mut app) = test_workspace("fix-review-revert-move");
+    let copy = open_main(&mut app);
+    make_conflict_with_tree_upload(&mut app, &copy);
+    host.fetch_started.store(false, Ordering::SeqCst);
+    host.hold_fetches.store(true, Ordering::SeqCst);
+    app.execute("remote.revert", Vec::new()).unwrap();
+    wait_until(&mut app, "revert did not start", |_| {
+        host.fetch_started.load(Ordering::SeqCst)
+    });
+    insert_and_save(&mut app, "LATEST SAVED TEXT\n");
+    let saved = std::fs::read(&copy).unwrap();
+    fix_review_move_readme(&mut app);
+    host.hold_fetches.store(false, Ordering::SeqCst);
+    settle_files(&mut app);
+    app.execute("editor.close_tab", Vec::new()).unwrap();
+    assert_eq!(std::fs::read(&copy).unwrap(), saved);
+}
+
+#[test]
+fn fix_review_an_unrelated_move_cannot_erase_a_save_during_overwrite() {
+    let (host, mut app) = test_workspace("fix-review-overwrite-move");
+    let copy = open_main(&mut app);
+    make_conflict_with_tree_upload(&mut app, &copy);
+    host.store_started.store(false, Ordering::SeqCst);
+    host.hold_saves.store(true, Ordering::SeqCst);
+    app.execute("remote.overwrite", Vec::new()).unwrap();
+    wait_until(&mut app, "overwrite did not read local bytes", |_| {
+        host.store_started.load(Ordering::SeqCst)
+    });
+    insert_and_save(&mut app, "LATEST SAVED TEXT\n");
+    let saved = std::fs::read(&copy).unwrap();
+    fix_review_move_readme(&mut app);
+    host.hold_saves.store(false, Ordering::SeqCst);
+    settle_files(&mut app);
+    app.execute("editor.close_tab", Vec::new()).unwrap();
+    app.open_file(copy.clone());
+    editor_text(&mut app, &copy);
+    settle_files(&mut app);
+    assert_eq!(std::fs::read(&copy).unwrap(), saved);
+}
+
+fn fix_review_writable_database(tag: &str) -> (App, Arc<DirFiles>, PathBuf) {
+    let (host, mut app) = test_workspace(tag);
+    make_database(&host.root.join("shop.db"));
+    app.execute("sql.connect", vec!["shop.db".into()]).unwrap();
+    wait_until(&mut app, "database did not open", |app| {
+        sql_status(app).starts_with("Connected")
+    });
+    app.execute("sql.writable", Vec::new()).unwrap();
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    wait_until(&mut app, "writable database did not open", |app| {
+        sql_status(app).starts_with("Connected")
+    });
+    let copy = app.files_root().join("shop.db");
+    (app, host, copy)
+}
+
+fn fix_review_wait_committed(copy: &std::path::Path) {
+    let start = Instant::now();
+    while database_rows(copy) != 2 {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "SQL did not commit"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn committed_sql_write(tag: &str, sql: &str) -> (App, Arc<DirFiles>, PathBuf) {
+    let (mut app, host, copy) = fix_review_writable_database(tag);
+    let lock = robotou_sql::Database::open(&copy, robotou_sql::OpenMode::ReadWrite).unwrap();
+    lock.execute("BEGIN IMMEDIATE", Arc::new(AtomicBool::new(false)))
+        .unwrap();
+    app.execute("sql.run_text", vec![sql.into()]).unwrap();
+    app.tick();
+    lock.execute("COMMIT", Arc::new(AtomicBool::new(false)))
+        .unwrap();
+    drop(lock);
+    fix_review_wait_committed(&copy);
+    (app, host, copy)
+}
+
+fn fix_review_reopen_database(app: &mut App) {
+    app.execute("remote.open", vec!["dev".into()]).unwrap();
+    settle(app);
+    app.execute("sql.connect", vec!["shop.db".into()]).unwrap();
+    wait_until(app, "database did not reopen", |app| {
+        sql_status(app).starts_with("Connected")
+    });
+}
+
+#[test]
+fn fix_review_sql_disconnect_cannot_discard_an_already_committed_save() {
+    let (mut app, host, copy) = committed_sql_write(
+        "fix-review-sql-disconnect",
+        "INSERT INTO items VALUES ('COMMITTED LOCALLY')",
+    );
+    assert_eq!(database_rows(&host.root.join("shop.db")), 1);
+    app.execute("sql.disconnect", Vec::new()).unwrap();
+    wait_until(&mut app, "SQL disconnect never finished", |app| {
+        app.panes
+            .values()
+            .all(|pane| pane.active_file_operations().is_empty())
+    });
+    app.execute("pane.close", Vec::new()).unwrap();
+    settle_files(&mut app);
+    app.execute("remote.close", Vec::new()).unwrap();
+    assert!(app.remote.workspace.is_none());
+    fix_review_reopen_database(&mut app);
+    assert_eq!(database_rows(&copy), 2);
+}
+
+#[test]
+fn fix_review_an_editor_copy_refuses_remote_close_until_it_is_closed() {
+    let (_, mut app) = test_workspace("fix-review-editor-after-close");
+    open_main(&mut app);
+
+    app.remote_open_at("dev", Some("/home/deb/other".into()));
+    assert_eq!(app.remote.workspace.as_ref().unwrap().root, "/home/deb/p");
+    app.execute("ssh.connect", vec!["someone@elsewhere".into()])
+        .unwrap();
+    assert_eq!(
+        app.remote.connection.as_ref().unwrap().destination(),
+        "deb@dev"
+    );
+    app.execute("remote.close", Vec::new()).unwrap();
+    assert!(app.remote.workspace.is_some());
+    assert!(message(&app).contains("src/main.rs"));
+
+    app.execute("editor.close_tab", Vec::new()).unwrap();
+    app.execute("remote.close", Vec::new()).unwrap();
+    assert!(app.remote.workspace.is_none());
+}
+
+#[test]
+fn fix_review_a_sql_copy_refuses_remote_close_until_its_tab_is_closed() {
+    let (mut app, _, _) = fix_review_writable_database("fix-review-sql-after-close");
+    app.execute("sql.disconnect", Vec::new()).unwrap();
+    app.execute("remote.close", Vec::new()).unwrap();
+    assert!(app.remote.workspace.is_some());
+    assert!(message(&app).contains("shop.db"));
+    app.execute("pane.close", Vec::new()).unwrap();
+    app.execute("remote.close", Vec::new()).unwrap();
+    assert!(app.remote.workspace.is_none());
+}
+
+#[test]
+fn final_review_revert_cannot_erase_a_newer_save_from_a_dotdot_editor_path() {
+    let (host, mut app) = test_workspace("review-revert-alias");
+    let root = app.files_root();
+    let copy = open_main(&mut app);
+    make_conflict_with_tree_upload(&mut app, &copy);
+    app.execute("editor.close_tab", Vec::new()).unwrap();
+
+    let alias = root.join("src/../src/main.rs");
+    app.open_file(alias.clone());
+    editor_text(&mut app, &alias);
+    host.fetch_started.store(false, Ordering::SeqCst);
+    host.hold_fetches.store(true, Ordering::SeqCst);
+    app.execute("remote.revert", Vec::new()).unwrap();
+    wait_until(&mut app, "revert never started", |_| {
+        host.fetch_started.load(Ordering::SeqCst)
+    });
+    insert_and_save(&mut app, "NEWER SAVE THROUGH DOTDOT\n");
+    let saved = std::fs::read(&copy).unwrap();
+    host.hold_fetches.store(false, Ordering::SeqCst);
+    settle_files(&mut app);
+    assert_eq!(std::fs::read(&copy).unwrap(), saved);
+}
+
+fn cancel_sql_batch_after_first_commit(command: &str) {
+    let (mut app, host, copy) = committed_sql_write(
+        command,
+        "INSERT INTO items VALUES ('FIRST COMMITTED'); DELETE FROM items;",
+    );
+    let close = app.execute(command, Vec::new());
+    if command == "pane.close" {
+        assert!(format!("{:#}", close.unwrap_err()).contains("wait for the operation"));
+    } else {
+        close.unwrap();
+    }
+    wait_until(&mut app, "SQL cancellation never finished", |app| {
+        app.panes
+            .values()
+            .all(|pane| pane.active_file_operations().is_empty())
+    });
+    settle_files(&mut app);
+    assert_eq!(
+        database_rows(&copy),
+        2,
+        "the queued DELETE ran after {command}"
+    );
+    assert_eq!(database_rows(&host.root.join("shop.db")), 2);
+}
+
+#[test]
+fn final_review_disconnect_drops_the_unstarted_rest_of_a_sql_batch() {
+    cancel_sql_batch_after_first_commit("sql.disconnect");
+}
+
+#[test]
+fn final_review_cancel_drops_the_unstarted_rest_of_a_sql_batch() {
+    cancel_sql_batch_after_first_commit("sql.cancel");
+}
+
+#[test]
+fn final_review_closing_the_sql_tab_drops_the_unstarted_rest_of_a_batch() {
+    cancel_sql_batch_after_first_commit("pane.close");
+}
+
+#[test]
+fn overlapping_same_host_workspace_refuses_an_unsent_parent_copy() {
+    let (host, mut app) = test_workspace("review-overlapping-workspace");
+    let copy = open_main(&mut app);
+    host.offline.store(true, Ordering::SeqCst);
+    insert_and_save(&mut app, "SAVED WHILE OFFLINE\n");
+    settle_files(&mut app);
+    let saved = std::fs::read(&copy).unwrap();
+    app.execute("editor.close_tab", Vec::new()).unwrap();
+
+    host.offline.store(false, Ordering::SeqCst);
+    app.remote.open_files = open_host_subfolder;
+    for (root, why) in [
+        ("/home/deb/p/src", "overlap"),
+        ("/home/deb/p/./src", "overlap"),
+        ("/home/deb/p/../src", "without .."),
+    ] {
+        app.remote_open_at("dev", Some(root.into()));
+        settle(&mut app);
+        assert_eq!(app.remote.workspace.as_ref().unwrap().root, "/home/deb/p");
+        assert!(message(&app).contains(why), "{root}: {}", message(&app));
+        assert_eq!(std::fs::read(&copy).unwrap(), saved);
+    }
+}
+
+#[test]
+fn overlapping_parent_workspace_refuses_a_conflicting_child_copy() {
+    let (host, mut app) = test_workspace("review-overlapping-parent");
+    app.execute("remote.close", Vec::new()).unwrap();
+    app.remote.open_files = open_host_subfolder;
+    app.remote_open_at("dev", Some("/home/deb/p/src".into()));
+    settle(&mut app);
+
+    let copy = app.files_root().join("main.rs");
+    open_copy(&mut app, &copy);
+    std::fs::write(host.root.join("src/main.rs"), "CHANGED ON HOST\n").unwrap();
+    insert_and_save(&mut app, "CONFLICTING COPY\n");
+    settle_files(&mut app);
+    assert!(matches!(
+        state_of(&app, "main.rs"),
+        Some(crate::remote_files::CopyState::Conflict { .. })
+    ));
+    app.execute("editor.close_tab", Vec::new()).unwrap();
+    app.execute("remote.close", Vec::new()).unwrap();
+
+    app.remote.open_files = open_host_files;
+    app.remote_open_at("dev", Some("/home/deb/p".into()));
+    settle(&mut app);
+    assert!(app.remote.workspace.is_none());
+    assert!(message(&app).contains("/home/deb/p/src"));
+    assert!(std::fs::read_to_string(copy)
+        .unwrap()
+        .starts_with("CONFLICTING COPY"));
+}
+
+#[test]
+fn a_committed_sql_result_blocks_pane_close_until_it_is_journaled() {
+    let (mut app, host, _) = committed_sql_write(
+        "sql-pane-close-committed",
+        "INSERT INTO items VALUES ('COMMITTED BEFORE PANE CLOSE')",
+    );
+    let sql_id = app.ws.active_tab().focus;
+    assert!(app.execute("pane.close", Vec::new()).is_err());
+    assert!(app.panes.contains_key(&sql_id));
+    wait_until(&mut app, "committed SQL result was not saved", |app| {
+        files_idle(app) && database_rows(&host.root.join("shop.db")) == 2
+    });
+    app.execute("pane.close", Vec::new()).unwrap();
+    assert!(!app.panes.contains_key(&sql_id));
+}
+
+#[test]
+fn being_asked_about_unsaved_files_does_not_stop_running_sql() {
+    for command in ["app.quit", "workspace.open"] {
+        let (mut app, _, copy) = fix_review_writable_database(&format!("ask-sql-{command}"));
+        let sql = "INSERT INTO items VALUES ('ONE'); INSERT INTO items VALUES ('TWO');";
+        let local = scratch(&format!("ask-sql-{command}-local")).join("notes.txt");
+        std::fs::write(&local, "notes\n").unwrap();
+        app.open_file(local);
+        app.execute("editor.insert_text", vec!["typed ".into()])
+            .unwrap();
+        assert!(!app.unsaved_files().is_empty());
+        let lock = robotou_sql::Database::open(&copy, robotou_sql::OpenMode::ReadWrite).unwrap();
+        lock.execute("BEGIN IMMEDIATE", Arc::new(AtomicBool::new(false)))
+            .unwrap();
+        app.execute("sql.run_text", vec![sql.into()]).unwrap();
+        let args = match command {
+            "app.quit" => Vec::new(),
+            _ => vec![scratch("ask-sql-other").to_string_lossy().into_owned()],
+        };
+        app.execute(command, args).unwrap();
+        assert!(!app.quit);
+        lock.execute("COMMIT", Arc::new(AtomicBool::new(false)))
+            .unwrap();
+        wait_until(&mut app, "the SQL was stopped", |app| {
+            files_idle(app)
+                && app
+                    .panes
+                    .values()
+                    .all(|pane| pane.active_file_operations().is_empty())
+        });
+        assert_eq!(database_rows(&copy), 3, "{command}");
+    }
+}
+
+#[test]
+fn a_refused_load_or_switch_does_not_stop_running_sql() {
+    let missing = "no-such-session-47014589".to_string();
+    for (command, remote) in [
+        ("session.load", false),
+        ("session.load", true),
+        ("workspace.open", true),
+    ] {
+        let tag = format!("refused-sql-{command}-{remote}");
+        let (mut app, _, host_copy) = fix_review_writable_database(&tag);
+        let copy = if remote {
+            host_copy
+        } else {
+            let root = scratch(&format!("{tag}-local"));
+            let copy = root.join("shop.db");
+            make_database(&copy);
+            app = App::new_with_root(&root);
+            app.execute("sql.connect", vec![copy.to_string_lossy().into_owned()])
+                .unwrap();
+            wait_until(&mut app, "the database did not open", |app| {
+                sql_status(app).starts_with("Connected")
+            });
+            app.execute("sql.writable", Vec::new()).unwrap();
+            press(&mut app, KeyCode::Enter);
+            wait_until(&mut app, "the database is not writable", |app| {
+                sql_status(app).starts_with("Connected")
+            });
+            copy
+        };
+        let lock = robotou_sql::Database::open(&copy, robotou_sql::OpenMode::ReadWrite).unwrap();
+        lock.execute("BEGIN IMMEDIATE", Arc::new(AtomicBool::new(false)))
+            .unwrap();
+        let sql = "INSERT INTO items VALUES ('ONE'); INSERT INTO items VALUES ('TWO');";
+        app.execute("sql.run_text", vec![sql.into()]).unwrap();
+        let args = match command {
+            "session.load" => vec![missing.clone()],
+            _ => vec![scratch("refused-sql-other").to_string_lossy().into_owned()],
+        };
+        // Refused with an error or a message.
+        let result = app.execute(command, args);
+        assert!(remote || result.is_err());
+        assert!(!app.quit);
+        lock.execute("COMMIT", Arc::new(AtomicBool::new(false)))
+            .unwrap();
+        wait_until(&mut app, "the SQL never finished", |app| {
+            app.panes
+                .values()
+                .all(|pane| pane.active_file_operations().is_empty())
+        });
+        assert_eq!(database_rows(&copy), 3, "{command}, remote: {remote}");
+    }
+}
+
+#[test]
+fn app_quit_waits_for_a_committed_sql_result_then_keeps_the_journal() {
+    let (mut app, host, _) = committed_sql_write(
+        "sql-quit-committed",
+        "INSERT INTO items VALUES ('COMMITTED BEFORE QUIT')",
+    );
+    app.execute("app.quit", Vec::new()).unwrap();
+    assert!(!app.quit);
+    wait_until(&mut app, "committed SQL result was not saved", |app| {
+        files_idle(app) && database_rows(&host.root.join("shop.db")) == 2
+    });
+    app.execute("app.quit", Vec::new()).unwrap();
+    assert!(app.quit);
+}
+
+#[test]
+fn download_refuses_every_host_cache_in_robotous_data_folder() {
+    let (host, mut app) = test_workspace("review-download-data-folder");
+    let root = app.files_root();
+    host.fetch_started.store(false, Ordering::SeqCst);
+    app.remote_workspace_file_operation(robotou_core::WorkspaceFileOperation::Download {
+        source: root.join("README.md"),
+        target: app
+            .remote
+            .cache_base
+            .as_ref()
+            .unwrap()
+            .join("another-host/project/README.md"),
+        overwrite: true,
+    });
+    assert!(message(&app).contains("data folder"));
+    assert!(!host.fetch_started.load(Ordering::SeqCst));
+}
+
+#[test]
+fn download_refuses_all_of_robotous_data_folder() {
+    let (host, mut app) = test_workspace("review-download-own-data");
+    let Some(data) = robotou_core::config::data_dir() else {
+        return;
+    };
+    host.fetch_started.store(false, Ordering::SeqCst);
+    // The folder does not exist, so that a failure of this test writes nothing there.
+    app.remote_workspace_file_operation(robotou_core::WorkspaceFileOperation::Download {
+        source: app.files_root().join("README.md"),
+        target: data.join("no-such-folder-of-a-test/README.md"),
+        overwrite: true,
+    });
+    assert!(message(&app).contains("data folder"), "{}", message(&app));
+    assert!(!host.fetch_started.load(Ordering::SeqCst));
+}
+
+#[cfg(unix)]
+#[test]
+fn upload_reads_the_file_the_typed_path_names_through_a_link() {
+    let (host, mut app) = test_workspace("review-upload-parent-link");
+    let outside = scratch("review-upload-parent-link-outside");
+    let real = scratch("review-upload-parent-link-real");
+    std::fs::create_dir_all(real.join("child")).unwrap();
+    std::os::unix::fs::symlink(real.join("child"), outside.join("link")).unwrap();
+    std::fs::write(real.join("README.md"), "THE CHOSEN SOURCE\r\n").unwrap();
+    std::fs::write(outside.join("README.md"), "UNRELATED\n").unwrap();
+    let source = outside.join("link/../README.md");
+    app.execute(
+        "files.upload",
+        vec!["--overwrite".into(), source.to_string_lossy().into_owned()],
+    )
+    .unwrap();
+    wait_until(&mut app, "the upload did not finish", |app| files_idle(app));
+    assert_eq!(
+        std::fs::read_to_string(host.root.join("README.md")).unwrap(),
+        "THE CHOSEN SOURCE\r\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn download_refuses_a_cache_copy_through_a_symlink_directory() {
+    let (host, mut app) = test_workspace("review-download-symlink");
+    let root = app.files_root();
+    let alias = scratch("review-symlink-alias").join("project");
+    std::os::unix::fs::symlink(&root, &alias).unwrap();
+    host.fetch_started.store(false, Ordering::SeqCst);
+    app.remote_workspace_file_operation(robotou_core::WorkspaceFileOperation::Download {
+        source: root.join("README.md"),
+        target: alias.join("not-yet/README.md"),
+        overwrite: true,
+    });
+    assert!(message(&app).contains("data folder"));
+    assert!(!host.fetch_started.load(Ordering::SeqCst));
+}
+
+#[test]
+fn fix_review_an_uncached_offline_agent_read_answers_and_releases_its_hold() {
+    let (host, mut app) = test_workspace("fix-review-agent-offline");
+    host.offline.store(true, Ordering::SeqCst);
+    let (ok, _) = agent_call(
+        &mut app,
+        "read_file",
+        serde_json::json!({"path":"README.md"}),
+    );
+    assert!(!ok);
+    app.execute("remote.close", Vec::new()).unwrap();
+    assert!(app.remote.workspace.is_none());
+}
+
+#[test]
+fn fix_review_a_download_cannot_erase_a_newer_save_via_a_dotdot_cache_path() {
+    let (host, mut app) = test_workspace("fix-review-download-alias");
+    let root = app.files_root();
+    app.remote_workspace_file_operation(robotou_core::WorkspaceFileOperation::Download {
+        source: root.join("README.md"),
+        target: root.join("src/../src/main.rs"),
+        overwrite: true,
+    });
+    assert!(message(&app).contains("not downloaded"));
+    assert!(!host.fetch_started.load(Ordering::SeqCst));
+}
+
+#[cfg(unix)]
+#[test]
+fn download_resolves_a_symlink_before_a_following_parent_component() {
+    let (_, mut app) = test_workspace("review-download-parent-link");
+    let copy = open_main(&mut app);
+    let outside = scratch("review-download-parent-link-outside");
+    let alias = outside.join("link");
+    std::os::unix::fs::symlink(copy.parent().unwrap(), &alias).unwrap();
+    let unrelated = outside.join("README.md");
+    std::fs::write(&unrelated, "UNRELATED LOCAL TEXT\n").unwrap();
+    let target = alias.join("../README.md");
+    app.remote_workspace_file_operation(robotou_core::WorkspaceFileOperation::Download {
+        source: app.files_root().join("README.md"),
+        target,
+        overwrite: true,
+    });
+    settle_files(&mut app);
+
+    assert_eq!(
+        std::fs::read_to_string(unrelated).unwrap(),
+        "UNRELATED LOCAL TEXT\n"
+    );
+    assert!(message(&app).contains("not downloaded"));
+}
+
+#[test]
+fn closing_a_disconnected_database_panel_releases_its_remote_copy() {
+    let (host, mut app) = test_workspace("review-panel-close");
+    make_database(&host.root.join("shop.db"));
+    app.focus = crate::app::Focus::Dock(crate::app::DockKind::Db);
+    app.ws.active_tab_mut().docks.db = true;
+    app.execute("sql.connect", vec!["shop.db".into()]).unwrap();
+    wait_until(&mut app, "database panel did not open", |app| {
+        let panel = app.panes.get(&app.docks.db).unwrap();
+        panel.sql_snapshot().is_some() && panel.active_file_operations().is_empty()
+    });
+
+    app.execute("sql.disconnect", Vec::new()).unwrap();
+    app.execute("pane.close", Vec::new()).unwrap();
+    assert!(!app.ws.active_tab().docks.db);
+    app.execute("remote.close", Vec::new()).unwrap();
+
+    assert!(app.remote.workspace.is_none(), "{}", message(&app));
+}
+
+#[test]
+fn an_overlapping_legacy_journal_is_found_without_the_workspace_index() {
+    let (host, mut app) = test_workspace("review-legacy-journal");
+    let copy = open_main(&mut app);
+    host.offline.store(true, Ordering::SeqCst);
+    insert_and_save(&mut app, "SAVED BY THE PREVIOUS VERSION\n");
+    settle_files(&mut app);
+    let saved = std::fs::read(&copy).unwrap();
+    app.execute("editor.close_tab", Vec::new()).unwrap();
+    app.execute("remote.close", Vec::new()).unwrap();
+    let index = app
+        .remote
+        .cache_base
+        .as_ref()
+        .unwrap()
+        .join(".robotou-workspaces.json");
+    std::fs::remove_file(index).unwrap();
+
+    host.offline.store(false, Ordering::SeqCst);
+    app.remote.open_files = open_host_subfolder;
+    app.remote_open_at("dev", Some("/home/deb/p/src".into()));
+    settle(&mut app);
+
+    assert!(app.remote.workspace.is_none(), "{}", message(&app));
+    assert!(message(&app).contains("/home/deb/p"));
+    assert_eq!(std::fs::read(copy).unwrap(), saved);
+}
+
+#[test]
+fn an_aliased_remote_editor_follows_its_moved_copy() {
+    let (host, mut app) = test_workspace("review-move-editor-alias");
+    let copy = open_main(&mut app);
+    host.offline.store(true, Ordering::SeqCst);
+    insert_and_save(&mut app, "SAVED OFFLINE\n");
+    settle_files(&mut app);
+    app.execute("editor.close_tab", Vec::new()).unwrap();
+    let alias = app.files_root().join("src/../src/main.rs");
+    open_copy(&mut app, &alias);
+
+    host.offline.store(false, Ordering::SeqCst);
+    start_rename(&mut app, "src", "code");
+    wait_until(&mut app, "move did not settle", |app| files_idle(app));
+
+    let moved = app.files_root().join("code/main.rs");
+    assert!(!copy.exists());
+    assert!(is_open(&app, &moved));
 }

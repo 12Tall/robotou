@@ -316,6 +316,14 @@ impl App {
 
     /// Replaces the workspace and panes with a saved session.
     pub fn apply_session(&mut self, file: SessionFile) {
+        if self.remote.workspace.is_some() {
+            self.remote_close();
+            if self.remote.workspace.is_some() {
+                return;
+            }
+        }
+        // Only now: this stops running SQL.
+        self.prepare_panes_to_close();
         self.workspace_changed();
         let (ws, panes, docks) = restore_parts(file);
         self.ws = ws;
@@ -370,7 +378,11 @@ impl App {
         let path = session_path(name).context(t!("invalid session name"))?;
         let file = load_session(&path).with_context(|| t!("cannot load session {name}", name))?;
         check_openable(&file, name)?;
+        let replacing_remote = self.remote.workspace.is_some();
         self.apply_session(file);
+        if replacing_remote && self.remote.workspace.is_some() {
+            return Ok(());
+        }
         self.session_name = name.to_string();
         self.mode = Mode::Normal;
         Ok(())

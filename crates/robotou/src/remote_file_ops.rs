@@ -1,0 +1,1051 @@
+//! The single gate for operations that copy or change a remote workspace's files.
+//!
+//! The raw backend stays here. Callers can list it through [`RemoteReadFiles`], but fetching,
+//! uploading, moving and deleting need a private permit made after every held path is checked.
+//! Results come back to this owner, not to a pane, so replacing panes cannot strand a hold.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use robotou_core::workspace_fs::{write_local, DirEntry, FileSystemBackend, RelPath};
+use robotou_remote::{Base, Fetched, RemoteFiles, StoreError, Version};
+use serde_json::Value;
+
+use crate::remote_files::{connection_lost, DATABASE_FETCH_LIMIT, FETCH_LIMIT};
+
+/// What a fetch into the cache is for.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum FetchPurpose {
+    Open,
+    /// Open, then put the cursor here (a language server's jump).
+    OpenAt {
+        line: u32,
+        col: u32,
+    },
+    /// Take the host's file, replacing the copy (`remote revert`).
+    Revert,
+    /// The host's watch saw the open copy change.
+    Follow {
+        base: Version,
+        text: String,
+    },
+    /// A SQLite database for the SQL tab.
+    Database,
+    /// An agent tool call that needs the file first.
+    Agent {
+        chat_id: u64,
+        call_id: String,
+        tool: String,
+        input: Value,
+    },
+}
+
+/// An agent or plugin call waiting for its saved text to reach the host.
+#[derive(Debug, Clone)]
+pub(crate) struct AgentWait {
+    pub chat_id: u64,
+    pub call_id: String,
+    pub done: String,
+}
+
+/// An I/O error that can be kept while an uncertain move is reconciled.
+#[derive(Debug, Clone)]
+pub(crate) struct OpError {
+    pub kind: std::io::ErrorKind,
+    pub message: String,
+}
+
+impl From<std::io::Error> for OpError {
+    fn from(error: std::io::Error) -> Self {
+        OpError {
+            kind: error.kind(),
+            message: error.to_string(),
+        }
+    }
+}
+
+pub(crate) type FetchError = OpError;
+pub(crate) type FetchResult = Result<Fetched, FetchError>;
+
+/// A checked agent or plugin call.
+#[derive(Debug, Clone)]
+pub(crate) struct CheckedTool {
+    pub chat_id: u64,
+    pub call_id: String,
+    pub name: String,
+    pub input: Value,
+}
+
+/// One result delivered to the app.
+pub(crate) enum Finished {
+    Fetch {
+        path: PathBuf,
+        purpose: FetchPurpose,
+        generation: u64,
+        result: FetchResult,
+    },
+    Upload {
+        path: PathBuf,
+        generation: u64,
+        result: Result<Version, StoreError>,
+    },
+    Overwrite {
+        path: PathBuf,
+        generation: u64,
+        result: Result<Version, StoreError>,
+    },
+    Diff {
+        path: PathBuf,
+        result: Result<Vec<u8>, String>,
+    },
+    MoveUncertain {
+        from: RelPath,
+        to: RelPath,
+    },
+    Move {
+        from: PathBuf,
+        to: PathBuf,
+        from_rel: RelPath,
+        to_rel: RelPath,
+        result: Result<(), OpError>,
+    },
+    Delete {
+        path: PathBuf,
+        rel: RelPath,
+        result: Result<(), OpError>,
+    },
+    Create {
+        path: PathBuf,
+        rel: RelPath,
+        folder: bool,
+        result: Result<(), OpError>,
+    },
+    TreeUpload {
+        target: PathBuf,
+        rel: RelPath,
+        result: Result<Version, StoreError>,
+    },
+    Download {
+        source: PathBuf,
+        rel: RelPath,
+        target: PathBuf,
+        result: Result<(), OpError>,
+    },
+    Checked {
+        tool: CheckedTool,
+        result: std::io::Result<()>,
+    },
+}
+
+/// A path held by an operation. A subtree hold also covers every descendant.
+#[derive(Debug, Clone)]
+struct HeldPath {
+    path: RelPath,
+    subtree: bool,
+}
+
+impl HeldPath {
+    fn file(path: RelPath) -> HeldPath {
+        HeldPath {
+            path,
+            subtree: false,
+        }
+    }
+
+    fn subtree(path: RelPath) -> HeldPath {
+        HeldPath {
+            path,
+            subtree: true,
+        }
+    }
+
+    fn overlaps(&self, other: &HeldPath) -> bool {
+        self.path == other.path
+            || (self.subtree && is_under(&other.path, &self.path))
+            || (other.subtree && is_under(&self.path, &other.path))
+    }
+}
+
+fn is_under(path: &RelPath, parent: &RelPath) -> bool {
+    parent.is_root()
+        || path
+            .as_str()
+            .strip_prefix(parent.as_str())
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Why an operation could not start.
+#[derive(Debug, Clone)]
+pub(crate) struct Busy {
+    pub path: RelPath,
+}
+
+struct Permit {
+    id: u64,
+    answers: Sender<WorkerResult>,
+}
+
+struct Running {
+    holds: Vec<HeldPath>,
+    local: Option<PathBuf>,
+    kind: RunningKind,
+}
+
+struct MoveState {
+    from: PathBuf,
+    to: PathBuf,
+    from_rel: RelPath,
+    to_rel: RelPath,
+    uncertain: Option<OpError>,
+    probing: bool,
+    retry_at: Instant,
+}
+
+enum RunningKind {
+    Fetch,
+    Upload(PathBuf, bool),
+    Write,
+    Move(MoveState),
+    /// The host says whether a path stays in the workspace.
+    Check,
+    Other,
+}
+
+enum WorkerResult {
+    Finished(u64, Finished),
+    Move(u64, Result<(), OpError>),
+    MoveProbe(u64, Result<(bool, bool), OpError>),
+}
+
+#[derive(Default)]
+struct PendingSave {
+    generation: u64,
+    waits: Vec<(u64, AgentWait)>,
+}
+
+/// What remains queued after one upload result is applied.
+pub(crate) struct SaveCompletion {
+    pub again: bool,
+    pub waits: Vec<AgentWait>,
+}
+
+/// Read-only access used by the files tree and project listings.
+///
+/// It intentionally does not implement the changing methods of [`FileSystemBackend`].
+pub(crate) struct RemoteReadFiles {
+    files: Arc<dyn RemoteFiles>,
+}
+
+impl RemoteReadFiles {
+    pub(crate) fn search(
+        &self,
+        dir: &RelPath,
+        pattern: &str,
+        max: usize,
+    ) -> Option<std::io::Result<String>> {
+        self.files.search(dir, pattern, max)
+    }
+}
+
+impl FileSystemBackend for RemoteReadFiles {
+    fn list_dir(&self, dir: &RelPath) -> std::io::Result<Vec<DirEntry>> {
+        self.files.list_dir(dir)
+    }
+
+    fn list_dir_all(&self, dir: &RelPath) -> std::io::Result<Vec<DirEntry>> {
+        self.files.list_dir_all(dir)
+    }
+
+    fn list_files(&self, cap: usize) -> std::io::Result<Vec<RelPath>> {
+        self.files.list_files(cap)
+    }
+
+    fn watch(&self) -> std::io::Result<Option<robotou_core::watch::Watch<RelPath>>> {
+        self.files.watch()
+    }
+}
+
+/// All content-changing or copying operations of one remote workspace.
+pub(crate) struct RemoteFileOps {
+    files: Arc<dyn RemoteFiles>,
+    read_files: Arc<RemoteReadFiles>,
+    cache_root: PathBuf,
+    answers: Sender<WorkerResult>,
+    results: Receiver<WorkerResult>,
+    running: HashMap<u64, Running>,
+    copy_operations: HashMap<PathBuf, HeldPath>,
+    generated_holds: Vec<HeldPath>,
+    databases: HashSet<PathBuf>,
+    pending_saves: HashMap<PathBuf, PendingSave>,
+    next_id: u64,
+}
+
+impl RemoteFileOps {
+    pub(crate) fn new(files: Arc<dyn RemoteFiles>, cache_root: PathBuf) -> RemoteFileOps {
+        let (answers, results) = channel();
+        RemoteFileOps {
+            read_files: Arc::new(RemoteReadFiles {
+                files: Arc::clone(&files),
+            }),
+            files,
+            cache_root: crate::remote_files::normalize_local_path(&cache_root),
+            answers,
+            results,
+            running: HashMap::new(),
+            copy_operations: HashMap::new(),
+            generated_holds: Vec::new(),
+            databases: HashSet::new(),
+            pending_saves: HashMap::new(),
+            next_id: 1,
+        }
+    }
+
+    pub(crate) fn read_files(&self) -> Arc<RemoteReadFiles> {
+        Arc::clone(&self.read_files)
+    }
+
+    pub(crate) fn host_link(&self) -> Option<Arc<robotou_remote::HostLink>> {
+        self.files.host_link()
+    }
+
+    /// Fetching-like and uploading-like work for the status line.
+    pub(crate) fn busy(&self) -> (usize, usize) {
+        let mut fetching = 0;
+        let mut uploading = 0;
+        for running in self.running.values() {
+            match running.kind {
+                RunningKind::Fetch => fetching += 1,
+                RunningKind::Upload(_, _) | RunningKind::Write => uploading += 1,
+                RunningKind::Move(_) | RunningKind::Check | RunningKind::Other => {}
+            }
+        }
+        (fetching, uploading)
+    }
+
+    pub(crate) fn has_running(&self) -> bool {
+        !self.running.is_empty() || !self.copy_operations.is_empty()
+    }
+
+    /// Work whose result is not already safe in the journal.
+    pub(crate) fn blocks_leave(&self) -> bool {
+        !self.copy_operations.is_empty()
+            || !self.generated_holds.is_empty()
+            || self
+                .running
+                .values()
+                .any(|running| !matches!(&running.kind, RunningKind::Upload(_, true)))
+    }
+
+    /// The source of a move whose answer was lost, when only such moves keep robotou from leaving.
+    /// That can take as long as the host is away.
+    pub(crate) fn only_unanswered_moves(&self) -> Option<&RelPath> {
+        if !self.copy_operations.is_empty() || !self.generated_holds.is_empty() {
+            return None;
+        }
+        let mut unanswered = None;
+        for running in self.running.values() {
+            match &running.kind {
+                RunningKind::Upload(_, true) => {}
+                RunningKind::Move(state) if state.uncertain.is_some() => {
+                    unanswered = Some(&state.from_rel);
+                }
+                _ => return None,
+            }
+        }
+        unanswered
+    }
+
+    #[cfg(test)]
+    pub(crate) fn move_in_progress(&self) -> bool {
+        self.running
+            .values()
+            .any(|running| matches!(running.kind, RunningKind::Move(_)))
+    }
+
+    pub(crate) fn held(&self, path: &RelPath) -> bool {
+        let wanted = HeldPath::file(path.clone());
+        self.running
+            .values()
+            .flat_map(|running| &running.holds)
+            .chain(self.copy_operations.values())
+            .chain(&self.generated_holds)
+            .any(|held| held.overlaps(&wanted))
+    }
+
+    /// Whether `path` is held only until a copy or a check of it ends, not by a move or a delete.
+    pub(crate) fn held_briefly(&self, path: &RelPath) -> bool {
+        let wanted = HeldPath::file(path.clone());
+        let mut holders = self
+            .running
+            .values()
+            .filter(|running| running.holds.iter().any(|held| held.overlaps(&wanted)))
+            .peekable();
+        holders.peek().is_some()
+            && holders
+                .all(|running| !matches!(running.kind, RunningKind::Move(_) | RunningKind::Other))
+    }
+
+    /// Keeps pane-owned work on copies in the same lifecycle gate until its result is applied.
+    pub(crate) fn sync_copy_operations(
+        &mut self,
+        operations: impl IntoIterator<Item = (PathBuf, RelPath)>,
+    ) {
+        self.copy_operations = operations
+            .into_iter()
+            .map(|(path, rel)| {
+                (
+                    crate::remote_files::normalize_local_path(&path),
+                    HeldPath::file(rel),
+                )
+            })
+            .collect();
+    }
+
+    /// Claims a generated kept-copy name, or says that an operation already occupies it.
+    pub(crate) fn claim_generated(&mut self, path: &RelPath) -> bool {
+        let wanted = HeldPath::subtree(path.clone());
+        if self
+            .running
+            .values()
+            .flat_map(|running| &running.holds)
+            .chain(self.copy_operations.values())
+            .chain(&self.generated_holds)
+            .any(|held| held.overlaps(&wanted))
+        {
+            return true;
+        }
+        self.generated_holds.push(wanted);
+        false
+    }
+
+    pub(crate) fn release_generated(&mut self) {
+        self.generated_holds.clear();
+    }
+
+    pub(crate) fn uploading(&self, path: &Path) -> bool {
+        let path = crate::remote_files::normalize_local_path(path);
+        self.running.values().any(
+            |running| matches!(&running.kind, RunningKind::Upload(upload, _) if upload == &path),
+        )
+    }
+
+    pub(crate) fn pending_paths(&self) -> Vec<PathBuf> {
+        self.pending_saves.keys().cloned().collect()
+    }
+
+    pub(crate) fn record_database(&mut self, path: PathBuf) {
+        self.databases
+            .insert(crate::remote_files::normalize_local_path(&path));
+    }
+
+    pub(crate) fn has_database(&self, path: &Path) -> bool {
+        self.databases
+            .contains(&crate::remote_files::normalize_local_path(path))
+    }
+
+    pub(crate) fn database_paths(&self) -> HashSet<PathBuf> {
+        self.databases.clone()
+    }
+
+    pub(crate) fn database_under(&self, path: &Path) -> bool {
+        let path = crate::remote_files::normalize_local_path(path);
+        self.databases
+            .iter()
+            .any(|database| database.starts_with(&path))
+    }
+
+    pub(crate) fn note_save(&mut self, path: &Path, wait: Option<AgentWait>) -> u64 {
+        let path = crate::remote_files::normalize_local_path(path);
+        let pending = self.pending_saves.entry(path).or_default();
+        pending.generation += 1;
+        if let Some(wait) = wait {
+            pending.waits.push((pending.generation, wait));
+        }
+        pending.generation
+    }
+
+    pub(crate) fn ensure_save(&mut self, path: &Path) {
+        let path = crate::remote_files::normalize_local_path(path);
+        let pending = self.pending_saves.entry(path).or_default();
+        if pending.generation == 0 {
+            pending.generation = 1;
+        }
+    }
+
+    pub(crate) fn pending_generation(&self, path: &Path) -> Option<u64> {
+        self.pending_saves
+            .get(&crate::remote_files::normalize_local_path(path))
+            .map(|pending| pending.generation)
+    }
+
+    pub(crate) fn finish_save(
+        &mut self,
+        path: &Path,
+        generation: u64,
+        success: bool,
+    ) -> SaveCompletion {
+        let path = crate::remote_files::normalize_local_path(path);
+        let Some(mut pending) = self.pending_saves.remove(&path) else {
+            return SaveCompletion {
+                again: false,
+                waits: Vec::new(),
+            };
+        };
+        let again = success && pending.generation > generation;
+        let mut waits = Vec::new();
+        pending.waits.retain(|(at, wait)| {
+            let done = !success || *at <= generation;
+            if done {
+                waits.push(wait.clone());
+            }
+            !done
+        });
+        if again {
+            self.pending_saves.insert(path.clone(), pending);
+        } else if success && !pending.waits.is_empty() {
+            // A wait can only be newer than the generation, which means another upload is due.
+            self.pending_saves.insert(path, pending);
+        }
+        SaveCompletion { again, waits }
+    }
+
+    pub(crate) fn take_save_waits(&mut self, path: &Path) -> Vec<AgentWait> {
+        self.pending_saves
+            .get_mut(&crate::remote_files::normalize_local_path(path))
+            .map(|pending| {
+                std::mem::take(&mut pending.waits)
+                    .into_iter()
+                    .map(|(_, wait)| wait)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn cancel_save(&mut self, path: &Path) -> Vec<AgentWait> {
+        self.pending_saves
+            .remove(&crate::remote_files::normalize_local_path(path))
+            .map(|pending| pending.waits.into_iter().map(|(_, wait)| wait).collect())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn cancel_saves_under(&mut self, path: &Path) -> Vec<(PathBuf, Vec<AgentWait>)> {
+        let path = crate::remote_files::normalize_local_path(path);
+        let paths: Vec<PathBuf> = self
+            .pending_saves
+            .keys()
+            .filter(|pending| pending.starts_with(&path))
+            .cloned()
+            .collect();
+        paths
+            .into_iter()
+            .map(|pending| {
+                let waits = self.cancel_save(&pending);
+                (pending, waits)
+            })
+            .collect()
+    }
+
+    pub(crate) fn remap_saves(&mut self, moved: &[(PathBuf, PathBuf)]) {
+        let moved: Vec<(PathBuf, PathBuf)> = moved
+            .iter()
+            .map(|(from, to)| {
+                (
+                    crate::remote_files::normalize_local_path(from),
+                    crate::remote_files::normalize_local_path(to),
+                )
+            })
+            .collect();
+        let saves = std::mem::take(&mut self.pending_saves);
+        for (path, mut pending) in saves {
+            let path = moved
+                .iter()
+                .find_map(|(from, to)| (from == &path).then(|| to.clone()))
+                .unwrap_or(path);
+            let at = self.pending_saves.entry(path).or_default();
+            at.generation = at.generation.max(pending.generation);
+            at.waits.append(&mut pending.waits);
+        }
+    }
+
+    fn reserve(
+        &mut self,
+        holds: Vec<HeldPath>,
+        local: Option<PathBuf>,
+        kind: RunningKind,
+    ) -> Result<Permit, Busy> {
+        let local = local.map(|path| crate::remote_files::normalize_local_path(&path));
+        for wanted in &holds {
+            if let Some(held) = self
+                .running
+                .values()
+                .flat_map(|running| &running.holds)
+                .chain(self.copy_operations.values())
+                .chain(&self.generated_holds)
+                .find(|held| held.overlaps(wanted))
+            {
+                return Err(Busy {
+                    path: held.path.clone(),
+                });
+            }
+        }
+        if local.as_ref().is_some_and(|wanted| {
+            self.running
+                .values()
+                .filter_map(|running| running.local.as_ref())
+                .chain(self.copy_operations.keys())
+                .any(|held| held == wanted)
+        }) {
+            return Err(Busy {
+                path: holds[0].path.clone(),
+            });
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        self.running.insert(id, Running { holds, local, kind });
+        Ok(Permit {
+            id,
+            answers: self.answers.clone(),
+        })
+    }
+
+    pub(crate) fn start_fetch(&mut self, rel: RelPath, purpose: FetchPurpose) -> Result<(), Busy> {
+        let limit = if purpose == FetchPurpose::Database {
+            DATABASE_FETCH_LIMIT
+        } else {
+            FETCH_LIMIT
+        };
+        let path = rel.to_local(&self.cache_root);
+        let generation = self.pending_generation(&path).unwrap_or(0);
+        let permit = self.reserve(vec![HeldPath::file(rel.clone())], None, RunningKind::Fetch)?;
+        let files = Arc::clone(&self.files);
+        spawn_finished(permit, move || Finished::Fetch {
+            path,
+            purpose,
+            generation,
+            result: files.fetch(&rel, limit).map_err(|error| FetchError {
+                message: robotou_core::t!("cannot open {rel}: {e}", rel = rel.as_str(), e = error),
+                kind: error.kind(),
+            }),
+        });
+        Ok(())
+    }
+
+    pub(crate) fn start_upload(
+        &mut self,
+        path: PathBuf,
+        rel: RelPath,
+        base: Base,
+        generation: u64,
+    ) -> Result<(), Busy> {
+        let path = crate::remote_files::normalize_local_path(&path);
+        let permit = self.reserve(
+            vec![HeldPath::file(rel.clone())],
+            Some(path.clone()),
+            RunningKind::Upload(path.clone(), true),
+        )?;
+        let files = Arc::clone(&self.files);
+        spawn_finished(permit, move || Finished::Upload {
+            path: path.clone(),
+            generation,
+            result: std::fs::read(&path)
+                .map_err(StoreError::Failed)
+                .and_then(|data| files.store(&rel, &data, base)),
+        });
+        Ok(())
+    }
+
+    pub(crate) fn start_overwrite(&mut self, path: PathBuf, rel: RelPath) -> Result<(), Busy> {
+        let path = crate::remote_files::normalize_local_path(&path);
+        let generation = self.pending_generation(&path).unwrap_or(0);
+        let permit = self.reserve(
+            vec![HeldPath::file(rel.clone())],
+            Some(path.clone()),
+            RunningKind::Upload(path.clone(), false),
+        )?;
+        let files = Arc::clone(&self.files);
+        spawn_finished(permit, move || Finished::Overwrite {
+            path: path.clone(),
+            generation,
+            result: std::fs::read(&path)
+                .map_err(StoreError::Failed)
+                .and_then(|data| files.store(&rel, &data, Base::Any)),
+        });
+        Ok(())
+    }
+
+    pub(crate) fn start_diff(&mut self, path: PathBuf, rel: RelPath) -> Result<(), Busy> {
+        let path = crate::remote_files::normalize_local_path(&path);
+        let permit = self.reserve(vec![HeldPath::file(rel.clone())], None, RunningKind::Fetch)?;
+        let files = Arc::clone(&self.files);
+        spawn_finished(permit, move || Finished::Diff {
+            path,
+            result: match files.fetch(&rel, FETCH_LIMIT) {
+                Ok(fetched) => Ok(fetched.data),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+                Err(error) => Err(robotou_core::t!(
+                    "cannot read {rel} from the host: {e}",
+                    rel = rel.as_str(),
+                    e = error
+                )),
+            },
+        });
+        Ok(())
+    }
+
+    pub(crate) fn start_move(
+        &mut self,
+        from: PathBuf,
+        to: PathBuf,
+        from_rel: RelPath,
+        to_rel: RelPath,
+    ) -> Result<(), Busy> {
+        let from = crate::remote_files::normalize_local_path(&from);
+        let to = crate::remote_files::normalize_local_path(&to);
+        let state = MoveState {
+            from,
+            to,
+            from_rel: from_rel.clone(),
+            to_rel: to_rel.clone(),
+            uncertain: None,
+            probing: false,
+            retry_at: Instant::now(),
+        };
+        let permit = self.reserve(
+            vec![
+                HeldPath::subtree(from_rel.clone()),
+                HeldPath::subtree(to_rel.clone()),
+            ],
+            None,
+            RunningKind::Move(state),
+        )?;
+        let files = Arc::clone(&self.files);
+        spawn_worker(permit, move |id| {
+            WorkerResult::Move(id, files.rename(&from_rel, &to_rel).map_err(OpError::from))
+        });
+        Ok(())
+    }
+
+    pub(crate) fn start_delete(&mut self, path: PathBuf, rel: RelPath) -> Result<(), Busy> {
+        let path = crate::remote_files::normalize_local_path(&path);
+        let permit = self.reserve(
+            vec![HeldPath::subtree(rel.clone())],
+            None,
+            RunningKind::Other,
+        )?;
+        let files = Arc::clone(&self.files);
+        spawn_finished(permit, move || Finished::Delete {
+            path,
+            rel: rel.clone(),
+            result: files.remove(&rel).map_err(OpError::from),
+        });
+        Ok(())
+    }
+
+    pub(crate) fn start_create(
+        &mut self,
+        path: PathBuf,
+        rel: RelPath,
+        folder: bool,
+    ) -> Result<(), Busy> {
+        let path = crate::remote_files::normalize_local_path(&path);
+        let hold = if folder {
+            HeldPath::subtree(rel.clone())
+        } else {
+            HeldPath::file(rel.clone())
+        };
+        let permit = self.reserve(
+            vec![hold],
+            None,
+            if folder {
+                RunningKind::Other
+            } else {
+                RunningKind::Write
+            },
+        )?;
+        let files = Arc::clone(&self.files);
+        spawn_finished(permit, move || Finished::Create {
+            path,
+            rel: rel.clone(),
+            folder,
+            result: if folder {
+                files.create_dir(&rel).map_err(OpError::from)
+            } else {
+                files
+                    .store(&rel, b"", Base::New)
+                    .map(|_| ())
+                    .map_err(store_as_io)
+            },
+        });
+        Ok(())
+    }
+
+    /// Sends the local file `source`, read by the path as it was given; `held` is where that really
+    /// is, for telling whether another operation uses it.
+    pub(crate) fn start_tree_upload(
+        &mut self,
+        source: PathBuf,
+        held: PathBuf,
+        target: PathBuf,
+        rel: RelPath,
+        source_copy: Option<RelPath>,
+        overwrite: bool,
+    ) -> Result<(), Busy> {
+        let target = crate::remote_files::normalize_local_path(&target);
+        let mut holds = vec![HeldPath::file(rel.clone())];
+        if let Some(source) = source_copy {
+            holds.push(HeldPath::file(source));
+        }
+        let permit = self.reserve(holds, Some(held), RunningKind::Write)?;
+        let files = Arc::clone(&self.files);
+        spawn_finished(permit, move || Finished::TreeUpload {
+            target,
+            rel: rel.clone(),
+            result: robotou_core::workspace_fs::read_local(&source, 256 << 20)
+                .map_err(StoreError::Failed)
+                .and_then(|data| {
+                    files.store(&rel, &data, if overwrite { Base::Any } else { Base::New })
+                }),
+        });
+        Ok(())
+    }
+
+    pub(crate) fn start_download(
+        &mut self,
+        source: PathBuf,
+        rel: RelPath,
+        target: PathBuf,
+        overwrite: bool,
+    ) -> Result<(), Busy> {
+        let source = crate::remote_files::normalize_local_path(&source);
+        let permit = self.reserve(
+            vec![HeldPath::file(rel.clone())],
+            Some(target.clone()),
+            RunningKind::Fetch,
+        )?;
+        let files = Arc::clone(&self.files);
+        spawn_finished(permit, move || Finished::Download {
+            source,
+            rel: rel.clone(),
+            target: target.clone(),
+            result: files
+                .fetch(&rel, 256 << 20)
+                .and_then(|fetched| write_local(&target, &fetched.data, overwrite))
+                .map_err(OpError::from),
+        });
+        Ok(())
+    }
+
+    pub(crate) fn start_check(
+        &mut self,
+        rel: RelPath,
+        writing: bool,
+        tool: CheckedTool,
+    ) -> Result<(), Busy> {
+        let permit = self.reserve(vec![HeldPath::file(rel.clone())], None, RunningKind::Check)?;
+        let files = Arc::clone(&self.files);
+        spawn_finished(permit, move || Finished::Checked {
+            tool,
+            result: files.check_inside(&rel, writing),
+        });
+        Ok(())
+    }
+
+    /// Applies one worker answer and starts due reconciliation probes. Keeping later completed
+    /// operations reserved until the app applies this result protects names chosen by that result.
+    pub(crate) fn poll(&mut self) -> (Vec<Finished>, bool) {
+        let mut finished = Vec::new();
+        let mut lost_connection = false;
+        if let Ok(result) = self.results.try_recv() {
+            self.apply_result(result, &mut finished, &mut lost_connection);
+        }
+        self.start_due_probes();
+        (finished, lost_connection)
+    }
+
+    fn apply_result(
+        &mut self,
+        result: WorkerResult,
+        finished: &mut Vec<Finished>,
+        lost_connection: &mut bool,
+    ) {
+        match result {
+            WorkerResult::Finished(id, result) => {
+                if self.running.remove(&id).is_some() {
+                    finished.push(result);
+                }
+            }
+            WorkerResult::Move(id, result) if self.running.contains_key(&id) => {
+                self.move_answer(id, result, finished, lost_connection);
+            }
+            WorkerResult::MoveProbe(id, result) if self.running.contains_key(&id) => {
+                self.move_probe_answer(id, result, finished, lost_connection);
+            }
+            WorkerResult::Move(_, _) | WorkerResult::MoveProbe(_, _) => {}
+        }
+    }
+
+    fn move_answer(
+        &mut self,
+        id: u64,
+        result: Result<(), OpError>,
+        finished: &mut Vec<Finished>,
+        lost_connection: &mut bool,
+    ) {
+        match result {
+            Ok(()) => self.finish_move(id, Ok(()), finished),
+            Err(error)
+                if connection_lost(error.kind)
+                    || error.kind == std::io::ErrorKind::AlreadyExists =>
+            {
+                *lost_connection |= connection_lost(error.kind);
+                let Some(Running {
+                    kind: RunningKind::Move(state),
+                    ..
+                }) = self.running.get_mut(&id)
+                else {
+                    return;
+                };
+                if state.uncertain.is_none() {
+                    finished.push(Finished::MoveUncertain {
+                        from: state.from_rel.clone(),
+                        to: state.to_rel.clone(),
+                    });
+                }
+                state.uncertain = Some(error);
+                state.retry_at = Instant::now();
+            }
+            Err(error) => self.finish_move(id, Err(error), finished),
+        }
+    }
+
+    fn move_probe_answer(
+        &mut self,
+        id: u64,
+        result: Result<(bool, bool), OpError>,
+        finished: &mut Vec<Finished>,
+        lost_connection: &mut bool,
+    ) {
+        let Some(Running {
+            kind: RunningKind::Move(state),
+            ..
+        }) = self.running.get_mut(&id)
+        else {
+            return;
+        };
+        state.probing = false;
+        match result {
+            Ok((source, destination)) => {
+                let result = if !source && destination {
+                    Ok(())
+                } else {
+                    Err(state.uncertain.clone().unwrap_or(OpError {
+                        kind: std::io::ErrorKind::Other,
+                        message: robotou_core::t!("the move did not finish"),
+                    }))
+                };
+                self.finish_move(id, result, finished);
+            }
+            Err(error) if connection_lost(error.kind) => {
+                *lost_connection = true;
+                state.retry_at = Instant::now() + MOVE_RETRY;
+            }
+            Err(error) => self.finish_move(id, Err(error), finished),
+        }
+    }
+
+    fn finish_move(&mut self, id: u64, result: Result<(), OpError>, finished: &mut Vec<Finished>) {
+        let Some(Running {
+            kind: RunningKind::Move(state),
+            ..
+        }) = self.running.remove(&id)
+        else {
+            return;
+        };
+        finished.push(Finished::Move {
+            from: state.from,
+            to: state.to,
+            from_rel: state.from_rel,
+            to_rel: state.to_rel,
+            result,
+        });
+    }
+
+    fn start_due_probes(&mut self) {
+        let due: Vec<(u64, RelPath, RelPath)> = self
+            .running
+            .iter_mut()
+            .filter_map(|(id, running)| {
+                let RunningKind::Move(state) = &mut running.kind else {
+                    return None;
+                };
+                if state.uncertain.is_none() || state.probing || Instant::now() < state.retry_at {
+                    return None;
+                }
+                state.probing = true;
+                Some((*id, state.from_rel.clone(), state.to_rel.clone()))
+            })
+            .collect();
+        for (id, from, to) in due {
+            let files = Arc::clone(&self.files);
+            let answers = self.answers.clone();
+            std::thread::spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let source = exists(&*files, &from)?;
+                    let destination = exists(&*files, &to)?;
+                    Ok((source, destination))
+                }))
+                .unwrap_or_else(|_| {
+                    Err(OpError {
+                        kind: std::io::ErrorKind::Other,
+                        message: robotou_core::t!("the move check stopped"),
+                    })
+                });
+                let _ = answers.send(WorkerResult::MoveProbe(id, result));
+            });
+        }
+    }
+}
+
+const MOVE_RETRY: Duration = Duration::from_millis(250);
+
+fn parent_and_name(path: &RelPath) -> (RelPath, &str) {
+    match path.as_str().rsplit_once('/') {
+        Some((parent, name)) => (
+            RelPath::parse(parent).expect("part of a relative path"),
+            name,
+        ),
+        None => (RelPath::root(), path.as_str()),
+    }
+}
+
+fn exists(files: &dyn RemoteFiles, path: &RelPath) -> Result<bool, OpError> {
+    let (parent, name) = parent_and_name(path);
+    match files.list_dir_all(&parent) {
+        Ok(entries) => Ok(entries.iter().any(|entry| entry.name == name)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn store_as_io(error: StoreError) -> OpError {
+    match error {
+        StoreError::Conflict(why) => OpError {
+            kind: std::io::ErrorKind::AlreadyExists,
+            message: why,
+        },
+        StoreError::Failed(error) => error.into(),
+    }
+}
+
+fn spawn_worker(permit: Permit, work: impl FnOnce(u64) -> WorkerResult + Send + 'static) {
+    std::thread::spawn(move || {
+        let _ = permit.answers.send(work(permit.id));
+    });
+}
+
+fn spawn_finished(permit: Permit, work: impl FnOnce() -> Finished + Send + 'static) {
+    spawn_worker(permit, move |id| WorkerResult::Finished(id, work()));
+}

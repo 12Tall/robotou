@@ -287,7 +287,7 @@ impl App {
             };
         // In a remote workspace gdb is started on the host, on the files' connection.
         let host = match self.remote.workspace.as_ref() {
-            Some(ws) => match ws.files().host_link() {
+            Some(ws) => match ws.file_ops.host_link() {
                 Some(link) => Some((link, ws.root.clone(), ws.windows)),
                 None => return self.notify(t!("no connection to the host's robotou server")),
             },

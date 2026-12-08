@@ -1197,6 +1197,7 @@ impl Pane for AgentPane {
             | PaneEvent::Lsp(_)
             | PaneEvent::Moved { .. }
             | PaneEvent::Removed(_)
+            | PaneEvent::FilesChanged(_)
             | PaneEvent::Locations { .. }
             | PaneEvent::DebugMarks(_)
             | PaneEvent::Debug(_)

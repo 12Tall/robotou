@@ -1188,6 +1188,7 @@ impl Pane for EditorPane {
             PaneEvent::GitStatus(_) => self.request_all_marks(),
             PaneEvent::Lsp(reply) => self.lsp_reply(reply, ctx),
             PaneEvent::Locations { .. }
+            | PaneEvent::FilesChanged(_)
             | PaneEvent::AgentSendExpanded { .. }
             | PaneEvent::AgentToolResult { .. }
             | PaneEvent::AgentPreview { .. }

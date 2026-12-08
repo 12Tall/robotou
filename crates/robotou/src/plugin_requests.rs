@@ -217,8 +217,11 @@ impl App {
 
     /// `path` relative to the workspace's root (`/` between names), if it is in it.
     pub(crate) fn workspace_rel(&mut self, path: &Path) -> Option<String> {
-        if self.remote.workspace.is_some() {
-            return self.copies()?.rel(path).map(|rel| rel.as_str().to_string());
+        if let Some(workspace) = &self.remote.workspace {
+            return workspace
+                .copies
+                .rel(path)
+                .map(|rel| rel.as_str().to_string());
         }
         let root = self.files_root();
         let rel = match path.strip_prefix(&root) {

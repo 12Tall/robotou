@@ -683,7 +683,8 @@ impl App {
                 return self.notify(t!("not a regular expression: {why}", why));
             }
         };
-        let Some(backend) = self.project_files() else {
+        // A host's files are only written through its gate.
+        let Some(crate::project::ProjectFiles::Here(backend)) = self.project_files() else {
             return self.notify(self.no_server().to_string());
         };
         self.note_open_files();

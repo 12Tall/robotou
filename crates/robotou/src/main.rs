@@ -27,6 +27,7 @@ mod project;
 mod remember;
 mod remote;
 mod remote_dirs;
+mod remote_file_ops;
 mod remote_files;
 mod remote_server;
 mod replace_files;

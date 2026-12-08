@@ -19,6 +19,7 @@ use serde_json::Value;
 
 use crate::app::App;
 use crate::modes::{HostChoice, HostPickerState, Mode};
+use crate::remote_file_ops::RemoteFileOps;
 use crate::remote_files::Copies;
 
 /// Opens the files of `root` through the host's robotou server (`link`, the connection's);
@@ -63,7 +64,8 @@ pub struct RemoteWorkspace {
     pub root: String,
     /// A Windows host: terminals and files only (see `robotou_remote::windows`).
     pub windows: bool,
-    files: Arc<dyn RemoteFiles>,
+    /// The gate for every operation that copies or changes a host file.
+    pub(crate) file_ops: RemoteFileOps,
     /// The local files and git panes, put aside while the remote ones are shown.
     local_panes: Vec<(robotou_core::PaneId, Box<dyn Pane>)>,
     /// The local copies of the workspace's files and where each stands with the host.
@@ -71,9 +73,8 @@ pub struct RemoteWorkspace {
 }
 
 impl RemoteWorkspace {
-    /// The workspace's files, for listings off the UI thread.
-    pub fn files(&self) -> Arc<dyn RemoteFiles> {
-        Arc::clone(&self.files)
+    pub(crate) fn host_link(&self) -> Option<Arc<robotou_remote::HostLink>> {
+        self.file_ops.host_link()
     }
 }
 
@@ -103,8 +104,11 @@ pub struct RemoteState {
     pub connection: Option<Connection>,
     /// The open remote workspace.
     pub workspace: Option<RemoteWorkspace>,
-    /// Calls of the agent and plugins whose paths the host is checking, oldest first.
-    pub path_checks: std::collections::VecDeque<crate::agent_remote::PathCheck>,
+    /// Calls of the agent and plugins that wait for an earlier one about the same file.
+    pub(crate) waiting_calls: std::collections::VecDeque<(
+        robotou_core::workspace_fs::RelPath,
+        crate::remote_file_ops::CheckedTool,
+    )>,
     pub(crate) pending_open: Option<PendingOpen>,
     /// Port forwards of the current connection.
     pub forwards: Vec<robotou_remote::forward::Forward>,
@@ -169,7 +173,7 @@ impl RemoteState {
             }),
             connection: None,
             workspace: None,
-            path_checks: Default::default(),
+            waiting_calls: Default::default(),
             pending_open: None,
             forwards: Vec::new(),
             ssh,
@@ -243,7 +247,7 @@ impl RemoteState {
     /// never hides that a file is not on the host.
     pub fn files_status(&self) -> Option<String> {
         let ws = self.workspace.as_ref()?;
-        let (fetching, uploading) = ws.copies.busy();
+        let (fetching, uploading) = ws.file_ops.busy();
         let mut parts = Vec::new();
         let kept = ws.copies.not_on_host();
         if kept > 0 {
@@ -279,7 +283,7 @@ impl RemoteState {
         let Some(workspace) = self.workspace.as_ref() else {
             return;
         };
-        let Some(link) = workspace.files().host_link() else {
+        let Some(link) = workspace.host_link() else {
             return;
         };
         let destination = workspace.destination.clone();
@@ -309,7 +313,7 @@ impl RemoteState {
         let Some(workspace) = self.workspace.as_mut() else {
             return false;
         };
-        let generation = match workspace.files().host_link() {
+        let generation = match workspace.host_link() {
             Some(link) => link.generation(),
             None => match connection_generation {
                 Some(generation) => generation,
@@ -508,7 +512,7 @@ pub(crate) fn private_dir(dir: &Path) -> std::io::Result<()> {
 }
 
 /// The absolute folder on the host that `typed` names: `~`, `~/…` and relative folders are in
-/// `home`; a trailing `/` is dropped, so one folder is remembered once.
+/// `home`; `.` parts and a trailing `/` are dropped, so one folder is remembered once.
 pub(crate) fn host_folder(typed: &str, home: &str) -> String {
     let typed = typed.trim().trim_matches('"');
     let home = home.trim_end_matches('/');
@@ -517,7 +521,8 @@ pub(crate) fn host_folder(typed: &str, home: &str) -> String {
         _ if typed.starts_with('/') => typed.to_string(),
         _ => format!("{home}/{}", typed.strip_prefix("~/").unwrap_or(typed)),
     };
-    match full.trim_end_matches('/') {
+    let parts: Vec<&str> = full.split('/').filter(|part| *part != ".").collect();
+    match parts.join("/").trim_end_matches('/') {
         "" => "/".into(),
         folder => folder.into(),
     }
@@ -536,6 +541,129 @@ fn cache_dir(base: &Path, key: &str, root: &str) -> PathBuf {
         dir.push(safe_name(part));
     }
     dir
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq)]
+struct CachedWorkspace {
+    destination: String,
+    key: String,
+    root: String,
+}
+
+fn roots_overlap(left: &str, right: &str) -> bool {
+    let left: Vec<&str> = left.split('/').filter(|part| !part.is_empty()).collect();
+    let right: Vec<&str> = right.split('/').filter(|part| !part.is_empty()).collect();
+    left.starts_with(&right) || right.starts_with(&left)
+}
+
+fn journal_cache_roots(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut dirs = vec![dir.to_path_buf()];
+    let mut roots = Vec::new();
+    while let Some(dir) = dirs.pop() {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.to_string()),
+        };
+        for entry in entries {
+            let entry = entry.map_err(|error| error.to_string())?;
+            let kind = entry.file_type().map_err(|error| error.to_string())?;
+            if kind.is_dir() {
+                dirs.push(entry.path());
+            } else if let Some(root) = kind
+                .is_file()
+                .then(|| entry.path())
+                .and_then(|path| Copies::journal_cache_root(&path).filter(|root| root.is_dir()))
+            {
+                roots.push(root);
+            }
+        }
+    }
+    roots.sort();
+    Ok(roots)
+}
+
+fn cached_workspaces(base: &Path) -> Result<Vec<CachedWorkspace>, String> {
+    match std::fs::read_to_string(base.join(".robotou-workspaces.json")) {
+        Ok(text) => serde_json::from_str(&text).map_err(|error| error.to_string()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn check_and_remember_workspace(
+    base: &Path,
+    destination: &str,
+    key: &str,
+    root: &str,
+    same_host_keys: &[String],
+) -> Result<(), String> {
+    let mut index = cached_workspaces(base)?;
+    let wanted = CachedWorkspace {
+        destination: destination.to_string(),
+        key: key.to_string(),
+        root: root.to_string(),
+    };
+    let wanted_cache = cache_dir(base, key, root);
+    let mut changed = false;
+    // Older versions made journals but no index. Add those known profile keys before checking, so
+    // a nested cache cannot fetch over one of their changed copies.
+    for other_key in same_host_keys {
+        let host_cache = base.join(safe_name(other_key));
+        for other_cache in journal_cache_roots(&host_cache)? {
+            if other_cache == wanted_cache
+                || index
+                    .iter()
+                    .any(|other| cache_dir(base, &other.key, &other.root) == other_cache)
+            {
+                continue;
+            }
+            let Ok(identity) = other_cache.strip_prefix(&host_cache) else {
+                continue;
+            };
+            let root = if identity == Path::new("_root") {
+                "/".into()
+            } else {
+                let parts: Vec<_> = identity.iter().map(|part| part.to_string_lossy()).collect();
+                format!("/{}", parts.join("/"))
+            };
+            index.push(CachedWorkspace {
+                destination: destination.to_string(),
+                key: other_key.clone(),
+                root,
+            });
+            changed = true;
+        }
+    }
+    for other in &index {
+        let other_cache = cache_dir(base, &other.key, &other.root);
+        if other.destination != destination
+            || other_cache == wanted_cache
+            || !roots_overlap(&other.root, root)
+        {
+            continue;
+        }
+        let other_changed = Copies::changes_overlap(&other_cache, &other.root, root)?;
+        let wanted_changed = Copies::changes_overlap(&wanted_cache, root, &other.root)?;
+        if other_changed || wanted_changed {
+            return Err(t!(
+                "{first} and {second} overlap and have files not on the host; send or revert them first",
+                first = format!("{}:{}", other.key, other.root),
+                second = format!("{key}:{root}")
+            ));
+        }
+    }
+
+    if !index.contains(&wanted) {
+        index.push(wanted);
+        changed = true;
+    }
+    if changed {
+        let data = serde_json::to_vec_pretty(&index).map_err(|error| error.to_string())?;
+        crate::remote_files::write_atomically(&base.join(".robotou-workspaces.json"), &data)
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
 
 impl App {
@@ -577,6 +705,10 @@ impl App {
             self.notify(t!("replacements are still being applied"));
             return;
         }
+        if let Err(message) = self.remote_workspace_ready_to_replace() {
+            self.notify(message);
+            return;
+        }
         let (destination, mut pending) = match self.remote.hosts.iter().find(|h| h.id == target) {
             Some(profile) => (
                 profile.destination.clone(),
@@ -616,6 +748,9 @@ impl App {
             .is_some_and(|ws| ws.destination == destination);
         if self.remote.workspace.is_some() && !workspace_stays {
             self.remote_close();
+            if self.remote.workspace.is_some() {
+                return;
+            }
         }
         self.remote.pending_open = None;
         self.remote.deploy.open_after = None;
@@ -639,12 +774,15 @@ impl App {
 
     /// Disconnects, cancelling an attempt or retry in progress, and closes the remote workspace.
     pub(crate) fn ssh_disconnect(&mut self) {
+        if self.remote.workspace.is_some() {
+            self.remote_close();
+            if self.remote.workspace.is_some() {
+                return;
+            }
+        }
         self.remote.pending_open = None;
         self.remote.deploy.open_after = None;
         self.stop_forwards();
-        if self.remote.workspace.is_some() {
-            self.remote_close();
-        }
         match self.remote.connection.take() {
             Some(mut conn) => {
                 conn.disconnect();
@@ -707,6 +845,12 @@ impl App {
         if self.replace_is_applying() {
             return Err(t!("replacements are still being applied"));
         }
+        self.remote_workspace_ready_to_replace()?;
+        // Only the host knows where `..` leads (links), and its copies would be kept in the
+        // cache of another folder.
+        if root.split('/').any(|part| part == "..") {
+            return Err(t!("write the folder {root} without ..", root));
+        }
         let base = self
             .remote
             .cache_base()
@@ -735,6 +879,17 @@ impl App {
                 )
             })?;
         let cache_root = cache_dir(&base, key, root);
+        let mut same_host_keys: Vec<String> = self
+            .remote
+            .hosts
+            .iter()
+            .filter(|host| host.destination == destination)
+            .map(|host| host.id.clone())
+            .collect();
+        same_host_keys.push(key.to_string());
+        same_host_keys.sort();
+        same_host_keys.dedup();
+        check_and_remember_workspace(&base, destination, key, root, &same_host_keys)?;
         std::fs::create_dir_all(&cache_root).map_err(|e| {
             t!(
                 "cannot create {cache_root}: {e}",
@@ -742,9 +897,22 @@ impl App {
                 e
             )
         })?;
-        let tree = robotou_files::FilesPane::with_backend(&cache_root, files.clone());
+        let previous = match self.remote.workspace.take() {
+            Some(mut ws) => {
+                self.close_remote_terminals(&ws.terminals);
+                std::mem::take(&mut ws.local_panes)
+            }
+            None => [self.docks.files, self.docks.git]
+                .into_iter()
+                .filter_map(|id| self.panes.remove(&id).map(|pane| (id, pane)))
+                .collect(),
+        };
+        let (copies, problem) = Copies::load(&cache_root);
+        let file_ops = RemoteFileOps::new(files, cache_root.clone());
+        let tree =
+            robotou_files::FilesPane::with_remote_backend(&cache_root, file_ops.read_files());
         // Git through the host's server, on the files' connection.
-        let git = match files.host_link() {
+        let git = match file_ops.host_link() {
             Some(link) => {
                 let git_host = Arc::new(robotou_remote::git::HostGit::through_server(
                     link,
@@ -760,33 +928,21 @@ impl App {
                 robotou_git::GitPane::unavailable(t!("no connection to the host's robotou server"))
             }
         };
-        let previous = match self.remote.workspace.take() {
-            // Switching between remote workspaces keeps the local panes put aside first.
-            Some(ws) => {
-                self.close_remote_terminals(&ws.terminals);
-                ws.local_panes
-            }
-            None => [self.docks.files, self.docks.git]
-                .into_iter()
-                .filter_map(|id| self.panes.remove(&id).map(|pane| (id, pane)))
-                .collect(),
-        };
         self.panes.insert(self.docks.files, Box::new(tree));
         self.panes.insert(self.docks.git, Box::new(git));
         // Language servers for the workspace's files run on the host, through its server.
-        let spawner = match files.host_link() {
+        let spawner = match file_ops.host_link() {
             Some(link) => server_lsp_spawner(link, root, windows, &cache_root),
             None => no_lsp_spawner(),
         };
         self.lsp.set_remote(cache_root.clone(), spawner);
-        let (copies, problem) = Copies::load(&cache_root);
         let kept = copies.not_on_host();
         crate::workspaces::remember(crate::workspaces::Place::Remote {
             target: key.to_string(),
             root: root.to_string(),
         });
         // Terminals on the host are shown through its server when the files go through it.
-        robotou_term::session::use_host(files.host_link().map(|link| {
+        robotou_term::session::use_host(file_ops.host_link().map(|link| {
             let dialer: robotou_term::session::HostDialer =
                 Arc::new(move || link.try_client().map(|(client, _)| client));
             dialer
@@ -810,7 +966,7 @@ impl App {
             terminals: Vec::new(),
             root: root.to_string(),
             windows,
-            files,
+            file_ops,
             local_panes: previous,
             copies,
         });
@@ -935,7 +1091,7 @@ impl App {
         ) {
             return Err(t!("not connected to the host; ssh status says why"));
         }
-        if ws.files().host_link().is_none() {
+        if ws.file_ops.host_link().is_none() {
             return Err(t!("no connection to the host's robotou server"));
         }
         let args = host_terminal(ws, extra);
@@ -1020,7 +1176,7 @@ impl App {
             .workspace
             .as_ref()
             .filter(|ws| ws.destination == destination)
-            .and_then(|ws| ws.files().host_link())
+            .and_then(|ws| ws.file_ops.host_link())
             .or(conn_link);
         let started = match link {
             Some(link) => match listener {
@@ -1121,7 +1277,7 @@ impl App {
                 )
             })
             .collect();
-        let Some(link) = ws.files().host_link() else {
+        let Some(link) = ws.file_ops.host_link() else {
             return;
         };
         for name in names {
@@ -1150,8 +1306,12 @@ impl App {
             self.notify(t!("replacements are still being applied"));
             return;
         }
+        if let Err(message) = self.remote_workspace_ready_to_replace() {
+            self.notify(message);
+            return;
+        }
         match self.remote.workspace.take() {
-            Some(ws) => {
+            Some(mut ws) => {
                 self.workspace_changed();
                 self.tell_sql_panes(false);
                 let _ = self.run_agent_command("agent.remote_mode", Vec::new());
@@ -1160,7 +1320,7 @@ impl App {
                 robotou_git::use_marks_host(None);
                 self.stop_host_debugging();
                 self.stop_forwards();
-                for (id, pane) in ws.local_panes {
+                for (id, pane) in std::mem::take(&mut ws.local_panes) {
                     self.panes.insert(id, pane);
                 }
                 let kept = ws.copies.not_on_host();
@@ -1223,11 +1383,10 @@ impl App {
             dirty |= before != self.remote.workspace.is_some();
         }
         dirty |= self.poll_remote_files();
-        let saves_reported = self
-            .remote
-            .workspace
-            .as_ref()
-            .is_some_and(|workspace| workspace.retry_unsent && workspace.copies.busy().1 == 0);
+        let saves_reported =
+            self.remote.workspace.as_ref().is_some_and(|workspace| {
+                workspace.retry_unsent && workspace.file_ops.busy().1 == 0
+            });
         if saves_reported {
             let unsent = self.remote.workspace.as_mut().is_some_and(|workspace| {
                 workspace.retry_unsent = false;
@@ -1312,7 +1471,7 @@ mod tests {
             terminals: Vec::new(),
             root: root.into(),
             windows: false,
-            files: Arc::new(NoFiles),
+            file_ops: RemoteFileOps::new(Arc::new(NoFiles), cache.clone()),
             local_panes: Vec::new(),
             copies: Copies::load(&cache).0,
         }

@@ -470,13 +470,20 @@ impl App {
             return;
         }
         let unsaved = self.unsaved_files();
-        if !unsaved.is_empty() && !self.quit_armed {
+        let ask = !unsaved.is_empty() && !self.quit_armed;
+        if let Err(message) = self.remote_workspace_ready_to_replace() {
+            self.notify(message);
+            return;
+        }
+        if ask {
             self.quit_armed = true;
             return self.notify(t!(
                 "unsaved files: {files} — choose it again to leave them",
                 files = unsaved.join(", ")
             ));
         }
+        // Only now: this stops running SQL.
+        self.prepare_panes_to_close();
         if let Err(err) = self.save_now() {
             self.notify(t!("session not saved: {err}", err));
         }

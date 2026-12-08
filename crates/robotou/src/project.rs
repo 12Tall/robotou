@@ -15,6 +15,7 @@ use crate::agent_tools::{
     format_entries, git_diff_text, git_status_text, resolve, str_arg, SEARCH_DEFAULT, SEARCH_MAX,
 };
 use crate::app::App;
+use crate::remote_file_ops::RemoteReadFiles;
 
 /// How the project's repository is reached, for a worker thread: finding it runs git.
 pub(crate) enum ProjectGit {
@@ -59,11 +60,41 @@ fn real(root: &Path) -> PathBuf {
     std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
 }
 
+/// The read-only project calls used by listings and searches.
+pub(crate) enum ProjectFiles {
+    Remote(Arc<RemoteReadFiles>),
+    Here(Arc<dyn RemoteFiles>),
+}
+
+impl ProjectFiles {
+    pub(crate) fn list_dir(
+        &self,
+        dir: &RelPath,
+    ) -> std::io::Result<Vec<robotou_core::workspace_fs::DirEntry>> {
+        match self {
+            ProjectFiles::Remote(files) => files.list_dir(dir),
+            ProjectFiles::Here(files) => files.list_dir(dir),
+        }
+    }
+
+    pub(crate) fn search(
+        &self,
+        dir: &RelPath,
+        pattern: &str,
+        max: usize,
+    ) -> Option<std::io::Result<String>> {
+        match self {
+            ProjectFiles::Remote(files) => files.search(dir, pattern, max),
+            ProjectFiles::Here(files) => files.search(dir, pattern, max),
+        }
+    }
+}
+
 impl App {
     pub(crate) fn project_git(&self) -> ProjectGit {
         match &self.remote.workspace {
             Some(ws) => ProjectGit::Host {
-                link: ws.files().host_link(),
+                link: ws.file_ops.host_link(),
                 root: ws.root.clone(),
                 cache_root: self.files_root(),
             },
@@ -72,12 +103,15 @@ impl App {
     }
 
     /// The project's files as its server gives them; `None` without a connection to it.
-    pub(crate) fn project_files(&self) -> Option<Arc<dyn RemoteFiles>> {
+    pub(crate) fn project_files(&self) -> Option<ProjectFiles> {
         match &self.remote.workspace {
-            Some(ws) => Some(ws.files()),
+            Some(ws) => Some(ProjectFiles::Remote(ws.file_ops.read_files())),
             None => {
                 let link = self.local_link.clone()?;
-                Some(Arc::new(ServerFiles::here(link, &self.files_root())))
+                Some(ProjectFiles::Here(Arc::new(ServerFiles::here(
+                    link,
+                    &self.files_root(),
+                ))))
             }
         }
     }
@@ -85,7 +119,7 @@ impl App {
     /// The project's files to list: as [`App::project_files`], but in tests without a server too.
     pub(crate) fn listed_files(&self) -> Arc<dyn FileSystemBackend> {
         match &self.remote.workspace {
-            Some(ws) => ws.files(),
+            Some(ws) => ws.file_ops.read_files(),
             None => robotou_files::local_files(&self.files_root()),
         }
     }
@@ -99,7 +133,7 @@ impl App {
     }
 
     /// The folder a tool is about (the project's root when it names none), and the files.
-    fn tool_folder(&self, input: &Value) -> Result<(Arc<dyn RemoteFiles>, RelPath), String> {
+    fn tool_folder(&self, input: &Value) -> Result<(ProjectFiles, RelPath), String> {
         let path = str_arg(input, "path").unwrap_or(".").trim();
         let dir = self.project_path(if path.is_empty() { "." } else { path })?;
         let files = self.project_files().ok_or_else(|| self.no_server())?;

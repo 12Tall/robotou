@@ -1074,6 +1074,7 @@ impl Pane for TerminalPane {
             | PaneEvent::Lsp(_)
             | PaneEvent::Moved { .. }
             | PaneEvent::Removed(_)
+            | PaneEvent::FilesChanged(_)
             | PaneEvent::Locations { .. }
             | PaneEvent::AgentSendExpanded { .. }
             | PaneEvent::AgentToolResult { .. }
