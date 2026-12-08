@@ -1954,3 +1954,29 @@ fn run_all_waits_for_a_statements_parameters_and_goes_on() {
     );
     close(&mut p);
 }
+
+#[test]
+fn a_sort_refused_during_a_delete_keeps_the_cell_text_being_typed() {
+    let f = Fixture::new();
+    let _db = people(&f);
+    let mut p = SqlPane::from_state(&Value::Null);
+    p.connect(f.path(), OpenMode::ReadWrite, false).unwrap();
+    wait(&mut p);
+    p.open_data("people").unwrap();
+    wait(&mut p);
+    p.col = 1;
+    p.start_cell_edit().unwrap();
+    type_text(&mut p, "-typed");
+    let typed = p.cell_edit.as_ref().unwrap().text.clone();
+    let path = f.path().to_string_lossy().into_owned();
+    p.run_command("sql.remote_deletes", &[path], &mut Ctx::new());
+    let result = p.command("sql.sort", &["name".into()]);
+    let kept = p.cell_edit.as_ref().map(|edit| edit.text.clone());
+    p.run_command("sql.remote_deletes", &[], &mut Ctx::new());
+    p.command("sql.sort", &["name".into()]).unwrap();
+    wait(&mut p);
+    close(&mut p);
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("database is being deleted"), "{error}");
+    assert_eq!(kept, Some(typed));
+}

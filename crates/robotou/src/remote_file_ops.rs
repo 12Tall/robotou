@@ -211,6 +211,7 @@ enum RunningKind {
     Move(MoveState),
     /// The host says whether a path stays in the workspace.
     Check,
+    Delete,
     Other,
 }
 
@@ -319,7 +320,10 @@ impl RemoteFileOps {
             match running.kind {
                 RunningKind::Fetch => fetching += 1,
                 RunningKind::Upload(_, _) | RunningKind::Write => uploading += 1,
-                RunningKind::Move(_) | RunningKind::Check | RunningKind::Other => {}
+                RunningKind::Move(_)
+                | RunningKind::Check
+                | RunningKind::Delete
+                | RunningKind::Other => {}
             }
         }
         (fetching, uploading)
@@ -375,6 +379,15 @@ impl RemoteFileOps {
             .any(|held| held.overlaps(&wanted))
     }
 
+    /// The files and folders being deleted.
+    pub(crate) fn deletes(&self) -> impl Iterator<Item = &RelPath> {
+        self.running
+            .values()
+            .filter(|running| matches!(running.kind, RunningKind::Delete))
+            .flat_map(|running| &running.holds)
+            .map(|held| &held.path)
+    }
+
     /// Whether `path` is held only until a copy or a check of it ends, not by a move or a delete.
     pub(crate) fn held_briefly(&self, path: &RelPath) -> bool {
         let wanted = HeldPath::file(path.clone());
@@ -384,8 +397,12 @@ impl RemoteFileOps {
             .filter(|running| running.holds.iter().any(|held| held.overlaps(&wanted)))
             .peekable();
         holders.peek().is_some()
-            && holders
-                .all(|running| !matches!(running.kind, RunningKind::Move(_) | RunningKind::Other))
+            && holders.all(|running| {
+                !matches!(
+                    running.kind,
+                    RunningKind::Move(_) | RunningKind::Delete | RunningKind::Other
+                )
+            })
     }
 
     /// Keeps pane-owned work on copies in the same lifecycle gate until its result is applied.
@@ -733,7 +750,7 @@ impl RemoteFileOps {
         let permit = self.reserve(
             vec![HeldPath::subtree(rel.clone())],
             None,
-            RunningKind::Other,
+            RunningKind::Delete,
         )?;
         let files = Arc::clone(&self.files);
         spawn_finished(permit, move || Finished::Delete {

@@ -1373,6 +1373,7 @@
 "the connection was lost, and this shell cannot come back" = "接続が切れました。このシェルは復帰できません"
 "the connection was lost; gave up after {tries} tries (the session on the host keeps running: `remote terminal` reattaches)" = "接続が切れました。{tries} 回試して断念しました（ホスト上のセッションは動作中です：`remote terminal` で再接続できます）"
 "the copy stopped unexpectedly" = "コピーが予期せず停止しました"
+"the database is being deleted on the host; wait for it to finish" = "ホスト上でデータベースを削除中です。完了するまで待ってください"
 "the database is read-only; sql writable allows writes" = "データベースは読み取り専用です。sql writable で書き込めるようになります"
 "the debugger ended" = "デバッガーが終了しました"
 "the debugger ended: {last}" = "デバッガーが終了しました：{last}"

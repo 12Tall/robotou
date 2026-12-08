@@ -238,6 +238,11 @@ impl Copies {
         RelPath::from_local(&self.resolved_root, &without_verbatim(path)).ok()
     }
 
+    /// Every name a file or folder has here: under the cache as it was given and resolved.
+    pub(crate) fn local_names(&self, path: &RelPath) -> [PathBuf; 2] {
+        [&self.cache_root, &self.resolved_root].map(|root| path.to_local(root))
+    }
+
     /// The workspace's own name for a cache path, whichever root name it used.
     pub(crate) fn local_path(&self, path: &Path) -> Option<PathBuf> {
         self.rel(path)
@@ -959,6 +964,7 @@ impl App {
                 let result = ws.file_ops.start_delete(path, rel);
                 if result.is_ok() {
                     self.notify(t!("deleting {path}…", path = shown));
+                    self.tell_sql_deletes();
                 }
                 result.map_err(|busy| ("delete", busy.path))
             }
@@ -1844,6 +1850,7 @@ impl App {
     }
 
     fn delete_done(&mut self, path: PathBuf, rel: RelPath, result: Result<(), OpError>) {
+        self.tell_sql_deletes();
         match result {
             Ok(()) => {
                 let pending = self
