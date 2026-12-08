@@ -1697,21 +1697,13 @@ mod tests {
                 });
             }
         });
-        // A port found free can be taken by a test running beside this one before the forward
-        // binds it: try another then.
-        let (local, rule, mut forward) = (0..20)
-            .find_map(|_| {
-                let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-                let local = free.local_addr().unwrap().port();
-                drop(free);
-                let rule =
-                    crate::forward::ForwardRule::parse(&format!("{local}:127.0.0.1:{remote}"))
-                        .unwrap();
-                crate::forward::Forward::through_server(Arc::clone(&link), rule.clone())
-                    .ok()
-                    .map(|forward| (local, rule, forward))
-            })
-            .expect("no free port to forward from");
+        // Keep the chosen port held until the forward owns it.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let local = listener.local_addr().unwrap().port();
+        let rule =
+            crate::forward::ForwardRule::parse(&format!("{local}:127.0.0.1:{remote}")).unwrap();
+        let mut forward =
+            crate::forward::Forward::on(listener, Arc::clone(&link), rule.clone()).unwrap();
         assert_eq!(*forward.state(), crate::forward::ForwardState::Up);
         let ask = |text: &[u8]| {
             let mut stream = std::net::TcpStream::connect(("127.0.0.1", local)).unwrap();

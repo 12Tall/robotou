@@ -356,7 +356,28 @@ pub fn holds(place: &Place) -> bool {
     else {
         return false;
     };
-    matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+    matches!(
+        PlaceLock::take(file),
+        Err(std::fs::TryLockError::WouldBlock)
+    )
+}
+
+/// The lock of a place, given up when dropped. Closing the file is not enough: a process started
+/// by another thread at that moment has it open too until it runs its program, and would keep the
+/// lock until then.
+struct PlaceLock(std::fs::File);
+
+impl PlaceLock {
+    fn take(file: std::fs::File) -> Result<PlaceLock, std::fs::TryLockError> {
+        file.try_lock()?;
+        Ok(PlaceLock(file))
+    }
+}
+
+impl Drop for PlaceLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
 }
 
 /// Runs a server at `place` until it is stopped, or until it has had no session and no client
@@ -368,11 +389,11 @@ pub fn serve(place: &Place, idle: Duration, ready: impl FnOnce()) -> Result<(), 
         .truncate(false)
         .write(true)
         .open(place.lock_path())?;
-    match lock_file.try_lock() {
-        Ok(()) => {}
+    let place_lock = match PlaceLock::take(lock_file) {
+        Ok(lock) => lock,
         Err(std::fs::TryLockError::WouldBlock) => return Err(ServeError::AlreadyRunning),
         Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
-    }
+    };
     let token = place.write_new_token()?;
     // Holding the lock, a socket file left behind is a dead server's: take its name over.
     let listener = ListenerOptions::new()
@@ -421,7 +442,7 @@ pub fn serve(place: &Place, idle: Duration, ready: impl FnOnce()) -> Result<(), 
     #[cfg(unix)]
     let _ = std::fs::remove_file(place.socket_path());
     let _ = std::fs::remove_file(place.token_path());
-    drop(lock_file);
+    drop(place_lock);
     Ok(())
 }
 
