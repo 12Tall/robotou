@@ -575,7 +575,7 @@ enum Chan {
     Socket {
         input: Sender<Part>,
         window: Arc<Window>,
-        stream: std::net::TcpStream,
+        stream: Arc<std::net::TcpStream>,
     },
 }
 
@@ -1299,18 +1299,15 @@ fn tunnel(conn: &Arc<Conn>, rid: u64, host: &str, port: u16) {
         }
     };
     let _ = stream.set_nodelay(true);
-    let (Ok(mut writer), Ok(mut reader), Ok(kept)) =
-        (stream.try_clone(), stream.try_clone(), stream.try_clone())
-    else {
-        let _ = conn.reply(&Reply::error(rid, "failed", "cannot use the connection"));
-        return;
-    };
+    // One handle for all, not `try_clone`: on Windows `shutdown` on a copy failed at times with
+    // "not connected" (10057), and the other side never heard that the input had ended.
+    let stream = Arc::new(stream);
     let (input, parts) = channel();
     let window = Arc::new(Window::default());
     let id = conn.open_channel(Chan::Socket {
         input,
         window: Arc::clone(&window),
-        stream: kept,
+        stream: Arc::clone(&stream),
     });
     let opened = Opened {
         channel: id,
@@ -1321,13 +1318,13 @@ fn tunnel(conn: &Arc<Conn>, rid: u64, host: &str, port: u16) {
         return;
     }
     {
-        let conn = Arc::clone(conn);
+        let (conn, writer) = (Arc::clone(conn), Arc::clone(&stream));
         std::thread::spawn(move || {
             use std::io::Write as _;
             for part in parts {
                 match part {
                     Part::Bytes(bytes) => {
-                        if writer.write_all(&bytes).is_err() {
+                        if (&*writer).write_all(&bytes).is_err() {
                             return;
                         }
                         let n = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
@@ -1345,7 +1342,7 @@ fn tunnel(conn: &Arc<Conn>, rid: u64, host: &str, port: u16) {
     }
     let mut buf = vec![0u8; CHUNK];
     loop {
-        let n = match reader.read(&mut buf) {
+        let n = match (&*stream).read(&mut buf) {
             Ok(0) | Err(_) => break,
             Ok(n) => n,
         };
