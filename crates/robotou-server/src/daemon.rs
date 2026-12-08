@@ -356,7 +356,17 @@ pub fn holds(place: &Place) -> bool {
     else {
         return false;
     };
-    matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+    let taken = file.try_lock();
+    if taken.is_ok() {
+        release(&file);
+    }
+    matches!(taken, Err(std::fs::TryLockError::WouldBlock))
+}
+
+/// Gives the lock up now. Closing the file is not enough: a process started by another thread at
+/// this moment has it open too until it runs its program, and would keep the lock until then.
+fn release(lock_file: &std::fs::File) {
+    let _ = lock_file.unlock();
 }
 
 /// Runs a server at `place` until it is stopped, or until it has had no session and no client
@@ -421,7 +431,7 @@ pub fn serve(place: &Place, idle: Duration, ready: impl FnOnce()) -> Result<(), 
     #[cfg(unix)]
     let _ = std::fs::remove_file(place.socket_path());
     let _ = std::fs::remove_file(place.token_path());
-    drop(lock_file);
+    release(&lock_file);
     Ok(())
 }
 

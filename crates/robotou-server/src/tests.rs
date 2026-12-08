@@ -317,6 +317,34 @@ impl Drop for Watchdog {
     }
 }
 
+/// A process that is just being started has this one's open files until it runs its program.
+#[cfg(unix)]
+#[test]
+fn a_free_place_stays_free_while_other_processes_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let place = Place::at(dir.path().join("run"));
+    place.create_dir().unwrap();
+    std::fs::write(place.lock_path(), "").unwrap();
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let taken = std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = std::process::Command::new("true").status();
+                }
+            });
+        }
+        let since = Instant::now();
+        let mut taken = 0;
+        while since.elapsed() < Duration::from_millis(500) {
+            taken += usize::from(crate::daemon::holds(&place));
+        }
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        taken
+    });
+    assert_eq!(taken, 0, "the place was taken by nobody");
+}
+
 #[test]
 fn one_server_per_place_and_stop_ends_it() {
     let watchdog = Watchdog::start(
