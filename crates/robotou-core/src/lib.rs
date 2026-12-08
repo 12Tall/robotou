@@ -2,9 +2,9 @@
 //! command-line parsing, the session model and the workspace file backend contract. This crate
 //! does no terminal I/O.
 
-/// How many times a lost or unreachable connection to a host (the connection itself, a remote
-/// terminal, a port forward) is tried again by itself before robotou gives up and says how to
-/// reconnect by hand.
+/// How many quick tries follow a lost or unreachable host connection before it slows to once a
+/// minute. A remote terminal also makes this many quick reattach tries before waiting for that
+/// connection.
 pub const RECONNECT_TRIES: u32 = 3;
 
 pub mod caret;

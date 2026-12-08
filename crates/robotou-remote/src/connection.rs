@@ -3,8 +3,9 @@
 //! server, or with one of another protocol, says so in its state: the workspace does not open
 //! there until `remote server install` puts the right one there. Each attempt runs on its own
 //! worker thread and is numbered; a result from an attempt that was cancelled or replaced is
-//! dropped, so a late answer never changes a newer state. A host that is unreachable is tried again after a capped, jittered backoff; a host key
-//! or login problem is never retried, since it needs the user.
+//! dropped, so a late answer never changes a newer state. A host that is unreachable gets three
+//! quick retries, then jittered retries about once a minute indefinitely; a host key or login
+//! problem is never retried, since it needs the user.
 
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -71,6 +72,8 @@ impl ConnectionState {
 
 /// How long one login-and-probe attempt may take before it is stopped.
 pub const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(30);
+/// The interval after the quick reconnects, before jitter is applied.
+pub const SLOW_RECONNECT_INTERVAL: Duration = Duration::from_secs(60);
 
 /// What an attempt reached.
 enum Reached {
@@ -162,10 +165,25 @@ impl Backoff {
         let exponent = failures.saturating_sub(1).min(32) as i32;
         let base = (self.initial.as_secs_f64() * self.factor.max(1.0).powi(exponent))
             .min(self.max.as_secs_f64());
-        let jitter = self.jitter.clamp(0.0, 1.0);
-        let scale = 1.0 - jitter + 2.0 * jitter * noise.clamp(0.0, 1.0);
-        Duration::from_secs_f64((base * scale).min(self.max.as_secs_f64()))
+        jittered(base, self.jitter, noise, Some(self.max))
     }
+
+    /// The delay between tries after the quick retries have all failed.
+    pub fn slow_delay(&self, noise: f64) -> Duration {
+        jittered(
+            SLOW_RECONNECT_INTERVAL.as_secs_f64(),
+            self.jitter,
+            noise,
+            None,
+        )
+    }
+}
+
+fn jittered(base: f64, jitter: f64, noise: f64, cap: Option<Duration>) -> Duration {
+    let jitter = jitter.clamp(0.0, 1.0);
+    let scale = 1.0 - jitter + 2.0 * jitter * noise.clamp(0.0, 1.0);
+    let seconds = cap.map_or(base * scale, |cap| (base * scale).min(cap.as_secs_f64()));
+    Duration::from_secs_f64(seconds)
 }
 
 /// A small xorshift generator: jitter needs spread, not cryptographic randomness.
@@ -187,6 +205,10 @@ pub struct Connection {
     attempt: u64,
     /// Stops the current attempt's `ssh`.
     cancel: Option<Arc<AtomicBool>>,
+    /// The current attempt was started by automatic reconnect, so turning that off cancels it.
+    attempt_automatic: bool,
+    /// The current or last attempt may open a question for the user.
+    may_ask_user: bool,
     results_tx: Sender<Outcome>,
     results: Receiver<Outcome>,
     backoff: Backoff,
@@ -196,14 +218,23 @@ pub struct Connection {
     failures: u32,
     /// When the next automatic attempt is due.
     retry_at: Option<Instant>,
+    /// When the current connection was made.
+    connected_at: Option<Instant>,
+    /// Connections in a row that ended soon after they were made.
+    short_lived: u32,
+    /// The last transient error, retained while an automatic attempt is running.
+    last_unreachable: Option<SshError>,
     noise: u64,
     /// Connects to the host's server after the probe; without one the probe alone connects
     /// (as before M8-6, for tests of the connection itself).
     linker: Option<Linker>,
     /// With it, the probe and the server's link are one login (see [`crate::login`]).
     one_login: Option<OpenSsh>,
-    /// The link to the host's server while connected.
+    /// The stable link to the host's server, retained while that destination and server stay the
+    /// same so every consumer receives replacement transports.
     link: Option<Arc<HostLink>>,
+    /// The server path belonging to `link`.
+    link_server: Option<String>,
     /// The number of installed connections, incremented when one replaces an ended one.
     generation: u64,
     /// The running attempt follows a connection that was found ended.
@@ -220,16 +251,22 @@ impl Connection {
             state: ConnectionState::Disconnected,
             attempt: 0,
             cancel: None,
+            attempt_automatic: false,
+            may_ask_user: false,
             results_tx,
             results,
             backoff: Backoff::default(),
             auto_reconnect: true,
             failures: 0,
             retry_at: None,
+            connected_at: None,
+            short_lived: 0,
+            last_unreachable: None,
             noise: seed(),
             linker: None,
             one_login: None,
             link: None,
+            link_server: None,
             generation: 0,
             replacing_ended: false,
         }
@@ -271,8 +308,24 @@ impl Connection {
             return false;
         }
         let moved = shared.take_connection_from(&fresh);
+        shared.managed_by_connection();
         self.link = Some(shared);
         moved
+    }
+
+    fn install_link(&mut self, fresh: Option<Arc<HostLink>>, server: Option<&str>) {
+        let same_server = self.link_server.as_deref() == server;
+        self.link = match (self.link.take(), fresh) {
+            (Some(shared), Some(fresh)) if same_server => {
+                shared.take_connection_from(&fresh);
+                Some(shared)
+            }
+            (_, fresh) => fresh,
+        };
+        self.link_server = self.link.as_ref().and_then(|_| server.map(str::to_string));
+        if let Some(link) = &self.link {
+            link.managed_by_connection();
+        }
     }
 
     /// The same connection with other retry delays.
@@ -281,19 +334,36 @@ impl Connection {
         self
     }
 
-    /// Turns trying again by itself on or off. Off also drops a pending retry.
+    /// Turns trying again by itself on or off. Off also drops a pending retry and stops an
+    /// automatic attempt already running.
     pub fn set_auto_reconnect(&mut self, on: bool) {
         self.auto_reconnect = on;
         if !on {
             self.retry_at = None;
+            self.may_ask_user = false;
+            if self.attempt_automatic {
+                if let Some(cancel) = self.cancel.take() {
+                    cancel.store(true, Ordering::SeqCst);
+                }
+                self.attempt = self.attempt.wrapping_add(1);
+                self.attempt_automatic = false;
+                if let Some(err) = self.last_unreachable.clone() {
+                    self.state = ConnectionState::Unreachable(err);
+                }
+            }
         }
     }
 
-    /// Whether it stopped trying by itself: [`robotou_core::RECONNECT_TRIES`] tries in a row
-    /// failed. [`Connection::connect`] starts over.
-    pub fn gave_up(&self) -> bool {
+    /// Whether the quick retries are over and the once-a-minute retry is pending.
+    pub fn retrying_slowly(&self) -> bool {
         matches!(self.state, ConnectionState::Unreachable(_))
             && self.failures > robotou_core::RECONNECT_TRIES
+            && self.retry_at.is_some()
+    }
+
+    /// Whether the attempt that reached the current state may ask the user for what it needs.
+    pub fn may_ask_user(&self) -> bool {
+        self.may_ask_user
     }
 
     /// How long until the next automatic attempt, measured from `now`; `None` when none is due.
@@ -323,13 +393,59 @@ impl Connection {
             return;
         }
         self.failures = 0;
-        self.attempt_now();
+        self.short_lived = 0;
+        self.last_unreachable = None;
+        self.attempt_now(false, true);
+    }
+
+    /// Checks a connection that a service found ended. This is an automatic quick try, not a user
+    /// command. A host that takes the login and drops the connection soon after, again and again,
+    /// gets the pauses of an unreachable one.
+    pub fn reconnect(&mut self) {
+        self.reconnect_at(Instant::now());
+    }
+
+    fn reconnect_at(&mut self, now: Instant) {
+        if self.state == ConnectionState::Connecting {
+            return;
+        }
+        let lived = self.connected_at.take();
+        let lived = lived.map(|at| now.saturating_duration_since(at));
+        self.short_lived = match lived {
+            Some(lived) if lived < SLOW_RECONNECT_INTERVAL => self.short_lived.saturating_add(1),
+            _ => 0,
+        };
+        self.failures = self.short_lived.saturating_sub(1);
+        self.replacing_ended |= self.link.as_ref().is_some_and(|link| link.generation() > 0);
+        let err = SshError::Unreachable(t!("the connection ended"));
+        self.last_unreachable = Some(err.clone());
+        if self.auto_reconnect && self.failures == 0 {
+            self.attempt_now(true, true);
+            return;
+        }
+        self.state = ConnectionState::Unreachable(err);
+        if self.auto_reconnect {
+            self.retry_at = Some(now + self.next_delay());
+        }
+    }
+
+    /// The pause before the next try, by the failures so far.
+    fn next_delay(&mut self) -> Duration {
+        let noise = next_noise(&mut self.noise);
+        if self.failures <= robotou_core::RECONNECT_TRIES {
+            self.backoff.delay(self.failures, noise)
+        } else {
+            self.backoff.slow_delay(noise)
+        }
     }
 
     /// One attempt, counted with the tries before it.
-    fn attempt_now(&mut self) {
+    fn attempt_now(&mut self, automatic: bool, may_ask_user: bool) {
         self.retry_at = None;
+        self.attempt_automatic = automatic;
+        self.may_ask_user = may_ask_user;
         if let Err(err) = check_destination(&self.destination) {
+            self.attempt_automatic = false;
             self.state = ConnectionState::Failed(err);
             return;
         }
@@ -346,11 +462,16 @@ impl Connection {
         let linker = self.linker.clone();
         let one_login = self.one_login.clone();
         thread::spawn(move || {
-            let result = crate::askpass::may_ask(|| match (&one_login, &linker) {
+            let run = || match (&one_login, &linker) {
                 (Some(ssh), Some(linker)) => reach_in_one_login(ssh, &destination, linker, &cancel),
                 _ => probe::run(transport.as_ref(), &destination, ATTEMPT_TIMEOUT, &cancel)
                     .and_then(|caps| reach(&destination, caps, linker.as_ref(), &cancel)),
-            });
+            };
+            let result = if may_ask_user {
+                crate::askpass::may_ask(run)
+            } else {
+                run()
+            };
             let _ = results.send((attempt, result));
         });
     }
@@ -363,8 +484,12 @@ impl Connection {
         self.attempt += 1;
         self.retry_at = None;
         self.failures = 0;
+        self.last_unreachable = None;
+        self.attempt_automatic = false;
+        self.may_ask_user = false;
         self.state = ConnectionState::Disconnected;
         self.link = None;
+        self.link_server = None;
         self.replacing_ended = false;
     }
 
@@ -382,50 +507,72 @@ impl Connection {
                 continue;
             }
             self.cancel = None;
-            self.link = None;
+            self.attempt_automatic = false;
             self.state = match result {
                 Ok(Reached::Linked(caps, link)) => {
-                    self.link = link;
+                    self.install_link(link, caps.server.as_deref());
+                    self.connected_at = Some(now);
+                    self.last_unreachable = None;
                     if self.generation == 0 || self.replacing_ended {
                         self.generation = self.generation.saturating_add(1);
                     }
                     self.replacing_ended = false;
                     ConnectionState::Connected(caps)
                 }
-                Ok(Reached::NoServer(caps)) => ConnectionState::NoServer(caps),
+                Ok(Reached::NoServer(caps)) => {
+                    self.link = None;
+                    self.link_server = None;
+                    self.last_unreachable = None;
+                    ConnectionState::NoServer(caps)
+                }
                 Ok(Reached::OldServer(caps, protocol)) => {
+                    self.link = None;
+                    self.link_server = None;
+                    self.last_unreachable = None;
                     ConnectionState::OldServer { caps, protocol }
                 }
                 Err(
                     err @ (SshError::HostKeyUnknown(_)
                     | SshError::HostKeyChanged(_)
                     | SshError::AuthRequired(_)),
-                ) => ConnectionState::AuthRequired(err),
-                Err(err) if err.is_transient() => ConnectionState::Unreachable(err),
-                Err(err) => ConnectionState::Failed(err),
+                ) => {
+                    self.last_unreachable = None;
+                    ConnectionState::AuthRequired(err)
+                }
+                Err(err) if err.is_transient() => {
+                    self.last_unreachable = Some(err.clone());
+                    ConnectionState::Unreachable(err)
+                }
+                Err(err) => {
+                    self.last_unreachable = None;
+                    ConnectionState::Failed(err)
+                }
             };
             match &self.state {
                 ConnectionState::Connected(_)
                 | ConnectionState::NoServer(_)
                 | ConnectionState::OldServer { .. } => self.failures = 0,
                 ConnectionState::Unreachable(_) if self.auto_reconnect => {
-                    self.failures += 1;
-                    if self.gave_up() {
-                        changed = true;
-                        continue;
-                    }
-                    let delay = self
-                        .backoff
-                        .delay(self.failures, next_noise(&mut self.noise));
-                    self.retry_at = Some(now + delay);
+                    self.failures = self.failures.saturating_add(1);
+                    self.retry_at = Some(now + self.next_delay());
                 }
                 _ => {}
             }
             changed = true;
         }
+        let link_ended = matches!(self.state, ConnectionState::Connected(_))
+            && self
+                .link
+                .as_ref()
+                .is_some_and(|link| link.needs_reconnect());
+        if link_ended {
+            self.reconnect_at(now);
+            changed = true;
+        }
         if self.retry_at.is_some_and(|at| now >= at) {
             self.retry_at = None;
-            self.attempt_now();
+            let may_ask_user = self.failures <= robotou_core::RECONNECT_TRIES;
+            self.attempt_now(true, may_ask_user);
             changed = true;
         }
         changed
@@ -503,15 +650,23 @@ fn reached(
             }
             Ok(Reached::Linked(caps, link))
         }
-        Err(e) => match robotou_server::client::other_version(&e) {
-            Some(protocol) => Ok(Reached::OldServer(caps, protocol)),
-            // A robotou from before M8 has no `server stdio`: it speaks protocol 1.
-            None if robotou_server::client::no_greeting(&e) => Ok(Reached::OldServer(caps, 1)),
-            None => Err(SshError::Failed(t!(
-                "cannot reach the robotou server on the host: {e}",
-                e
-            ))),
-        },
+        Err(e) => {
+            if let Some(error) = e
+                .get_ref()
+                .and_then(|error| error.downcast_ref::<SshError>())
+            {
+                return Err(error.clone());
+            }
+            match robotou_server::client::other_version(&e) {
+                Some(protocol) => Ok(Reached::OldServer(caps, protocol)),
+                // A robotou from before M8 has no `server stdio`: it speaks protocol 1.
+                None if robotou_server::client::no_greeting(&e) => Ok(Reached::OldServer(caps, 1)),
+                None => Err(SshError::Failed(t!(
+                    "cannot reach the robotou server on the host: {e}",
+                    e
+                ))),
+            }
+        }
     }
 }
 
@@ -545,6 +700,7 @@ mod tests {
         answers: Mutex<Vec<Result<RunOutput, SshError>>>,
         hold: Mutex<Option<Receiver<()>>>,
         runs: Mutex<Vec<(String, String)>>,
+        may_ask: Mutex<Vec<bool>>,
     }
 
     impl Fake {
@@ -553,6 +709,7 @@ mod tests {
                 answers: Mutex::new(answers),
                 hold: Mutex::new(None),
                 runs: Mutex::new(Vec::new()),
+                may_ask: Mutex::new(Vec::new()),
             })
         }
     }
@@ -569,6 +726,10 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((destination.into(), remote_command.into()));
+            self.may_ask
+                .lock()
+                .unwrap()
+                .push(crate::askpass::may_ask_now());
             let hold = self.hold.lock().unwrap().take();
             if let Some(release) = hold {
                 loop {
@@ -593,13 +754,17 @@ mod tests {
         })
     }
 
-    fn settle(conn: &mut Connection) {
+    fn settle_at(conn: &mut Connection, now: Instant) {
         let start = Instant::now();
         while conn.state() == &ConnectionState::Connecting {
             assert!(start.elapsed() < Duration::from_secs(10), "no result");
-            conn.poll();
+            conn.poll_at(now);
             thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    fn settle(conn: &mut Connection) {
+        settle_at(conn, Instant::now());
     }
 
     #[test]
@@ -622,6 +787,91 @@ mod tests {
     }
 
     #[test]
+    fn a_connection_owned_link_waits_for_the_connection_to_log_in_again() {
+        const WITH_SERVER: &str = "robotou-probe-begin\nos=Linux\narch=x86_64\nhome=/home/deb\nshell=/bin/bash\nserver=/home/deb/.robotou/bin/robotou\nrobotou-probe-end\n";
+        let make_client = || {
+            let (reader, mut server) = std::io::pipe().unwrap();
+            let welcome = robotou_server::proto::Welcome {
+                version: robotou_server::proto::VERSION,
+                server: String::new(),
+                error: None,
+                info: None,
+                can: Vec::new(),
+            };
+            robotou_server::proto::write_frame(
+                &mut server,
+                &robotou_server::proto::Frame::json(robotou_server::proto::Kind::Welcome, &welcome),
+            )
+            .unwrap();
+            (
+                robotou_server::Client::over(reader, io::sink()).unwrap(),
+                server,
+            )
+        };
+        let (first_client, first_server) = make_client();
+        let first_closed = first_client.clone();
+        let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&opens);
+        let first_client = Mutex::new(Some(first_client));
+        let shared = Arc::new(HostLink::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            first_client
+                .lock()
+                .unwrap()
+                .take()
+                .map(crate::server_files::Link::client)
+                .ok_or_else(|| io::Error::other("a request tried another login"))
+        }));
+        let (fresh_client, _fresh_server) = make_client();
+        let fresh_client = Mutex::new(Some(fresh_client));
+        let fresh = Arc::new(HostLink::new(move || {
+            fresh_client
+                .lock()
+                .unwrap()
+                .take()
+                .map(crate::server_files::Link::client)
+                .ok_or_else(|| io::Error::other("opened twice"))
+        }));
+        let links = Mutex::new(std::collections::VecDeque::from([
+            Arc::clone(&shared),
+            Arc::clone(&fresh),
+        ]));
+        let linker: Linker = Arc::new(move |_, _, _| {
+            Ok(Some(
+                links
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("one link per login"),
+            ))
+        });
+        let fake = Fake::new(vec![ok(WITH_SERVER), ok(WITH_SERVER)]);
+        let mut conn = Connection::new("dev", fake.clone()).with_linker(linker);
+        conn.connect();
+        settle(&mut conn);
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+
+        drop(first_server);
+        let start = Instant::now();
+        while !first_closed.is_closed() {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(shared.client().is_err());
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+
+        conn.poll();
+        assert_eq!(conn.state(), &ConnectionState::Connecting);
+        settle(&mut conn);
+        assert!(matches!(conn.state(), ConnectionState::Connected(_)));
+        assert!(Arc::ptr_eq(&shared, &conn.link().unwrap()));
+        assert!(shared.connected().is_some());
+        assert_eq!(conn.generation(), 2);
+        assert_eq!(fake.runs.lock().unwrap().len(), 2);
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
     fn a_linked_connection_needs_the_hosts_server_of_this_protocol() {
         const WITH_SERVER: &str = "robotou-probe-begin\nos=Linux\narch=x86_64\nhome=/home/deb\nshell=/bin/bash\nserver=/home/deb/.robotou/bin/robotou\nrobotou-probe-end\n";
         // No server: the linker is not asked.
@@ -636,7 +886,6 @@ mod tests {
         );
         assert!(conn.state().label().contains("no robotou server"));
         assert!(conn.link().is_none());
-        assert!(!conn.gave_up());
 
         // Another protocol: told apart from any other failure.
         let linker: Linker = Arc::new(|destination, caps, _| {
@@ -847,6 +1096,9 @@ exit 255
                 "retry {n}: {high}"
             );
         }
+        assert_eq!(exact.slow_delay(0.5), SLOW_RECONNECT_INTERVAL);
+        assert_eq!(jittered.slow_delay(0.0), Duration::from_secs_f64(48.0));
+        assert_eq!(jittered.slow_delay(1.0), Duration::from_secs_f64(72.0));
         let mut state = seed();
         for _ in 0..1000 {
             let x = next_noise(&mut state);
@@ -856,6 +1108,199 @@ exit 255
 
     fn unreachable() -> Result<RunOutput, SshError> {
         Err(SshError::Unreachable("Connection timed out".into()))
+    }
+
+    fn finish_quick_retries(conn: &mut Connection, now: &mut Instant) {
+        for _ in 0..robotou_core::RECONNECT_TRIES {
+            *now += Duration::from_secs(60);
+            assert!(conn.poll_at(*now));
+            settle_at(conn, *now);
+        }
+    }
+
+    fn wait_for_runs(fake: &Fake, count: usize) {
+        let start = Instant::now();
+        while fake.runs.lock().unwrap().len() < count {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "attempt did not start"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_skipped_key_does_not_stop_the_slow_tries_at_a_windows_host() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            eprintln!("no Python 3: fake SSH is not tried");
+            return;
+        }
+        let run = tempfile::tempdir().unwrap();
+        let program = run.path().join("ssh");
+        let count = run.path().join("count");
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import os, pathlib, socket, sys
+if '-V' in sys.argv:
+    print('OpenSSH_9.9p1', file=sys.stderr)
+    sys.exit(0)
+path = pathlib.Path({count:?})
+n = int(path.read_text()) + 1 if path.exists() else 1
+path.write_text(str(n))
+if n <= 4:
+    print('Connection timed out', file=sys.stderr)
+    sys.exit(255)
+if sys.argv[-1].startswith('sh -c'):
+    port, token = os.environ['ROBOTOU_ASKPASS'].split(' ')
+    with socket.create_connection(('127.0.0.1', int(port))) as stream:
+        stream.settimeout(2)
+        question = r"Enter passphrase for key 'C:\Users\dev\.ssh\id_ed25519':"
+        stream.sendall((token + '\n' + question + '\n').encode())
+        assert stream.recv(1024) == b''
+    # Another configured, unencrypted key authenticates. Windows runs the command.
+    print("'sh' is not recognized as an internal or external command", file=sys.stderr)
+    sys.exit(1)
+print('robotou-probe-begin\r\nos=Windows\r\narch=AMD64\r\nhome=C:\\Users\\dev\r\nserver=C:\\Users\\dev\\.robotou\\bin\\robotou.exe\r\nrobotou-probe-end\r\n', end='')
+"#,
+            count = count.to_string_lossy()
+        );
+        std::fs::write(&program, script).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let ssh = OpenSsh::new(crate::SshOptions {
+            program,
+            askpass: Some(Arc::new(crate::Askpass::new("unused-helper".into()))),
+            ..Default::default()
+        });
+        let mut conn = Connection::new("dev", Arc::new(ssh.clone()))
+            .with_ssh(ssh)
+            .with_linker(Arc::new(|_, caps, _| {
+                assert!(caps.is_windows());
+                assert_eq!(
+                    caps.server.as_deref(),
+                    Some(r"C:\Users\dev\.robotou\bin\robotou.exe")
+                );
+                Ok(None)
+            }));
+        let mut now = Instant::now();
+        conn.connect();
+        settle_at(&mut conn, now);
+        finish_quick_retries(&mut conn, &mut now);
+        now += Duration::from_secs(600);
+        conn.poll_at(now);
+        settle_at(&mut conn, now);
+        assert!(
+            matches!(conn.state(), ConnectionState::Connected(caps) if caps.is_windows()),
+            "a successfully authenticated Windows command became {:?}; logins: {}",
+            conn.state(),
+            std::fs::read_to_string(&count).unwrap()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_slow_login_that_needs_an_answer_stops_whatever_ssh_reports() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            eprintln!("no Python 3: fake SSH is not tried");
+            return;
+        }
+        for case in ["code", "password", "passphrase", "host-key", "refused"] {
+            let run = tempfile::tempdir().unwrap();
+            let program = run.path().join("ssh");
+            let count = run.path().join("count");
+            let script = format!(
+                r#"#!/usr/bin/env python3
+import os, pathlib, socket, sys
+if '-V' in sys.argv:
+    print('OpenSSH_9.9p1', file=sys.stderr)
+    sys.exit(0)
+case = {case:?}
+path = pathlib.Path({count:?})
+n = int(path.read_text()) + 1 if path.exists() else 1
+path.write_text(str(n))
+if n <= 4:
+    print('Connection timed out', file=sys.stderr)
+    sys.exit(255)
+if case == 'code':
+    questions = [('(dev@host) Password:', b'+remembered'),
+                 ('(dev@host) Verification code:', b'')]
+elif case == 'password':
+    questions = [('(dev@host) Password:', b'')]
+elif case == 'passphrase':
+    questions = [("Enter passphrase for key '/home/dev/.ssh/id_ed25519':", b'')]
+elif case == 'host-key':
+    questions = [("The authenticity of host 'dev (192.0.2.1)' can't be established. ED25519 key fingerprint is SHA256:abc. Are you sure you want to continue connecting (yes/no/[fingerprint])?", b'')]
+else:
+    questions = [('(dev@host) Password:', b'+remembered')]
+port, token = os.environ['ROBOTOU_ASKPASS'].split(' ')
+for question, expected in questions:
+    with socket.create_connection(('127.0.0.1', int(port))) as stream:
+        stream.settimeout(2)
+        stream.sendall((token + '\n' + question + '\n').encode())
+        answer = b''
+        while True:
+            chunk = stream.recv(1024)
+            if not chunk:
+                break
+            answer += chunk
+        assert answer == expected, (case, question, answer)
+if case == 'refused':
+    print('Permission denied (publickey,password).', file=sys.stderr)
+else:
+    print('Connection closed by 192.0.2.1 port 22', file=sys.stderr)
+sys.exit(255)
+"#,
+                count = count.to_string_lossy()
+            );
+            std::fs::write(&program, script).unwrap();
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let askpass = Arc::new(crate::Askpass::new("unused-helper".into()));
+            if matches!(case, "code" | "refused") {
+                askpass.set(
+                    "dev",
+                    "dev@host",
+                    zeroize::Zeroizing::new("remembered".into()),
+                );
+            }
+            let ssh = OpenSsh::new(crate::SshOptions {
+                program,
+                askpass: Some(Arc::clone(&askpass)),
+                ..Default::default()
+            });
+            let mut conn = Connection::new("dev", Arc::new(ssh.clone())).with_ssh(ssh);
+            let mut now = Instant::now();
+            conn.connect();
+            settle_at(&mut conn, now);
+            finish_quick_retries(&mut conn, &mut now);
+            now += Duration::from_secs(600);
+            conn.poll_at(now);
+            settle_at(&mut conn, now);
+
+            assert!(
+                matches!(conn.state(), ConnectionState::AuthRequired(_)),
+                "{case} became {:?}",
+                conn.state()
+            );
+            assert!(!conn.may_ask_user());
+            assert_eq!(conn.retry_in(now), None);
+            conn.poll_at(now + Duration::from_secs(3600));
+            assert_eq!(std::fs::read_to_string(&count).unwrap(), "5", "{case}");
+            if case == "refused" {
+                assert!(askpass.take_wanted("dev").unwrap().wrong);
+            }
+        }
     }
 
     #[test]
@@ -900,27 +1345,132 @@ exit 255
     }
 
     #[test]
-    fn after_three_failed_retries_it_gives_up_until_connect() {
-        let fake = Fake::new(vec![unreachable(); 6]);
-        let mut conn = Connection::new("dev", fake.clone());
+    fn after_three_quick_retries_slow_tries_go_on_without_asking_and_succeed() {
+        let fake = Fake::new(vec![
+            unreachable(),
+            unreachable(),
+            unreachable(),
+            unreachable(),
+            unreachable(),
+            ok(REPORT),
+        ]);
+        let mut conn = Connection::new("dev", fake.clone()).with_backoff(Backoff {
+            jitter: 0.0,
+            ..Backoff::default()
+        });
+        let mut now = Instant::now();
         conn.connect();
-        settle(&mut conn);
-        for _ in 0..robotou_core::RECONNECT_TRIES {
-            assert!(!conn.gave_up());
-            conn.poll_at(Instant::now() + Duration::from_secs(60));
-            settle(&mut conn);
+        settle_at(&mut conn, now);
+        finish_quick_retries(&mut conn, &mut now);
+
+        assert_eq!(fake.runs.lock().unwrap().len(), 4);
+        assert!(conn.retrying_slowly());
+        assert_eq!(conn.retry_in(now), Some(SLOW_RECONNECT_INTERVAL));
+        assert_eq!(*fake.may_ask.lock().unwrap(), [true, true, true, true]);
+
+        now += SLOW_RECONNECT_INTERVAL;
+        conn.poll_at(now);
+        settle_at(&mut conn, now);
+        assert!(conn.retrying_slowly());
+        assert_eq!(conn.retry_in(now), Some(SLOW_RECONNECT_INTERVAL));
+
+        now += SLOW_RECONNECT_INTERVAL;
+        conn.poll_at(now);
+        settle_at(&mut conn, now);
+        assert!(matches!(conn.state(), ConnectionState::Connected(_)));
+        assert_eq!(conn.retry_in(now), None);
+        assert_eq!(fake.runs.lock().unwrap().len(), 6);
+        assert_eq!(
+            *fake.may_ask.lock().unwrap(),
+            [true, true, true, true, false, false]
+        );
+    }
+
+    #[test]
+    fn a_host_that_drops_every_new_connection_gets_growing_pauses() {
+        let fake = Fake::new(vec![ok(REPORT); 8]);
+        let mut conn = Connection::new("dev", fake.clone()).with_backoff(Backoff {
+            jitter: 0.0,
+            ..Backoff::default()
+        });
+        let mut now = Instant::now();
+        conn.connect();
+        settle_at(&mut conn, now);
+        // Lost after a long time, then at once each time.
+        now += Duration::from_secs(3600);
+        conn.reconnect_at(now);
+        settle_at(&mut conn, now);
+        conn.reconnect_at(now);
+        settle_at(&mut conn, now);
+        assert!(matches!(conn.state(), ConnectionState::Connected(_)));
+        for seconds in [1, 2, 4, 60, 60] {
+            conn.reconnect_at(now);
+            assert_eq!(conn.retry_in(now), Some(Duration::from_secs(seconds)));
+            now += Duration::from_secs(seconds);
+            conn.poll_at(now);
+            settle_at(&mut conn, now);
+            assert!(matches!(conn.state(), ConnectionState::Connected(_)));
         }
-        // The first attempt and three retries; then no more.
-        assert_eq!(fake.runs.lock().unwrap().len(), 4);
-        assert!(conn.gave_up());
-        assert_eq!(conn.retry_in(Instant::now()), None);
-        conn.poll_at(Instant::now() + Duration::from_secs(600));
-        assert_eq!(fake.runs.lock().unwrap().len(), 4);
-        // By hand: tried again, with the count afresh.
+        assert_eq!(fake.runs.lock().unwrap().len(), 8);
+    }
+
+    #[test]
+    fn a_slow_try_stops_on_a_refused_login_or_host_key_problem_without_asking() {
+        for answer in [
+            Err(SshError::AuthRequired("denied".into())),
+            Err(SshError::HostKeyUnknown("unknown".into())),
+            Err(SshError::HostKeyChanged("changed".into())),
+        ] {
+            let mut answers = vec![unreachable(); 4];
+            answers.push(answer);
+            let fake = Fake::new(answers);
+            let mut conn = Connection::new("dev", fake.clone()).with_backoff(Backoff {
+                jitter: 0.0,
+                ..Backoff::default()
+            });
+            let mut now = Instant::now();
+            conn.connect();
+            settle_at(&mut conn, now);
+            finish_quick_retries(&mut conn, &mut now);
+            now += SLOW_RECONNECT_INTERVAL;
+            conn.poll_at(now);
+            settle_at(&mut conn, now);
+
+            assert!(matches!(conn.state(), ConnectionState::AuthRequired(_)));
+            assert!(!conn.may_ask_user());
+            assert_eq!(conn.retry_in(now), None);
+            conn.poll_at(now + Duration::from_secs(3600));
+            assert_eq!(fake.runs.lock().unwrap().len(), 5);
+            assert_eq!(fake.may_ask.lock().unwrap().last(), Some(&false));
+        }
+    }
+
+    #[test]
+    fn a_clock_jump_starts_one_slow_try_not_a_burst() {
+        let fake = Fake::new(vec![unreachable(); 8]);
+        let mut conn = Connection::new("dev", fake.clone()).with_backoff(Backoff {
+            jitter: 0.0,
+            ..Backoff::default()
+        });
+        let mut now = Instant::now();
         conn.connect();
-        settle(&mut conn);
-        assert!(!conn.gave_up());
-        assert!(conn.retry_in(Instant::now()).is_some());
+        settle_at(&mut conn, now);
+        finish_quick_retries(&mut conn, &mut now);
+        let (release, hold) = channel();
+        *fake.hold.lock().unwrap() = Some(hold);
+
+        let woke = now + Duration::from_secs(24 * 60 * 60);
+        conn.poll_at(woke);
+        wait_for_runs(&fake, 5);
+        assert_eq!(conn.state(), &ConnectionState::Connecting);
+        conn.poll_at(woke + Duration::from_secs(24 * 60 * 60));
+        assert_eq!(fake.runs.lock().unwrap().len(), 5);
+
+        release.send(()).unwrap();
+        settle_at(&mut conn, woke);
+        assert_eq!(conn.retry_in(woke), Some(SLOW_RECONNECT_INTERVAL));
+        conn.poll_at(woke);
+        assert_eq!(fake.runs.lock().unwrap().len(), 5);
     }
 
     #[test]
@@ -942,7 +1492,7 @@ exit 255
     }
 
     #[test]
-    fn disconnect_or_turning_retries_off_drops_a_pending_retry() {
+    fn disconnect_or_turning_retries_off_stops_pending_and_running_tries() {
         let fake = Fake::new(vec![unreachable(), unreachable()]);
         let mut conn = Connection::new("dev", fake.clone());
         conn.connect();
@@ -960,5 +1510,25 @@ exit 255
         conn.poll_at(Instant::now() + Duration::from_secs(3600));
         assert_eq!(fake.runs.lock().unwrap().len(), 2);
         assert!(matches!(conn.state(), ConnectionState::Unreachable(_)));
+
+        let fake = Fake::new(vec![unreachable(); 8]);
+        let mut conn = Connection::new("dev", fake.clone()).with_backoff(Backoff {
+            jitter: 0.0,
+            ..Backoff::default()
+        });
+        let mut now = Instant::now();
+        conn.connect();
+        settle_at(&mut conn, now);
+        finish_quick_retries(&mut conn, &mut now);
+        let (_release, hold) = channel();
+        *fake.hold.lock().unwrap() = Some(hold);
+        now += SLOW_RECONNECT_INTERVAL;
+        conn.poll_at(now);
+        wait_for_runs(&fake, 5);
+        conn.set_auto_reconnect(false);
+        assert!(matches!(conn.state(), ConnectionState::Unreachable(_)));
+        assert_eq!(conn.retry_in(now), None);
+        conn.poll_at(now + Duration::from_secs(3600));
+        assert_eq!(fake.runs.lock().unwrap().len(), 5);
     }
 }

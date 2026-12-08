@@ -484,6 +484,9 @@ impl App {
         }
         // Only now: this stops running SQL.
         self.prepare_panes_to_close();
+        if let Some(connection) = self.remote.connection.as_mut() {
+            connection.set_auto_reconnect(false);
+        }
         if let Err(err) = self.save_now() {
             self.notify(t!("session not saved: {err}", err));
         }

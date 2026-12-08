@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use robotou_core::t;
 use robotou_server::Client;
 
+use crate::askpass::RunEnd;
 use crate::probe::{self, Capabilities};
 use crate::server_files::Link;
 use crate::ssh::{check_destination, classify, wait, OpenSsh, SshError};
@@ -181,7 +182,7 @@ pub fn connect(
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(err) => {
-            ssh.done(ticket, false);
+            ssh.done(ticket, RunEnd::Failed);
             return Err(match err.kind() {
                 io::ErrorKind::NotFound => SshError::NotFound,
                 _ => SshError::Failed(err.to_string()),
@@ -215,9 +216,16 @@ pub fn connect(
         asking: &asking,
     };
     let result = settle(&mut child, &steps, stderr, &mut budget, cancel);
-    let refused = matches!(&result, Err(SshError::AuthRequired(_)));
-    ssh.done(ticket, refused);
-    let (caps, client) = result?;
+    // 255 is ssh's own failure. With any other code the login worked and the host does not run
+    // the probe. (A timed out `ssh` is ended here, on Windows with a code too.)
+    let logged_in = matches!(&result, Err(SshError::Failed(_)))
+        && matches!(child.try_wait(), Ok(Some(status)) if status.code().is_some_and(|c| c != 255));
+    let (caps, client) = if logged_in {
+        ssh.done(ticket, RunEnd::Succeeded);
+        result?
+    } else {
+        ssh.finish(ticket, result)?
+    };
     Ok(Found {
         caps,
         server: client.map(|client| client.map(|client| Link::over_child(client, child))),

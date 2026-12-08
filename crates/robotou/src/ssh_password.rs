@@ -201,6 +201,9 @@ impl App {
             return false;
         };
         let destination = conn.destination();
+        if !conn.may_ask_user() {
+            return false;
+        }
         if let Some(asked) = askpass.code_asked(destination) {
             self.mode = Mode::Password(PasswordState::code(destination, asked));
             return true;

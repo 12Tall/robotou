@@ -217,19 +217,16 @@ impl RemoteState {
         }
         let mut text = format!("SSH {}: {}", conn.destination(), conn.state().label());
         if let Some(wait) = conn.retry_in(now) {
-            text.push_str(&format!(
-                " · {}",
-                t!("retry in {n}s", n = wait.as_secs() + 1)
-            ));
-        } else if conn.gave_up() {
-            text.push_str(&format!(
-                " · {}",
+            let retry = if conn.retrying_slowly() {
                 t!(
-                    "gave up after {tries} tries: ssh connect {destination} tries again",
-                    tries = robotou_core::RECONNECT_TRIES,
+                    "still trying; next try in {n}s; ssh connect {destination} tries now",
+                    n = wait.as_secs() + 1,
                     destination = conn.destination()
                 )
-            ));
+            } else {
+                t!("retry in {n}s", n = wait.as_secs() + 1)
+            };
+            text.push_str(&format!(" · {retry}"));
         }
         if !self.forwards.is_empty() {
             let up = self
@@ -796,7 +793,11 @@ impl App {
         let connected = self.remote.connection.as_ref().is_some_and(|c| {
             c.destination() == destination && matches!(c.state(), ConnectionState::Connected(_))
         });
-        if !connected {
+        if connected {
+            if let Some(connection) = self.remote.connection.as_mut() {
+                connection.set_auto_reconnect(true);
+            }
+        } else {
             self.ssh_connect(&destination);
         }
         self.remote.pending_open = Some(pending);
@@ -1263,6 +1264,10 @@ impl App {
         match started {
             Ok(forward) => {
                 self.remote.forwards.push(forward);
+                // Off after a workspace was closed; the forward needs the connection again.
+                if let Some(connection) = self.remote.connection.as_mut() {
+                    connection.set_auto_reconnect(true);
+                }
                 self.notify(t!("forwarding {label}", label));
             }
             Err(why) => self.notify(t!("not forwarded: {why}", why)),
@@ -1315,7 +1320,7 @@ impl App {
     pub(crate) fn remote_check_connection(&mut self) {
         if let Some(conn) = self.remote.connection.as_mut() {
             if matches!(conn.state(), ConnectionState::Connected(_)) {
-                conn.connect();
+                conn.reconnect();
             }
         }
     }
@@ -1439,6 +1444,9 @@ impl App {
                         "; {kept} file(s) not on the host are kept for when it opens again",
                         kept
                     ));
+                }
+                if let Some(connection) = self.remote.connection.as_mut() {
+                    connection.set_auto_reconnect(false);
                 }
                 self.notify(message);
             }

@@ -592,9 +592,13 @@ shows `no robotou server: remote server install`, and one whose server is too ol
 robotou says so; a workspace does not open on either until it has the right server. `remote open`
 asks whether to put it there, and opens the folder after; or type `remote server install` in the
 command line (Alt+A), twice to confirm. An unreachable host, or one whose
-connection is lost, is tried again by itself up to 3 times with a countdown (1 s, 2 s, 4 s); then
-it gives up, says so, and `ssh connect <host>` tries again. An unknown or changed host key, or a login that
-is refused, shows `action needed` and is never retried by itself.
+connection is lost, is tried again quickly 3 times (about 1 s, 2 s, 4 s), then about once a
+minute, with a little jitter, until it comes back. The status line says that it is still trying,
+when the next try is, and that `ssh connect <host>` tries now. The once-a-minute tries never ask
+for a password, code or host-key decision: remembered passwords and key passphrases, key files and
+the agent may still work. A try that needs the user, a refused login, or an unknown or changed
+host key stops with `action needed` and is not repeated. Closing or switching the remote
+workspace, `detach`, `quit`, or an explicit disconnect stops its automatic tries.
 
 In a remote workspace the files tree and the palette list the project on the host, with the same
 rules as locally (`.gitignore` applies, `.git` is hidden), loading folders as you expand them.
@@ -659,10 +663,11 @@ While a remote workspace is open:
 - `remote terminal` opens a sub-tab `<profile> (remote)` in the terminal panel: the workspace's
   own session, `robotou-<profile>-<folder>-<hash of the root>` (two folders on one host never
   share one), kept by robotou's server on the host and shown on the workspace's connection (no
-  extra `ssh`). What runs in it keeps running if the connection drops, the sub-tab shows
-  `(reconnecting in Ns)` and reattaches by itself (up to 3 tries, 1 s doubling; then it shows
-  `(ended)` and the session keeps running on the host), and `remote terminal` later, even after
-  `detach`, reattaches to it; `quit` ends it. Typing `exit` in it ends it for good. Sessions an
+  extra `ssh`). What runs in it keeps running if the connection drops. Its sub-tab makes up to 3
+  quick reattach tries (1 s doubling) and may show `(ended)` while the host is still away; the
+  workspace connection alone keeps trying about once a minute. When that connection comes back,
+  the sub-tab reattaches once to the same session by itself. `remote terminal` later, even after
+  `detach`, also reattaches to it; `quit` ends it. Typing `exit` in it ends it for good. Sessions an
   older robotou left in tmux on the host are not shown any more: attach to them there by hand
   (`tmux attach`). `remote close` closes the sub-tab and leaves the session running on the host (end
   it with `exit`, in the Sessions tab, or with `robotou server kill <name>` there;
@@ -776,9 +781,10 @@ into a file you have not opened fetches it.
 
 The host's robotou server keeps gdb running when the connection is lost. The Debug pane and the
 status line say that the session is waiting; stepping, continuing and looking at variables are
-refused until the host is back, breakpoints can be changed, and `debug stop` works. After the
-reconnect (by itself, or with `ssh connect <host>`) the same session goes on where it was, with the
-output of the time between. If the host's robotou server restarted or gdb ended meanwhile, the pane
+refused until the host is back, breakpoints can be changed, and `debug stop` works. The workspace
+connection keeps trying after its quick retries; when it reconnects (or you type
+`ssh connect <host>`), the same session goes on where it was, with the output of the time between. If the host's
+robotou server restarted or gdb ended meanwhile, the pane
 says that the session ended; F5 starts it again. Without a connection for two hours the host ends
 it. `debug stop`, closing the remote workspace and quitting robotou end it too; after closing or
 quitting without a connection, it ends on the host after those two hours. With an older

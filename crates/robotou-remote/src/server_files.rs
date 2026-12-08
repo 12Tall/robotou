@@ -18,8 +18,9 @@ use robotou_server::files::TextFiles;
 use robotou_server::proto::{FileVersion, WriteBase};
 use robotou_server::Client;
 
+use crate::askpass::RunEnd;
 use crate::backend::{Base, Fetched, RemoteFiles, StoreError, Version};
-use crate::ssh::OpenSsh;
+use crate::ssh::{unanswered_authentication, OpenSsh, SshError};
 
 /// One connection to a host's server: the client and the `ssh` behind it.
 pub struct Link {
@@ -104,7 +105,7 @@ fn ssh_opener(
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(error) => {
-                ssh.done(ticket, false);
+                ssh.done(ticket, RunEnd::Failed);
                 return Err(error);
             }
         };
@@ -119,25 +120,35 @@ fn ssh_opener(
         loop {
             match result.recv_timeout(Duration::from_millis(20)) {
                 Ok(Ok(client)) => {
-                    ssh.done(ticket, false);
+                    ssh.done(ticket, RunEnd::Succeeded);
                     return Ok(Link::over_child(client, child));
                 }
                 Ok(Err(e)) => {
                     // A password the host no longer takes must not be sent with every request
                     // that tries to connect again. 255 is ssh's own failure.
-                    ssh.done(ticket, exit_code(&mut child) == Some(255));
+                    let end = if exit_code(&mut child) == Some(255) {
+                        RunEnd::Refused
+                    } else {
+                        RunEnd::Failed
+                    };
+                    let declined = ssh.done(ticket, end);
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(e);
+                    return Err(if declined {
+                        io::Error::other(unanswered_authentication())
+                    } else {
+                        e
+                    });
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    ssh.done(ticket, false);
+                    let declined = ssh.done(ticket, RunEnd::Failed);
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "the server did not answer",
-                    ));
+                    return Err(if declined {
+                        io::Error::other(unanswered_authentication())
+                    } else {
+                        io::Error::new(io::ErrorKind::UnexpectedEof, "the server did not answer")
+                    });
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             }
@@ -160,8 +171,12 @@ fn ssh_opener(
             if let Some((kind, why)) = stopped {
                 let _ = child.kill();
                 let _ = child.wait();
-                ssh.done(ticket, false);
-                return Err(io::Error::new(kind, why.to_string()));
+                let declined = ssh.done(ticket, RunEnd::Failed);
+                return Err(if declined && kind != io::ErrorKind::Interrupted {
+                    io::Error::other(unanswered_authentication())
+                } else {
+                    io::Error::new(kind, why.to_string())
+                });
             }
         }
     }
@@ -174,6 +189,7 @@ struct LinkError {
     kind: io::ErrorKind,
     message: String,
     protocol: Option<u32>,
+    ssh: Option<SshError>,
 }
 
 impl LinkError {
@@ -182,6 +198,10 @@ impl LinkError {
             kind: error.kind(),
             message: error.to_string(),
             protocol: robotou_server::client::other_version(error),
+            ssh: error
+                .get_ref()
+                .and_then(|error| error.downcast_ref::<SshError>())
+                .cloned(),
         }
     }
 
@@ -190,6 +210,7 @@ impl LinkError {
             kind: io::ErrorKind::TimedOut,
             message: crate::ssh::SshError::TimedOut.to_string(),
             protocol: None,
+            ssh: None,
         }
     }
 
@@ -198,6 +219,7 @@ impl LinkError {
             kind: io::ErrorKind::Interrupted,
             message: crate::ssh::SshError::Cancelled.to_string(),
             protocol: None,
+            ssh: None,
         }
     }
 
@@ -206,10 +228,14 @@ impl LinkError {
             kind: io::ErrorKind::ConnectionAborted,
             message: io::Error::from(io::ErrorKind::ConnectionAborted).to_string(),
             protocol: None,
+            ssh: None,
         }
     }
 
     fn error(&self) -> io::Error {
+        if let Some(error) = &self.ssh {
+            return io::Error::new(self.kind, error.clone());
+        }
         match self.protocol {
             Some(server) => io::Error::new(
                 self.kind,
@@ -240,6 +266,8 @@ struct LinkState {
     opening: Option<Opening>,
     next_attempt: u64,
     generation: u64,
+    /// A [`crate::Connection`] supplies replacements; requests must not make logins of their own.
+    managed: bool,
 }
 
 struct SharedLink {
@@ -275,6 +303,7 @@ impl HostLink {
                     opening: None,
                     next_attempt: 0,
                     generation,
+                    managed: false,
                 }),
                 changed: Condvar::new(),
             }),
@@ -315,6 +344,24 @@ impl HostLink {
 
     fn state(&self) -> MutexGuard<'_, LinkState> {
         self.shared.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Leaves replacement logins to the [`crate::Connection`] that owns this link.
+    pub(crate) fn managed_by_connection(&self) {
+        self.state().managed = true;
+    }
+
+    /// Whether a connection installed here has ended and needs its owning connection to replace it.
+    pub(crate) fn needs_reconnect(&self) -> bool {
+        let mut state = self.state();
+        let old = take_closed(&mut state);
+        let down =
+            state.managed && state.generation > 0 && matches!(state.status, ConnectionStatus::Down);
+        drop(state);
+        if let Some(old) = old {
+            retire(old);
+        }
+        down
     }
 
     fn start_opening(&self, state: &mut LinkState) -> u64 {
@@ -441,7 +488,7 @@ impl HostLink {
                 return Err(error.error());
             }
             if let Some(old) = take_closed(&mut state) {
-                if state.opening.is_none() {
+                if !state.managed && state.opening.is_none() {
                     joined = Some(self.start_opening(&mut state));
                 }
                 drop(state);
@@ -456,7 +503,7 @@ impl HostLink {
                 }
                 ConnectionStatus::Connecting(attempt) => joined = Some(*attempt),
                 ConnectionStatus::Down => {
-                    if joined.is_some() && state.opening.is_none() {
+                    if state.managed || (joined.is_some() && state.opening.is_none()) {
                         let error = state.last_error.as_ref().map_or_else(
                             || io::Error::from(io::ErrorKind::NotConnected),
                             LinkError::error,
@@ -515,12 +562,23 @@ impl HostLink {
             }
             return Ok((client, false));
         }
-        self.start_opening(&mut state);
+        let managed = state.managed;
+        if !managed {
+            self.start_opening(&mut state);
+        }
+        let error = if managed {
+            state.last_error.as_ref().map_or_else(
+                || io::Error::from(io::ErrorKind::NotConnected),
+                LinkError::error,
+            )
+        } else {
+            io::Error::new(io::ErrorKind::WouldBlock, t!("connecting…"))
+        };
         drop(state);
         if let Some(old) = old {
             retire(old);
         }
-        Err(io::Error::new(io::ErrorKind::WouldBlock, t!("connecting…")))
+        Err(error)
     }
 
     /// Runs repeatable `op` on the connection. When an older connection turns out to have ended,
@@ -614,6 +672,7 @@ fn finish_opening(shared: Arc<SharedLink>, attempt: u64, cancel: Arc<AtomicBool>
                 kind: io::ErrorKind::Interrupted,
                 message: crate::ssh::SshError::Cancelled.to_string(),
                 protocol: None,
+                ssh: None,
             });
         } else {
             match opened.take().expect("one opener result") {
@@ -1064,6 +1123,50 @@ mod tests {
 
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
         drop(server);
+    }
+
+    #[test]
+    fn a_connection_managed_link_does_not_make_replacement_logins_for_requests() {
+        let (reader, mut server) = std::io::pipe().unwrap();
+        let welcome = robotou_server::proto::Welcome {
+            version: robotou_server::proto::VERSION,
+            server: String::new(),
+            error: None,
+            info: None,
+            can: Vec::new(),
+        };
+        robotou_server::proto::write_frame(
+            &mut server,
+            &robotou_server::proto::Frame::json(robotou_server::proto::Kind::Welcome, &welcome),
+        )
+        .unwrap();
+        let first = Client::over(reader, io::sink()).unwrap();
+        let opens = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&opens);
+        let first = Mutex::new(Some(first));
+        let shared = HostLink::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            first
+                .lock()
+                .unwrap()
+                .take()
+                .map(Link::client)
+                .ok_or_else(|| io::Error::other("another login"))
+        });
+        shared.client().unwrap();
+        shared.managed_by_connection();
+        drop(server);
+        let start = Instant::now();
+        while !shared.needs_reconnect() {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        assert_eq!(
+            shared.client().err().expect("the link stays down").kind(),
+            io::ErrorKind::ConnectionAborted
+        );
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
     }
 
     #[test]

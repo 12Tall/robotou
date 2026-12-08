@@ -306,11 +306,13 @@ A remote terminal of a workspace whose files go through the server is a session 
 pane with no local PTY: `[robotou:host, <session>, <folder>]`. It `attach`es on the files'
 connection (through a dialer the app sets while the workspace is open), types and resizes on
 that channel, and stops showing it (`close` on the channel; the host keeps it) when the sub-tab
-closes or robotou detaches. When the connection ends it ends with code 255, as `ssh` did, so
-the existing reconnect (1 s doubling, 3 tries) brings it back on a new connection. A session
-tmux keeps on the host already stays with tmux (asked with `tmux has-session` through the
-server) and is shown over `ssh` as before. `/run` types into this terminal, so it goes the same
-way.
+closes or robotou detaches. When the connection ends it ends with code 255, as `ssh` did. The
+terminal keeps its existing quick reattach limit (1 s doubling, 3 tries, then `(ended)`), but it
+never opens another host login: the shared connection alone retries after that, about once a
+minute. When the connection is ready it revives a terminal that ended only for want of it and
+reattaches once; a shell that exited stays ended. A session tmux keeps on the host already stays
+with tmux (asked with `tmux has-session` through the server) and is shown over `ssh` as before.
+`/run` types into this terminal, so it goes the same way.
 
 ### As built in M8-5f
 
