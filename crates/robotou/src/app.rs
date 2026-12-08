@@ -1073,13 +1073,26 @@ impl App {
         self.show_in_editor("editor.open_path", vec![arg]);
     }
 
+    /// The first of `args`, a file, by its own name when it is a remote workspace's copy.
+    fn name_as_copy(&self, args: &mut [String]) {
+        if let Some(arg) = args.first_mut() {
+            let path = self.files_root().join(&*arg);
+            if let Some(path) = self.remote_copy_path(&path) {
+                *arg = path.to_string_lossy().into_owned();
+            }
+        }
+    }
+
     /// Shows the code tab, focuses the editor that takes files and runs the editor command
     /// `command` with `args` in it (`editor.open_path` or `editor.open_scratch`).
-    pub(crate) fn show_in_editor(&mut self, command: &str, args: Vec<String>) {
+    pub(crate) fn show_in_editor(&mut self, command: &str, mut args: Vec<String>) {
         let opens_file = matches!(
             command,
             "editor.open_path" | "editor.open_at" | "editor.open_remote_copy"
         );
+        if opens_file {
+            self.name_as_copy(&mut args);
+        }
         if opens_file
             && args.first().is_some_and(|arg| {
                 let path = PathBuf::from(arg);
@@ -1536,7 +1549,13 @@ impl App {
     }
 
     /// Runs the command `id` with its arguments.
-    pub fn execute(&mut self, id: &str, args: Vec<String>) -> anyhow::Result<()> {
+    pub fn execute(&mut self, id: &str, mut args: Vec<String>) -> anyhow::Result<()> {
+        if matches!(
+            id,
+            "editor.open_path" | "editor.open_at" | "editor.open_remote_copy"
+        ) {
+            self.name_as_copy(&mut args);
+        }
         let in_place = id.starts_with("settings.")
             || id.starts_with("debug.")
             || id.starts_with("sessions.")

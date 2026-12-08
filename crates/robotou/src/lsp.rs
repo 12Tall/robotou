@@ -101,6 +101,17 @@ impl App {
             self.notify(t!("not applied: a file is being replaced"));
             return;
         }
+        // The host's servers know copies by their own names: this is from a server here, for the
+        // text before the file was opened again from the host.
+        if files
+            .iter()
+            .any(|path| self.remote_copy_path(path).is_some_and(|own| own != *path))
+        {
+            self.notify(t!(
+                "not applied: it was made for files open before the remote workspace"
+            ));
+            return;
+        }
         // Edits to remote files need their copies here; never apply only part of a rename.
         let missing: Vec<String> = files
             .iter()

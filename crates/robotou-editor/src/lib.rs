@@ -875,6 +875,8 @@ impl EditorPane {
     /// The file or folder `gone` was deleted: its files close. One with unsaved changes stays, the
     /// only place they are.
     fn close_removed(&mut self, gone: &Path, ctx: &mut Ctx) {
+        // A code action on show may change the file, also from another file's list.
+        self.actions = None;
         for index in (0..self.buffers.len()).rev() {
             let buf = &self.buffers[index];
             if !buf.dirty() && buf.path.as_ref().is_some_and(|p| p.starts_with(gone)) {
@@ -1975,6 +1977,29 @@ mod find_tests {
         let left: Vec<_> = pane.buffers.iter().filter_map(|b| b.path.clone()).collect();
         assert_eq!(left, [at("src.rs"), at("src/b.rs")]);
         assert_eq!(pane.active_path(), Some(at("src/b.rs").as_path()));
+    }
+
+    #[test]
+    fn code_actions_on_show_go_when_a_file_is_closed_from_outside() {
+        let file = Scratch::file("actions.rs", "fn main() {}\n");
+        let other = file.0.with_file_name("other.rs");
+        let mut pane = pane_on(&file.0);
+        let mut ctx = Ctx::new();
+        let action = robotou_core::CodeActionC {
+            title: "fix".into(),
+            edit: Some(vec![(other.clone(), Vec::new())]),
+            command: None,
+        };
+        pane.handle_event(
+            &PaneEvent::Lsp(std::sync::Arc::new(robotou_core::LspReply::CodeActions {
+                items: vec![action],
+            })),
+            &mut ctx,
+        );
+        assert!(pane.actions.is_some());
+        pane.handle_event(&PaneEvent::Removed(other), &mut ctx);
+        assert!(pane.actions.is_none());
+        assert_eq!(pane.active_path(), Some(file.0.as_path()));
     }
 
     #[test]
