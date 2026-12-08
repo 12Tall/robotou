@@ -265,8 +265,8 @@ impl App {
             (Some(name), None) => name.clone(),
             (None, _) => String::new(),
         };
-        let title = if spec.id.as_str() == "project.replace" && self.remote.workspace.is_some() {
-            "Replace in files (not on hosts yet)"
+        let title = if spec.id.as_str() == "project.replace" {
+            "Replace in files"
         } else {
             &spec.title
         };

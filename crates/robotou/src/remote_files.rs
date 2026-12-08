@@ -13,7 +13,7 @@
 //! SFTP has no compare-and-swap: between the last check and the rename a change on the host can
 //! still be overwritten. The window is a few milliseconds and is documented.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 use robotou_core::i18n::tr;
@@ -709,6 +709,154 @@ impl App {
             "{shown}: {}",
             tr("wait for the operation to finish first")
         ))
+    }
+
+    /// Host paths whose local copy or SQL use means another spelling of the same file must not be
+    /// written directly.
+    pub(crate) fn remote_replace_protected_paths(&self) -> BTreeSet<RelPath> {
+        let Some(ws) = self.remote.workspace.as_ref() else {
+            return BTreeSet::new();
+        };
+        let mut paths: BTreeSet<RelPath> = ws
+            .copies
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.new_file || entry.state != CopyState::OnHost)
+            .filter_map(|(path, _)| RelPath::parse(path).ok())
+            .collect();
+        paths.extend(
+            ws.file_ops
+                .database_paths()
+                .iter()
+                .filter_map(|path| ws.copies.rel(path)),
+        );
+        paths.extend(
+            ws.file_ops
+                .pending_paths()
+                .iter()
+                .filter_map(|path| ws.copies.rel(path)),
+        );
+        paths
+    }
+
+    /// Why a host file cannot take part in a replacement now.
+    pub(crate) fn remote_replace_issue(&self, path: &Path, held: bool) -> Option<String> {
+        let ws = self.remote.workspace.as_ref()?;
+        let (path, rel) = ws.copies.target(path)?;
+        if ws.file_ops.has_database(&path) {
+            return Some(t!("the database is open in a SQL tab"));
+        }
+        if let Some(entry) = ws.copies.entries.get(rel.as_str()) {
+            if entry.new_file || matches!(entry.state, CopyState::Unsent { .. }) {
+                return Some(t!("the local copy has changes not on the host"));
+            }
+            if matches!(entry.state, CopyState::Conflict { .. }) {
+                return Some(t!("the local copy is in conflict"));
+            }
+        }
+        if ws.file_ops.pending_generation(&path).is_some() {
+            return Some(t!("the local copy has changes not on the host"));
+        }
+        if held && ws.file_ops.held(&rel) {
+            return Some(t!("another host file operation is using this file"));
+        }
+        None
+    }
+
+    /// A direct replace on the host succeeded. A clean copy follows it; a save made while the
+    /// write ran keeps its bytes and is sent afterwards against this new base.
+    pub(crate) fn remote_replace_written(&mut self, path: &Path, data: &[u8], version: Version) {
+        let open = self
+            .panes
+            .values()
+            .any(|pane| pane.open_file_text(path).is_some());
+        let clean_open = open && !self.has_unsaved_text(path);
+        let mut reload = false;
+        let save_error = {
+            let Some(ws) = self.remote.workspace.as_mut() else {
+                return;
+            };
+            let Some((local, rel)) = ws.copies.target(path) else {
+                return;
+            };
+            let key = rel.as_str().to_string();
+            let has_copy = local.is_file() || open || ws.copies.entries.contains_key(&key);
+            if !has_copy {
+                return;
+            }
+            let pending = ws.file_ops.pending_generation(&local).is_some();
+            let entry = ws.copies.entries.entry(key).or_insert_with(|| CopyEntry {
+                base: version,
+                new_file: false,
+                state: CopyState::OnHost,
+            });
+            entry.base = version;
+            entry.new_file = false;
+            if pending || entry.state != CopyState::OnHost {
+                if pending && entry.state == CopyState::OnHost {
+                    entry.state = CopyState::Unsent {
+                        why: tr("wait for the operation to finish first").into(),
+                    };
+                }
+            } else {
+                match write_atomically(&local, data) {
+                    Ok(()) => reload = clean_open,
+                    Err(error) => {
+                        entry.state = CopyState::Conflict {
+                            why: t!(
+                                "the host was replaced but the local copy could not be updated: {error}",
+                                error
+                            ),
+                        };
+                    }
+                }
+            }
+            ws.copies.save().err()
+        };
+        if reload {
+            self.reload_in_editors(path);
+        }
+        if let Some(message) = save_error {
+            self.notify(message);
+        }
+    }
+
+    /// An answer to a direct host write was lost. A known copy is no longer called the host's
+    /// text; an already queued save stays unsent and will prove its old base or become a conflict.
+    pub(crate) fn remote_replace_unconfirmed(&mut self, path: &Path, base: Version, why: String) {
+        let open = self
+            .panes
+            .values()
+            .any(|pane| pane.open_file_text(path).is_some());
+        let save_error = {
+            let Some(ws) = self.remote.workspace.as_mut() else {
+                return;
+            };
+            let Some((local, rel)) = ws.copies.target(path) else {
+                return;
+            };
+            let key = rel.as_str().to_string();
+            if !local.is_file() && !open && !ws.copies.entries.contains_key(&key) {
+                return;
+            }
+            let pending = ws.file_ops.pending_generation(&local).is_some();
+            let entry = ws.copies.entries.entry(key).or_insert_with(|| CopyEntry {
+                base,
+                new_file: false,
+                state: CopyState::OnHost,
+            });
+            if entry.state == CopyState::OnHost {
+                entry.state = if pending {
+                    CopyState::Unsent { why }
+                } else {
+                    CopyState::Conflict { why }
+                };
+            }
+            ws.copies.save().err()
+        };
+        if let Some(message) = save_error {
+            self.notify(message);
+        }
     }
 
     /// Opens a cached copy of a remote file, fetching it first unless a copy with changes the
@@ -1615,6 +1763,27 @@ impl App {
                     result,
                 } => self.download_done(source, rel, target, result),
                 Finished::Checked { tool, result } => self.remote_checked_tool_done(tool, result),
+                Finished::ReplaceFetch { operation, result } => {
+                    self.remote_replace_fetch_result(operation, result)
+                }
+                Finished::ReplaceFetchDone { operation, batch } => {
+                    self.remote_replace_fetch_done(operation);
+                    if let Some(ws) = self.remote.workspace.as_mut() {
+                        ws.file_ops.finish_replace_batch(batch);
+                    }
+                }
+                Finished::ReplaceWrite {
+                    operation,
+                    index,
+                    data,
+                    result,
+                } => self.remote_replace_write_result(operation, index, data, result),
+                Finished::ReplaceWriteDone { operation, batch } => {
+                    self.remote_replace_write_done(operation);
+                    if let Some(ws) = self.remote.workspace.as_mut() {
+                        ws.file_ops.finish_replace_batch(batch);
+                    }
+                }
             }
         }
         if changed {

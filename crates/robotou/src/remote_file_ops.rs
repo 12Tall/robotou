@@ -4,10 +4,10 @@
 //! uploading, moving and deleting need a private permit made after every held path is checked.
 //! Results come back to this owner, not to a pane, so replacing panes cannot strand a hold.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use robotou_core::workspace_fs::{write_local, DirEntry, FileSystemBackend, RelPath};
@@ -15,6 +15,7 @@ use robotou_remote::{Base, Fetched, RemoteFiles, StoreError, Version};
 use serde_json::Value;
 
 use crate::remote_files::{connection_lost, DATABASE_FETCH_LIMIT, FETCH_LIMIT};
+use crate::replace_files::{process_remote_replace_fetch, ReplaceFetchPlan, ReplaceFetchResult};
 
 /// What a fetch into the cache is for.
 #[derive(Debug, Clone, PartialEq)]
@@ -69,6 +70,47 @@ impl From<std::io::Error> for OpError {
 
 pub(crate) type FetchError = OpError;
 pub(crate) type FetchResult = Result<Fetched, FetchError>;
+
+pub(crate) enum ReplaceFetchPurpose {
+    Candidate {
+        allowed: Option<BTreeSet<usize>>,
+        order: usize,
+    },
+    Protected,
+}
+
+pub(crate) struct ReplaceFetchTask {
+    pub index: usize,
+    pub rel: RelPath,
+    pub purpose: ReplaceFetchPurpose,
+}
+
+impl ReplaceFetchTask {
+    /// Only the version of a protected file is read, and it must be known also while something
+    /// else uses the file.
+    fn holds_its_path(&self) -> bool {
+        matches!(self.purpose, ReplaceFetchPurpose::Candidate { .. })
+    }
+
+    fn set_order(&mut self, next: &mut usize) {
+        if let ReplaceFetchPurpose::Candidate { order, .. } = &mut self.purpose {
+            *order = *next;
+            *next += 1;
+        }
+    }
+}
+
+pub(crate) struct ReplaceWriteTask {
+    pub index: usize,
+    pub rel: RelPath,
+    pub data: Vec<u8>,
+    pub version: Version,
+}
+
+pub(crate) struct ReplaceStart {
+    pub busy: Vec<(usize, Busy)>,
+    pub started: bool,
+}
 
 /// A checked agent or plugin call.
 #[derive(Debug, Clone)]
@@ -138,6 +180,24 @@ pub(crate) enum Finished {
         tool: CheckedTool,
         result: std::io::Result<()>,
     },
+    ReplaceFetch {
+        operation: u64,
+        result: ReplaceFetchResult,
+    },
+    ReplaceFetchDone {
+        operation: u64,
+        batch: u64,
+    },
+    ReplaceWrite {
+        operation: u64,
+        index: usize,
+        data: Vec<u8>,
+        result: Result<Version, StoreError>,
+    },
+    ReplaceWriteDone {
+        operation: u64,
+        batch: u64,
+    },
 }
 
 /// A path held by an operation. A subtree hold also covers every descendant.
@@ -183,9 +243,10 @@ pub(crate) struct Busy {
     pub path: RelPath,
 }
 
+#[derive(Clone)]
 struct Permit {
     id: u64,
-    answers: Sender<WorkerResult>,
+    answers: SyncSender<WorkerResult>,
 }
 
 struct Running {
@@ -208,6 +269,8 @@ enum RunningKind {
     Fetch,
     Upload(PathBuf, bool),
     Write,
+    ReplaceFetch,
+    ReplaceWrite,
     Move(MoveState),
     /// The host says whether a path stays in the workspace.
     Check,
@@ -217,6 +280,8 @@ enum RunningKind {
 
 enum WorkerResult {
     Finished(u64, Finished),
+    ReplaceItem(u64, Finished),
+    ReplaceDone(u64, Finished),
     Move(u64, Result<(), OpError>),
     MoveProbe(u64, Result<(bool, bool), OpError>),
 }
@@ -274,7 +339,7 @@ pub(crate) struct RemoteFileOps {
     files: Arc<dyn RemoteFiles>,
     read_files: Arc<RemoteReadFiles>,
     cache_root: PathBuf,
-    answers: Sender<WorkerResult>,
+    answers: SyncSender<WorkerResult>,
     results: Receiver<WorkerResult>,
     running: HashMap<u64, Running>,
     copy_operations: HashMap<PathBuf, HeldPath>,
@@ -286,7 +351,8 @@ pub(crate) struct RemoteFileOps {
 
 impl RemoteFileOps {
     pub(crate) fn new(files: Arc<dyn RemoteFiles>, cache_root: PathBuf) -> RemoteFileOps {
-        let (answers, results) = channel();
+        // Full-file preview results can be large. Back pressure keeps workers and memory bounded.
+        let (answers, results) = sync_channel(32);
         RemoteFileOps {
             read_files: Arc::new(RemoteReadFiles {
                 files: Arc::clone(&files),
@@ -318,8 +384,10 @@ impl RemoteFileOps {
         let mut uploading = 0;
         for running in self.running.values() {
             match running.kind {
-                RunningKind::Fetch => fetching += 1,
-                RunningKind::Upload(_, _) | RunningKind::Write => uploading += 1,
+                RunningKind::Fetch | RunningKind::ReplaceFetch => fetching += 1,
+                RunningKind::Upload(_, _) | RunningKind::Write | RunningKind::ReplaceWrite => {
+                    uploading += 1
+                }
                 RunningKind::Move(_)
                 | RunningKind::Check
                 | RunningKind::Delete
@@ -628,6 +696,105 @@ impl RemoteFileOps {
         })
     }
 
+    pub(crate) fn start_replace_fetches(
+        &mut self,
+        operation: u64,
+        tasks: Vec<ReplaceFetchTask>,
+        plan: ReplaceFetchPlan,
+        limit: u64,
+        workers: usize,
+    ) -> ReplaceStart {
+        let mut ready = Vec::new();
+        let mut busy = Vec::new();
+        let mut order = 0;
+        for mut task in tasks {
+            if task.holds_its_path() && self.held(&task.rel) {
+                busy.push((
+                    task.index,
+                    Busy {
+                        path: task.rel.clone(),
+                    },
+                ));
+            } else {
+                task.set_order(&mut order);
+                ready.push(task);
+            }
+        }
+        if ready.is_empty() {
+            return ReplaceStart {
+                busy,
+                started: false,
+            };
+        }
+        let holds = ready
+            .iter()
+            .filter(|task| task.holds_its_path())
+            .map(|task| HeldPath::file(task.rel.clone()))
+            .collect();
+        let permit = self
+            .reserve(holds, None, RunningKind::ReplaceFetch)
+            .expect("free replace paths stay free on the app thread");
+        let files = Arc::clone(&self.files);
+        spawn_replace_fetches(permit, operation, ready, files, plan, limit, workers);
+        ReplaceStart {
+            busy,
+            started: true,
+        }
+    }
+
+    pub(crate) fn start_replace_writes(
+        &mut self,
+        operation: u64,
+        tasks: Vec<ReplaceWriteTask>,
+        workers: usize,
+    ) -> ReplaceStart {
+        let mut ready = Vec::new();
+        let mut busy = Vec::new();
+        for task in tasks {
+            if self.held(&task.rel) {
+                busy.push((
+                    task.index,
+                    Busy {
+                        path: task.rel.clone(),
+                    },
+                ));
+            } else {
+                ready.push(task);
+            }
+        }
+        if ready.is_empty() {
+            return ReplaceStart {
+                busy,
+                started: false,
+            };
+        }
+        let holds = ready
+            .iter()
+            .map(|task| HeldPath::file(task.rel.clone()))
+            .collect();
+        let permit = self
+            .reserve(holds, None, RunningKind::ReplaceWrite)
+            .expect("free replace paths stay free on the app thread");
+        let files = Arc::clone(&self.files);
+        spawn_replace_writes(permit, operation, ready, files, workers);
+        ReplaceStart {
+            busy,
+            started: true,
+        }
+    }
+
+    /// Releases a replace batch after the app has reconciled every copy and journal entry.
+    pub(crate) fn finish_replace_batch(&mut self, batch: u64) {
+        if self.running.get(&batch).is_some_and(|running| {
+            matches!(
+                running.kind,
+                RunningKind::ReplaceFetch | RunningKind::ReplaceWrite
+            )
+        }) {
+            self.running.remove(&batch);
+        }
+    }
+
     pub(crate) fn start_fetch(&mut self, rel: RelPath, purpose: FetchPurpose) -> Result<(), Busy> {
         let limit = if purpose == FetchPurpose::Database {
             DATABASE_FETCH_LIMIT
@@ -875,8 +1042,20 @@ impl RemoteFileOps {
     pub(crate) fn poll(&mut self) -> (Vec<Finished>, bool) {
         let mut finished = Vec::new();
         let mut lost_connection = false;
-        if let Ok(result) = self.results.try_recv() {
+        for _ in 0..64 {
+            let Ok(result) = self.results.try_recv() else {
+                break;
+            };
+            let replace = matches!(
+                &result,
+                WorkerResult::ReplaceItem(_, _) | WorkerResult::ReplaceDone(_, _)
+            );
             self.apply_result(result, &mut finished, &mut lost_connection);
+            // Other results choose names or move copies as they are applied. Keep later operations
+            // reserved until the app has applied this one, as before replace batches existed.
+            if !replace {
+                break;
+            }
         }
         self.start_due_probes();
         (finished, lost_connection)
@@ -894,13 +1073,22 @@ impl RemoteFileOps {
                     finished.push(result);
                 }
             }
+            WorkerResult::ReplaceItem(id, result) if self.running.contains_key(&id) => {
+                finished.push(result);
+            }
+            WorkerResult::ReplaceDone(id, result) if self.running.contains_key(&id) => {
+                finished.push(result);
+            }
             WorkerResult::Move(id, result) if self.running.contains_key(&id) => {
                 self.move_answer(id, result, finished, lost_connection);
             }
             WorkerResult::MoveProbe(id, result) if self.running.contains_key(&id) => {
                 self.move_probe_answer(id, result, finished, lost_connection);
             }
-            WorkerResult::Move(_, _) | WorkerResult::MoveProbe(_, _) => {}
+            WorkerResult::ReplaceItem(_, _)
+            | WorkerResult::ReplaceDone(_, _)
+            | WorkerResult::Move(_, _)
+            | WorkerResult::MoveProbe(_, _) => {}
         }
     }
 
@@ -1055,6 +1243,107 @@ fn store_as_io(error: StoreError) -> OpError {
         },
         StoreError::Failed(error) => error.into(),
     }
+}
+
+fn spawn_replace_fetches(
+    permit: Permit,
+    operation: u64,
+    tasks: Vec<ReplaceFetchTask>,
+    files: Arc<dyn RemoteFiles>,
+    plan: ReplaceFetchPlan,
+    limit: u64,
+    workers: usize,
+) {
+    std::thread::spawn(move || {
+        let queue = Arc::new(Mutex::new(VecDeque::from(tasks)));
+        let count = workers.max(1).min(queue.lock().unwrap().len());
+        std::thread::scope(|scope| {
+            for _ in 0..count {
+                let queue = Arc::clone(&queue);
+                let files = Arc::clone(&files);
+                let permit = permit.clone();
+                let plan = plan.clone();
+                scope.spawn(move || loop {
+                    let task = queue
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .pop_front();
+                    let Some(task) = task else { break };
+                    let fetched = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        files.fetch(&task.rel, limit)
+                    }))
+                    .unwrap_or_else(|_| {
+                        Err(std::io::Error::other(robotou_core::t!(
+                            "the replace preview stopped unexpectedly"
+                        )))
+                    });
+                    let result = process_remote_replace_fetch(task, fetched, &plan);
+                    let _ = permit.answers.send(WorkerResult::ReplaceItem(
+                        permit.id,
+                        Finished::ReplaceFetch { operation, result },
+                    ));
+                });
+            }
+        });
+        let _ = permit.answers.send(WorkerResult::ReplaceDone(
+            permit.id,
+            Finished::ReplaceFetchDone {
+                operation,
+                batch: permit.id,
+            },
+        ));
+    });
+}
+
+fn spawn_replace_writes(
+    permit: Permit,
+    operation: u64,
+    tasks: Vec<ReplaceWriteTask>,
+    files: Arc<dyn RemoteFiles>,
+    workers: usize,
+) {
+    std::thread::spawn(move || {
+        let queue = Arc::new(Mutex::new(VecDeque::from(tasks)));
+        let count = workers.max(1).min(queue.lock().unwrap().len());
+        std::thread::scope(|scope| {
+            for _ in 0..count {
+                let queue = Arc::clone(&queue);
+                let files = Arc::clone(&files);
+                let permit = permit.clone();
+                scope.spawn(move || loop {
+                    let task = queue
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .pop_front();
+                    let Some(task) = task else { break };
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        files.store(&task.rel, &task.data, Base::Version(task.version))
+                    }))
+                    .unwrap_or_else(|_| {
+                        Err(StoreError::Failed(std::io::Error::other(robotou_core::t!(
+                            "the replace write stopped unexpectedly"
+                        ))))
+                    });
+                    let _ = permit.answers.send(WorkerResult::ReplaceItem(
+                        permit.id,
+                        Finished::ReplaceWrite {
+                            operation,
+                            index: task.index,
+                            data: task.data,
+                            result,
+                        },
+                    ));
+                });
+            }
+        });
+        let _ = permit.answers.send(WorkerResult::ReplaceDone(
+            permit.id,
+            Finished::ReplaceWriteDone {
+                operation,
+                batch: permit.id,
+            },
+        ));
+    });
 }
 
 fn spawn_worker(permit: Permit, work: impl FnOnce(u64) -> WorkerResult + Send + 'static) {

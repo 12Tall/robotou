@@ -17,7 +17,7 @@ Alt+F12 for the terminal. Panes are separated by a line; the focused pane's titl
 | Open file | Ctrl+Shift+N, or `open <path>` |
 | Find / replace | Ctrl+F / Ctrl+R |
 | Find a text in the project's files, here or on a host; Enter on a line opens it | Ctrl+Shift+F, or `project find <text>` (`project find --regex <pattern>`) |
-| Preview and replace a text across project files on this machine | Edit → Replace in files, or `project replace [--regex] <text> --with <new text>` |
+| Preview and replace a text across project files, here or on a host | Edit → Replace in files, or `project replace [--regex] <text> --with <new text>` |
 | Save file | Ctrl+S |
 | It changed on disk since you opened it, so it was not saved: save yours over it | `editor overwrite` |
 | The same: take the file on disk instead (undo brings yours back) | `editor revert` |
@@ -39,13 +39,14 @@ has one. It reads the files as they are saved, and leaves out what `.gitignore` 
 and files that are not UTF-8 text. A new search replaces one still running. In a terminal that cannot
 tell Ctrl+Shift+F from Ctrl+F, use the Edit menu or type `project find`.
 
-For a project on this machine, `project replace <text> --with <new text>` opens a preview without
-writing. Space ticks a line or file, Enter opens it, and `a` applies the ticked lines. Open files
-are edited in their buffers and stay unsaved; closed files are saved only if they still match the
-previewed version. Quote text with double spaces or spaces at its ends. The last `--with` separates
-the search text from the replacement, and nothing after it means delete the matches. A warning says
-when closed files already have git changes, when there is no git repository, or when the 1000-line
-preview limit leaves more matches unchanged.
+`project replace <text> --with <new text>` opens a preview without writing, here or on a host.
+Space ticks a line or file, Enter opens it, and `a` applies the ticked lines. Open files are edited
+in their buffers and stay unsaved; closed files are saved directly only if they still match the
+previewed version. On a host, copies with unsent changes or conflicts and databases open in SQL tabs
+are skipped. Quote text with double spaces or spaces at its ends. The last `--with` separates the
+search text from the replacement, and nothing after it means delete the matches. A warning says when
+closed files already have git changes, when there is no git repository, or when the 1000-line preview
+limit leaves more matches unchanged.
 
 The keys above are JetBrains'. For VS Code's, set the preset in `config.toml` (it is read at
 start; restart robotou after changing it):
