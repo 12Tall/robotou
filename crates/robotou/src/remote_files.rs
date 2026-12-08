@@ -144,7 +144,7 @@ impl Copies {
         let cache_root = normalize_local_path(cache_root);
         let resolved_root = cache_root
             .canonicalize()
-            .map(|path| strip_verbatim(normalize_local_path(&path)))
+            .map(|path| without_verbatim(normalize_local_path(&path)))
             .unwrap_or_else(|_| cache_root.clone());
         (
             Copies {
@@ -218,7 +218,7 @@ impl Copies {
             return RelPath::from_local(&self.cache_root, &path).ok();
         }
         // On Windows with and without `\\?\`: a URI has none.
-        RelPath::from_local(&self.resolved_root, &strip_verbatim(path)).ok()
+        RelPath::from_local(&self.resolved_root, &without_verbatim(path)).ok()
     }
 
     /// The workspace's own name for a cache path, whichever root name it used.
@@ -2145,6 +2145,17 @@ pub(crate) fn normalize_local_path(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+/// A path as a URI gives it: without Windows' `\\?\`, also on a network share.
+pub(crate) fn without_verbatim(path: PathBuf) -> PathBuf {
+    let share = path
+        .to_str()
+        .and_then(|text| text.strip_prefix(r"\\?\UNC\"));
+    match share {
+        Some(share) => PathBuf::from(format!(r"\\{share}")),
+        None => strip_verbatim(path),
+    }
 }
 
 /// `path` with its folder's links resolved; the file itself need not exist any more.

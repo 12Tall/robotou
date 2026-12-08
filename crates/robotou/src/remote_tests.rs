@@ -1725,6 +1725,19 @@ fn an_agent_copy_using_a_resolved_cache_path_blocks_close() {
 }
 
 #[test]
+fn full_windows_names_are_compared_as_a_uri_gives_them() {
+    use crate::remote_files::without_verbatim;
+    let plain = |path: &str| without_verbatim(PathBuf::from(path));
+    assert_eq!(plain(r"\\?\C:\a b"), PathBuf::from(r"C:\a b"));
+    assert_eq!(
+        plain(r"\\?\UNC\server\share\a"),
+        PathBuf::from(r"\\server\share\a")
+    );
+    assert_eq!(plain(r"\\server\share"), PathBuf::from(r"\\server\share"));
+    assert_eq!(plain("/home/me"), PathBuf::from("/home/me"));
+}
+
+#[test]
 fn a_copy_opened_by_the_canonical_cache_path_saves_as_one_buffer() {
     let host = new_host("canonical-cache-save");
     let cache = cache_with_another_resolved_name("canonical-cache-save");
