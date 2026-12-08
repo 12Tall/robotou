@@ -575,11 +575,17 @@ impl App {
                 },
             })
             .collect();
-        if self.debug.session.is_some() {
+        if let Some(session) = &self.debug.session {
             rows.push(AttachedRow {
                 kind: t!("debugger"),
                 what: self.debug.adapter.join(" "),
-                state: t!("running"),
+                state: if session.ended() {
+                    t!("ended")
+                } else if session.waiting() {
+                    t!("connection lost; waiting")
+                } else {
+                    t!("running")
+                },
                 restart: None,
             });
         }

@@ -26,6 +26,10 @@ pub struct Window {
 #[derive(Debug)]
 struct State {
     available: u64,
+    /// Bytes sent since this channel opened.
+    taken: u64,
+    /// Credit received since this channel opened.
+    credited: u64,
     closed: bool,
 }
 
@@ -34,6 +38,8 @@ impl Default for Window {
         Window {
             state: Mutex::new(State {
                 available: WINDOW,
+                taken: 0,
+                credited: 0,
                 closed: false,
             }),
             changed: Condvar::new(),
@@ -58,6 +64,7 @@ impl Window {
             }
             if state.available >= n {
                 state.available -= n;
+                state.taken = state.taken.saturating_add(n);
                 return Taken::Yes;
             }
             let left = match wait {
@@ -79,7 +86,36 @@ impl Window {
     pub fn give(&self, n: u32) {
         let mut state = self.state();
         state.available = state.available.saturating_add(u64::from(n));
+        state.credited = state.credited.saturating_add(u64::from(n));
         self.changed.notify_all();
+    }
+
+    /// Bytes taken since this channel opened.
+    pub fn taken(&self) -> u64 {
+        self.state().taken
+    }
+
+    /// Waits until at least `wanted` bytes have been credited, or until the channel ends or the
+    /// wait elapses.
+    pub fn wait_credited(&self, wanted: u64, wait: Duration) -> Taken {
+        let since = Instant::now();
+        let mut state = self.state();
+        loop {
+            if state.credited >= wanted {
+                return Taken::Yes;
+            }
+            if state.closed {
+                return Taken::Closed;
+            }
+            let Some(left) = wait.checked_sub(since.elapsed()).filter(|d| !d.is_zero()) else {
+                return Taken::TimedOut;
+            };
+            state = self
+                .changed
+                .wait_timeout(state, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
     }
 
     /// Whether the channel ended.

@@ -1,5 +1,9 @@
 use std::collections::BTreeMap;
+use std::io::{self, BufRead, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Receiver;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::json;
@@ -15,6 +19,14 @@ fn wait(session: &mut Session, what: &str, done: impl Fn(&Session) -> bool) {
             "{what}: {:?}",
             session.state()
         );
+        session.poll();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn poll_for(session: &mut Session, duration: Duration) {
+    let start = Instant::now();
+    while start.elapsed() < duration {
         session.poll();
         std::thread::sleep(Duration::from_millis(2));
     }
@@ -174,6 +186,253 @@ fn breakpoints_set_while_running_are_sent_at_once_and_pause_stops() {
         );
         std::thread::sleep(Duration::from_millis(2));
     }
+}
+
+#[test]
+fn an_outage_blocks_commands_and_resends_breakpoints_when_it_recovers() {
+    let (client, received) = fake_adapter();
+    let lost = Arc::new(AtomicBool::new(false));
+    let watch = Arc::clone(&lost);
+    let client = client.with_connection_status(
+        Arc::new(move || watch.load(Ordering::SeqCst)),
+        Arc::new(|| None),
+    );
+    let mut wanted = BTreeMap::new();
+    wanted.insert(source(), vec![2]);
+    let launch = json!({"program": "/work/target/debug/app", "source": source(), "lines": 10});
+    let mut s = Session::start(client, launch, wanted);
+    wait(&mut s, "never stopped", |s| stopped_at(s) == Some(2));
+
+    lost.store(true, Ordering::SeqCst);
+    assert!(s.poll());
+    assert!(s.waiting());
+    let sent = commands(&received).len();
+    s.set_breakpoints(&source(), vec![8]);
+    s.step_over();
+    assert_eq!(
+        commands(&received).len(),
+        sent,
+        "no request crossed the outage"
+    );
+    assert!(matches!(s.state(), SessionState::Stopped { .. }));
+
+    lost.store(false, Ordering::SeqCst);
+    assert!(s.poll());
+    wait(&mut s, "breakpoints were not resent", |_| {
+        commands(&received)
+            .iter()
+            .filter(|command| *command == "setBreakpoints")
+            .count()
+            == 2
+    });
+    assert!(!s.waiting());
+    assert_eq!(stopped_at(&s), Some(2), "the same pause survived");
+    s.step_over();
+    wait(&mut s, "a step after reconnect did not work", |s| {
+        stopped_at(s) == Some(3)
+    });
+    s.stop();
+}
+
+struct EndsWhen(Receiver<()>);
+
+impl Read for EndsWhen {
+    fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+        self.0.recv().ok();
+        Ok(0)
+    }
+}
+
+impl BufRead for EndsWhen {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        self.0.recv().ok();
+        Ok(&[])
+    }
+
+    fn consume(&mut self, _amount: usize) {}
+}
+
+#[test]
+fn an_initialize_response_during_an_outage_keeps_the_launch_request() {
+    let (client, received) = fake_adapter();
+    let lost = Arc::new(AtomicBool::new(false));
+    let watch = Arc::clone(&lost);
+    let client = client.with_connection_status(
+        Arc::new(move || watch.load(Ordering::SeqCst)),
+        Arc::new(|| None),
+    );
+    let mut wanted = BTreeMap::new();
+    wanted.insert(source(), vec![2]);
+    let launch = json!({"program": "/work/target/debug/app", "source": source(), "lines": 10});
+    let mut session = Session::start(client, launch, wanted);
+
+    lost.store(true, Ordering::SeqCst);
+    poll_for(&mut session, Duration::from_millis(200));
+    assert_eq!(commands(&received), ["initialize"]);
+
+    lost.store(false, Ordering::SeqCst);
+    wait(&mut session, "the launch request was lost", |s| {
+        stopped_at(s) == Some(2)
+    });
+    session.stop();
+}
+
+#[test]
+fn a_stopped_event_during_an_outage_keeps_its_stack_and_variables_requests() {
+    let (client, received) = fake_adapter();
+    let lost = Arc::new(AtomicBool::new(false));
+    let watch = Arc::clone(&lost);
+    let client = client.with_connection_status(
+        Arc::new(move || watch.load(Ordering::SeqCst)),
+        Arc::new(|| None),
+    );
+    let mut wanted = BTreeMap::new();
+    wanted.insert(source(), vec![2]);
+    let launch = json!({"program": "/work/target/debug/app", "source": source(), "lines": 10});
+    let mut session = Session::start(client, launch, wanted);
+    wait(&mut session, "never stopped", |s| stopped_at(s) == Some(2));
+
+    session.step_over();
+    lost.store(true, Ordering::SeqCst);
+    poll_for(&mut session, Duration::from_millis(200));
+    assert!(matches!(session.state(), SessionState::Stopped { .. }));
+
+    lost.store(false, Ordering::SeqCst);
+    wait(&mut session, "the stopped state was not restored", |s| {
+        stopped_at(s) == Some(3)
+    });
+    assert!(commands(&received)
+        .iter()
+        .any(|command| command == "stackTrace"));
+    session.stop();
+}
+
+/// A client whose connection is lost while the flag is set.
+fn losable(client: crate::DapClient) -> (crate::DapClient, Arc<AtomicBool>) {
+    let lost = Arc::new(AtomicBool::new(false));
+    let watch = Arc::clone(&lost);
+    let waiting = Arc::new(move || watch.load(Ordering::SeqCst));
+    let client = client.with_connection_status(waiting, Arc::new(|| None));
+    (client, lost)
+}
+
+#[test]
+fn a_request_made_as_the_connection_goes_is_kept() {
+    // Connected when the request is made, lost at every later look until it is back.
+    let (client, received) = fake_adapter();
+    let looks = std::sync::atomic::AtomicUsize::new(0);
+    let back = Arc::new(AtomicBool::new(false));
+    let is_back = Arc::clone(&back);
+    let mut client = client.with_connection_status(
+        Arc::new(move || {
+            looks.fetch_add(1, Ordering::SeqCst) > 0 && !is_back.load(Ordering::SeqCst)
+        }),
+        Arc::new(|| None),
+    );
+    assert!(client.request("initialize", json!({})).is_some());
+    assert!(client.request("threads", json!({})).is_some());
+    back.store(true, Ordering::SeqCst);
+    assert!(client.flush_deferred());
+    let start = Instant::now();
+    while commands(&received).len() < 2 {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(commands(&received), ["initialize", "threads"]);
+}
+
+#[test]
+fn breakpoints_changed_in_an_outage_at_startup_arrive_before_the_program_runs() {
+    let (client, received) = fake_adapter();
+    let (mut client, lost) = losable(client);
+    let at =
+        |path: &str, line: u32| json!({"source": {"path": path}, "breakpoints": [{"line": line}]});
+    lost.store(true, Ordering::SeqCst);
+    let first = client.set_breakpoints(at("/a.rs", 8));
+    client.request("configurationDone", json!({})).unwrap();
+    assert_eq!(client.set_breakpoints(at("/a.rs", 2)), first, "replaced");
+    client.set_breakpoints(at("/b.rs", 5)).unwrap();
+    assert!(commands(&received).is_empty());
+
+    lost.store(false, Ordering::SeqCst);
+    assert!(client.flush_deferred());
+    let start = Instant::now();
+    while commands(&received).len() < 3 {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(
+        commands(&received),
+        ["setBreakpoints", "setBreakpoints", "configurationDone"]
+    );
+    let lines: Vec<_> = received.lock().unwrap()[..2]
+        .iter()
+        .map(|m| m["arguments"]["breakpoints"][0]["line"].clone())
+        .collect();
+    assert_eq!(lines, [2, 5], "the latest lines");
+}
+
+/// A process on a host that does not answer: ending it waits until the test is over.
+struct Frozen(Receiver<()>);
+
+impl robotou_lsp::process::Process for Frozen {
+    fn ended(&mut self) -> io::Result<bool> {
+        Ok(false)
+    }
+
+    fn kill(&mut self) {
+        let _ = self.0.recv();
+    }
+}
+
+#[test]
+fn quitting_waits_only_shortly_for_a_debugger_that_does_not_answer() {
+    let (over, held) = std::sync::mpsc::channel();
+    let (end, ending) = std::sync::mpsc::channel();
+    let client = crate::DapClient::over(
+        robotou_lsp::process::Started {
+            stdout: Box::new(EndsWhen(ending)),
+            stdin: Box::new(io::sink()),
+            stderr: None,
+            process: Box::new(Frozen(held)),
+        },
+        None,
+    );
+    let mut session = Session::start(client, json!({}), BTreeMap::new());
+    let start = Instant::now();
+    let rescue = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(10));
+        drop(over);
+    });
+    session.stop_now();
+    let took = start.elapsed();
+    assert!(took < Duration::from_secs(8), "quitting waited {took:?}");
+    assert!(session.ended());
+    drop((end, rescue));
+}
+
+#[test]
+fn a_lost_process_after_server_restart_has_a_clear_terminal_reason() {
+    let (end, ending) = std::sync::mpsc::channel();
+    let client = crate::DapClient::from_io(EndsWhen(ending), io::sink(), None)
+        .with_connection_status(
+            Arc::new(|| false),
+            Arc::new(|| Some("host server restarted or kept process ended".into())),
+        );
+    let mut session = Session::start(client, json!({}), BTreeMap::new());
+    end.send(()).unwrap();
+    wait(
+        &mut session,
+        "the ended transport was not reported",
+        Session::ended,
+    );
+    assert_eq!(
+        session.state(),
+        &SessionState::Ended(
+            "the debugger ended because the host's robotou server restarted or the process ended"
+                .into()
+        )
+    );
 }
 
 #[test]

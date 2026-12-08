@@ -772,9 +772,17 @@ are kept between runs, not between sessions of robotou.
 In a remote workspace, gdb runs on the host (through your login shell, in the workspace's root
 there), so gdb and the built program must be on the host: build there first, e.g. in the remote
 terminal. Paths are mapped both ways, so breakpoints set in the cached copies work, and stepping
-into a file you have not opened fetches it. A debug session does not survive a lost connection
-(gdb runs under that `ssh`); start it again with F5 once the host is back. Closing the remote
-workspace stops it.
+into a file you have not opened fetches it.
+
+The host's robotou server keeps gdb running when the connection is lost. The Debug pane and the
+status line say that the session is waiting; stepping, continuing and looking at variables are
+refused until the host is back, breakpoints can be changed, and `debug stop` works. After the
+reconnect (by itself, or with `ssh connect <host>`) the same session goes on where it was, with the
+output of the time between. If the host's robotou server restarted or gdb ended meanwhile, the pane
+says that the session ended; F5 starts it again. Without a connection for two hours the host ends
+it. `debug stop`, closing the remote workspace and quitting robotou end it too; after closing or
+quitting without a connection, it ends on the host after those two hours. With an older
+robotou server on the host a lost connection ends the session, as before.
 
 ## Agent
 

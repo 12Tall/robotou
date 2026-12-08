@@ -1885,7 +1885,10 @@ impl App {
                     }
                 }
                 if id == "app.quit" {
-                    // Quit ends the terminals kept here and on the host.
+                    // Quit ends debuggers and the terminals kept here and on the host.
+                    if let Some(session) = self.debug.session.as_mut().filter(|s| !s.ended()) {
+                        session.stop_now();
+                    }
                     self.run_on_terminal("term.end_kept", &[]);
                     self.end_remote_terminals();
                 } else {

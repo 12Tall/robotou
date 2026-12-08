@@ -4703,6 +4703,52 @@ fn screen_text_sized(app: &mut App, width: u16, height: u16) -> String {
 }
 
 #[test]
+fn a_debugger_that_loses_its_connection_has_the_app_reconnect() {
+    let (_host, mut app) = test_workspace("debug-reconnect");
+    let lost = Arc::new(AtomicBool::new(false));
+    let watch = Arc::clone(&lost);
+    let (client, _) = robotou_dap::testing::fake_adapter();
+    let client = client.with_connection_status(
+        Arc::new(move || watch.load(Ordering::SeqCst)),
+        Arc::new(|| None),
+    );
+    let launch = serde_json::json!({});
+    app.debug.session = Some(robotou_dap::Session::start(
+        client,
+        launch,
+        Default::default(),
+    ));
+    let state = |app: &App| app.remote.connection.as_ref().unwrap().state().clone();
+    app.poll_debug();
+    assert!(matches!(state(&app), ConnectionState::Connected(_)));
+    lost.store(true, Ordering::SeqCst);
+    app.poll_debug();
+    assert!(
+        !matches!(state(&app), ConnectionState::Connected(_)),
+        "the connection was not checked"
+    );
+    settle(&mut app);
+    assert!(matches!(state(&app), ConnectionState::Connected(_)));
+    app.poll_debug();
+    assert!(
+        matches!(state(&app), ConnectionState::Connected(_)),
+        "checked again at once"
+    );
+    // The new connection was lost too, before the debugger was back on it.
+    app.debug.check_again = app
+        .debug
+        .check_again
+        .map(|(_, wait)| (Instant::now(), wait));
+    app.poll_debug();
+    assert!(!matches!(state(&app), ConnectionState::Connected(_)));
+    let wait = app.debug.check_again.unwrap().1;
+    assert!(wait > crate::debug::CHECK_AGAIN, "the pauses grow");
+    lost.store(false, Ordering::SeqCst);
+    app.poll_debug();
+    assert!(app.debug.check_again.is_none());
+}
+
+#[test]
 fn a_server_that_ends_before_answering_is_a_lost_connection() {
     assert!(crate::remote_files::connection_lost(
         std::io::ErrorKind::UnexpectedEof
@@ -7591,15 +7637,19 @@ fn make_database(path: &std::path::Path) {
 }
 
 fn database_rows(path: &std::path::Path) -> usize {
-    robotou_sql::Database::open(path, robotou_sql::OpenMode::ReadOnly)
-        .unwrap()
-        .execute(
-            "SELECT name FROM items ORDER BY name",
-            Arc::new(AtomicBool::new(false)),
-        )
-        .unwrap()
-        .rows
-        .len()
+    let start = Instant::now();
+    loop {
+        let db = robotou_sql::Database::open(path, robotou_sql::OpenMode::ReadOnly).unwrap();
+        let query = "SELECT name FROM items ORDER BY name";
+        match db.execute(query, Arc::new(AtomicBool::new(false))) {
+            Ok(result) => return result.rows.len(),
+            // The app may be committing, which takes a while on a slow disk.
+            Err(e) if format!("{e:#}").contains("database is locked") => {
+                assert!(start.elapsed() < Duration::from_secs(10), "{e:#}");
+            }
+            Err(e) => panic!("{e:#}"),
+        }
+    }
 }
 
 #[test]

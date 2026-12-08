@@ -46,10 +46,19 @@ pub enum Incoming {
 /// A running debug adapter.
 pub struct DapClient {
     outgoing: Option<Sender<Value>>,
+    /// Requests not handed to the writer yet, in order: they wait for a lost connection.
+    deferred: Vec<Value>,
     incoming: Receiver<Incoming>,
     seq: Arc<AtomicI64>,
     child: Option<Box<dyn Process>>,
     stderr: Arc<Mutex<String>>,
+    transport: Arc<Mutex<Option<TransportStatus>>>,
+}
+
+#[derive(Clone)]
+struct TransportStatus {
+    waiting: Arc<dyn Fn() -> bool + Send + Sync>,
+    failure: Arc<dyn Fn() -> Option<String> + Send + Sync>,
 }
 
 impl DapClient {
@@ -96,33 +105,86 @@ impl DapClient {
         let (out_tx, out_rx) = channel::<Value>();
         let (in_tx, in_rx) = channel::<Incoming>();
         let seq = Arc::new(AtomicI64::new(1));
+        let transport: Arc<Mutex<Option<TransportStatus>>> = Arc::default();
         let out_map = map.clone();
         thread::spawn(move || write_loop(out_rx, writer, out_map));
         let replies = out_tx.clone();
         let reader_seq = Arc::clone(&seq);
         let reader_stderr = Arc::clone(&stderr);
+        let reader_transport = Arc::clone(&transport);
         thread::spawn(move || {
             read_loop(reader, &in_tx, &replies, &reader_seq, map);
             // Give the stderr reader a moment to take the last words.
             thread::sleep(Duration::from_millis(50));
-            let why = reader_stderr
+            let transport_why = reader_transport
                 .lock()
-                .map(|s| s.trim().to_string())
-                .unwrap_or_default();
+                .ok()
+                .and_then(|status| status.as_ref().and_then(|status| (status.failure)()));
+            let why = transport_why.unwrap_or_else(|| {
+                reader_stderr
+                    .lock()
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default()
+            });
             let _ = in_tx.send(Incoming::Closed(why));
         });
         DapClient {
             outgoing: Some(out_tx),
+            deferred: Vec::new(),
             incoming: in_rx,
             seq,
             child: None,
             stderr,
+            transport,
         }
     }
 
+    /// Adds the state of a stream that waits and reconnects below DAP.
+    pub fn with_connection_status(
+        self,
+        waiting: Arc<dyn Fn() -> bool + Send + Sync>,
+        failure: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+    ) -> DapClient {
+        *self.transport.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(TransportStatus { waiting, failure });
+        self
+    }
+
+    /// The adapter still runs, but its stream is waiting for the host connection.
+    pub fn connection_lost(&self) -> bool {
+        self.transport
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|status| (status.waiting)())
+    }
+
     /// Sends the request `command` with `arguments`; returns its sequence number, which the
-    /// response's `request_seq` names. `None` when the adapter is gone.
+    /// response's `request_seq` names. Protocol work made during an outage waits in order until
+    /// the stream is back. `None` when the adapter is gone.
     pub fn request(&mut self, command: &str, arguments: Value) -> Option<i64> {
+        let at = self.deferred.len();
+        self.request_at(at, command, arguments)
+    }
+
+    /// [`DapClient::request`] for `setBreakpoints`: takes the place of one for the same file that
+    /// still waits, and goes before a waiting `configurationDone`, which lets the program run.
+    pub(crate) fn set_breakpoints(&mut self, arguments: Value) -> Option<i64> {
+        let same = |m: &Value| {
+            m["command"] == "setBreakpoints" && m["arguments"]["source"] == arguments["source"]
+        };
+        if let Some(at) = self.deferred.iter().position(same) {
+            let seq = self.deferred[at]["seq"].as_i64();
+            self.deferred[at]["arguments"] = arguments;
+            return seq.filter(|_| self.flush_deferred());
+        }
+        let done = |m: &Value| m["command"] == "configurationDone";
+        let at = self.deferred.iter().position(done);
+        let at = at.unwrap_or(self.deferred.len());
+        self.request_at(at, "setBreakpoints", arguments)
+    }
+
+    fn request_at(&mut self, at: usize, command: &str, arguments: Value) -> Option<i64> {
         let seq = self.seq.fetch_add(1, Ordering::SeqCst);
         let message = json!({
             "seq": seq,
@@ -130,11 +192,27 @@ impl DapClient {
             "command": command,
             "arguments": arguments,
         });
-        let sent = self
-            .outgoing
-            .as_ref()
-            .is_some_and(|tx| tx.send(message).is_ok());
-        sent.then_some(seq)
+        // Kept first, then sent: the connection may go at any moment in between.
+        self.deferred.insert(at, message);
+        self.flush_deferred().then_some(seq)
+    }
+
+    /// Sends the requests that wait, unless the connection is still lost. False when the adapter
+    /// is gone.
+    pub(crate) fn flush_deferred(&mut self) -> bool {
+        let lost = self.connection_lost();
+        let Some(outgoing) = &self.outgoing else {
+            return false;
+        };
+        if lost {
+            return true;
+        }
+        for message in self.deferred.drain(..) {
+            if outgoing.send(message).is_err() {
+                return false;
+            }
+        }
+        true
     }
 
     /// The next message, if one has arrived.
@@ -150,12 +228,19 @@ impl DapClient {
     /// Ends the session: asks the adapter to stop the program and leave, then kills it if it is
     /// still there after `grace`.
     pub fn stop(mut self, grace: Duration) {
-        self.request("disconnect", json!({"terminateDebuggee": true}));
+        let waiting = self.connection_lost();
+        if !waiting {
+            self.request("disconnect", json!({"terminateDebuggee": true}));
+        }
         // Dropping the sender lets the writer finish what is queued, then close stdin.
         self.outgoing = None;
         let Some(mut child) = self.child.take() else {
             return;
         };
+        if waiting {
+            child.kill();
+            return;
+        }
         let started = Instant::now();
         loop {
             match child.ended() {

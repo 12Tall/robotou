@@ -492,6 +492,16 @@ impl HostLink {
         }
     }
 
+    /// The client of the connection while there is one; never makes one, so no login starts.
+    pub fn connected(&self) -> Option<Client> {
+        match &self.state().status {
+            ConnectionStatus::Connected(link) if !link.client.is_closed() => {
+                Some(link.client.clone())
+            }
+            _ => None,
+        }
+    }
+
     /// The connected client now. When it is down, starts the one opener and answers
     /// `WouldBlock` instead of waiting; for the UI thread.
     pub fn try_client(&self) -> io::Result<(Client, bool)> {

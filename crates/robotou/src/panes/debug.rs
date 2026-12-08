@@ -149,7 +149,7 @@ impl DebugPane {
 impl Pane for DebugPane {
     fn toolbar(&self) -> Vec<robotou_core::Tool> {
         use robotou_core::Tool;
-        let (active, paused) = (self.view.active, self.view.paused);
+        let (active, paused) = (self.view.active, self.view.paused && !self.view.waiting);
         vec![
             Tool::new("▶", "debug.continue", "Continue").enabled(paused),
             Tool::new("↷", "debug.step_over", "Step over").enabled(paused),
@@ -165,6 +165,10 @@ impl Pane for DebugPane {
 
     fn title(&self) -> String {
         "Debug".into()
+    }
+
+    fn status(&self) -> Option<String> {
+        Some(self.view.status.clone())
     }
 
     fn save_state(&self) -> serde_json::Value {

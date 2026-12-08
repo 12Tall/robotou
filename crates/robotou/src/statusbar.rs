@@ -370,6 +370,11 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) -> (bool, Vec<(Rect, Sta
     let focused = app.panes.get(&app.focused_id());
     let is_editor = focused.is_some_and(|p| p.kind() == PaneKind::Editor);
     let pane_status = focused.and_then(|p| p.status()).map(|s| tr(&s).to_string());
+    let debug_waiting = app
+        .debug
+        .session
+        .as_ref()
+        .is_some_and(robotou_dap::Session::waiting);
     let mut right: Vec<Piece> = Vec::new();
     if let (true, Some(status)) = (is_editor, &pane_status) {
         right.push(sep());
@@ -418,7 +423,10 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) -> (bool, Vec<(Rect, Sta
             let tab = &app.ws.active_tab().name;
             let title = focused.map(|p| p.status_title()).unwrap_or_default();
             let mut place = format!(" {tab} › {title}");
-            if let (false, Some(status)) = (is_editor, &pane_status) {
+            if debug_waiting {
+                place.push_str(" · ");
+                place.push_str(tr("debug waiting"));
+            } else if let (false, Some(status)) = (is_editor, &pane_status) {
                 place.push_str(" · ");
                 place.push_str(status);
             }

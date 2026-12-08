@@ -12,6 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use interprocess::local_socket::{prelude::*, ListenerOptions, Stream};
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 
+use crate::kept_process::{KeptProcess, OutputPart, Stream as KeptStream};
 use crate::place::Place;
 use crate::proto::WatchBatch;
 use crate::proto::{
@@ -27,6 +28,8 @@ const SCROLLBACK: usize = 10_000;
 const PENDING_LIMIT: usize = 4 << 20;
 /// How long a session waits for a stuck client before dropping it.
 const STUCK_CLIENT: Duration = Duration::from_secs(30);
+/// A kept process left without its client is ended after this long.
+pub const KEPT_PROCESS_IDLE: Duration = Duration::from_secs(2 * 60 * 60);
 
 /// The default shell: `$SHELL` (else `/bin/sh`) on Unix, `%COMSPEC%` (else PowerShell) on
 /// Windows.
@@ -317,6 +320,8 @@ pub struct Server {
     place: Place,
     token: String,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
+    kept_processes: Mutex<HashMap<String, Arc<KeptProcess>>>,
+    kept_process_idle: Duration,
     clients: AtomicUsize,
     /// The connections of the clients, to hang up on when the server stops.
     conns: Mutex<HashMap<u64, Arc<Conn>>>,
@@ -383,6 +388,16 @@ impl Drop for PlaceLock {
 /// Runs a server at `place` until it is stopped, or until it has had no session and no client
 /// for `idle`. `ready` is called once it accepts connections.
 pub fn serve(place: &Place, idle: Duration, ready: impl FnOnce()) -> Result<(), ServeError> {
+    serve_with_kept_idle(place, idle, KEPT_PROCESS_IDLE, ready)
+}
+
+/// [`serve`] with the kept-process outage limit supplied by a test.
+pub(crate) fn serve_with_kept_idle(
+    place: &Place,
+    idle: Duration,
+    kept_process_idle: Duration,
+    ready: impl FnOnce(),
+) -> Result<(), ServeError> {
     place.create_dir()?;
     let lock_file = std::fs::OpenOptions::new()
         .create(true)
@@ -404,6 +419,8 @@ pub fn serve(place: &Place, idle: Duration, ready: impl FnOnce()) -> Result<(), 
         place: place.clone(),
         token,
         sessions: Mutex::new(HashMap::new()),
+        kept_processes: Mutex::new(HashMap::new()),
+        kept_process_idle,
         clients: AtomicUsize::new(0),
         conns: Mutex::new(HashMap::new()),
         next_id: AtomicU64::new(1),
@@ -429,6 +446,9 @@ pub fn serve(place: &Place, idle: Duration, ready: impl FnOnce()) -> Result<(), 
     for session in lock(&server.sessions).drain().map(|(_, s)| s) {
         session.kill();
     }
+    for process in lock(&server.kept_processes).drain().map(|(_, p)| p) {
+        process.terminate(crate::proto::Signal::Kill);
+    }
     // Clients still connected hear the end, and their threads let go of the connections: on
     // Windows a pipe's name lasts while any of its instances is open.
     for conn in lock(&server.conns).values() {
@@ -451,7 +471,23 @@ fn watch_idle(server: &Arc<Server>, idle: Duration) {
     let mut since = Instant::now();
     while !server.stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(200));
-        let busy = server.clients.load(Ordering::Relaxed) > 0 || !lock(&server.sessions).is_empty();
+        let expired: Vec<String> = lock(&server.kept_processes)
+            .iter()
+            .filter(|(_, process)| {
+                process
+                    .detached_for()
+                    .is_some_and(|away| away >= server.kept_process_idle)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in expired {
+            if let Some(process) = lock(&server.kept_processes).remove(&id) {
+                process.terminate(crate::proto::Signal::Kill);
+            }
+        }
+        let busy = server.clients.load(Ordering::Relaxed) > 0
+            || !lock(&server.sessions).is_empty()
+            || !lock(&server.kept_processes).is_empty();
         if busy {
             since = Instant::now();
         } else if since.elapsed() >= idle {
@@ -570,6 +606,10 @@ enum Chan {
         window: Arc<Window>,
         process: Arc<crate::process::Proc>,
     },
+    /// A kept process's positioned input and stdout.
+    KeptMain(KeptChannel),
+    /// A kept process's stderr.
+    KeptError(KeptOutput),
     /// A TCP connection made for the client: what it sends (by a thread of the channel's own)
     /// and what comes back.
     Socket {
@@ -587,6 +627,38 @@ enum Part {
     Done,
 }
 
+struct KeptInput {
+    position: u64,
+    bytes: Vec<u8>,
+    /// The positioned payload, including its 8-byte position.
+    credit: u32,
+}
+
+struct KeptOutput {
+    process: Arc<KeptProcess>,
+    attachment: u64,
+    stream: KeptStream,
+    window: Arc<Window>,
+    confirmed: AtomicU64,
+}
+
+struct KeptChannel {
+    output: KeptOutput,
+    input: Sender<KeptInput>,
+}
+
+impl KeptOutput {
+    fn credit(&self, count: u32) {
+        self.window.give(count);
+        let position = self
+            .confirmed
+            .fetch_add(u64::from(count), Ordering::Relaxed)
+            .saturating_add(u64::from(count));
+        self.process
+            .confirm_output(self.stream, self.attachment, position);
+    }
+}
+
 impl Chan {
     /// The channel ended, either way.
     fn end(&self) {
@@ -601,6 +673,11 @@ impl Chan {
                 process.signal(crate::proto::Signal::Kill);
                 window.close();
             }
+            Chan::KeptMain(channel) => {
+                channel.output.process.detach(channel.output.attachment);
+                channel.output.window.close();
+            }
+            Chan::KeptError(output) => output.window.close(),
             Chan::Socket { window, stream, .. } => {
                 let _ = stream.shutdown(std::net::Shutdown::Both);
                 window.close();
@@ -614,7 +691,21 @@ impl Chan {
             Chan::Download(window) | Chan::Process { window, .. } | Chan::Socket { window, .. } => {
                 Some(window)
             }
+            Chan::KeptMain(channel) => Some(&channel.output.window),
+            Chan::KeptError(output) => Some(&output.window),
             Chan::Upload(_) => None,
+        }
+    }
+
+    fn credit(&self, count: u32) {
+        match self {
+            Chan::KeptMain(channel) => channel.output.credit(count),
+            Chan::KeptError(output) => output.credit(count),
+            _ => {
+                if let Some(window) = self.window() {
+                    window.give(count);
+                }
+            }
         }
     }
 }
@@ -744,15 +835,24 @@ fn serve_conn(server: &Arc<Server>, conn: &Arc<Conn>) {
                     ) => {
                         let _ = parts.send(Part::Bytes(bytes.to_vec()));
                     }
-                    Some(Chan::Download(_)) | None => {}
+                    Some(Chan::KeptMain(kept)) => {
+                        if let Some((position, bytes)) = bytes.split_first_chunk::<8>() {
+                            let _ = kept.input.send(KeptInput {
+                                position: u64::from_be_bytes(*position),
+                                bytes: bytes.to_vec(),
+                                credit: u32::try_from(8 + bytes.len()).unwrap_or(u32::MAX),
+                            });
+                        }
+                    }
+                    Some(Chan::Download(_) | Chan::KeptError(_)) | None => {}
                 }
             }
             Kind::Credit => {
                 let Ok((channel, n)) = frame.parse_credit() else {
                     break;
                 };
-                if let Some(window) = lock(&conn.channels).get(&channel).and_then(Chan::window) {
-                    window.give(n);
+                if let Some(chan) = lock(&conn.channels).get(&channel) {
+                    chan.credit(n);
                 }
             }
             Kind::Close => {
@@ -1051,6 +1151,74 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
             run_process(conn, main, err, process, pipes, typed, window, err_window);
             Ok(())
         }
+        Op::KeepSpawn {
+            argv,
+            cwd,
+            env,
+            environment,
+        } => {
+            let id = new_kept_id()?;
+            let process =
+                match KeptProcess::spawn(id.clone(), &argv, &cwd, &env, environment.as_ref()) {
+                    Ok(process) => process,
+                    Err(e) => return conn.reply(&io_error(rid, &e)),
+                };
+            lock(&server.kept_processes).insert(id, Arc::clone(&process));
+            show_kept(conn, rid, process, 0, 0)
+        }
+        Op::KeepAttach {
+            process,
+            stdout,
+            stderr,
+        } => {
+            let kept = lock(&server.kept_processes).get(&process).cloned();
+            match kept {
+                Some(process) => show_kept(conn, rid, process, stdout, stderr),
+                None => conn.reply(&Reply::error(
+                    rid,
+                    "missing",
+                    "the kept process is no longer in this server",
+                )),
+            }
+        }
+        Op::KeepSignal {
+            process,
+            signal,
+            forget,
+        } => {
+            let kept = if forget {
+                lock(&server.kept_processes).remove(&process)
+            } else {
+                lock(&server.kept_processes).get(&process).cloned()
+            };
+            match kept {
+                Some(kept) => {
+                    if forget {
+                        kept.terminate(signal);
+                    } else {
+                        kept.signal(signal);
+                    }
+                    conn.reply(&Reply::ok(rid, ()))
+                }
+                None => conn.reply(&Reply::error(rid, "missing", "no such kept process")),
+            }
+        }
+        Op::KeepForget { process } => {
+            let ended = lock(&server.kept_processes)
+                .get(&process)
+                .is_some_and(|process| process.ended());
+            if !ended {
+                return conn.reply(&Reply::error(
+                    rid,
+                    "invalid",
+                    "the process is still running",
+                ));
+            }
+            if let Some(process) = lock(&server.kept_processes).remove(&process) {
+                process.discard();
+            }
+            conn.reply(&Reply::ok(rid, ()))
+        }
         Op::JobStart {
             argv,
             cwd,
@@ -1150,6 +1318,186 @@ fn type_keys(conn: &Conn, channel: u32, session: &Session, keys: &Receiver<Vec<u
         let n = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
         if conn.send(&Frame::credit(channel, n)).is_err() {
             break;
+        }
+    }
+}
+
+fn new_kept_id() -> io::Result<String> {
+    let mut bytes = [0u8; 32];
+    getrandom::getrandom(&mut bytes).map_err(|e| io::Error::other(e.to_string()))?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+/// Opens one attachment to `process`; a later attachment makes this one's input and output stop.
+fn show_kept(
+    conn: &Arc<Conn>,
+    rid: u64,
+    process: Arc<KeptProcess>,
+    stdout: u64,
+    stderr: u64,
+) -> io::Result<()> {
+    let (attachment, input_position) = match process.attach(stdout, stderr) {
+        Ok(attached) => attached,
+        Err(e) => return conn.reply(&io_error(rid, &e)),
+    };
+    let (input, typed) = channel();
+    let window = Arc::new(Window::default());
+    let err_window = Arc::new(Window::default());
+    let main = conn.open_channel(Chan::KeptMain(KeptChannel {
+        output: KeptOutput {
+            process: Arc::clone(&process),
+            attachment,
+            stream: KeptStream::Stdout,
+            window: Arc::clone(&window),
+            confirmed: AtomicU64::new(stdout),
+        },
+        input,
+    }));
+    let err = conn.open_channel(Chan::KeptError(KeptOutput {
+        process: Arc::clone(&process),
+        attachment,
+        stream: KeptStream::Stderr,
+        window: Arc::clone(&err_window),
+        confirmed: AtomicU64::new(stderr),
+    }));
+    let opened = serde_json::json!({
+        "process": process.id(),
+        "channel": main,
+        "stderr": err,
+        "input": input_position,
+        "stdout": stdout,
+        "errors": stderr,
+    });
+    if conn.reply(&Reply::ok(rid, opened)).is_err() {
+        conn.drop_channel(main);
+        conn.drop_channel(err);
+        return Err(io::Error::other("the connection ended"));
+    }
+    {
+        let conn = Arc::clone(conn);
+        let process = Arc::clone(&process);
+        std::thread::spawn(move || kept_input(&conn, main, &process, attachment, &typed));
+    }
+    {
+        let conn = Arc::clone(conn);
+        let process = Arc::clone(&process);
+        std::thread::spawn(move || {
+            kept_output(
+                &conn,
+                main,
+                &process,
+                attachment,
+                KeptStream::Stdout,
+                stdout,
+                &window,
+            )
+        });
+    }
+    {
+        let conn = Arc::clone(conn);
+        std::thread::spawn(move || {
+            kept_output(
+                &conn,
+                err,
+                &process,
+                attachment,
+                KeptStream::Stderr,
+                stderr,
+                &err_window,
+            )
+        });
+    }
+    Ok(())
+}
+
+fn kept_input(
+    conn: &Conn,
+    channel: u32,
+    process: &KeptProcess,
+    attachment: u64,
+    typed: &Receiver<KeptInput>,
+) {
+    for part in typed {
+        if process
+            .write_input(attachment, part.position, &part.bytes)
+            .is_err()
+        {
+            return;
+        }
+        if conn.send(&Frame::credit(channel, part.credit)).is_err() {
+            return;
+        }
+    }
+}
+
+fn kept_output(
+    conn: &Conn,
+    channel: u32,
+    process: &KeptProcess,
+    attachment: u64,
+    stream: KeptStream,
+    mut position: u64,
+    window: &Window,
+) {
+    loop {
+        match process.output(stream, attachment, position) {
+            OutputPart::Bytes(bytes) => {
+                loop {
+                    match window.take(bytes.len(), Some(Duration::from_millis(100))) {
+                        Taken::Yes => break,
+                        Taken::TimedOut if process.active(attachment) => continue,
+                        Taken::TimedOut | Taken::Closed => {
+                            conn.drop_channel(channel);
+                            return;
+                        }
+                    }
+                }
+                if conn.send(&Frame::data(channel, &bytes)).is_err() {
+                    conn.drop_channel(channel);
+                    return;
+                }
+                position = position.saturating_add(bytes.len() as u64);
+            }
+            OutputPart::Ended => {
+                if stream == KeptStream::Stderr {
+                    // Main closes only after stderr has reached its reader; otherwise the main
+                    // reader could tear down this attachment while stderr is still queued.
+                    if !process.wait_output_confirmed(stream, attachment, position) {
+                        conn.drop_channel(channel);
+                        return;
+                    }
+                    lock(&conn.channels).remove(&channel);
+                    let _ = conn.send(&Frame::close(channel, &Closed::default()));
+                    process.mark_stderr_sent(attachment);
+                    return;
+                }
+                if !process.wait_stderr_sent(attachment) {
+                    conn.drop_channel(channel);
+                    return;
+                }
+                let Some(how) = process.ending(attachment) else {
+                    conn.drop_channel(channel);
+                    return;
+                };
+                lock(&conn.channels).remove(&channel);
+                let _ = conn.send(&Frame::close(channel, &how));
+                process.detach(attachment);
+                return;
+            }
+            OutputPart::Detached => {
+                conn.drop_channel(channel);
+                return;
+            }
+            OutputPart::Gone => {
+                lock(&conn.channels).remove(&channel);
+                let how = Closed {
+                    error: Some("the kept process output position was lost".into()),
+                    ..Closed::default()
+                };
+                let _ = conn.send(&Frame::close(channel, &how));
+                process.detach(attachment);
+                return;
+            }
         }
     }
 }
