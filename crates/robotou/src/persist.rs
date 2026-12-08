@@ -316,6 +316,7 @@ impl App {
 
     /// Replaces the workspace and panes with a saved session.
     pub fn apply_session(&mut self, file: SessionFile) {
+        self.workspace_changed();
         let (ws, panes, docks) = restore_parts(file);
         self.ws = ws;
         self.panes = panes;
@@ -363,6 +364,9 @@ impl App {
 
     /// Loads the session `name` and makes it the current one.
     pub fn load_named(&mut self, name: &str) -> anyhow::Result<()> {
+        if self.replace_is_applying() {
+            anyhow::bail!(t!("replacements are still being applied"));
+        }
         let path = session_path(name).context(t!("invalid session name"))?;
         let file = load_session(&path).with_context(|| t!("cannot load session {name}", name))?;
         check_openable(&file, name)?;

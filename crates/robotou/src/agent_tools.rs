@@ -616,14 +616,62 @@ impl App {
                 format!("old_text occurs {count} times in {path}; it must occur exactly once"),
             );
         }
-        let new = old.replacen(old_text, new_text, 1);
+        let expected = old.replacen(old_text, new_text, 1);
+        let expected_changed = diff::changed_lines(&old, &expected);
+        let (old, new) =
+            match self.edit_through_editor(&file, old_text, new_text, &expected_changed) {
+                Ok(texts) => texts,
+                Err(e) => return (false, e),
+            };
         let changed = diff::changed_lines(&old, &new);
         let first = changed.first().copied().unwrap_or(0);
-        if let Err(e) = self.write_through_editor(&file, &new, &changed) {
-            return (false, e);
-        }
         let snippet = edit_snippet(&new, first, changed.len());
         (true, format!("edited {path}\n{snippet}"))
+    }
+
+    /// Applies one exact replacement to the editor's current text and saves it.
+    fn edit_through_editor(
+        &mut self,
+        file: &Path,
+        old_text: &str,
+        new_text: &str,
+        changed: &[usize],
+    ) -> Result<(String, String), String> {
+        let holders: Vec<PaneId> = self
+            .panes
+            .iter()
+            .filter(|(_, pane)| {
+                pane.kind() == PaneKind::Editor && pane.open_file_text(file).is_some()
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        let target = self.reveal_editor()?;
+        let targets = if holders.is_empty() {
+            vec![target]
+        } else {
+            holders
+        };
+        let mut texts = None;
+        for id in targets {
+            let mut ctx = Ctx::new();
+            let result = self
+                .panes
+                .get_mut(&id)
+                .and_then(|pane| pane.agent_edit(file, old_text, new_text, changed, &mut ctx));
+            self.process_requests(ctx.take_requests());
+            match result {
+                Some(Ok(actual)) => {
+                    texts.get_or_insert(actual);
+                }
+                Some(Err(e)) => {
+                    self.return_focus_to_agent();
+                    return Err(e);
+                }
+                None => return Err("no editor takes the change".to_string()),
+            }
+        }
+        self.return_focus_to_agent();
+        texts.ok_or_else(|| "no editor takes the change".to_string())
     }
 
     /// Replaces the text of a file through the editor: every editor that has the file open takes
@@ -835,13 +883,82 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::layout::Rect;
     use robotou_core::text_search::search;
+    use robotou_core::Pane;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     fn dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("robotou-tools-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    struct EditDuringReplace {
+        path: PathBuf,
+        first_read: AtomicBool,
+    }
+
+    impl Pane for EditDuringReplace {
+        fn kind(&self) -> PaneKind {
+            PaneKind::Placeholder("snapshot".into())
+        }
+
+        fn title(&self) -> String {
+            "snapshot".into()
+        }
+
+        fn render(&mut self, _area: Rect, _buf: &mut ratatui::buffer::Buffer, _focused: bool) {}
+
+        fn open_file_text(&self, path: &Path) -> Option<String> {
+            if !robotou_core::same_file(path, &self.path) {
+                return None;
+            }
+            if self.first_read.swap(false, Ordering::SeqCst) {
+                fs::write(&self.path, "pin\nkeep\n").unwrap();
+                Some("needle\nkeep\n".into())
+            } else {
+                Some("pin\nkeep\n".into())
+            }
+        }
+    }
+
+    #[test]
+    fn an_agent_edit_uses_text_changed_after_its_initial_read() {
+        let root = dir("edit-during-replace");
+        let file = root.join("a.txt");
+        fs::write(&file, "needle\nkeep\n").unwrap();
+        let mut app = App::new_with_root(&root);
+        let snapshot = app.ws.alloc_pane_id();
+        app.panes.insert(
+            snapshot,
+            Box::new(EditDuringReplace {
+                path: file.clone(),
+                first_read: AtomicBool::new(true),
+            }),
+        );
+
+        let (ok, result) = app.edit_tool(
+            &root,
+            &serde_json::json!({
+                "path": "a.txt",
+                "old_text": "keep",
+                "new_text": "agent"
+            }),
+        );
+
+        assert!(ok, "{result}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "pin\nagent\n");
+        assert_eq!(
+            app.panes
+                .values()
+                .filter(|pane| pane.kind() == PaneKind::Editor)
+                .find_map(|pane| pane.open_file_text(&file))
+                .as_deref(),
+            Some("pin\nagent\n")
+        );
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

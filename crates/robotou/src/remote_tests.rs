@@ -1414,6 +1414,77 @@ fn a_folder_missing_on_the_host_is_not_opened() {
 }
 
 #[test]
+fn replace_in_files_is_marked_unavailable_and_refused_on_hosts() {
+    new_host("replace-refused");
+    let mut app = remote_workspace_app(
+        &scratch("local-replace-refused"),
+        &scratch("cache-replace-refused"),
+    );
+
+    app.open_menu(1);
+    let Mode::Context(menu) = &app.mode else {
+        panic!("the Edit menu did not open");
+    };
+    assert!(menu
+        .items
+        .iter()
+        .any(|item| item.label == "Replace in files (not on hosts yet)"));
+
+    app.open_palette(">replace");
+    let Mode::Palette(palette) = &app.mode else {
+        panic!("the palette did not open");
+    };
+    assert!(palette
+        .rows
+        .iter()
+        .any(|row| row.label == "Replace in files (not on hosts yet)"));
+
+    app.mode = Mode::Normal;
+    app.execute("project.replace", Vec::new()).unwrap();
+    assert!(
+        matches!(app.mode, Mode::Normal),
+        "no command line was opened"
+    );
+    assert!(app.replacing.is_none());
+    assert!(message(&app).contains("does not work on hosts yet"));
+}
+
+#[test]
+fn a_local_preview_cannot_apply_after_a_host_workspace_opens() {
+    let local = scratch("local-replace-switch");
+    let file = local.join("a.txt");
+    std::fs::write(&file, "needle\n").unwrap();
+    let mut app = App::new_with_root(&local);
+    let (_server, link) = crate::agent_remote::server_for_tests();
+    app.local_link = Some(link);
+    app.execute(
+        "project.replace",
+        vec!["needle".into(), "--with".into(), "pin".into()],
+    )
+    .unwrap();
+    wait_until(&mut app, "replace preview never arrived", |app| {
+        app.panes
+            .values()
+            .any(|pane| pane.kind() == robotou_core::PaneKind::Replace)
+    });
+
+    new_host("replace-switch");
+    let (configured, transport) = app_with(probe_ok());
+    app.remote.transport = transport;
+    app.remote.hosts = configured.remote.hosts;
+    app.remote.open_files = open_host_files;
+    app.remote.cache_base = Some(scratch("cache-replace-switch"));
+    app.execute("remote.open", vec!["dev".into()]).unwrap();
+    settle(&mut app);
+    assert!(app.remote.workspace.is_some());
+
+    app.execute("project.replace_apply", vec!["0:0".into()])
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "needle\n");
+    assert!(!app.replace_is_applying());
+}
+
+#[test]
 fn saving_a_remote_file_writes_it_on_the_host() {
     let host = new_host("save");
     let mut app = remote_workspace_app(&scratch("local-b"), &scratch("cache-b"));

@@ -29,6 +29,7 @@ mod remote;
 mod remote_dirs;
 mod remote_files;
 mod remote_server;
+mod replace_files;
 mod run;
 mod ssh_password;
 mod statusbar;

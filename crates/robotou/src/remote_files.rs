@@ -695,7 +695,21 @@ impl App {
     /// rename is done; the local copies follow it, and then the editors.
     pub(crate) fn moved(&mut self, from: PathBuf, to: PathBuf) {
         if self.remote.workspace.is_none() {
+            self.replace_path_moved(&from, &to);
+            let destination = to.clone();
             self.broadcast(&PaneEvent::Moved { from, to });
+            let moved: Vec<String> = self
+                .panes
+                .values()
+                .flat_map(|pane| pane.open_file_paths())
+                .filter(|path| {
+                    path.starts_with(&destination) || robotou_core::same_file(path, &destination)
+                })
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect();
+            if !moved.is_empty() {
+                self.files_changed(&moved);
+            }
             return;
         }
         let root = self.files_root();

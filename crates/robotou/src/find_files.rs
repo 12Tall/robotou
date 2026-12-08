@@ -24,25 +24,29 @@ pub struct Finding {
     answer: Receiver<Result<String, String>>,
 }
 
-/// The regular expression for what was typed: the text itself, or with `--regex` a pattern. Without
-/// a capital letter in a text, capitals do not matter.
+/// The regular expression for a search text. Literal searches use smart case: capitals matter
+/// only when the text contains one.
+pub(crate) fn pattern_source(text: &str, regex: bool) -> String {
+    if regex {
+        text.to_string()
+    } else if text.chars().any(char::is_uppercase) {
+        regex::escape(text)
+    } else {
+        format!("(?i){}", regex::escape(text))
+    }
+}
+
+/// The regular expression for what was typed: the text itself, or with `--regex` a pattern.
 fn pattern(args: &[String]) -> Option<(String, String)> {
     let (regex, words) = match args.split_first() {
         Some((first, rest)) if first == "--regex" => (true, rest),
         _ => (false, args),
     };
     let text = words.join(" ");
-    if text.is_empty() {
-        return None;
-    }
-    let pattern = if regex {
-        text.clone()
-    } else if text.chars().any(char::is_uppercase) {
-        regex::escape(&text)
-    } else {
-        format!("(?i){}", regex::escape(&text))
-    };
-    Some((text, pattern))
+    (!text.is_empty()).then(|| {
+        let source = pattern_source(&text, regex);
+        (text, source)
+    })
 }
 
 /// The server's `path:line: text` rows as places under `root`, with their lines, and whether there

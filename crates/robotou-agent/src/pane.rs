@@ -1200,7 +1200,9 @@ impl Pane for AgentPane {
             | PaneEvent::Locations { .. }
             | PaneEvent::DebugMarks(_)
             | PaneEvent::Debug(_)
-            | PaneEvent::Sessions(_) => {}
+            | PaneEvent::Sessions(_)
+            | PaneEvent::ReplaceApplying
+            | PaneEvent::ReplaceResults { .. } => {}
         }
     }
 

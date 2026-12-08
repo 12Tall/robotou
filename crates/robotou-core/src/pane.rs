@@ -34,6 +34,8 @@ pub enum PaneKind {
     Problems,
     /// A list of locations: find usages or definitions.
     Usages,
+    /// A preview of replacements across project files.
+    Replace,
     /// Text-mode web browser with page tabs.
     Browser,
     /// SQLite connection, query draft and results.
@@ -67,6 +69,7 @@ impl PaneKind {
             PaneKind::Agent => "agent",
             PaneKind::Problems => "problems",
             PaneKind::Usages => "usages",
+            PaneKind::Replace => "replace",
             PaneKind::Browser => "browser",
             PaneKind::Sql => "sql",
             PaneKind::SqlPanel => "db",
@@ -97,7 +100,7 @@ impl PaneKind {
             PaneKind::Sessions => "sessions",
             PaneKind::Otp => "otp",
             PaneKind::Mail | PaneKind::MailPanel => "mail",
-            PaneKind::Usages | PaneKind::Placeholder(_) => return None,
+            PaneKind::Usages | PaneKind::Replace | PaneKind::Placeholder(_) => return None,
         })
     }
 }
@@ -169,6 +172,13 @@ pub enum PaneEvent {
     },
     /// The workspace's terminal sessions, for the Sessions tab.
     Sessions(Arc<crate::sessions::SessionsView>),
+    /// A replace preview has started writing its ticked files.
+    ReplaceApplying,
+    /// The result of applying a replace preview: its summary and a status by file index.
+    ReplaceResults {
+        summary: String,
+        files: Vec<(usize, String)>,
+    },
 }
 
 /// One entry of a context menu (the Esc which-key menu).
@@ -631,6 +641,10 @@ pub trait Pane {
     fn open_file_text(&self, _path: &std::path::Path) -> Option<String> {
         None
     }
+    /// A monotonic edit epoch of an open file. It advances even when undo restores the same text.
+    fn open_file_edit_epoch(&self, _path: &std::path::Path) -> Option<u64> {
+        None
+    }
     /// The page the active page tab shows, once it is loaded. `None` for panes that are not
     /// browsers, or while the page loads.
     fn page(&self) -> Option<PageSnapshot> {
@@ -655,6 +669,18 @@ pub trait Pane {
         _changed_lines: &[usize],
         _ctx: &mut Ctx,
     ) -> Option<Result<(), String>> {
+        None
+    }
+    /// Replaces one exact occurrence in the editor's current text, saves it, flashes
+    /// `changed_lines` and returns the text before and after the edit. `None` for other panes.
+    fn agent_edit(
+        &mut self,
+        _path: &std::path::Path,
+        _old_text: &str,
+        _new_text: &str,
+        _changed_lines: &[usize],
+        _ctx: &mut Ctx,
+    ) -> Option<Result<(String, String), String>> {
         None
     }
     /// Types a command line into the terminal session called `name`, creating that session when it

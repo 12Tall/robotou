@@ -23,6 +23,20 @@ pub const HIGHLIGHT_CONTEXT_LINES: usize = 200;
 /// A position as `(line, column)`, both zero based. The column counts chars, not cells.
 pub type Pos = (usize, usize);
 
+/// Converts byte ranges in `text` to the positions an editor buffer uses.
+pub fn lsp_ranges_for_bytes(text: &str, ranges: &[Range<usize>]) -> Vec<LspRange> {
+    let rope = Rope::from_str(text);
+    let pos = |byte| {
+        let char_index = rope.byte_to_char(byte);
+        let line = rope.char_to_line(char_index);
+        LspPos::new(line as u32, (char_index - rope.line_to_char(line)) as u32)
+    };
+    ranges
+        .iter()
+        .map(|range| LspRange::new(pos(range.start), pos(range.end)))
+        .collect()
+}
+
 /// Largest file that can be opened.
 pub const MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;
 /// Cells a tab occupies on screen; the Tab key inserts this many spaces.
@@ -392,6 +406,11 @@ impl Buffer {
     /// Identifier of the current text; changes with every edit.
     pub fn version(&self) -> u64 {
         self.version
+    }
+
+    /// Monotonic edit epoch; unlike [`Buffer::version`], undo never moves this backwards.
+    pub fn edit_epoch(&self) -> u64 {
+        self.next_version
     }
 
     /// Marks the text as changed: gives it a new version.

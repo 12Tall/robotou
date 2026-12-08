@@ -392,16 +392,8 @@ impl EditorPane {
         }
     }
 
-    /// Replaces the text of the file at `path` with `text` for an agent change: the buffer is opened
-    /// (or created when the file does not exist yet), only the changed part is replaced, as one undo
-    /// step, the file is saved and `changed` lines are flashed.
-    fn write_text(
-        &mut self,
-        path: &Path,
-        text: &str,
-        changed: &[usize],
-        ctx: &mut Ctx,
-    ) -> Result<(), String> {
+    /// The writable buffer for an agent change, opening or creating it when needed.
+    fn agent_buffer(&mut self, path: &Path) -> Result<usize, String> {
         let index = match self.buffers.iter().position(|b| {
             b.path
                 .as_deref()
@@ -425,6 +417,43 @@ impl EditorPane {
         if self.buffers[index].read_only {
             return Err(t!("{path} is read-only", path = path.display()));
         }
+        Ok(index)
+    }
+
+    /// Applies an agent's exact edit to the text that is current when the editor opens the file.
+    fn edit_text(
+        &mut self,
+        path: &Path,
+        old_text: &str,
+        new_text: &str,
+        changed: &[usize],
+        ctx: &mut Ctx,
+    ) -> Result<(String, String), String> {
+        let index = self.agent_buffer(path)?;
+        let old = self.buffers[index].rope.to_string();
+        let count = old.matches(old_text).count();
+        if count != 1 {
+            return Err(format!(
+                "old_text occurs {count} times in {}; it must occur exactly once",
+                path.display()
+            ));
+        }
+        let new = old.replacen(old_text, new_text, 1);
+        self.write_text(path, &new, changed, ctx)?;
+        Ok((old, new))
+    }
+
+    /// Replaces the text of the file at `path` with `text` for an agent change: the buffer is opened
+    /// (or created when the file does not exist yet), only the changed part is replaced, as one undo
+    /// step, the file is saved and `changed` lines are flashed.
+    fn write_text(
+        &mut self,
+        path: &Path,
+        text: &str,
+        changed: &[usize],
+        ctx: &mut Ctx,
+    ) -> Result<(), String> {
+        let index = self.agent_buffer(path)?;
         // The servers must see the text that is written, so the pending edits go first.
         self.flush_lsp(ctx);
         let buf = &mut self.buffers[index];
@@ -1163,7 +1192,9 @@ impl Pane for EditorPane {
             | PaneEvent::AgentToolResult { .. }
             | PaneEvent::AgentPreview { .. }
             | PaneEvent::Debug(_)
-            | PaneEvent::Sessions(_) => {}
+            | PaneEvent::Sessions(_)
+            | PaneEvent::ReplaceApplying
+            | PaneEvent::ReplaceResults { .. } => {}
             PaneEvent::DebugMarks(marks) => self.debug_marks = Arc::clone(marks),
             PaneEvent::Moved { from, to } => self.follow_move(from, to, ctx),
             PaneEvent::Removed(path) => self.close_removed(path, ctx),
@@ -1348,6 +1379,17 @@ impl Pane for EditorPane {
             .map(|b| b.rope.to_string())
     }
 
+    fn open_file_edit_epoch(&self, path: &Path) -> Option<u64> {
+        self.buffers
+            .iter()
+            .find(|b| {
+                b.path
+                    .as_deref()
+                    .is_some_and(|p| robotou_core::same_file(p, path))
+            })
+            .map(Buffer::edit_epoch)
+    }
+
     fn agent_write(
         &mut self,
         path: &Path,
@@ -1356,6 +1398,17 @@ impl Pane for EditorPane {
         ctx: &mut Ctx,
     ) -> Option<Result<(), String>> {
         Some(self.write_text(path, text, changed_lines, ctx))
+    }
+
+    fn agent_edit(
+        &mut self,
+        path: &Path,
+        old_text: &str,
+        new_text: &str,
+        changed_lines: &[usize],
+        ctx: &mut Ctx,
+    ) -> Option<Result<(String, String), String>> {
+        Some(self.edit_text(path, old_text, new_text, changed_lines, ctx))
     }
 
     fn wants_esc(&self) -> bool {

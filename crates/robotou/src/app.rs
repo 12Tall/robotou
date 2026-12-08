@@ -1,6 +1,6 @@
 //! Application state: tabs, panes, focus, modes and command dispatch.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -277,6 +277,14 @@ pub struct App {
     /// The robotou server on this machine, for the commands and jobs of a local workspace.
     /// A search of the project's text (`project find`) on its way.
     pub(crate) finding: Option<crate::find_files::Finding>,
+    /// A project-wide replacement preview or apply.
+    pub(crate) replacing: Option<crate::replace_files::Replacing>,
+    /// Changes whenever the local or remote workspace changes, invalidating previews.
+    pub(crate) workspace_generation: u64,
+    /// Per-path epochs used to notice even an open-then-close between replace preview and apply.
+    pub(crate) replace_open_epochs: HashMap<PathBuf, u64>,
+    /// The open-file set at the last epoch update.
+    pub(crate) replace_known_open: HashSet<PathBuf>,
     pub(crate) local_link: Option<std::sync::Arc<robotou_remote::HostLink>>,
     /// The user was told that the local server runs on a thread of robotou.
     told_on_a_thread: bool,
@@ -374,6 +382,10 @@ impl App {
             jumps_forward: Vec::new(),
             agent_jobs: Vec::new(),
             finding: None,
+            replacing: None,
+            workspace_generation: 0,
+            replace_open_epochs: HashMap::new(),
+            replace_known_open: HashSet::new(),
             local_link: None,
             told_on_a_thread: false,
             browser_config: String::new(),
@@ -710,6 +722,7 @@ impl App {
     /// Periodic work: pane ticks, status expiry and autosave. Returns true when the screen
     /// needs a redraw.
     pub fn tick(&mut self) -> bool {
+        self.refresh_replace_open_epochs();
         let mut dirty = self.poll_git_badge();
         dirty |= self.poll_plugins();
         dirty |= self.hover_tick(Instant::now());
@@ -740,6 +753,7 @@ impl App {
         dirty |= self.poll_remote();
         dirty |= self.poll_changes();
         dirty |= self.poll_finding();
+        dirty |= self.poll_replacing();
         dirty |= self.poll_lsp();
         dirty |= self.poll_debug();
         dirty |= self.poll_sessions();
@@ -882,6 +896,7 @@ impl App {
             pane.handle_key(key, &mut ctx);
         }
         self.process_requests(ctx.take_requests());
+        self.refresh_replace_open_epochs();
     }
 
     /// Alt+←/→: the focused pane's next or previous sub-tab; past its last or first one, the
@@ -947,6 +962,7 @@ impl App {
             pane.handle_event(&event, &mut ctx);
         }
         self.process_requests(ctx.take_requests());
+        self.refresh_replace_open_epochs();
     }
 
     pub(crate) fn process_requests(&mut self, requests: Vec<Request>) {
@@ -1026,6 +1042,12 @@ impl App {
         } else {
             self.files_root().join(path)
         };
+        if self.replace_writes_path(&path) {
+            self.notify(t!(
+                "that file is being replaced; open it when applying finishes"
+            ));
+            return;
+        }
         if is_sqlite(&path) {
             let arg = path.to_string_lossy().into_owned();
             // On a host the database is fetched first, which `sql connect` does; here it
@@ -1050,6 +1072,26 @@ impl App {
     /// Shows the code tab, focuses the editor that takes files and runs the editor command
     /// `command` with `args` in it (`editor.open_path` or `editor.open_scratch`).
     pub(crate) fn show_in_editor(&mut self, command: &str, args: Vec<String>) {
+        let opens_file = matches!(
+            command,
+            "editor.open_path" | "editor.open_at" | "editor.open_remote_copy"
+        );
+        if opens_file
+            && args.first().is_some_and(|arg| {
+                let path = PathBuf::from(arg);
+                let path = if path.is_absolute() {
+                    path
+                } else {
+                    self.files_root().join(path)
+                };
+                self.replace_writes_path(&path)
+            })
+        {
+            self.notify(t!(
+                "that file is being replaced; open it when applying finishes"
+            ));
+            return;
+        }
         if !self.allow_leave_focused() {
             return;
         }
@@ -1076,6 +1118,7 @@ impl App {
             pane.run_command(command, &args, &mut ctx);
         }
         self.process_requests(ctx.take_requests());
+        self.refresh_replace_open_epochs();
         if let Some(path) =
             opened.filter(|_| matches!(command, "editor.open_path" | "editor.open_at"))
         {
@@ -1152,9 +1195,11 @@ impl App {
                 .is_some_and(|pane| pane.run_command(id, args, &mut ctx));
             self.process_requests(ctx.take_requests());
             if handled {
+                self.refresh_replace_open_epochs();
                 return true;
             }
         }
+        self.refresh_replace_open_epochs();
         false
     }
 
@@ -1503,6 +1548,7 @@ impl App {
                     | "menu.open"
                     | "context.open"
                     | "pane.send_esc"
+                    | "project.replace_apply"
                     | "session.save"
                     | "remote.open"
                     | "remote.close"
@@ -1628,6 +1674,8 @@ impl App {
             id if id.starts_with("settings.") => self.run_settings_command(id, args)?,
             "goto.file" => self.open_palette(""),
             "project.find" => self.find_in_files(&args),
+            "project.replace" => self.replace_in_files(&args),
+            "project.replace_apply" => self.apply_replace(&args),
             // `cmdline.open` and `menu.open` were the command line and the shortcut menu,
             // which the palette replaced; user keymaps may still name them.
             "palette.open" | "cmdline.open" | "menu.open" => {
@@ -1771,6 +1819,9 @@ impl App {
                 self.load_named(&name)?;
                 self.notify(t!("loaded session {name}", name));
             }
+            "app.quit" | "app.detach" if self.replace_is_applying() => {
+                self.notify(t!("replacements are still being applied"));
+            }
             "app.quit" | "app.detach" => {
                 let unsaved = self.unsaved_files();
                 if !unsaved.is_empty() && !self.quit_armed {
@@ -1816,6 +1867,21 @@ impl App {
             id if id.starts_with("sessions.") => self.sessions_command(id, &args)?,
             "nav.back" => self.nav_back(),
             "nav.forward" => self.nav_forward(),
+            "editor.open_path" | "editor.open_at" | "editor.open_remote_copy"
+                if args.first().is_some_and(|arg| {
+                    let path = PathBuf::from(arg);
+                    let path = if path.is_absolute() {
+                        path
+                    } else {
+                        self.files_root().join(path)
+                    };
+                    self.replace_writes_path(&path)
+                }) =>
+            {
+                self.notify(t!(
+                    "that file is being replaced; open it when applying finishes"
+                ));
+            }
             other => {
                 if !self.offer_to_panes(other, &args) {
                     bail!(t!("unknown command: {other}", other));
@@ -1873,7 +1939,7 @@ impl App {
     /// `files.changed`, from the files tree's watch: these paths changed (`*`: anything may
     /// have). Open files follow (here from disk, in a remote workspace from the host), and the
     /// git panel and the tree's badges refresh.
-    fn files_changed(&mut self, args: &[String]) {
+    pub(crate) fn files_changed(&mut self, args: &[String]) {
         self.plugin_files_changed(args);
         let all = args.iter().any(|a| a == "*");
         let paths: Vec<PathBuf> = args
@@ -2003,6 +2069,14 @@ impl App {
             }
             Focus::Center => {
                 let id = self.ws.active_tab().focus;
+                if self
+                    .panes
+                    .get(&id)
+                    .is_some_and(|pane| pane.kind() == PaneKind::Replace)
+                    && self.replace_is_applying()
+                {
+                    bail!(t!("replacements are still being applied"));
+                }
                 // A console with a draft asks once: the draft goes with it.
                 let has_draft = self.panes.get(&id).is_some_and(|p| {
                     p.kind() == PaneKind::Sql
@@ -2056,6 +2130,7 @@ impl App {
                 self.panes.remove(&id);
             }
         }
+        self.refresh_replace_open_epochs();
         Ok(())
     }
 
@@ -2316,6 +2391,9 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("project.find", "Find a text in the project's files")
             .slash("project find")
             .args("[--regex] <text>"),
+        CommandSpec::new("project.replace", "Replace a text in the project's files")
+            .slash("project replace")
+            .args("[--regex] <text> --with <new text>"),
         CommandSpec::new("editor.save", "Save file").slash("editor save"),
         CommandSpec::new("editor.overwrite", "Save file over changes made on disk")
             .slash("editor overwrite"),

@@ -573,6 +573,10 @@ impl App {
     /// relative folders are in the home folder), else the profile's root, or the home folder of
     /// a destination that no profile names.
     pub(crate) fn remote_open_at(&mut self, target: &str, root: Option<String>) {
+        if self.replace_is_applying() {
+            self.notify(t!("replacements are still being applied"));
+            return;
+        }
         let (destination, mut pending) = match self.remote.hosts.iter().find(|h| h.id == target) {
             Some(profile) => (
                 profile.destination.clone(),
@@ -700,6 +704,9 @@ impl App {
         windows: bool,
         link: Option<Arc<robotou_remote::HostLink>>,
     ) -> Result<(), String> {
+        if self.replace_is_applying() {
+            return Err(t!("replacements are still being applied"));
+        }
         let base = self
             .remote
             .cache_base()
@@ -793,6 +800,7 @@ impl App {
             "agent.remote_mode",
             vec![format!("{destination}:{root}"), os.to_string()],
         );
+        self.workspace_changed();
         self.remote.workspace = Some(RemoteWorkspace {
             destination: destination.to_string(),
             server,
@@ -1138,8 +1146,13 @@ impl App {
 
     /// `remote close`: back to the local files tree. The connection stays.
     pub(crate) fn remote_close(&mut self) {
+        if self.replace_is_applying() {
+            self.notify(t!("replacements are still being applied"));
+            return;
+        }
         match self.remote.workspace.take() {
             Some(ws) => {
+                self.workspace_changed();
                 self.tell_sql_panes(false);
                 let _ = self.run_agent_command("agent.remote_mode", Vec::new());
                 self.close_remote_terminals(&ws.terminals);

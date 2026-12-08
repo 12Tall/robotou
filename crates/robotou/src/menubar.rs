@@ -58,20 +58,28 @@ fn entries(app: &App, index: usize) -> Vec<(&'static str, &'static str, Applies)
             ]);
             list
         }
-        1 => vec![
-            ("Undo", "editor.undo", Text),
-            ("Redo", "editor.redo", Text),
-            ("Cut", "editor.cut", Text),
-            ("Copy", "editor.copy", Text),
-            ("Paste", "editor.paste", Text),
-            ("Find", "editor.find", Text),
-            ("Replace", "editor.replace", Text),
-            ("Find in files", "project.find", Always),
-            ("Duplicate line", "editor.duplicate_line", Text),
-            ("Comment", "editor.toggle_comment", Editor),
-            ("Format", "lsp.format", Editor),
-            ("Rename", "lsp.rename", Editor),
-        ],
+        1 => {
+            let replace = if app.remote.workspace.is_some() {
+                "Replace in files (not on hosts yet)"
+            } else {
+                "Replace in files"
+            };
+            vec![
+                ("Undo", "editor.undo", Text),
+                ("Redo", "editor.redo", Text),
+                ("Cut", "editor.cut", Text),
+                ("Copy", "editor.copy", Text),
+                ("Paste", "editor.paste", Text),
+                ("Find", "editor.find", Text),
+                ("Replace", "editor.replace", Text),
+                ("Find in files", "project.find", Always),
+                (replace, "project.replace", Always),
+                ("Duplicate line", "editor.duplicate_line", Text),
+                ("Comment", "editor.toggle_comment", Editor),
+                ("Format", "lsp.format", Editor),
+                ("Rename", "lsp.rename", Editor),
+            ]
+        }
         2 => vec![
             ("Files panel", "panel.toggle_files", Always),
             ("Git panel", "panel.toggle_git", Always),
@@ -137,6 +145,7 @@ pub fn chrome(app: &App) -> Vec<&'static str> {
         "Ports: forward one here…",
         "Terminal on the host",
         "Close remote workspace",
+        "Replace in files (not on hosts yet)",
         "not here: focus an editor",
     ]);
     out

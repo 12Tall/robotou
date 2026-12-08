@@ -1080,7 +1080,9 @@ impl Pane for TerminalPane {
             | PaneEvent::AgentPreview { .. }
             | PaneEvent::DebugMarks(_)
             | PaneEvent::Debug(_)
-            | PaneEvent::Sessions(_) => Ok(()),
+            | PaneEvent::Sessions(_)
+            | PaneEvent::ReplaceApplying
+            | PaneEvent::ReplaceResults { .. } => Ok(()),
         };
         if let Err(message) = result {
             ctx.notify(message);
