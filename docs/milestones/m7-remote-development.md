@@ -114,11 +114,13 @@ connection states and detecting a dropped connection (M7.3, the long-lived termi
         so a result from a cancelled or replaced attempt is dropped; there is one worker per
         connection; states are Disconnected, Connecting, Connected, AuthRequired, Unreachable and
         Failed.
-  - [x] Reconnecting: an unreachable or timed-out host is tried again after a delay that doubles
-        from 1 s to a 30 s cap, with ±20% jitter, and resets after a success. Host key, login and
-        other failures are never retried. A disconnect, or turning auto-reconnect off, drops a
-        pending retry, and there is still only one attempt at a time. The retry time is checked in
-        `poll` (no sleeping threads), and `retry_in` gives the UI its countdown.
+  - [x] Reconnecting: an unreachable or timed-out host is tried again after 1 s, 2 s and 4 s,
+        then (as extended after M8) about once a minute for as long as it is only unreachable,
+        always with ±20% jitter and resetting after a success. The slow tries cannot ask the user;
+        host key and login failures stop with action needed. A disconnect, closing the workspace,
+        or turning auto-reconnect off stops a pending or running automatic try, and there is still
+        only one attempt at a time. The retry time is checked in `poll` (no sleeping threads), and
+        `retry_in` gives the UI its countdown.
   - [x] Per-service states (terminal, tasks, files) arrived with those services (M7.2–M7.4).
         Detecting a dropped connection while connected needs a long-lived channel: since M8 the one
         to the host's server.
@@ -290,8 +292,11 @@ after quitting. Closing the workspace left the tmux session on the host.
       It does so only when the connection was lost (`ssh` exit 255 or a signal), after 1 s
       doubling to 30 s, with the wait reset once a run lasts 5 s. Any other exit ends it for
       good. The sub-tab shows `(reconnecting in Ns)` or `(ended)`, and the screen gets a note.
-      Input typed while it is down is dropped (offline input suspension). Resizing goes to the
-      current client; tmux redraws on attach. Relaunchable sessions aren't saved in sessions.
+      Since the shared M8 connection became the one owner of login retries, an ended host terminal
+      waits for that connection and reattaches once when it comes back; a shell that really ended
+      stays ended. Input typed while it is down is dropped (offline input suspension). Resizing
+      goes to the current client; tmux redraws on attach. Relaunchable sessions aren't saved in
+      sessions.
 - [x] Connection state where it is seen: the status line shows it with the retry countdown, and each
       terminal its own. ~~Connection dock and recovery logs~~: not built; nothing has needed them.
 - [ ] (plan: NET-FAULT) Tests of long interruptions, VPN changes and reopening the IDE on a real network fault

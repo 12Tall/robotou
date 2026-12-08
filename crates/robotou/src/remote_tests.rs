@@ -87,6 +87,19 @@ fn settle(app: &mut App) {
     app.tick();
 }
 
+fn settle_connection_at(app: &mut App, now: Instant) {
+    let start = Instant::now();
+    loop {
+        let connection = app.remote.connection.as_mut().unwrap();
+        connection.poll_at(now);
+        if connection.state() != &ConnectionState::Connecting {
+            return;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "no result");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 fn status_line(app: &mut App) -> String {
     let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
     terminal.draw(|frame| ui::render(frame, app)).unwrap();
@@ -479,6 +492,168 @@ fn an_unreachable_host_shows_a_retry_countdown() {
     let line = status_line(&mut app);
     assert!(line.contains("SSH dev: unreachable"), "{line}");
     assert!(line.contains("retry in "), "{line}");
+}
+
+#[test]
+fn after_the_quick_retries_the_status_says_it_keeps_trying_and_how_to_try_now() {
+    let (mut app, fake) = app_with(Err(SshError::Unreachable("Connection timed out".into())));
+    app.execute("ssh.connect", vec!["dev".into()]).unwrap();
+    settle(&mut app);
+    for _ in 0..robotou_core::RECONNECT_TRIES {
+        app.remote
+            .connection
+            .as_mut()
+            .unwrap()
+            .poll_at(Instant::now() + Duration::from_secs(600));
+        settle(&mut app);
+    }
+
+    let line = status_line(&mut app);
+    assert!(line.contains("still trying"), "{line}");
+    assert!(line.contains("next try in "), "{line}");
+    assert!(line.contains("ssh connect dev tries now"), "{line}");
+    assert_eq!(fake.destinations.lock().unwrap().len(), 4);
+}
+
+#[test]
+fn slow_retries_do_not_open_password_or_host_key_prompts() {
+    let (mut app, _) = app_with(Err(SshError::Unreachable("Connection timed out".into())));
+    let askpass = Arc::new(robotou_remote::Askpass::new("robotou".into()));
+    app.remote.askpass = Some(askpass.clone());
+    app.execute("ssh.connect", vec!["dev".into()]).unwrap();
+    settle(&mut app);
+    for _ in 0..robotou_core::RECONNECT_TRIES {
+        app.remote
+            .connection
+            .as_mut()
+            .unwrap()
+            .poll_at(Instant::now() + Duration::from_secs(600));
+        settle(&mut app);
+    }
+    assert!(app.remote.connection.as_ref().unwrap().retrying_slowly());
+
+    let _code = askpass.ask_code("deb@dev", "(deb@dev) Verification code: ");
+    app.tick();
+    assert!(matches!(app.mode, Mode::Normal));
+    askpass.forget("deb@dev");
+
+    askpass.want(
+        "deb@dev",
+        robotou_remote::Wanted {
+            who: "deb@dev".into(),
+            ..Default::default()
+        },
+    );
+    app.tick();
+    assert!(matches!(app.mode, Mode::Normal));
+    askpass.forget("deb@dev");
+
+    askpass.ask_about(
+        "deb@dev",
+        robotou_remote::NewKey {
+            host: "dev".into(),
+            kind: "ED25519".into(),
+            fingerprint: "SHA256:abc".into(),
+        },
+    );
+    app.tick();
+    assert!(matches!(app.mode, Mode::Normal));
+    askpass.forget("deb@dev");
+}
+
+#[test]
+fn quitting_stops_a_pending_reconnect() {
+    let (mut app, fake) = app_with(Err(SshError::Unreachable("Connection timed out".into())));
+    app.execute("ssh.connect", vec!["dev".into()]).unwrap();
+    settle(&mut app);
+    app.execute("app.quit", Vec::new()).unwrap();
+    assert!(app.quit);
+
+    app.remote
+        .connection
+        .as_mut()
+        .unwrap()
+        .poll_at(Instant::now() + Duration::from_secs(3600));
+    assert_eq!(fake.destinations.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_forward_without_a_workspace_uses_the_replacement_connection() {
+    use robotou_remote::server_files::Link;
+    use std::io::{Read, Write};
+
+    let (_old_run, old) = crate::agent_remote::server_for_tests();
+    let (old_client, _) = old.client().unwrap();
+    let (_fresh_run, fresh) = crate::agent_remote::server_for_tests();
+    let (fresh_client, _) = fresh.client().unwrap();
+    let clients = Mutex::new(std::collections::VecDeque::from([
+        old_client.clone(),
+        fresh_client.clone(),
+    ]));
+    let shared = Arc::new(robotou_remote::HostLink::new(move || {
+        clients
+            .lock()
+            .unwrap()
+            .pop_front()
+            .map(Link::client)
+            .ok_or_else(|| std::io::Error::other("extra login"))
+    }));
+    let links = Mutex::new(std::collections::VecDeque::from([
+        shared,
+        Arc::clone(&fresh),
+    ]));
+    let (mut app, _) = app_with(probe_ok());
+    app.remote.linker = Some(Arc::new(move |_, _, _| {
+        Ok(links.lock().unwrap().pop_front())
+    }));
+    app.execute("ssh.connect", vec!["dev".into()]).unwrap();
+    settle(&mut app);
+    assert!(app.remote.workspace.is_none());
+
+    let remote = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let remote_port = remote.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in remote.incoming().take(2) {
+            let _ = stream.unwrap().write_all(b"ready");
+        }
+    });
+    let local = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let local_port = local.local_addr().unwrap().port();
+    app.forward_rule(
+        robotou_remote::forward::ForwardRule {
+            local: local_port,
+            host: "127.0.0.1".into(),
+            remote: remote_port,
+        },
+        Some(local),
+    );
+    let read_banner = || -> std::io::Result<[u8; 5]> {
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", local_port))?;
+        stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let mut bytes = [0; 5];
+        stream.read_exact(&mut bytes)?;
+        Ok(bytes)
+    };
+    assert_eq!(read_banner().unwrap(), *b"ready");
+
+    old_client.stop().unwrap();
+    let start = Instant::now();
+    while !old_client.is_closed() {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    app.poll_remote();
+    settle(&mut app);
+    assert!(matches!(
+        app.remote.connection.as_ref().unwrap().state(),
+        ConnectionState::Connected(_)
+    ));
+    let after = read_banner();
+    fresh_client.stop().unwrap();
+    assert_eq!(
+        after.expect("forward stayed on the dead connection"),
+        *b"ready"
+    );
 }
 
 #[test]
@@ -1180,7 +1355,7 @@ fn reconnect_leaves_unsent_and_unsaved_text_and_queued_saves_alone() {
 
 #[cfg(unix)]
 #[test]
-fn a_terminal_retry_does_not_block_a_ready_manual_reconnect() {
+fn a_terminal_waits_without_an_extra_login_and_reattaches_after_automatic_handoff() {
     use robotou_core::Pane;
     use robotou_remote::server_files::Link;
     use std::sync::atomic::AtomicUsize;
@@ -1189,32 +1364,41 @@ fn a_terminal_retry_does_not_block_a_ready_manual_reconnect() {
     let (old_client, _) = old.client().unwrap();
     let (_fresh_run, fresh) = crate::agent_remote::server_for_tests();
     let (fresh_client, _) = fresh.client().unwrap();
-    let (entered, started) = std::sync::mpsc::channel();
-    let (release, held) = std::sync::mpsc::channel();
-    let held = Mutex::new(held);
-    let opens = AtomicUsize::new(0);
+    let opens = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&opens);
     let shared = Arc::new(robotou_remote::HostLink::new({
         let old_client = old_client.clone();
-        let fresh_client = fresh_client.clone();
         move || {
-            if opens.fetch_add(1, Ordering::SeqCst) == 0 {
-                return Ok(Link::client(old_client.clone()));
+            if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+                Ok(Link::client(old_client.clone()))
+            } else {
+                Err(std::io::Error::other("a terminal tried another login"))
             }
-            entered.send(()).unwrap();
-            held.lock().unwrap().recv().unwrap();
-            Ok(Link::client(fresh_client.clone()))
         }
     }));
-    let (settings, fake) = app_with(probe_ok());
+    let links = Mutex::new(std::collections::VecDeque::from([
+        Arc::clone(&shared),
+        Arc::clone(&fresh),
+    ]));
+    let (settings, _) = app_with(probe_ok());
+    let ssh = Arc::new(SwitchSsh {
+        down: AtomicBool::new(false),
+        runs: AtomicUsize::new(0),
+    });
     let local = scratch("terminal-handoff-local");
     let mut app = App::new_with_root(&local);
-    app.remote.transport = fake;
+    app.remote.transport = ssh.clone();
     app.remote.hosts = settings.remote.hosts.clone();
     app.remote.open_files = open_host_files_on_connection;
     app.remote.cache_base = Some(scratch("terminal-handoff-cache"));
-    app.remote.linker = Some(Arc::new({
-        let shared = Arc::clone(&shared);
-        move |_, _, _| Ok(Some(Arc::clone(&shared)))
+    app.remote.linker = Some(Arc::new(move |_, _, _| {
+        Ok(Some(
+            links
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("one server link per connection"),
+        ))
     }));
     app.execute("remote.open", vec!["dev".into()]).unwrap();
     settle(&mut app);
@@ -1232,6 +1416,7 @@ fn a_terminal_retry_does_not_block_a_ready_manual_reconnect() {
         Duration::from_millis(100),
     )
     .unwrap();
+    ssh.down.store(true, Ordering::SeqCst);
     old_client.stop().unwrap();
     let since = Instant::now();
     while !old_client.is_closed() {
@@ -1255,40 +1440,59 @@ fn a_terminal_retry_does_not_block_a_ready_manual_reconnect() {
         let shared = Arc::clone(&shared);
         std::thread::spawn(move || shared.client().is_ok())
     };
-    started.recv_timeout(Duration::from_secs(10)).unwrap();
-    app.remote.linker = Some(Arc::new(move |_, _, _| Ok(Some(Arc::clone(&fresh)))));
-    app.execute("ssh.connect", vec!["deb@dev".into()]).unwrap();
-    let since = Instant::now();
-    loop {
-        let conn = app.remote.connection.as_mut().unwrap();
-        conn.poll();
-        if matches!(conn.state(), ConnectionState::Connected(_)) {
-            break;
-        }
-        assert!(since.elapsed() < Duration::from_secs(10));
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    // The manual connection is ready, and the terminal retry is due on this tick.
-    std::thread::sleep(Duration::from_millis(150));
-    let rescuer = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_secs(1));
-        release.send(()).unwrap();
+    assert!(!worker.join().unwrap());
+    assert_eq!(opens.load(Ordering::SeqCst), 1);
+
+    wait_until(&mut app, "the lost connection was not noticed", |app| {
+        matches!(
+            app.remote
+                .connection
+                .as_ref()
+                .map(|connection| connection.state()),
+            Some(ConnectionState::Unreachable(_))
+        )
     });
+    let mut now = Instant::now();
+    for _ in 0..robotou_core::RECONNECT_TRIES {
+        now += Duration::from_secs(600);
+        app.remote.connection.as_mut().unwrap().poll_at(now);
+        settle_connection_at(&mut app, now);
+    }
+    assert!(app.remote.connection.as_ref().unwrap().retrying_slowly());
+    ssh.down.store(false, Ordering::SeqCst);
+    now += Duration::from_secs(600);
+    app.remote.connection.as_mut().unwrap().poll_at(now);
+    settle_connection_at(&mut app, now);
+    app.poll_remote();
+
+    wait_until(
+        &mut app,
+        "the connection did not come back by itself",
+        |app| {
+            app.remote.connection.as_ref().is_some_and(|connection| {
+                matches!(connection.state(), ConnectionState::Connected(_))
+                    && connection.generation() == 2
+            })
+        },
+    );
+    std::thread::sleep(Duration::from_millis(150));
     let tick_started = Instant::now();
     app.tick();
     let elapsed = tick_started.elapsed();
-    rescuer.join().unwrap();
-    assert!(worker.join().unwrap());
     assert!(Arc::ptr_eq(
         &shared,
         &app.remote.connection.as_ref().unwrap().link().unwrap()
     ));
+    assert_eq!(opens.load(Ordering::SeqCst), 1);
     fresh_client.stop().unwrap();
-    assert!(elapsed < Duration::from_millis(500), "the UI tick waited {elapsed:?} for the obsolete opener before handing off the ready connection");
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "the UI tick waited {elapsed:?} while handing off the ready connection"
+    );
 }
 
 #[test]
-fn a_background_reopen_does_not_leave_language_servers_failed() {
+fn the_connection_handoff_restarts_failed_language_servers_without_a_background_login() {
     use robotou_lsp::testing::{fake_spawner, FakeOpts};
     use robotou_lsp::{LspConfig, LspManager, ServerState};
     use std::sync::atomic::AtomicUsize;
@@ -1369,11 +1573,10 @@ fn a_background_reopen_does_not_leave_language_servers_failed() {
         .unwrap();
     app.poll_lsp();
     assert!(matches!(app.lsp.status()[0].state, ServerState::Failed(_)));
-    // A file/git/forward worker can reopen the shared link before the manual login finishes.
-    let (reopened, _) = shared.client().unwrap();
-    assert!(reopened.list().is_ok());
-    assert_eq!(shared.generation(), 2);
-    assert_eq!(opens.load(Ordering::SeqCst), 2);
+    // Files, git, forwards and terminals wait for the connection owner instead of logging in.
+    assert!(shared.client().is_err());
+    assert_eq!(shared.generation(), 1);
+    assert_eq!(opens.load(Ordering::SeqCst), 1);
     let (_fresh_run, fresh) = crate::agent_remote::server_for_tests();
     let (fresh_client, _) = fresh.client().unwrap();
     app.remote.linker = Some(Arc::new(move |_, _, _| Ok(Some(Arc::clone(&fresh)))));
@@ -1383,9 +1586,10 @@ fn a_background_reopen_does_not_leave_language_servers_failed() {
         &shared,
         &app.remote.connection.as_ref().unwrap().link().unwrap()
     ));
+    assert_eq!(opens.load(Ordering::SeqCst), 1);
     assert!(
         !background_client.is_closed(),
-        "the live link must be retained"
+        "the unused background client must not be consumed"
     );
     let automatically_restarted = spawns.load(Ordering::SeqCst) == 2;
     let status = app.lsp.status();
@@ -1476,6 +1680,12 @@ fn reconnecting_an_ended_workspace_link_restarts_its_language_server() {
     new_host("lsp-reconnect");
     let (_old_run, shared) = crate::agent_remote::server_for_tests();
     let (old_client, _) = shared.client().unwrap();
+    let (_fresh_run, fresh) = crate::agent_remote::server_for_tests();
+    let (fresh_client, _) = fresh.client().unwrap();
+    let links = Mutex::new(std::collections::VecDeque::from([
+        Arc::clone(&shared),
+        Arc::clone(&fresh),
+    ]));
     let (settings, fake) = app_with(probe_ok());
     let local = scratch("lsp-reconnect-local");
     let mut app = App::new_with_root(&local);
@@ -1483,9 +1693,14 @@ fn reconnecting_an_ended_workspace_link_restarts_its_language_server() {
     app.remote.hosts = settings.remote.hosts.clone();
     app.remote.open_files = open_host_files_on_connection;
     app.remote.cache_base = Some(scratch("lsp-reconnect-cache"));
-    app.remote.linker = Some(Arc::new({
-        let shared = Arc::clone(&shared);
-        move |_, _, _| Ok(Some(Arc::clone(&shared)))
+    app.remote.linker = Some(Arc::new(move |_, _, _| {
+        Ok(Some(
+            links
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("one server link per connection"),
+        ))
     }));
     app.execute("remote.open", vec!["dev".into()]).unwrap();
     settle(&mut app);
@@ -1536,11 +1751,16 @@ fn reconnecting_an_ended_workspace_link_restarts_its_language_server() {
     app.poll_lsp();
     assert!(matches!(app.lsp.status()[0].state, ServerState::Failed(_)));
 
-    let (_fresh_run, fresh) = crate::agent_remote::server_for_tests();
-    let (fresh_client, _) = fresh.client().unwrap();
-    app.remote.linker = Some(Arc::new(move |_, _, _| Ok(Some(Arc::clone(&fresh)))));
-    app.execute("ssh.connect", vec!["deb@dev".into()]).unwrap();
-    settle(&mut app);
+    wait_until(
+        &mut app,
+        "the connection did not come back by itself",
+        |app| {
+            app.remote.connection.as_ref().is_some_and(|connection| {
+                matches!(connection.state(), ConnectionState::Connected(_))
+                    && connection.generation() == 2
+            })
+        },
+    );
 
     assert!(Arc::ptr_eq(
         &shared,
@@ -1558,12 +1778,67 @@ fn reconnecting_an_ended_workspace_link_restarts_its_language_server() {
 }
 
 #[test]
+fn closing_a_workspace_cancels_a_connection_check_started_by_its_files() {
+    struct Held {
+        runs: AtomicUsize,
+        started: std::sync::mpsc::Sender<()>,
+        finished: std::sync::mpsc::Sender<bool>,
+        release: AtomicBool,
+    }
+
+    impl Transport for Held {
+        fn run(
+            &self,
+            _destination: &str,
+            _remote_command: &str,
+            _timeout: Duration,
+            cancel: &AtomicBool,
+        ) -> Result<RunOutput, SshError> {
+            if self.runs.fetch_add(1, Ordering::SeqCst) > 0 {
+                self.started.send(()).unwrap();
+                while !cancel.load(Ordering::SeqCst) && !self.release.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                self.finished.send(cancel.load(Ordering::SeqCst)).unwrap();
+                return Err(SshError::Unreachable("offline".into()));
+            }
+            probe_ok()
+        }
+    }
+
+    new_host("close-cancels-file-check");
+    let (started, start) = std::sync::mpsc::channel();
+    let (finished, finish) = std::sync::mpsc::channel();
+    let ssh = Arc::new(Held {
+        runs: AtomicUsize::new(0),
+        started,
+        finished,
+        release: AtomicBool::new(false),
+    });
+    let mut app = remote_workspace_app_with(
+        &scratch("close-cancels-file-check-local"),
+        &scratch("close-cancels-file-check-cache"),
+        ssh.clone(),
+    );
+    app.remote_check_connection();
+    start.recv_timeout(Duration::from_secs(2)).unwrap();
+    app.execute("remote.close", Vec::new()).unwrap();
+    assert!(app.remote.workspace.is_none(), "close was accepted");
+    ssh.release.store(true, Ordering::SeqCst);
+    assert!(
+        finish.recv_timeout(Duration::from_secs(2)).unwrap(),
+        "the file-triggered attempt was not cancelled"
+    );
+}
+
+#[test]
 fn remote_open_shows_the_hosts_tree_and_close_brings_back_the_local_one() {
     new_host("tree");
     let local = scratch("local-a");
     std::fs::write(local.join("local.txt"), "").unwrap();
     let cache = scratch("cache-a");
-    let mut app = remote_workspace_app(&local, &cache);
+    let (_, fake) = app_with(probe_ok());
+    let mut app = remote_workspace_app_with(&local, &cache, fake.clone());
     let cache_root = cache.join("dev").join("home").join("deb").join("p");
     assert_eq!(app.files_root(), cache_root);
     assert_eq!(app.local_root(), local, "new terminals still start locally");
@@ -1582,6 +1857,11 @@ fn remote_open_shows_the_hosts_tree_and_close_brings_back_the_local_one() {
     assert!(app.remote.workspace.is_none());
     assert_eq!(app.files_root(), local);
     assert!(app.remote.connection.is_some(), "the connection stays");
+    let runs = fake.destinations.lock().unwrap().len();
+    let connection = app.remote.connection.as_mut().unwrap();
+    connection.reconnect();
+    connection.poll_at(Instant::now() + Duration::from_secs(3600));
+    assert_eq!(fake.destinations.lock().unwrap().len(), runs);
 }
 
 #[test]
@@ -4665,6 +4945,7 @@ fn mvp_gate_on_a_real_host() {
 /// `ssh` that answers the probe, or fails as an unreachable host while `down` is set.
 struct SwitchSsh {
     down: AtomicBool,
+    runs: AtomicUsize,
 }
 
 impl Transport for SwitchSsh {
@@ -4675,6 +4956,7 @@ impl Transport for SwitchSsh {
         _timeout: Duration,
         _cancel: &AtomicBool,
     ) -> Result<RunOutput, SshError> {
+        self.runs.fetch_add(1, Ordering::SeqCst);
         if self.down.load(Ordering::SeqCst) {
             return Err(SshError::Unreachable("Connection timed out".into()));
         }
@@ -4703,49 +4985,100 @@ fn screen_text_sized(app: &mut App, width: u16, height: u16) -> String {
 }
 
 #[test]
-fn a_debugger_that_loses_its_connection_has_the_app_reconnect() {
-    let (_host, mut app) = test_workspace("debug-reconnect");
+fn a_waiting_debugger_reattaches_after_the_connection_reaches_slow_retries() {
+    let host = new_host("debug-reconnect");
+    let (_old_run, shared) = crate::agent_remote::server_for_tests();
+    let (old_client, _) = shared.client().unwrap();
+    let (_fresh_run, fresh) = crate::agent_remote::server_for_tests();
+    let (fresh_client, _) = fresh.client().unwrap();
+    let links = Mutex::new(std::collections::VecDeque::from([
+        Arc::clone(&shared),
+        Arc::clone(&fresh),
+    ]));
+    let (settings, _) = app_with(probe_ok());
+    let ssh = Arc::new(SwitchSsh {
+        down: AtomicBool::new(false),
+        runs: AtomicUsize::new(0),
+    });
+    let mut app = App::new_with_root(&scratch("debug-reconnect-local"));
+    app.remote.transport = ssh.clone();
+    app.remote.hosts = settings.remote.hosts.clone();
+    app.remote.open_files = open_host_files_on_connection;
+    app.remote.cache_base = Some(scratch("debug-reconnect-cache"));
+    app.remote.linker = Some(Arc::new(move |_, _, _| {
+        Ok(Some(
+            links
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("one server link per connection"),
+        ))
+    }));
+    app.execute("remote.open", vec!["dev".into()]).unwrap();
+    settle(&mut app);
+    assert!(Arc::ptr_eq(
+        &shared,
+        &app.remote.workspace.as_ref().unwrap().host_link().unwrap()
+    ));
+    *host.link.lock().unwrap() = Some(Arc::clone(&shared));
+
     let lost = Arc::new(AtomicBool::new(false));
     let watch = Arc::clone(&lost);
+    let waiting_link = Arc::clone(&shared);
+    let first_generation = shared.generation();
     let (client, _) = robotou_dap::testing::fake_adapter();
     let client = client.with_connection_status(
-        Arc::new(move || watch.load(Ordering::SeqCst)),
+        Arc::new(move || {
+            watch.load(Ordering::SeqCst)
+                && (waiting_link.connected().is_none()
+                    || waiting_link.generation() == first_generation)
+        }),
         Arc::new(|| None),
     );
-    let launch = serde_json::json!({});
     app.debug.session = Some(robotou_dap::Session::start(
         client,
-        launch,
+        serde_json::json!({}),
         Default::default(),
     ));
-    let state = |app: &App| app.remote.connection.as_ref().unwrap().state().clone();
-    app.poll_debug();
-    assert!(matches!(state(&app), ConnectionState::Connected(_)));
+
+    ssh.down.store(true, Ordering::SeqCst);
+    old_client.stop().unwrap();
+    let start = Instant::now();
+    while !old_client.is_closed() {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(1));
+    }
     lost.store(true, Ordering::SeqCst);
     app.poll_debug();
-    assert!(
-        !matches!(state(&app), ConnectionState::Connected(_)),
-        "the connection was not checked"
-    );
     settle(&mut app);
-    assert!(matches!(state(&app), ConnectionState::Connected(_)));
-    app.poll_debug();
-    assert!(
-        matches!(state(&app), ConnectionState::Connected(_)),
-        "checked again at once"
-    );
-    // The new connection was lost too, before the debugger was back on it.
-    app.debug.check_again = app
-        .debug
-        .check_again
-        .map(|(_, wait)| (Instant::now(), wait));
-    app.poll_debug();
-    assert!(!matches!(state(&app), ConnectionState::Connected(_)));
-    let wait = app.debug.check_again.unwrap().1;
-    assert!(wait > crate::debug::CHECK_AGAIN, "the pauses grow");
-    lost.store(false, Ordering::SeqCst);
-    app.poll_debug();
-    assert!(app.debug.check_again.is_none());
+    let mut now = Instant::now();
+    for _ in 0..robotou_core::RECONNECT_TRIES {
+        now += Duration::from_secs(600);
+        app.remote.connection.as_mut().unwrap().poll_at(now);
+        settle_connection_at(&mut app, now);
+        app.poll_debug();
+    }
+    assert!(app.remote.connection.as_ref().unwrap().retrying_slowly());
+    assert!(app.debug.session.as_ref().unwrap().waiting());
+    assert_eq!(ssh.runs.load(Ordering::SeqCst), 5);
+
+    ssh.down.store(false, Ordering::SeqCst);
+    now += Duration::from_secs(600);
+    app.remote.connection.as_mut().unwrap().poll_at(now);
+    settle_connection_at(&mut app, now);
+    app.poll_remote();
+    wait_until(&mut app, "the debugger did not reattach", |app| {
+        app.debug
+            .session
+            .as_ref()
+            .is_some_and(|session| !session.waiting() && !session.ended())
+    });
+    for _ in 0..5 {
+        app.poll_debug();
+    }
+    assert_eq!(ssh.runs.load(Ordering::SeqCst), 6);
+    assert_eq!(shared.generation(), first_generation + 1);
+    fresh_client.stop().unwrap();
 }
 
 #[test]
@@ -4770,6 +5103,7 @@ fn offline_the_cached_copy_opens_and_its_save_goes_out_when_the_host_is_back() {
     // Next start, the host is unreachable: the copy opens anyway, and says so.
     let ssh = Arc::new(SwitchSsh {
         down: AtomicBool::new(false),
+        runs: AtomicUsize::new(0),
     });
     let mut app = remote_workspace_app_with(&local, &cache, ssh.clone());
     host.offline.store(true, Ordering::SeqCst);
@@ -4798,9 +5132,22 @@ fn offline_the_cached_copy_opens_and_its_save_goes_out_when_the_host_is_back() {
         "fn main() {}\n"
     );
 
-    // The host comes back: the retry connects, and the queued save goes out by itself.
+    // Run all three quick retries without waiting for their real delays.
+    let mut now = Instant::now();
+    for _ in 0..robotou_core::RECONNECT_TRIES {
+        now += Duration::from_secs(600);
+        app.remote.connection.as_mut().unwrap().poll_at(now);
+        settle_connection_at(&mut app, now);
+    }
+    assert!(app.remote.connection.as_ref().unwrap().retrying_slowly());
+
+    // The host comes back: the next slow retry connects, and the queued save goes out by itself.
     host.offline.store(false, Ordering::SeqCst);
     ssh.down.store(false, Ordering::SeqCst);
+    now += Duration::from_secs(600);
+    app.remote.connection.as_mut().unwrap().poll_at(now);
+    settle_connection_at(&mut app, now);
+    app.poll_remote();
     wait_until(&mut app, "the queued save never reached the host", |app| {
         state_of(app, "src/main.rs") == Some(crate::remote_files::CopyState::OnHost)
     });
@@ -5945,8 +6292,7 @@ struct RehearsalCycle {
 }
 
 /// A real App, robotou server, terminal and forward against an unprivileged sshd on loopback.
-/// The two long outages exceed the five-minute server-files waiter (which dominates the 60 s
-/// server opener, 30 s connection attempt, 15 s × 3 keepalive and retry backoffs).
+/// The two long outages run past the quick retries and through several once-a-minute tries.
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "starts its own sshd and rehearses two outages of more than five minutes"]
@@ -6224,8 +6570,9 @@ fn cut_and_frozen_connections_to_our_own_sshd_keep_the_remote_workspace() {
         if cycle.long {
             let connection = app.remote.connection.as_ref().unwrap();
             assert!(
-                connection.gave_up(),
-                "{} did not run every connection retry: {}",
+                connection.retrying_slowly()
+                    || matches!(connection.state(), ConnectionState::Connecting),
+                "{} did not keep trying after the quick retries: {}",
                 cycle.name,
                 status_line(&mut app)
             );
@@ -6259,18 +6606,7 @@ fn cut_and_frozen_connections_to_our_own_sshd_keep_the_remote_workspace() {
         );
         assert!(!host_during.contains(&unsaved));
 
-        let gave_up = app
-            .remote
-            .connection
-            .as_ref()
-            .is_some_and(|connection| connection.gave_up());
         fixture.relay.mend();
-        if gave_up {
-            // Three failed tries intentionally stop. This is the user's `ssh connect` after a
-            // long outage.
-            app.execute("ssh.connect", vec!["outage-host".into()])
-                .unwrap();
-        }
         let recovery_started = Instant::now();
         let terminal_answer = format!("shell-{}-kept42", cycle.name);
         let mut last_terminal_try = Instant::now() - Duration::from_secs(2);

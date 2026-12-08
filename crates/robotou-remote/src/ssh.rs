@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use robotou_core::t;
 use thiserror::Error;
 
-use crate::askpass::{Askpass, Ticket};
+use crate::askpass::{Askpass, RunEnd, Ticket};
 
 /// Connection settings passed to `ssh` on every run.
 #[derive(Debug, Clone)]
@@ -87,6 +87,10 @@ impl SshError {
     pub fn is_transient(&self) -> bool {
         matches!(self, SshError::Unreachable(_) | SshError::TimedOut)
     }
+}
+
+pub(crate) fn unanswered_authentication() -> SshError {
+    SshError::AuthRequired(t!("ssh needs an answer from the user"))
 }
 
 /// The result of a remote command that ran.
@@ -190,10 +194,32 @@ impl OpenSsh {
         (command, ticket)
     }
 
-    /// A run of [`OpenSsh::command`] is over; with `refused`, because the login was.
-    pub(crate) fn done(&self, ticket: Option<Ticket>, refused: bool) {
-        if let (Some(askpass), Some(ticket)) = (&self.options.askpass, ticket) {
-            askpass.done(ticket, refused);
+    /// A run of [`OpenSsh::command`] is over. Returns whether a run that may not ask had a
+    /// question robotou could not answer.
+    pub(crate) fn done(&self, ticket: Option<Ticket>, end: RunEnd) -> bool {
+        match (&self.options.askpass, ticket) {
+            (Some(askpass), Some(ticket)) => askpass.done(ticket, end),
+            _ => false,
+        }
+    }
+
+    /// Finishes a run and gives an unanswered noninteractive question precedence over its SSH
+    /// diagnostic. A successful run did not need that answer after all.
+    pub(crate) fn finish<T>(
+        &self,
+        ticket: Option<Ticket>,
+        result: Result<T, SshError>,
+    ) -> Result<T, SshError> {
+        let end = match &result {
+            Ok(_) => RunEnd::Succeeded,
+            Err(SshError::AuthRequired(_)) => RunEnd::Refused,
+            Err(_) => RunEnd::Failed,
+        };
+        let declined = self.done(ticket, end);
+        match result {
+            Err(SshError::Cancelled) => Err(SshError::Cancelled),
+            Err(_) if declined => Err(unanswered_authentication()),
+            other => other,
         }
     }
 
@@ -257,15 +283,21 @@ impl Transport for OpenSsh {
         check_destination(destination)?;
         let (mut command, ticket) =
             self.command(destination, self.args(destination, remote_command));
-        let mut child = command
+        let mut child = match command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|err| match err.kind() {
-                io::ErrorKind::NotFound => SshError::NotFound,
-                _ => SshError::Failed(err.to_string()),
-            })?;
+        {
+            Ok(child) => child,
+            Err(err) => {
+                self.done(ticket, RunEnd::Failed);
+                return Err(match err.kind() {
+                    io::ErrorKind::NotFound => SshError::NotFound,
+                    _ => SshError::Failed(err.to_string()),
+                });
+            }
+        };
         // Both pipes are drained on their own threads so a chatty command cannot fill one and
         // stall while we wait.
         let stdout = drain(child.stdout.take());
@@ -277,25 +309,21 @@ impl Transport for OpenSsh {
         };
         let status = match wait(&mut child, timeout, cancel, asking) {
             Ok(status) => status,
-            Err(err) => {
-                self.done(ticket, false);
-                return Err(err);
-            }
+            Err(err) => return self.finish(ticket, Err(err)),
         };
         let stdout = stdout.join().unwrap_or_default();
         let stderr = String::from_utf8_lossy(&stderr.join().unwrap_or_default()).into_owned();
         // 255 is ssh's own failure code: the connection or login failed.
-        if status == Some(255) {
-            let err = classify(&stderr);
-            self.done(ticket, matches!(err, SshError::AuthRequired(_)));
-            return Err(err);
-        }
-        self.done(ticket, false);
-        Ok(RunOutput {
-            status,
-            stdout,
-            stderr,
-        })
+        let result = if status == Some(255) {
+            Err(classify(&stderr))
+        } else {
+            Ok(RunOutput {
+                status,
+                stdout,
+                stderr,
+            })
+        };
+        self.finish(ticket, result)
     }
 }
 

@@ -100,6 +100,13 @@ pub struct NewKey {
 #[derive(Debug)]
 pub struct Ticket(String);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunEnd {
+    Succeeded,
+    Refused,
+    Failed,
+}
+
 struct Run {
     destination: String,
     until: Instant,
@@ -115,6 +122,8 @@ struct Run {
     code: bool,
     /// The user is waiting for this run, and can be asked for a code.
     may_ask: bool,
+    /// A run that may not ask had a question robotou could not answer.
+    declined: bool,
 }
 
 impl Run {
@@ -128,6 +137,7 @@ impl Run {
             other: false,
             code: false,
             may_ask: MAY_ASK.get(),
+            declined: false,
         }
     }
 }
@@ -323,24 +333,26 @@ impl Askpass {
         Some(Ticket(token))
     }
 
-    /// The run is over; with `refused`, because the login was. The password given last is then
-    /// wrong: the ones before it were taken, or `ssh` had not come as far.
-    pub(crate) fn done(&self, ticket: Ticket, refused: bool) {
+    /// The run is over. A refused login forgets the password given last; a successful one clears
+    /// a passphrase question that another method made unnecessary. Returns whether a run that may
+    /// not ask had a question robotou could not answer.
+    pub(crate) fn done(&self, ticket: Ticket, end: RunEnd) -> bool {
         let mut state = lock(&self.state);
         state.codes.remove(&ticket.0);
         let Some(mut run) = state.runs.remove(&ticket.0) else {
-            return;
+            return false;
         };
+        let declined = run.declined;
         // Another key or a password did it: the locked key is not needed.
-        if run.locked && !refused {
+        if run.locked && end == RunEnd::Succeeded {
             state.wanted.remove(&run.destination);
         }
-        let Some(who) = run.given.pop().filter(|_| refused) else {
-            return;
+        let Some(who) = run.given.pop().filter(|_| end == RunEnd::Refused) else {
+            return declined;
         };
         // Another password on the way was asked for after it, so this one was right.
         if !run.locked && state.wanted.contains_key(&run.destination) {
-            return;
+            return declined;
         }
         state
             .passwords
@@ -355,6 +367,7 @@ impl Askpass {
             };
             state.wanted.insert(run.destination, wanted);
         }
+        declined
     }
 }
 
@@ -434,7 +447,11 @@ fn wait_for_code(
     let mut state = lock(state);
     let now = Instant::now();
     let run = state.runs.get_mut(token)?;
-    if !run.may_ask || run.until <= now {
+    if !run.may_ask {
+        run.declined = true;
+        return None;
+    }
+    if run.until <= now {
         return None;
     }
     // Still this run's while it waits, and for what it asks next.
@@ -489,6 +506,7 @@ fn answer(state: &Mutex<State>, token: &str, question: &str) -> Option<Zeroizing
         if trusted.contains(&asked) {
             return Some(Zeroizing::new(asked.1.fingerprint));
         }
+        run.declined |= !run.may_ask;
         new_keys.insert(asked.0, asked.1);
         return None;
     }
@@ -506,6 +524,7 @@ fn answer(state: &Mutex<State>, token: &str, question: &str) -> Option<Zeroizing
                 Some(passphrase.clone())
             }
             None => {
+                run.declined |= !run.may_ask;
                 // The first one is asked about first.
                 if !run.locked {
                     run.locked = true;
@@ -522,10 +541,12 @@ fn answer(state: &Mutex<State>, token: &str, question: &str) -> Option<Zeroizing
         };
     }
     let Some(who) = asked_for(question) else {
+        run.declined |= !run.may_ask;
         run.other |= !run.given.is_empty();
         return None;
     };
     if run.given.iter().any(|given| given == who) {
+        run.declined |= !run.may_ask;
         return None;
     }
     match passwords.get(&(run.destination.clone(), who.to_string())) {
@@ -537,6 +558,7 @@ fn answer(state: &Mutex<State>, token: &str, question: &str) -> Option<Zeroizing
             Some(password.clone())
         }
         None => {
+            run.declined |= !run.may_ask;
             if !run.locked {
                 let password = Wanted {
                     who: who.to_string(),
@@ -724,7 +746,7 @@ mod tests {
         let (askpass, run) = with_run();
         let question = "deb@dev's password: ";
         assert_eq!(says(&askpass, &run, question), None);
-        askpass.done(run, true);
+        askpass.done(run, RunEnd::Refused);
         let wanted = askpass.take_wanted("dev").unwrap();
         assert_eq!((wanted.who.as_str(), wanted.wrong), ("deb@dev", false));
         assert_eq!(askpass.take_wanted("dev"), None, "told once");
@@ -733,7 +755,7 @@ mod tests {
         let run = another_run(&askpass, "two");
         assert_eq!(says(&askpass, &run, question).as_deref(), Some("s3cret"));
         assert_eq!(says(&askpass, &run, question), None, "once per run");
-        askpass.done(run, false);
+        askpass.done(run, RunEnd::Succeeded);
         assert_eq!(askpass.take_wanted("dev"), None);
         assert_eq!(says(&askpass, &Ticket("two".into()), question), None);
         assert_eq!(says(&askpass, &Ticket("made up".into()), question), None);
@@ -744,7 +766,7 @@ mod tests {
         let (askpass, run) = with_run();
         askpass.set("dev", "deb@dev", secret("wrong"));
         assert!(says(&askpass, &run, "deb@dev's password: ").is_some());
-        askpass.done(run, true);
+        askpass.done(run, RunEnd::Refused);
         assert!(askpass.take_wanted("dev").unwrap().wrong);
         let run = another_run(&askpass, "two");
         assert_eq!(says(&askpass, &run, "deb@dev's password: "), None);
@@ -756,7 +778,7 @@ mod tests {
         askpass.set("dev", "deb@dev", secret("inner"));
         assert_eq!(says(&askpass, &run, "u@jump's password: "), None);
         assert_eq!(says(&askpass, &run, "(u@jump) deb@dev's password: "), None);
-        askpass.done(run, true);
+        askpass.done(run, RunEnd::Refused);
         assert_eq!(askpass.take_wanted("dev").unwrap().who, "u@jump");
 
         // The jump host's is right, and the host behind it asks next: it is kept.
@@ -764,7 +786,7 @@ mod tests {
         askpass.set("dev", "u@jump", secret("outer"));
         assert!(says(&askpass, &run, "u@jump's password: ").is_some());
         assert_eq!(says(&askpass, &run, "deb@dev's password: "), None);
-        askpass.done(run, true);
+        askpass.done(run, RunEnd::Refused);
         let wanted = askpass.take_wanted("dev").unwrap();
         assert_eq!((wanted.who.as_str(), wanted.wrong), ("deb@dev", false));
         let run = another_run(&askpass, "two");
@@ -777,7 +799,7 @@ mod tests {
         askpass.set("dev", "deb@dev", secret("right"));
         assert!(says(&askpass, &run, "(deb@dev) Password: ").is_some());
         assert_eq!(says(&askpass, &run, "(deb@dev) Verification code: "), None);
-        askpass.done(run, true);
+        askpass.done(run, RunEnd::Refused);
         assert_eq!(askpass.take_wanted("dev"), None);
     }
 
@@ -790,7 +812,7 @@ mod tests {
         let key = "/home/deb/.ssh/id_ed25519";
         assert_eq!(says(&askpass, &run, LOCKED), None);
         assert_eq!(says(&askpass, &run, "deb@dev's password: "), None);
-        askpass.done(run, true);
+        askpass.done(run, RunEnd::Refused);
         let wanted = askpass.take_wanted("dev").unwrap();
         assert!(wanted.passphrase && !wanted.wrong);
         assert_eq!(wanted.who, key);
@@ -801,7 +823,7 @@ mod tests {
         let run = another_run(&askpass, "two");
         assert_eq!(says(&askpass, &run, LOCKED).as_deref(), Some("wrong"));
         assert_eq!(says(&askpass, &run, LOCKED), None);
-        askpass.done(run, true);
+        askpass.done(run, RunEnd::Refused);
         let wanted = askpass.take_wanted("dev").unwrap();
         assert!(wanted.passphrase && wanted.wrong);
 
@@ -809,7 +831,7 @@ mod tests {
         for token in ["three", "four"] {
             let run = another_run(&askpass, token);
             assert_eq!(says(&askpass, &run, LOCKED).as_deref(), Some("right"));
-            askpass.done(run, false);
+            askpass.done(run, RunEnd::Succeeded);
             assert_eq!(askpass.take_wanted("dev"), None);
         }
 
@@ -818,7 +840,7 @@ mod tests {
         let run = another_run(&askpass, "five");
         assert_eq!(says(&askpass, &run, LOCKED), None);
         assert_eq!(says(&askpass, &run, "deb@dev's password: "), None);
-        askpass.done(run, true);
+        askpass.done(run, RunEnd::Refused);
         assert_eq!(askpass.take_wanted("dev").unwrap().who, "deb@dev");
 
         askpass.forget("dev");
@@ -832,7 +854,7 @@ mod tests {
         askpass.set("dev", "deb@dev", secret("right"));
         assert_eq!(says(&askpass, &run, LOCKED), None);
         assert!(says(&askpass, &run, "deb@dev's password: ").is_some());
-        askpass.done(run, false);
+        askpass.done(run, RunEnd::Succeeded);
         assert_eq!(askpass.take_wanted("dev"), None);
     }
 
@@ -877,7 +899,7 @@ mod tests {
         assert_eq!(said.join().unwrap(), None);
         let said = helper();
         asked();
-        askpass.done(ticket, false);
+        askpass.done(ticket, RunEnd::Succeeded);
         assert_eq!(said.join().unwrap(), None);
     }
 
@@ -890,7 +912,7 @@ mod tests {
         let code = wait_for_code(&askpass.state, "two", CODE).unwrap();
         askpass.give_code(&askpass.code_asked("dev").unwrap(), Some(secret("1")));
         assert!(code.recv().is_ok());
-        askpass.done(run, true);
+        askpass.done(run, RunEnd::Refused);
         let wanted = askpass.take_wanted("dev").unwrap();
         assert!(wanted.wrong && wanted.with_code);
     }

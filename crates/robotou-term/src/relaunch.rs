@@ -7,7 +7,8 @@
 //! connection was lost (`ssh` exits with 255, or the process was killed); any other exit (the user
 //! typed `exit`, the tmux session was closed) ends it for good. Attempts wait 1 s, then twice as
 //! long each time up to 30 s, and the wait resets once a run lasts long enough. After
-//! [`robotou_core::RECONNECT_TRIES`] failed tries in a row it gives up.
+//! [`robotou_core::RECONNECT_TRIES`] failed tries in a row it gives up; a host session that ended
+//! only for want of the shared connection is made due once when that connection comes back.
 
 use robotou_core::t;
 use std::time::{Duration, Instant};

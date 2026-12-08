@@ -1894,6 +1894,9 @@ impl App {
                 } else {
                     self.detached = true;
                 }
+                if let Some(connection) = self.remote.connection.as_mut() {
+                    connection.set_auto_reconnect(false);
+                }
                 if let Err(err) = self.save_now() {
                     self.notify(t!("save failed: {err}", err));
                 }
