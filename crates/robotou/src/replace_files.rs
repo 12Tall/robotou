@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -15,11 +16,18 @@ use robotou_remote::{Base, RemoteFiles, StoreError, Version};
 use crate::app::App;
 use crate::panes::{ReplaceFileView, ReplaceLineView, ReplacePane};
 use crate::project::ProjectGit;
+use crate::remote_file_ops::{ReplaceFetchPurpose, ReplaceFetchTask, ReplaceWriteTask};
+use crate::remote_files::connection_lost;
 
 const MAX: usize = 1000;
 const WORKERS: usize = 8;
 /// Full file text and changed lines retained by one preview.
 const PREVIEW_TEXT_BYTES: usize = 32 * 1024 * 1024;
+
+fn next_operation() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PreviewSource {
@@ -38,7 +46,7 @@ struct LineChange {
 }
 
 #[derive(Debug, Clone)]
-struct PreviewFile {
+pub(crate) struct PreviewFile {
     rel: RelPath,
     path: PathBuf,
     source: PreviewSource,
@@ -50,8 +58,84 @@ struct PreviewFile {
     issue: Option<String>,
 }
 
+struct PreviewBudgetState {
+    next: usize,
+    used: usize,
+    limited: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct PreviewBudget {
+    state: Arc<(Mutex<PreviewBudgetState>, Condvar)>,
+}
+
+impl PreviewBudget {
+    fn new() -> PreviewBudget {
+        PreviewBudget {
+            state: Arc::new((
+                Mutex::new(PreviewBudgetState {
+                    next: 0,
+                    used: 0,
+                    limited: false,
+                }),
+                Condvar::new(),
+            )),
+        }
+    }
+
+    fn keep(&self, index: usize, file: &PreviewFile, too_long: bool) -> bool {
+        let relevant = !file.lines.is_empty() || file.issue.is_some();
+        let bytes = preview_text_bytes(file);
+        let (lock, ready) = &*self.state;
+        let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
+        while state.next != index {
+            state = ready.wait(state).unwrap_or_else(|error| error.into_inner());
+        }
+        let keep = relevant
+            && (file.issue.is_some() || state.used.saturating_add(bytes) <= PREVIEW_TEXT_BYTES);
+        if too_long || relevant && !keep {
+            state.limited = true;
+        }
+        if keep {
+            state.used = state.used.saturating_add(bytes);
+        }
+        state.next += 1;
+        ready.notify_all();
+        keep
+    }
+
+    fn limited(&self) -> bool {
+        self.state
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .limited
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct ReplaceFetchPlan {
+    root: PathBuf,
+    pattern: Regex,
+    with: String,
+    regex: bool,
+    budget: PreviewBudget,
+}
+
+pub(crate) enum ReplaceFetchResult {
+    Candidate {
+        index: usize,
+        rel: RelPath,
+        file: Option<PreviewFile>,
+    },
+    Protected {
+        rel: RelPath,
+        version: Option<Version>,
+    },
+}
+
 struct PreviewData {
-    backend: Arc<dyn RemoteFiles>,
+    backend: Option<Arc<dyn RemoteFiles>>,
     files: Vec<PreviewFile>,
     more: bool,
     git: GitCheck,
@@ -70,21 +154,62 @@ struct OpenSnapshot {
     path: PathBuf,
     text: String,
     edit_epochs: BTreeMap<PaneId, u64>,
+    issue: Option<String>,
+}
+
+enum PreviewAnswer {
+    Preview(Result<PreviewData, String>),
+    RemoteSearch(Result<RemoteSearch, String>),
+}
+
+struct RemoteSearch {
+    rows: Vec<(RelPath, usize)>,
+    more: bool,
+}
+
+struct RemotePreview {
+    pattern: Regex,
+    with: String,
+    regex: bool,
+    open: BTreeMap<RelPath, OpenSnapshot>,
+    open_epochs: HashMap<PathBuf, u64>,
+    git: ProjectGit,
+    candidates: HashMap<usize, RelPath>,
+    protected: BTreeMap<RelPath, Version>,
+    files: Vec<PreviewFile>,
+    server_more: bool,
+    budget: PreviewBudget,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReplaceTarget {
+    Here,
+    Host,
+}
+
+struct WritingFile {
+    path: PathBuf,
+    version: Version,
 }
 
 struct Applying {
-    answer: Receiver<Vec<WriteOutcome>>,
+    answer: Option<Receiver<Vec<WriteOutcome>>>,
+    operation: Option<u64>,
     outcomes: BTreeMap<usize, FileOutcome>,
     pending: BTreeSet<usize>,
-    writing: HashMap<usize, PathBuf>,
+    writing: HashMap<usize, WritingFile>,
+    changed: Vec<PathBuf>,
 }
 
 pub(crate) struct Replacing {
+    operation: u64,
+    target: ReplaceTarget,
     generation: u64,
     root: PathBuf,
     text: String,
     pane: Option<PaneId>,
-    preview_answer: Option<Receiver<Result<PreviewData, String>>>,
+    preview_answer: Option<Receiver<PreviewAnswer>>,
+    remote_preview: Option<RemotePreview>,
     preview: Option<PreviewData>,
     applying: Option<Applying>,
 }
@@ -98,6 +223,7 @@ struct WriteTask {
 
 struct WriteOutcome {
     index: usize,
+    data: Vec<u8>,
     result: Result<Version, StoreError>,
 }
 
@@ -162,6 +288,24 @@ fn search_rows(answer: &str) -> (Vec<(RelPath, usize)>, bool) {
         }
     }
     (rows, more)
+}
+
+fn closed_candidates(
+    rows: Vec<(RelPath, usize)>,
+    server_more: bool,
+    open: &BTreeMap<RelPath, OpenSnapshot>,
+) -> Vec<(RelPath, Option<BTreeSet<usize>>)> {
+    let open_rels: HashSet<RelPath> = open.keys().cloned().collect();
+    let mut listed: BTreeMap<RelPath, BTreeSet<usize>> = BTreeMap::new();
+    for (rel, line) in rows {
+        if !open_rels.contains(&rel) {
+            listed.entry(rel).or_default().insert(line);
+        }
+    }
+    listed
+        .into_iter()
+        .map(|(rel, lines)| (rel, server_more.then_some(lines)))
+        .collect()
 }
 
 /// Content ranges of lines, excluding `\n` and the `\r` of CRLF. Like `str::lines`, a final
@@ -290,6 +434,20 @@ fn file_identity(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
+fn issue_file(rel: RelPath, path: PathBuf, issue: String) -> PreviewFile {
+    PreviewFile {
+        rel,
+        path,
+        source: PreviewSource::Closed,
+        version: None,
+        open_epoch: 0,
+        edit_epochs: BTreeMap::new(),
+        original: String::new(),
+        lines: Vec::new(),
+        issue: Some(issue),
+    }
+}
+
 fn preview_text_bytes(file: &PreviewFile) -> usize {
     file.lines
         .iter()
@@ -298,6 +456,64 @@ fn preview_text_bytes(file: &PreviewFile) -> usize {
                 .saturating_add(line.old.capacity())
                 .saturating_add(line.new.capacity())
         })
+}
+
+fn preview_fetched_file(
+    order: usize,
+    rel: RelPath,
+    allowed: Option<BTreeSet<usize>>,
+    result: std::io::Result<robotou_remote::Fetched>,
+    plan: &ReplaceFetchPlan,
+) -> Option<PreviewFile> {
+    let path = rel.to_local(&plan.root);
+    let mut too_long = false;
+    let file = match result {
+        Ok(fetched) => match String::from_utf8(fetched.data) {
+            Ok(text) => PreviewFile {
+                rel,
+                path,
+                source: PreviewSource::Closed,
+                version: Some(fetched.version),
+                open_epoch: 0,
+                edit_epochs: BTreeMap::new(),
+                lines: changes_in(
+                    &text,
+                    &plan.pattern,
+                    &plan.with,
+                    plan.regex,
+                    allowed.as_ref(),
+                    PREVIEW_TEXT_BYTES,
+                )
+                .unwrap_or_else(|| {
+                    too_long = true;
+                    Vec::new()
+                }),
+                original: text,
+                issue: None,
+            },
+            Err(_) => issue_file(rel, path, t!("not UTF-8 text")),
+        },
+        Err(error) => issue_file(rel, path, error.to_string()),
+    };
+    plan.budget.keep(order, &file, too_long).then_some(file)
+}
+
+pub(crate) fn process_remote_replace_fetch(
+    task: ReplaceFetchTask,
+    result: std::io::Result<robotou_remote::Fetched>,
+    plan: &ReplaceFetchPlan,
+) -> ReplaceFetchResult {
+    match task.purpose {
+        ReplaceFetchPurpose::Candidate { allowed, order } => ReplaceFetchResult::Candidate {
+            index: task.index,
+            rel: task.rel.clone(),
+            file: preview_fetched_file(order, task.rel, allowed, result, plan),
+        },
+        ReplaceFetchPurpose::Protected => ReplaceFetchResult::Protected {
+            rel: task.rel,
+            version: result.ok().map(|fetched| fetched.version),
+        },
+    }
 }
 
 fn limit_preview_text(files: &mut Vec<PreviewFile>) -> bool {
@@ -357,113 +573,36 @@ fn fetch_files(
     if candidates.is_empty() {
         return (Vec::new(), false);
     }
-    struct Budget {
-        next: usize,
-        used: usize,
-        limited: bool,
-    }
     let candidates: Vec<_> = candidates.into_iter().enumerate().collect();
     let queue = Arc::new(Mutex::new(VecDeque::from(candidates)));
-    let budget = Arc::new((
-        Mutex::new(Budget {
-            next: 0,
-            used: 0,
-            limited: false,
-        }),
-        Condvar::new(),
-    ));
+    let budget = PreviewBudget::new();
+    let plan = ReplaceFetchPlan {
+        root: root.to_path_buf(),
+        pattern: pattern.clone(),
+        with: with.to_string(),
+        regex,
+        budget: budget.clone(),
+    };
     let (tx, rx) = channel();
     std::thread::scope(|scope| {
         for _ in 0..WORKERS.min(queue.lock().unwrap().len()) {
             let queue = Arc::clone(&queue);
-            let budget = Arc::clone(&budget);
             let tx = tx.clone();
             let backend = Arc::clone(&backend);
-            let root = root.to_path_buf();
-            let pattern = pattern.clone();
-            let with = with.to_string();
+            let plan = plan.clone();
             scope.spawn(move || loop {
                 let Some((index, (rel, allowed))) = queue.lock().unwrap().pop_front() else {
                     break;
                 };
-                let path = rel.to_local(&root);
-                let mut too_long = false;
-                let file = match backend.fetch(&rel, robotou_core::text_search::SEARCH_FILE_BYTES) {
-                    Ok(fetched) => match String::from_utf8(fetched.data) {
-                        Ok(text) => PreviewFile {
-                            rel,
-                            path,
-                            source: PreviewSource::Closed,
-                            version: Some(fetched.version),
-                            open_epoch: 0,
-                            edit_epochs: BTreeMap::new(),
-                            lines: changes_in(
-                                &text,
-                                &pattern,
-                                &with,
-                                regex,
-                                allowed.as_ref(),
-                                PREVIEW_TEXT_BYTES,
-                            )
-                            .unwrap_or_else(|| {
-                                too_long = true;
-                                Vec::new()
-                            }),
-                            original: text,
-                            issue: None,
-                        },
-                        Err(_) => PreviewFile {
-                            rel,
-                            path,
-                            source: PreviewSource::Closed,
-                            version: None,
-                            open_epoch: 0,
-                            edit_epochs: BTreeMap::new(),
-                            original: String::new(),
-                            lines: Vec::new(),
-                            issue: Some(t!("not UTF-8 text")),
-                        },
-                    },
-                    Err(error) => PreviewFile {
-                        rel,
-                        path,
-                        source: PreviewSource::Closed,
-                        version: None,
-                        open_epoch: 0,
-                        edit_epochs: BTreeMap::new(),
-                        original: String::new(),
-                        lines: Vec::new(),
-                        issue: Some(error.to_string()),
-                    },
-                };
-                let relevant = !file.lines.is_empty() || file.issue.is_some();
-                let bytes = preview_text_bytes(&file);
-                let (lock, ready) = &*budget;
-                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-                while state.next != index {
-                    state = ready.wait(state).unwrap_or_else(|e| e.into_inner());
-                }
-                let keep = relevant
-                    && (file.issue.is_some()
-                        || state.used.saturating_add(bytes) <= PREVIEW_TEXT_BYTES);
-                if too_long || relevant && !keep {
-                    state.limited = true;
-                }
-                if keep {
-                    state.used = state.used.saturating_add(bytes);
-                }
-                state.next += 1;
-                ready.notify_all();
-                drop(state);
-                if keep {
+                let result = backend.fetch(&rel, robotou_core::text_search::SEARCH_FILE_BYTES);
+                if let Some(file) = preview_fetched_file(index, rel, allowed, result, &plan) {
                     let _ = tx.send(file);
                 }
             });
         }
     });
     drop(tx);
-    let limited = budget.0.lock().unwrap_or_else(|e| e.into_inner()).limited;
-    (rx.into_iter().collect(), limited)
+    (rx.into_iter().collect(), budget.limited())
 }
 
 fn git_change_matches(root: &Path, change: &robotou_git::Change, file: &Path) -> bool {
@@ -499,48 +638,45 @@ fn check_git(git: ProjectGit, closed: &[RelPath]) -> GitCheck {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn preview(
-    backend: Arc<dyn RemoteFiles>,
+fn complete_preview(
+    backend: Option<Arc<dyn RemoteFiles>>,
     git: ProjectGit,
-    root: PathBuf,
+    mut files: Vec<PreviewFile>,
     pattern: Regex,
     with: String,
     regex: bool,
     open: BTreeMap<RelPath, OpenSnapshot>,
     open_epochs: HashMap<PathBuf, u64>,
-    no_server: String,
-) -> Result<PreviewData, String> {
-    let answer = backend
-        .search(&RelPath::root(), pattern.as_str(), MAX)
-        .ok_or(no_server)?
-        .map_err(|error| error.to_string())?;
-    let (rows, server_more) = search_rows(&answer);
-    let open_rels: HashSet<RelPath> = open.keys().cloned().collect();
-    let mut listed: BTreeMap<RelPath, BTreeSet<usize>> = BTreeMap::new();
-    for (rel, line) in rows {
-        if !open_rels.contains(&rel) {
-            listed.entry(rel).or_default().insert(line);
-        }
-    }
-    let candidates: Vec<(RelPath, Option<BTreeSet<usize>>)> = listed
-        .into_iter()
-        .map(|(rel, lines)| (rel, server_more.then_some(lines)))
-        .collect();
-    let (mut files, mut bytes_more) = fetch_files(
-        Arc::clone(&backend),
-        &root,
-        candidates,
-        &pattern,
-        &with,
-        regex,
-    );
+    server_more: bool,
+    mut bytes_more: bool,
+) -> PreviewData {
     let mut room = PREVIEW_TEXT_BYTES;
     for (rel, snapshot) in open {
         let Some(lines) = changes_in(&snapshot.text, &pattern, &with, regex, None, room) else {
             bytes_more = true;
             continue;
         };
-        let used: usize = lines.iter().map(|l| l.old.len() + l.new.len()).sum();
+        if lines.is_empty() {
+            continue;
+        }
+        if let Some(issue) = snapshot.issue {
+            files.push(PreviewFile {
+                path: snapshot.path,
+                source: PreviewSource::Open,
+                version: None,
+                open_epoch: 0,
+                edit_epochs: snapshot.edit_epochs,
+                lines: Vec::new(),
+                original: String::new(),
+                issue: Some(issue),
+                rel,
+            });
+            continue;
+        }
+        let used: usize = lines
+            .iter()
+            .map(|line| line.old.len() + line.new.len())
+            .sum();
         room = room.saturating_sub(used);
         files.push(PreviewFile {
             path: snapshot.path,
@@ -578,12 +714,52 @@ fn preview(
         .map(|file| file.rel.clone())
         .collect();
     let git = check_git(git, &closed);
-    Ok(PreviewData {
+    PreviewData {
         backend,
         files,
         more,
         git,
-    })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn preview(
+    backend: Arc<dyn RemoteFiles>,
+    git: ProjectGit,
+    root: PathBuf,
+    pattern: Regex,
+    with: String,
+    regex: bool,
+    open: BTreeMap<RelPath, OpenSnapshot>,
+    open_epochs: HashMap<PathBuf, u64>,
+    no_server: String,
+) -> Result<PreviewData, String> {
+    let answer = backend
+        .search(&RelPath::root(), pattern.as_str(), MAX)
+        .ok_or(no_server)?
+        .map_err(|error| error.to_string())?;
+    let (rows, server_more) = search_rows(&answer);
+    let candidates = closed_candidates(rows, server_more, &open);
+    let (files, bytes_more) = fetch_files(
+        Arc::clone(&backend),
+        &root,
+        candidates,
+        &pattern,
+        &with,
+        regex,
+    );
+    Ok(complete_preview(
+        Some(backend),
+        git,
+        files,
+        pattern,
+        with,
+        regex,
+        open,
+        open_epochs,
+        server_more,
+        bytes_more,
+    ))
 }
 
 fn write_files(backend: Arc<dyn RemoteFiles>, tasks: Vec<WriteTask>) -> Vec<WriteOutcome> {
@@ -604,6 +780,7 @@ fn write_files(backend: Arc<dyn RemoteFiles>, tasks: Vec<WriteTask>) -> Vec<Writ
                 let result = backend.store(&task.rel, &task.data, Base::Version(task.version));
                 let _ = tx.send(WriteOutcome {
                     index: task.index,
+                    data: task.data,
                     result,
                 });
             });
@@ -617,10 +794,7 @@ fn write_files(backend: Arc<dyn RemoteFiles>, tasks: Vec<WriteTask>) -> Vec<Writ
 
 /// A server may have completed a write before its answer was lost.
 fn store_answer_missing(error: &std::io::Error) -> bool {
-    matches!(
-        error.kind(),
-        std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::TimedOut
-    )
+    connection_lost(error.kind())
 }
 
 impl App {
@@ -665,10 +839,6 @@ impl App {
             self.notify(t!("replacements are still being applied"));
             return;
         }
-        if self.remote.workspace.is_some() {
-            self.notify(t!("Replace in files does not work on hosts yet."));
-            return;
-        }
         let spec = match parse_spec(args) {
             Ok(Some(spec)) => spec,
             Ok(None) => return self.prefill_cmdline(&["project replace ".to_string()]),
@@ -683,8 +853,7 @@ impl App {
                 return self.notify(t!("not a regular expression: {why}", why));
             }
         };
-        // A host's files are only written through its gate.
-        let Some(crate::project::ProjectFiles::Here(backend)) = self.project_files() else {
+        let Some(project_files) = self.project_files() else {
             return self.notify(self.no_server().to_string());
         };
         self.note_open_files();
@@ -710,30 +879,66 @@ impl App {
                         path,
                         text,
                         edit_epochs: BTreeMap::from([(*pane_id, edit_epoch)]),
+                        issue: None,
                     });
             }
         }
+        let operation = next_operation();
         let git = self.project_git();
         let no_server = self.no_server().to_string();
         let with = spec.with.clone();
         let regex = spec.regex;
-        let root_for_job = root.clone();
-        let backend_for_job = Arc::clone(&backend);
         let (tx, answer) = channel();
-        std::thread::spawn(move || {
-            let result = preview(
-                backend_for_job,
-                git,
-                root_for_job,
-                pattern,
-                with,
-                regex,
-                open,
-                open_epochs,
-                no_server,
-            );
-            let _ = tx.send(result);
-        });
+        let (target, remote_preview) = match project_files {
+            crate::project::ProjectFiles::Here(backend) => {
+                let root_for_job = root.clone();
+                std::thread::spawn(move || {
+                    let result = preview(
+                        backend,
+                        git,
+                        root_for_job,
+                        pattern,
+                        with,
+                        regex,
+                        open,
+                        open_epochs,
+                        no_server,
+                    );
+                    let _ = tx.send(PreviewAnswer::Preview(result));
+                });
+                (ReplaceTarget::Here, None)
+            }
+            crate::project::ProjectFiles::Remote(files) => {
+                let search_pattern = pattern.as_str().to_string();
+                std::thread::spawn(move || {
+                    let result = files
+                        .search(&RelPath::root(), &search_pattern, MAX)
+                        .ok_or(no_server)
+                        .and_then(|answer| answer.map_err(|error| error.to_string()))
+                        .map(|answer| {
+                            let (rows, more) = search_rows(&answer);
+                            RemoteSearch { rows, more }
+                        });
+                    let _ = tx.send(PreviewAnswer::RemoteSearch(result));
+                });
+                (
+                    ReplaceTarget::Host,
+                    Some(RemotePreview {
+                        pattern,
+                        with,
+                        regex,
+                        open,
+                        open_epochs,
+                        git,
+                        candidates: HashMap::new(),
+                        protected: BTreeMap::new(),
+                        files: Vec::new(),
+                        server_more: false,
+                        budget: PreviewBudget::new(),
+                    }),
+                )
+            }
+        };
 
         let pane = self
             .panes
@@ -743,11 +948,14 @@ impl App {
             self.panes.insert(id, Box::new(ReplacePane::expired()));
         }
         self.replacing = Some(Replacing {
+            operation,
+            target,
             generation: self.workspace_generation,
             root,
             text: spec.text.clone(),
             pane,
             preview_answer: Some(answer),
+            remote_preview,
             preview: None,
             applying: None,
         });
@@ -770,9 +978,9 @@ impl App {
         if let Some(answer) = &replacing.preview_answer {
             let result = match answer.try_recv() {
                 Ok(result) => Some(result),
-                Err(TryRecvError::Disconnected) => {
-                    Some(Err(t!("the replace preview stopped unexpectedly")))
-                }
+                Err(TryRecvError::Disconnected) => Some(PreviewAnswer::Preview(Err(t!(
+                    "the replace preview stopped unexpectedly"
+                )))),
                 Err(TryRecvError::Empty) => None,
             };
             if let Some(result) = result {
@@ -784,22 +992,34 @@ impl App {
                     self.notify(t!("replace preview expired: the workspace changed"));
                 } else {
                     match result {
-                        Ok(preview) => self.show_replace_preview(&mut replacing, preview),
-                        Err(why) => self.notify(t!("replacement preview failed: {why}", why)),
+                        PreviewAnswer::Preview(Ok(preview)) => {
+                            self.show_replace_preview(&mut replacing, preview)
+                        }
+                        PreviewAnswer::RemoteSearch(Ok(search)) => {
+                            self.start_remote_replace_preview(&mut replacing, search)
+                        }
+                        PreviewAnswer::Preview(Err(why))
+                        | PreviewAnswer::RemoteSearch(Err(why)) => {
+                            self.notify(t!("replacement preview failed: {why}", why))
+                        }
                     }
                 }
             }
         }
 
-        if let Some(applying) = &replacing.applying {
-            let answer = match applying.answer.try_recv() {
+        if let Some(answer) = replacing
+            .applying
+            .as_ref()
+            .and_then(|applying| applying.answer.as_ref())
+        {
+            let answer = match answer.try_recv() {
                 Ok(answer) => Some(answer),
                 Err(TryRecvError::Disconnected) => Some(Vec::new()),
                 Err(TryRecvError::Empty) => None,
             };
             if let Some(answer) = answer {
                 changed = true;
-                self.finish_replace_apply(&mut replacing, answer);
+                self.finish_replace_apply(&mut replacing, answer, false);
             }
         }
 
@@ -811,6 +1031,188 @@ impl App {
         }
         self.replacing = Some(replacing);
         changed
+    }
+
+    fn start_remote_replace_preview(&mut self, replacing: &mut Replacing, search: RemoteSearch) {
+        self.sync_remote_copy_operations();
+        let Some(remote) = replacing.remote_preview.as_mut() else {
+            return;
+        };
+        remote.server_more = search.more;
+        for snapshot in remote.open.values_mut() {
+            snapshot.issue = self.remote_replace_issue(&snapshot.path, true);
+        }
+        let mut protected = self.remote_replace_protected_paths();
+        protected.extend(remote.open.keys().cloned());
+        let candidates = closed_candidates(search.rows, search.more, &remote.open);
+        let mut tasks = Vec::new();
+        for (rel, allowed) in candidates {
+            let path = rel.to_local(&replacing.root);
+            if let Some(issue) = self.remote_replace_issue(&path, true) {
+                remote.files.push(issue_file(rel, path, issue));
+                continue;
+            }
+            let index = tasks.len();
+            tasks.push(ReplaceFetchTask {
+                index,
+                rel: rel.clone(),
+                purpose: ReplaceFetchPurpose::Candidate { allowed, order: 0 },
+            });
+            remote.candidates.insert(index, rel);
+        }
+        for rel in protected {
+            let index = tasks.len();
+            tasks.push(ReplaceFetchTask {
+                index,
+                rel,
+                purpose: ReplaceFetchPurpose::Protected,
+            });
+        }
+        let plan = ReplaceFetchPlan {
+            root: replacing.root.clone(),
+            pattern: remote.pattern.clone(),
+            with: remote.with.clone(),
+            regex: remote.regex,
+            budget: remote.budget.clone(),
+        };
+        let started = self
+            .remote
+            .workspace
+            .as_mut()
+            .map(|ws| {
+                ws.file_ops.start_replace_fetches(
+                    replacing.operation,
+                    tasks,
+                    plan,
+                    robotou_core::text_search::SEARCH_FILE_BYTES,
+                    WORKERS,
+                )
+            })
+            .unwrap_or(crate::remote_file_ops::ReplaceStart {
+                busy: Vec::new(),
+                started: false,
+            });
+        for (index, _) in started.busy {
+            if let Some(rel) = remote.candidates.remove(&index) {
+                let path = rel.to_local(&replacing.root);
+                remote.files.push(issue_file(
+                    rel,
+                    path,
+                    t!("another host file operation is using this file"),
+                ));
+            }
+        }
+        if !started.started {
+            self.finish_remote_replace_preview(replacing);
+        }
+    }
+
+    pub(crate) fn remote_replace_fetch_result(
+        &mut self,
+        operation: u64,
+        result: ReplaceFetchResult,
+    ) {
+        let Some(mut replacing) = self.replacing.take() else {
+            return;
+        };
+        if replacing.operation != operation {
+            self.replacing = Some(replacing);
+            return;
+        }
+        let Some(remote) = replacing.remote_preview.as_mut() else {
+            self.replacing = Some(replacing);
+            return;
+        };
+        match result {
+            ReplaceFetchResult::Candidate { index, rel, file } => {
+                if remote.candidates.remove(&index).as_ref() == Some(&rel) {
+                    if let Some(file) = file {
+                        remote.files.push(file);
+                    }
+                }
+            }
+            ReplaceFetchResult::Protected { rel, version } => {
+                if let Some(version) = version {
+                    remote.protected.insert(rel, version);
+                }
+            }
+        }
+        self.replacing = Some(replacing);
+    }
+
+    pub(crate) fn remote_replace_fetch_done(&mut self, operation: u64) {
+        let Some(mut replacing) = self.replacing.take() else {
+            return;
+        };
+        if replacing.operation == operation {
+            self.finish_remote_replace_preview(&mut replacing);
+        }
+        self.replacing = Some(replacing);
+    }
+
+    fn finish_remote_replace_preview(&mut self, replacing: &mut Replacing) {
+        let Some(mut remote) = replacing.remote_preview.take() else {
+            return;
+        };
+        for rel in std::mem::take(&mut remote.candidates).into_values() {
+            let path = rel.to_local(&replacing.root);
+            remote.files.push(issue_file(
+                rel,
+                path,
+                t!("the replace preview stopped unexpectedly"),
+            ));
+        }
+        for file in &mut remote.files {
+            if file.issue.is_some() {
+                continue;
+            }
+            if let Some(issue) = self.remote_replace_issue(&file.path, false) {
+                file.version = None;
+                file.original.clear();
+                file.lines.clear();
+                file.issue = Some(issue);
+                continue;
+            }
+            let same = file.version.and_then(|version| {
+                remote
+                    .protected
+                    .iter()
+                    .find(|(rel, protected)| file.rel != **rel && version == **protected)
+                    .map(|(rel, _)| rel.clone())
+            });
+            if let Some(path) = same {
+                file.version = None;
+                file.original.clear();
+                file.lines.clear();
+                file.issue = Some(t!(
+                    "it may be the same host file as {path}, which is open or has local changes",
+                    path = path.as_str()
+                ));
+            }
+        }
+        for snapshot in remote.open.values_mut() {
+            if snapshot.issue.is_none() {
+                snapshot.issue = self.remote_replace_issue(&snapshot.path, false);
+            }
+        }
+        let bytes_more = remote.budget.limited();
+        let (tx, answer) = channel();
+        std::thread::spawn(move || {
+            let preview = complete_preview(
+                None,
+                remote.git,
+                remote.files,
+                remote.pattern,
+                remote.with,
+                remote.regex,
+                remote.open,
+                remote.open_epochs,
+                remote.server_more,
+                bytes_more,
+            );
+            let _ = tx.send(PreviewAnswer::Preview(Ok(preview)));
+        });
+        replacing.preview_answer = Some(answer);
     }
 
     fn show_replace_preview(&mut self, replacing: &mut Replacing, preview: PreviewData) {
@@ -909,7 +1311,12 @@ impl App {
             self.notify(t!("there is no replace preview to apply"));
             return;
         };
-        if self.remote.workspace.is_some()
+        let current_target = if self.remote.workspace.is_some() {
+            ReplaceTarget::Host
+        } else {
+            ReplaceTarget::Here
+        };
+        if replacing.target != current_target
             || replacing.generation != self.workspace_generation
             || replacing.root != self.files_root()
         {
@@ -952,8 +1359,13 @@ impl App {
             return;
         }
 
+        let remote = replacing.target == ReplaceTarget::Host;
+        if remote {
+            self.sync_remote_copy_operations();
+        }
         let mut outcomes = BTreeMap::new();
-        let mut writes = Vec::new();
+        let mut local_writes = Vec::new();
+        let mut remote_writes = Vec::new();
         let mut edits: FileEdits = Vec::new();
         let mut writing = HashMap::new();
         for (index, lines) in selected {
@@ -966,6 +1378,12 @@ impl App {
                     )),
                 );
                 continue;
+            }
+            if remote {
+                if let Some(why) = self.remote_replace_issue(&file.path, true) {
+                    outcomes.insert(index, FileOutcome::Skipped(t!("skipped: {why}", why)));
+                    continue;
+                }
             }
             if !file.edit_epochs.is_empty() {
                 let current_epochs: BTreeMap<PaneId, u64> = self
@@ -1016,87 +1434,174 @@ impl App {
                 continue;
             };
             let data = changed_text(file, &lines).into_bytes();
-            writing.insert(index, file.path.clone());
-            writes.push(WriteTask {
+            writing.insert(
                 index,
-                rel: file.rel.clone(),
-                data,
-                version,
-            });
+                WritingFile {
+                    path: file.path.clone(),
+                    version,
+                },
+            );
+            if remote {
+                remote_writes.push(ReplaceWriteTask {
+                    index,
+                    rel: file.rel.clone(),
+                    data,
+                    version,
+                });
+            } else {
+                local_writes.push(WriteTask {
+                    index,
+                    rel: file.rel.clone(),
+                    data,
+                    version,
+                });
+            }
         }
         if !edits.is_empty() {
             self.broadcast(&PaneEvent::Lsp(Arc::new(LspReply::WorkspaceEdit { edits })));
         }
-        let pending = writes.iter().map(|task| task.index).collect();
-        let backend = Arc::clone(&preview.backend);
-        let (tx, answer) = channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(write_files(backend, writes));
-        });
+
+        let mut pending: BTreeSet<usize> = local_writes
+            .iter()
+            .map(|task| task.index)
+            .chain(remote_writes.iter().map(|task| task.index))
+            .collect();
+        let (answer, operation, remote_started) = if remote {
+            let started = self
+                .remote
+                .workspace
+                .as_mut()
+                .map(|ws| {
+                    ws.file_ops
+                        .start_replace_writes(replacing.operation, remote_writes, WORKERS)
+                })
+                .unwrap_or(crate::remote_file_ops::ReplaceStart {
+                    busy: Vec::new(),
+                    started: false,
+                });
+            for (index, _) in started.busy {
+                pending.remove(&index);
+                writing.remove(&index);
+                let why = t!("another host file operation is using this file");
+                outcomes.insert(index, FileOutcome::Skipped(t!("skipped: {why}", why)));
+            }
+            (
+                None,
+                started.started.then_some(replacing.operation),
+                started.started,
+            )
+        } else {
+            let backend = Arc::clone(
+                preview
+                    .backend
+                    .as_ref()
+                    .expect("a local preview keeps its backend"),
+            );
+            let (tx, answer) = channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(write_files(backend, local_writes));
+            });
+            (Some(answer), None, true)
+        };
         replacing.applying = Some(Applying {
             answer,
+            operation,
             outcomes,
             pending,
             writing,
+            changed: Vec::new(),
         });
         self.deliver(pane, &PaneEvent::ReplaceApplying);
+        if remote && !remote_started {
+            self.finish_replace_apply(&mut replacing, Vec::new(), true);
+        }
         self.replacing = Some(replacing);
     }
 
-    fn finish_replace_apply(&mut self, replacing: &mut Replacing, writes: Vec<WriteOutcome>) {
+    fn record_replace_write(
+        &mut self,
+        replacing: &mut Replacing,
+        write: WriteOutcome,
+        remote: bool,
+    ) {
+        let Some(applying) = replacing.applying.as_mut() else {
+            return;
+        };
+        applying.pending.remove(&write.index);
+        let Some(file) = replacing
+            .preview
+            .as_ref()
+            .and_then(|preview| preview.files.get(write.index))
+        else {
+            return;
+        };
+        let writing = applying.writing.get(&write.index);
+        let path = writing
+            .map(|writing| writing.path.clone())
+            .unwrap_or_else(|| file.path.clone());
+        let base = writing.map_or_else(
+            || file.version.unwrap_or(Version::of(&[], None)),
+            |writing| writing.version,
+        );
+        let outcome = match write.result {
+            Ok(version) => {
+                if remote {
+                    self.remote_replace_written(&path, &write.data, version);
+                }
+                applying.changed.push(path);
+                FileOutcome::Saved(t!("saved"))
+            }
+            Err(StoreError::Conflict(_)) => {
+                FileOutcome::Skipped(t!("skipped: changed since the preview"))
+            }
+            Err(StoreError::Failed(error)) if store_answer_missing(&error) => {
+                if remote {
+                    self.remote_replace_unconfirmed(&path, base, error.to_string());
+                    self.remote_check_connection();
+                } else {
+                    applying.changed.push(path);
+                }
+                FileOutcome::Unconfirmed(t!("unconfirmed: {why}", why = error.to_string()))
+            }
+            Err(StoreError::Failed(error)) => {
+                FileOutcome::Skipped(t!("skipped: {why}", why = error.to_string()))
+            }
+        };
+        applying.outcomes.insert(write.index, outcome);
+    }
+
+    fn finish_replace_apply(
+        &mut self,
+        replacing: &mut Replacing,
+        writes: Vec<WriteOutcome>,
+        remote: bool,
+    ) {
+        for write in writes {
+            self.record_replace_write(replacing, write, remote);
+        }
         let Some(mut applying) = replacing.applying.take() else {
             return;
         };
-        let Some(preview) = replacing.preview.as_ref() else {
-            return;
-        };
-        let mut changed_paths = Vec::new();
-        for write in writes {
-            applying.pending.remove(&write.index);
-            let Some(file) = preview.files.get(write.index) else {
-                continue;
-            };
-            let outcome = match write.result {
-                Ok(_) => {
-                    changed_paths.push(
-                        applying
-                            .writing
-                            .get(&write.index)
-                            .cloned()
-                            .unwrap_or_else(|| file.path.clone()),
-                    );
-                    FileOutcome::Saved(t!("saved"))
-                }
-                Err(StoreError::Conflict(_)) => {
-                    FileOutcome::Skipped(t!("skipped: changed since the preview"))
-                }
-                Err(StoreError::Failed(error)) if store_answer_missing(&error) => {
-                    changed_paths.push(
-                        applying
-                            .writing
-                            .get(&write.index)
-                            .cloned()
-                            .unwrap_or_else(|| file.path.clone()),
-                    );
-                    FileOutcome::Unconfirmed(t!("unconfirmed: {why}", why = error.to_string()))
-                }
-                Err(StoreError::Failed(error)) => {
-                    FileOutcome::Skipped(t!("skipped: {why}", why = error.to_string()))
-                }
-            };
-            applying.outcomes.insert(write.index, outcome);
-        }
         for index in std::mem::take(&mut applying.pending) {
-            if let Some(path) = applying.writing.get(&index) {
-                changed_paths.push(path.clone());
+            if let Some(writing) = applying.writing.get(&index) {
+                if remote {
+                    self.remote_replace_unconfirmed(
+                        &writing.path,
+                        writing.version,
+                        t!("the write stopped unexpectedly"),
+                    );
+                } else {
+                    applying.changed.push(writing.path.clone());
+                }
             }
             applying.outcomes.insert(
                 index,
                 FileOutcome::Unconfirmed(t!("unconfirmed: the write stopped unexpectedly")),
             );
         }
-        if !changed_paths.is_empty() {
-            let args: Vec<String> = changed_paths
+        if !applying.changed.is_empty() {
+            let args: Vec<String> = applying
+                .changed
                 .iter()
                 .map(|path| path.to_string_lossy().into_owned())
                 .collect();
@@ -1152,6 +1657,50 @@ impl App {
         self.notify(summary);
     }
 
+    pub(crate) fn remote_replace_write_result(
+        &mut self,
+        operation: u64,
+        index: usize,
+        data: Vec<u8>,
+        result: Result<Version, StoreError>,
+    ) {
+        let Some(mut replacing) = self.replacing.take() else {
+            return;
+        };
+        let matches = replacing.operation == operation
+            && replacing
+                .applying
+                .as_ref()
+                .is_some_and(|applying| applying.operation == Some(operation));
+        if matches {
+            self.record_replace_write(
+                &mut replacing,
+                WriteOutcome {
+                    index,
+                    data,
+                    result,
+                },
+                true,
+            );
+        }
+        self.replacing = Some(replacing);
+    }
+
+    pub(crate) fn remote_replace_write_done(&mut self, operation: u64) {
+        let Some(mut replacing) = self.replacing.take() else {
+            return;
+        };
+        let matches = replacing.operation == operation
+            && replacing
+                .applying
+                .as_ref()
+                .is_some_and(|applying| applying.operation == Some(operation));
+        if matches {
+            self.finish_replace_apply(&mut replacing, Vec::new(), true);
+        }
+        self.replacing = Some(replacing);
+    }
+
     pub(crate) fn replace_is_applying(&self) -> bool {
         self.replacing
             .as_ref()
@@ -1163,10 +1712,9 @@ impl App {
             .as_ref()
             .and_then(|replacing| replacing.applying.as_ref())
             .is_some_and(|applying| {
-                applying
-                    .writing
-                    .values()
-                    .any(|writing| writing == path || robotou_core::same_file(writing, path))
+                applying.writing.values().any(|writing| {
+                    writing.path == path || robotou_core::same_file(&writing.path, path)
+                })
             })
     }
 
@@ -1178,11 +1726,11 @@ impl App {
         else {
             return;
         };
-        for path in applying.writing.values_mut() {
-            let Ok(rest) = path.strip_prefix(from) else {
+        for writing in applying.writing.values_mut() {
+            let Ok(rest) = writing.path.strip_prefix(from) else {
                 continue;
             };
-            *path = if rest.as_os_str().is_empty() {
+            writing.path = if rest.as_os_str().is_empty() {
                 to.to_path_buf()
             } else {
                 to.join(rest)
@@ -1645,11 +2193,14 @@ mod tests {
         )
         .unwrap();
         let mut replacing = Replacing {
+            operation: next_operation(),
+            target: ReplaceTarget::Here,
             generation: app.workspace_generation,
             root,
             text: "needle".into(),
             pane: None,
             preview_answer: None,
+            remote_preview: None,
             preview: None,
             applying: None,
         };

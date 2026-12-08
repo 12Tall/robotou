@@ -584,8 +584,14 @@ struct DirFiles {
     fetches: Mutex<Vec<String>>,
     /// While set, saving fails as if the host were unreachable.
     offline: AtomicBool,
+    /// Whether this host has a server that can search its files.
+    can_search: AtomicBool,
     /// A save has observed that failure, before the UI necessarily has.
     store_failed: AtomicBool,
+    /// The number of writes asked of the host.
+    stores: AtomicUsize,
+    /// Makes one completed write answer as a lost connection.
+    lose_store_reply: AtomicBool,
     /// While set, a save waits before it looks at the host's file.
     hold_saves: AtomicBool,
     /// Whether a save reached the host backend after reading its local source.
@@ -729,6 +735,7 @@ impl robotou_remote::RemoteFiles for DirFiles {
         base: robotou_remote::Base,
     ) -> Result<robotou_remote::Version, robotou_remote::StoreError> {
         use robotou_remote::{Base, StoreError, Version};
+        self.stores.fetch_add(1, Ordering::SeqCst);
         if self.offline.load(Ordering::SeqCst) {
             self.store_failed.store(true, Ordering::SeqCst);
             return Err(StoreError::Failed(std::io::Error::new(
@@ -760,7 +767,29 @@ impl robotou_remote::RemoteFiles for DirFiles {
             ));
         }
         std::fs::write(&file, data).map_err(StoreError::Failed)?;
+        if self.lose_store_reply.swap(false, Ordering::SeqCst) {
+            return Err(StoreError::Failed(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "the write reply was lost",
+            )));
+        }
         Ok(Version::of(data, Some(7)))
+    }
+
+    fn search(
+        &self,
+        dir: &robotou_core::workspace_fs::RelPath,
+        pattern: &str,
+        max: usize,
+    ) -> Option<std::io::Result<String>> {
+        if !self.can_search.load(Ordering::SeqCst) {
+            return None;
+        }
+        let folder = dir.to_local(&self.root);
+        Some(
+            robotou_core::text_search::search(&self.root, pattern, &folder, max)
+                .map_err(std::io::Error::other),
+        )
     }
 }
 
@@ -816,7 +845,10 @@ fn dir_files(root: PathBuf) -> DirFiles {
         root,
         fetches: Mutex::new(Vec::new()),
         offline: AtomicBool::new(false),
+        can_search: AtomicBool::new(true),
         store_failed: AtomicBool::new(false),
+        stores: AtomicUsize::new(0),
+        lose_store_reply: AtomicBool::new(false),
         hold_saves: AtomicBool::new(false),
         store_started: AtomicBool::new(false),
         hold_moves: AtomicBool::new(false),
@@ -1589,13 +1621,89 @@ fn a_folder_missing_on_the_host_is_not_opened() {
     );
 }
 
+fn remote_replace_preview(app: &mut App, text: &str, with: &str) {
+    app.execute(
+        "project.replace",
+        vec![text.into(), "--with".into(), with.into()],
+    )
+    .unwrap();
+    wait_until(app, "the replace preview did not arrive", |app| {
+        app.panes
+            .values()
+            .any(|pane| pane.kind() == robotou_core::PaneKind::Replace)
+            && message(app).contains("replacement preview:")
+    });
+}
+
+fn wait_remote_replace_apply(app: &mut App) {
+    wait_until(app, "the replacements did not finish", |app| {
+        !app.replace_is_applying()
+            && app
+                .panes
+                .values()
+                .find(|pane| pane.kind() == robotou_core::PaneKind::Replace)
+                .and_then(|pane| pane.status())
+                .is_some_and(|status| status.contains("replace finished:"))
+    });
+}
+
+fn remote_replace_apply(app: &mut App) {
+    app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+    wait_remote_replace_apply(app);
+}
+
+fn replace_status(app: &App) -> String {
+    app.panes
+        .values()
+        .find(|pane| pane.kind() == robotou_core::PaneKind::Replace)
+        .and_then(|pane| pane.status())
+        .unwrap_or_default()
+}
+
 #[test]
-fn replace_in_files_is_marked_unavailable_and_refused_on_hosts() {
-    new_host("replace-refused");
-    let mut app = remote_workspace_app(
-        &scratch("local-replace-refused"),
-        &scratch("cache-replace-refused"),
+fn a_remote_regex_preview_does_not_block_the_ui() {
+    let (host, mut app) = test_workspace("replace-regex-ui");
+    std::fs::write(host.root.join("README.md"), "a".repeat(16 * 1024)).unwrap();
+    app.execute(
+        "project.replace",
+        vec![
+            "--regex".into(),
+            "a.*b|a".into(),
+            "--with".into(),
+            "x".into(),
+        ],
+    )
+    .unwrap();
+
+    let start = Instant::now();
+    let mut longest = Duration::ZERO;
+    while !message(&app).contains("replacement preview:")
+        && start.elapsed() < Duration::from_secs(30)
+    {
+        let before = Instant::now();
+        app.tick();
+        longest = longest.max(before.elapsed());
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    assert!(
+        message(&app).contains("replacement preview:"),
+        "the preview did not finish"
     );
+    assert!(
+        longest < Duration::from_secs(1),
+        "the UI waited {longest:?} for replacement computation"
+    );
+}
+
+#[test]
+fn replace_in_files_is_available_on_hosts_and_closed_crlf_files_are_written() {
+    let (host, mut app) = test_workspace("replace-closed");
+    std::fs::write(
+        host.root.join("README.md"),
+        "needle one\r\nnone\r\nneedle two\r\n",
+    )
+    .unwrap();
 
     app.open_menu(1);
     let Mode::Context(menu) = &app.mode else {
@@ -1604,8 +1712,7 @@ fn replace_in_files_is_marked_unavailable_and_refused_on_hosts() {
     assert!(menu
         .items
         .iter()
-        .any(|item| item.label == "Replace in files (not on hosts yet)"));
-
+        .any(|item| item.label == "Replace in files"));
     app.open_palette(">replace");
     let Mode::Palette(palette) = &app.mode else {
         panic!("the palette did not open");
@@ -1613,16 +1720,316 @@ fn replace_in_files_is_marked_unavailable_and_refused_on_hosts() {
     assert!(palette
         .rows
         .iter()
-        .any(|row| row.label == "Replace in files (not on hosts yet)"));
-
+        .any(|row| row.label == "Replace in files"));
     app.mode = Mode::Normal;
-    app.execute("project.replace", Vec::new()).unwrap();
-    assert!(
-        matches!(app.mode, Mode::Normal),
-        "no command line was opened"
+
+    remote_replace_preview(&mut app, "needle", "pin");
+    assert_eq!(
+        host_text(&host, "README.md"),
+        "needle one\r\nnone\r\nneedle two\r\n"
     );
-    assert!(app.replacing.is_none());
-    assert!(message(&app).contains("does not work on hosts yet"));
+    remote_replace_apply(&mut app);
+
+    assert_eq!(
+        host_text(&host, "README.md"),
+        "pin one\r\nnone\r\npin two\r\n"
+    );
+    assert!(replace_status(&app).contains("1 saved"));
+
+    app.execute("project.replace", Vec::new()).unwrap();
+    assert!(matches!(
+        &app.mode,
+        Mode::Palette(state) if state.query() == "project replace "
+    ));
+}
+
+#[test]
+fn an_open_host_file_is_edited_unsaved_and_one_undo_restores_it() {
+    let (host, mut app) = test_workspace("replace-open");
+    std::fs::write(host.root.join("README.md"), "plain\n").unwrap();
+    let copy = app.files_root().join("README.md");
+    open_copy(&mut app, &copy);
+    app.execute("editor.insert_text", vec!["needle ".into()])
+        .unwrap();
+
+    remote_replace_preview(&mut app, "needle", "pin");
+    remote_replace_apply(&mut app);
+
+    assert_eq!(host_text(&host, "README.md"), "plain\n");
+    assert_eq!(editor_text(&mut app, &copy), "pin plain\n");
+    let editor = app
+        .panes
+        .iter()
+        .find_map(|(id, pane)| (pane.kind() == robotou_core::PaneKind::Editor).then_some(*id))
+        .unwrap();
+    app.focus_pane(editor);
+    app.execute("editor.undo", Vec::new()).unwrap();
+    assert_eq!(editor_text(&mut app, &copy), "needle plain\n");
+}
+
+#[test]
+fn a_host_file_changed_after_the_preview_is_skipped_and_untouched() {
+    let (host, mut app) = test_workspace("replace-changed");
+    std::fs::write(host.root.join("README.md"), "needle\n").unwrap();
+
+    remote_replace_preview(&mut app, "needle", "pin");
+    std::fs::write(host.root.join("README.md"), "theirs\n").unwrap();
+    remote_replace_apply(&mut app);
+
+    assert_eq!(host_text(&host, "README.md"), "theirs\n");
+    assert!(replace_status(&app).contains("1 skipped"));
+}
+
+#[test]
+fn a_host_copy_with_unsent_changes_is_left_out_of_the_preview() {
+    let (host, mut app) = test_workspace("replace-unsent");
+    std::fs::write(host.root.join("README.md"), "needle\n").unwrap();
+    let copy = app.files_root().join("README.md");
+    open_copy(&mut app, &copy);
+    app.execute("editor.close_tab", Vec::new()).unwrap();
+    app.remote
+        .workspace
+        .as_mut()
+        .unwrap()
+        .copies
+        .entries
+        .get_mut("README.md")
+        .unwrap()
+        .state = crate::remote_files::CopyState::Unsent { why: "test".into() };
+    let fetches = host.fetches.lock().unwrap().len();
+
+    remote_replace_preview(&mut app, "needle", "pin");
+
+    assert!(screen_text(&mut app).contains("changes not on the host"));
+    let fetched = host.fetches.lock().unwrap();
+    assert_eq!(fetched.len(), fetches + 1);
+    assert_eq!(fetched.last().map(String::as_str), Some("README.md"));
+    assert_eq!(host_text(&host, "README.md"), "needle\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn host_aliases_do_not_bypass_open_or_unsent_copy_protection() {
+    let (host, mut app) = test_workspace("replace-host-aliases");
+    std::fs::write(host.root.join("README.md"), "open needle\n").unwrap();
+    std::fs::write(host.root.join("other.md"), "unsent needle\n").unwrap();
+    std::os::unix::fs::symlink("README.md", host.root.join("open-alias.md")).unwrap();
+    std::os::unix::fs::symlink("other.md", host.root.join("unsent-alias.md")).unwrap();
+
+    let open_alias = app.files_root().join("open-alias.md");
+    open_copy(&mut app, &open_alias);
+    app.execute("editor.insert_text", vec!["my ".into()])
+        .unwrap();
+    let unsent_alias = app.files_root().join("unsent-alias.md");
+    open_copy(&mut app, &unsent_alias);
+    app.execute("editor.close_tab", Vec::new()).unwrap();
+    app.remote
+        .workspace
+        .as_mut()
+        .unwrap()
+        .copies
+        .entries
+        .get_mut("unsent-alias.md")
+        .unwrap()
+        .state = crate::remote_files::CopyState::Unsent { why: "test".into() };
+
+    remote_replace_preview(&mut app, "needle", "pin");
+    remote_replace_apply(&mut app);
+
+    assert_eq!(editor_text(&mut app, &open_alias), "my open pin\n");
+    assert_eq!(host_text(&host, "README.md"), "open needle\n");
+    assert_eq!(host_text(&host, "other.md"), "unsent needle\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_open_host_alias_is_protected_while_it_is_fetched_again() {
+    let (host, mut app) = test_workspace("replace-busy-alias");
+    std::fs::write(host.root.join("README.md"), "needle\n").unwrap();
+    std::os::unix::fs::symlink("README.md", host.root.join("alias.md")).unwrap();
+    let alias = app.files_root().join("alias.md");
+    open_copy(&mut app, &alias);
+
+    host.fetch_started.store(false, Ordering::SeqCst);
+    host.hold_fetches.store(true, Ordering::SeqCst);
+    app.execute("remote.revert", Vec::new()).unwrap();
+    wait_until(&mut app, "the revert did not start", |_| {
+        host.fetch_started.load(Ordering::SeqCst)
+    });
+    app.execute(
+        "project.replace",
+        vec!["needle".into(), "--with".into(), "pin".into()],
+    )
+    .unwrap();
+    let rel = robotou_core::workspace_fs::RelPath::parse("README.md").unwrap();
+    wait_until(&mut app, "the preview did not start to read", |app| {
+        app.remote.workspace.as_ref().unwrap().file_ops.held(&rel)
+    });
+    host.hold_fetches.store(false, Ordering::SeqCst);
+    wait_until(&mut app, "the replace preview did not arrive", |app| {
+        message(app).contains("replacement preview:")
+    });
+    settle_files(&mut app);
+    let screen = screen_text(&mut app);
+    assert!(
+        screen.contains("may be the same host file as alias.md"),
+        "{screen}"
+    );
+}
+
+#[test]
+fn a_stale_clean_copy_follows_a_successful_host_replace() {
+    let (host, mut app) = test_workspace("replace-stale-copy");
+    std::fs::write(host.root.join("README.md"), "needle old\n").unwrap();
+    let copy = app.files_root().join("README.md");
+    open_copy(&mut app, &copy);
+    app.execute("editor.close_tab", Vec::new()).unwrap();
+    std::fs::write(host.root.join("README.md"), "needle fresh\n").unwrap();
+
+    remote_replace_preview(&mut app, "needle", "pin");
+    remote_replace_apply(&mut app);
+
+    assert_eq!(host_text(&host, "README.md"), "pin fresh\n");
+    assert_eq!(std::fs::read_to_string(&copy).unwrap(), "pin fresh\n");
+    assert_eq!(
+        state_of(&app, "README.md"),
+        Some(crate::remote_files::CopyState::OnHost)
+    );
+    host.offline.store(true, Ordering::SeqCst);
+    app.open_file(copy.clone());
+    assert_eq!(editor_text(&mut app, &copy), "pin fresh\n");
+}
+
+#[test]
+fn a_save_while_a_host_replace_runs_is_sent_after_it_without_losing_text() {
+    let (host, mut app) = test_workspace("replace-save-race");
+    std::fs::write(host.root.join("README.md"), "needle\n").unwrap();
+    let copy = app.files_root().join("README.md");
+    open_copy(&mut app, &copy);
+    app.execute("editor.close_tab", Vec::new()).unwrap();
+    remote_replace_preview(&mut app, "needle", "pin");
+
+    host.store_started.store(false, Ordering::SeqCst);
+    host.hold_saves.store(true, Ordering::SeqCst);
+    app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+    wait_until(&mut app, "the replace write did not start", |_| {
+        host.store_started.load(Ordering::SeqCst)
+    });
+    let root = app.files_root();
+    let (ok, answer) = app.edit_tool(
+        &root,
+        &serde_json::json!({
+            "path": "README.md",
+            "old_text": "needle",
+            "new_text": "saved while replacing"
+        }),
+    );
+    assert!(ok, "{answer}");
+    app.remote_file_saved(&copy);
+    let saved = std::fs::read_to_string(&copy).unwrap();
+
+    host.hold_saves.store(false, Ordering::SeqCst);
+    wait_remote_replace_apply(&mut app);
+    settle_files(&mut app);
+
+    assert_eq!(host_text(&host, "README.md"), saved);
+    assert!(saved.contains("saved while replacing"));
+    assert_eq!(
+        state_of(&app, "README.md"),
+        Some(crate::remote_files::CopyState::OnHost)
+    );
+}
+
+#[test]
+fn files_held_by_a_move_or_open_as_sql_are_left_out() {
+    let (host, mut app) = test_workspace("replace-held");
+    std::fs::write(host.root.join("README.md"), "needle move\n").unwrap();
+    std::fs::write(host.root.join("database.txt"), "needle sql\n").unwrap();
+    let moved = app.files_root().join("README.md");
+    host.hold_moves.store(true, Ordering::SeqCst);
+    start_rename(&mut app, "README.md", "moved.md");
+    wait_until(&mut app, "the move did not hold its file", |app| {
+        app.remote_path_held(&moved)
+    });
+    let database = app.files_root().join("database.txt");
+    app.remote
+        .workspace
+        .as_mut()
+        .unwrap()
+        .file_ops
+        .record_database(database);
+
+    remote_replace_preview(&mut app, "needle", "pin");
+    let shown = screen_text(&mut app);
+    assert!(shown.contains("another host file operation"), "{shown}");
+    assert!(shown.contains("SQL tab"), "{shown}");
+
+    host.hold_moves.store(false, Ordering::SeqCst);
+    wait_until(&mut app, "the move did not finish", |app| move_idle(app));
+}
+
+#[test]
+fn a_lost_host_write_answer_is_not_retried_and_its_copy_is_not_trusted() {
+    let (host, mut app) = test_workspace("replace-lost-answer");
+    std::fs::write(host.root.join("README.md"), "needle\n").unwrap();
+    let copy = app.files_root().join("README.md");
+    open_copy(&mut app, &copy);
+    app.execute("editor.close_tab", Vec::new()).unwrap();
+    remote_replace_preview(&mut app, "needle", "pin");
+    let before = host.stores.load(Ordering::SeqCst);
+    host.lose_store_reply.store(true, Ordering::SeqCst);
+
+    remote_replace_apply(&mut app);
+    for _ in 0..5 {
+        app.tick();
+    }
+
+    assert_eq!(host_text(&host, "README.md"), "pin\n");
+    assert_eq!(host.stores.load(Ordering::SeqCst), before + 1);
+    assert_eq!(std::fs::read_to_string(copy).unwrap(), "needle\n");
+    assert!(matches!(
+        state_of(&app, "README.md"),
+        Some(crate::remote_files::CopyState::Conflict { .. })
+    ));
+    assert!(replace_status(&app).contains("1 unconfirmed"));
+}
+
+#[test]
+fn closing_a_remote_workspace_is_refused_while_replacements_are_applied() {
+    let (host, mut app) = test_workspace("replace-close");
+    std::fs::write(host.root.join("README.md"), "needle\n").unwrap();
+    remote_replace_preview(&mut app, "needle", "pin");
+    host.store_started.store(false, Ordering::SeqCst);
+    host.hold_saves.store(true, Ordering::SeqCst);
+    app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+    wait_until(&mut app, "the replace write did not start", |_| {
+        host.store_started.load(Ordering::SeqCst)
+    });
+
+    app.execute("remote.close", Vec::new()).unwrap();
+    assert!(app.remote.workspace.is_some());
+    assert!(message(&app).contains("replacements are still being applied"));
+
+    host.hold_saves.store(false, Ordering::SeqCst);
+    wait_remote_replace_apply(&mut app);
+}
+
+#[test]
+fn replace_on_a_host_without_search_says_what_project_find_says() {
+    let (host, mut app) = test_workspace("replace-no-search");
+    host.can_search.store(false, Ordering::SeqCst);
+    app.execute(
+        "project.replace",
+        vec!["needle".into(), "--with".into(), "pin".into()],
+    )
+    .unwrap();
+    wait_until(&mut app, "the missing server was not reported", |app| {
+        message(app).contains("no connection to the host's robotou server")
+    });
+    assert!(!app
+        .panes
+        .values()
+        .any(|pane| pane.kind() == robotou_core::PaneKind::Replace));
 }
 
 #[test]
