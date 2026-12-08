@@ -28,6 +28,7 @@ use crate::remote::RemoteWorkspace;
 use crate::remote_file_ops::{
     AgentWait, FetchError, FetchPurpose as Purpose, FetchResult, Finished, OpError,
 };
+use crate::workspaces::strip_verbatim;
 
 /// The largest remote file opened.
 pub const FETCH_LIMIT: u64 = 16 * 1024 * 1024;
@@ -83,7 +84,7 @@ pub(crate) fn connection_lost(kind: std::io::ErrorKind) -> bool {
 /// The local copies of one remote workspace.
 pub struct Copies {
     cache_root: PathBuf,
-    /// The same root with links and Windows' verbatim spelling resolved once.
+    /// The same root with links (on Windows short names too) resolved once, without `\\?\`.
     resolved_root: PathBuf,
     journal: PathBuf,
     /// By workspace-relative path, so the journal does not depend on where the cache is.
@@ -143,7 +144,7 @@ impl Copies {
         let cache_root = normalize_local_path(cache_root);
         let resolved_root = cache_root
             .canonicalize()
-            .map(|path| normalize_local_path(&path))
+            .map(|path| strip_verbatim(normalize_local_path(&path)))
             .unwrap_or_else(|_| cache_root.clone());
         (
             Copies {
@@ -213,10 +214,11 @@ impl Copies {
     /// names it has. Text alone is compared: this is asked often, and for files not there yet.
     pub fn rel(&self, path: &Path) -> Option<RelPath> {
         let path = normalize_local_path(path);
-        let root = [&self.cache_root, &self.resolved_root]
-            .into_iter()
-            .find(|root| path.starts_with(root))?;
-        RelPath::from_local(root, &path).ok()
+        if path.starts_with(&self.cache_root) {
+            return RelPath::from_local(&self.cache_root, &path).ok();
+        }
+        // On Windows with and without `\\?\`: a URI has none.
+        RelPath::from_local(&self.resolved_root, &strip_verbatim(path)).ok()
     }
 
     /// The workspace's own name for a cache path, whichever root name it used.

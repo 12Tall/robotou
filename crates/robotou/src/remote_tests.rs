@@ -1732,6 +1732,9 @@ fn a_copy_opened_by_the_canonical_cache_path_saves_as_one_buffer() {
     let own = app.files_root().join("src/main.rs");
     let resolved = resolved_copy(&app, "src/main.rs");
     assert_ne!(own, resolved, "the test needs the cache's other name");
+    // As a language server gives it: on Windows without the verbatim prefix.
+    let from_uri = crate::workspaces::strip_verbatim(resolved.clone());
+    assert_eq!(app.remote_copy_path(&from_uri), Some(own.clone()));
 
     open_copy(&mut app, &resolved);
     insert_and_save(&mut app, "// canonical save\n");
