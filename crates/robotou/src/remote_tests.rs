@@ -594,6 +594,8 @@ struct DirFiles {
     lose_store_reply: AtomicBool,
     /// While set, a save waits before it looks at the host's file.
     hold_saves: AtomicBool,
+    /// While set, a save that changed the host waits before answering.
+    hold_save_replies: AtomicBool,
     /// Whether a save reached the host backend after reading its local source.
     store_started: AtomicBool,
     /// While set, a move waits before changing the host.
@@ -602,6 +604,8 @@ struct DirFiles {
     hold_move_replies: AtomicBool,
     /// Makes a completed move answer as a lost connection.
     lose_move_reply: AtomicBool,
+    /// A fetch of this path waits before reading the host's bytes.
+    hold_fetch_before_read: Mutex<Option<String>>,
     /// While set, a fetch waits after reading the host's bytes.
     hold_fetches: AtomicBool,
     /// Whether a held fetch has reached its wait.
@@ -714,6 +718,9 @@ impl robotou_remote::RemoteFiles for DirFiles {
                 "sftp channel closed: connection lost",
             ));
         }
+        while self.hold_fetch_before_read.lock().unwrap().as_deref() == Some(path.as_str()) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let data = std::fs::read(path.to_local(&self.root))?;
         assert!(data.len() as u64 <= limit);
         if self.hold_fetches.load(Ordering::SeqCst) {
@@ -767,6 +774,9 @@ impl robotou_remote::RemoteFiles for DirFiles {
             ));
         }
         std::fs::write(&file, data).map_err(StoreError::Failed)?;
+        while self.hold_save_replies.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         if self.lose_store_reply.swap(false, Ordering::SeqCst) {
             return Err(StoreError::Failed(std::io::Error::new(
                 std::io::ErrorKind::ConnectionAborted,
@@ -850,10 +860,12 @@ fn dir_files(root: PathBuf) -> DirFiles {
         stores: AtomicUsize::new(0),
         lose_store_reply: AtomicBool::new(false),
         hold_saves: AtomicBool::new(false),
+        hold_save_replies: AtomicBool::new(false),
         store_started: AtomicBool::new(false),
         hold_moves: AtomicBool::new(false),
         hold_move_replies: AtomicBool::new(false),
         lose_move_reply: AtomicBool::new(false),
+        hold_fetch_before_read: Mutex::new(None),
         hold_fetches: AtomicBool::new(false),
         fetch_started: AtomicBool::new(false),
         hold_removes: AtomicBool::new(false),
@@ -1658,6 +1670,122 @@ fn replace_status(app: &App) -> String {
         .find(|pane| pane.kind() == robotou_core::PaneKind::Replace)
         .and_then(|pane| pane.status())
         .unwrap_or_default()
+}
+
+fn save_open_alias_while_replace_starts(
+    tag: &str,
+    hold_save_reply: bool,
+) -> (Arc<DirFiles>, App, String) {
+    let (host, mut app) = test_workspace(tag);
+    std::fs::write(host.root.join("README.md"), "needle\n").unwrap();
+    std::fs::create_dir(host.root.join("alias")).unwrap();
+    std::fs::hard_link(
+        host.root.join("README.md"),
+        host.root.join("alias/README.md"),
+    )
+    .unwrap();
+    let alias = app.files_root().join("alias/README.md");
+    open_copy(&mut app, &alias);
+
+    host.store_started.store(false, Ordering::SeqCst);
+    host.hold_saves.store(true, Ordering::SeqCst);
+    host.hold_save_replies
+        .store(hold_save_reply, Ordering::SeqCst);
+    insert_and_save(&mut app, "saved ");
+    wait_until(&mut app, "the alias save did not start", |_| {
+        host.store_started.load(Ordering::SeqCst)
+    });
+    let saved = std::fs::read_to_string(&alias).unwrap();
+
+    *host.hold_fetch_before_read.lock().unwrap() = Some("README.md".into());
+    host.fetch_started.store(false, Ordering::SeqCst);
+    host.hold_fetches.store(true, Ordering::SeqCst);
+    app.execute(
+        "project.replace",
+        vec!["needle".into(), "--with".into(), "pin".into()],
+    )
+    .unwrap();
+    wait_until(&mut app, "the protected alias was not read", |_| {
+        host.fetch_started.load(Ordering::SeqCst)
+    });
+
+    host.hold_saves.store(false, Ordering::SeqCst);
+    wait_until(&mut app, "the alias was not saved on the host", |_| {
+        host_text(&host, "README.md") == saved
+    });
+    if !hold_save_reply {
+        let version = robotou_remote::Version::of(saved.as_bytes(), Some(7));
+        wait_until(&mut app, "the alias save answer was not applied", |app| {
+            app.remote
+                .workspace
+                .as_ref()
+                .and_then(|ws| ws.copies.entries.get("alias/README.md"))
+                .is_some_and(|entry| entry.base == version)
+        });
+    }
+
+    host.hold_fetch_before_read.lock().unwrap().take();
+    host.hold_fetches.store(false, Ordering::SeqCst);
+    wait_until(&mut app, "the replace preview did not arrive", |app| {
+        app.panes
+            .values()
+            .any(|pane| pane.kind() == robotou_core::PaneKind::Replace)
+            && message(app).contains("replacement preview:")
+    });
+    (host, app, saved)
+}
+
+#[test]
+fn a_save_finishing_during_a_remote_preview_protects_its_host_alias() {
+    let (host, mut app, saved) =
+        save_open_alias_while_replace_starts("replace-saving-alias-preview", false);
+    let shown = screen_text(&mut app);
+    assert!(
+        shown.contains("may be the same host file as alias/README.md"),
+        "{shown}"
+    );
+    app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+    assert!(!app.replace_is_applying());
+    assert_eq!(host_text(&host, "README.md"), saved);
+    assert_eq!(host.stores.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_save_answer_after_a_remote_preview_protects_its_host_alias_on_apply() {
+    let (host, mut app, saved) =
+        save_open_alias_while_replace_starts("replace-saving-alias-apply", true);
+    let shown = screen_text(&mut app);
+    assert!(shown.contains("[x] README.md (1)"), "{shown}");
+
+    host.hold_save_replies.store(false, Ordering::SeqCst);
+    settle_files(&mut app);
+    let stores = host.stores.load(Ordering::SeqCst);
+    remote_replace_apply(&mut app);
+
+    assert_eq!(host_text(&host, "README.md"), saved);
+    assert_eq!(host.stores.load(Ordering::SeqCst), stores);
+    assert!(replace_status(&app).contains("1 skipped"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_host_alias_opened_after_the_preview_is_protected_on_apply() {
+    let (host, mut app) = test_workspace("replace-alias-opened-later");
+    std::fs::write(host.root.join("README.md"), "needle\n").unwrap();
+    std::os::unix::fs::symlink(".", host.root.join("alias")).unwrap();
+    remote_replace_preview(&mut app, "needle", "pin");
+    let alias = app.files_root().join("alias/README.md");
+    open_copy(&mut app, &alias);
+    let preview = app
+        .panes
+        .iter()
+        .find(|(_, pane)| pane.kind() == robotou_core::PaneKind::Replace)
+        .map(|(id, _)| *id)
+        .unwrap();
+    app.focus_pane(preview);
+    remote_replace_apply(&mut app);
+    assert_eq!(host_text(&host, "README.md"), "needle\n");
+    assert!(replace_status(&app).contains("1 skipped"));
 }
 
 #[test]

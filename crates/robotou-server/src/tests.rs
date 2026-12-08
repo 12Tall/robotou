@@ -909,11 +909,9 @@ fn a_tcp_connection_is_carried_both_ways_with_half_close() {
     writer.join().unwrap();
     assert_eq!(back, sent.to_ascii_uppercase());
 
-    // Nothing listening: an error, at once.
-    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let closed = free.local_addr().unwrap().port();
-    drop(free);
-    assert!(client.tcp("127.0.0.1", closed).is_err());
+    // Nothing listening: an error, at once. A port that was just free can be in use again by a
+    // test beside this one; port 1 is never given out.
+    assert!(client.tcp("127.0.0.1", 1).is_err());
 }
 
 /// Everything job `id`'s channel carries from `from`, and the job as it closed.

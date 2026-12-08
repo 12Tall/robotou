@@ -711,7 +711,7 @@ impl App {
         ))
     }
 
-    /// Host paths whose local copy or SQL use means another spelling of the same file must not be
+    /// Host paths that are open or whose local copy or SQL use means another spelling of the same file must not be
     /// written directly.
     pub(crate) fn remote_replace_protected_paths(&self) -> BTreeSet<RelPath> {
         let Some(ws) = self.remote.workspace.as_ref() else {
@@ -735,6 +735,12 @@ impl App {
                 .pending_paths()
                 .iter()
                 .filter_map(|path| ws.copies.rel(path)),
+        );
+        paths.extend(
+            self.panes
+                .values()
+                .flat_map(|pane| pane.open_file_paths())
+                .filter_map(|path| ws.copies.rel(&path)),
         );
         paths
     }

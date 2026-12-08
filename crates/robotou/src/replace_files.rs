@@ -210,6 +210,7 @@ pub(crate) struct Replacing {
     pane: Option<PaneId>,
     preview_answer: Option<Receiver<PreviewAnswer>>,
     remote_preview: Option<RemotePreview>,
+    remote_protected: BTreeSet<RelPath>,
     preview: Option<PreviewData>,
     applying: Option<Applying>,
 }
@@ -432,6 +433,13 @@ fn rel_of(root: &Path, path: &Path) -> Option<RelPath> {
 
 fn file_identity(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn same_host_file_issue(path: &RelPath) -> String {
+    t!(
+        "it may be the same host file as {path}, which is open or has local changes",
+        path = path.as_str()
+    )
 }
 
 fn issue_file(rel: RelPath, path: PathBuf, issue: String) -> PreviewFile {
@@ -956,6 +964,7 @@ impl App {
             pane,
             preview_answer: Some(answer),
             remote_preview,
+            remote_protected: BTreeSet::new(),
             preview: None,
             applying: None,
         });
@@ -1033,6 +1042,44 @@ impl App {
         changed
     }
 
+    fn remote_replace_same_protected(
+        &self,
+        file: &PreviewFile,
+        protected: &BTreeSet<RelPath>,
+    ) -> Option<RelPath> {
+        let version = file.version?;
+        let workspace = self.remote.workspace.as_ref()?;
+        protected
+            .iter()
+            .find(|rel| {
+                file.rel != **rel
+                    && workspace
+                        .copies
+                        .entries
+                        .get(rel.as_str())
+                        .is_some_and(|entry| entry.base == version)
+            })
+            .cloned()
+    }
+
+    fn remote_replace_saving_protected(
+        &self,
+        file: &PreviewFile,
+        protected: &BTreeSet<RelPath>,
+    ) -> Option<RelPath> {
+        file.version?;
+        let workspace = self.remote.workspace.as_ref()?;
+        protected
+            .iter()
+            .find(|rel| {
+                file.rel != **rel
+                    && workspace
+                        .file_ops
+                        .uploading(&rel.to_local(workspace.copies.root()))
+            })
+            .cloned()
+    }
+
     fn start_remote_replace_preview(&mut self, replacing: &mut Replacing, search: RemoteSearch) {
         self.sync_remote_copy_operations();
         let Some(remote) = replacing.remote_preview.as_mut() else {
@@ -1042,8 +1089,8 @@ impl App {
         for snapshot in remote.open.values_mut() {
             snapshot.issue = self.remote_replace_issue(&snapshot.path, true);
         }
-        let mut protected = self.remote_replace_protected_paths();
-        protected.extend(remote.open.keys().cloned());
+        let protected = self.remote_replace_protected_paths();
+        replacing.remote_protected = protected.clone();
         let candidates = closed_candidates(search.rows, search.more, &remote.open);
         let mut tasks = Vec::new();
         for (rel, allowed) in candidates {
@@ -1173,21 +1220,21 @@ impl App {
                 file.issue = Some(issue);
                 continue;
             }
-            let same = file.version.and_then(|version| {
-                remote
-                    .protected
-                    .iter()
-                    .find(|(rel, protected)| file.rel != **rel && version == **protected)
-                    .map(|(rel, _)| rel.clone())
-            });
+            let same = file
+                .version
+                .and_then(|version| {
+                    remote
+                        .protected
+                        .iter()
+                        .find(|(rel, protected)| file.rel != **rel && version == **protected)
+                        .map(|(rel, _)| rel.clone())
+                })
+                .or_else(|| self.remote_replace_same_protected(file, &replacing.remote_protected));
             if let Some(path) = same {
                 file.version = None;
                 file.original.clear();
                 file.lines.clear();
-                file.issue = Some(t!(
-                    "it may be the same host file as {path}, which is open or has local changes",
-                    path = path.as_str()
-                ));
+                file.issue = Some(same_host_file_issue(&path));
             }
         }
         for snapshot in remote.open.values_mut() {
@@ -1362,6 +1409,10 @@ impl App {
         let remote = replacing.target == ReplaceTarget::Host;
         if remote {
             self.sync_remote_copy_operations();
+            // Also what was opened, saved or moved since the preview.
+            let mut now = self.remote_replace_protected_paths();
+            now.append(&mut replacing.remote_protected);
+            replacing.remote_protected = now;
         }
         let mut outcomes = BTreeMap::new();
         let mut local_writes = Vec::new();
@@ -1381,6 +1432,16 @@ impl App {
             }
             if remote {
                 if let Some(why) = self.remote_replace_issue(&file.path, true) {
+                    outcomes.insert(index, FileOutcome::Skipped(t!("skipped: {why}", why)));
+                    continue;
+                }
+                let same = self
+                    .remote_replace_same_protected(file, &replacing.remote_protected)
+                    .or_else(|| {
+                        self.remote_replace_saving_protected(file, &replacing.remote_protected)
+                    });
+                if let Some(path) = same {
+                    let why = same_host_file_issue(&path);
                     outcomes.insert(index, FileOutcome::Skipped(t!("skipped: {why}", why)));
                     continue;
                 }
@@ -2201,6 +2262,7 @@ mod tests {
             pane: None,
             preview_answer: None,
             remote_preview: None,
+            remote_protected: BTreeSet::new(),
             preview: None,
             applying: None,
         };
