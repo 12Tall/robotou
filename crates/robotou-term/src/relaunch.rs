@@ -133,13 +133,16 @@ impl Relaunch {
         self.retry_when_connected = false;
     }
 
-    /// The command could not be started at `now`: wait longer and try again.
-    pub fn launch_failed(&mut self, now: Instant) {
+    /// The command could not be started at `now`: wait longer and try again. Returns the note
+    /// that says retries are exhausted, when this was the last attempt.
+    pub fn launch_failed(&mut self, now: Instant) -> Option<String> {
         self.retry_when_connected = true;
         self.failures += 1;
-        if self.give_up().is_none() {
+        let gave_up = self.give_up();
+        if gave_up.is_none() {
             self.state = RelaunchState::Waiting(now + self.delay());
         }
+        gave_up
     }
 
     /// A connection is ready: a terminal waiting for only that tries on the next tick, including
@@ -246,9 +249,13 @@ mod tests {
         assert_eq!(r.label(now), Some("(ended)".into()));
         // A start that fails counts the same way.
         let mut s = Relaunch::new("ssh", &[], Duration::from_secs(1));
-        for _ in 0..=robotou_core::RECONNECT_TRIES {
-            s.launch_failed(now);
+        for _ in 0..robotou_core::RECONNECT_TRIES {
+            assert!(s.launch_failed(now).is_none());
         }
+        assert!(s
+            .launch_failed(now)
+            .unwrap()
+            .contains("gave up after 3 tries"));
         assert!(matches!(s.state, RelaunchState::Ended(_)));
     }
 
@@ -257,7 +264,7 @@ mod tests {
         let mut now = Instant::now();
         let mut lost = Relaunch::new("robotou:host", &[], Duration::from_secs(1));
         for _ in 0..=robotou_core::RECONNECT_TRIES {
-            lost.launch_failed(now);
+            let _ = lost.launch_failed(now);
             now += Duration::from_secs(60);
         }
         assert!(matches!(lost.state, RelaunchState::Ended(_)));

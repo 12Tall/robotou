@@ -47,6 +47,9 @@ pub(crate) struct PendingOpen {
     root: Option<String>,
 }
 
+/// How long quitting waits for the host to end its terminals.
+const QUIT_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// The remote workspace that is open.
 pub struct RemoteWorkspace {
     pub destination: String,
@@ -1352,11 +1355,18 @@ impl App {
         let Some(link) = ws.file_ops.host_link() else {
             return;
         };
-        for name in names {
-            if let Err(e) = link.try_with_once(|c| c.kill(&name)) {
-                tracing::warn!("ending {name} on the host: {e}");
+        // Waited for, since robotou exits next, but not for long: a host that does not answer
+        // keeps the sessions.
+        let (done, ended) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let _done = done;
+            for name in names {
+                if let Err(e) = link.try_with_once(|c| c.kill(&name)) {
+                    tracing::warn!("ending {name} on the host: {e}");
+                }
             }
-        }
+        });
+        let _ = ended.recv_timeout(QUIT_WAIT);
     }
 
     /// Tells the SQL panes whether a remote workspace is open: then a database their form names

@@ -523,7 +523,6 @@ fn clicking_the_strip_switches_sub_tabs() {
 }
 
 /// Ticks `pane` until `done`, or fails after 10 s.
-#[cfg(unix)]
 fn tick_until(
     pane: &mut TerminalPane,
     what: &str,
@@ -610,6 +609,26 @@ fn a_lost_connection_starts_the_command_again_one_at_a_time() {
     pane.close_named("dev (remote)");
     assert!(pane.session_names().iter().all(|n| n != "dev (remote)"));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_reconnect_that_cannot_start_shows_when_it_gives_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing").to_string_lossy().into_owned();
+    let mut pane = TerminalPane::new(dir.path().to_path_buf());
+    let mut session = TermSession::detached("dev (remote)", dir.path(), (24, 80));
+    let mut relaunch = crate::relaunch::Relaunch::new(&missing, &[], Duration::from_millis(1));
+    relaunch.state = crate::relaunch::RelaunchState::Waiting(Instant::now());
+    session.relaunch = Some(relaunch);
+    pane.sessions.push(session);
+
+    tick_until(&mut pane, "the exhausted retries were not shown", |pane| {
+        pane.recent_output(20)
+            .unwrap_or_default()
+            .contains("gave up after 3 tries")
+    });
+    let output = pane.recent_output(20).unwrap();
+    assert!(output.contains("cannot reconnect"), "{output}");
 }
 
 #[cfg(unix)]

@@ -444,11 +444,14 @@ impl TerminalPane {
                         *session = fresh;
                     }
                     Err(err) => {
-                        r.launch_failed(now);
+                        let gave_up = r.launch_failed(now);
                         session.note(&format!(
                             "\r\n[robotou: {}]\r\n",
                             t!("cannot reconnect: {err}", err = format!("{err:#}"))
                         ));
+                        if let Some(note) = gave_up {
+                            session.note(&note);
+                        }
                     }
                 }
                 changed = true;

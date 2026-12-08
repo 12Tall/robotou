@@ -491,6 +491,92 @@ fn a_client_over_the_stdio_relay_gets_the_host_and_its_sessions() {
     assert_eq!(server.client().list().unwrap()[0].name, "over-stdio");
 }
 
+/// A `server stdio` relay to `server` on a thread, greeted: its input, its output and the thread.
+fn greeted_relay(
+    server: &TestServer,
+) -> (
+    std::io::PipeWriter,
+    std::io::PipeReader,
+    JoinHandle<std::io::Result<()>>,
+) {
+    let (relay_in, mut to_relay) = std::io::pipe().unwrap();
+    let (mut from_relay, relay_out) = std::io::pipe().unwrap();
+    let place = server.place.clone();
+    let relay = std::thread::spawn(move || {
+        let exe = std::path::Path::new("not-started");
+        crate::stdio::relay(&place, exe, relay_in, relay_out)
+    });
+    let hello = Hello {
+        version: VERSION,
+        token: String::new(),
+        parts: true,
+    };
+    write_frame(&mut to_relay, &Frame::json(Kind::Hello, &hello)).unwrap();
+    let welcome = read_frame(&mut from_relay).unwrap().unwrap();
+    assert_eq!(welcome.kind, Kind::Welcome);
+    (to_relay, from_relay, relay)
+}
+
+fn relay_ended(relay: JoinHandle<std::io::Result<()>>, server: TestServer) {
+    let start = Instant::now();
+    while !relay.is_finished() && start.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let ended = relay.is_finished();
+    drop(server);
+    let _ = relay.join().unwrap();
+    assert!(ended, "the relay kept the connection after its input ended");
+}
+
+#[test]
+fn an_abrupt_input_end_closes_both_sides_of_the_stdio_relay() {
+    let server = TestServer::start();
+    let (mut to_relay, mut from_relay, relay) = greeted_relay(&server);
+    let info = crate::proto::Request {
+        id: 7,
+        op: crate::proto::Op::Info,
+    };
+    write_frame(&mut to_relay, &Frame::json(Kind::Request, &info)).unwrap();
+    drop(to_relay);
+    let reply = read_frame(&mut from_relay).unwrap().unwrap();
+    assert_eq!(reply.kind, Kind::Reply, "the last input reached the server");
+    assert_eq!(reply.parse::<crate::proto::Reply>().unwrap().id, 7);
+    relay_ended(relay, server);
+}
+
+#[test]
+fn a_frame_cut_in_the_stdio_relay_is_not_passed_on() {
+    use std::io::{Read as _, Write as _};
+    let server = TestServer::start();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let target = std::thread::spawn(move || {
+        let mut got = Vec::new();
+        // The end may come as a reset; what arrived before it counts.
+        let _ = listener.accept().unwrap().0.read_to_end(&mut got);
+        got
+    });
+    let (mut to_relay, mut from_relay, relay) = greeted_relay(&server);
+    let connect = crate::proto::Request {
+        id: 1,
+        op: crate::proto::Op::Connect {
+            host: "127.0.0.1".into(),
+            port,
+        },
+    };
+    write_frame(&mut to_relay, &Frame::json(Kind::Request, &connect)).unwrap();
+    let reply = read_frame(&mut from_relay).unwrap().unwrap();
+    let opened = reply.parse::<crate::proto::Reply>().unwrap().ok.unwrap();
+    let channel = u32::try_from(opened["channel"].as_u64().unwrap()).unwrap();
+
+    let mut cut = Vec::new();
+    write_frame(&mut cut, &Frame::data(channel, &[b'x'; 200])).unwrap();
+    to_relay.write_all(&cut[..cut.len() - 24]).unwrap();
+    drop(to_relay);
+    assert_eq!(target.join().unwrap(), b"");
+    relay_ended(relay, server);
+}
+
 /// A version 1 server: just enough to answer the handshake, `list` and `stop`.
 fn old_server(place: &Place, sessions: usize) -> JoinHandle<()> {
     use interprocess::local_socket::{prelude::*, ListenerOptions};

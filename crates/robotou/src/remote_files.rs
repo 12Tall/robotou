@@ -74,6 +74,7 @@ pub(crate) fn connection_lost(kind: std::io::ErrorKind) -> bool {
         kind,
         ConnectionAborted
             | ConnectionReset
+            | UnexpectedEof
             | ConnectionRefused
             | NotConnected
             | BrokenPipe

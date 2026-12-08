@@ -82,7 +82,7 @@ fn run(args: &[String]) -> Result<i32, String> {
         Some("stdio") => {
             crate::stdio::relay(&place, &exe, std::io::stdin(), std::io::stdout())
                 .map_err(|e| e.to_string())?;
-            // The copy from standard input may still be waiting on it.
+            // The input copy may still be waiting when the server ended first.
             std::process::exit(0)
         }
         Some("list") => {
