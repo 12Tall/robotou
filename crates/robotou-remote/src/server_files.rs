@@ -1705,22 +1705,33 @@ mod tests {
         let mut forward =
             crate::forward::Forward::on(listener, Arc::clone(&link), rule.clone()).unwrap();
         assert_eq!(*forward.state(), crate::forward::ForwardState::Up);
-        let ask = |text: &[u8]| {
+        let ask = |which: &str, text: &[u8], forward: &crate::forward::Forward| {
             let mut stream = std::net::TcpStream::connect(("127.0.0.1", local)).unwrap();
             stream.write_all(text).unwrap();
             stream.shutdown(std::net::Shutdown::Write).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
             let mut back = Vec::new();
-            stream.read_to_end(&mut back).unwrap();
+            stream.read_to_end(&mut back).unwrap_or_else(|e| {
+                panic!(
+                    "{which} did not end in 10 s: {e}; read {back:?}; last forward error: {:?}",
+                    forward.last_error()
+                )
+            });
             back
         };
-        assert_eq!(ask(b"robotou"), b"uotobor");
+        assert_eq!(ask("the first ask", b"robotou", &forward), b"uotobor");
         // The port is taken while forwarded.
         assert!(crate::forward::Forward::through_server(Arc::clone(&link), rule).is_err());
 
         // The server goes and comes back: the next connection makes a new link.
         drop(server);
         let _server = Server::start(&place);
-        assert_eq!(ask(b"again"), b"niaga");
+        assert_eq!(
+            ask("the ask after the server restart", b"again", &forward),
+            b"niaga"
+        );
         assert_eq!(forward.last_error(), None);
 
         // Stopped: the port is free again.
