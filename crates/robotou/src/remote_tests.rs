@@ -74,17 +74,19 @@ fn counted_palette_aliases() -> Vec<String> {
 
 fn settle(app: &mut App) {
     let start = Instant::now();
-    while app
-        .remote
-        .connection
-        .as_ref()
-        .is_some_and(|c| c.state() == &ConnectionState::Connecting)
-    {
-        assert!(start.elapsed() < Duration::from_secs(10), "no result");
+    loop {
         app.tick();
+        let connecting = app
+            .remote
+            .connection
+            .as_ref()
+            .is_some_and(|c| c.state() == &ConnectionState::Connecting);
+        if !connecting && !app.remote.opening_workspace() {
+            return;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "no result");
         std::thread::sleep(Duration::from_millis(1));
     }
-    app.tick();
 }
 
 fn settle_connection_at(app: &mut App, now: Instant) {
@@ -757,6 +759,12 @@ fn switching_hosts_mid_login_shows_only_the_new_host() {
 struct DirFiles {
     root: PathBuf,
     fetches: Mutex<Vec<String>>,
+    /// While set, listing the workspace root waits for the test.
+    hold_lists: AtomicBool,
+    /// Whether a held root listing reached its wait.
+    list_started: AtomicBool,
+    /// Root listings started, including ones retried on a successor connection.
+    list_calls: AtomicUsize,
     /// While set, saving fails as if the host were unreachable.
     offline: AtomicBool,
     /// Whether this host has a server that can search its files.
@@ -800,6 +808,15 @@ impl robotou_core::workspace_fs::FileSystemBackend for DirFiles {
         &self,
         dir: &robotou_core::workspace_fs::RelPath,
     ) -> std::io::Result<Vec<robotou_core::workspace_fs::DirEntry>> {
+        if dir.as_str().is_empty() {
+            self.list_calls.fetch_add(1, Ordering::SeqCst);
+            if self.hold_lists.load(Ordering::SeqCst) {
+                self.list_started.store(true, Ordering::SeqCst);
+                while self.hold_lists.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
         robotou_core::workspace_fs::LocalBackend::new(&self.root).list_dir(dir)
     }
 
@@ -1025,10 +1042,22 @@ fn open_host_files_on_connection(
     Ok(host)
 }
 
+fn open_host_files_at_any_root(
+    _link: Option<Arc<robotou_remote::HostLink>>,
+    _root: &str,
+) -> Result<Arc<dyn robotou_remote::RemoteFiles>, String> {
+    Ok(HOST
+        .with(|host| host.borrow().clone())
+        .expect("call new_host first"))
+}
+
 fn dir_files(root: PathBuf) -> DirFiles {
     DirFiles {
         root,
         fetches: Mutex::new(Vec::new()),
+        hold_lists: AtomicBool::new(false),
+        list_started: AtomicBool::new(false),
+        list_calls: AtomicUsize::new(0),
         offline: AtomicBool::new(false),
         can_search: AtomicBool::new(true),
         store_failed: AtomicBool::new(false),
@@ -1059,6 +1088,18 @@ fn open_host_subfolder(
     Ok(Arc::new(dir_files(parent.root.join("src"))))
 }
 
+fn open_host_or_subfolder(
+    _: Option<Arc<robotou_remote::HostLink>>,
+    root: &str,
+) -> Result<Arc<dyn robotou_remote::RemoteFiles>, String> {
+    let parent = HOST.with(|host| host.borrow().clone()).unwrap();
+    match root {
+        "/home/deb/p" => Ok(parent),
+        "/home/deb/p/src" => Ok(Arc::new(dir_files(parent.root.join("src")))),
+        _ => panic!("unexpected root {root}"),
+    }
+}
+
 /// An app connected to the profile `dev` with its root open as the workspace, the local
 /// project at `local`, and the cache under `cache`.
 fn remote_workspace_app(local: &std::path::Path, cache: &std::path::Path) -> App {
@@ -1072,6 +1113,23 @@ fn test_workspace(tag: &str) -> (Arc<DirFiles>, App) {
         &scratch(&format!("{tag}-local")),
         &scratch(&format!("{tag}-cache")),
     );
+    (host, app)
+}
+
+fn held_workspace_open(tag: &str) -> (Arc<DirFiles>, App) {
+    let host = new_host(tag);
+    host.hold_lists.store(true, Ordering::SeqCst);
+    let mut app = App::new_with_root(&scratch(&format!("{tag}-local")));
+    let (configured, transport) = app_with(probe_ok());
+    app.remote.transport = transport;
+    app.remote.hosts = configured.remote.hosts;
+    app.remote.open_files = open_host_files;
+    app.remote.cache_base = Some(scratch(&format!("{tag}-cache")));
+    app.execute("remote.open", vec!["dev".into()]).unwrap();
+    wait_until(&mut app, "the root listing did not start", |_| {
+        host.list_started.load(Ordering::SeqCst)
+    });
+    assert!(app.remote.opening_workspace());
     (host, app)
 }
 
@@ -1126,6 +1184,205 @@ fn wait_until(app: &mut App, what: &str, mut done: impl FnMut(&mut App) -> bool)
         assert!(start.elapsed() < Duration::from_secs(10), "{what}");
         app.tick();
         std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn a_frozen_root_listing_keeps_the_workspace_responsive_and_applies_current_text() {
+    let (host, mut app, own, other) = open_before_its_workspace("held-root");
+    host.list_started.store(false, Ordering::SeqCst);
+    host.hold_lists.store(true, Ordering::SeqCst);
+    app.execute("remote.open", vec!["dev".into()]).unwrap();
+    wait_until(&mut app, "the held root listing did not start", |_| {
+        host.list_started.load(Ordering::SeqCst)
+    });
+
+    assert!(
+        app.remote.workspace.is_none(),
+        "the old workspace stays in use"
+    );
+    let line = status_line(&mut app);
+    assert!(line.contains("opening deb@dev:/home/deb/p…"), "{line}");
+    let started = Instant::now();
+    app.tick();
+    assert!(started.elapsed() < Duration::from_millis(100));
+    let started = Instant::now();
+    press(&mut app, KeyCode::Char('x'));
+    assert!(started.elapsed() < Duration::from_millis(100));
+    app.execute("editor.save", Vec::new()).unwrap();
+    let saved = std::fs::read(&other).unwrap();
+
+    host.hold_lists.store(false, Ordering::SeqCst);
+    settle(&mut app);
+    wait_until(
+        &mut app,
+        "the saved file was not taken into the workspace",
+        |app| is_open(app, &own),
+    );
+    assert_eq!(std::fs::read(&own).unwrap(), saved);
+    assert_eq!(app.current_text(&own).unwrap().as_bytes(), saved);
+}
+
+#[test]
+fn a_root_listing_that_answers_after_five_seconds_still_opens() {
+    let (host, mut app) = held_workspace_open("five-second-opening");
+    let waiting = Instant::now();
+    while waiting.elapsed() < Duration::from_millis(5_100) {
+        app.tick();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(app.remote.opening_workspace());
+
+    host.hold_lists.store(false, Ordering::SeqCst);
+    settle(&mut app);
+    assert!(app.remote.workspace.is_some());
+}
+
+#[test]
+fn reconnecting_restarts_a_frozen_root_listing_on_the_successor() {
+    let host = new_host("opening-reconnect");
+    host.hold_lists.store(true, Ordering::SeqCst);
+    let (_server, shared) = crate::agent_remote::server_for_tests();
+    shared.client().unwrap();
+    let mut app = App::new_with_root(&scratch("opening-reconnect-local"));
+    let (configured, transport) = app_with(probe_ok());
+    app.remote.transport = transport;
+    app.remote.hosts = configured.remote.hosts;
+    app.remote.open_files = open_host_files;
+    app.remote.cache_base = Some(scratch("opening-reconnect-cache"));
+    app.remote.linker = Some(Arc::new({
+        let shared = Arc::clone(&shared);
+        move |_, _, _| Ok(Some(Arc::clone(&shared)))
+    }));
+    app.execute("remote.open", vec!["dev".into()]).unwrap();
+    wait_until(&mut app, "the root listing did not start", |_| {
+        host.list_started.load(Ordering::SeqCst)
+    });
+    let first_generation = app.remote.connection.as_ref().unwrap().generation();
+    app.remote.connection.as_mut().unwrap().reconnect();
+    settle_connection_at(&mut app, Instant::now());
+    assert!(
+        app.remote.connection.as_ref().unwrap().generation() > first_generation,
+        "the connection was not replaced"
+    );
+    wait_until(&mut app, "the root was not listed on the successor", |_| {
+        host.list_calls.load(Ordering::SeqCst) >= 2
+    });
+    assert!(app.remote.opening_workspace());
+
+    host.hold_lists.store(false, Ordering::SeqCst);
+    settle(&mut app);
+    assert!(app.remote.workspace.is_some());
+}
+
+#[test]
+fn only_the_newest_remote_open_can_switch_the_workspace() {
+    let (host, mut app) = held_workspace_open("newest-opening");
+    app.remote.open_files = open_host_or_subfolder;
+    app.remote_open_at("dev", Some("/home/deb/p/src".into()));
+    settle(&mut app);
+    assert_eq!(
+        app.remote.workspace.as_ref().unwrap().root,
+        "/home/deb/p/src"
+    );
+
+    host.hold_lists.store(false, Ordering::SeqCst);
+    for _ in 0..10 {
+        app.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(
+        app.remote.workspace.as_ref().unwrap().root,
+        "/home/deb/p/src",
+        "the old root listing took effect"
+    );
+}
+
+#[test]
+fn refusing_a_cross_host_open_keeps_the_current_connection() {
+    let (_, mut app) = test_workspace("cross-host-refusal");
+    let copy = open_main(&mut app);
+    let before = editor_text(&mut app, &copy);
+    app.remote.open_files = open_host_files_at_any_root;
+
+    app.remote_open_at("someone@elsewhere", Some("/home/deb/other".into()));
+    settle(&mut app);
+
+    assert_eq!(
+        app.remote.workspace.as_ref().unwrap().destination,
+        "deb@dev"
+    );
+    assert!(
+        message(&app).contains("close src/main.rs"),
+        "{}",
+        message(&app)
+    );
+    assert_eq!(editor_text(&mut app, &copy), before);
+    assert_eq!(
+        app.remote.connection.as_ref().unwrap().destination(),
+        "deb@dev",
+        "a refused opening discarded the current workspace's connection"
+    );
+}
+
+#[test]
+fn a_refused_first_quit_leaves_a_remote_open_running() {
+    let (host, mut app) = held_workspace_open("quit-keeps-opening");
+    let local = app.files_root().join("notes.txt");
+    std::fs::write(&local, "saved\n").unwrap();
+    app.open_file(local.clone());
+    editor_text(&mut app, &local);
+    app.execute("editor.insert_text", vec!["unsaved\n".into()])
+        .unwrap();
+
+    app.execute("app.quit", Vec::new()).unwrap();
+
+    assert!(!app.quit);
+    assert!(app.remote.opening_workspace());
+    host.hold_lists.store(false, Ordering::SeqCst);
+    settle(&mut app);
+    assert!(app.remote.workspace.is_some());
+}
+
+#[test]
+fn workspace_and_connection_changes_cancel_a_held_remote_open() {
+    for action in [
+        "ssh connect",
+        "ssh disconnect",
+        "remote close",
+        "workspace open",
+        "detach",
+        "quit",
+    ] {
+        let (host, mut app) = held_workspace_open(&action.replace(' ', "-"));
+        match action {
+            "ssh connect" => app
+                .execute("ssh.connect", vec!["someone@elsewhere".into()])
+                .unwrap(),
+            "ssh disconnect" => app.execute("ssh.disconnect", Vec::new()).unwrap(),
+            "remote close" => app.execute("remote.close", Vec::new()).unwrap(),
+            "workspace open" => {
+                let other = scratch("cancel-opening-workspace");
+                app.execute("workspace.open", vec![other.to_string_lossy().into_owned()])
+                    .unwrap();
+            }
+            "detach" => app.execute("app.detach", Vec::new()).unwrap(),
+            "quit" => app.execute("app.quit", Vec::new()).unwrap(),
+            _ => unreachable!(),
+        }
+        assert!(
+            !app.remote.opening_workspace(),
+            "{action} did not cancel it"
+        );
+        host.hold_lists.store(false, Ordering::SeqCst);
+        for _ in 0..10 {
+            app.poll_remote();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            app.remote.workspace.is_none(),
+            "a late answer survived {action}"
+        );
     }
 }
 
@@ -1591,8 +1848,18 @@ fn the_connection_handoff_restarts_failed_language_servers_without_a_background_
         !background_client.is_closed(),
         "the unused background client must not be consumed"
     );
-    let automatically_restarted = spawns.load(Ordering::SeqCst) == 2;
-    let status = app.lsp.status();
+    wait_until(
+        &mut app,
+        "the language server did not restart after the handoff",
+        |app| {
+            spawns.load(Ordering::SeqCst) == 2
+                && app
+                    .lsp
+                    .status()
+                    .iter()
+                    .any(|s| s.state == ServerState::Running)
+        },
+    );
     app.lsp.restart_remote();
     wait_until(&mut app, "explicit restart did not work", |app| {
         app.lsp
@@ -1600,17 +1867,10 @@ fn the_connection_handoff_restarts_failed_language_servers_without_a_background_
             .iter()
             .any(|s| s.state == ServerState::Running)
     });
-    assert_eq!(
-        spawns.load(Ordering::SeqCst),
-        if automatically_restarted { 3 } else { 2 }
-    );
+    assert_eq!(spawns.load(Ordering::SeqCst), 3);
     app.lsp.shutdown_all();
     background_client.stop().unwrap();
     fresh_client.stop().unwrap();
-    assert!(
-        automatically_restarted,
-        "manual reconnect kept the new live link but LSP stayed {status:?}"
-    );
 }
 
 #[test]
@@ -1766,13 +2026,13 @@ fn reconnecting_an_ended_workspace_link_restarts_its_language_server() {
         &shared,
         &app.remote.connection.as_ref().unwrap().link().unwrap()
     ));
-    assert_eq!(spawns.load(Ordering::SeqCst), 2);
     wait_until(&mut app, "the language server did not restart", |app| {
         app.lsp
             .status()
             .iter()
             .any(|status| status.state == ServerState::Running)
     });
+    assert_eq!(spawns.load(Ordering::SeqCst), 2);
     app.lsp.shutdown_all();
     fresh_client.stop().unwrap();
 }
@@ -7139,11 +7399,305 @@ fn a_profiles_forwards_start_with_its_workspace_and_stop_on_disconnect() {
     );
 }
 
-thread_local! {
-    /// What the debug spawner of the remote debugging test was asked to start, and what its
-    /// fake adapter received.
-    static DEBUG_SPAWNED: std::cell::RefCell<Option<(Vec<String>, robotou_dap::testing::Received)>> =
-        const { std::cell::RefCell::new(None) };
+struct StoppableDebugProcess {
+    killed: Arc<AtomicBool>,
+}
+
+impl robotou_lsp::process::Process for StoppableDebugProcess {
+    fn ended(&mut self) -> std::io::Result<bool> {
+        Err(std::io::Error::other("still running"))
+    }
+
+    fn kill(&mut self) {
+        self.killed.store(true, Ordering::SeqCst);
+    }
+}
+
+fn stoppable_debug_client(killed: Arc<AtomicBool>) -> robotou_dap::DapClient {
+    robotou_dap::DapClient::over(
+        robotou_lsp::process::Started {
+            stdout: Box::new(std::io::Cursor::new(Vec::<u8>::new())),
+            stdin: Box::new(std::io::sink()),
+            stderr: None,
+            process: Box::new(StoppableDebugProcess { killed }),
+        },
+        None,
+    )
+}
+
+#[test]
+fn a_held_remote_debugger_start_is_responsive_and_uses_new_breakpoints() {
+    let host = new_host("held-debug-start");
+    *host.link.lock().unwrap() = Some(unreachable_link());
+    let mut app = remote_workspace_app(&scratch("held-debug-local"), &scratch("held-debug-cache"));
+    let copy = app.files_root().join("src/main.rs");
+    app.open_file(copy.clone());
+    editor_text(&mut app, &copy);
+    let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let entered = Arc::new(AtomicBool::new(false));
+    let received = Arc::new(Mutex::new(None));
+    app.debug.spawn_on_host = Arc::new({
+        let gate = Arc::clone(&gate);
+        let entered = Arc::clone(&entered);
+        let received = Arc::clone(&received);
+        move |_, _, _, _, map| {
+            entered.store(true, Ordering::SeqCst);
+            let (ready, changed) = &*gate;
+            let mut ready = ready.lock().unwrap();
+            while !*ready {
+                ready = changed.wait(ready).unwrap();
+            }
+            let (client, requests) = robotou_dap::testing::fake_adapter_mapped(map);
+            *received.lock().unwrap() = Some(requests);
+            Ok(client)
+        }
+    });
+
+    let started = Instant::now();
+    app.execute("debug.start", vec!["src/main.rs".into()])
+        .unwrap();
+    assert!(started.elapsed() < Duration::from_millis(100));
+    while !entered.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(screen_text(&mut app).contains("starting…"));
+    app.open_place(&copy, robotou_core::LspPos::new(0, 0));
+    app.execute("debug.toggle_breakpoint", Vec::new()).unwrap();
+    for _ in 0..5 {
+        let started = Instant::now();
+        app.tick();
+        assert!(started.elapsed() < Duration::from_millis(100));
+    }
+
+    *gate.0.lock().unwrap() = true;
+    gate.1.notify_all();
+    wait_until(&mut app, "the held debugger did not start", |app| {
+        app.debug.session.is_some()
+    });
+    let requests = received.lock().unwrap().clone().unwrap();
+    wait_until(&mut app, "the breakpoint was not sent", |_| {
+        robotou_dap::testing::commands(&requests)
+            .iter()
+            .any(|command| command == "setBreakpoints")
+    });
+    let sent = requests.lock().unwrap();
+    let breakpoints = sent
+        .iter()
+        .find(|message| message["command"] == "setBreakpoints")
+        .unwrap();
+    assert_eq!(breakpoints["arguments"]["breakpoints"][0]["line"], 1);
+}
+
+#[test]
+fn cancelling_a_remote_debugger_start_stops_the_late_process() {
+    for action in ["stop", "second debug", "remote close", "quit"] {
+        let host = new_host(&format!("cancel-debug-{}", action.replace(' ', "-")));
+        *host.link.lock().unwrap() = Some(unreachable_link());
+        let mut app = remote_workspace_app(
+            &scratch(&format!("cancel-debug-local-{action}")),
+            &scratch(&format!("cancel-debug-cache-{action}")),
+        );
+        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let entered = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let killed = Arc::new(AtomicBool::new(false));
+        app.debug.spawn_on_host = Arc::new({
+            let gate = Arc::clone(&gate);
+            let entered = Arc::clone(&entered);
+            let calls = Arc::clone(&calls);
+            let killed = Arc::clone(&killed);
+            move |_, _, _, _, map| {
+                if calls.fetch_add(1, Ordering::SeqCst) > 0 {
+                    return Ok(robotou_dap::testing::fake_adapter_mapped(map).0);
+                }
+                entered.store(true, Ordering::SeqCst);
+                let (ready, changed) = &*gate;
+                let mut ready = ready.lock().unwrap();
+                while !*ready {
+                    ready = changed.wait(ready).unwrap();
+                }
+                Ok(stoppable_debug_client(Arc::clone(&killed)))
+            }
+        });
+        app.execute("debug.start", vec!["src/main.rs".into()])
+            .unwrap();
+        while !entered.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        match action {
+            "stop" => app.execute("debug.stop", Vec::new()).unwrap(),
+            "second debug" => app
+                .execute("debug.start", vec!["src/main.rs".into(), "again".into()])
+                .unwrap(),
+            "remote close" => app.execute("remote.close", Vec::new()).unwrap(),
+            "quit" => app.execute("app.quit", Vec::new()).unwrap(),
+            _ => unreachable!(),
+        }
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        let since = Instant::now();
+        while !killed.load(Ordering::SeqCst) {
+            app.tick();
+            assert!(
+                since.elapsed() < Duration::from_secs(5),
+                "{action} left gdb running"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+#[test]
+fn leaving_waits_for_a_pending_debugger_process_to_be_stopped() {
+    for action in ["quit", "detach", "workspace switch", "stop and quit"] {
+        let host = new_host(&format!("wait-debug-{}", action.replace(' ', "-")));
+        *host.link.lock().unwrap() = Some(unreachable_link());
+        let mut app = remote_workspace_app(
+            &scratch(&format!("wait-debug-local-{action}")),
+            &scratch(&format!("wait-debug-cache-{action}")),
+        );
+        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let entered = Arc::new(AtomicBool::new(false));
+        let killed = Arc::new(AtomicBool::new(false));
+        app.debug.spawn_on_host = Arc::new({
+            let gate = Arc::clone(&gate);
+            let entered = Arc::clone(&entered);
+            let killed = Arc::clone(&killed);
+            move |_, _, _, _, _| {
+                entered.store(true, Ordering::SeqCst);
+                let (ready, changed) = &*gate;
+                let mut ready = ready.lock().unwrap();
+                while !*ready {
+                    ready = changed.wait(ready).unwrap();
+                }
+                Ok(stoppable_debug_client(Arc::clone(&killed)))
+            }
+        });
+        app.execute("debug.start", vec!["src/main.rs".into()])
+            .unwrap();
+        while !entered.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let release = Arc::clone(&gate);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            *release.0.lock().unwrap() = true;
+            release.1.notify_all();
+        });
+
+        let started = Instant::now();
+        match action {
+            "quit" => app.execute("app.quit", Vec::new()).unwrap(),
+            "stop and quit" => {
+                app.execute("debug.stop", Vec::new()).unwrap();
+                app.execute("app.quit", Vec::new()).unwrap();
+            }
+            "detach" => app.execute("app.detach", Vec::new()).unwrap(),
+            "workspace switch" => {
+                let other = scratch("wait-debug-other-workspace");
+                app.execute("workspace.open", vec![other.to_string_lossy().into_owned()])
+                    .unwrap();
+            }
+            _ => unreachable!(),
+        }
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "{action} waited too long"
+        );
+        assert!(
+            killed.load(Ordering::SeqCst),
+            "{action} returned before gdb was stopped"
+        );
+        assert!(app.quit);
+    }
+}
+
+#[test]
+fn quitting_a_debugger_start_that_never_answers_stays_within_the_quit_budget() {
+    let host = new_host("never-answer-debug-quit");
+    *host.link.lock().unwrap() = Some(unreachable_link());
+    let mut app = remote_workspace_app(
+        &scratch("never-answer-debug-local"),
+        &scratch("never-answer-debug-cache"),
+    );
+    let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let entered = Arc::new(AtomicBool::new(false));
+    let killed = Arc::new(AtomicBool::new(false));
+    app.debug.spawn_on_host = Arc::new({
+        let gate = Arc::clone(&gate);
+        let entered = Arc::clone(&entered);
+        let killed = Arc::clone(&killed);
+        move |_, _, _, _, _| {
+            entered.store(true, Ordering::SeqCst);
+            let (ready, changed) = &*gate;
+            let mut ready = ready.lock().unwrap();
+            while !*ready {
+                ready = changed.wait(ready).unwrap();
+            }
+            Ok(stoppable_debug_client(Arc::clone(&killed)))
+        }
+    });
+    app.execute("debug.start", vec!["src/main.rs".into()])
+        .unwrap();
+    while !entered.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    let started = Instant::now();
+    app.execute("app.quit", Vec::new()).unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(800),
+        "quit did not wait: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(1_500),
+        "quit waited too long: {elapsed:?}"
+    );
+    assert!(app.quit);
+
+    *gate.0.lock().unwrap() = true;
+    gate.1.notify_all();
+    let since = Instant::now();
+    while !killed.load(Ordering::SeqCst) {
+        assert!(since.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn cancelling_a_second_host_debug_does_not_reuse_the_host_program_locally() {
+    let host = new_host("cancel-second-debug-origin");
+    *host.link.lock().unwrap() = Some(unreachable_link());
+    let local = scratch("cancel-second-debug-local");
+    std::fs::write(local.join("program"), "local namesake").unwrap();
+    let mut app = remote_workspace_app(&local, &scratch("cancel-second-debug-cache"));
+    let (release, wait) = std::sync::mpsc::channel();
+    let wait = Arc::new(Mutex::new(wait));
+    let calls = Arc::new(AtomicUsize::new(0));
+    app.debug.spawn_on_host = Arc::new({
+        let wait = Arc::clone(&wait);
+        let calls = Arc::clone(&calls);
+        move |_, _, _, _, map| {
+            if calls.fetch_add(1, Ordering::SeqCst) > 0 {
+                let _ = wait.lock().unwrap().recv();
+            }
+            Ok(robotou_dap::testing::fake_adapter_mapped(map).0)
+        }
+    });
+    app.execute("debug.start", vec!["program".into()]).unwrap();
+    wait_until(&mut app, "the first debugger did not start", |app| {
+        app.debug.session.is_some()
+    });
+    app.execute("debug.start", vec!["other-program".into()])
+        .unwrap();
+    app.execute("debug.stop", Vec::new()).unwrap();
+    app.execute("remote.close", Vec::new()).unwrap();
+    assert!(app.remote.workspace.is_none());
+    let _ = release.send(());
+
+    app.debug.spawn = |_, _, _| panic!("the old host program was started on this machine");
+    app.execute("debug.continue", Vec::new()).unwrap();
 }
 
 #[test]
@@ -7153,12 +7707,14 @@ fn in_a_remote_workspace_gdb_runs_on_the_host_with_host_paths() {
     let local = scratch("local-dbg");
     let mut app = remote_workspace_app(&local, &scratch("cache-dbg"));
     app.debug.spawn = |_, _, _| panic!("not started here");
-    app.debug.spawn_on_host = |_, argv, root, windows, map| {
+    let spawned = Arc::new(Mutex::new(None));
+    let record = Arc::clone(&spawned);
+    app.debug.spawn_on_host = Arc::new(move |_, argv, root, windows, map| {
         assert_eq!((root, windows), ("/home/deb/p", false));
         let (client, received) = robotou_dap::testing::fake_adapter_mapped(map);
-        DEBUG_SPAWNED.with(|s| *s.borrow_mut() = Some((argv.to_vec(), received)));
+        *record.lock().unwrap() = Some((argv.to_vec(), received));
         Ok(client)
-    };
+    });
     let copy = app.files_root().join("src").join("main.rs");
     app.open_file(copy.clone());
     editor_text(&mut app, &copy);
@@ -7174,7 +7730,7 @@ fn in_a_remote_workspace_gdb_runs_on_the_host_with_host_paths() {
             == Some((copy.clone(), 1))
     });
     // Through the host's server, as an argument vector: no shell line.
-    let (argv, received) = DEBUG_SPAWNED.with(|s| s.borrow_mut().take()).unwrap();
+    let (argv, received) = spawned.lock().unwrap().take().unwrap();
     assert_eq!(argv, ["gdb", "-q", "-i", "dap"]);
     let sent = received.lock().unwrap().clone();
     let launch = sent.iter().find(|m| m["command"] == "launch").unwrap();
@@ -9222,7 +9778,9 @@ fn fix_review_an_editor_copy_refuses_remote_close_until_it_is_closed() {
     let (_, mut app) = test_workspace("fix-review-editor-after-close");
     open_main(&mut app);
 
+    app.remote.open_files = open_host_files_at_any_root;
     app.remote_open_at("dev", Some("/home/deb/other".into()));
+    settle(&mut app);
     assert_eq!(app.remote.workspace.as_ref().unwrap().root, "/home/deb/p");
     app.execute("ssh.connect", vec!["someone@elsewhere".into()])
         .unwrap();

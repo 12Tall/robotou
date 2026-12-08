@@ -126,7 +126,8 @@ fn ssh_opener(
                 Ok(Err(e)) => {
                     // A password the host no longer takes must not be sent with every request
                     // that tries to connect again. 255 is ssh's own failure.
-                    let end = if exit_code(&mut child) == Some(255) {
+                    let refused = exit_code(&mut child) == Some(255);
+                    let end = if refused {
                         RunEnd::Refused
                     } else {
                         RunEnd::Failed
@@ -134,17 +135,23 @@ fn ssh_opener(
                     let declined = ssh.done(ticket, end);
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(if declined {
+                    return Err(if refused && declined {
                         io::Error::other(unanswered_authentication())
                     } else {
                         e
                     });
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    let declined = ssh.done(ticket, RunEnd::Failed);
+                    let refused = exit_code(&mut child) == Some(255);
+                    let end = if refused {
+                        RunEnd::Refused
+                    } else {
+                        RunEnd::Failed
+                    };
+                    let declined = ssh.done(ticket, end);
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(if declined {
+                    return Err(if refused && declined {
                         io::Error::other(unanswered_authentication())
                     } else {
                         io::Error::new(io::ErrorKind::UnexpectedEof, "the server did not answer")
@@ -1281,6 +1288,58 @@ mod tests {
         assert!(
             !permissions.recv_timeout(Duration::from_secs(1)).unwrap(),
             "a background reopen must not ask"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_skipped_key_does_not_turn_a_server_exit_into_unanswered_authentication() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            eprintln!("no Python 3: fake SSH is not tried");
+            return;
+        }
+        let run = tempfile::tempdir().unwrap();
+        let program = run.path().join("ssh");
+        std::fs::write(
+            &program,
+            r#"#!/usr/bin/env python3
+import os, socket, sys
+if '-V' in sys.argv:
+    print('OpenSSH_9.9p1', file=sys.stderr)
+    sys.exit(0)
+port, token = os.environ['ROBOTOU_ASKPASS'].split(' ')
+with socket.create_connection(('127.0.0.1', int(port))) as stream:
+    stream.settimeout(2)
+    question = r"Enter passphrase for key 'C:\Users\dev\.ssh\id_ed25519':"
+    stream.sendall((token + '\n' + question + '\n').encode())
+    assert stream.recv(1024) == b''
+# Another key authenticated; only the host's server command failed.
+sys.exit(1)
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let ssh = OpenSsh::new(crate::SshOptions {
+            program,
+            askpass: Some(Arc::new(crate::Askpass::new("unused-helper".into()))),
+            ..Default::default()
+        });
+        let open = ssh_opener(ssh, "dev", r"C:\robotou.exe", true);
+        let error = match open(Arc::new(AtomicBool::new(false))) {
+            Ok(_) => panic!("the fake server unexpectedly answered"),
+            Err(error) => error,
+        };
+        assert!(
+            !error
+                .to_string()
+                .contains("ssh needs an answer from the user"),
+            "the successful login was changed into {error}"
         );
     }
 

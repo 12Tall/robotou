@@ -2,22 +2,66 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::channel;
 use std::sync::mpsc::Receiver;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use robotou_core::{DocSync, LocationKind, LspCall, LspCallKind, LspPos, LspRange, LspReply};
 use serde_json::{json, Value};
 
+use crate::client::{Client, ClientId, Incoming};
 use crate::convert::path_to_uri;
+use crate::process::{Process, Started};
 use crate::testing::{fake_spawner, FakeOpts};
 use crate::{LspConfig, LspManager, ServerState};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
+
+struct StoppableProcess {
+    killed: Arc<AtomicBool>,
+}
+
+impl Process for StoppableProcess {
+    fn ended(&mut self) -> io::Result<bool> {
+        Err(io::Error::other("still running"))
+    }
+
+    fn kill(&mut self) {
+        self.killed.store(true, Ordering::SeqCst);
+    }
+}
+
+fn stoppable_client(
+    id: ClientId,
+    events: std::sync::mpsc::Sender<(ClientId, Incoming)>,
+    killed: Arc<AtomicBool>,
+) -> Client {
+    let ((stdout, stdin), server) = crate::testpipe::pipe_pair();
+    let done = Arc::clone(&killed);
+    thread::spawn(move || {
+        while !done.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(2));
+        }
+        drop(server);
+    });
+    Client::over(
+        id,
+        Started {
+            stdout,
+            stdin,
+            stderr: None,
+            process: Box::new(StoppableProcess { killed }),
+        },
+        "held-server",
+        events,
+        None,
+    )
+}
 
 fn config(rust_command: &str) -> LspConfig {
     LspConfig::from_toml(&format!("[lsp.rust]\ncommand = [\"{rust_command}\"]")).unwrap()
@@ -762,21 +806,231 @@ fn remote_recovery_starts_a_server_deferred_while_connecting() {
     let file = root.join("src/main.rs");
     manager.sync(open(&file, 1, "// kept unsaved text\n"));
     assert_eq!(spawns.load(Ordering::SeqCst), 0);
+    let since = Instant::now();
+    while !manager.status().is_empty() {
+        manager.poll();
+        assert!(since.elapsed() < TIMEOUT, "the start was not deferred");
+        thread::sleep(Duration::from_millis(5));
+    }
 
     ready.store(true, Ordering::SeqCst);
     manager.recover_remote();
+    wait_running(&mut manager);
     assert_eq!(
         spawns.load(Ordering::SeqCst),
         1,
         "the deferred server was not started"
     );
-    wait_running(&mut manager);
     let opened = expect_log(&messages, method_is("textDocument/didOpen"));
     assert_eq!(
         opened["params"]["textDocument"]["text"],
         "// kept unsaved text\n"
     );
     manager.shutdown_all();
+}
+
+#[test]
+fn recovery_during_a_remote_start_is_not_lost_when_it_finishes() {
+    let root = project("recovery-during-remote-start");
+    let local: crate::Spawner = Box::new(|_, _, _, _| panic!("remote files stay remote"));
+    let mut manager = LspManager::with_spawner(config("rust-analyzer"), root.clone(), local);
+    let (entered, started) = channel();
+    let (release, wait) = channel();
+    let spawns = Arc::new(AtomicUsize::new(0));
+    let (log, _messages) = channel();
+    let mut spawn = fake_spawner(FakeOpts::default(), log, Arc::clone(&spawns));
+    let mut first = true;
+    manager.set_remote(
+        root.clone(),
+        Box::new(move |id, argv, cwd, events| {
+            if first {
+                first = false;
+                entered.send(()).unwrap();
+                wait.recv().unwrap();
+                return Err(io::Error::new(io::ErrorKind::WouldBlock, "connecting"));
+            }
+            spawn(id, argv, cwd, events)
+        }),
+    );
+    manager.sync(open(&root.join("src/main.rs"), 1, "fn main() {}\n"));
+    started.recv_timeout(TIMEOUT).unwrap();
+
+    // This is the only notice for the connection that became ready.
+    manager.recover_remote();
+    release.send(()).unwrap();
+    let since = Instant::now();
+    while spawns.load(Ordering::SeqCst) == 0 {
+        manager.poll();
+        assert!(
+            since.elapsed() < Duration::from_secs(1),
+            "the recovered connection was forgotten"
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+    wait_running(&mut manager);
+    assert_eq!(spawns.load(Ordering::SeqCst), 1);
+    manager.shutdown_all();
+}
+
+#[test]
+fn a_start_whose_connection_ended_is_tried_again_once_it_is_back() {
+    let root = project("remote-start-lost-connection");
+    let local: crate::Spawner = Box::new(|_, _, _, _| panic!("remote files stay remote"));
+    let mut manager = LspManager::with_spawner(config("rust-analyzer"), root.clone(), local);
+    let spawns = Arc::new(AtomicUsize::new(0));
+    let (log, _messages) = channel();
+    let mut spawn = fake_spawner(FakeOpts::default(), log, Arc::clone(&spawns));
+    let mut first = true;
+    manager.set_remote(
+        root.clone(),
+        Box::new(move |id, argv, cwd, events| {
+            if std::mem::take(&mut first) {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "the server went",
+                ));
+            }
+            spawn(id, argv, cwd, events)
+        }),
+    );
+    manager.sync(open(&root.join("src/main.rs"), 1, "fn main() {}\n"));
+    let since = Instant::now();
+    while manager.poll().is_empty() {
+        assert!(since.elapsed() < TIMEOUT, "the failed start was not told");
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(spawns.load(Ordering::SeqCst), 0);
+    manager.recover_remote();
+    wait_running(&mut manager);
+    assert_eq!(spawns.load(Ordering::SeqCst), 1);
+    manager.shutdown_all();
+}
+
+#[test]
+fn a_held_remote_start_does_not_block_poll_and_opens_the_latest_document() {
+    let root = project("held-remote-start");
+    let local: crate::Spawner = Box::new(|_, _, _, _| panic!("remote files stay remote"));
+    let mut manager = LspManager::with_spawner(config("rust-analyzer"), root.clone(), local);
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let entered = Arc::new(AtomicBool::new(false));
+    let spawns = Arc::new(AtomicUsize::new(0));
+    let (log, messages) = channel();
+    let mut spawn = fake_spawner(FakeOpts::default(), log, Arc::clone(&spawns));
+    manager.set_remote(
+        root.clone(),
+        Box::new({
+            let gate = Arc::clone(&gate);
+            let entered = Arc::clone(&entered);
+            move |id, argv, cwd, events| {
+                entered.store(true, Ordering::SeqCst);
+                let (ready, changed) = &*gate;
+                let mut ready = ready.lock().unwrap();
+                while !*ready {
+                    ready = changed.wait(ready).unwrap();
+                }
+                spawn(id, argv, cwd, events)
+            }
+        }),
+    );
+    let file = root.join("src/main.rs");
+    manager.sync(open(&file, 1, "old\n"));
+    while !entered.load(Ordering::SeqCst) {
+        thread::sleep(Duration::from_millis(1));
+    }
+    manager.sync(DocSync::Change {
+        path: file.clone(),
+        version: 2,
+        changes: vec![(None, "changed\n".into())],
+    });
+    manager.sync(DocSync::Close { path: file.clone() });
+    manager.sync(open(&file, 3, "latest\n"));
+    assert_eq!(manager.status()[0].state, ServerState::Starting);
+    for _ in 0..5 {
+        let started = Instant::now();
+        manager.poll();
+        assert!(started.elapsed() < Duration::from_millis(100));
+    }
+
+    *gate.0.lock().unwrap() = true;
+    gate.1.notify_all();
+    wait_running(&mut manager);
+    let mut before_open = Vec::new();
+    let opened = loop {
+        let message = messages.recv_timeout(TIMEOUT).unwrap();
+        if method_is("textDocument/didOpen")(&message) {
+            break message;
+        }
+        before_open.push(message);
+    };
+    assert_eq!(opened["params"]["textDocument"]["version"], 3);
+    assert_eq!(opened["params"]["textDocument"]["text"], "latest\n");
+    assert!(before_open.iter().all(|message| {
+        !matches!(
+            message.get("method").and_then(Value::as_str),
+            Some("textDocument/didChange" | "textDocument/didClose")
+        )
+    }));
+    assert_eq!(spawns.load(Ordering::SeqCst), 1);
+    manager.shutdown_all();
+}
+
+#[test]
+fn cancelling_a_remote_start_stops_its_late_process() {
+    for action in ["clear", "restart", "new workspace"] {
+        let root = project(&format!("cancel-remote-start-{action}"));
+        let local: crate::Spawner = Box::new(|_, _, _, _| panic!("remote files stay remote"));
+        let mut manager = LspManager::with_spawner(config("rust-analyzer"), root.clone(), local);
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let entered = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let killed = Arc::new(AtomicBool::new(false));
+        manager.set_remote(
+            root.clone(),
+            Box::new({
+                let release = Arc::clone(&release);
+                let entered = Arc::clone(&entered);
+                let calls = Arc::clone(&calls);
+                let killed = Arc::clone(&killed);
+                move |id, _, _, events| {
+                    if calls.fetch_add(1, Ordering::SeqCst) > 0 {
+                        return Err(io::Error::new(io::ErrorKind::WouldBlock, "connecting"));
+                    }
+                    entered.store(true, Ordering::SeqCst);
+                    let (ready, changed) = &*release;
+                    let mut ready = ready.lock().unwrap();
+                    while !*ready {
+                        ready = changed.wait(ready).unwrap();
+                    }
+                    Ok(stoppable_client(id, events, Arc::clone(&killed)))
+                }
+            }),
+        );
+        manager.sync(open(&root.join("src/main.rs"), 1, "fn main() {}\n"));
+        while !entered.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(1));
+        }
+        match action {
+            "clear" => manager.clear_remote(),
+            "restart" => manager.restart("rust", &root),
+            "new workspace" => manager.set_remote(
+                project("replacement-remote-start"),
+                Box::new(|_, _, _, _| Err(io::Error::other("unused"))),
+            ),
+            _ => unreachable!(),
+        }
+        *release.0.lock().unwrap() = true;
+        release.1.notify_all();
+        let since = Instant::now();
+        while !killed.load(Ordering::SeqCst) {
+            manager.poll();
+            assert!(
+                since.elapsed() < TIMEOUT,
+                "{action} left the process running"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+        manager.shutdown_all();
+    }
 }
 
 #[test]
@@ -844,11 +1098,6 @@ fn remote_recovery_restarts_only_the_failed_server() {
         thread::sleep(Duration::from_millis(5));
     }
     manager.recover_remote();
-    assert_eq!(
-        spawns.load(Ordering::SeqCst),
-        3,
-        "the healthy server restarted"
-    );
     assert!(manager
         .status()
         .iter()
@@ -866,6 +1115,11 @@ fn remote_recovery_restarts_only_the_failed_server() {
         );
         thread::sleep(Duration::from_millis(5));
     }
+    assert_eq!(
+        spawns.load(Ordering::SeqCst),
+        3,
+        "the healthy server restarted"
+    );
     manager.shutdown_all();
 }
 
@@ -908,9 +1162,9 @@ fn a_remote_workspace_gets_its_own_server_seeing_host_paths() {
         "the cache root is the project root"
     );
     h.manager.sync(open(&file, 1, "fn f() {}\n"));
+    wait_running(&mut h.manager);
     let init = expect_log(&remote_log, method_is("initialize"));
     assert_eq!(init["params"]["rootUri"], "file:///srv/project");
-    wait_running(&mut h.manager);
     let opened = expect_log(&remote_log, method_is("textDocument/didOpen"));
     assert_eq!(
         opened["params"]["textDocument"]["uri"], "file:///srv/project/src/lib.rs",
