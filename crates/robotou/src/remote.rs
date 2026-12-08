@@ -1350,6 +1350,29 @@ impl App {
         {
             pane.run_command("sql.remote_mode", &arg, &mut robotou_core::Ctx::new());
         }
+        self.tell_sql_deletes();
+    }
+
+    /// Tells the SQL panes which files and folders are being deleted on the host: they start no
+    /// SQL on a database there, whose change could not be sent any more.
+    pub(crate) fn tell_sql_deletes(&mut self) {
+        let deletes: Vec<String> = self.remote.workspace.as_ref().map_or_else(Vec::new, |ws| {
+            ws.file_ops
+                .deletes()
+                .flat_map(|path| ws.copies.local_names(path))
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect()
+        });
+        for pane in self.panes.values_mut().filter(|p| {
+            use robotou_core::PaneKind::{Sql, SqlPanel};
+            matches!(p.kind(), Sql | SqlPanel)
+        }) {
+            pane.run_command(
+                "sql.remote_deletes",
+                &deletes,
+                &mut robotou_core::Ctx::new(),
+            );
+        }
     }
 
     /// `remote close`: back to the local files tree. The connection stays.

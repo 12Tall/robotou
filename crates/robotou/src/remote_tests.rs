@@ -602,6 +602,8 @@ struct DirFiles {
     fetch_started: AtomicBool,
     /// While set, a delete waits before changing the host.
     hold_removes: AtomicBool,
+    /// Makes a delete fail after its wait.
+    fail_removes: AtomicBool,
     /// Whether a held delete has reached its wait.
     remove_started: AtomicBool,
     /// The host's robotou server, when the test has one.
@@ -640,6 +642,12 @@ impl robotou_core::workspace_fs::FileSystemBackend for DirFiles {
             while self.hold_removes.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(1));
             }
+        }
+        if self.fail_removes.load(Ordering::SeqCst) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "delete refused by the test host",
+            ));
         }
         robotou_core::workspace_fs::LocalBackend::new(&self.root).remove(path)
     }
@@ -817,6 +825,7 @@ fn dir_files(root: PathBuf) -> DirFiles {
         hold_fetches: AtomicBool::new(false),
         fetch_started: AtomicBool::new(false),
         hold_removes: AtomicBool::new(false),
+        fail_removes: AtomicBool::new(false),
         remove_started: AtomicBool::new(false),
         link: Mutex::new(None),
     }
@@ -6447,20 +6456,54 @@ fn fix_review_an_unrelated_move_cannot_erase_a_save_during_overwrite() {
     assert_eq!(std::fs::read(&copy).unwrap(), saved);
 }
 
-fn fix_review_writable_database(tag: &str) -> (App, Arc<DirFiles>, PathBuf) {
-    let (host, mut app) = test_workspace(tag);
-    make_database(&host.root.join("shop.db"));
-    app.execute("sql.connect", vec!["shop.db".into()]).unwrap();
-    wait_until(&mut app, "database did not open", |app| {
+fn open_writable_database(app: &mut App, path: &str) -> PathBuf {
+    let expected = app.files_root().join(path);
+    app.execute("sql.connect", vec![path.into()]).unwrap();
+    wait_until(app, "database did not open", |app| {
         sql_status(app).starts_with("Connected")
+            && app
+                .panes
+                .values()
+                .find(|pane| pane.kind() == robotou_core::PaneKind::Sql)
+                .is_some_and(|pane| {
+                    let state = pane.save_state();
+                    state["path"].as_str().map(std::path::Path::new) == Some(&*expected)
+                })
     });
     app.execute("sql.writable", Vec::new()).unwrap();
     app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-    wait_until(&mut app, "writable database did not open", |app| {
+    wait_until(app, "writable database did not open", |app| {
         sql_status(app).starts_with("Connected")
     });
-    let copy = app.files_root().join("shop.db");
+    expected
+}
+
+fn fix_review_writable_database(tag: &str) -> (App, Arc<DirFiles>, PathBuf) {
+    let (host, mut app) = test_workspace(tag);
+    make_database(&host.root.join("shop.db"));
+    let copy = open_writable_database(&mut app, "shop.db");
     (app, host, copy)
+}
+
+fn start_held_delete(app: &mut App, host: &DirFiles, path: &std::path::Path) {
+    host.remove_started.store(false, Ordering::SeqCst);
+    host.hold_removes.store(true, Ordering::SeqCst);
+    app.execute(
+        "files.delete_now",
+        vec![path.to_string_lossy().into_owned()],
+    )
+    .unwrap();
+    wait_until(app, "delete did not start", |_| {
+        host.remove_started.load(Ordering::SeqCst)
+    });
+}
+
+fn sql_draft(app: &App) -> String {
+    app.panes
+        .values()
+        .find(|pane| pane.kind() == robotou_core::PaneKind::Sql)
+        .and_then(|pane| pane.save_state()["draft"].as_str().map(str::to_string))
+        .unwrap_or_default()
 }
 
 fn fix_review_wait_committed(copy: &std::path::Path) {
@@ -6486,6 +6529,243 @@ fn committed_sql_write(tag: &str, sql: &str) -> (App, Arc<DirFiles>, PathBuf) {
     drop(lock);
     fix_review_wait_committed(&copy);
     (app, host, copy)
+}
+
+#[test]
+fn sql_started_during_a_delete_is_refused() {
+    let (mut app, host, copy) = fix_review_writable_database("verify-delete-sql");
+    wait_until(&mut app, "database did not become idle", |app| {
+        files_idle(app)
+    });
+    start_held_delete(&mut app, &host, &copy);
+
+    let lock = robotou_sql::Database::open(&copy, robotou_sql::OpenMode::ReadWrite).unwrap();
+    lock.execute("BEGIN IMMEDIATE", Arc::new(AtomicBool::new(false)))
+        .unwrap();
+    app.execute(
+        "sql.run_text",
+        vec!["INSERT INTO items VALUES ('NOT RUN DURING DELETE')".into()],
+    )
+    .unwrap();
+    assert!(
+        sql_status(&app).contains("database is being deleted on the host"),
+        "{}",
+        sql_status(&app)
+    );
+
+    host.hold_removes.store(false, Ordering::SeqCst);
+    wait_until(&mut app, "delete never completed", |app| {
+        state_of(app, "shop.db").is_none()
+    });
+    lock.execute("COMMIT", Arc::new(AtomicBool::new(false)))
+        .unwrap();
+    drop(lock);
+    wait_until(&mut app, "SQL never became idle", |app| {
+        app.panes
+            .values()
+            .all(|pane| pane.active_file_operations().is_empty())
+    });
+
+    assert_eq!(database_rows(&copy), 1);
+    let (copies, problem) = crate::remote_files::Copies::load(&app.files_root());
+    assert!(problem.is_none());
+    assert_eq!(copies.not_on_host(), 0);
+}
+
+#[test]
+fn sql_parameters_work_again_after_a_failed_delete_without_losing_draft_or_values() {
+    let (mut app, host, copy) = fix_review_writable_database("sql-after-failed-delete");
+    let sql = "INSERT INTO items VALUES (?1)";
+    let value = "AFTER FAILED DELETE";
+    app.execute("editor.insert_text", vec![sql.into()]).unwrap();
+    app.execute("sql.execute", Vec::new()).unwrap();
+    wait_until(&mut app, "parameter form did not open", |app| {
+        screen_text(app).contains("Parameters")
+    });
+    type_text(&mut app, value);
+    start_held_delete(&mut app, &host, &copy);
+
+    press(&mut app, KeyCode::Enter);
+    assert!(sql_status(&app).contains("database is being deleted on the host"));
+    let shown = screen_text(&mut app);
+    assert!(
+        shown.contains("Parameters") && shown.contains(value),
+        "{shown}"
+    );
+    assert_eq!(sql_draft(&app), sql);
+    assert_eq!(database_rows(&copy), 1);
+
+    host.fail_removes.store(true, Ordering::SeqCst);
+    host.hold_removes.store(false, Ordering::SeqCst);
+    wait_until(&mut app, "failed delete did not finish", |app| {
+        files_idle(app)
+    });
+
+    press(&mut app, KeyCode::Enter);
+    wait_until(
+        &mut app,
+        "SQL did not work after the failed delete",
+        |app| sql_status(app).contains("1 changes"),
+    );
+    assert_eq!(database_rows(&copy), 2);
+    assert_eq!(sql_draft(&app), sql);
+}
+
+#[test]
+fn a_sql_batch_drops_its_rest_when_the_first_statement_ends_during_a_delete() {
+    let (mut app, host, copy) = fix_review_writable_database("sql-batch-during-delete");
+    host.remove_started.store(false, Ordering::SeqCst);
+    host.hold_removes.store(true, Ordering::SeqCst);
+
+    let sql = app
+        .panes
+        .iter()
+        .find(|(_, pane)| pane.kind() == robotou_core::PaneKind::Sql)
+        .map(|(id, _)| *id)
+        .unwrap();
+    let mut ctx = robotou_core::Ctx::new();
+    assert!(app.panes.get_mut(&sql).unwrap().run_command(
+        "sql.run_text",
+        &["SELECT 1; INSERT INTO items VALUES ('MUST NOT RUN')".into()],
+        &mut ctx,
+    ));
+    // The host operation can start before the app's next copy-operation sync.
+    app.remote_workspace_file_operation(robotou_core::WorkspaceFileOperation::Delete(copy.clone()));
+    wait_until(&mut app, "delete did not start", |_| {
+        host.remove_started.load(Ordering::SeqCst)
+    });
+    wait_until(
+        &mut app,
+        "the next batch statement was not refused",
+        |app| sql_status(app).contains("Statement 2 of 2 not started"),
+    );
+
+    assert_eq!(database_rows(&copy), 1);
+    host.hold_removes.store(false, Ordering::SeqCst);
+    wait_until(&mut app, "delete did not finish", |app| files_idle(app));
+}
+
+#[test]
+fn saving_sql_cell_edits_is_refused_during_a_delete() {
+    let (mut app, host, copy) = fix_review_writable_database("sql-save-during-delete");
+    app.execute("sql.data", vec!["items".into()]).unwrap();
+    wait_until(&mut app, "table rows did not load", |app| {
+        app.panes
+            .values()
+            .all(|pane| pane.active_file_operations().is_empty())
+            && sql_status(app).contains("Enter: edit cell")
+    });
+    press(&mut app, KeyCode::Char('+'));
+    press(&mut app, KeyCode::Enter);
+    type_text(&mut app, "ink");
+    press(&mut app, KeyCode::Enter);
+    assert!(app
+        .unsaved_files()
+        .iter()
+        .any(|file| file.contains("unsaved SQL edits")));
+
+    start_held_delete(&mut app, &host, &copy);
+    app.execute("sql.save", Vec::new()).unwrap();
+    press(&mut app, KeyCode::Enter);
+
+    assert!(
+        sql_status(&app).contains("database is being deleted on the host"),
+        "{}",
+        sql_status(&app)
+    );
+    assert_eq!(database_rows(&copy), 1);
+    assert!(app
+        .unsaved_files()
+        .iter()
+        .any(|file| file.contains("unsaved SQL edits")));
+    host.hold_removes.store(false, Ordering::SeqCst);
+    wait_until(&mut app, "delete did not finish", |app| files_idle(app));
+}
+
+#[test]
+fn deleting_one_database_does_not_block_sql_on_another() {
+    let (host, mut app) = test_workspace("sql-delete-other-database");
+    make_database(&host.root.join("shop.db"));
+    make_database(&host.root.join("other.db"));
+    let shop = open_writable_database(&mut app, "shop.db");
+    let other = open_writable_database(&mut app, "other.db");
+    start_held_delete(&mut app, &host, &shop);
+
+    app.execute(
+        "sql.run_text",
+        vec!["INSERT INTO items VALUES ('OTHER DATABASE')".into()],
+    )
+    .unwrap();
+    wait_until(&mut app, "SQL on the other database did not run", |app| {
+        sql_status(app).contains("1 changes") && database_rows(&other) == 2
+    });
+
+    host.hold_removes.store(false, Ordering::SeqCst);
+    wait_until(&mut app, "delete and save did not finish", |app| {
+        files_idle(app)
+    });
+    assert_eq!(database_rows(&host.root.join("other.db")), 2);
+}
+
+#[test]
+fn deleting_a_parent_folder_blocks_sql_on_its_database() {
+    let host = new_host("sql-delete-parent");
+    std::fs::create_dir_all(host.root.join("data")).unwrap();
+    make_database(&host.root.join("data/shop.db"));
+    let mut app = remote_workspace_app(
+        &scratch("sql-delete-parent-local"),
+        &scratch("sql-delete-parent-cache"),
+    );
+    let copy = open_writable_database(&mut app, "data/shop.db");
+    let folder = app.files_root().join("data");
+    start_held_delete(&mut app, &host, &folder);
+
+    app.execute(
+        "sql.run_text",
+        vec!["INSERT INTO items VALUES ('MUST NOT RUN')".into()],
+    )
+    .unwrap();
+    assert!(sql_status(&app).contains("database is being deleted on the host"));
+    assert_eq!(database_rows(&copy), 1);
+
+    host.hold_removes.store(false, Ordering::SeqCst);
+    wait_until(&mut app, "delete did not finish", |app| files_idle(app));
+}
+
+#[test]
+fn running_sql_refuses_a_delete_of_its_database() {
+    let (mut app, host, copy) = fix_review_writable_database("sql-running-refuses-delete");
+    let lock = robotou_sql::Database::open(&copy, robotou_sql::OpenMode::ReadWrite).unwrap();
+    lock.execute("BEGIN IMMEDIATE", Arc::new(AtomicBool::new(false)))
+        .unwrap();
+    app.execute(
+        "sql.run_text",
+        vec!["INSERT INTO items VALUES ('RUNNING')".into()],
+    )
+    .unwrap();
+
+    host.remove_started.store(false, Ordering::SeqCst);
+    host.hold_removes.store(true, Ordering::SeqCst);
+    app.execute(
+        "files.delete_now",
+        vec![copy.to_string_lossy().into_owned()],
+    )
+    .unwrap();
+    let remove_started = host.remove_started.load(Ordering::SeqCst);
+    host.hold_removes.store(false, Ordering::SeqCst);
+    assert!(!remove_started, "the delete reached the host");
+    assert!(message(&app).contains("wait for the operation to finish first"));
+
+    lock.execute("COMMIT", Arc::new(AtomicBool::new(false)))
+        .unwrap();
+    drop(lock);
+    wait_until(&mut app, "SQL did not finish", |app| {
+        files_idle(app)
+            && app
+                .panes
+                .values()
+                .all(|pane| pane.active_file_operations().is_empty())
+    });
 }
 
 fn fix_review_reopen_database(app: &mut App) {
@@ -7012,4 +7292,64 @@ fn an_aliased_remote_editor_follows_its_moved_copy() {
     let moved = app.files_root().join("code/main.rs");
     assert!(!copy.exists());
     assert!(is_open(&app, &moved));
+}
+
+fn focused_status(app: &App) -> String {
+    app.panes[&app.focused_id()].status().unwrap_or_default()
+}
+
+/// Opens another SQL tab on `path` and makes it writable.
+fn open_writable_console(app: &mut App, path: &std::path::Path) {
+    app.execute(
+        "sql.open_console",
+        vec![path.to_string_lossy().into_owned()],
+    )
+    .unwrap();
+    wait_until(app, "console did not open", |app| {
+        focused_status(app).starts_with("Connected")
+    });
+    app.execute("sql.writable", Vec::new()).unwrap();
+    press(app, KeyCode::Enter);
+    wait_until(app, "console did not become writable", |app| {
+        focused_status(app).starts_with("Connected")
+    });
+}
+
+fn assert_sql_refused_during_delete(app: &mut App, host: &DirFiles, copy: &std::path::Path) {
+    app.execute(
+        "sql.run_text",
+        vec!["INSERT INTO items VALUES ('MUST NOT RUN')".into()],
+    )
+    .unwrap();
+    let status = focused_status(app);
+    host.hold_removes.store(false, Ordering::SeqCst);
+    wait_until(app, "delete did not finish", |app| files_idle(app));
+    assert!(
+        status.contains("database is being deleted on the host"),
+        "{status}"
+    );
+    assert_eq!(database_rows(copy), 1);
+}
+
+#[test]
+fn a_console_opened_during_a_delete_refuses_sql_too() {
+    let (mut app, host, copy) = fix_review_writable_database("sql-delete-new-console");
+    start_held_delete(&mut app, &host, &copy);
+    open_writable_console(&mut app, &copy);
+    assert_sql_refused_during_delete(&mut app, &host, &copy);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_console_under_the_resolved_cache_name_refuses_sql_during_a_delete() {
+    let host = new_host("sql-delete-resolved");
+    make_database(&host.root.join("shop.db"));
+    let cache = linked_cache("sql-delete-resolved");
+    let mut app = remote_workspace_app(&scratch("sql-delete-resolved-local"), &cache);
+    let copy = open_writable_database(&mut app, "shop.db");
+    let real = copy.canonicalize().unwrap();
+    assert_ne!(copy, real);
+    open_writable_console(&mut app, &real);
+    start_held_delete(&mut app, &host, &copy);
+    assert_sql_refused_during_delete(&mut app, &host, &copy);
 }

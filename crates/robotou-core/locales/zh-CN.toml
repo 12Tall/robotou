@@ -1373,6 +1373,7 @@
 "the connection was lost, and this shell cannot come back" = "连接已断开，此 shell 无法恢复"
 "the connection was lost; gave up after {tries} tries (the session on the host keeps running: `remote terminal` reattaches)" = "连接已断开；尝试 {tries} 次后放弃（主机上的会话仍在运行：`remote terminal` 可重新连接）"
 "the copy stopped unexpectedly" = "复制意外中止"
+"the database is being deleted on the host; wait for it to finish" = "主机上的数据库正在删除；请等待删除完成"
 "the database is read-only; sql writable allows writes" = "数据库为只读；sql writable 允许写入"
 "the debugger ended" = "调试器已结束"
 "the debugger ended: {last}" = "调试器已结束：{last}"

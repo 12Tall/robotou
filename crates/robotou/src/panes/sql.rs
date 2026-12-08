@@ -163,6 +163,8 @@ pub struct SqlPane {
     /// A remote workspace is open (`sql.remote_mode`): the form hands a path that is not a
     /// file here to the app.
     remote: bool,
+    /// Copies of the files and folders being deleted on the host (`sql.remote_deletes`).
+    remote_deletes: Vec<PathBuf>,
     /// The databases, in the order they were opened; never empty. `active` is the one the
     /// draft, the results and the commands work on.
     conns: Vec<Conn>,
@@ -368,6 +370,7 @@ impl SqlPane {
             handoff: None,
             disconnect_when_idle: false,
             remote: false,
+            remote_deletes: Vec::new(),
         };
         if !cfg!(test) {
             pane.connections_file = robotou_core::config::config_dir()
@@ -662,11 +665,7 @@ impl SqlPane {
             _ => {}
         }
         let sql = command.sql();
-        self.conns[self.active]
-            .worker
-            .as_mut()
-            .context(t!("connect a database first"))?
-            .execute(sql.into())?;
+        self.statement_worker()?.execute(sql.into())?;
         self.sent(log::Source::User, sql);
         self.tx_command = Some(command);
         self.message = format!("{sql}...");
@@ -712,10 +711,7 @@ impl SqlPane {
         }
         self.check_no_edits()?;
         let sql = edits::key_query(table);
-        self.conns[self.active]
-            .worker
-            .as_mut()
-            .context(t!("connect a database first"))?
+        self.statement_worker()?
             .execute_read_only(sql.clone(), robotou_sql::MAX_ROWS)?;
         self.sent(log::Source::Schema, &sql);
         self.result = None;
@@ -942,20 +938,19 @@ impl SqlPane {
 
     /// Sends the save's next statement, or ends the save when none is left.
     fn save_next(&mut self) {
-        let Some(save) = self.save.as_mut() else {
+        let Some(next) = self.save.as_mut().map(|save| save.queue.pop_front()) else {
             return;
         };
-        let Some((sql, check)) = save.queue.pop_front() else {
+        let Some((sql, check)) = next else {
             self.save_ended();
             return;
         };
-        let started = self.conns[self.active]
-            .worker
-            .as_mut()
-            .map(|worker| worker.execute(sql.clone()))
-            .unwrap_or_else(|| Err(anyhow::anyhow!(t!("no database is open"))));
+        let started = self
+            .statement_worker()
+            .and_then(|worker| worker.execute(sql.clone()));
         match started {
             Ok(()) => {
+                let save = self.save.as_mut().expect("a save is running");
                 save.check = check;
                 self.message = t!(
                     "Saving: {step} of {changes}... Esc cancels.",
@@ -965,6 +960,7 @@ impl SqlPane {
                 self.sent(log::Source::Edit, &sql);
             }
             Err(err) => {
+                let save = self.save.as_mut().expect("a save is running");
                 save.failed.get_or_insert_with(|| format!("{err:#}"));
                 save.queue.clear();
                 self.save_ended();
@@ -1091,13 +1087,10 @@ impl SqlPane {
         if self.confirm_write {
             bail!(t!("confirm or reject writable mode first"));
         }
-        self.cell_edit = None;
         let sql = view.query();
-        self.conns[self.active]
-            .worker
-            .as_mut()
-            .context(t!("connect a database first"))?
+        self.statement_worker()?
             .execute_read_only(sql.clone(), PAGE_SIZE + 1)?;
+        self.cell_edit = None;
         self.sent(log::Source::View, &sql);
         self.data = Some(view);
         self.result = None;
@@ -1550,12 +1543,11 @@ impl SqlPane {
             answer(ctx, chat_id, call_id, false, why.to_string());
             return;
         }
-        let started = self.conns[self.active]
-            .worker
-            .as_mut()
-            .map(|worker| worker.execute_read_only(sql.clone(), max_rows));
+        let started = self
+            .statement_worker()
+            .and_then(|worker| worker.execute_read_only(sql.clone(), max_rows));
         match started {
-            Some(Ok(())) => {
+            Ok(()) => {
                 self.sent(log::Source::Agent, &sql);
                 self.agent = Some(AgentCall {
                     chat_id,
@@ -1564,8 +1556,7 @@ impl SqlPane {
                 });
                 self.message = t!("Running the agent's read-only query...");
             }
-            Some(Err(err)) => answer(ctx, chat_id, call_id, false, format!("{err:#}")),
-            None => answer(ctx, chat_id, call_id, false, "no database is open".into()),
+            Err(err) => answer(ctx, chat_id, call_id, false, format!("{err:#}")),
         }
     }
 
@@ -1586,6 +1577,25 @@ impl SqlPane {
                 .worker
                 .as_ref()
                 .is_some_and(Worker::is_busy)
+    }
+
+    /// The one gate before any statement starts on the active connection.
+    fn statement_worker(&mut self) -> Result<&mut Worker> {
+        let held = self.conns[self.active].path.as_deref().is_some_and(|path| {
+            let path = local_name(path);
+            self.remote_deletes
+                .iter()
+                .any(|deleted| path.starts_with(deleted))
+        });
+        if held {
+            bail!(t!(
+                "the database is being deleted on the host; wait for it to finish"
+            ));
+        }
+        self.conns[self.active]
+            .worker
+            .as_mut()
+            .context(t!("connect a database first"))
     }
 
     fn connect(&mut self, path: PathBuf, mode: OpenMode, create: bool) -> Result<()> {
@@ -1848,10 +1858,7 @@ impl SqlPane {
         if sql.trim().is_empty() {
             bail!(t!("enter a SQL statement"));
         }
-        let worker = self.conns[self.active]
-            .worker
-            .as_mut()
-            .context(t!("connect a database first"))?;
+        let worker = self.statement_worker()?;
         match params {
             Some(params) => worker.execute_with(sql.clone(), params)?,
             None if kind == ResultKind::Tables => worker.execute_and_read_schema(sql.clone())?,
@@ -1877,14 +1884,15 @@ impl SqlPane {
 
     /// Runs the statement of the parameters form with the values typed there.
     fn run_with_params(&mut self) -> Result<()> {
-        let form = self.params.take().context(t!("no form"))?;
-        for (name, value) in form.names.iter().zip(&form.values) {
-            self.param_values.insert(name.clone(), value.clone());
-        }
+        let form = self.params.clone().context(t!("no form"))?;
         let params = form.params();
         if let Err(err) = self.execute_sql_with(form.sql.clone(), ResultKind::Query, Some(params)) {
             self.end_batch();
             return Err(err);
+        }
+        self.params = None;
+        for (name, value) in form.names.iter().zip(&form.values) {
+            self.param_values.insert(name.clone(), value.clone());
         }
         self.sent_from = form.from;
         Ok(())
@@ -2323,6 +2331,12 @@ fn sql_args(id: &str) -> Option<&'static str> {
     })
 }
 
+/// `path` in the form the names of running deletes are compared in.
+fn local_name(path: &std::path::Path) -> PathBuf {
+    use crate::remote_files::{normalize_local_path, without_verbatim};
+    without_verbatim(normalize_local_path(path))
+}
+
 impl Pane for SqlPane {
     fn toolbar(&self) -> Vec<robotou_core::Tool> {
         use robotou_core::Tool;
@@ -2543,6 +2557,10 @@ impl Pane for SqlPane {
         }
         if id == "sql.remote_mode" {
             self.remote = args.first().is_some_and(|a| a == "on");
+            return true;
+        }
+        if id == "sql.remote_deletes" {
+            self.remote_deletes = args.iter().map(|path| local_name(path.as_ref())).collect();
             return true;
         }
         if id == "sql.agent_query" {
@@ -3292,11 +3310,9 @@ impl SqlPane {
             self.end_batch();
             return;
         };
-        let started = self.conns[self.active]
-            .worker
-            .as_mut()
-            .map(|worker| worker.execute(next.clone()))
-            .unwrap_or_else(|| Err(anyhow::anyhow!(t!("no database is open"))));
+        let started = self
+            .statement_worker()
+            .and_then(|worker| worker.execute(next.clone()));
         match started {
             Ok(()) => {
                 self.remember(&next);
