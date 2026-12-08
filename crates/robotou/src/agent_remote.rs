@@ -15,34 +15,27 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use robotou_core::workspace_fs::RelPath;
-use robotou_remote::Base;
 use serde_json::Value;
 
 use crate::agent_tools::{command_timeout, last_lines, resolve, str_arg, OUTPUT_LINES};
 use crate::app::App;
-use crate::remote_files::{AgentWait, CopyState, Purpose};
+use crate::remote_file_ops::{AgentWait, CheckedTool, FetchPurpose as Purpose};
 
 /// What a tool says when the workspace has no link to the host's server.
 const NO_SERVER: &str = "no connection to the host's robotou server";
-
-/// A call of the agent or a plugin, waiting for the host to check its path.
-pub struct PathCheck {
-    files: Arc<dyn robotou_remote::RemoteFiles>,
-    answer: std::sync::mpsc::Receiver<std::io::Result<()>>,
-    chat_id: u64,
-    call_id: String,
-    name: String,
-    input: Value,
-}
 
 impl App {
     /// The workspace path of the agent's `path`, and its copy in the cache. An error when it
     /// leaves the project (or, with `writing`, is in `.git`).
     fn remote_target(&self, path: &str, writing: bool) -> Result<(RelPath, PathBuf), String> {
-        let root = self.files_root();
+        let root = self
+            .remote
+            .workspace
+            .as_ref()
+            .map(|ws| ws.copies.root().to_path_buf())
+            .ok_or_else(|| "no remote workspace is open".to_string())?;
         let resolved = resolve(&root, path, writing)?;
         let real_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
         let inside = resolved
@@ -88,72 +81,104 @@ impl App {
             return self.run_checked_remote_tool(chat_id, call_id, name, input);
         }
         let writing = matches!(name, "write_file" | "edit_file");
-        let rel = match self.remote_target(&path, writing) {
-            Ok((rel, _)) => rel,
+        let (rel, local) = match self.remote_target(&path, writing) {
+            Ok(target) => target,
             Err(e) => {
                 self.answer_agent(chat_id, call_id, false, e);
                 return true;
             }
         };
-        let Some(ws) = self.remote.workspace.as_ref() else {
-            return false;
-        };
-        let files = ws.files();
-        let (tx, answer) = std::sync::mpsc::channel();
-        let asked = Arc::clone(&files);
-        std::thread::spawn(move || {
-            let _ = tx.send(asked.check_inside(&rel, writing));
-        });
-        self.remote.path_checks.push_back(PathCheck {
-            files,
-            answer,
+        let cached = self.has_remote_copy(&local);
+        let uploading = self.remote_uploading(&local);
+        let tool = CheckedTool {
             chat_id,
             call_id,
             name: name.to_string(),
             input: input.clone(),
-        });
+        };
+        // An agent makes several calls at once, and an edit may follow the write of the same file:
+        // a call waits for those before it, and for a fetch. A copy being sent can be worked on.
+        let earlier = self.remote.waiting_calls.iter().any(|(at, _)| *at == rel);
+        let soon_free = self
+            .remote
+            .workspace
+            .as_ref()
+            .is_some_and(|ws| ws.file_ops.held_briefly(&rel));
+        if earlier || (soon_free && !(cached && uploading)) {
+            self.remote.waiting_calls.push_back((rel, tool));
+            return true;
+        }
+        // A cached edit is a local save: while another operation holds its path, write it now and
+        // let the journal follow the path instead of waiting for a host-side check.
+        if cached && (uploading || (writing && self.remote_path_held(&local))) {
+            return self.run_checked_remote_tool(
+                tool.chat_id,
+                tool.call_id,
+                &tool.name,
+                &tool.input,
+            );
+        }
+        let Some(ws) = self.remote.workspace.as_mut() else {
+            return false;
+        };
+        if ws
+            .file_ops
+            .start_check(rel.clone(), writing, tool.clone())
+            .is_err()
+        {
+            self.answer_agent(
+                tool.chat_id,
+                tool.call_id,
+                false,
+                format!(
+                    "{}: {}",
+                    rel.as_str(),
+                    robotou_core::i18n::tr("wait for the operation to finish first")
+                ),
+            );
+        }
         true
     }
 
-    /// Runs the calls whose paths the host has checked, in the order they were made (an edit may
-    /// follow the write of the same file). Called from `tick`.
-    pub(crate) fn poll_path_checks(&mut self) -> bool {
-        use std::sync::mpsc::TryRecvError;
-        let mut changed = false;
-        while let Some(check) = self.remote.path_checks.front() {
-            let answer = match check.answer.try_recv() {
-                Ok(answer) => answer,
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => Err(std::io::Error::other("the check ended")),
-            };
-            let Some(check) = self.remote.path_checks.pop_front() else {
-                break;
-            };
-            changed = true;
-            let same = self
-                .remote
-                .workspace
-                .as_ref()
-                .is_some_and(|ws| Arc::ptr_eq(&ws.files(), &check.files));
-            let refused = match answer {
-                _ if !same => Some("the remote workspace was closed".to_string()),
-                // Offline, only copies made before are worked on.
-                Err(e) if !crate::remote_files::connection_lost(e.kind()) => Some(e.to_string()),
-                _ => None,
-            };
-            match refused {
-                Some(why) => self.answer_agent(check.chat_id, check.call_id, false, why),
-                None => {
-                    self.run_checked_remote_tool(
-                        check.chat_id,
-                        check.call_id,
-                        &check.name,
-                        &check.input,
-                    );
-                }
+    /// Starts the calls that waited for an earlier one about the same file, in their order.
+    pub(crate) fn run_waiting_calls(&mut self) {
+        // Those that still have to wait put themselves back, behind the earlier ones.
+        for (_, tool) in std::mem::take(&mut self.remote.waiting_calls) {
+            if self.remote.workspace.is_none() {
+                let why = "the remote workspace was closed".to_string();
+                self.answer_agent(tool.chat_id, tool.call_id, false, why);
+                continue;
+            }
+            self.run_remote_agent_tool(tool.chat_id, tool.call_id, &tool.name, &tool.input);
+        }
+    }
+
+    fn remote_uploading(&self, local: &Path) -> bool {
+        self.remote
+            .workspace
+            .as_ref()
+            .is_some_and(|ws| ws.file_ops.uploading(local))
+    }
+
+    /// Continues an agent or plugin call after the owner checked its host path.
+    pub(crate) fn remote_checked_tool_done(
+        &mut self,
+        tool: CheckedTool,
+        result: std::io::Result<()>,
+    ) {
+        let refused = match result {
+            // Offline, only copies made before are worked on.
+            Err(error) if !crate::remote_files::connection_lost(error.kind()) => {
+                Some(error.to_string())
+            }
+            _ => None,
+        };
+        match refused {
+            Some(why) => self.answer_agent(tool.chat_id, tool.call_id, false, why),
+            None => {
+                self.run_checked_remote_tool(tool.chat_id, tool.call_id, &tool.name, &tool.input);
             }
         }
-        changed
     }
 
     fn run_checked_remote_tool(
@@ -167,7 +192,7 @@ impl App {
             .remote
             .workspace
             .as_ref()
-            .is_some_and(|ws| ws.files().host_link().is_some());
+            .is_some_and(|ws| ws.file_ops.host_link().is_some());
         match name {
             "search_text" | "git_status" | "git_diff" | "run_command" | "job_output" if !served => {
                 self.answer_agent(chat_id, call_id, false, NO_SERVER.into())
@@ -193,7 +218,12 @@ impl App {
     /// What the language servers on the host report for the workspace's files (all of them, or
     /// the agent's `path`), as locally: they check the files open in the editor.
     fn remote_diagnostics(&self, input: &Value) -> (bool, String) {
-        let root = self.files_root();
+        let root = self
+            .remote
+            .workspace
+            .as_ref()
+            .map(|ws| ws.copies.root().to_path_buf())
+            .unwrap_or_else(|| self.files_root());
         let only = match input.get("path").and_then(Value::as_str) {
             Some(path) => match self.remote_target(path, false) {
                 Ok((_, local)) => Some(local),
@@ -224,11 +254,17 @@ impl App {
             Ok(target) => target,
             Err(e) => return self.answer_agent(chat_id, call_id, false, e),
         };
+        let cached = self.has_remote_copy(&local);
+        if !(cached && (writing || self.remote_uploading(&local))) {
+            if let Some(why) = self.remote_move_message(&local) {
+                return self.answer_agent(chat_id, call_id, false, why);
+            }
+        }
         if name == "open_in_editor" {
             self.open_file(local);
             return self.answer_agent(chat_id, call_id, true, format!("opening {path}"));
         }
-        if !self.has_remote_copy(&local) {
+        if !cached {
             // Fetch first; the call runs again once the copy is here.
             let purpose = Purpose::Agent {
                 chat_id,
@@ -238,7 +274,12 @@ impl App {
             };
             return self.start_fetch(&local, rel, purpose);
         }
-        let root = self.files_root();
+        let root = self
+            .remote
+            .workspace
+            .as_ref()
+            .map(|ws| ws.copies.root().to_path_buf())
+            .unwrap_or_else(|| self.files_root());
         if name == "read_file" {
             let (ok, text) = self.read_file_tool(&root, input);
             return self.answer_agent(chat_id, call_id, ok, text);
@@ -255,58 +296,19 @@ impl App {
         // sent to local language servers.
         let arg = local.to_string_lossy().into_owned();
         self.show_in_editor("editor.open_remote_copy", vec![arg]);
-        self.send_agent_write(chat_id, call_id, &local, rel, text);
+        self.send_agent_write(chat_id, call_id, &local, text);
     }
 
     /// Saves the copy the agent wrote to the host; the agent is answered with the outcome.
-    fn send_agent_write(
-        &mut self,
-        chat_id: u64,
-        call_id: String,
-        local: &Path,
-        rel: RelPath,
-        done: String,
-    ) {
-        let Some(ws) = self.remote.workspace.as_mut() else {
-            return;
-        };
-        let entry = ws.copies.entries.get(rel.as_str()).cloned();
-        if ws.copies.uploading_now(local) {
-            ws.copies.again_after(local);
-            return self.answer_agent(
-                chat_id,
-                call_id,
-                true,
-                format!("{done} (saved here; it goes to the host after the save in progress)"),
-            );
-        }
-        let base = match entry {
-            Some(e) if e.new_file => Base::New,
-            Some(e) => match e.state {
-                CopyState::Conflict { why } => {
-                    return self.answer_agent(
-                        chat_id,
-                        call_id,
-                        false,
-                        format!(
-                            "{done}, but only here: the host's file changed since it was read \
-                             ({why}); the user decides with remote overwrite or remote revert"
-                        ),
-                    )
-                }
-                _ => Base::Version(e.base),
-            },
-            None => Base::New,
-        };
-        ws.copies.agent_waits.insert(
-            local.to_path_buf(),
+    fn send_agent_write(&mut self, chat_id: u64, call_id: String, local: &Path, done: String) {
+        self.remote_agent_file_saved(
+            local,
             AgentWait {
                 chat_id,
                 call_id,
                 done,
             },
         );
-        self.start_upload(local, rel, base);
     }
 
     /// A fetch made for an agent call has ended: run the call now that the copy is here, or let
@@ -331,6 +333,9 @@ impl App {
                 }
             }
             let why = result.err().unwrap_or_default();
+            return self.answer_agent(chat_id, call_id, false, why);
+        }
+        if let Err(why) = result {
             return self.answer_agent(chat_id, call_id, false, why);
         }
         self.remote_file_tool(chat_id, call_id, tool, input);
@@ -379,7 +384,7 @@ impl App {
     pub(crate) fn command_place(&self) -> Option<CommandPlace> {
         match self.remote.workspace.as_ref() {
             Some(ws) => Some(CommandPlace {
-                link: ws.files().host_link()?,
+                link: ws.file_ops.host_link()?,
                 root: ws.root.clone(),
                 windows: ws.windows,
                 local: false,

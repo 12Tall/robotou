@@ -757,7 +757,6 @@ impl App {
         dirty |= self.poll_lsp();
         dirty |= self.poll_debug();
         dirty |= self.poll_sessions();
-        dirty |= self.poll_path_checks();
         dirty |= self.poll_agent_jobs();
         if self
             .status
@@ -975,6 +974,9 @@ impl App {
                     self.remote_file_saved(&path);
                     self.plugin_file_saved(&path);
                 }
+                Request::WorkspaceFileOperation(operation) => {
+                    self.remote_workspace_file_operation(operation)
+                }
                 Request::Moved { from, to } => self.moved(from, to),
                 Request::Removed(path) => self.removed(&path),
                 Request::OpenAt { path, line, col } => {
@@ -1024,6 +1026,8 @@ impl App {
                 }
             }
         }
+        self.sync_remote_copy_operations();
+        self.flush_remote_uploads();
     }
 
     /// Runs a command; a failure becomes the status message.
@@ -1816,6 +1820,13 @@ impl App {
                     .first()
                     .context(t!("usage: session load <session>"))?
                     .clone();
+                if self.replace_is_applying() {
+                    bail!(t!("replacements are still being applied"));
+                }
+                if let Err(message) = self.remote_workspace_ready_to_replace() {
+                    self.notify(message);
+                    return Ok(());
+                }
                 self.load_named(&name)?;
                 self.notify(t!("loaded session {name}", name));
             }
@@ -1823,16 +1834,36 @@ impl App {
                 self.notify(t!("replacements are still being applied"));
             }
             "app.quit" | "app.detach" => {
-                let unsaved = self.unsaved_files();
-                if !unsaved.is_empty() && !self.quit_armed {
+                let unsaved = self.unsaved_files().join(", ");
+                let unanswered = self.unanswered_move();
+                if !self.quit_armed && (!unsaved.is_empty() || unanswered.is_some()) {
                     self.quit_armed = true;
-                    let files = unsaved.join(", ");
-                    self.notify(if id == "app.quit" {
-                        t!("unsaved files: {files} — quit again to confirm", files)
-                    } else {
-                        t!("unsaved files: {files} — detach again to confirm", files)
+                    self.notify(match unanswered {
+                        Some(path) if unsaved.is_empty() => t!(
+                            "the host has not said whether {path} was moved — again to leave anyway",
+                            path
+                        ),
+                        Some(path) => t!(
+                            "the host has not said whether {path} was moved; unsaved files: {files} — again to leave anyway",
+                            path,
+                            files = unsaved
+                        ),
+                        None if id == "app.quit" => {
+                            t!("unsaved files: {files} — quit again to confirm", files = unsaved)
+                        }
+                        None => {
+                            t!("unsaved files: {files} — detach again to confirm", files = unsaved)
+                        }
                     });
                     return Ok(());
+                }
+                // Only now: this stops running SQL.
+                self.prepare_panes_to_close();
+                if let Err(message) = self.remote_file_ops_ready_to_leave() {
+                    if self.unanswered_move().is_none() {
+                        self.notify(message);
+                        return Ok(());
+                    }
                 }
                 if id == "app.quit" {
                     // Quit ends the terminals kept here and on the host.
@@ -2060,6 +2091,12 @@ impl App {
         Ok(())
     }
 
+    pub(crate) fn prepare_panes_to_close(&mut self) {
+        for pane in self.panes.values_mut() {
+            pane.prepare_close();
+        }
+    }
+
     fn close_focused(&mut self) -> anyhow::Result<()> {
         match self.focus {
             Focus::Dock(kind) => {
@@ -2105,6 +2142,21 @@ impl App {
                         "not saved: {files} — close it again to discard",
                         files = unsaved.join(", ")
                     ));
+                }
+                // Only now: this stops running SQL.
+                if let Some(pane) = self.panes.get_mut(&id) {
+                    pane.prepare_close();
+                }
+                self.sync_remote_copy_operations();
+                let remote_operation = self.remote.workspace.as_ref().is_some_and(|ws| {
+                    self.panes.get(&id).is_some_and(|pane| {
+                        pane.active_file_operations()
+                            .iter()
+                            .any(|path| ws.copies.rel(path).is_some())
+                    })
+                });
+                if remote_operation {
+                    bail!(t!("wait for the operation to finish first"));
                 }
                 self.close_armed = None;
                 if self.ws.active_tab().layout.pane_ids().len() == 1 {

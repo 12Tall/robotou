@@ -158,6 +158,8 @@ pub struct SqlPane {
     /// A command for the app to run on the next tick: a database the form named that is not a
     /// file here, which the app opens (from the remote workspace's host, say).
     handoff: Option<(&'static str, String)>,
+    /// `sql disconnect` waits for a worker answer so a committed write is reported first.
+    disconnect_when_idle: bool,
     /// A remote workspace is open (`sql.remote_mode`): the form hands a path that is not a
     /// file here to the app.
     remote: bool,
@@ -364,6 +366,7 @@ impl SqlPane {
             },
             demo: None,
             handoff: None,
+            disconnect_when_idle: false,
             remote: false,
         };
         if !cfg!(test) {
@@ -1779,6 +1782,7 @@ impl SqlPane {
     }
 
     fn disconnect(&mut self) {
+        self.disconnect_when_idle = false;
         if self.conns.len() > 1 {
             // Another connection takes over; this one goes from the list.
             let closed = self.conns.remove(self.active);
@@ -2015,7 +2019,21 @@ impl SqlPane {
                     self.check_no_transaction()?;
                     self.check_no_edits()?;
                 }
-                self.disconnect();
+                let busy = self.conns[self.active].opening
+                    || self.conns[self.active]
+                        .worker
+                        .as_ref()
+                        .is_some_and(Worker::is_busy);
+                if busy {
+                    self.batch.clear();
+                    if let Some(worker) = &self.conns[self.active].worker {
+                        worker.cancel();
+                    }
+                    self.disconnect_when_idle = true;
+                    self.message = t!("Cancellation requested (completed writes are not undone).");
+                } else {
+                    self.disconnect();
+                }
                 Ok(())
             }
             "sql.null" => self.set_null(),
@@ -2072,10 +2090,10 @@ impl SqlPane {
             "sql.execute" => self.execute_draft(),
             "sql.run_all" => self.run_all(),
             "sql.cancel" => {
+                self.batch.clear();
                 if self.conns[self.active].opening {
                     self.disconnect();
                 } else if let Some(worker) = &self.conns[self.active].worker {
-                    self.batch.clear();
                     worker.cancel();
                     self.message = t!("Cancellation requested (completed writes are not undone).");
                 }
@@ -2930,6 +2948,35 @@ impl Pane for SqlPane {
         Handled::No
     }
 
+    fn open_copy_paths(&self) -> Vec<PathBuf> {
+        self.conns
+            .iter()
+            .filter(|conn| !self.panel || conn.worker.is_some())
+            .filter_map(|conn| conn.path.clone())
+            .collect()
+    }
+
+    fn active_file_operations(&self) -> Vec<PathBuf> {
+        self.conns
+            .iter()
+            .filter(|conn| {
+                conn.opening
+                    || conn
+                        .worker
+                        .as_ref()
+                        .is_some_and(robotou_sql::Worker::is_busy)
+            })
+            .filter_map(|conn| conn.path.clone())
+            .collect()
+    }
+
+    fn prepare_close(&mut self) {
+        self.batch.clear();
+        for worker in self.conns.iter().filter_map(|conn| conn.worker.as_ref()) {
+            worker.cancel();
+        }
+    }
+
     fn sql_snapshot(&self) -> Option<SqlSnapshot> {
         if !self.conns[self.active].connected {
             return None;
@@ -3108,6 +3155,20 @@ impl Pane for SqlPane {
         }
         if finished {
             self.report_written(ctx);
+        }
+        if self.disconnect_when_idle
+            && !self.conns[self.active].opening
+            && self.conns[self.active]
+                .worker
+                .as_ref()
+                .is_none_or(|worker| !worker.is_busy())
+        {
+            self.disconnect_when_idle = false;
+            match self.check_no_transaction() {
+                Ok(()) => self.disconnect(),
+                Err(error) => self.message = t!("Error: {err}", err = format!("{error:#}")),
+            }
+            changed = true;
         }
         changed
     }

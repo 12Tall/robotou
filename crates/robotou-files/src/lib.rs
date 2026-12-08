@@ -23,7 +23,9 @@ use robotou_core::t;
 use robotou_core::workspace_fs::{
     read_local, write_local, FileSystemBackend, LocalBackend, RelPath,
 };
-use robotou_core::{CommandId, Ctx, Handled, MenuItem, Pane, PaneEvent, PaneKind};
+use robotou_core::{
+    CommandId, Ctx, Handled, MenuItem, Pane, PaneEvent, PaneKind, WorkspaceFileOperation,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -54,6 +56,8 @@ pub struct FilesPane {
     tree: Tree,
     /// Where the tree's files are, for copying files in and out.
     backend: Arc<dyn FileSystemBackend>,
+    /// Remote changes are run by the app, which keeps their results if this pane goes away.
+    app_file_operations: bool,
     /// A copy running on a worker thread.
     transfer: Option<Receiver<Copied>>,
     /// Full path of the selected entry.
@@ -133,10 +137,24 @@ impl FilesPane {
     /// A pane whose listings come from `backend` (a remote host's, say). The rows are named by
     /// local paths under `root`, which `backend` maps to its own files.
     pub fn with_backend(root: &Path, backend: Arc<dyn FileSystemBackend>) -> Self {
+        Self::with_operations(root, backend, false)
+    }
+
+    /// A remote tree whose content-changing operations are owned by the app.
+    pub fn with_remote_backend(root: &Path, backend: Arc<dyn FileSystemBackend>) -> Self {
+        Self::with_operations(root, backend, true)
+    }
+
+    fn with_operations(
+        root: &Path,
+        backend: Arc<dyn FileSystemBackend>,
+        app_file_operations: bool,
+    ) -> Self {
         FilesPane {
             selected: root.to_path_buf(),
             tree: Tree::with_backend(root, backend.clone()),
             backend,
+            app_file_operations,
             transfer: None,
             top: 0,
             page_height: 1,
@@ -533,6 +551,10 @@ impl FilesPane {
             Ok(rel) if !rel.as_str().is_empty() => rel,
             _ => return ctx.notify(t!("select a file or a folder")),
         };
+        if self.app_file_operations {
+            ctx.workspace_file_operation(WorkspaceFileOperation::Delete(path.to_path_buf()));
+            return;
+        }
         if self.transfer.is_none() {
             self.deleting = Some(path.to_path_buf());
         }
@@ -595,6 +617,13 @@ impl FilesPane {
             Err(e) => return ctx.notify(e),
         };
         let target = rel.to_local(self.root());
+        if self.app_file_operations {
+            ctx.workspace_file_operation(WorkspaceFileOperation::Create {
+                path: target,
+                folder,
+            });
+            return;
+        }
         let backend = self.backend.clone();
         let shown = rel.to_string();
         if self.transfer.is_none() && !folder {
@@ -672,10 +701,19 @@ impl FilesPane {
         if to.as_str().starts_with(&format!("{}/", from.as_str())) {
             return ctx.notify(t!("a folder cannot go into itself"));
         }
+        let source = from.to_local(self.root());
         let target = to.to_local(self.root());
-        if self.transfer.is_none() {
-            self.moving = Some((from.to_local(self.root()), target.clone()));
+        if self.app_file_operations {
+            ctx.workspace_file_operation(WorkspaceFileOperation::Move {
+                from: source,
+                to: target,
+            });
+            return;
         }
+        if self.transfer.is_some() {
+            return ctx.notify(t!("a copy is still running"));
+        }
+        self.moving = Some((source.clone(), target.clone()));
         let backend = self.backend.clone();
         let (shown_from, shown_to) = (from.to_string(), to.to_string());
         self.start(ctx, String::new(), move || {
@@ -730,6 +768,14 @@ impl FilesPane {
         let name = name.to_string_lossy().into_owned();
         let shown_dir = RelPath::from_local(self.root(), &dir)
             .map_or_else(|_| dir.display().to_string(), |d| d.to_string());
+        if self.app_file_operations {
+            ctx.workspace_file_operation(WorkspaceFileOperation::Upload {
+                source,
+                target,
+                overwrite,
+            });
+            return;
+        }
         let backend = self.backend.clone();
         let say = name.clone();
         self.start(ctx, t!("uploading {name}…", name), move || {
@@ -771,6 +817,14 @@ impl FilesPane {
             to.push(&name);
         }
         let name = name.to_string_lossy().into_owned();
+        if self.app_file_operations {
+            ctx.workspace_file_operation(WorkspaceFileOperation::Download {
+                source: file,
+                target: to,
+                overwrite,
+            });
+            return;
+        }
         let backend = self.backend.clone();
         self.start(ctx, t!("downloading {name}…", name), move || {
             let data = backend
@@ -1021,8 +1075,18 @@ impl Pane for FilesPane {
     }
 
     fn handle_event(&mut self, ev: &PaneEvent, _ctx: &mut Ctx) {
-        if let PaneEvent::GitStatus(map) = ev {
-            self.set_git_status(map.as_ref().clone());
+        match ev {
+            PaneEvent::GitStatus(map) => self.set_git_status(map.as_ref().clone()),
+            PaneEvent::FilesChanged(select) => {
+                if let Some(path) = select.as_ref().filter(|path| path.starts_with(self.root())) {
+                    if let Some(dir) = path.parent().filter(|dir| dir.starts_with(self.root())) {
+                        self.tree.set_expanded(dir, true);
+                    }
+                    self.restore_selection = Some(path.clone());
+                }
+                self.refresh();
+            }
+            _ => {}
         }
     }
 

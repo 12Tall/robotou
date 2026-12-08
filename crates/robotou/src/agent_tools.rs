@@ -924,6 +924,33 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_file_the_agent_opened_follows_a_move_in_a_project_behind_a_link() {
+        let base = dir("linked-project");
+        let root = base.join("link");
+        fs::create_dir_all(base.join("real/src")).unwrap();
+        std::os::unix::fs::symlink(base.join("real"), &root).unwrap();
+        fs::write(root.join("src/a.txt"), "text\n").unwrap();
+        let mut app = App::new_with_root(&root);
+        let opened = app.open_tool(&root, &serde_json::json!({"path": "src/a.txt"}));
+        assert!(opened.0, "{}", opened.1);
+        for (from, to) in [("src/a.txt", "src/b.txt"), ("src", "code")] {
+            fs::rename(root.join(from), root.join(to)).unwrap();
+            app.moved(root.join(from), root.join(to));
+        }
+        let open: Vec<PathBuf> = app
+            .panes
+            .values()
+            .flat_map(|pane| pane.open_file_paths())
+            .collect();
+        assert_eq!(open.len(), 1, "{open:?}");
+        assert!(
+            robotou_core::same_file(&open[0], &root.join("code/b.txt")),
+            "{open:?}"
+        );
+    }
+
     #[test]
     fn an_agent_edit_uses_text_changed_after_its_initial_read() {
         let root = dir("edit-during-replace");

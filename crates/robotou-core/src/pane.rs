@@ -114,6 +114,45 @@ pub enum Handled {
     No,
 }
 
+/// A file operation the workspace runs outside the files pane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkspaceFileOperation {
+    /// Make an empty file or a folder.
+    Create {
+        /// The new path.
+        path: PathBuf,
+        /// Whether to make a folder rather than a file.
+        folder: bool,
+    },
+    /// Copy a file from this machine into the workspace.
+    Upload {
+        /// The file on this machine.
+        source: PathBuf,
+        /// Its path in the workspace.
+        target: PathBuf,
+        /// Whether an existing file may be replaced.
+        overwrite: bool,
+    },
+    /// Copy a workspace file onto this machine.
+    Download {
+        /// The file in the workspace.
+        source: PathBuf,
+        /// Its path on this machine.
+        target: PathBuf,
+        /// Whether an existing file may be replaced.
+        overwrite: bool,
+    },
+    /// Move or rename a file or folder.
+    Move {
+        /// Where it is now.
+        from: PathBuf,
+        /// Where it will be.
+        to: PathBuf,
+    },
+    /// Delete a file or folder.
+    Delete(PathBuf),
+}
+
 /// Events the app sends to a pane that are not raw key presses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaneEvent {
@@ -138,6 +177,8 @@ pub enum PaneEvent {
     },
     /// The file or folder was deleted: an editor closes its files that have no unsaved changes.
     Removed(PathBuf),
+    /// The files tree changed; select this path when there is one.
+    FilesChanged(Option<PathBuf>),
     /// A list of locations for the usages pane, with the text of each location's line.
     Locations {
         /// Heading of the list, e.g. `Usages` or `Definitions`.
@@ -226,6 +267,8 @@ pub enum Request {
         /// Column, from 0.
         col: u32,
     },
+    /// A remote workspace operation parsed by the files pane and run by the app.
+    WorkspaceFileOperation(WorkspaceFileOperation),
     /// A file or folder of the workspace was moved or renamed (by the files panel).
     Moved {
         /// Where it was.
@@ -312,6 +355,12 @@ impl Ctx {
             line,
             col,
         });
+    }
+
+    /// Asks the app to run a remote workspace's file operation.
+    pub fn workspace_file_operation(&mut self, operation: WorkspaceFileOperation) {
+        self.requests
+            .push(Request::WorkspaceFileOperation(operation));
     }
 
     /// Says that the workspace's file or folder `from` is now `to`.
@@ -631,6 +680,16 @@ pub trait Pane {
     fn open_file_paths(&self) -> Vec<std::path::PathBuf> {
         Vec::new()
     }
+    /// Copies this pane keeps open. Editors use their open files; SQL panes add databases.
+    fn open_copy_paths(&self) -> Vec<std::path::PathBuf> {
+        self.open_file_paths()
+    }
+    /// Local workspace files a pane worker is reading or changing until its result is applied.
+    fn active_file_operations(&self) -> Vec<std::path::PathBuf> {
+        Vec::new()
+    }
+    /// Drops work that has not started when closing this pane is requested.
+    fn prepare_close(&mut self) {}
     /// The file of the active editor buffer and its cursor line (from 1); `None` when the
     /// pane is not an editor or the buffer has no file.
     fn active_file(&self) -> Option<(std::path::PathBuf, usize)> {
