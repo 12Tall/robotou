@@ -4703,6 +4703,13 @@ fn screen_text_sized(app: &mut App, width: u16, height: u16) -> String {
 }
 
 #[test]
+fn a_server_that_ends_before_answering_is_a_lost_connection() {
+    assert!(crate::remote_files::connection_lost(
+        std::io::ErrorKind::UnexpectedEof
+    ));
+}
+
+#[test]
 fn offline_the_cached_copy_opens_and_its_save_goes_out_when_the_host_is_back() {
     let host = new_host("outage");
     let local = scratch("local-o");
@@ -4960,6 +4967,1410 @@ impl FlakyLink {
     fn mend(&self) {
         let _ = std::fs::remove_file(&self.down);
     }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RelayMode {
+    Mended,
+    Frozen,
+    Refusing,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+struct RelayState {
+    mode: RelayMode,
+    epoch: u64,
+    hold_server_bytes: bool,
+}
+
+#[cfg(target_os = "linux")]
+struct RelayPair {
+    client: std::net::TcpStream,
+    server: std::net::TcpStream,
+}
+
+#[cfg(target_os = "linux")]
+impl RelayPair {
+    fn close(&self) {
+        let _ = self.client.shutdown(std::net::Shutdown::Both);
+        let _ = self.server.shutdown(std::net::Shutdown::Both);
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct RelayControl {
+    state: Mutex<RelayState>,
+    pairs: Mutex<Vec<std::sync::Weak<RelayPair>>>,
+    stop: AtomicBool,
+    held: AtomicUsize,
+    /// Once this file contains this unique text, stop server-to-client bytes before the save
+    /// reply can cross the relay.
+    hold_after: Mutex<Option<(PathBuf, String)>>,
+    frozen_accepts: AtomicUsize,
+    refused_accepts: AtomicUsize,
+}
+
+#[cfg(target_os = "linux")]
+impl RelayControl {
+    fn state(&self) -> RelayState {
+        *self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn close_pairs(&self) {
+        let mut pairs = self.pairs.lock().unwrap_or_else(|e| e.into_inner());
+        pairs.retain(|pair| match pair.upgrade() {
+            Some(pair) => {
+                pair.close();
+                true
+            }
+            None => false,
+        });
+    }
+
+    fn active(&self) -> usize {
+        let mut pairs = self.pairs.lock().unwrap_or_else(|e| e.into_inner());
+        pairs.retain(|pair| pair.strong_count() > 0);
+        pairs.len() + self.held.load(Ordering::SeqCst)
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RelayAction {
+    Pass,
+    Pause,
+    Close,
+}
+
+#[cfg(target_os = "linux")]
+fn relay_action(control: &RelayControl, epoch: u64, server_to_client: bool) -> RelayAction {
+    if control.stop.load(Ordering::SeqCst) {
+        return RelayAction::Close;
+    }
+    if server_to_client {
+        let should_hold = control
+            .hold_after
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|(path, needle)| {
+                std::fs::read_to_string(path).is_ok_and(|text| text.contains(needle))
+            });
+        if should_hold {
+            control
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .hold_server_bytes = true;
+            *control.hold_after.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+    let state = control.state();
+    if state.mode == RelayMode::Frozen {
+        return RelayAction::Pause;
+    }
+    if state.epoch != epoch {
+        return RelayAction::Close;
+    }
+    if server_to_client && state.hold_server_bytes {
+        RelayAction::Pause
+    } else {
+        RelayAction::Pass
+    }
+}
+
+/// Carries one direction of one relayed connection. Short nonblocking reads let a freeze stop
+/// traffic already in flight; bytes read just before it are discarded when the address mends.
+#[cfg(target_os = "linux")]
+fn relay_pump(
+    mut source: std::net::TcpStream,
+    mut target: std::net::TcpStream,
+    pair: Arc<RelayPair>,
+    control: Arc<RelayControl>,
+    epoch: u64,
+    server_to_client: bool,
+) {
+    use std::io::{ErrorKind, Read as _, Write as _};
+
+    let _ = source.set_nonblocking(true);
+    let _ = target.set_nonblocking(true);
+    let mut buf = [0u8; 64 * 1024];
+    let (mut first, mut last) = (0, 0);
+    loop {
+        match relay_action(&control, epoch, server_to_client) {
+            RelayAction::Close => break,
+            RelayAction::Pause => {
+                std::thread::sleep(Duration::from_millis(2));
+                continue;
+            }
+            RelayAction::Pass => {}
+        }
+        if first == last {
+            match source.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    first = 0;
+                    last = n;
+                }
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
+                    std::thread::sleep(Duration::from_millis(2));
+                    continue;
+                }
+                Err(_) => break,
+            }
+        }
+        match relay_action(&control, epoch, server_to_client) {
+            RelayAction::Close => break,
+            RelayAction::Pause => continue,
+            RelayAction::Pass => {}
+        }
+        match target.write(&buf[first..last]) {
+            Ok(0) => break,
+            Ok(n) => first += n,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(_) => break,
+        }
+    }
+    pair.close();
+}
+
+/// A loopback TCP relay with the failures a changed address can present. A mend always gets a
+/// new epoch and closes every old connection, so frozen streams can never start moving again.
+#[cfg(target_os = "linux")]
+struct OutageRelay {
+    port: u16,
+    control: Arc<RelayControl>,
+    listener: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(target_os = "linux")]
+impl OutageRelay {
+    fn start(target: std::net::SocketAddr) -> OutageRelay {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let control = Arc::new(RelayControl {
+            state: Mutex::new(RelayState {
+                mode: RelayMode::Mended,
+                epoch: 1,
+                hold_server_bytes: false,
+            }),
+            pairs: Mutex::new(Vec::new()),
+            stop: AtomicBool::new(false),
+            held: AtomicUsize::new(0),
+            hold_after: Mutex::new(None),
+            frozen_accepts: AtomicUsize::new(0),
+            refused_accepts: AtomicUsize::new(0),
+        });
+        let relay = Arc::clone(&control);
+        let thread = std::thread::spawn(move || loop {
+            if relay.stop.load(Ordering::SeqCst) {
+                break;
+            }
+            let client = match listener.accept() {
+                Ok((stream, _)) => stream,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(2));
+                    continue;
+                }
+                Err(_) => break,
+            };
+            let _ = client.set_nodelay(true);
+            let state = relay.state();
+            match state.mode {
+                RelayMode::Refusing => {
+                    relay.refused_accepts.fetch_add(1, Ordering::SeqCst);
+                    let _ = client.shutdown(std::net::Shutdown::Both);
+                }
+                RelayMode::Frozen => {
+                    relay.frozen_accepts.fetch_add(1, Ordering::SeqCst);
+                    relay.held.fetch_add(1, Ordering::SeqCst);
+                    let held = Arc::clone(&relay);
+                    std::thread::spawn(move || {
+                        loop {
+                            let now = held.state();
+                            if held.stop.load(Ordering::SeqCst)
+                                || now.mode != RelayMode::Frozen
+                                || now.epoch != state.epoch
+                            {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        let _ = client.shutdown(std::net::Shutdown::Both);
+                        held.held.fetch_sub(1, Ordering::SeqCst);
+                    });
+                }
+                RelayMode::Mended => {
+                    let Ok(server) =
+                        std::net::TcpStream::connect_timeout(&target, Duration::from_secs(2))
+                    else {
+                        let _ = client.shutdown(std::net::Shutdown::Both);
+                        continue;
+                    };
+                    let _ = server.set_nodelay(true);
+                    let pair = Arc::new(RelayPair {
+                        client: client.try_clone().unwrap(),
+                        server: server.try_clone().unwrap(),
+                    });
+                    relay
+                        .pairs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(Arc::downgrade(&pair));
+                    let client_back = client.try_clone().unwrap();
+                    let server_back = server.try_clone().unwrap();
+                    let up = (Arc::clone(&pair), Arc::clone(&relay));
+                    std::thread::spawn(move || {
+                        relay_pump(client, server, up.0, up.1, state.epoch, false)
+                    });
+                    let down = (Arc::clone(&pair), Arc::clone(&relay));
+                    std::thread::spawn(move || {
+                        relay_pump(server_back, client_back, down.0, down.1, state.epoch, true)
+                    });
+                }
+            }
+        });
+        OutageRelay {
+            port,
+            control,
+            listener: Some(thread),
+        }
+    }
+
+    fn port(&self) -> u16 {
+        self.port
+    }
+
+    fn cut(&self) {
+        {
+            let mut state = self.control.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.epoch = state.epoch.wrapping_add(1);
+            state.mode = RelayMode::Refusing;
+            state.hold_server_bytes = false;
+        }
+        *self
+            .control
+            .hold_after
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        self.control.close_pairs();
+    }
+
+    fn freeze(&self) {
+        let mut state = self.control.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.epoch = state.epoch.wrapping_add(1);
+        state.mode = RelayMode::Frozen;
+    }
+
+    /// Refuses new connections but leaves connections of this epoch alone.
+    fn refuse_new(&self) {
+        let mut state = self.control.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.mode = RelayMode::Refusing;
+        state.hold_server_bytes = false;
+    }
+
+    fn mend(&self) {
+        {
+            let mut state = self.control.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.epoch = state.epoch.wrapping_add(1);
+            state.mode = RelayMode::Mended;
+            state.hold_server_bytes = false;
+        }
+        *self
+            .control
+            .hold_after
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        self.control.close_pairs();
+    }
+
+    /// Lets a request reach the server, then holds bytes once its write is visible, so the answer
+    /// to that particular save is unknown to the client.
+    fn hold_server_bytes_after(&self, path: PathBuf, needle: String) {
+        *self
+            .control
+            .hold_after
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((path, needle));
+    }
+
+    fn active(&self) -> usize {
+        self.control.active()
+    }
+
+    fn frozen_accepts(&self) -> usize {
+        self.control.frozen_accepts.load(Ordering::SeqCst)
+    }
+
+    fn refused_accepts(&self) -> usize {
+        self.control.refused_accepts.load(Ordering::SeqCst)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for OutageRelay {
+    fn drop(&mut self) {
+        self.control.stop.store(true, Ordering::SeqCst);
+        self.control.close_pairs();
+        if let Some(listener) = self.listener.take() {
+            let _ = listener.join();
+        }
+        let start = Instant::now();
+        while self.control.active() > 0 && start.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_processes() -> Vec<(u32, u32, Vec<String>, PathBuf)> {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let pid = entry.file_name().to_string_lossy().parse::<u32>().ok()?;
+            let status = std::fs::read_to_string(entry.path().join("status")).ok()?;
+            let parent = status.lines().find_map(|line| {
+                line.strip_prefix("PPid:")?
+                    .split_whitespace()
+                    .next()?
+                    .parse::<u32>()
+                    .ok()
+            })?;
+            let cmdline = std::fs::read(entry.path().join("cmdline")).ok()?;
+            let args = cmdline
+                .split(|byte| *byte == 0)
+                .filter(|arg| !arg.is_empty())
+                .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                .collect();
+            let exe = std::fs::read_link(entry.path().join("exe")).unwrap_or_default();
+            Some((pid, parent, args, exe))
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn descendants(root: u32) -> Vec<u32> {
+    let processes = linux_processes();
+    let mut all = vec![root];
+    let mut at = 0;
+    while at < all.len() {
+        let parent = all[at];
+        for (pid, ppid, _, _) in &processes {
+            if *ppid == parent && !all.contains(pid) {
+                all.push(*pid);
+            }
+        }
+        at += 1;
+    }
+    all
+}
+
+/// Ends exactly these process trees, by pid. Every root passed here has a path or pid made by
+/// this fixture; no process is selected by a general name.
+#[cfg(target_os = "linux")]
+fn end_process_trees(roots: &[u32]) {
+    let mut pids: Vec<u32> = roots.iter().flat_map(|root| descendants(*root)).collect();
+    pids.sort_unstable();
+    pids.dedup();
+    pids.retain(|pid| *pid != std::process::id());
+    for signal in ["-TERM", "-KILL"] {
+        for pid in pids.iter().rev() {
+            if std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                let _ = std::process::Command::new("kill")
+                    .args([signal, &pid.to_string()])
+                    .status();
+            }
+        }
+        let until = Instant::now() + Duration::from_secs(1);
+        while pids
+            .iter()
+            .any(|pid| std::path::Path::new(&format!("/proc/{pid}")).exists())
+            && Instant::now() < until
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn processes_with_arg(program: &str, arg: &std::path::Path) -> Vec<u32> {
+    let arg = arg.to_string_lossy();
+    linux_processes()
+        .into_iter()
+        .filter(|(_, _, args, exe)| {
+            exe.file_name().is_some_and(|name| name == program)
+                && args.iter().any(|value| value == arg.as_ref())
+        })
+        .map(|(pid, _, _, _)| pid)
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn built_robotou() -> PathBuf {
+    if let Some(path) = std::env::var_os("ROBOTOU_TEST_EXE").map(PathBuf::from) {
+        assert!(
+            path.is_file(),
+            "ROBOTOU_TEST_EXE is not a file: {}",
+            path.display()
+        );
+        return path;
+    }
+    if let Some(path) = option_env!("CARGO_BIN_EXE_robotou").map(PathBuf::from) {
+        if path.is_file() {
+            return path;
+        }
+    }
+    let current = std::env::current_exe().unwrap();
+    for parent in current.ancestors() {
+        if matches!(
+            parent.file_name().and_then(|name| name.to_str()),
+            Some("debug" | "release")
+        ) {
+            let candidate = parent.join(format!("robotou{}", std::env::consts::EXE_SUFFIX));
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    panic!(
+        "no robotou binary beside {}; run this with cargo test (or set ROBOTOU_TEST_EXE)",
+        current.display()
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn outage_sshd_access(
+    home: &std::path::Path,
+    robotou_home: &std::path::Path,
+    public_key: &str,
+) -> (String, String) {
+    (
+        public_key.to_string(),
+        format!(
+            "PermitUserEnvironment no\nSetEnv HOME={} ROBOTOU_HOME={}\n",
+            home.display(),
+            robotou_home.display()
+        ),
+    )
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_outage_sshd_does_not_read_the_accounts_ssh_environment() {
+    let (authorized, config) = outage_sshd_access(
+        std::path::Path::new("/fixture/home"),
+        std::path::Path::new("/fixture/data"),
+        "ssh-ed25519 fixture-key fixture\n",
+    );
+    assert_eq!(authorized, "ssh-ed25519 fixture-key fixture\n");
+    assert!(!authorized.contains("environment="));
+    assert!(config.contains("PermitUserEnvironment no\n"));
+    assert!(config.contains("SetEnv HOME=/fixture/home ROBOTOU_HOME=/fixture/data\n"));
+}
+
+/// An sshd, remote HOME, robotou server and relay belonging only to this test.
+#[cfg(target_os = "linux")]
+struct OutageSshd {
+    dir: PathBuf,
+    home: PathBuf,
+    project: PathBuf,
+    config: PathBuf,
+    installed: PathBuf,
+    sshd: Option<std::process::Child>,
+    relay: OutageRelay,
+    sshd_port: u16,
+}
+
+#[cfg(target_os = "linux")]
+impl OutageSshd {
+    fn start() -> OutageSshd {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::process::Stdio;
+
+        let dir = scratch("outage-rehearsal");
+        let home = dir.join("home");
+        let project = home.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(project.join("notes.txt"), "start\n").unwrap();
+        std::fs::write(project.join("other.txt"), "another file\n").unwrap();
+
+        let host_key = dir.join("host_ed25519");
+        let client_key = dir.join("client_ed25519");
+        for key in [&host_key, &client_key] {
+            let out = std::process::Command::new("ssh-keygen")
+                .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+                .arg(key)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "ssh-keygen {}: {}",
+                key.display(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        let installed = home.join(".robotou/bin/robotou");
+        std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
+        std::fs::copy(built_robotou(), &installed).unwrap();
+        std::fs::set_permissions(&installed, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let robotou_home = home.join("robotou-data");
+        let public = std::fs::read_to_string(client_key.with_extension("pub")).unwrap();
+        let (authorized_text, server_environment) =
+            outage_sshd_access(&home, &robotou_home, &public);
+        let authorized = dir.join("authorized_keys");
+        std::fs::write(&authorized, authorized_text).unwrap();
+
+        let sshd_port = free_port();
+        let relay = OutageRelay::start(([127, 0, 0, 1], sshd_port).into());
+        let pid_file = dir.join("sshd.pid");
+        let sshd_config = dir.join("sshd_config");
+        let user = std::env::var("USER").unwrap_or_else(|_| {
+            let out = std::process::Command::new("id")
+                .arg("-un")
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        });
+        std::fs::write(
+            &sshd_config,
+            format!(
+                "Port {sshd_port}\n\
+                 ListenAddress 127.0.0.1\n\
+                 HostKey {}\n\
+                 PidFile {}\n\
+                 AuthorizedKeysFile {}\n\
+                 StrictModes no\n\
+                 {server_environment}\
+                 UsePAM no\n\
+                 PasswordAuthentication no\n\
+                 KbdInteractiveAuthentication no\n\
+                 PubkeyAuthentication yes\n\
+                 PermitRootLogin no\n\
+                 AllowUsers {user}\n\
+                 PrintMotd no\n\
+                 PrintLastLog no\n\
+                 PermitUserRC no\n\
+                 X11Forwarding no\n\
+                 AllowAgentForwarding no\n\
+                 AllowTcpForwarding no\n\
+                 Subsystem sftp internal-sftp\n",
+                host_key.display(),
+                pid_file.display(),
+                authorized.display()
+            ),
+        )
+        .unwrap();
+        let checked = std::process::Command::new("/usr/sbin/sshd")
+            .args(["-t", "-f"])
+            .arg(&sshd_config)
+            .output()
+            .unwrap();
+        assert!(
+            checked.status.success(),
+            "sshd config: {}",
+            String::from_utf8_lossy(&checked.stderr)
+        );
+        let log_path = dir.join("sshd.log");
+        let config = dir.join("ssh_config");
+        let log = std::fs::File::create(&log_path).unwrap();
+        let sshd = std::process::Command::new("/usr/sbin/sshd")
+            .args(["-D", "-e", "-f"])
+            .arg(&sshd_config)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log.try_clone().unwrap()))
+            .stderr(Stdio::from(log))
+            .spawn()
+            .unwrap();
+        // Own the child before any remaining setup can fail, so unwinding always reaches the
+        // fixture's pid-scoped cleanup.
+        let mut fixture = OutageSshd {
+            dir,
+            home,
+            project,
+            config,
+            installed,
+            sshd: Some(sshd),
+            relay,
+            sshd_port,
+        };
+        let started = Instant::now();
+        loop {
+            if std::net::TcpStream::connect(("127.0.0.1", sshd_port)).is_ok() {
+                break;
+            }
+            if let Some(status) = fixture.sshd.as_mut().unwrap().try_wait().unwrap() {
+                panic!(
+                    "sshd ended {status}: {}",
+                    std::fs::read_to_string(&log_path).unwrap_or_default()
+                );
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "sshd did not listen: {}",
+                std::fs::read_to_string(&log_path).unwrap_or_default()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let known_hosts = fixture.dir.join("known_hosts");
+        let host_public = std::fs::read_to_string(host_key.with_extension("pub")).unwrap();
+        let fields: Vec<&str> = host_public.split_whitespace().collect();
+        std::fs::write(
+            &known_hosts,
+            format!("robotou-outage {} {}\n", fields[0], fields[1]),
+        )
+        .unwrap();
+        std::fs::write(
+            &fixture.config,
+            format!(
+                "Host outage-host\n\
+                   HostName 127.0.0.1\n\
+                   Port {}\n\
+                   User {user}\n\
+                   IdentityFile {}\n\
+                   IdentitiesOnly yes\n\
+                   IdentityAgent none\n\
+                   HostKeyAlias robotou-outage\n\
+                   UserKnownHostsFile {}\n\
+                   GlobalKnownHostsFile /dev/null\n\
+                   StrictHostKeyChecking yes\n\
+                   CheckHostIP no\n\
+                   UpdateHostKeys no\n",
+                fixture.relay.port(),
+                client_key.display(),
+                known_hosts.display()
+            ),
+        )
+        .unwrap();
+        let out = fixture
+            .ssh()
+            .run(
+                "outage-host",
+                "printf '%s\\n%s' \"$HOME\" \"$ROBOTOU_HOME\"",
+                Duration::from_secs(10),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            format!("{}\n{}", fixture.home.display(), robotou_home.display())
+        );
+        fixture
+    }
+
+    fn ssh(&self) -> robotou_remote::OpenSsh {
+        robotou_remote::OpenSsh::new(robotou_remote::SshOptions {
+            config_file: Some(self.config.clone()),
+            ..robotou_remote::SshOptions::default()
+        })
+    }
+
+    fn ssh_pids(&self) -> Vec<u32> {
+        processes_with_arg("ssh", &self.config)
+    }
+
+    fn bridge_pids(&self) -> Vec<u32> {
+        linux_processes()
+            .into_iter()
+            .filter(|(_, _, args, exe)| {
+                exe == &self.installed
+                    && args
+                        .windows(2)
+                        .any(|words| words[0] == "server" && words[1] == "stdio")
+            })
+            .map(|(pid, _, _, _)| pid)
+            .collect()
+    }
+
+    fn stop_server(&self) {
+        use std::process::Stdio;
+        let Some(command) = self.installed.to_str() else {
+            return;
+        };
+        let Ok(mut child) = std::process::Command::new("ssh")
+            .arg("-F")
+            .arg(&self.config)
+            .args([
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=2",
+                "outage-host",
+                "--",
+                &format!("{command} server stop"),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return;
+        };
+        let until = Instant::now() + Duration::from_secs(5);
+        while child.try_wait().ok().flatten().is_none() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if child.try_wait().ok().flatten().is_none() {
+            let _ = child.kill();
+        }
+        let _ = child.wait();
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for OutageSshd {
+    fn drop(&mut self) {
+        self.relay.mend();
+        self.stop_server();
+        let ssh = self.ssh_pids();
+        end_process_trees(&ssh);
+        let servers: Vec<u32> = linux_processes()
+            .into_iter()
+            .filter(|(_, _, args, exe)| {
+                exe == &self.installed
+                    || args
+                        .first()
+                        .is_some_and(|arg| arg == &self.installed.to_string_lossy())
+            })
+            .map(|(pid, _, _, _)| pid)
+            .collect();
+        end_process_trees(&servers);
+        if let Some(mut sshd) = self.sshd.take() {
+            end_process_trees(&[sshd.id()]);
+            let _ = sshd.wait();
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct UiTimes {
+    tick: Duration,
+    key: Duration,
+    key_name: &'static str,
+    ticks: usize,
+    keys: usize,
+}
+
+#[cfg(target_os = "linux")]
+impl UiTimes {
+    fn exercise(&mut self, app: &mut App) {
+        const LIMIT: Duration = Duration::from_millis(100);
+        let started = Instant::now();
+        app.tick();
+        let elapsed = started.elapsed();
+        self.tick = self.tick.max(elapsed);
+        assert!(elapsed < LIMIT, "app.tick blocked for {elapsed:?}");
+        self.ticks += 1;
+    }
+
+    fn key(&mut self, app: &mut App, key: KeyEvent, name: &'static str) {
+        const LIMIT: Duration = Duration::from_millis(100);
+        let started = Instant::now();
+        app.handle_key(key);
+        let elapsed = started.elapsed();
+        if elapsed > self.key {
+            self.key = elapsed;
+            self.key_name = name;
+        }
+        assert!(elapsed < LIMIT, "{name} blocked for {elapsed:?}");
+        self.keys += 1;
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct OutageSeen {
+    status: bool,
+    terminal: bool,
+    last_status: String,
+}
+
+#[cfg(target_os = "linux")]
+fn observe_outage(app: &mut App, seen: &mut OutageSeen) {
+    let line = status_line(app);
+    seen.status |= ["connecting", "unreachable", "gave up", "not on host"]
+        .iter()
+        .any(|text| line.contains(text));
+    seen.last_status = line;
+    let terminal = app.panes[&app.docks.terminal]
+        .recent_output_in("outage (remote)", 200)
+        .unwrap_or_default();
+    seen.terminal |= terminal.contains("connection lost")
+        || terminal.contains("cannot reconnect")
+        || terminal.contains("gave up");
+}
+
+#[cfg(target_os = "linux")]
+fn wait_responsive(
+    app: &mut App,
+    times: &mut UiTimes,
+    timeout: Duration,
+    what: &str,
+    mut done: impl FnMut(&mut App) -> bool,
+) {
+    let started = Instant::now();
+    while !done(app) {
+        assert!(started.elapsed() < timeout, "{what}: {}", status_line(app));
+        times.exercise(app);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn short_banner(port: u16) -> Option<String> {
+    use std::io::Read as _;
+    let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream =
+        std::net::TcpStream::connect_timeout(&address, Duration::from_millis(300)).ok()?;
+    stream
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .ok()?;
+    let mut bytes = [0; 32];
+    let read = stream.read(&mut bytes).ok()?;
+    Some(String::from_utf8_lossy(&bytes[..read]).into_owned())
+}
+
+#[cfg(target_os = "linux")]
+fn resource_use_returns(
+    app: &mut App,
+    fixture: &OutageSshd,
+    baseline: (usize, usize, usize),
+    ssh_baseline: usize,
+    bridge_baseline: usize,
+    relay_baseline: usize,
+    times: &mut UiTimes,
+) -> (usize, usize, usize) {
+    let until = Instant::now() + Duration::from_secs(15);
+    loop {
+        times.exercise(app);
+        let now = process_use();
+        if now.0 <= baseline.0
+            && now.1 <= baseline.1
+            && fixture.ssh_pids().len() <= ssh_baseline
+            && fixture.bridge_pids().len() <= bridge_baseline
+            && fixture.relay.active() <= relay_baseline
+        {
+            return now;
+        }
+        assert!(
+            Instant::now() < until,
+            "resources did not return: fds {} -> {}, threads {} -> {}, ssh {} -> {}, bridges {} -> {}, relay {} -> {}",
+            baseline.0,
+            now.0,
+            baseline.1,
+            now.1,
+            ssh_baseline,
+            fixture.ssh_pids().len(),
+            bridge_baseline,
+            fixture.bridge_pids().len(),
+            relay_baseline,
+            fixture.relay.active()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+enum RehearsalFailure {
+    Cut,
+    Freeze,
+    FreezeAfterSave,
+}
+
+#[cfg(target_os = "linux")]
+struct RehearsalCycle {
+    name: &'static str,
+    failure: RehearsalFailure,
+    duration: Duration,
+    long: bool,
+}
+
+/// A real App, robotou server, terminal and forward against an unprivileged sshd on loopback.
+/// The two long outages exceed the five-minute server-files waiter (which dominates the 60 s
+/// server opener, 30 s connection attempt, 15 s × 3 keepalive and retry backoffs).
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "starts its own sshd and rehearses two outages of more than five minutes"]
+fn cut_and_frozen_connections_to_our_own_sshd_keep_the_remote_workspace() {
+    use robotou_remote::ConnectionState;
+
+    const CHILD: &str = "ROBOTOU_OUTAGE_REHEARSAL_CHILD";
+    const TEST: &str =
+        "remote_tests::cut_and_frozen_connections_to_our_own_sshd_keep_the_remote_workspace";
+    const SHORT: Duration = Duration::from_secs(2);
+    const LONG: Duration = Duration::from_secs(5 * 60 + 10);
+
+    if std::env::var_os(CHILD).is_none() {
+        let client_home = tempfile::tempdir().unwrap();
+        let home = client_home.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg(TEST)
+            .args(["--ignored", "--exact", "--nocapture"])
+            .env(CHILD, "1")
+            .env(robotou_core::config::HOME_ENV, client_home.path())
+            .env("HOME", home)
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .status()
+            .unwrap();
+        assert!(status.success(), "isolated outage rehearsal ended {status}");
+        return;
+    }
+    assert!(std::env::var_os(robotou_core::config::HOME_ENV).is_some());
+
+    let fixture = OutageSshd::start();
+    let local = fixture.dir.join("local");
+    let cache = fixture.dir.join("cache");
+    std::fs::create_dir_all(&local).unwrap();
+    let forward_port = free_port();
+    let ssh = fixture.ssh();
+    let mut app = App::new_with_root(&local);
+    app.remote.ssh = ssh.clone();
+    app.remote.transport = Arc::new(ssh);
+    app.remote.open_files = crate::remote::open_on_server;
+    app.remote.linker = None;
+    app.remote.cache_base = Some(cache);
+    app.remote.hosts = robotou_remote::hosts::profiles_from_toml(&format!(
+        "[[remote.hosts]]\nid = 'outage'\ndestination = 'outage-host'\nroot = '{}'\n\
+         forwards = ['{forward_port}:localhost:{}']\n",
+        fixture.project.display(),
+        fixture.sshd_port
+    ))
+    .unwrap();
+    let terminal = app.docks.terminal;
+    app.panes.insert(
+        terminal,
+        Box::new(robotou_term::TerminalPane::new(local.clone())),
+    );
+
+    app.execute("remote.open", vec!["outage".into()]).unwrap();
+    wait_for(&mut app, 60, "the fixture workspace never opened", |app| {
+        app.remote.workspace.is_some()
+    });
+    let notes = app.files_root().join("notes.txt");
+    app.open_file(notes.clone());
+    editor_text(&mut app, &notes);
+    wait_for(&mut app, 30, "the fixture forward never came up", |_| {
+        short_banner(forward_port).is_some_and(|banner| banner.starts_with("SSH-"))
+    });
+
+    app.execute("remote.terminal", Vec::new()).unwrap();
+    wait_for(&mut app, 30, "the host terminal did not open", |app| {
+        app.panes[&terminal]
+            .recent_output_in("outage (remote)", 30)
+            .is_some_and(|text| text.contains("project"))
+    });
+    app.execute(
+        "term.run",
+        vec!["ROBOTOU_OUTAGE_TOKEN=kept42; export ROBOTOU_OUTAGE_TOKEN; echo shell-before-$ROBOTOU_OUTAGE_TOKEN".into()],
+    )
+    .unwrap();
+    let shell_started = Instant::now();
+    loop {
+        app.tick();
+        let output = app.panes[&app.docks.terminal]
+            .recent_output_in("outage (remote)", 100)
+            .unwrap_or_default();
+        if output.contains("shell-before-kept42") {
+            break;
+        }
+        if shell_started.elapsed() >= Duration::from_secs(30) {
+            let sessions = app
+                .remote
+                .workspace
+                .as_ref()
+                .and_then(|workspace| workspace.host_link())
+                .and_then(|link| link.try_with(|client| client.list()).ok());
+            panic!("the host shell did not answer; output {output:?}; sessions {sessions:?}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    app.focus = crate::app::Focus::Dock(crate::app::DockKind::Terminal);
+    app.execute("remote.terminal_new", vec!["closing".into()])
+        .unwrap();
+    wait_for(
+        &mut app,
+        30,
+        "the disposable terminal did not open",
+        |app| {
+            app.panes[&terminal]
+                .recent_output_in("outage (remote) closing", 30)
+                .is_some_and(|text| text.contains("project"))
+        },
+    );
+    app.open_file(notes.clone());
+    app.focus = crate::app::Focus::Center;
+
+    std::thread::sleep(Duration::from_secs(2));
+    app.tick();
+    let baseline = process_use();
+    let ssh_baseline = fixture.ssh_pids().len();
+    let bridge_baseline = fixture.bridge_pids().len();
+    let relay_baseline = fixture.relay.active();
+    assert!(ssh_baseline > 0, "the app has no ssh process");
+    assert!(bridge_baseline > 0, "the host has no stdio bridge");
+    assert!(relay_baseline > 0, "the relay has no app connection");
+    let mut times = UiTimes::default();
+    let mut generation = app
+        .remote
+        .workspace
+        .as_ref()
+        .and_then(|workspace| workspace.host_link())
+        .unwrap()
+        .generation();
+    let cycles = [
+        RehearsalCycle {
+            name: "short-cut",
+            failure: RehearsalFailure::Cut,
+            duration: SHORT,
+            long: false,
+        },
+        RehearsalCycle {
+            name: "short-frozen-lost-answer",
+            failure: RehearsalFailure::FreezeAfterSave,
+            duration: SHORT,
+            long: false,
+        },
+        RehearsalCycle {
+            name: "long-cut",
+            failure: RehearsalFailure::Cut,
+            duration: LONG,
+            long: true,
+        },
+        RehearsalCycle {
+            name: "long-frozen",
+            failure: RehearsalFailure::Freeze,
+            duration: LONG,
+            long: true,
+        },
+    ];
+    let rehearsed = Instant::now();
+    for cycle in cycles {
+        let saved = format!("{}-saved\n", cycle.name);
+        let unsaved = format!("{}-unsaved\n", cycle.name);
+        let refused_before = fixture.relay.refused_accepts();
+        let frozen_before = fixture.relay.frozen_accepts();
+        let outage_started = Instant::now();
+        let mut frozen_probe = None;
+
+        match cycle.failure {
+            RehearsalFailure::Cut => fixture.relay.cut(),
+            RehearsalFailure::Freeze => fixture.relay.freeze(),
+            RehearsalFailure::FreezeAfterSave => fixture
+                .relay
+                .hold_server_bytes_after(fixture.project.join("notes.txt"), saved.clone()),
+        }
+        app.focus = crate::app::Focus::Center;
+        times.key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+            "editor typing",
+        );
+        app.execute("editor.insert_text", vec![saved.clone()])
+            .unwrap();
+        times.key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+            "Ctrl+S",
+        );
+        if matches!(cycle.failure, RehearsalFailure::FreezeAfterSave) {
+            wait_responsive(
+                &mut app,
+                &mut times,
+                Duration::from_secs(20),
+                "the save never reached the host before its answer was held",
+                |_| {
+                    std::fs::read_to_string(fixture.project.join("notes.txt"))
+                        .is_ok_and(|text| text.matches(&saved).count() == 1)
+                },
+            );
+            assert_eq!(
+                app.remote.workspace.as_ref().unwrap().file_ops.busy().1,
+                1,
+                "the save answer was not held"
+            );
+            fixture.relay.freeze();
+        }
+        if cycle.name == "short-frozen-lost-answer" {
+            app.focus = crate::app::Focus::Dock(crate::app::DockKind::Terminal);
+            app.execute("term.next", Vec::new()).unwrap();
+            times.key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                "terminal Ctrl+C",
+            );
+            times.key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char('w'), KeyModifiers::ALT),
+                "terminal close",
+            );
+            assert!(!app.terminal_has("outage (remote) closing"));
+            app.focus = crate::app::Focus::Center;
+        }
+        if matches!(
+            cycle.failure,
+            RehearsalFailure::Freeze | RehearsalFailure::FreezeAfterSave
+        ) {
+            frozen_probe = std::net::TcpStream::connect(("127.0.0.1", fixture.relay.port())).ok();
+        }
+        app.execute("editor.insert_text", vec![unsaved.clone()])
+            .unwrap();
+        let local_text = app.current_text(&notes).unwrap();
+        let mut seen = OutageSeen::default();
+        let mut observed_at = Instant::now();
+        while outage_started.elapsed() < cycle.duration {
+            times.exercise(&mut app);
+            if observed_at.elapsed() >= Duration::from_millis(200) {
+                observe_outage(&mut app, &mut seen);
+                observed_at = Instant::now();
+            }
+            assert!(
+                app.remote.workspace.is_some(),
+                "{} closed the workspace",
+                cycle.name
+            );
+            assert!(is_open(&app, &notes), "{} closed notes.txt", cycle.name);
+            assert_eq!(
+                app.current_text(&notes).as_deref(),
+                Some(local_text.as_str()),
+                "{} changed the open text",
+                cycle.name
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(frozen_probe);
+        if matches!(cycle.failure, RehearsalFailure::FreezeAfterSave) {
+            // End the frozen address while refusing replacements, so the successful write's
+            // answer is certainly lost before a new connection can report it.
+            fixture.relay.cut();
+        } else {
+            fixture.relay.refuse_new();
+        }
+        wait_responsive(
+            &mut app,
+            &mut times,
+            Duration::from_secs(30),
+            "the outage was not shown",
+            |app| {
+                observe_outage(app, &mut seen);
+                seen.status
+            },
+        );
+        assert!(
+            seen.status,
+            "{} was not shown: {}",
+            cycle.name, seen.last_status
+        );
+        if cycle.long {
+            let connection = app.remote.connection.as_ref().unwrap();
+            assert!(
+                connection.gave_up(),
+                "{} did not run every connection retry: {}",
+                cycle.name,
+                status_line(&mut app)
+            );
+            let terminal = app.panes[&app.docks.terminal]
+                .recent_output_in("outage (remote)", 200)
+                .unwrap_or_default();
+            assert!(
+                terminal.contains("gave up after"),
+                "{} did not run every terminal retry: {terminal}",
+                cycle.name
+            );
+        }
+        match cycle.failure {
+            RehearsalFailure::Cut => assert!(
+                fixture.relay.refused_accepts() > refused_before,
+                "new connections were not refused"
+            ),
+            RehearsalFailure::Freeze | RehearsalFailure::FreezeAfterSave => assert!(
+                fixture.relay.frozen_accepts() > frozen_before,
+                "new connections were not accepted and frozen"
+            ),
+        }
+        let host_during = std::fs::read_to_string(fixture.project.join("notes.txt")).unwrap();
+        let expected_during =
+            usize::from(matches!(cycle.failure, RehearsalFailure::FreezeAfterSave));
+        assert_eq!(
+            host_during.matches(&saved).count(),
+            expected_during,
+            "{} saved an unexpected number of times during the outage",
+            cycle.name
+        );
+        assert!(!host_during.contains(&unsaved));
+
+        let gave_up = app
+            .remote
+            .connection
+            .as_ref()
+            .is_some_and(|connection| connection.gave_up());
+        fixture.relay.mend();
+        if gave_up {
+            // Three failed tries intentionally stop. This is the user's `ssh connect` after a
+            // long outage.
+            app.execute("ssh.connect", vec!["outage-host".into()])
+                .unwrap();
+        }
+        let recovery_started = Instant::now();
+        let terminal_answer = format!("shell-{}-kept42", cycle.name);
+        let mut last_terminal_try = Instant::now() - Duration::from_secs(2);
+        let mut forward_ok = false;
+        wait_responsive(
+            &mut app,
+            &mut times,
+            Duration::from_secs(120),
+            "the workspace did not recover",
+            |app| {
+                let connected = app.remote.connection.as_ref().is_some_and(|connection| {
+                    matches!(connection.state(), ConnectionState::Connected(_))
+                });
+                let next_generation = app
+                    .remote
+                    .workspace
+                    .as_ref()
+                    .and_then(|workspace| workspace.host_link())
+                    .map_or(0, |link| link.generation());
+                if connected
+                    && next_generation > generation
+                    && last_terminal_try.elapsed() >= Duration::from_secs(1)
+                {
+                    let _ = app.execute(
+                        "term.run",
+                        vec![format!("echo shell-{}-$ROBOTOU_OUTAGE_TOKEN", cycle.name)],
+                    );
+                    app.focus = crate::app::Focus::Center;
+                    last_terminal_try = Instant::now();
+                }
+                if connected && next_generation > generation && !forward_ok {
+                    forward_ok =
+                        short_banner(forward_port).is_some_and(|banner| banner.starts_with("SSH-"));
+                }
+                let host =
+                    std::fs::read_to_string(fixture.project.join("notes.txt")).unwrap_or_default();
+                let terminal = app.panes[&app.docks.terminal]
+                    .recent_output_in("outage (remote)", 300)
+                    .unwrap_or_default();
+                connected
+                    && next_generation > generation
+                    && files_idle(app)
+                    && state_of(app, "notes.txt") == Some(crate::remote_files::CopyState::OnHost)
+                    && host.matches(&saved).count() == 1
+                    && terminal.contains(&terminal_answer)
+                    && terminal.contains("shell-before-kept42")
+                    && forward_ok
+            },
+        );
+        generation = app
+            .remote
+            .workspace
+            .as_ref()
+            .and_then(|workspace| workspace.host_link())
+            .unwrap()
+            .generation();
+        assert_eq!(
+            app.current_text(&notes).as_deref(),
+            Some(local_text.as_str()),
+            "{} lost unsaved text while reconnecting",
+            cycle.name
+        );
+        let host = std::fs::read_to_string(fixture.project.join("notes.txt")).unwrap();
+        assert_eq!(host.matches(&saved).count(), 1, "{host}");
+        assert!(
+            !host.contains(&unsaved),
+            "unsaved text reached the host: {host}"
+        );
+
+        app.execute("editor.save", Vec::new()).unwrap();
+        wait_responsive(
+            &mut app,
+            &mut times,
+            Duration::from_secs(30),
+            "the text kept unsaved did not save after recovery",
+            |app| {
+                files_idle(app)
+                    && std::fs::read_to_string(fixture.project.join("notes.txt"))
+                        .is_ok_and(|text| text.matches(&unsaved).count() == 1)
+            },
+        );
+        let resources = resource_use_returns(
+            &mut app,
+            &fixture,
+            baseline,
+            ssh_baseline,
+            bridge_baseline,
+            relay_baseline,
+            &mut times,
+        );
+        eprintln!(
+            "outage rehearsal {}: outage {:.1?}, recovery {:.1?}; fds {} -> {}, threads {} -> {}, ssh {} -> {}, bridges {} -> {}, relay {} -> {}",
+            cycle.name,
+            outage_started.elapsed().saturating_sub(recovery_started.elapsed()),
+            recovery_started.elapsed(),
+            baseline.0,
+            resources.0,
+            baseline.1,
+            resources.1,
+            ssh_baseline,
+            fixture.ssh_pids().len(),
+            bridge_baseline,
+            fixture.bridge_pids().len(),
+            relay_baseline,
+            fixture.relay.active()
+        );
+    }
+
+    let final_use = process_use();
+    let final_ssh = fixture.ssh_pids().len();
+    let final_bridges = fixture.bridge_pids().len();
+    assert!(final_use.0 <= baseline.0, "file descriptors grew");
+    assert!(final_use.1 <= baseline.1, "threads grew");
+    assert!(final_ssh <= ssh_baseline, "ssh processes grew");
+    assert!(final_bridges <= bridge_baseline, "stdio bridges grew");
+    fixture.relay.freeze();
+    app.focus = crate::app::Focus::Center;
+    // Quitting may wait a moment for the host to end its terminals, but not for the outage.
+    let quitting = Instant::now();
+    app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::ALT));
+    let quit_took = quitting.elapsed();
+    assert!(app.quit);
+    assert!(
+        quit_took < Duration::from_secs(5),
+        "Alt+Q blocked for {quit_took:?}"
+    );
+    fixture.relay.cut();
+    fixture.relay.mend();
+    eprintln!(
+        "outage rehearsal: four cycles in {:.1?}; max app.tick {:?} over {} ticks; max key {:?} ({}) over {} real keys; quit {quit_took:?}; fds {} -> {}, threads {} -> {}, ssh {} -> {}, bridges {} -> {}",
+        rehearsed.elapsed(),
+        times.tick,
+        times.ticks,
+        times.key,
+        times.key_name,
+        times.keys,
+        baseline.0,
+        final_use.0,
+        baseline.1,
+        final_use.1,
+        ssh_baseline,
+        final_ssh,
+        bridge_baseline,
+        final_bridges
+    );
+    drop(app);
 }
 
 /// The M7.5 gate on a real host: a remote workspace keeps working through a real outage. Every
@@ -5938,6 +7349,93 @@ fn remote_open_completes_hosts_then_folders_on_the_host() {
     assert!(
         app.palette_remote_dirs.is_none(),
         "the session ends with the line"
+    );
+}
+
+/// A connected server client that accepts one request and never answers it.
+fn frozen_host_link() -> (
+    Arc<robotou_remote::HostLink>,
+    std::sync::mpsc::Receiver<()>,
+    std::sync::mpsc::Sender<()>,
+    std::thread::JoinHandle<()>,
+) {
+    use robotou_remote::server_files::Link;
+    use robotou_server::proto::{read_frame, write_frame, Frame, Kind, Welcome, VERSION};
+
+    let (mut server_in, client_out) = std::io::pipe().unwrap();
+    let (client_in, mut server_out) = std::io::pipe().unwrap();
+    let (asked, request) = std::sync::mpsc::channel();
+    let (release, held) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        assert_eq!(
+            read_frame(&mut server_in).unwrap().unwrap().kind,
+            Kind::Hello
+        );
+        write_frame(
+            &mut server_out,
+            &Frame::json(
+                Kind::Welcome,
+                &Welcome {
+                    version: VERSION,
+                    server: String::new(),
+                    error: None,
+                    info: None,
+                    can: Vec::new(),
+                },
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            read_frame(&mut server_in).unwrap().unwrap().kind,
+            Kind::Request
+        );
+        let _ = asked.send(());
+        let _ = held.recv();
+    });
+    let client = robotou_server::Client::over(client_in, client_out).unwrap();
+    let opened = client.clone();
+    let link = Arc::new(robotou_remote::HostLink::new(move || {
+        Ok(Link::client(opened.clone()))
+    }));
+    link.client().unwrap();
+    (link, request, release, server)
+}
+
+#[test]
+fn a_quit_key_waits_only_shortly_for_a_frozen_host() {
+    let host = new_host("quit-frozen-host");
+    let (link, request, release, server) = frozen_host_link();
+    *host.link.lock().unwrap() = Some(link);
+    let mut app =
+        remote_workspace_app(&scratch("quit-frozen-local"), &scratch("quit-frozen-cache"));
+    app.remote
+        .workspace
+        .as_mut()
+        .unwrap()
+        .terminals
+        .push("dev (remote)".into());
+
+    let (done, waiting) = std::sync::mpsc::channel();
+    let rescue = release.clone();
+    let watchdog = std::thread::spawn(move || {
+        if waiting.recv_timeout(Duration::from_secs(10)).is_err() {
+            let _ = rescue.send(());
+        }
+    });
+    app.focus = crate::app::Focus::Center;
+    let started = Instant::now();
+    app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::ALT));
+    let elapsed = started.elapsed();
+    let _ = done.send(());
+    request.recv_timeout(Duration::from_secs(1)).unwrap();
+    let _ = release.send(());
+    watchdog.join().unwrap();
+    server.join().unwrap();
+
+    assert!(app.quit);
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "quit key waited {elapsed:?}"
     );
 }
 

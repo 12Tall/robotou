@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use crate::client::Client;
 use crate::place::Place;
-use crate::proto::{read_frame, write_frame, Frame, Hello, Kind};
+use crate::proto::{read_frame, write_frame, Frame, Hello, Kind, Op, Request};
 
 /// Joins `input`/`output` to the server at `place` (started from `exe` if needed). Returns when
 /// the server ends the connection; the copy from `input` may still be waiting then.
@@ -32,17 +32,16 @@ pub fn relay(
     {
         let stream = Arc::clone(&stream);
         std::thread::spawn(move || {
-            let mut buf = vec![0u8; 64 * 1024];
-            loop {
-                match input.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if (&*stream).write_all(&buf[..n]).is_err() {
-                            break;
-                        }
-                    }
+            // Whole frames only: a cut in the middle of one must not reach the server as data.
+            while let Ok(Some(frame)) = read_frame(&mut input) {
+                if write_frame(&mut &*stream, &frame).is_err() {
+                    return;
                 }
             }
+            // The input ended, maybe without a goodbye. Said here, the server closes the
+            // connection, which ends the copy below (a named pipe cannot be closed one way).
+            let bye = Request { id: 0, op: Op::Bye };
+            let _ = write_frame(&mut &*stream, &Frame::json(Kind::Request, &bye));
         });
     }
     let mut buf = vec![0u8; 64 * 1024];
