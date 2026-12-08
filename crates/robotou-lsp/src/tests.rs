@@ -490,6 +490,59 @@ fn server_configuration_request_is_answered_with_nulls() {
 }
 
 #[test]
+fn a_server_here_does_not_edit_the_copies_of_a_remote_workspace() {
+    let root = project("edits-copies");
+    let cache = project("edits-copies-cache");
+    let file = root.join("src").join("main.rs");
+    let uri = path_to_uri(&cache.join("src").join("main.rs")).unwrap();
+    let edit = json!({"changes": {uri: [{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 3}}, "newText": "new"}]}});
+    let opts = FakeOpts {
+        canned: HashMap::from([
+            ("applyEdit".to_string(), json!({"edit": edit.clone()})),
+            ("textDocument/rename".to_string(), edit.clone()),
+            (
+                "textDocument/codeAction".to_string(),
+                json!([{"title": "fix", "edit": edit}]),
+            ),
+        ]),
+        ..FakeOpts::default()
+    };
+    let (log_tx, _log) = channel();
+    let spawner = fake_spawner(opts.clone(), log_tx, Arc::new(AtomicUsize::new(0)));
+    let mut manager = LspManager::with_spawner(config("rust-analyzer"), root, spawner);
+    manager.sync(open(&file, 1, "let old = 1;\n"));
+    wait_running(&mut manager);
+    let (log_tx, _remote_log) = channel();
+    let remote = fake_spawner(opts, log_tx, Arc::new(AtomicUsize::new(0)));
+    manager.set_remote(cache, remote);
+
+    for kind in [
+        LspCallKind::ExecuteCommand {
+            command: "fix".into(),
+            arguments: vec![],
+        },
+        LspCallKind::Rename {
+            pos: LspPos::new(0, 4),
+            new_name: "fresh".into(),
+        },
+        LspCallKind::CodeActions {
+            range: LspRange::new(LspPos::new(0, 0), LspPos::new(0, 3)),
+        },
+    ] {
+        manager.call(call(&file, 1, kind));
+        let replies = collect(&mut manager, |all| {
+            all.iter().any(
+                |r| matches!(r, LspReply::Status { message } if message.contains("not applied")),
+            )
+        });
+        assert!(!replies.iter().any(|r| matches!(
+            r,
+            LspReply::WorkspaceEdit { .. } | LspReply::CodeActions { .. }
+        )));
+    }
+}
+
+#[test]
 fn workspace_edits_from_apply_edit_and_rename() {
     let root = project("edits");
     let file = root.join("src").join("main.rs");

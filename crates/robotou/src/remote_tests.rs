@@ -847,6 +847,29 @@ fn test_workspace(tag: &str) -> (Arc<DirFiles>, App) {
     (host, app)
 }
 
+#[cfg(unix)]
+fn linked_cache(tag: &str) -> PathBuf {
+    let base = scratch(&format!("{tag}-base"));
+    std::fs::create_dir(base.join("real")).unwrap();
+    std::os::unix::fs::symlink(base.join("real"), base.join("alias")).unwrap();
+    base.join("alias")
+}
+
+fn cache_with_another_resolved_name(tag: &str) -> PathBuf {
+    #[cfg(unix)]
+    {
+        linked_cache(tag)
+    }
+    #[cfg(not(unix))]
+    {
+        scratch(&format!("{tag}-cache"))
+    }
+}
+
+fn resolved_copy(app: &App, relative: &str) -> PathBuf {
+    app.files_root().canonicalize().unwrap().join(relative)
+}
+
 fn host_text(host: &DirFiles, path: &str) -> String {
     std::fs::read_to_string(host.root.join(path)).unwrap()
 }
@@ -1659,6 +1682,437 @@ fn saving_a_remote_file_writes_it_on_the_host() {
     // A session does not reopen the copy as a local file.
     let session = serde_json::to_string(&app.capture()).unwrap();
     assert!(!session.contains("main.rs"), "{session}");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_agent_copy_using_a_resolved_cache_path_blocks_close() {
+    let host = new_host("canonical-cache-close");
+    let cache = linked_cache("canonical-cache-close");
+    let mut app = remote_workspace_app(&scratch("canonical-cache-close-local"), &cache);
+    let (ok, text) = agent_call(
+        &mut app,
+        "write_file",
+        serde_json::json!({"path":"src/main.rs","content":"agent text\n"}),
+    );
+    assert!(ok, "{text}");
+    settle_files(&mut app);
+    assert_eq!(host_text(&host, "src/main.rs"), "agent text\n");
+    let paths: Vec<_> = app
+        .panes
+        .values()
+        .flat_map(|pane| pane.open_file_paths())
+        .collect();
+    assert!(!paths.is_empty());
+
+    app.execute("remote.close", Vec::new()).unwrap();
+
+    if app.remote.workspace.is_none() {
+        app.open_file(paths[0].clone());
+        insert_and_save(&mut app, "SAVED AFTER THE UNREFUSED CLOSE\n");
+        let saved = std::fs::read(&paths[0]).unwrap();
+        app.execute("editor.close_tab", Vec::new()).unwrap();
+        app.execute("remote.open", vec!["dev".into()]).unwrap();
+        settle(&mut app);
+        open_main(&mut app);
+        assert_eq!(
+            std::fs::read(&paths[0]).unwrap(),
+            saved,
+            "a live remote buffer escaped the close guard, and its saved text was overwritten"
+        );
+        panic!("a live remote buffer escaped the close guard: {paths:?}");
+    }
+}
+
+#[test]
+fn full_windows_names_are_compared_as_a_uri_gives_them() {
+    use crate::remote_files::without_verbatim;
+    let plain = |path: &str| without_verbatim(PathBuf::from(path));
+    assert_eq!(plain(r"\\?\C:\a b"), PathBuf::from(r"C:\a b"));
+    assert_eq!(
+        plain(r"\\?\UNC\server\share\a"),
+        PathBuf::from(r"\\server\share\a")
+    );
+    assert_eq!(plain(r"\\server\share"), PathBuf::from(r"\\server\share"));
+    assert_eq!(plain("/home/me"), PathBuf::from("/home/me"));
+}
+
+#[test]
+fn a_copy_opened_by_the_canonical_cache_path_saves_as_one_buffer() {
+    let host = new_host("canonical-cache-save");
+    let cache = cache_with_another_resolved_name("canonical-cache-save");
+    let mut app = remote_workspace_app(&scratch("canonical-cache-save-local"), &cache);
+    let own = app.files_root().join("src/main.rs");
+    let resolved = resolved_copy(&app, "src/main.rs");
+    assert_ne!(own, resolved, "the test needs the cache's other name");
+    // As a language server gives it: on Windows without the verbatim prefix.
+    let from_uri = crate::workspaces::strip_verbatim(resolved.clone());
+    assert_eq!(app.remote_copy_path(&from_uri), Some(own.clone()));
+
+    open_copy(&mut app, &resolved);
+    insert_and_save(&mut app, "// canonical save\n");
+    settle_files(&mut app);
+
+    assert!(host_text(&host, "src/main.rs").starts_with("// canonical save\n"));
+    let open: Vec<PathBuf> = app
+        .panes
+        .values()
+        .flat_map(|pane| pane.open_file_paths())
+        .filter(|path| path.ends_with("src/main.rs"))
+        .collect();
+    assert_eq!(open, [own]);
+    assert_eq!(
+        state_of(&app, "src/main.rs"),
+        Some(crate::remote_files::CopyState::OnHost)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_copy_opened_by_the_resolved_cache_path_follows_a_move() {
+    let host = new_host("canonical-cache-move");
+    let cache = linked_cache("canonical-cache-move");
+    let mut app = remote_workspace_app(&scratch("canonical-cache-move-local"), &cache);
+    let old = resolved_copy(&app, "src/main.rs");
+    let new = app.files_root().join("src/app.rs");
+    open_copy(&mut app, &old);
+
+    app.remote_workspace_file_operation(robotou_core::WorkspaceFileOperation::Move {
+        from: old,
+        to: resolved_copy(&app, "src/app.rs"),
+    });
+    wait_until(&mut app, "the resolved copy did not move", |app| {
+        files_idle(app) && host.root.join("src/app.rs").is_file()
+    });
+
+    assert!(is_open(&app, &new));
+    assert_eq!(
+        app.panes
+            .values()
+            .flat_map(|pane| pane.open_file_paths())
+            .filter(|path| path.ends_with("src/app.rs"))
+            .count(),
+        1
+    );
+    insert_and_save(&mut app, "// after resolved move\n");
+    settle_files(&mut app);
+    assert!(host_text(&host, "src/app.rs").starts_with("// after resolved move\n"));
+}
+
+#[cfg(unix)]
+#[test]
+fn deleting_a_copy_by_the_resolved_cache_path_closes_the_same_buffer() {
+    let host = new_host("canonical-cache-delete");
+    let cache = linked_cache("canonical-cache-delete");
+    let mut app = remote_workspace_app(&scratch("canonical-cache-delete-local"), &cache);
+    let own = app.files_root().join("src/main.rs");
+    let resolved = resolved_copy(&app, "src/main.rs");
+    open_copy(&mut app, &resolved);
+
+    app.remote_workspace_file_operation(robotou_core::WorkspaceFileOperation::Delete(resolved));
+    wait_until(&mut app, "the resolved copy was not deleted", |app| {
+        files_idle(app) && !host.root.join("src/main.rs").exists()
+    });
+
+    assert!(!own.exists());
+    assert!(!is_open(&app, &own));
+    assert!(state_of(&app, "src/main.rs").is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_resolved_copy_blocks_switching_workspaces() {
+    new_host("canonical-cache-switch");
+    let cache = linked_cache("canonical-cache-switch");
+    let mut app = remote_workspace_app(&scratch("canonical-cache-switch-local"), &cache);
+    let copy = resolved_copy(&app, "src/main.rs");
+    open_copy(&mut app, &copy);
+    let other = scratch("canonical-cache-switch-other");
+
+    app.execute("workspace.open", vec![other.to_string_lossy().into_owned()])
+        .unwrap();
+
+    assert!(!app.quit && app.switch_to.is_none());
+    assert!(app.remote.workspace.is_some());
+}
+
+/// `src/main.rs` open as a local file by the cache's other name, its workspace closed.
+fn open_before_its_workspace(tag: &str) -> (Arc<DirFiles>, App, PathBuf, PathBuf) {
+    let host = new_host(tag);
+    let cache = cache_with_another_resolved_name(tag);
+    let mut app = remote_workspace_app(&scratch(&format!("{tag}-local")), &cache);
+    let own = open_main(&mut app);
+    settle_files(&mut app);
+    let other = resolved_copy(&app, "src/main.rs");
+    assert_ne!(own, other);
+    app.execute("editor.close_tab", Vec::new()).unwrap();
+    app.execute("remote.close", Vec::new()).unwrap();
+    app.open_file(other.clone());
+    (host, app, own, other)
+}
+
+fn open_paths(app: &App) -> Vec<PathBuf> {
+    app.panes
+        .values()
+        .flat_map(|pane| pane.open_file_paths())
+        .collect()
+}
+
+#[test]
+fn a_file_open_before_its_workspace_opens_again_by_its_own_name() {
+    let (host, mut app, own, _) = open_before_its_workspace("open-before");
+    app.execute("debug.toggle_breakpoint", Vec::new()).unwrap();
+    std::fs::write(host.root.join("src/main.rs"), "NEW HOST TEXT\n").unwrap();
+
+    app.execute("remote.open", vec!["dev".into()]).unwrap();
+    settle(&mut app);
+    wait_until(&mut app, "the file did not open again", |app| {
+        files_idle(app) && is_open(app, &own)
+    });
+
+    assert_eq!(open_paths(&app), std::slice::from_ref(&own));
+    assert_eq!(app.current_text(&own).unwrap(), "NEW HOST TEXT\n");
+    assert_eq!(app.debug.breakpoints.keys().collect::<Vec<_>>(), [&own]);
+    insert_and_save(&mut app, "// saved\n");
+    settle_files(&mut app);
+    assert_eq!(host_text(&host, "src/main.rs"), "// saved\nNEW HOST TEXT\n");
+}
+
+#[test]
+fn text_saved_before_its_workspace_opens_is_kept_and_not_sent_over_a_newer_one() {
+    let (host, mut app, own, _) = open_before_its_workspace("saved-before");
+    insert_and_save(&mut app, "SAVED HERE\n");
+    std::fs::write(host.root.join("src/main.rs"), "NEW HOST TEXT\n").unwrap();
+
+    app.execute("remote.open", vec!["dev".into()]).unwrap();
+    settle(&mut app);
+    settle_files(&mut app);
+
+    assert_eq!(open_paths(&app), std::slice::from_ref(&own));
+    assert!(app.current_text(&own).unwrap().starts_with("SAVED HERE\n"));
+    // Sent at once or now, it finds the newer text.
+    app.execute("remote.push", Vec::new()).unwrap();
+    settle_files(&mut app);
+    assert_eq!(host_text(&host, "src/main.rs"), "NEW HOST TEXT\n");
+    assert!(matches!(
+        state_of(&app, "src/main.rs"),
+        Some(crate::remote_files::CopyState::Conflict { .. })
+    ));
+}
+
+#[test]
+fn a_file_open_before_its_workspace_whose_copy_is_gone_is_asked_about() {
+    let (host, mut app, _, other) = open_before_its_workspace("gone-before");
+    std::fs::write(host.root.join("src/main.rs"), "NEW HOST TEXT\n").unwrap();
+    std::fs::remove_file(&other).unwrap();
+
+    app.execute("remote.open", vec!["dev".into()]).unwrap();
+    settle(&mut app);
+
+    assert!(app.remote.workspace.is_none());
+    assert!(message(&app).contains("save or close src/main.rs first"));
+    assert_eq!(open_paths(&app), [other]);
+    assert_eq!(host_text(&host, "src/main.rs"), "NEW HOST TEXT\n");
+}
+
+#[test]
+fn a_paused_line_stays_visible_when_its_file_opens_again() {
+    let (_, mut app, own, other) = open_before_its_workspace("paused-line");
+    app.execute("debug.toggle_breakpoint", Vec::new()).unwrap();
+    app.debug.spawn = |_, _, _| Ok(robotou_dap::testing::fake_adapter_mapped(None).0);
+    app.execute("debug.start", vec![other.to_string_lossy().into_owned()])
+        .unwrap();
+    wait_until(&mut app, "debugger did not pause", |app| {
+        app.debug
+            .session
+            .as_ref()
+            .unwrap()
+            .current_location()
+            .is_some_and(|(_, line)| line == 1)
+    });
+    let before = screen_text_sized(&mut app, 160, 48);
+    assert!(
+        before
+            .lines()
+            .any(|line| line.contains('▶') && line.contains("fn main")),
+        "before takeover:\n{before}"
+    );
+    app.execute("remote.open", vec!["dev".into()]).unwrap();
+    settle(&mut app);
+    wait_until(&mut app, "file did not reopen", |app| {
+        files_idle(app) && is_open(app, &own)
+    });
+    // Select the same frame again, so this is not merely an old display awaiting a refresh.
+    app.execute("debug.frame", vec!["0".into()]).unwrap();
+    assert!(app
+        .debug
+        .session
+        .as_ref()
+        .unwrap()
+        .current_location()
+        .is_some());
+    let screen = screen_text_sized(&mut app, 160, 48);
+    assert!(
+        screen
+            .lines()
+            .any(|line| line.contains('▶') && line.contains("fn main")),
+        "opening the workspace hid the paused line:\n{screen}"
+    );
+}
+
+#[test]
+fn a_late_edit_for_a_file_open_before_its_workspace_is_not_applied() {
+    let (host, mut app, own, other) = open_before_its_workspace("late-code-action");
+    let mut opts = robotou_lsp::testing::FakeOpts::default();
+    let uri = url::Url::from_file_path(&other).unwrap().to_string();
+    opts.canned.insert("applyEdit".into(), serde_json::json!({"edit": {"documentChanges": [{
+        "textDocument": {"uri": uri, "version": 0},
+        "edits": [{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 0}},
+                   "newText": "fn main() { /* local code action */ }\n"}]
+    }]}}));
+    let (log, _) = std::sync::mpsc::channel();
+    let mut fake = robotou_lsp::testing::fake_spawner(opts, log, Arc::new(AtomicUsize::new(0)));
+    let waiting = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(AtomicBool::new(false));
+    let (wait_thread, release_thread) = (waiting.clone(), release.clone());
+    let spawner: robotou_lsp::Spawner = Box::new(move |id, argv, cwd, events| {
+        let (intercept, incoming) = std::sync::mpsc::channel();
+        let client = fake(id, argv, cwd, intercept)?;
+        let (waiting, release) = (wait_thread.clone(), release_thread.clone());
+        std::thread::spawn(move || {
+            for event in incoming {
+                if matches!(&event.1, robotou_lsp::client::Incoming::Request { method, .. } if method == "workspace/applyEdit")
+                {
+                    waiting.store(true, Ordering::SeqCst);
+                    let start = Instant::now();
+                    while !release.load(Ordering::SeqCst)
+                        && start.elapsed() < Duration::from_secs(10)
+                    {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                if events.send(event).is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(client)
+    });
+    app.lsp = robotou_lsp::LspManager::with_spawner(
+        robotou_lsp::LspConfig::defaults(),
+        other.parent().unwrap().to_path_buf(),
+        spawner,
+    );
+    app.lsp.sync(robotou_core::DocSync::Open {
+        path: other.clone(),
+        version: 0,
+        text: "fn main() {}\n".into(),
+        language: "rust".into(),
+    });
+    wait_until(&mut app, "local server did not start", |app| {
+        app.lsp
+            .status()
+            .iter()
+            .any(|s| s.state == robotou_lsp::ServerState::Running)
+    });
+    app.request_lsp(robotou_core::LspCall {
+        path: other,
+        version: 0,
+        kind: robotou_core::LspCallKind::ExecuteCommand {
+            command: "fix".into(),
+            arguments: Vec::new(),
+        },
+    });
+    wait_until(&mut app, "local code action did not start", |_| {
+        waiting.load(Ordering::SeqCst)
+    });
+    std::fs::write(host.root.join("src/main.rs"), "fn host_version() {}\n").unwrap();
+    app.execute("remote.open", vec!["dev".into()]).unwrap();
+    settle(&mut app);
+    settle_files(&mut app);
+    release.store(true, Ordering::SeqCst);
+    wait_until(&mut app, "code action was not handled", |app| {
+        message(app).contains("not applied")
+    });
+    app.open_file(own.clone());
+    app.execute("editor.save", Vec::new()).unwrap();
+    settle_files(&mut app);
+    assert_eq!(
+        host_text(&host, "src/main.rs"),
+        "fn host_version() {}\n",
+        "an edit for the closed local document replaced the newly fetched host version"
+    );
+}
+
+#[test]
+fn unsaved_text_in_a_file_open_before_its_workspace_is_asked_about() {
+    let (_, mut app, own, other) = open_before_its_workspace("unsaved-before");
+    app.execute("editor.insert_text", vec!["UNSAVED\n".into()])
+        .unwrap();
+
+    app.execute("remote.open", vec!["dev".into()]).unwrap();
+    settle(&mut app);
+
+    assert!(app.remote.workspace.is_none());
+    assert!(message(&app).contains("save or close src/main.rs first"));
+    assert_eq!(open_paths(&app), std::slice::from_ref(&other));
+    assert!(app.current_text(&other).unwrap().starts_with("UNSAVED\n"));
+
+    app.execute("editor.save", Vec::new()).unwrap();
+    app.execute("remote.open", vec!["dev".into()]).unwrap();
+    settle(&mut app);
+    settle_files(&mut app);
+    assert_eq!(open_paths(&app), std::slice::from_ref(&own));
+    assert!(app.current_text(&own).unwrap().starts_with("UNSAVED\n"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_resolved_copy_blocks_loading_a_session() {
+    new_host("canonical-cache-session");
+    let cache = linked_cache("canonical-cache-session");
+    let mut app = remote_workspace_app(&scratch("canonical-cache-session-local"), &cache);
+    let copy = resolved_copy(&app, "src/main.rs");
+    open_copy(&mut app, &copy);
+    let mut session = App::new_with_root(&scratch("canonical-cache-session-other")).capture();
+    session.tabs[0].name = "must not load over a copy".into();
+
+    app.apply_session(session);
+
+    assert!(app.remote.workspace.is_some());
+    assert_ne!(app.ws.tabs[0].name, "must not load over a copy");
+}
+
+#[cfg(unix)]
+#[test]
+fn local_delete_does_not_retarget_a_path_with_parent_components() {
+    let root = scratch("local-delete-parent-components");
+    let elsewhere = scratch("local-delete-parent-components-elsewhere");
+    std::fs::create_dir(elsewhere.join("dir")).unwrap();
+    std::os::unix::fs::symlink(elsewhere.join("dir"), root.join("link")).unwrap();
+    std::fs::write(root.join("notes.txt"), "KEEP THIS LOCAL FILE\n").unwrap();
+    std::fs::write(elsewhere.join("notes.txt"), "the named file\n").unwrap();
+    let mut app = App::new_with_root(&root);
+    let typed = root.join("link/../notes.txt");
+    assert_eq!(std::fs::read_to_string(&typed).unwrap(), "the named file\n");
+
+    app.execute(
+        "files.delete_now",
+        vec![typed.to_string_lossy().into_owned()],
+    )
+    .unwrap();
+    wait_until(&mut app, "delete neither finished nor refused", |app| {
+        !root.join("notes.txt").exists()
+            || app
+                .status
+                .as_ref()
+                .is_some_and(|(message, _)| message == "select a file or a folder")
+    });
+
+    assert!(
+        root.join("notes.txt").exists(),
+        "deleted another file, not the named path"
+    );
 }
 
 #[test]

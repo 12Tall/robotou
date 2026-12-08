@@ -897,6 +897,13 @@ impl App {
                 e
             )
         })?;
+        let (mut copies, problem) = Copies::load(&cache_root);
+        let renamed = self
+            .take_over_open_copies(&mut copies)
+            .map_err(|why| match &problem {
+                Some(problem) => format!("{why}; {problem}"),
+                None => why,
+            })?;
         let previous = match self.remote.workspace.take() {
             Some(mut ws) => {
                 self.close_remote_terminals(&ws.terminals);
@@ -907,7 +914,6 @@ impl App {
                 .filter_map(|id| self.panes.remove(&id).map(|pane| (id, pane)))
                 .collect(),
         };
-        let (copies, problem) = Copies::load(&cache_root);
         let file_ops = RemoteFileOps::new(files, cache_root.clone());
         let tree =
             robotou_files::FilesPane::with_remote_backend(&cache_root, file_ops.read_files());
@@ -985,6 +991,10 @@ impl App {
             )
         };
         self.notify(problem.unwrap_or(message));
+        self.name_breakpoints_as_copies();
+        for path in renamed {
+            self.fetch_remote_file(&path);
+        }
         // The profile's approved forwards start with its workspace.
         let approved = self
             .remote

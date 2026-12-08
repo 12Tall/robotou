@@ -306,7 +306,7 @@ impl App {
             "read_file" => self.read_file_tool(&root, &input),
             "list_dir" => return self.list_tool(chat_id, call_id, &input),
             "get_diagnostics" => match input.get("path").and_then(Value::as_str) {
-                Some(path) => match resolve(&root, path, false) {
+                Some(path) => match self.resolve_tool_path(&root, path, false) {
                     Ok(file) => (true, diagnostics_text(&root, &self.problems, Some(&file))),
                     Err(e) => (false, e),
                 },
@@ -474,13 +474,19 @@ impl App {
         });
     }
 
+    /// Resolves a tool path, then gives a remote copy the workspace's own root name.
+    fn resolve_tool_path(&self, root: &Path, path: &str, writing: bool) -> Result<PathBuf, String> {
+        let path = resolve(root, path, writing)?;
+        Ok(self.remote_copy_path(&path).unwrap_or(path))
+    }
+
     /// `read_file`: the open buffer when the file is open, else the disk.
     pub(crate) fn read_file_tool(&self, root: &Path, input: &Value) -> (bool, String) {
         let path = match str_arg(input, "path") {
             Ok(path) => path,
             Err(e) => return (false, e),
         };
-        let file = match resolve(root, path, false) {
+        let file = match self.resolve_tool_path(root, path, false) {
             Ok(file) => file,
             Err(e) => return (false, e),
         };
@@ -533,7 +539,7 @@ impl App {
             Ok(path) => path,
             Err(e) => return (false, e),
         };
-        let file = match resolve(root, path, false) {
+        let file = match self.resolve_tool_path(root, path, false) {
             Ok(file) if file.is_file() => file,
             Ok(_) => return (false, format!("{path} is not a file")),
             Err(e) => return (false, e),
@@ -571,7 +577,7 @@ impl App {
             (Ok(path), Ok(content)) => (path, content),
             (Err(e), _) | (_, Err(e)) => return (false, e),
         };
-        let file = match resolve(root, path, true) {
+        let file = match self.resolve_tool_path(root, path, true) {
             Ok(file) => file,
             Err(e) => return (false, e),
         };
@@ -601,7 +607,7 @@ impl App {
             (Ok(p), Ok(o), Ok(n)) => (p, o, n),
             (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return (false, e),
         };
-        let file = match resolve(root, path, true) {
+        let file = match self.resolve_tool_path(root, path, true) {
             Ok(file) => file,
             Err(e) => return (false, e),
         };
@@ -754,7 +760,7 @@ impl App {
                 else {
                     return vec!["invalid input".to_string()];
                 };
-                match resolve(&root, path, true) {
+                match self.resolve_tool_path(&root, path, true) {
                     Ok(file) => {
                         diff::preview(&self.current_text(&file).unwrap_or_default(), content)
                     }
@@ -769,7 +775,7 @@ impl App {
                 ) else {
                     return vec!["invalid input".to_string()];
                 };
-                match resolve(&root, path, true) {
+                match self.resolve_tool_path(&root, path, true) {
                     Ok(file) => {
                         let old = self.current_text(&file).unwrap_or_default();
                         let count = old.matches(old_text).count();

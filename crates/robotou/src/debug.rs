@@ -348,6 +348,28 @@ impl App {
         self.debug_changed();
     }
 
+    /// Breakpoints set by another name of a remote workspace's copy go to its own name.
+    pub(crate) fn name_breakpoints_as_copies(&mut self) {
+        let renamed: Vec<(PathBuf, PathBuf)> = self
+            .debug
+            .breakpoints
+            .keys()
+            .filter_map(|path| Some((path.clone(), self.remote_copy_path(path)?)))
+            .filter(|(path, own)| path != own)
+            .collect();
+        for (path, own) in renamed {
+            let lines = self.debug.breakpoints.remove(&path).unwrap_or_default();
+            let now = self.debug.breakpoints.entry(own.clone()).or_default();
+            now.extend(lines);
+            let now = now.iter().copied().collect();
+            if let Some(session) = self.debug.session.as_mut().filter(|s| !s.ended()) {
+                session.set_breakpoints(&path, Vec::new());
+                session.set_breakpoints(&own, now);
+            }
+        }
+        self.debug_changed();
+    }
+
     /// F9: sets or clears a breakpoint on the cursor line of the editor.
     fn toggle_breakpoint(&mut self) {
         let place = self
@@ -435,7 +457,13 @@ impl App {
 
     /// Tells the panes about the session, when anything they show changed.
     fn debug_changed(&mut self) {
-        let marks = self.debug.marks();
+        let mut marks = self.debug.marks();
+        // The debugger may know a remote workspace's copy by its other name.
+        if let Some((path, _)) = &mut marks.stopped_at {
+            if let Some(own) = self.remote_copy_path(path) {
+                *path = own;
+            }
+        }
         let view = self.debug.view(&marks);
         if self.debug.sent_marks.as_deref() != Some(&marks) {
             let marks = Arc::new(marks);

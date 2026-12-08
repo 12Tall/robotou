@@ -28,6 +28,7 @@ use crate::remote::RemoteWorkspace;
 use crate::remote_file_ops::{
     AgentWait, FetchError, FetchPurpose as Purpose, FetchResult, Finished, OpError,
 };
+use crate::workspaces::strip_verbatim;
 
 /// The largest remote file opened.
 pub const FETCH_LIMIT: u64 = 16 * 1024 * 1024;
@@ -83,6 +84,8 @@ pub(crate) fn connection_lost(kind: std::io::ErrorKind) -> bool {
 /// The local copies of one remote workspace.
 pub struct Copies {
     cache_root: PathBuf,
+    /// The same root with links (on Windows short names too) resolved once, without `\\?\`.
+    resolved_root: PathBuf,
     journal: PathBuf,
     /// By workspace-relative path, so the journal does not depend on where the cache is.
     pub entries: HashMap<String, CopyEntry>,
@@ -138,9 +141,15 @@ impl Copies {
             },
             Err(_) => HashMap::new(),
         };
+        let cache_root = normalize_local_path(cache_root);
+        let resolved_root = cache_root
+            .canonicalize()
+            .map(|path| without_verbatim(normalize_local_path(&path)))
+            .unwrap_or_else(|_| cache_root.clone());
         (
             Copies {
-                cache_root: normalize_local_path(cache_root),
+                cache_root,
+                resolved_root,
                 journal,
                 entries,
             },
@@ -201,13 +210,28 @@ impl Copies {
         &self.cache_root
     }
 
-    /// The workspace path of the cache path `path`, when it is one.
+    /// The workspace path of the cache path `path`, when it is one, whichever of the root's two
+    /// names it has. Text alone is compared: this is asked often, and for files not there yet.
     pub fn rel(&self, path: &Path) -> Option<RelPath> {
         let path = normalize_local_path(path);
-        if !path.starts_with(&self.cache_root) {
-            return None;
+        if path.starts_with(&self.cache_root) {
+            return RelPath::from_local(&self.cache_root, &path).ok();
         }
-        RelPath::from_local(&self.cache_root, &path).ok()
+        // On Windows with and without `\\?\`: a URI has none.
+        RelPath::from_local(&self.resolved_root, &without_verbatim(path)).ok()
+    }
+
+    /// The workspace's own name for a cache path, whichever root name it used.
+    pub(crate) fn local_path(&self, path: &Path) -> Option<PathBuf> {
+        self.rel(path)
+            .map(|relative| relative.to_local(&self.cache_root))
+    }
+
+    /// A cache path and its workspace path, both under the workspace's own root name.
+    pub(crate) fn target(&self, path: &Path) -> Option<(PathBuf, RelPath)> {
+        let relative = self.rel(path)?;
+        let local = relative.to_local(&self.cache_root);
+        Some((local, relative))
     }
 
     /// How many copies the host does not have: unsent or in conflict.
@@ -447,8 +471,8 @@ impl Copies {
     fn database_target(&self, typed: &str, root: &str) -> Option<(PathBuf, RelPath)> {
         let typed = typed.trim();
         let path = Path::new(typed);
-        let rel = if normalize_local_path(path).starts_with(&self.cache_root) {
-            self.rel(path)?
+        let rel = if let Some((_, rel)) = self.target(path) {
+            rel
         } else if typed.starts_with('/') {
             if path.exists() {
                 return None;
@@ -473,6 +497,93 @@ impl App {
         self.remote.workspace.as_mut().map(|ws| &mut ws.copies)
     }
 
+    /// The workspace's own name for a remote copy path, whichever root name it used.
+    pub(crate) fn remote_copy_path(&self, path: &Path) -> Option<PathBuf> {
+        self.remote
+            .workspace
+            .as_ref()
+            .and_then(|workspace| workspace.copies.local_path(path))
+    }
+
+    /// Files already open here by another name of these copies, as when the data folder is behind
+    /// a link, are closed and returned by their own names, to be opened again from the host. Saved
+    /// text the host may not have is journaled first. Refused while one has unsaved changes, or
+    /// is not an editor's.
+    pub(crate) fn take_over_open_copies(
+        &mut self,
+        copies: &mut Copies,
+    ) -> Result<Vec<PathBuf>, String> {
+        let unsaved: HashSet<PathBuf> = self
+            .panes
+            .values()
+            .flat_map(|pane| pane.unsaved_texts())
+            .map(|(path, _)| path)
+            .collect();
+        let (mut open, mut blocked) = (Vec::new(), Vec::new());
+        for pane in self.panes.values() {
+            for path in pane.open_copy_paths() {
+                let Some((local, rel)) = copies.target(&path).filter(|(own, _)| *own != path)
+                else {
+                    continue;
+                };
+                let sql = pane.kind() == PaneKind::Sql;
+                // A buffer whose file is gone has the only text.
+                if sql || !path.is_file() || unsaved.contains(&path) {
+                    blocked.push(match sql {
+                        true => t!("{file} (SQL tab)", file = rel.as_str()),
+                        false => rel.as_str().to_string(),
+                    });
+                } else {
+                    open.push((path, local, rel));
+                }
+            }
+        }
+        if !blocked.is_empty() {
+            blocked.sort();
+            blocked.dedup();
+            return Err(t!(
+                "save or close {files} first",
+                files = blocked.join(", ")
+            ));
+        }
+        let mut changed = false;
+        for (path, _, rel) in &open {
+            let data = std::fs::read(path).map_err(|e| format!("{}: {e}", rel.as_str()))?;
+            let now = Version::of(&data, None);
+            let why = t!("saved while the remote workspace was closed");
+            match copies.entries.get_mut(rel.as_str()) {
+                Some(entry) if entry.state != CopyState::OnHost => continue,
+                Some(entry) if (entry.base.size, entry.base.hash) == (now.size, now.hash) => {
+                    continue
+                }
+                Some(entry) => entry.state = CopyState::Unsent { why },
+                // Not known to be the host's: sending it must not replace anything there.
+                None => {
+                    copies.entries.insert(
+                        rel.as_str().to_string(),
+                        CopyEntry {
+                            base: now,
+                            new_file: true,
+                            state: CopyState::Unsent { why },
+                        },
+                    );
+                }
+            }
+            changed = true;
+        }
+        if changed {
+            copies.save()?;
+        }
+        let mut own = Vec::new();
+        for (path, local, _) in open {
+            self.broadcast(&PaneEvent::Removed(path));
+            if !own.contains(&local) {
+                own.push(local);
+            }
+        }
+        Ok(own)
+    }
+
     /// Registers pane workers that are still using copies, including completed results not yet
     /// applied by the next tick.
     pub(crate) fn sync_remote_copy_operations(&mut self) {
@@ -484,7 +595,7 @@ impl App {
         if let Some(ws) = self.remote.workspace.as_mut() {
             let operations = paths
                 .iter()
-                .filter_map(|path| ws.copies.rel(path).map(|rel| (path.clone(), rel)))
+                .filter_map(|path| ws.copies.target(path))
                 .collect::<Vec<_>>();
             ws.file_ops.sync_copy_operations(operations);
         }
@@ -582,13 +693,14 @@ impl App {
     /// host does not have is kept, or it is already open. Returns false for files that are not
     /// in the remote workspace.
     pub(crate) fn fetch_remote_file(&mut self, path: &Path) -> bool {
-        let Some(copies) = self.copies() else {
+        let Some(ws) = self.remote.workspace.as_ref() else {
             return false;
         };
-        let Some(rel) = copies.rel(path) else {
+        let Some((path, rel)) = ws.copies.target(path) else {
             return false;
         };
-        let kept = copies
+        let kept = ws
+            .copies
             .entries
             .get(rel.as_str())
             .filter(|e| e.state != CopyState::OnHost && path.is_file())
@@ -596,9 +708,9 @@ impl App {
         let open = self
             .panes
             .values()
-            .any(|p| p.open_file_text(path).is_some());
+            .any(|p| p.open_file_text(&path).is_some());
         if let Some(entry) = kept {
-            self.show_remote_copy(path);
+            self.show_remote_copy(&path);
             self.notify(match entry.state {
                 CopyState::Conflict { why } => t!(
                     "{rel}: not on the host ({why}); remote overwrite or remote revert",
@@ -614,10 +726,10 @@ impl App {
         }
         if open {
             // Fetching again would change the version a save is checked against.
-            self.show_remote_copy(path);
+            self.show_remote_copy(&path);
             return true;
         }
-        self.start_fetch(path, rel, Purpose::Open);
+        self.start_fetch(&path, rel, Purpose::Open);
         true
     }
 
@@ -642,11 +754,11 @@ impl App {
     /// other path.
     pub(crate) fn remote_copy_ready(&self, path: &Path) -> Option<bool> {
         let ws = self.remote.workspace.as_ref()?;
-        let rel = ws.copies.rel(path)?;
+        let (path, rel) = ws.copies.target(path)?;
         if self
             .panes
             .values()
-            .any(|p| p.open_file_text(path).is_some())
+            .any(|p| p.open_file_text(&path).is_some())
         {
             return Some(true);
         }
@@ -661,19 +773,20 @@ impl App {
     /// Opens a remote file at a position (a language server's jump), fetching it first when it
     /// is not here. Returns false for paths outside the remote workspace.
     pub(crate) fn open_remote_at(&mut self, path: &Path, line: u32, col: u32) -> bool {
-        match self.remote_copy_ready(path) {
-            None => false,
-            Some(true) => {
-                self.show_remote_copy_at(path, line, col);
-                true
-            }
-            Some(false) => {
-                if let Some(rel) = self.copies().and_then(|c| c.rel(path)) {
-                    self.start_fetch(path, rel, Purpose::OpenAt { line, col });
-                }
-                true
-            }
+        let Some((path, rel)) = self
+            .remote
+            .workspace
+            .as_ref()
+            .and_then(|workspace| workspace.copies.target(path))
+        else {
+            return false;
+        };
+        match self.remote_copy_ready(&path) {
+            Some(true) => self.show_remote_copy_at(&path, line, col),
+            Some(false) => self.start_fetch(&path, rel, Purpose::OpenAt { line, col }),
+            None => return false,
         }
+        true
     }
 
     /// `sql connect` / `sql create` in a remote workspace, for a database in it: the file is on
@@ -812,7 +925,8 @@ impl App {
         };
         let result = match operation {
             WorkspaceFileOperation::Move { from, to } => {
-                let (Some(from_rel), Some(to_rel)) = (ws.copies.rel(&from), ws.copies.rel(&to))
+                let (Some((from, from_rel)), Some((to, to_rel))) =
+                    (ws.copies.target(&from), ws.copies.target(&to))
                 else {
                     return;
                 };
@@ -821,7 +935,7 @@ impl App {
                     .map_err(|busy| ("move", busy.path))
             }
             WorkspaceFileOperation::Delete(path) => {
-                let Some(rel) = ws.copies.rel(&path) else {
+                let Some((path, rel)) = ws.copies.target(&path) else {
                     return;
                 };
                 let shown = rel.clone();
@@ -832,7 +946,7 @@ impl App {
                 result.map_err(|busy| ("delete", busy.path))
             }
             WorkspaceFileOperation::Create { path, folder } => {
-                let Some(rel) = ws.copies.rel(&path) else {
+                let Some((path, rel)) = ws.copies.target(&path) else {
                     return;
                 };
                 ws.file_ops
@@ -844,7 +958,7 @@ impl App {
                 target,
                 overwrite,
             } => {
-                let Some(rel) = ws.copies.rel(&target) else {
+                let Some((target, rel)) = ws.copies.target(&target) else {
                     return;
                 };
                 // `link/../file` is not `file`. A source that cannot be resolved fails when read.
@@ -873,7 +987,7 @@ impl App {
                 target,
                 overwrite,
             } => {
-                let Some(rel) = ws.copies.rel(&source) else {
+                let Some((source, rel)) = ws.copies.target(&source) else {
                     return;
                 };
                 let name = source
@@ -1040,7 +1154,15 @@ impl App {
     /// is nowhere else would be lost.
     pub(crate) fn delete_entry(&mut self, args: &[String]) {
         let [path] = args else { return };
-        let gone = normalize_local_path(Path::new(path));
+        let remote = self.remote.workspace.as_ref().and_then(|workspace| {
+            workspace
+                .copies
+                .target(Path::new(path))
+                .map(|(local, _)| local)
+        });
+        let gone = remote
+            .clone()
+            .unwrap_or_else(|| normalize_local_path(Path::new(path)));
         let name = |path: &Path| {
             path.file_name()
                 .unwrap_or_default()
@@ -1081,7 +1203,8 @@ impl App {
             ));
             return;
         }
-        self.offer_to_panes("files.delete_now", args);
+        let target = remote.unwrap_or_else(|| PathBuf::from(path));
+        self.offer_to_panes("files.delete_now", &[target.to_string_lossy().into_owned()]);
     }
 
     /// Files at or under `path` with unsaved changes in an editor.
@@ -1141,10 +1264,10 @@ impl App {
             let Some(ws) = self.remote.workspace.as_mut() else {
                 return;
             };
-            let Some(rel) = ws.copies.rel(path) else {
+            let Some((path, rel)) = ws.copies.target(path) else {
                 return;
             };
-            let held = ws.file_ops.held(&rel) && !ws.file_ops.uploading(path);
+            let held = ws.file_ops.held(&rel) && !ws.file_ops.uploading(&path);
             let Some(entry) = ws.copies.entries.get_mut(rel.as_str()) else {
                 let message = t!(
                     "{rel}: saved here only; it was not opened from the host",
@@ -1163,7 +1286,7 @@ impl App {
                     rel = rel.as_str(),
                     why
                 );
-                ws.file_ops.note_save(path, None);
+                ws.file_ops.note_save(&path, None);
                 if let Some(wait) = wait.take() {
                     agent_answer = Some((wait, false, message));
                 } else {
@@ -1178,9 +1301,9 @@ impl App {
                         let done = wait.done.clone();
                         agent_answer = Some((wait, true, done));
                     }
-                    ws.file_ops.note_save(path, None);
+                    ws.file_ops.note_save(&path, None);
                 } else {
-                    ws.file_ops.note_save(path, wait.take());
+                    ws.file_ops.note_save(&path, wait.take());
                 }
             }
             save_error = ws.copies.save().err();
@@ -1259,8 +1382,8 @@ impl App {
             self.notify(t!("open a file of the remote workspace first"));
             return None;
         };
-        match self.copies().and_then(|c| c.rel(&path)) {
-            Some(rel) => Some((path, rel)),
+        match self.copies().and_then(|copies| copies.target(&path)) {
+            Some((path, rel)) => Some((path, rel)),
             None => {
                 self.notify(t!("{path} is not a remote file", path = path.display()));
                 None
@@ -2022,6 +2145,17 @@ pub(crate) fn normalize_local_path(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+/// A path as a URI gives it: without Windows' `\\?\`, also on a network share.
+pub(crate) fn without_verbatim(path: PathBuf) -> PathBuf {
+    let share = path
+        .to_str()
+        .and_then(|text| text.strip_prefix(r"\\?\UNC\"));
+    match share {
+        Some(share) => PathBuf::from(format!(r"\\{share}")),
+        None => strip_verbatim(path),
+    }
 }
 
 /// `path` with its folder's links resolved; the file itself need not exist any more.

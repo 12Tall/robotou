@@ -1932,3 +1932,6 @@
 "not downloaded: cannot resolve {path}: {error}" = "未下载：无法解析 {path}：{error}"
 "{file} (SQL tab)" = "{file}（SQL 标签页）"
 "{first} and {second} overlap and have files not on the host; send or revert them first" = "{first} 与 {second} 重叠且有尚未发送到主机的文件；请先发送或还原"
+"save or close {files} first" = "请先保存或关闭 {files}"
+"saved while the remote workspace was closed" = "在远程工作区关闭期间保存"
+"not applied: it was made for files open before the remote workspace" = "未应用：该更改针对的是打开远程工作区之前已打开的文件"

@@ -14,7 +14,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::Duration;
 
 use robotou_core::t;
-use robotou_core::{DocSync, LspCall, LspCallKind, LspRange, LspReply};
+use robotou_core::{DocSync, FileEdits, LspCall, LspCallKind, LspRange, LspReply};
 use serde_json::{json, Value};
 
 use crate::client::{Client, ClientId, Incoming, PendingKind, RpcError};
@@ -633,11 +633,12 @@ impl LspManager {
             return;
         };
         let encoding = server.encoding;
+        let key = doc.key.clone();
         let docs = &self.docs;
         let text_of = |path: &Path| read_text(docs, path);
         let reply = translate::reply_for(&call, value, encoding, &text_of as &TextOf<'_>);
         match reply {
-            Ok(Some(reply)) => self.out.push(reply),
+            Ok(Some(reply)) => self.push_reply(&key, reply),
             Ok(None) => {}
             Err(message) => self.out.push(LspReply::Error { message }),
         }
@@ -695,8 +696,33 @@ impl LspManager {
             translate::workspace_edit(&edit, encoding, &text_of as &TextOf<'_>)
         };
         if !edits.is_empty() {
-            self.out.push(LspReply::WorkspaceEdit { edits });
+            self.push_reply(key, LspReply::WorkspaceEdit { edits });
         }
+    }
+
+    /// Hands on an answer of the server `key`. A server here knew a remote workspace's copies only
+    /// before that workspace was opened: its edits to them are for an older text.
+    fn push_reply(&mut self, key: &Key, reply: LspReply) {
+        let remote = self.remote.as_ref().map(|(root, _)| root);
+        let outdated = remote.filter(|root| **root != key.1).is_some_and(|root| {
+            let in_copies =
+                |edits: &FileEdits| edits.iter().any(|(path, _)| path.starts_with(root));
+            match &reply {
+                LspReply::WorkspaceEdit { edits } => in_copies(edits),
+                LspReply::CodeActions { items } => items
+                    .iter()
+                    .filter_map(|item| item.edit.as_ref())
+                    .any(in_copies),
+                _ => false,
+            }
+        });
+        self.out.push(if outdated {
+            LspReply::Status {
+                message: t!("not applied: it was made for files open before the remote workspace"),
+            }
+        } else {
+            reply
+        });
     }
 
     fn on_closed(&mut self, key: &Key, reason: String) {

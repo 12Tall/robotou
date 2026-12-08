@@ -30,24 +30,19 @@ impl App {
     /// The workspace path of the agent's `path`, and its copy in the cache. An error when it
     /// leaves the project (or, with `writing`, is in `.git`).
     fn remote_target(&self, path: &str, writing: bool) -> Result<(RelPath, PathBuf), String> {
-        let root = self
+        let workspace = self
             .remote
             .workspace
             .as_ref()
-            .map(|ws| ws.copies.root().to_path_buf())
             .ok_or_else(|| "no remote workspace is open".to_string())?;
-        let resolved = resolve(&root, path, writing)?;
-        let real_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
-        let inside = resolved
-            .strip_prefix(&real_root)
-            .or_else(|_| resolved.strip_prefix(&root))
-            .map_err(|_| format!("{path} is outside the project"))?;
-        let text = inside.to_string_lossy().replace('\\', "/");
-        if text.is_empty() {
+        let resolved = resolve(workspace.copies.root(), path, writing)?;
+        let (local, rel) = workspace
+            .copies
+            .target(&resolved)
+            .ok_or_else(|| format!("{path} is outside the project"))?;
+        if rel.is_root() {
             return Err(format!("{path} is the project root, not a file"));
         }
-        let rel = RelPath::parse(&text).map_err(|e| format!("{path}: {e}"))?;
-        let local = rel.to_local(&root);
         Ok((rel, local))
     }
 
