@@ -6642,6 +6642,35 @@ fn overlapping_same_host_workspace_refuses_an_unsent_parent_copy() {
 }
 
 #[test]
+fn a_workspace_with_unsent_files_opens_again_next_to_a_clean_overlapping_one() {
+    let (host, mut app) = test_workspace("overlap-way-out");
+    app.execute("remote.close", Vec::new()).unwrap();
+    app.remote.open_files = open_host_subfolder;
+    app.remote_open_at("dev", Some("/home/deb/p/src".into()));
+    settle(&mut app);
+    app.execute("remote.close", Vec::new()).unwrap();
+
+    app.remote.open_files = open_host_files;
+    app.remote_open_at("dev", Some("/home/deb/p".into()));
+    settle(&mut app);
+    let copy = open_main(&mut app);
+    host.offline.store(true, Ordering::SeqCst);
+    insert_and_save(&mut app, "SAVED WHILE OFFLINE\n");
+    settle_files(&mut app);
+    app.execute("editor.close_tab", Vec::new()).unwrap();
+    app.execute("remote.close", Vec::new()).unwrap();
+    host.offline.store(false, Ordering::SeqCst);
+
+    app.remote_open_at("dev", Some("/home/deb/p".into()));
+    settle(&mut app);
+    assert!(app.remote.workspace.is_some(), "{}", message(&app));
+    open_copy(&mut app, &copy);
+    app.execute("remote.push", Vec::new()).unwrap();
+    settle_files(&mut app);
+    assert!(host_text(&host, "src/main.rs").starts_with("SAVED WHILE OFFLINE\n"));
+}
+
+#[test]
 fn overlapping_parent_workspace_refuses_a_conflicting_child_copy() {
     let (host, mut app) = test_workspace("review-overlapping-parent");
     app.execute("remote.close", Vec::new()).unwrap();

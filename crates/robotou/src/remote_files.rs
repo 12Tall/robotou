@@ -186,24 +186,41 @@ impl Copies {
         })
     }
 
-    /// Whether this workspace's journal keeps a changed file inside `opened_root` too.
+    /// Whether this workspace's journal keeps a changed file inside `opened_root`, or under the
+    /// same files in `opened_cache` when cache names cannot recover the roots.
     pub(crate) fn changes_overlap(
         cache_root: &Path,
         workspace_root: &str,
         opened_root: &str,
+        opened_cache: Option<&Path>,
     ) -> Result<bool, String> {
+        let file = Self::read_journal(cache_root)?;
+        Ok(file.is_some_and(|file| {
+            file.files.into_iter().any(|(path, entry)| {
+                if entry.state == CopyState::OnHost {
+                    return false;
+                }
+                let on_host = host_file(workspace_root, &path)
+                    .is_some_and(|path| host_path_under(&path, opened_root));
+                let in_cache = opened_cache.is_some_and(|opened_cache| {
+                    RelPath::parse(&path)
+                        .is_ok_and(|path| path.to_local(cache_root).starts_with(opened_cache))
+                });
+                on_host || in_cache
+            })
+        }))
+    }
+
+    fn read_journal(cache_root: &Path) -> Result<Option<JournalFile>, String> {
         let journal = Self::journal_path(cache_root);
         let text = match std::fs::read_to_string(&journal) {
             Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.to_string()),
         };
-        let file: JournalFile = serde_json::from_str(&text).map_err(|error| error.to_string())?;
-        Ok(file.files.into_iter().any(|(path, entry)| {
-            entry.state != CopyState::OnHost
-                && host_file(workspace_root, &path)
-                    .is_some_and(|path| host_path_under(&path, opened_root))
-        }))
+        serde_json::from_str(&text)
+            .map(Some)
+            .map_err(|error| error.to_string())
     }
 
     pub(crate) fn root(&self) -> &Path {

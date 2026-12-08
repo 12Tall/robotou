@@ -548,12 +548,36 @@ struct CachedWorkspace {
     destination: String,
     key: String,
     root: String,
+    /// This root was opened by its real name, not made from a cache folder name.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    root_known: bool,
 }
 
 fn roots_overlap(left: &str, right: &str) -> bool {
     let left: Vec<&str> = left.split('/').filter(|part| !part.is_empty()).collect();
     let right: Vec<&str> = right.split('/').filter(|part| !part.is_empty()).collect();
     left.starts_with(&right) || right.starts_with(&left)
+}
+
+fn cache_paths_overlap(left: &Path, right: &Path) -> bool {
+    left.starts_with(right) || right.starts_with(left)
+}
+
+fn root_from_cache(host_cache: &Path, cache: &Path) -> Option<String> {
+    let identity = cache.strip_prefix(host_cache).ok()?;
+    if identity == Path::new("_root") {
+        return Some("/".into());
+    }
+    let parts: Vec<_> = identity.iter().map(|part| part.to_string_lossy()).collect();
+    Some(format!("/{}", parts.join("/")))
+}
+
+fn overlap_error(first_key: &str, first_root: &str, key: &str, root: &str) -> String {
+    t!(
+        "{first} and {second} overlap and have files not on the host; send or revert them first",
+        first = format!("{first_key}:{first_root}"),
+        second = format!("{key}:{root}")
+    )
 }
 
 fn journal_cache_roots(dir: &Path) -> Result<Vec<PathBuf>, String> {
@@ -603,62 +627,80 @@ fn check_and_remember_workspace(
         destination: destination.to_string(),
         key: key.to_string(),
         root: root.to_string(),
+        root_known: true,
     };
     let wanted_cache = cache_dir(base, key, root);
-    let mut changed = false;
-    // Older versions made journals but no index. Add those known profile keys before checking, so
-    // a nested cache cannot fetch over one of their changed copies.
+    // Only the other workspaces' changes count: the wanted one knows its own, and must open again
+    // to send or revert them.
+    // Older versions made journals but no index. Their cache names may not be reversible, so
+    // compare the cache paths as well as the best root name available for old safe names.
     for other_key in same_host_keys {
         let host_cache = base.join(safe_name(other_key));
         for other_cache in journal_cache_roots(&host_cache)? {
-            if other_cache == wanted_cache
-                || index
-                    .iter()
-                    .any(|other| cache_dir(base, &other.key, &other.root) == other_cache)
-            {
+            if other_cache == wanted_cache {
                 continue;
             }
-            let Ok(identity) = other_cache.strip_prefix(&host_cache) else {
+            let Some(other_root) = root_from_cache(&host_cache, &other_cache) else {
                 continue;
             };
-            let root = if identity == Path::new("_root") {
-                "/".into()
-            } else {
-                let parts: Vec<_> = identity.iter().map(|part| part.to_string_lossy()).collect();
-                format!("/{}", parts.join("/"))
-            };
-            index.push(CachedWorkspace {
-                destination: destination.to_string(),
-                key: other_key.clone(),
+            let host_overlap = roots_overlap(&other_root, root);
+            let wanted_for_other = cache_dir(base, other_key, root);
+            let cache_overlap = cache_paths_overlap(&other_cache, &wanted_for_other);
+            if !host_overlap && !cache_overlap {
+                continue;
+            }
+            let changed = Copies::changes_overlap(
+                &other_cache,
+                &other_root,
                 root,
-            });
-            changed = true;
+                cache_overlap.then_some(wanted_for_other.as_path()),
+            )?;
+            if changed {
+                return Err(overlap_error(other_key, &other_root, key, root));
+            }
         }
     }
     for other in &index {
         let other_cache = cache_dir(base, &other.key, &other.root);
-        if other.destination != destination
-            || other_cache == wanted_cache
-            || !roots_overlap(&other.root, root)
-        {
+        // Two keys can have one cache name.
+        let same_workspace = other.root == root && other_cache == wanted_cache;
+        if other.destination != destination || same_workspace {
             continue;
         }
-        let other_changed = Copies::changes_overlap(&other_cache, &other.root, root)?;
-        let wanted_changed = Copies::changes_overlap(&wanted_cache, root, &other.root)?;
-        if other_changed || wanted_changed {
-            return Err(t!(
-                "{first} and {second} overlap and have files not on the host; send or revert them first",
-                first = format!("{}:{}", other.key, other.root),
-                second = format!("{key}:{root}")
-            ));
+        // An old index cannot say whether an equal cache name was the real root or a made-up one.
+        // The journal itself lets that workspace open and acquire an exact index entry.
+        if other_cache == wanted_cache && !other.root_known {
+            continue;
+        }
+        let host_overlap = roots_overlap(&other.root, root);
+        let cache_overlap = cache_paths_overlap(&other_cache, &wanted_cache);
+        if !host_overlap && !cache_overlap {
+            continue;
+        }
+        let changed = Copies::changes_overlap(
+            &other_cache,
+            &other.root,
+            root,
+            cache_overlap.then_some(wanted_cache.as_path()),
+        )?;
+        if changed {
+            return Err(overlap_error(&other.key, &other.root, key, root));
         }
     }
 
-    if !index.contains(&wanted) {
-        index.push(wanted);
-        changed = true;
-    }
+    let mut owners = index.iter().filter(|other| {
+        other.destination == destination && cache_dir(base, &other.key, &other.root) == wanted_cache
+    });
+    let changed = match (owners.next(), owners.next()) {
+        (Some(owner), None) => owner != &wanted,
+        _ => true,
+    };
     if changed {
+        index.retain(|other| {
+            other.destination != destination
+                || cache_dir(base, &other.key, &other.root) != wanted_cache
+        });
+        index.push(wanted);
         let data = serde_json::to_vec_pretty(&index).map_err(|error| error.to_string())?;
         crate::remote_files::write_atomically(&base.join(".robotou-workspaces.json"), &data)
             .map_err(|error| error.to_string())?;
@@ -1554,6 +1596,238 @@ mod tests {
         assert_eq!(
             cache_dir(base, "x", "/we:ird\\name"),
             base.join("x").join("we_ird_name")
+        );
+    }
+
+    fn overlap_test_base(name: &str) -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let base = std::env::temp_dir().join(format!(
+            "robotou-overlap-{name}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        base
+    }
+
+    fn write_test_journal(
+        base: &Path,
+        key: &str,
+        root: &str,
+        path: &str,
+        state: crate::remote_files::CopyState,
+    ) {
+        #[derive(serde::Serialize)]
+        struct Journal {
+            version: u32,
+            files: std::collections::HashMap<String, crate::remote_files::CopyEntry>,
+        }
+
+        let cache = cache_dir(base, key, root);
+        std::fs::create_dir_all(&cache).unwrap();
+        let name = cache.file_name().unwrap().to_string_lossy();
+        let journal = cache.with_file_name(format!("{name}.robotou-journal.json"));
+        let files = std::collections::HashMap::from([(
+            path.to_string(),
+            crate::remote_files::CopyEntry {
+                base: robotou_remote::Version::of(b"host text", Some(7)),
+                new_file: false,
+                state,
+            },
+        )]);
+        std::fs::write(
+            journal,
+            serde_json::to_vec_pretty(&Journal { version: 1, files }).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn assert_overlap_refused(base: &Path, key: &str, root: &str, keys: &[String]) {
+        let error = check_and_remember_workspace(base, "host", key, root, keys).unwrap_err();
+        assert!(
+            error.contains("overlap and have files not on the host"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn old_journals_with_changed_names_block_both_overlap_directions() {
+        for (name, old_root, changed, wanted_root) in [
+            (
+                "space-parent",
+                "/srv/my project",
+                "src/main.rs",
+                "/srv/my project/src",
+            ),
+            (
+                "space-child",
+                "/srv/my project/src",
+                "main.rs",
+                "/srv/my project",
+            ),
+            (
+                "windows-parent",
+                "/C:/Users/me",
+                "project/main.rs",
+                "/C:/Users/me/project",
+            ),
+            (
+                "windows-child",
+                "/C:/Users/me/project",
+                "main.rs",
+                "/C:/Users/me",
+            ),
+            (
+                "two-cache-collisions",
+                "/p/a b",
+                "c_d/main.rs",
+                "/p/a_b/c d",
+            ),
+        ] {
+            let base = overlap_test_base(name);
+            write_test_journal(
+                &base,
+                "dev",
+                old_root,
+                changed,
+                crate::remote_files::CopyState::Unsent {
+                    why: "offline".into(),
+                },
+            );
+            assert_overlap_refused(&base, "dev", wanted_root, &["dev".into()]);
+        }
+    }
+
+    #[test]
+    fn a_wrong_index_entry_does_not_hide_an_old_journal() {
+        let base = overlap_test_base("wrong-index");
+        write_test_journal(
+            &base,
+            "dev",
+            "/srv/my project",
+            "src/main.rs",
+            crate::remote_files::CopyState::Unsent {
+                why: "offline".into(),
+            },
+        );
+        let index = vec![CachedWorkspace {
+            destination: "host".into(),
+            key: "dev".into(),
+            root: "/srv/my_project".into(),
+            root_known: false,
+        }];
+        std::fs::write(
+            base.join(".robotou-workspaces.json"),
+            serde_json::to_vec_pretty(&index).unwrap(),
+        )
+        .unwrap();
+
+        assert_overlap_refused(&base, "dev", "/srv/my project/src", &["dev".into()]);
+    }
+
+    #[test]
+    fn opening_the_old_workspace_allows_its_changes_to_be_cleared() {
+        let base = overlap_test_base("way-out");
+        let old_root = "/srv/my project";
+        let child = "/srv/my project/src";
+        write_test_journal(
+            &base,
+            "dev",
+            old_root,
+            "src/main.rs",
+            crate::remote_files::CopyState::Unsent {
+                why: "offline".into(),
+            },
+        );
+        let old_index = vec![CachedWorkspace {
+            destination: "host".into(),
+            key: "dev".into(),
+            root: "/srv/my_project".into(),
+            root_known: false,
+        }];
+        std::fs::write(
+            base.join(".robotou-workspaces.json"),
+            serde_json::to_vec_pretty(&old_index).unwrap(),
+        )
+        .unwrap();
+        assert_overlap_refused(&base, "dev", child, &["dev".into()]);
+
+        check_and_remember_workspace(&base, "host", "dev", old_root, &["dev".into()]).unwrap();
+        let index = cached_workspaces(&base).unwrap();
+        let roots: Vec<&str> = index
+            .iter()
+            .map(|workspace| workspace.root.as_str())
+            .collect();
+        assert_eq!(roots, [old_root], "no made-up root was remembered");
+
+        write_test_journal(
+            &base,
+            "dev",
+            old_root,
+            "src/main.rs",
+            crate::remote_files::CopyState::OnHost,
+        );
+        check_and_remember_workspace(&base, "host", "dev", child, &["dev".into()]).unwrap();
+    }
+
+    #[test]
+    fn cache_name_collisions_are_refused_only_while_changes_are_kept() {
+        let base = overlap_test_base("same-cache-name");
+        let spaced = "/p/a b";
+        let underscored = "/p/a_b";
+        check_and_remember_workspace(&base, "host", "dev", spaced, &["dev".into()]).unwrap();
+        write_test_journal(
+            &base,
+            "dev",
+            spaced,
+            "main.rs",
+            crate::remote_files::CopyState::Unsent {
+                why: "offline".into(),
+            },
+        );
+
+        assert_overlap_refused(&base, "dev", underscored, &["dev".into()]);
+        write_test_journal(
+            &base,
+            "dev",
+            spaced,
+            "main.rs",
+            crate::remote_files::CopyState::OnHost,
+        );
+        check_and_remember_workspace(&base, "host", "dev", underscored, &["dev".into()]).unwrap();
+
+        write_test_journal(
+            &base,
+            "dev",
+            underscored,
+            "main.rs",
+            crate::remote_files::CopyState::Unsent {
+                why: "offline again".into(),
+            },
+        );
+        check_and_remember_workspace(&base, "host", "dev", underscored, &["dev".into()]).unwrap();
+        assert_overlap_refused(&base, "dev", spaced, &["dev".into()]);
+    }
+
+    #[test]
+    fn old_journals_are_checked_across_profiles_of_the_same_host() {
+        let base = overlap_test_base("profile-keys");
+        write_test_journal(
+            &base,
+            "first",
+            "/srv/my project",
+            "src/main.rs",
+            crate::remote_files::CopyState::Conflict {
+                why: "host changed".into(),
+            },
+        );
+
+        assert_overlap_refused(
+            &base,
+            "second",
+            "/srv/my project/src",
+            &["first".into(), "second".into()],
         );
     }
 }
