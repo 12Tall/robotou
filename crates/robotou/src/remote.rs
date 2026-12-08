@@ -630,14 +630,34 @@ fn check_and_remember_workspace(
         root_known: true,
     };
     let wanted_cache = cache_dir(base, key, root);
+    // The index is the only place a removed profile's cache key remains.
+    let mut journal_keys = same_host_keys.to_vec();
+    journal_keys.extend(
+        index
+            .iter()
+            .filter(|other| other.destination == destination)
+            .map(|other| other.key.clone()),
+    );
+    journal_keys.sort();
+    journal_keys.dedup();
     // Only the other workspaces' changes count: the wanted one knows its own, and must open again
     // to send or revert them.
     // Older versions made journals but no index. Their cache names may not be reversible, so
     // compare the cache paths as well as the best root name available for old safe names.
-    for other_key in same_host_keys {
+    let in_index = |cache: &Path, this_host: bool| {
+        index.iter().any(|other| {
+            (other.destination == destination) == this_host
+                && cache_dir(base, &other.key, &other.root) == cache
+        })
+    };
+    for other_key in &journal_keys {
+        let removed = !same_host_keys.contains(other_key);
         let host_cache = base.join(safe_name(other_key));
         for other_cache in journal_cache_roots(&host_cache)? {
-            if other_cache == wanted_cache {
+            // A removed profile's name may have been given to another host since.
+            let of_another_host =
+                removed && in_index(&other_cache, false) && !in_index(&other_cache, true);
+            if other_cache == wanted_cache || of_another_host {
                 continue;
             }
             let Some(other_root) = root_from_cache(&host_cache, &other_cache) else {
@@ -1666,6 +1686,20 @@ mod tests {
         .unwrap();
     }
 
+    fn write_test_index(base: &Path, destination: &str, key: &str, root: &str) {
+        let index = [CachedWorkspace {
+            destination: destination.into(),
+            key: key.into(),
+            root: root.into(),
+            root_known: false,
+        }];
+        std::fs::write(
+            base.join(".robotou-workspaces.json"),
+            serde_json::to_vec_pretty(&index).unwrap(),
+        )
+        .unwrap();
+    }
+
     fn assert_overlap_refused(base: &Path, key: &str, root: &str, keys: &[String]) {
         let error = check_and_remember_workspace(base, "host", key, root, keys).unwrap_err();
         assert!(
@@ -1734,23 +1768,91 @@ mod tests {
                 why: "offline".into(),
             },
         );
-        let index = vec![CachedWorkspace {
-            destination: "host".into(),
-            key: "dev".into(),
-            root: "/srv/my_project".into(),
-            root_known: false,
-        }];
-        std::fs::write(
-            base.join(".robotou-workspaces.json"),
-            serde_json::to_vec_pretty(&index).unwrap(),
-        )
-        .unwrap();
+        write_test_index(&base, "host", "dev", "/srv/my_project");
 
         assert_overlap_refused(&base, "dev", "/srv/my project/src", &["dev".into()]);
     }
 
     #[test]
-    fn opening_the_old_workspace_allows_its_changes_to_be_cleared() {
+    fn a_removed_profile_with_unsent_files_blocks_an_overlapping_workspace() {
+        let base = overlap_test_base("removed-profile-unsent");
+        write_test_journal(
+            &base,
+            "removed",
+            "/srv/my project",
+            "src/main.rs",
+            crate::remote_files::CopyState::Unsent {
+                why: "offline".into(),
+            },
+        );
+        write_test_index(&base, "host", "removed", "/srv/my_project");
+
+        assert_overlap_refused(&base, "current", "/srv/my project/src", &["current".into()]);
+    }
+
+    #[test]
+    fn a_removed_profile_without_changes_does_not_block_an_overlapping_workspace() {
+        let base = overlap_test_base("removed-profile-clean");
+        write_test_journal(
+            &base,
+            "removed",
+            "/srv/my project",
+            "src/main.rs",
+            crate::remote_files::CopyState::OnHost,
+        );
+        write_test_index(&base, "host", "removed", "/srv/my_project");
+
+        check_and_remember_workspace(
+            &base,
+            "host",
+            "current",
+            "/srv/my project/src",
+            &["current".into()],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_removed_profile_of_another_destination_does_not_count() {
+        let base = overlap_test_base("removed-profile-other-host");
+        write_test_journal(
+            &base,
+            "removed",
+            "/srv/my project",
+            "src/main.rs",
+            crate::remote_files::CopyState::Unsent {
+                why: "offline".into(),
+            },
+        );
+        write_test_index(&base, "other-host", "removed", "/srv/my_project");
+
+        check_and_remember_workspace(
+            &base,
+            "host",
+            "current",
+            "/srv/my project/src",
+            &["current".into()],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_profile_name_given_to_another_host_does_not_count_for_the_first() {
+        let base = overlap_test_base("profile-other-host-now");
+        let dev = ["dev".to_string()];
+        check_and_remember_workspace(&base, "host", "dev", "/srv/old", &dev).unwrap();
+        check_and_remember_workspace(&base, "other-host", "dev", "/srv/project", &dev).unwrap();
+        let unsent = crate::remote_files::CopyState::Unsent {
+            why: "offline".into(),
+        };
+        write_test_journal(&base, "dev", "/srv/project", "main.rs", unsent);
+
+        let current = ["current".to_string()];
+        check_and_remember_workspace(&base, "host", "current", "/srv/project", &current).unwrap();
+    }
+
+    #[test]
+    fn adding_the_removed_profile_again_allows_its_changes_to_be_cleared() {
         let base = overlap_test_base("way-out");
         let old_root = "/srv/my project";
         let child = "/srv/my project/src";
@@ -1763,18 +1865,9 @@ mod tests {
                 why: "offline".into(),
             },
         );
-        let old_index = vec![CachedWorkspace {
-            destination: "host".into(),
-            key: "dev".into(),
-            root: "/srv/my_project".into(),
-            root_known: false,
-        }];
-        std::fs::write(
-            base.join(".robotou-workspaces.json"),
-            serde_json::to_vec_pretty(&old_index).unwrap(),
-        )
-        .unwrap();
-        assert_overlap_refused(&base, "dev", child, &["dev".into()]);
+        write_test_index(&base, "host", "dev", "/srv/my_project");
+        assert_overlap_refused(&base, "host", old_root, &["host".into()]);
+        assert_overlap_refused(&base, "current", child, &["current".into()]);
 
         check_and_remember_workspace(&base, "host", "dev", old_root, &["dev".into()]).unwrap();
         let index = cached_workspaces(&base).unwrap();
