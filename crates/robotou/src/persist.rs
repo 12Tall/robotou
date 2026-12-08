@@ -322,6 +322,8 @@ impl App {
                 return;
             }
         }
+        self.remote.cancel_opening();
+        self.cancel_debug_start();
         // Only now: this stops running SQL.
         self.prepare_panes_to_close();
         self.workspace_changed();

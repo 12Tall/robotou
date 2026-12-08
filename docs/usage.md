@@ -587,7 +587,10 @@ the next. On Linux and macOS, `ControlMaster auto` with `ControlPath` and `Contr
 | Show the connection | `ssh status` |
 
 While connected, the status line shows the host and what it has, e.g.
-`SSH dev: connected · Linux x86_64 · robotou server · git`. A host without robotou's server
+`SSH dev: connected · Linux x86_64 · robotou server · git`. While `remote open` reads the
+folder, it says `opening host:/folder…`; the local project, or a workspace on the same host, stays
+usable and is replaced only after that read succeeds. A workspace on another host is closed before
+robotou connects. A host without robotou's server
 shows `no robotou server: remote server install`, and one whose server is too old for this
 robotou says so; a workspace does not open on either until it has the right server. `remote open`
 asks whether to put it there, and opens the folder after; or type `remote server install` in the
@@ -786,9 +789,10 @@ connection keeps trying after its quick retries; when it reconnects (or you type
 `ssh connect <host>`), the same session goes on where it was, with the output of the time between. If the host's
 robotou server restarted or gdb ended meanwhile, the pane
 says that the session ended; F5 starts it again. Without a connection for two hours the host ends
-it. `debug stop`, closing the remote workspace and quitting robotou end it too; after closing or
-quitting without a connection, it ends on the host after those two hours. With an older
-robotou server on the host a lost connection ends the session, as before.
+it. `debug stop`, closing the remote workspace and quitting robotou end it too. When gdb is still
+starting, leaving waits up to one second for the host to answer and stop it; without that answer,
+or after closing or quitting without a connection, it can remain on the host until those two hours
+pass. With an older robotou server on the host a lost connection ends the session, as before.
 
 ## Agent
 

@@ -9,7 +9,7 @@
 //! while a remote workspace is open, since its tools work on local files.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::time::Instant;
 
 use robotou_core::t;
@@ -45,10 +45,25 @@ pub(crate) struct PendingOpen {
     key: String,
     /// The root on the host; the home directory when `None`.
     root: Option<String>,
+    /// Host terminals restored with a resumed session, consumed only by this opening.
+    terminals: Vec<String>,
 }
 
-/// How long quitting waits for the host to end its terminals.
-const QUIT_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+/// A root listing in progress. The current workspace is left alone until it succeeds.
+struct OpeningWorkspace {
+    request: u64,
+    pending: PendingOpen,
+    destination: String,
+    server: Option<String>,
+    root: String,
+    windows: bool,
+    connection_generation: u64,
+    files: Arc<dyn RemoteFiles>,
+    listed: mpsc::Receiver<Result<(), String>>,
+}
+
+/// How long quitting waits for work on the host to stop.
+pub(crate) const QUIT_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// The remote workspace that is open.
 pub struct RemoteWorkspace {
@@ -113,6 +128,10 @@ pub struct RemoteState {
         crate::remote_file_ops::CheckedTool,
     )>,
     pub(crate) pending_open: Option<PendingOpen>,
+    /// The root listing that must finish before the workspace changes.
+    opening: Option<OpeningWorkspace>,
+    /// Invalidates results from an older opening.
+    open_request: u64,
     /// Port forwards of the current connection.
     pub forwards: Vec<robotou_remote::forward::Forward>,
     /// The `ssh` a workspace's files, terminals, language servers and forwards run (the
@@ -178,6 +197,8 @@ impl RemoteState {
             workspace: None,
             waiting_calls: Default::default(),
             pending_open: None,
+            opening: None,
+            open_request: 0,
             forwards: Vec::new(),
             ssh,
             askpass,
@@ -239,6 +260,15 @@ impl RemoteState {
                 t!("forwards {up}/{all}", up, all = self.forwards.len())
             ));
         }
+        if let Some(opening) = &self.opening {
+            text.push_str(&format!(
+                " · {}",
+                t!(
+                    "opening {folder}…",
+                    folder = format!("{}:{}", opening.destination, opening.root)
+                )
+            ));
+        }
         Some(text)
     }
 
@@ -276,6 +306,37 @@ impl RemoteState {
         self.cache_base
             .clone()
             .or_else(|| robotou_core::config::data_dir().map(|d| d.join("remote")))
+    }
+
+    /// Cancels every stage of an opening; workers may finish, but their answers are then dropped.
+    pub(crate) fn cancel_opening(&mut self) {
+        self.open_request = self.open_request.wrapping_add(1);
+        self.pending_open = None;
+        self.opening = None;
+        self.deploy.open_after = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn opening_workspace(&self) -> bool {
+        self.opening.is_some()
+    }
+
+    /// Lists an opening again when its connection was replaced. The old worker may never answer.
+    fn retry_opening_on_successor(&mut self) -> bool {
+        let retry = self.opening.as_ref().is_some_and(|opening| {
+            self.connection.as_ref().is_some_and(|connection| {
+                connection.destination() == opening.destination
+                    && matches!(connection.state(), ConnectionState::Connected(_))
+                    && connection.generation() != opening.connection_generation
+            })
+        });
+        if !retry {
+            return false;
+        }
+        let mut opening = self.opening.take().expect("opening workspace");
+        opening.pending.root = Some(opening.root);
+        self.pending_open = Some(opening.pending);
+        true
     }
 
     /// Gives a same-host reconnection to the link all of the workspace already shares.
@@ -771,12 +832,15 @@ impl App {
             self.notify(message);
             return;
         }
+        self.remote.cancel_opening();
+        let terminals = std::mem::take(&mut self.remote.reopen_terminals);
         let (destination, mut pending) = match self.remote.hosts.iter().find(|h| h.id == target) {
             Some(profile) => (
                 profile.destination.clone(),
                 PendingOpen {
                     key: profile.id.clone(),
                     root: Some(profile.root.clone()),
+                    terminals,
                 },
             ),
             None => (
@@ -784,6 +848,7 @@ impl App {
                 PendingOpen {
                     key: target.to_string(),
                     root: None,
+                    terminals,
                 },
             ),
         };
@@ -807,6 +872,7 @@ impl App {
     /// Connects to `destination`, replacing (and cancelling) any earlier connection. A remote
     /// workspace on another host is closed.
     pub(crate) fn ssh_connect(&mut self, destination: &str) {
+        self.remote.cancel_opening();
         let workspace_stays = self
             .remote
             .workspace
@@ -818,8 +884,6 @@ impl App {
                 return;
             }
         }
-        self.remote.pending_open = None;
-        self.remote.deploy.open_after = None;
         if !workspace_stays {
             self.stop_forwards();
         }
@@ -840,14 +904,13 @@ impl App {
 
     /// Disconnects, cancelling an attempt or retry in progress, and closes the remote workspace.
     pub(crate) fn ssh_disconnect(&mut self) {
+        self.remote.cancel_opening();
         if self.remote.workspace.is_some() {
             self.remote_close();
             if self.remote.workspace.is_some() {
                 return;
             }
         }
-        self.remote.pending_open = None;
-        self.remote.deploy.open_after = None;
         self.stop_forwards();
         match self.remote.connection.take() {
             Some(mut conn) => {
@@ -892,22 +955,61 @@ impl App {
         } else {
             host_folder(typed, &caps.home)
         };
-        if let Err(err) =
-            self.open_workspace(&destination, server, &pending.key, &root, windows, link)
-        {
-            self.notify(t!("remote workspace not opened: {err}", err));
+        if root.split('/').any(|part| part == "..") {
+            self.notify(t!("write the folder {root} without ..", root));
+            return;
         }
+        let files = match (self.remote.open_files)(link, &root) {
+            Ok(files) => files,
+            Err(err) => {
+                self.notify(t!("remote workspace not opened: {err}", err));
+                return;
+            }
+        };
+        let (listed, result) = mpsc::channel();
+        let listing = Arc::clone(&files);
+        let shown_destination = destination.clone();
+        let shown_root = root.clone();
+        std::thread::spawn(move || {
+            let answer = listing
+                .list_dir_now(&robotou_core::workspace_fs::RelPath::root())
+                .map(drop)
+                .map_err(|e| {
+                    t!(
+                        "cannot open {destination}:{root}: {e}",
+                        destination = shown_destination,
+                        root = shown_root,
+                        e
+                    )
+                });
+            let _ = listed.send(answer);
+        });
+        let folder = format!("{destination}:{root}");
+        self.remote.opening = Some(OpeningWorkspace {
+            request: self.remote.open_request,
+            pending,
+            destination,
+            server,
+            root,
+            windows,
+            connection_generation: conn.generation(),
+            files,
+            listed: result,
+        });
+        self.notify(t!("opening {folder}…", folder));
     }
 
-    fn open_workspace(
-        &mut self,
-        destination: &str,
-        server: Option<String>,
-        key: &str,
-        root: &str,
-        windows: bool,
-        link: Option<Arc<robotou_remote::HostLink>>,
-    ) -> Result<(), String> {
+    fn open_workspace(&mut self, opening: OpeningWorkspace) -> Result<(), String> {
+        let OpeningWorkspace {
+            pending,
+            destination,
+            server,
+            root,
+            windows,
+            files,
+            ..
+        } = opening;
+        let PendingOpen { key, terminals, .. } = pending;
         if self.replace_is_applying() {
             return Err(t!("replacements are still being applied"));
         }
@@ -923,7 +1025,6 @@ impl App {
             .ok_or_else(|| t!("no data directory for the remote cache"))?;
         private_dir(&base)
             .map_err(|e| t!("cannot create {base}: {e}", base = base.display(), e))?;
-        let files = (self.remote.open_files)(link, root)?;
         let generation = files.host_link().map_or_else(
             || {
                 self.remote
@@ -933,18 +1034,7 @@ impl App {
             },
             |link| link.generation(),
         );
-        // A mistyped folder is said so, not opened as an empty tree.
-        files
-            .list_dir_now(&robotou_core::workspace_fs::RelPath::root())
-            .map_err(|e| {
-                t!(
-                    "cannot open {destination}:{root}: {e}",
-                    destination,
-                    root,
-                    e
-                )
-            })?;
-        let cache_root = cache_dir(&base, key, root);
+        let cache_root = cache_dir(&base, &key, &root);
         let mut same_host_keys: Vec<String> = self
             .remote
             .hosts
@@ -955,7 +1045,7 @@ impl App {
         same_host_keys.push(key.to_string());
         same_host_keys.sort();
         same_host_keys.dedup();
-        check_and_remember_workspace(&base, destination, key, root, &same_host_keys)?;
+        check_and_remember_workspace(&base, &destination, &key, &root, &same_host_keys)?;
         std::fs::create_dir_all(&cache_root).map_err(|e| {
             t!(
                 "cannot create {cache_root}: {e}",
@@ -973,6 +1063,8 @@ impl App {
         let previous = match self.remote.workspace.take() {
             Some(mut ws) => {
                 self.close_remote_terminals(&ws.terminals);
+                self.stop_host_debugging();
+                self.stop_forwards();
                 std::mem::take(&mut ws.local_panes)
             }
             None => [self.docks.files, self.docks.git]
@@ -989,7 +1081,7 @@ impl App {
                 let git_host = Arc::new(robotou_remote::git::HostGit::through_server(
                     link,
                     &cache_root,
-                    root,
+                    &root,
                 ));
                 // The editor's change marks for the workspace's files, from git on the host.
                 robotou_git::use_marks_host(Some((cache_root.clone(), git_host.clone())));
@@ -1004,7 +1096,7 @@ impl App {
         self.panes.insert(self.docks.git, Box::new(git));
         // Language servers for the workspace's files run on the host, through its server.
         let spawner = match file_ops.host_link() {
-            Some(link) => server_lsp_spawner(link, root, windows, &cache_root),
+            Some(link) => server_lsp_spawner(link, &root, windows, &cache_root),
             None => no_lsp_spawner(),
         };
         self.lsp.set_remote(cache_root.clone(), spawner);
@@ -1080,7 +1172,7 @@ impl App {
             }
         }
         // Resumed: the terminals that were left running on the host come back.
-        for extra in std::mem::take(&mut self.remote.reopen_terminals) {
+        for extra in terminals {
             let extra = (!extra.is_empty()).then_some(extra.as_str());
             if let Err(why) = self.open_remote_terminal_named(extra, false) {
                 self.notify(why);
@@ -1341,7 +1433,7 @@ impl App {
 
     /// `quit` in a remote workspace: its terminals on the host end too (best effort, through
     /// the host's server), and are not reopened at the next start.
-    pub(crate) fn end_remote_terminals(&mut self) {
+    pub(crate) fn end_remote_terminals(&mut self, deadline: std::time::Instant) {
         let Some(ws) = self.remote.workspace.as_mut() else {
             return;
         };
@@ -1371,7 +1463,10 @@ impl App {
                 }
             }
         });
-        let _ = ended.recv_timeout(QUIT_WAIT);
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if !left.is_zero() {
+            let _ = ended.recv_timeout(left);
+        }
     }
 
     /// Tells the SQL panes whether a remote workspace is open: then a database their form names
@@ -1412,6 +1507,7 @@ impl App {
 
     /// `remote close`: back to the local files tree. The connection stays.
     pub(crate) fn remote_close(&mut self) {
+        self.remote.cancel_opening();
         if self.replace_is_applying() {
             self.notify(t!("replacements are still being applied"));
             return;
@@ -1463,6 +1559,55 @@ impl App {
             .unwrap_or_else(|| self.files_root())
     }
 
+    /// Takes a completed root listing and, if it still belongs to the current request and
+    /// connection, switches workspaces now.
+    fn poll_opening_workspace(&mut self) -> bool {
+        let answer = match self.remote.opening.as_ref() {
+            Some(opening) => match opening.listed.try_recv() {
+                Ok(answer) => Some(answer),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Err(t!("the folder listing stopped")))
+                }
+            },
+            None => None,
+        };
+        let Some(answer) = answer else {
+            return false;
+        };
+        let Some(mut opening) = self.remote.opening.take() else {
+            return false;
+        };
+        if opening.request != self.remote.open_request {
+            return true;
+        }
+        let current_generation = self.remote.connection.as_ref().and_then(|connection| {
+            (connection.destination() == opening.destination
+                && matches!(connection.state(), ConnectionState::Connected(_)))
+            .then(|| connection.generation())
+        });
+        let Some(current_generation) = current_generation else {
+            opening.pending.root = Some(opening.root);
+            self.remote.pending_open = Some(opening.pending);
+            return true;
+        };
+        if current_generation != opening.connection_generation {
+            // The answer may belong to the stream that ended. List once on its successor.
+            opening.pending.root = Some(opening.root);
+            self.remote.pending_open = Some(opening.pending);
+            return true;
+        }
+        match answer {
+            Err(err) => self.notify(t!("remote workspace not opened: {err}", err)),
+            Ok(()) => {
+                if let Err(err) = self.open_workspace(opening) {
+                    self.notify(t!("remote workspace not opened: {err}", err));
+                }
+            }
+        }
+        true
+    }
+
     /// Applies connection results and finished fetches, and reports whether the screen must be
     /// redrawn.
     pub(crate) fn poll_remote(&mut self) -> bool {
@@ -1471,6 +1616,7 @@ impl App {
             conn.poll();
         }
         self.remote.share_workspace_link();
+        dirty |= self.remote.retry_opening_on_successor();
         if self.remote.workspace_generation_changed() {
             dirty = true;
             if let Some(workspace) = self.remote.workspace.as_mut() {
@@ -1491,10 +1637,9 @@ impl App {
         }
         dirty |= self.ask_for_login();
         if self.remote.pending_open.is_some() {
-            let before = self.remote.workspace.is_some();
             self.open_pending_workspace();
-            dirty |= before != self.remote.workspace.is_some();
         }
+        dirty |= self.poll_opening_workspace();
         dirty |= self.poll_remote_files();
         let saves_reported =
             self.remote.workspace.as_ref().is_some_and(|workspace| {

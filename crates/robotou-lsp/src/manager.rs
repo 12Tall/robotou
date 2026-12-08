@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use robotou_core::t;
@@ -26,8 +27,10 @@ use crate::translate::{self, TextOf};
 pub const STOP_GRACE: Duration = Duration::from_secs(1);
 
 /// Starts a client for a command, in a directory, reporting to the given channel.
-pub type Spawner =
-    Box<dyn FnMut(ClientId, &[String], &Path, Sender<(ClientId, Incoming)>) -> io::Result<Client>>;
+pub type Spawner = Box<
+    dyn FnMut(ClientId, &[String], &Path, Sender<(ClientId, Incoming)>) -> io::Result<Client>
+        + Send,
+>;
 
 /// Where a server is in its life.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,6 +83,40 @@ struct Server {
     last_error: Option<String>,
 }
 
+/// The host was not reached, or its connection ended during the start (which ends the process
+/// too): the server starts once the connection is back.
+fn waits_for_connection(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::ConnectionAborted
+    )
+}
+
+/// A remotely spawned client. If nobody accepts it, stop it away from the UI thread.
+struct SpawnedClient(Option<Client>);
+
+impl SpawnedClient {
+    fn take(mut self) -> Client {
+        self.0.take().expect("spawned client")
+    }
+}
+
+impl Drop for SpawnedClient {
+    fn drop(&mut self) {
+        if let Some(client) = self.0.take() {
+            std::thread::spawn(move || client.stop(STOP_GRACE));
+        }
+    }
+}
+
+struct SpawnResult {
+    id: ClientId,
+    key: Key,
+    name: String,
+    recovery: u64,
+    result: io::Result<SpawnedClient>,
+}
+
 /// The language servers of one workspace.
 pub struct LspManager {
     config: LspConfig,
@@ -87,6 +124,8 @@ pub struct LspManager {
     spawner: Spawner,
     events_tx: Sender<(ClientId, Incoming)>,
     events_rx: Receiver<(ClientId, Incoming)>,
+    spawns_tx: Sender<SpawnResult>,
+    spawns_rx: Receiver<SpawnResult>,
     next_client: ClientId,
     servers: HashMap<Key, Server>,
     client_keys: HashMap<ClientId, Key>,
@@ -95,9 +134,11 @@ pub struct LspManager {
     unavailable: HashSet<Key>,
     /// Remote servers waiting for the host connection before another start is tried.
     deferred: HashSet<Key>,
+    /// The latest connection recovery notification.
+    remote_recovery: u64,
     /// The root of a remote workspace's cache and how its servers start (on the host): files
     /// under it belong to that root and its servers.
-    remote: Option<(PathBuf, Spawner)>,
+    remote: Option<(PathBuf, Arc<Mutex<Spawner>>)>,
     out: Vec<LspReply>,
 }
 
@@ -117,18 +158,22 @@ impl LspManager {
     /// A manager that starts servers with `spawner`. `workspace` is the fallback project root.
     pub fn with_spawner(config: LspConfig, workspace: PathBuf, spawner: Spawner) -> LspManager {
         let (events_tx, events_rx) = channel();
+        let (spawns_tx, spawns_rx) = channel();
         LspManager {
             config,
             workspace,
             spawner,
             events_tx,
             events_rx,
+            spawns_tx,
+            spawns_rx,
             next_client: 1,
             servers: HashMap::new(),
             client_keys: HashMap::new(),
             docs: HashMap::new(),
             unavailable: HashSet::new(),
             deferred: HashSet::new(),
+            remote_recovery: 0,
             remote: None,
             out: Vec::new(),
         }
@@ -180,6 +225,9 @@ impl LspManager {
     /// Reads everything the servers have said since the last poll and returns the replies. Never
     /// waits.
     pub fn poll(&mut self) -> Vec<LspReply> {
+        while let Ok(result) = self.spawns_rx.try_recv() {
+            self.finish_remote_spawn(result);
+        }
         while let Ok((client_id, incoming)) = self.events_rx.try_recv() {
             self.handle(client_id, incoming);
         }
@@ -206,10 +254,11 @@ impl LspManager {
     /// is ready. Clears the "not installed" mark for the language.
     pub fn restart(&mut self, language: &str, root: &Path) {
         let key = (language.to_string(), root.to_path_buf());
+        let remote = self.is_remote_key(&key);
         if let Some(server) = self.servers.remove(&key) {
             self.client_keys.retain(|_, known| *known != key);
             if let Some(client) = server.client {
-                client.stop(STOP_GRACE);
+                stop_client(client, remote);
             }
         }
         self.unavailable.remove(&key);
@@ -221,7 +270,7 @@ impl LspManager {
     /// and its servers start with `spawner` (on the host). Replaces an earlier remote workspace.
     pub fn set_remote(&mut self, cache_root: PathBuf, spawner: Spawner) {
         self.clear_remote();
-        self.remote = Some((cache_root, spawner));
+        self.remote = Some((cache_root, Arc::new(Mutex::new(spawner))));
     }
 
     /// Stops the remote workspace's servers and forgets its documents.
@@ -239,7 +288,7 @@ impl LspManager {
             if let Some(server) = self.servers.remove(&key) {
                 self.client_keys.retain(|_, known| *known != key);
                 if let Some(client) = server.client {
-                    client.stop(STOP_GRACE);
+                    stop_client(client, true);
                 }
             }
             self.unavailable.remove(&key);
@@ -271,6 +320,7 @@ impl LspManager {
         let Some(root) = self.remote.as_ref().map(|(root, _)| root.clone()) else {
             return;
         };
+        self.remote_recovery = self.remote_recovery.wrapping_add(1);
         let mut languages: Vec<String> = self
             .servers
             .iter_mut()
@@ -304,9 +354,13 @@ impl LspManager {
     /// Shuts every server down: `shutdown` and `exit`, then kill after [`STOP_GRACE`].
     pub fn shutdown_all(&mut self) {
         self.client_keys.clear();
-        for (_, server) in self.servers.drain() {
+        let remote_root = self.remote.as_ref().map(|(root, _)| root.clone());
+        for (key, server) in self.servers.drain() {
             if let Some(client) = server.client {
-                client.stop(STOP_GRACE);
+                stop_client(
+                    client,
+                    remote_root.as_ref().is_some_and(|root| *root == key.1),
+                );
             }
         }
     }
@@ -425,8 +479,7 @@ impl LspManager {
             .is_some_and(|server| server.state == ServerState::Running)
     }
 
-    /// Starts the server for a key. Returns false when there is none to start, or it could not
-    /// be spawned (then a status reply says why, once per language).
+    /// Starts the server for a key. Remote process creation finishes through [`Self::poll`].
     fn start(&mut self, key: &Key) -> bool {
         let language = key.0.clone();
         if self.unavailable.contains(key) || self.deferred.contains(key) {
@@ -438,17 +491,100 @@ impl LspManager {
         };
         let id = self.next_client;
         self.next_client += 1;
-        let is_remote = self.remote.as_ref().is_some_and(|(root, _)| root == &key.1);
-        let spawner = match &mut self.remote {
-            Some((root, spawner)) if *root == key.1 => spawner,
-            _ => &mut self.spawner,
+        let remote = self
+            .remote
+            .as_ref()
+            .and_then(|(root, spawner)| (*root == key.1).then(|| Arc::clone(spawner)));
+        if let Some(spawner) = remote {
+            self.client_keys.insert(id, key.clone());
+            self.servers.insert(
+                key.clone(),
+                Server {
+                    id,
+                    client: None,
+                    state: ServerState::Starting,
+                    encoding: Encoding::Utf16,
+                    incremental: false,
+                    queued: Vec::new(),
+                    last_error: None,
+                },
+            );
+            let result = self.spawns_tx.clone();
+            let events = self.events_tx.clone();
+            let key = key.clone();
+            let cwd = key.1.clone();
+            let name = argv[0].clone();
+            let recovery = self.remote_recovery;
+            std::thread::spawn(move || {
+                let spawned =
+                    spawner.lock().unwrap_or_else(PoisonError::into_inner)(id, &argv, &cwd, events)
+                        .map(|client| SpawnedClient(Some(client)));
+                let _ = result.send(SpawnResult {
+                    id,
+                    key,
+                    name,
+                    recovery,
+                    result: spawned,
+                });
+            });
+            return true;
+        }
+        match (self.spawner)(id, &argv, &key.1, self.events_tx.clone()) {
+            Ok(client) => {
+                self.install_client(key, id, client);
+                true
+            }
+            Err(err) => {
+                self.spawn_failed(key, &argv[0], err, false);
+                false
+            }
+        }
+    }
+
+    fn install_client(&mut self, key: &Key, id: ClientId, mut client: Client) {
+        let state = if client
+            .request(
+                "initialize",
+                translate::initialize_params(&key.1),
+                PendingKind::Initialize,
+            )
+            .is_some()
+        {
+            ServerState::Starting
+        } else {
+            ServerState::Failed(t!("could not send initialize"))
         };
-        match spawner(id, &argv, &key.1, self.events_tx.clone()) {
-            Ok(mut client) => {
+        self.client_keys.insert(id, key.clone());
+        self.servers.insert(
+            key.clone(),
+            Server {
+                id,
+                client: Some(client),
+                state,
+                encoding: Encoding::Utf16,
+                incremental: false,
+                queued: Vec::new(),
+                last_error: None,
+            },
+        );
+    }
+
+    fn finish_remote_spawn(&mut self, spawned: SpawnResult) {
+        let current = self.servers.get(&spawned.key).is_some_and(|server| {
+            server.id == spawned.id
+                && server.client.is_none()
+                && server.state == ServerState::Starting
+        });
+        if !current {
+            return;
+        }
+        match spawned.result {
+            Ok(client) => {
+                let mut client = client.take();
                 let state = if client
                     .request(
                         "initialize",
-                        translate::initialize_params(&key.1),
+                        translate::initialize_params(&spawned.key.1),
                         PendingKind::Initialize,
                     )
                     .is_some()
@@ -457,37 +593,39 @@ impl LspManager {
                 } else {
                     ServerState::Failed(t!("could not send initialize"))
                 };
-                self.client_keys.insert(id, key.clone());
-                self.servers.insert(
-                    key.clone(),
-                    Server {
-                        id,
-                        client: Some(client),
-                        state,
-                        encoding: Encoding::Utf16,
-                        incremental: false,
-                        queued: Vec::new(),
-                        last_error: None,
-                    },
-                );
-                true
+                if let Some(server) = self.servers.get_mut(&spawned.key) {
+                    server.client = Some(client);
+                    server.state = state;
+                }
             }
             Err(err) => {
-                if is_remote && err.kind() == io::ErrorKind::WouldBlock {
-                    self.deferred.insert(key.clone());
+                self.servers.remove(&spawned.key);
+                self.client_keys.remove(&spawned.id);
+                if waits_for_connection(&err) && spawned.recovery != self.remote_recovery {
+                    self.start(&spawned.key);
                 } else {
-                    self.unavailable.insert(key.clone());
+                    self.spawn_failed(&spawned.key, &spawned.name, err, true);
                 }
-                let name = argv[0].clone();
-                let message = if err.kind() == io::ErrorKind::NotFound {
-                    t!("{name} not found", name)
-                } else {
-                    t!("{name} failed to start: {err}", name, err)
-                };
-                self.out.push(LspReply::Status { message });
-                false
             }
         }
+    }
+
+    fn spawn_failed(&mut self, key: &Key, name: &str, err: io::Error, remote: bool) {
+        if remote && waits_for_connection(&err) {
+            self.deferred.insert(key.clone());
+        } else {
+            self.unavailable.insert(key.clone());
+        }
+        let message = if err.kind() == io::ErrorKind::NotFound {
+            t!("{name} not found", name)
+        } else {
+            t!("{name} failed to start: {err}", name, err)
+        };
+        self.out.push(LspReply::Status { message });
+    }
+
+    fn is_remote_key(&self, key: &Key) -> bool {
+        self.remote.as_ref().is_some_and(|(root, _)| *root == key.1)
     }
 
     fn handle(&mut self, client_id: ClientId, incoming: Incoming) {
@@ -539,6 +677,7 @@ impl LspManager {
     }
 
     fn on_initialized(&mut self, key: &Key, result: Result<Value, RpcError>) {
+        let remote = self.is_remote_key(key);
         let Some(server) = self.servers.get_mut(key) else {
             return;
         };
@@ -548,8 +687,11 @@ impl LspManager {
                 let message = t!("initialize failed: {message}", message = err.message);
                 server.state = ServerState::Failed(message.clone());
                 server.last_error = Some(message.clone());
-                server.client = None;
+                let client = server.client.take();
                 server.queued.clear();
+                if let Some(client) = client {
+                    stop_client(client, remote);
+                }
                 self.out.push(LspReply::Status {
                     message: format!("{}: {message}", key.0),
                 });
@@ -806,6 +948,14 @@ impl LspManager {
 impl Drop for LspManager {
     fn drop(&mut self) {
         self.shutdown_all();
+    }
+}
+
+fn stop_client(client: Client, remote: bool) {
+    if remote {
+        std::thread::spawn(move || client.stop(STOP_GRACE));
+    } else {
+        client.stop(STOP_GRACE);
     }
 }
 

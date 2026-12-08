@@ -5,7 +5,7 @@
 //! plain `robotou` starts with.
 
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use robotou_core::i18n::tr;
 use robotou_core::t;
@@ -482,6 +482,9 @@ impl App {
                 files = unsaved.join(", ")
             ));
         }
+        let deadline = Instant::now() + crate::remote::QUIT_WAIT;
+        self.remote.cancel_opening();
+        self.cancel_debug_start_before(deadline);
         // Only now: this stops running SQL.
         self.prepare_panes_to_close();
         if let Some(connection) = self.remote.connection.as_mut() {

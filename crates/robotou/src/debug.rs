@@ -10,7 +10,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
 
 use robotou_core::t;
 use robotou_core::{
@@ -28,13 +29,17 @@ pub type SpawnAdapter =
 
 /// Starts a debug adapter on the remote workspace's host, through its server: the link, the
 /// adapter's command, the folder on the host, whether it is Windows, the path map.
-pub type SpawnOnHost = fn(
-    &Arc<robotou_remote::HostLink>,
-    &[String],
-    &str,
-    bool,
-    Option<Arc<UriMap>>,
-) -> io::Result<DapClient>;
+pub type SpawnOnHost = Arc<
+    dyn Fn(
+            &Arc<robotou_remote::HostLink>,
+            &[String],
+            &str,
+            bool,
+            Option<Arc<UriMap>>,
+        ) -> io::Result<DapClient>
+        + Send
+        + Sync,
+>;
 
 /// Starts a debug adapter on this machine, through its server.
 pub fn spawn_here(
@@ -50,6 +55,13 @@ pub fn spawn_here(
 /// The adapter used: gdb's built-in DAP server (GDB 14 or later).
 pub const GDB_DAP: [&str; 4] = ["gdb", "-q", "-i", "dap"];
 
+/// An adapter that is being started on the host.
+struct PendingDebug {
+    result: mpsc::Receiver<io::Result<DapClient>>,
+    words: Vec<String>,
+    launch: serde_json::Value,
+}
+
 /// Debugging state the app keeps.
 pub struct DebugState {
     /// The current or last session; kept after it ends, for its output and exit status.
@@ -62,6 +74,10 @@ pub struct DebugState {
     pub spawn: SpawnAdapter,
     /// Starts the adapter on the host; a fake in tests.
     pub spawn_on_host: SpawnOnHost,
+    /// A remote adapter whose process is being started.
+    pending: Option<PendingDebug>,
+    /// Cancelled starts: each ends once its process was told to stop, or there is none.
+    cancelled: Vec<mpsc::Receiver<()>>,
     /// The program and arguments last started, for F5 with no session.
     last: Option<Vec<String>>,
     /// The session was paused at a known place at the last poll, so a new pause is shown once.
@@ -86,13 +102,13 @@ impl DebugState {
                 spawn_here
             },
             spawn_on_host: if cfg!(test) {
-                |_, _, _, _, _| {
+                Arc::new(|_, _, _, _, _| {
                     Err(io::Error::other(
                         "this test did not set DebugState::spawn_on_host",
                     ))
-                }
+                })
             } else {
-                |link, argv, root, windows, map| {
+                Arc::new(|link, argv, root, windows, map| {
                     let (started, status) = robotou_remote::server_process::start_kept_on_host(
                         link, argv, root, windows,
                     )?;
@@ -107,8 +123,10 @@ impl DebugState {
                         }
                         None => client,
                     })
-                }
+                })
             },
+            pending: None,
+            cancelled: Vec::new(),
             last: None,
             was_paused: false,
             on_host: false,
@@ -119,7 +137,7 @@ impl DebugState {
 
     /// A session runs (paused or not).
     fn active(&self) -> bool {
-        self.session.as_ref().is_some_and(|s| !s.ended())
+        self.pending.is_some() || self.session.as_ref().is_some_and(|s| !s.ended())
     }
 
     fn marks(&self) -> DebugMarks {
@@ -165,7 +183,12 @@ impl DebugState {
             .collect();
         let Some(session) = &self.session else {
             return DebugView {
-                status: t!("No debug session."),
+                status: if self.pending.is_some() {
+                    t!("starting…")
+                } else {
+                    t!("No debug session.")
+                },
+                active: self.pending.is_some(),
                 breakpoints,
                 ..DebugView::default()
             };
@@ -251,7 +274,9 @@ impl App {
             "debug.step_out" => self.with_session(Session::step_out),
             "debug.pause" => self.with_session(Session::pause),
             "debug.stop" => {
-                if let Some(session) = self.debug.session.as_mut().filter(|s| !s.ended()) {
+                if self.debug.pending.is_some() {
+                    self.cancel_debug_start();
+                } else if let Some(session) = self.debug.session.as_mut().filter(|s| !s.ended()) {
                     session.stop();
                     self.debug_changed();
                 } else {
@@ -331,6 +356,7 @@ impl App {
                 program = program.display()
             ));
         }
+        self.cancel_debug_start();
         if let Some(mut old) = self.debug.session.take() {
             old.stop();
         }
@@ -339,13 +365,25 @@ impl App {
             "args": &words[1..],
             "cwd": root,
         });
-        let started = match &host {
-            Some((link, host_root, windows)) => {
-                (self.debug.spawn_on_host)(link, &self.debug.adapter, host_root, *windows, map)
-            }
-            None => (self.debug.spawn)(self.local_link.as_ref(), &self.debug.adapter, &root),
-        };
-        let client = match started {
+        if let Some((link, host_root, windows)) = host {
+            let (sent, result) = mpsc::channel();
+            let spawn = Arc::clone(&self.debug.spawn_on_host);
+            let adapter = self.debug.adapter.clone();
+            std::thread::spawn(move || {
+                let _ = sent.send(spawn(&link, &adapter, &host_root, windows, map));
+            });
+            self.debug.pending = Some(PendingDebug {
+                result,
+                words,
+                launch,
+            });
+            self.debug.was_paused = false;
+            self.open_debug_pane();
+            self.debug_changed();
+            return;
+        }
+        let client = match (self.debug.spawn)(self.local_link.as_ref(), &self.debug.adapter, &root)
+        {
             Ok(client) => client,
             Err(err) => {
                 return self.notify(t!(
@@ -363,7 +401,7 @@ impl App {
             .collect();
         self.debug.session = Some(Session::start(client, launch, wanted));
         self.debug.last = Some(words);
-        self.debug.on_host = host.is_some();
+        self.debug.on_host = false;
         self.debug.was_paused = false;
         self.open_debug_pane();
         self.debug_changed();
@@ -430,9 +468,38 @@ impl App {
         self.debug_changed();
     }
 
+    /// Cancels a start on the host. A worker stops the process when it comes.
+    pub(crate) fn cancel_debug_start(&mut self) {
+        let Some(pending) = self.debug.pending.take() else {
+            return;
+        };
+        let (done, stopped) = mpsc::channel();
+        std::thread::spawn(move || {
+            if let Ok(Ok(client)) = pending.result.recv() {
+                client.stop(Duration::ZERO);
+            }
+            let _ = done.send(());
+        });
+        self.debug
+            .cancelled
+            .retain(|start| matches!(start.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        self.debug.cancelled.push(stopped);
+        self.debug_changed();
+    }
+
+    /// Before leaving: cancels a start and waits, at most until `deadline`, until the processes of
+    /// all cancelled ones were told to stop. The workers end with the app.
+    pub(crate) fn cancel_debug_start_before(&mut self, deadline: Instant) {
+        self.cancel_debug_start();
+        for start in std::mem::take(&mut self.debug.cancelled) {
+            let _ = start.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+        }
+    }
+
     /// The remote workspace closes: a session on its host stops (gdb would be left running
     /// there), and F5 no longer starts the host's program.
     pub(crate) fn stop_host_debugging(&mut self) {
+        self.cancel_debug_start();
         if !self.debug.on_host {
             return;
         }
@@ -446,7 +513,44 @@ impl App {
 
     /// Handles what the adapter sent; true when something changed.
     pub(crate) fn poll_debug(&mut self) -> bool {
-        let changed = self.debug.session.as_mut().is_some_and(Session::poll);
+        let pending =
+            self.debug
+                .pending
+                .as_ref()
+                .and_then(|pending| match pending.result.try_recv() {
+                    Ok(result) => Some(result),
+                    Err(mpsc::TryRecvError::Empty) => None,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        Some(Err(io::Error::other(t!("the debugger start stopped"))))
+                    }
+                });
+        let mut changed = false;
+        if let Some(result) = pending {
+            let pending = self.debug.pending.take().expect("pending debugger start");
+            match result {
+                Ok(client) => {
+                    let wanted = self
+                        .debug
+                        .breakpoints
+                        .iter()
+                        .map(|(path, lines)| (path.clone(), lines.iter().copied().collect()))
+                        .collect();
+                    self.debug.session = Some(Session::start(client, pending.launch, wanted));
+                    self.debug.last = Some(pending.words);
+                    self.debug.on_host = true;
+                }
+                Err(err) => {
+                    self.notify(t!(
+                        "cannot start the debugger ({adapter}): {err}",
+                        adapter = self.debug.adapter.join(" "),
+                        err
+                    ));
+                }
+            }
+            self.debug_changed();
+            changed = true;
+        }
+        changed |= self.debug.session.as_mut().is_some_and(Session::poll);
         if changed {
             self.debug_changed();
         }

@@ -1884,13 +1884,16 @@ impl App {
                         return Ok(());
                     }
                 }
+                let deadline = Instant::now() + crate::remote::QUIT_WAIT;
+                self.remote.cancel_opening();
+                self.cancel_debug_start_before(deadline);
                 if id == "app.quit" {
                     // Quit ends debuggers and the terminals kept here and on the host.
                     if let Some(session) = self.debug.session.as_mut().filter(|s| !s.ended()) {
                         session.stop_now();
                     }
                     self.run_on_terminal("term.end_kept", &[]);
-                    self.end_remote_terminals();
+                    self.end_remote_terminals(deadline);
                 } else {
                     self.detached = true;
                 }

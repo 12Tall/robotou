@@ -335,6 +335,6 @@ impl App {
     /// No answer: the status line goes on saying what the login needs, and nothing opens by itself
     /// later.
     pub(crate) fn cancel_login(&mut self) {
-        self.remote.pending_open = None;
+        self.remote.cancel_opening();
     }
 }
