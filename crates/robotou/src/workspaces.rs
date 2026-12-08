@@ -465,6 +465,10 @@ impl App {
     /// Leaves this workspace for `to`: like quitting (unsaved files are asked about first, and
     /// the session is saved), after which the main loop starts `to`.
     pub(crate) fn switch_workspace(&mut self, to: Switch) {
+        if self.replace_is_applying() {
+            self.notify(t!("replacements are still being applied"));
+            return;
+        }
         let unsaved = self.unsaved_files();
         if !unsaved.is_empty() && !self.quit_armed {
             self.quit_armed = true;
@@ -477,6 +481,7 @@ impl App {
             self.notify(t!("session not saved: {err}", err));
         }
         self.lsp.shutdown_all();
+        self.workspace_changed();
         self.switch_to = Some(to);
         self.quit = true;
     }

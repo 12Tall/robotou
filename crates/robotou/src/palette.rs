@@ -265,9 +265,14 @@ impl App {
             (Some(name), None) => name.clone(),
             (None, _) => String::new(),
         };
+        let title = if spec.id.as_str() == "project.replace" && self.remote.workspace.is_some() {
+            "Replace in files (not on hosts yet)"
+        } else {
+            &spec.title
+        };
         Row {
             group,
-            label: tr(&spec.title).to_string(),
+            label: tr(title).to_string(),
             detail,
             key: self.keymap.chord_for(&spec.id.0).unwrap_or_default(),
             action: Action::Command {

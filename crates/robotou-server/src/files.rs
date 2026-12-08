@@ -112,12 +112,15 @@ pub fn mkdir(path: &str) -> io::Result<()> {
 
 /// Moves `from` to `to`, never over something.
 pub fn rename(from: &str, to: &str) -> io::Result<()> {
+    let _commit = commit_guard();
     robotou_core::workspace_fs::rename_local(Path::new(from), Path::new(to))
 }
 
 /// Deletes `path` under `root`.
 pub fn remove(root: &str, path: &str) -> io::Result<()> {
-    robotou_core::workspace_fs::remove_local(Path::new(root), &rel(path)?)
+    let path = rel(path)?;
+    let _commit = commit_guard();
+    robotou_core::workspace_fs::remove_local(Path::new(root), &path)
 }
 
 /// Whether `path` under `root` stays there where links lead, for the agent and plugins; with
@@ -198,6 +201,13 @@ pub fn make_folders(path: &Path, mkdir: &dyn Fn(&Path) -> io::Result<()>) -> io:
 
 /// The most an [`Upload::in_place`] holds in memory.
 const MAX_IN_PLACE: usize = 256 * 1024 * 1024;
+
+fn commit_guard() -> std::sync::MutexGuard<'static, ()> {
+    static COMMIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    COMMIT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 /// A file being written.
 pub struct Upload {
@@ -292,6 +302,8 @@ impl Upload {
             }
             To::Memory(held) => (None, std::mem::take(held)),
         };
+        // Another request must not validate the same old version before this one replaces it.
+        let _commit = commit_guard();
         // In place, links are followed.
         let current = match &temp {
             Some(_) => fs::symlink_metadata(&self.target),
@@ -476,6 +488,96 @@ mod tests {
         drop(Upload::start(&path, WriteBase::Any).unwrap());
         let left: Vec<_> = fs::read_dir(dir.path()).unwrap().flatten().collect();
         assert_eq!(left.len(), 1, "{left:?}");
+    }
+
+    #[test]
+    fn simultaneous_versioned_writes_do_not_both_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        let original = format!("needle\n{}\nkeep\n", "x".repeat(1024 * 1024 - 14));
+        let base = WriteBase::Version(FileVersion {
+            size: original.len() as u64,
+            mtime: None,
+            hash: fnv1a(original.as_bytes()),
+        });
+
+        for attempt in 0..50 {
+            fs::write(&file, &original).unwrap();
+            let mut replacement = Upload::start(&s(&file), base).unwrap();
+            replacement
+                .write(original.replacen("needle", "pin", 1).as_bytes())
+                .unwrap();
+            let mut agent = Upload::in_place(&s(&file), base);
+            agent
+                .write(original.replacen("keep", "agent", 1).as_bytes())
+                .unwrap();
+            let start = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let other_start = std::sync::Arc::clone(&start);
+            let other = std::thread::spawn(move || {
+                other_start.wait();
+                replacement.commit()
+            });
+            start.wait();
+            let agent = agent.commit();
+            let replacement = other.join().unwrap();
+
+            assert!(
+                !(agent.is_ok() && replacement.is_ok()),
+                "both writes accepted the same base on attempt {attempt}"
+            );
+        }
+    }
+
+    #[test]
+    fn moves_and_removals_wait_for_a_version_checked_write() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{mpsc, Arc};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("from.txt");
+        let to = dir.path().join("to.txt");
+        let removed = dir.path().join("removed.txt");
+        fs::write(&from, "move").unwrap();
+        fs::write(&removed, "remove").unwrap();
+
+        let commit = commit_guard();
+        let (started_tx, started_rx) = mpsc::channel();
+        let rename_done = Arc::new(AtomicBool::new(false));
+        let rename_finished = Arc::clone(&rename_done);
+        let rename_started = started_tx.clone();
+        let rename_from = s(&from);
+        let rename_to = s(&to);
+        let rename_thread = std::thread::spawn(move || {
+            rename_started.send(()).unwrap();
+            let result = rename(&rename_from, &rename_to);
+            rename_finished.store(true, Ordering::SeqCst);
+            result
+        });
+        let remove_done = Arc::new(AtomicBool::new(false));
+        let remove_finished = Arc::clone(&remove_done);
+        let remove_root = s(dir.path());
+        let remove_thread = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let result = remove(&remove_root, "removed.txt");
+            remove_finished.store(true, Ordering::SeqCst);
+            result
+        });
+
+        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let rename_ran_during_commit = rename_done.load(Ordering::SeqCst);
+        let remove_ran_during_commit = remove_done.load(Ordering::SeqCst);
+        drop(commit);
+        rename_thread.join().unwrap().unwrap();
+        remove_thread.join().unwrap().unwrap();
+
+        assert!(!rename_ran_during_commit);
+        assert!(!remove_ran_during_commit);
+        assert!(!from.exists());
+        assert!(to.exists());
+        assert!(!removed.exists());
     }
 
     fn write_in_place(

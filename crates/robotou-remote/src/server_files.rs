@@ -514,13 +514,16 @@ impl HostLink {
     }
 
     /// Runs repeatable `op` on the connection. When an older connection turns out to have ended,
-    /// `op` is tried once more on a new one; a new connection that fails is not tried again. The
+    /// `op` is tried once more on a new one; a new connection that fails is not tried again. If a
+    /// new connection cannot be made, the first request still has an unknown outcome. The
     /// connection is not held while `op` runs, so requests of several threads share it.
     pub fn with<T>(&self, op: impl Fn(&Client) -> io::Result<T>) -> io::Result<T> {
         let (client, fresh) = self.client()?;
         match op(&client) {
-            Err(e) if e.kind() == io::ErrorKind::ConnectionAborted && !fresh => {
-                let (client, _) = self.client()?;
+            Err(error) if error.kind() == io::ErrorKind::ConnectionAborted && !fresh => {
+                let Ok((client, _)) = self.client() else {
+                    return Err(error);
+                };
                 op(&client)
             }
             other => other,
@@ -930,8 +933,8 @@ impl RemoteFiles for ServerFiles {
                 hash: v.hash,
             }),
         };
-        // Sent again after a lost answer, a write finds its own bytes there: not a conflict.
-        match self.link.with(|c| c.fs_write(&target, base, data)) {
+        // A lost answer leaves the write's outcome unknown, so do not hide it with a retry.
+        match self.link.with_once(|c| c.fs_write(&target, base, data)) {
             Ok(Ok(v)) => Ok(Version {
                 size: v.size,
                 mtime: v.mtime,
@@ -1017,6 +1020,72 @@ mod tests {
 
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
         assert_eq!(calls.get(), 1);
+        drop(server);
+    }
+
+    #[test]
+    fn a_failed_reconnect_keeps_the_lost_request_error() {
+        let (reader, mut server) = std::io::pipe().unwrap();
+        let welcome = robotou_server::proto::Welcome {
+            version: robotou_server::proto::VERSION,
+            server: String::new(),
+            error: None,
+            info: None,
+            can: Vec::new(),
+        };
+        robotou_server::proto::write_frame(
+            &mut server,
+            &robotou_server::proto::Frame::json(robotou_server::proto::Kind::Welcome, &welcome),
+        )
+        .unwrap();
+        let client = Client::over(reader, OneWrite(false)).unwrap();
+        let first = Mutex::new(Some(client));
+        let link = HostLink::new(move || {
+            first
+                .lock()
+                .unwrap()
+                .take()
+                .map(Link::client)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::ConnectionRefused, "cannot restart"))
+        });
+        link.client().unwrap();
+
+        let result = link.with(|client| client.info().map(drop));
+
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
+        drop(server);
+    }
+
+    #[test]
+    fn a_store_is_not_retried_after_its_connection_breaks() {
+        let (reader, mut server) = std::io::pipe().unwrap();
+        let welcome = robotou_server::proto::Welcome {
+            version: robotou_server::proto::VERSION,
+            server: String::new(),
+            error: None,
+            info: None,
+            can: Vec::new(),
+        };
+        robotou_server::proto::write_frame(
+            &mut server,
+            &robotou_server::proto::Frame::json(robotou_server::proto::Kind::Welcome, &welcome),
+        )
+        .unwrap();
+        let client = Client::over(reader, OneWrite(false)).unwrap();
+        let opened = client.clone();
+        let opens = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&opens);
+        let link = HostLink::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Ok(Link::client(opened.clone()))
+        });
+        let files = ServerFiles::new(link, "/project");
+        files.link.client().unwrap();
+
+        let result = files.store(&RelPath::parse("a.txt").unwrap(), b"new", Base::Any);
+
+        assert!(matches!(result, Err(StoreError::Failed(_))));
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
         drop(server);
     }
 

@@ -46,7 +46,7 @@ impl ProjectGit {
     }
 
     /// The project's file `rel` as the repository takes it.
-    fn file(&self, rel: &RelPath) -> PathBuf {
+    pub(crate) fn file(&self, rel: &RelPath) -> PathBuf {
         match self {
             // Git names its folder where links lead.
             ProjectGit::Here(root) => rel.to_local(&real(root)),

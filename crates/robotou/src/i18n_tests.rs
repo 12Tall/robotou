@@ -12,7 +12,7 @@ use serde_json::Value;
 use crate::app::App;
 use crate::modes::{HostPickerState, Mode};
 
-const KINDS: [PaneKind; 16] = [
+const KINDS: [PaneKind; 17] = [
     PaneKind::Editor,
     PaneKind::Files,
     PaneKind::Git,
@@ -20,6 +20,7 @@ const KINDS: [PaneKind; 16] = [
     PaneKind::Agent,
     PaneKind::Problems,
     PaneKind::Usages,
+    PaneKind::Replace,
     PaneKind::Browser,
     PaneKind::Sql,
     PaneKind::Settings,

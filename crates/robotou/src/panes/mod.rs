@@ -7,6 +7,7 @@ pub mod mail;
 pub mod otp;
 pub mod placeholder;
 mod problems;
+mod replace;
 pub(crate) mod sessions;
 pub(crate) mod settings;
 pub(crate) mod sql;
@@ -23,6 +24,7 @@ use serde_json::Value;
 
 pub use placeholder::PlaceholderPane;
 pub use problems::ProblemsPane;
+pub use replace::{ReplaceFileView, ReplaceLineView, ReplacePane};
 use robotou_core::t;
 pub use usages::UsagesPane;
 
@@ -52,6 +54,7 @@ pub fn make_pane(kind: &PaneKind, state: &Value) -> Box<dyn robotou_core::Pane> 
         PaneKind::Otp => return Box::new(otp::OtpPane::new()),
         PaneKind::Mail => return Box::new(mail::MailPane::from_state(state)),
         PaneKind::Usages => return Box::new(UsagesPane::from_state(state)),
+        PaneKind::Replace => return Box::new(ReplacePane::expired()),
         PaneKind::Placeholder(name) if name == "keys" => ("keys".into(), saved_lines(state)),
         PaneKind::Placeholder(name) if name == "empty" => {
             ("empty".into(), vec![t!("Nothing here yet.")])

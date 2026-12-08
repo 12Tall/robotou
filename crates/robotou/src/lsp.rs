@@ -97,6 +97,10 @@ impl App {
         if files.is_empty() {
             return;
         }
+        if files.iter().any(|path| self.replace_writes_path(path)) {
+            self.notify(t!("not applied: a file is being replaced"));
+            return;
+        }
         // Edits to remote files need their copies here; never apply only part of a rename.
         let missing: Vec<String> = files
             .iter()
