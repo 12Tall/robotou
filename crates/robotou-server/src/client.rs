@@ -7,7 +7,7 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
+use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -476,6 +476,70 @@ impl Client {
     /// Forgets the ended job `id`.
     pub fn job_forget(&self, id: &str) -> io::Result<()> {
         self.request(Op::JobForget { job: id.into() }).map(drop)
+    }
+
+    /// Starts `argv` in `cwd` on the server's machine and keeps it when this connection ends.
+    pub fn keep_spawn(
+        &self,
+        argv: &[String],
+        cwd: &str,
+        env: &std::collections::BTreeMap<String, String>,
+    ) -> io::Result<KeptProcess> {
+        self.open_kept(Op::KeepSpawn {
+            argv: argv.to_vec(),
+            cwd: cwd.into(),
+            env: env.clone(),
+            environment: self.environment(),
+        })
+    }
+
+    /// Takes over kept process `process`, continuing its output at the positions already read.
+    pub fn keep_attach(&self, process: &str, stdout: u64, stderr: u64) -> io::Result<KeptProcess> {
+        self.open_kept(Op::KeepAttach {
+            process: process.into(),
+            stdout,
+            stderr,
+        })
+    }
+
+    fn open_kept(&self, op: Op) -> io::Result<KeptProcess> {
+        let (channel, reply) = self.open(op)?;
+        let stderr = reply
+            .get("stderr")
+            .and_then(Value::as_u64)
+            .and_then(|id| u32::try_from(id).ok())
+            .ok_or_else(|| other("no stderr channel"))?;
+        let process = reply
+            .get("process")
+            .and_then(Value::as_str)
+            .ok_or_else(|| other("no kept process id"))?
+            .to_string();
+        Ok(KeptProcess {
+            process,
+            stderr: self.take_channel(stderr)?,
+            channel,
+            input: reply.get("input").and_then(Value::as_u64).unwrap_or(0),
+            stdout: reply.get("stdout").and_then(Value::as_u64).unwrap_or(0),
+            errors: reply.get("errors").and_then(Value::as_u64).unwrap_or(0),
+        })
+    }
+
+    /// Stops a kept process. `forget` is for an explicit stop whose output will not be resumed.
+    pub fn keep_signal(&self, process: &str, signal: Signal, forget: bool) -> io::Result<()> {
+        self.request(Op::KeepSignal {
+            process: process.into(),
+            signal,
+            forget,
+        })
+        .map(drop)
+    }
+
+    /// Forgets a kept process after its end was read.
+    pub fn keep_forget(&self, process: &str) -> io::Result<()> {
+        self.request(Op::KeepForget {
+            process: process.into(),
+        })
+        .map(drop)
     }
 
     /// Starts `argv` in `cwd` on the server's machine, with `env` added.
@@ -972,11 +1036,64 @@ impl Channel {
     /// to the sender as credit.
     pub fn recv(&self) -> io::Result<Option<ChannelEvent>> {
         let event = lock(&self.rx).recv().ok();
+        self.received(event)
+    }
+
+    /// As [`Channel::recv`], but returns `TimedOut` when nothing arrives within `wait`.
+    pub fn recv_timeout(&self, wait: Duration) -> io::Result<Option<ChannelEvent>> {
+        let event = self.recv_timeout_uncredited(wait)?;
+        self.received(event)
+    }
+
+    /// Receives without returning stream credit. A resumable reader uses this and confirms only
+    /// bytes it has actually delivered.
+    pub fn recv_timeout_uncredited(&self, wait: Duration) -> io::Result<Option<ChannelEvent>> {
+        match lock(&self.rx).recv_timeout(wait) {
+            Ok(event) => Ok(Some(event)),
+            Err(RecvTimeoutError::Disconnected) => Ok(None),
+            Err(RecvTimeoutError::Timeout) => {
+                Err(io::Error::new(io::ErrorKind::TimedOut, "no channel data"))
+            }
+        }
+    }
+
+    fn received(&self, event: Option<ChannelEvent>) -> io::Result<Option<ChannelEvent>> {
         if let Some(ChannelEvent::Data(bytes)) = &event {
             let n = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
             let _ = self.client.shared.send(&Frame::credit(self.id, n));
         }
         Ok(event)
+    }
+
+    /// Confirms bytes received without automatic credit.
+    pub fn confirm(&self, count: usize) -> io::Result<()> {
+        let count = u32::try_from(count).unwrap_or(u32::MAX);
+        self.client.shared.send(&Frame::credit(self.id, count))
+    }
+
+    /// Sends one positioned part of kept-process input. The returned number is the total credit
+    /// that proves this part reached the process.
+    pub fn send_positioned(&self, position: u64, bytes: &[u8]) -> io::Result<u64> {
+        if bytes.len() > CHUNK.saturating_sub(8) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a kept process input part is too large",
+            ));
+        }
+        let mut body = Vec::with_capacity(8 + bytes.len());
+        body.extend_from_slice(&position.to_be_bytes());
+        body.extend_from_slice(bytes);
+        if self.window.take(body.len(), None) != Taken::Yes {
+            return Err(other("the channel ended"));
+        }
+        let wanted = self.window.taken();
+        self.client.shared.send(&Frame::data(self.id, &body))?;
+        Ok(wanted)
+    }
+
+    /// Waits for the credit returned after positioned input was written.
+    pub fn wait_credited(&self, wanted: u64, wait: Duration) -> Taken {
+        self.window.wait_credited(wanted, wait)
     }
 
     /// Ends the channel from this side.
@@ -1003,6 +1120,21 @@ fn read_to_end(channel: &Channel) -> io::Result<(Vec<u8>, Closed)> {
             }
         }
     }
+}
+
+/// One attachment to a process kept by the server.
+#[derive(Clone)]
+pub struct KeptProcess {
+    /// Unguessable id needed to take the process over or stop it.
+    pub process: String,
+    pub channel: Channel,
+    pub stderr: Channel,
+    /// Input bytes that reached the process.
+    pub input: u64,
+    /// First stdout byte this attachment sends.
+    pub stdout: u64,
+    /// First stderr byte this attachment sends.
+    pub errors: u64,
 }
 
 /// A program started with [`Client::spawn`]: its input and output on `channel`, its errors on

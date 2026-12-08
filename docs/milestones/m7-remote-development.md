@@ -513,8 +513,10 @@ Gate evidence:
 
 Known limitations (M7 as delivered):
 
-- A remote debug session does not survive a lost connection (gdb runs under that `ssh`); F5
-  starts it again. The terminal does survive (tmux).
+- The later host-server work removed the remote-debug outage limitation: gdb is kept by the
+  host's robotou server and the same DAP stream resumes after reconnecting. It still does not
+  survive a restart of robotou or of that server; an unattended detached process expires after
+  two hours.
 - Remote development over a real SSH connection is verified from Linux clients only; Windows
   and macOS clients are covered by fake-host tests and the real `ssh` client check.
 - Only gdb (14+) is supported as a debugger; no lldb-dap yet.
@@ -529,9 +531,9 @@ Known limitations (M7 as delivered):
 Plan:
 
 - [x] Debugging over the Debug Adapter Protocol, with GDB's own adapter (`gdb -i dap`, GDB 14+)
-      as the first supported one. It speaks DAP over stdio, so it works like the language
-      servers: run locally, or as `ssh <host> -- gdb -i dap` in a remote workspace, with source
-      paths mapped between the cache and the host. No adapter has to be installed beyond gdb.
+      as the first supported one. It speaks DAP over stdio, so it runs locally or through the
+      host's robotou server in a remote workspace, with source paths mapped between the cache and
+      the host. No adapter has to be installed beyond gdb.
   - [x] A DAP client and session (`robotou-dap`). `DapClient` runs the adapter on its own
         threads (framing shared with the LSP crate), maps paths with the LSP crate's `UriMap`
         when given one, refuses reverse requests (`runInTerminal`), and keeps the adapter's last
@@ -570,16 +572,18 @@ Plan:
       Linux): F9, `/debug prog`, the pause in the gutter and the pane (`a = 2`, `b = 3`, both
       frames), a step, and the end with the program's output.
   - [x] Remote: the adapter on the host, paths mapped, sources fetched on demand.
-    - In a remote workspace `/debug` runs `ssh <host> -- cd <root> && exec "$SHELL" -lc 'gdb -q
-      -i dap'` (`remote::host_command`, now shared with the language servers) with the
-      cache↔host `UriMap`. The program and cwd are given as cache paths and mapped; the program
-      is only on the host, so it is not checked locally (gdb says when it is missing).
-      Closing the workspace stops the session and forgets the host program for F5.
+    - In a remote workspace `/debug` asks the host's robotou server to run `gdb -q -i dap` under
+      the login shell, with the cache↔host `UriMap`. The program and cwd are given as cache paths
+      and mapped; the program is only on the host, so it is not checked locally (gdb says when it
+      is missing). Closing the workspace stops the session and forgets the host program for F5.
     - `UriMap` now also converts separators in plain paths when the local one is `\`, so a
       Windows cache path reaches the host as `/home/…/src/a.rs` and comes back with
       backslashes (DAP uses plain paths; URIs were already fine).
-    - Known limitation: the session does not survive a lost connection (gdb runs under that
-      `ssh`); F5 starts it again.
+    - The server keeps gdb independently of the connection, retains unconfirmed positioned
+      stdout and stderr with backpressure, and suppresses repeated positioned input. A reconnect
+      takes over the same process and DAP state; an older server falls back to the original
+      non-resumable stream. The Debug pane waits during an outage, refuses controls except Stop,
+      and sends breakpoint changes after reconnecting.
     - Tests: fake host and adapter: the command line, host paths in `launch` and
       `setBreakpoints`, the pause back on the cached copy, close stops it, F5 then does not
       start the host program. Real host (opt-in `remote_debugging_on_a_real_host`, 3/3 on the

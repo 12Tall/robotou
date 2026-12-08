@@ -22,6 +22,8 @@ pub struct DebugView {
     pub active: bool,
     /// The program is paused: frames and variables are meaningful.
     pub paused: bool,
+    /// A remote adapter is waiting for its host connection.
+    pub waiting: bool,
     pub frames: Vec<DebugFrame>,
     pub selected_frame: usize,
     pub scopes: Vec<DebugScope>,

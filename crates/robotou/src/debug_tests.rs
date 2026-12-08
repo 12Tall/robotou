@@ -1,13 +1,17 @@
 //! Debugging in the app, against the fake adapter of `robotou_dap::testing`: its "program" is
 //! the file given to `debug`, run one line at a time.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
 use robotou_core::{LspPos, PaneKind};
+use serde_json::json;
 
 use crate::app::App;
 use crate::ui;
@@ -199,6 +203,127 @@ fn a_debug_run_pauses_at_breakpoints_steps_shows_variables_and_runs_again_with_f
     app.tick();
     assert!(screen(&mut app).contains("stopped"));
     assert!(app.debug.session.as_ref().is_some_and(|s| s.ended()));
+}
+
+#[test]
+fn a_lost_debug_connection_is_shown_blocks_commands_but_still_allows_stop() {
+    let (mut app, main) = debug_app("outage");
+    let lost = Arc::new(AtomicBool::new(false));
+    let watch = Arc::clone(&lost);
+    let (client, received) = robotou_dap::testing::fake_adapter();
+    let client = client.with_connection_status(
+        Arc::new(move || watch.load(Ordering::SeqCst)),
+        Arc::new(|| None),
+    );
+    let mut wanted = BTreeMap::new();
+    wanted.insert(main.clone(), vec![2]);
+    let launch = json!({"program": main, "source": main, "lines": 10});
+    let mut session = robotou_dap::Session::start(client, launch, wanted);
+    let start = Instant::now();
+    while session.current_location().map(|(_, line)| line) != Some(2) {
+        assert!(start.elapsed() < Duration::from_secs(5), "never paused");
+        session.poll();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    app.debug.session = Some(session);
+    app.execute("debug.open", Vec::new()).unwrap();
+
+    lost.store(true, Ordering::SeqCst);
+    app.tick();
+    let shown = screen(&mut app);
+    assert!(
+        shown.contains("connection lost; debug session is waiting"),
+        "{shown}"
+    );
+    let pane = app.find_center_pane(&PaneKind::Debug).unwrap();
+    let tools = app.panes[&pane].toolbar();
+    assert!(
+        !tools
+            .iter()
+            .find(|tool| tool.command == "debug.continue")
+            .unwrap()
+            .enabled
+    );
+    assert!(
+        tools
+            .iter()
+            .find(|tool| tool.command == "debug.stop")
+            .unwrap()
+            .enabled
+    );
+
+    app.execute("debug.step_over", Vec::new()).unwrap();
+    assert_eq!(
+        notice(&app),
+        "debug connection lost; the session is waiting"
+    );
+    assert!(!app.debug.session.as_ref().unwrap().ended());
+    breakpoint_at(&mut app, &main, 8);
+    lost.store(false, Ordering::SeqCst);
+    wait(&mut app, "the outage breakpoint was not sent", |_| {
+        robotou_dap::testing::commands(&received)
+            .iter()
+            .filter(|command| *command == "setBreakpoints")
+            .count()
+            == 2
+    });
+    assert_eq!(
+        app.debug
+            .session
+            .as_ref()
+            .and_then(|session| session.current_location().map(|(_, line)| line)),
+        Some(2),
+        "the pause survived reconnecting"
+    );
+
+    lost.store(true, Ordering::SeqCst);
+    app.tick();
+    app.execute("debug.stop", Vec::new()).unwrap();
+    assert!(app.debug.session.as_ref().unwrap().ended());
+}
+
+#[test]
+fn a_waiting_debug_session_is_in_the_status_with_the_editor_focused() {
+    let (mut app, main) = debug_app("waiting-status");
+    let (client, _) = robotou_dap::testing::fake_adapter();
+    let lost = Arc::new(AtomicBool::new(false));
+    let watch = Arc::clone(&lost);
+    let client = client.with_connection_status(
+        Arc::new(move || watch.load(Ordering::SeqCst)),
+        Arc::new(|| None),
+    );
+    let mut wanted = BTreeMap::new();
+    wanted.insert(main.clone(), vec![2]);
+    let launch = json!({"program": main, "source": main, "lines": 10});
+    let mut session = robotou_dap::Session::start(client, launch, wanted);
+    let start = Instant::now();
+    while session.current_location().map(|(_, line)| line) != Some(2) {
+        assert!(start.elapsed() < Duration::from_secs(5), "never paused");
+        session.poll();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    app.debug.session = Some(session);
+    app.execute("debug.open", Vec::new()).unwrap();
+    app.open_place(&main, LspPos::new(1, 0));
+
+    lost.store(true, Ordering::SeqCst);
+    app.tick();
+    let shown = screen(&mut app);
+    let status = shown.lines().last().unwrap_or_default();
+    assert!(status.contains("debug waiting"), "{status}");
+    app.debug.session.as_mut().unwrap().stop();
+}
+
+#[test]
+fn quitting_stops_the_debugger_before_the_app_leaves() {
+    let (mut app, main) = debug_app("quit");
+    breakpoint_at(&mut app, &main, 5);
+    app.execute("debug.start", vec!["src/main.rs".into()])
+        .unwrap();
+    wait(&mut app, "never paused", |app| paused_line(app) == Some(5));
+    app.execute("app.quit", Vec::new()).unwrap();
+    assert!(app.quit);
+    assert!(app.debug.session.as_ref().unwrap().ended());
 }
 
 #[test]

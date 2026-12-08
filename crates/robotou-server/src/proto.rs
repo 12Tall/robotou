@@ -29,12 +29,21 @@ pub const CAN_WRITE_IN_PLACE: &str = "write-in-place";
 /// [`Welcome::can`]: there is [`Op::FsRemove`].
 pub const CAN_REMOVE: &str = "remove";
 
+/// [`Welcome::can`]: a process can stay in the server and be reattached after a connection ends.
+pub const CAN_KEEP_PROCESS: &str = "keep-process";
+
 /// What is between the paths of [`Op::FsWalk`]'s joined answer. No path holds it: they are relative
 /// and have no empty part.
 pub const BETWEEN_PATHS: &str = "//";
 
 /// What this server can do.
-pub const CAN: &[&str] = &[CAN_ENVIRONMENT, CAN_PARTS, CAN_WRITE_IN_PLACE, CAN_REMOVE];
+pub const CAN: &[&str] = &[
+    CAN_ENVIRONMENT,
+    CAN_PARTS,
+    CAN_WRITE_IN_PLACE,
+    CAN_REMOVE,
+    CAN_KEEP_PROCESS,
+];
 
 /// A whole environment, for a program to run as if the client had started it. It can hold keys:
 /// it is never written to disk, and `Debug` shows only how many variables it has.
@@ -414,6 +423,34 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         environment: Option<Environment>,
     },
+    /// Starts a process that stays in this server when the connection ends. The reply opens its
+    /// input/output channel and its stderr channel, and gives an unguessable `process` id plus
+    /// the running input and output positions.
+    KeepSpawn {
+        argv: Vec<String>,
+        cwd: String,
+        #[serde(default)]
+        env: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        environment: Option<Environment>,
+    },
+    /// Shows a kept process again. `stdout` and `stderr` are the first bytes the client still
+    /// needs; the reply says how much input reached the process, so the rest can be sent again.
+    KeepAttach {
+        process: String,
+        stdout: u64,
+        stderr: u64,
+    },
+    /// Stops a kept process. With `forget`, it cannot be attached again (used for an explicit
+    /// debug stop, workspace close or quit).
+    KeepSignal {
+        process: String,
+        signal: Signal,
+        #[serde(default)]
+        forget: bool,
+    },
+    /// Forgets a kept process after its end was read.
+    KeepForget { process: String },
     /// Connects from the server's machine to `host:port` (TCP) and carries the connection on
     /// the channel of the reply ([`Opened`]): data both ways with credit. Closing the channel
     /// from the client ends what it sends (half close); the channel closes when the other side

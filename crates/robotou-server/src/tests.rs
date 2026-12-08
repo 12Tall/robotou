@@ -18,15 +18,24 @@ struct TestServer {
 
 impl TestServer {
     fn start() -> TestServer {
+        Self::start_with_kept_idle(crate::daemon::KEPT_PROCESS_IDLE)
+    }
+
+    fn start_with_kept_idle(kept_idle: Duration) -> TestServer {
         let dir = tempfile::tempdir().unwrap();
         let place = Place::at(dir.path().join("run"));
         let (ready_tx, ready_rx) = channel();
         let thread = {
             let place = place.clone();
             std::thread::spawn(move || {
-                serve(&place, Duration::from_secs(600), move || {
-                    let _ = ready_tx.send(());
-                })
+                crate::daemon::serve_with_kept_idle(
+                    &place,
+                    Duration::from_secs(600),
+                    kept_idle,
+                    move || {
+                        let _ = ready_tx.send(());
+                    },
+                )
             })
         };
         ready_rx
@@ -935,6 +944,511 @@ fn a_program_runs_with_its_input_output_errors_and_code() {
             Duration::from_secs(5)
         )
         .is_err());
+}
+
+fn send_kept(process: &crate::KeptProcess, position: &mut u64, bytes: &[u8]) {
+    for chunk in bytes.chunks(crate::proto::CHUNK - 8) {
+        let wanted = process.channel.send_positioned(*position, chunk).unwrap();
+        assert_eq!(
+            process
+                .channel
+                .wait_credited(wanted, Duration::from_secs(20)),
+            crate::window::Taken::Yes
+        );
+        *position += chunk.len() as u64;
+    }
+}
+
+fn read_kept(
+    channel: &crate::Channel,
+    output: &mut Vec<u8>,
+    wanted: usize,
+) -> Option<crate::proto::Closed> {
+    while output.len() < wanted {
+        match channel.recv_timeout(Duration::from_secs(20)).unwrap() {
+            Some(crate::ChannelEvent::Data(bytes)) => output.extend_from_slice(&bytes),
+            Some(crate::ChannelEvent::Closed(how)) => return Some(how),
+            None => panic!("the kept process connection ended"),
+        }
+    }
+    None
+}
+
+fn fixed_echo(lines: usize) -> Vec<String> {
+    if cfg!(windows) {
+        let script = format!(
+            "for($n=0;$n -lt {lines};$n++){{$line=[Console]::In.ReadLine();\
+             if($null -eq $line){{exit 2}};[Console]::Out.WriteLine($line);\
+             [Console]::Out.Flush()}}"
+        );
+        ["powershell", "-NoProfile", "-Command", &script]
+            .map(String::from)
+            .to_vec()
+    } else {
+        let script = format!(
+            "i=0; while [ \"$i\" -lt {lines} ]; do IFS= read -r line || exit 2; \
+             printf '%s\\n' \"$line\"; i=$((i+1)); done"
+        );
+        ["sh", "-c", &script].map(String::from).to_vec()
+    }
+}
+
+#[test]
+fn a_kept_process_carries_exact_bytes_over_many_connection_cuts() {
+    let server = TestServer::start();
+    let line_count = 1800;
+    let ending: &[u8] = if cfg!(windows) { b"\r\n" } else { b"\n" };
+    let mut data = Vec::new();
+    let mut line_ends = Vec::new();
+    for line in 0..line_count {
+        let prefix = format!("{line:08}:");
+        data.extend_from_slice(prefix.as_bytes());
+        let body = 900 + line * 37 % 200;
+        data.extend((0..body).map(|n| b'a' + ((line + n) % 26) as u8));
+        data.extend_from_slice(ending);
+        line_ends.push(data.len());
+    }
+    let total = data.len();
+    assert!(total > crate::kept_process::OUTPUT_LIMIT);
+    let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+    let mut attached = server
+        .client()
+        .keep_spawn(&fixed_echo(line_count), &cwd, &Default::default())
+        .unwrap();
+    let id = attached.process.clone();
+    let mut input = 0u64;
+    let mut output = Vec::new();
+    let mut seed = 0x6d2b_79f5u32;
+    let mut line = 0usize;
+    while input < total as u64 {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let start = input as usize;
+        let count = (1 + seed as usize % 137).min(line_count - line);
+        line += count;
+        let end = line_ends[line - 1];
+        send_kept(&attached, &mut input, &data[start..end]);
+        let ended = read_kept(&attached.channel, &mut output, input as usize);
+        assert!(
+            ended.is_none(),
+            "ended at {input}/{total}, output {}: {ended:?}",
+            output.len()
+        );
+        assert_eq!(output, data[..output.len()]);
+        if input < total as u64 {
+            drop(attached);
+            attached = server
+                .client()
+                .keep_attach(&id, output.len() as u64, 0)
+                .unwrap();
+            assert_eq!(attached.input, input);
+        }
+    }
+    let how = loop {
+        match attached
+            .channel
+            .recv_timeout(Duration::from_secs(20))
+            .unwrap()
+        {
+            Some(crate::ChannelEvent::Data(bytes)) => output.extend_from_slice(&bytes),
+            Some(crate::ChannelEvent::Closed(how)) => break how,
+            None => panic!("the kept process connection ended"),
+        }
+    };
+    assert_eq!(output, data);
+    assert_eq!(how.code, Some(0));
+    server.client().keep_forget(&id).unwrap();
+}
+
+#[test]
+fn a_partly_consumed_output_frame_resumes_after_the_last_delivered_byte() {
+    let server = TestServer::start();
+    let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+    let expected = b"abcdefghij";
+    let command = if cfg!(windows) {
+        shell("<nul set /p =abcdefghij")
+    } else {
+        shell("printf abcdefghij")
+    };
+    let first = server
+        .client()
+        .keep_spawn(&command, &cwd, &Default::default())
+        .unwrap();
+    let id = first.process.clone();
+    let bytes = match first
+        .channel
+        .recv_timeout_uncredited(Duration::from_secs(20))
+        .unwrap()
+    {
+        Some(crate::ChannelEvent::Data(bytes)) => bytes,
+        other => panic!("expected output, got {other:?}"),
+    };
+    assert_eq!(bytes, expected);
+    first.channel.confirm(1).unwrap();
+    drop(first);
+
+    let again = server.client().keep_attach(&id, 1, 0).unwrap();
+    let mut output = Vec::new();
+    let how = loop {
+        match again.channel.recv_timeout(Duration::from_secs(20)).unwrap() {
+            Some(crate::ChannelEvent::Data(bytes)) => output.extend_from_slice(&bytes),
+            Some(crate::ChannelEvent::Closed(how)) => break how,
+            None => panic!("the kept process connection ended"),
+        }
+    };
+    assert_eq!(output, expected[1..]);
+    assert_eq!(how.code, Some(0));
+    server.client().keep_forget(&id).unwrap();
+}
+
+#[test]
+fn kept_output_waits_past_its_limit_and_is_not_dropped() {
+    let server = TestServer::start();
+    let total = crate::kept_process::OUTPUT_LIMIT * 2 + 123;
+    let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+    let argv = if cfg!(windows) {
+        let script = format!(
+            "$o=[Console]::OpenStandardOutput();\
+             $b=[Text.Encoding]::ASCII.GetBytes(('x' * 65536));\
+             $left={total};while($left -gt 0){{\
+             $n=[Math]::Min($b.Length,$left);$o.Write($b,0,$n);$o.Flush();$left-=$n}}"
+        );
+        ["powershell", "-NoProfile", "-Command", &script]
+            .map(String::from)
+            .to_vec()
+    } else {
+        [
+            "sh",
+            "-c",
+            &format!("head -c {total} /dev/zero | tr '\\0' x"),
+        ]
+        .map(String::from)
+        .to_vec()
+    };
+    let first = server
+        .client()
+        .keep_spawn(&argv, &cwd, &Default::default())
+        .unwrap();
+    let id = first.process.clone();
+    drop(first);
+    std::thread::sleep(Duration::from_millis(300));
+    let again = server.client().keep_attach(&id, 0, 0).unwrap();
+    let mut output = Vec::new();
+    let how = loop {
+        match again.channel.recv_timeout(Duration::from_secs(20)).unwrap() {
+            Some(crate::ChannelEvent::Data(bytes)) => output.extend_from_slice(&bytes),
+            Some(crate::ChannelEvent::Closed(how)) => break how,
+            None => panic!("the kept process connection ended"),
+        }
+    };
+    assert_eq!(output.len(), total);
+    assert!(output.iter().all(|byte| *byte == b'x'));
+    assert_eq!(how.code, Some(0));
+    server.client().keep_forget(&id).unwrap();
+}
+
+#[test]
+fn resent_input_is_not_written_twice() {
+    let server = TestServer::start();
+    let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+    let command = if cfg!(windows) {
+        [
+            "powershell",
+            "-NoProfile",
+            "-Command",
+            "$x=[Console]::In.ReadLine();[Console]::Out.Write($x);\
+             [Console]::Out.Flush();$null=[Console]::In.ReadLine()",
+        ]
+        .map(String::from)
+        .to_vec()
+    } else {
+        [
+            "sh",
+            "-c",
+            "IFS= read -r x; printf %s \"$x\"; IFS= read -r done",
+        ]
+        .map(String::from)
+        .to_vec()
+    };
+    let first = server
+        .client()
+        .keep_spawn(&command, &cwd, &Default::default())
+        .unwrap();
+    let id = first.process.clone();
+    let first_ack = first.channel.send_positioned(0, b"mine\n").unwrap();
+    assert_eq!(
+        first
+            .channel
+            .wait_credited(first_ack, Duration::from_secs(20)),
+        crate::window::Taken::Yes
+    );
+    let again = server.client().keep_attach(&id, 0, 0).unwrap();
+    assert_eq!(again.input, 5, "the first write reached the process");
+    let wanted = again.channel.send_positioned(0, b"mine\n").unwrap();
+    assert_eq!(
+        again.channel.wait_credited(wanted, Duration::from_secs(20)),
+        crate::window::Taken::Yes
+    );
+    let mut output = Vec::new();
+    assert!(read_kept(&again.channel, &mut output, 4).is_none());
+    assert_eq!(output, b"mine");
+
+    let mut position = again.input;
+    send_kept(&again, &mut position, b"done\n");
+    let how = loop {
+        match again.channel.recv_timeout(Duration::from_secs(20)).unwrap() {
+            Some(crate::ChannelEvent::Data(bytes)) => output.extend_from_slice(&bytes),
+            Some(crate::ChannelEvent::Closed(how)) => break how,
+            None => panic!("the kept process connection ended"),
+        }
+    };
+    assert_eq!(output, b"mine");
+    assert_eq!(how.code, Some(0));
+    server.client().keep_forget(&id).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn kept_input_backpressure_does_not_block_output_credit_or_other_requests() {
+    let server = TestServer::start();
+    let client = server.client();
+    let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+    let command = ["sh", "-c", "head -c 2097152 /dev/zero; IFS= read -r x"].map(String::from);
+    let kept = client
+        .keep_spawn(&command, &cwd, &Default::default())
+        .unwrap();
+    let bytes = vec![b'x'; crate::proto::CHUNK - 8];
+    kept.channel.send_positioned(0, &bytes).unwrap();
+    let mut second = bytes.clone();
+    *second.last_mut().unwrap() = b'\n';
+    kept.channel
+        .send_positioned(bytes.len() as u64, &second)
+        .unwrap();
+
+    let (first, saw_first) = channel();
+    let output = kept.channel.clone();
+    let reader = std::thread::spawn(move || {
+        let mut first = Some(first);
+        while let Some(event) = output.recv().unwrap() {
+            if matches!(event, crate::ChannelEvent::Closed(_)) {
+                break;
+            }
+            if let Some(first) = first.take() {
+                first.send(()).unwrap();
+            }
+        }
+    });
+    let errors = kept.stderr.clone();
+    let error_reader =
+        std::thread::spawn(
+            move || {
+                while let Ok(Some(crate::ChannelEvent::Data(_))) = errors.recv() {}
+            },
+        );
+    saw_first.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let (answer, answered) = channel();
+    let asking = client.clone();
+    std::thread::spawn(move || {
+        let _ = answer.send(asking.info());
+    });
+    let result = answered.recv_timeout(Duration::from_secs(1));
+
+    server
+        .client()
+        .keep_signal(&kept.process, crate::proto::Signal::Kill, true)
+        .unwrap();
+    server.client().stop().unwrap();
+    reader.join().unwrap();
+    error_reader.join().unwrap();
+    assert!(
+        matches!(&result, Ok(Ok(_))),
+        "input backpressure blocked an unrelated request: {result:?}"
+    );
+}
+
+#[test]
+fn a_new_client_takes_a_kept_process_from_a_frozen_one() {
+    let server = TestServer::start();
+    let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+    let command = if cfg!(windows) {
+        ["cmd", "/v:on", "/c", "set /p x=& echo got-!x!"]
+            .map(String::from)
+            .to_vec()
+    } else {
+        ["sh", "-c", "IFS= read -r x; printf 'got-%s\\n' \"$x\""]
+            .map(String::from)
+            .to_vec()
+    };
+    let frozen = server
+        .client()
+        .keep_spawn(&command, &cwd, &Default::default())
+        .unwrap();
+    let mine = server.client().keep_attach(&frozen.process, 0, 0).unwrap();
+    let mut position = mine.input;
+    send_kept(
+        &mine,
+        &mut position,
+        if cfg!(windows) {
+            b"mine\r\n"
+        } else {
+            b"mine\n"
+        },
+    );
+    let mut output = Vec::new();
+    let how = loop {
+        match mine.channel.recv_timeout(Duration::from_secs(20)).unwrap() {
+            Some(crate::ChannelEvent::Data(bytes)) => output.extend_from_slice(&bytes),
+            Some(crate::ChannelEvent::Closed(how)) => break how,
+            None => panic!("the kept process connection ended"),
+        }
+    };
+    assert!(String::from_utf8_lossy(&output).contains("got-mine"));
+    assert_eq!(how.code, Some(0));
+    let wanted = frozen.channel.send_positioned(0, b"old\n").unwrap();
+    assert_ne!(
+        frozen
+            .channel
+            .wait_credited(wanted, Duration::from_millis(200)),
+        crate::window::Taken::Yes
+    );
+    server.client().keep_forget(&mine.process).unwrap();
+}
+
+#[test]
+fn a_taken_over_client_cannot_acknowledge_the_new_clients_output() {
+    let server = TestServer::start();
+    let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+    let command = if cfg!(windows) {
+        shell("<nul set /p =abcdefghij & ping -n 30 127.0.0.1 >nul")
+    } else {
+        shell("printf abcdefghij; sleep 30")
+    };
+    let frozen = server
+        .client()
+        .keep_spawn(&command, &cwd, &Default::default())
+        .unwrap();
+    let bytes = match frozen
+        .channel
+        .recv_timeout_uncredited(Duration::from_secs(20))
+        .unwrap()
+    {
+        Some(crate::ChannelEvent::Data(bytes)) => bytes,
+        other => panic!("expected output, got {other:?}"),
+    };
+    assert_eq!(bytes, b"abcdefghij");
+    let second = server.client().keep_attach(&frozen.process, 0, 0).unwrap();
+    frozen.channel.confirm(bytes.len()).unwrap();
+    let third = server
+        .client()
+        .keep_attach(&frozen.process, 0, 0)
+        .expect("the stale acknowledgement did not discard output");
+    let mut output = Vec::new();
+    assert!(read_kept(&third.channel, &mut output, bytes.len()).is_none());
+    assert_eq!(output, bytes);
+    server
+        .client()
+        .keep_signal(&third.process, crate::proto::Signal::Kill, true)
+        .unwrap();
+    drop(second);
+}
+
+#[test]
+fn a_kept_process_that_ends_while_away_keeps_its_output_and_code() {
+    let server = TestServer::start();
+    let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+    let line = if cfg!(windows) {
+        "echo ended-away& exit 7"
+    } else {
+        "printf 'ended-away\\n'; exit 7"
+    };
+    let first = server
+        .client()
+        .keep_spawn(&shell(line), &cwd, &Default::default())
+        .unwrap();
+    let id = first.process.clone();
+    drop(first);
+    std::thread::sleep(Duration::from_millis(300));
+    let again = server.client().keep_attach(&id, 0, 0).unwrap();
+    let mut output = Vec::new();
+    let how = loop {
+        match again.channel.recv_timeout(Duration::from_secs(20)).unwrap() {
+            Some(crate::ChannelEvent::Data(bytes)) => output.extend_from_slice(&bytes),
+            Some(crate::ChannelEvent::Closed(how)) => break how,
+            None => panic!("the kept process connection ended"),
+        }
+    };
+    assert!(String::from_utf8_lossy(&output).contains("ended-away"));
+    assert_eq!(how.code, Some(7));
+    server.client().keep_forget(&id).unwrap();
+}
+
+#[test]
+fn a_kept_process_is_ended_after_its_outage_limit() {
+    let server = TestServer::start_with_kept_idle(Duration::from_millis(150));
+    let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+    let slow = if cfg!(windows) {
+        ["cmd", "/c", "ping -n 30 127.0.0.1 >nul"]
+            .map(String::from)
+            .to_vec()
+    } else {
+        ["sh", "-c", "sleep 30"].map(String::from).to_vec()
+    };
+    let first = server
+        .client()
+        .keep_spawn(&slow, &cwd, &Default::default())
+        .unwrap();
+    let id = first.process.clone();
+    drop(first);
+    std::thread::sleep(Duration::from_millis(700));
+    assert!(
+        server.client().keep_attach(&id, 0, 0).is_err(),
+        "the kept process did not expire"
+    );
+    assert!(
+        server.client().info().is_ok(),
+        "the server stayed available"
+    );
+}
+
+#[test]
+fn stopping_a_kept_process_ends_what_it_started() {
+    let server = TestServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("child-finished");
+    let command = if cfg!(windows) {
+        let path = marker.to_string_lossy().replace('\'', "''");
+        let script = format!(
+            "$j=Start-Job -ScriptBlock {{param($p); Start-Sleep -Seconds 2; \
+             [IO.File]::WriteAllText($p,'child')}} -ArgumentList '{path}'; \
+             [Console]::Out.WriteLine('started');[Console]::Out.Flush(); \
+             Wait-Job $j; Start-Sleep -Seconds 30"
+        );
+        ["powershell", "-NoProfile", "-Command", &script]
+            .map(String::from)
+            .to_vec()
+    } else {
+        shell(&format!(
+            "(sleep 2; printf child > '{}') & printf 'started\\n'; wait",
+            marker.display()
+        ))
+    };
+    let cwd = dir.path().to_string_lossy().into_owned();
+    let kept = server
+        .client()
+        .keep_spawn(&command, &cwd, &Default::default())
+        .unwrap();
+    let mut started = Vec::new();
+    assert!(read_kept(&kept.channel, &mut started, 7).is_none());
+    assert!(String::from_utf8_lossy(&started).contains("started"));
+    server
+        .client()
+        .keep_signal(&kept.process, crate::proto::Signal::Kill, true)
+        .unwrap();
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(4) {
+        assert!(!marker.exists(), "a child survived the stopped process");
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 #[test]

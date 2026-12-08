@@ -66,6 +66,8 @@ pub struct DebugState {
     last: Option<Vec<String>>,
     /// The session was paused at a known place at the last poll, so a new pause is shown once.
     was_paused: bool,
+    /// Whether the session waited for its connection at the last poll.
+    was_waiting: bool,
     /// The session runs on the host of the remote workspace.
     on_host: bool,
     /// What was sent last, so panes hear only of changes.
@@ -93,12 +95,25 @@ impl DebugState {
                 }
             } else {
                 |link, argv, root, windows, map| {
-                    robotou_remote::server_process::start_on_host(link, argv, root, windows)
-                        .map(|started| DapClient::over(started, map))
+                    let (started, status) = robotou_remote::server_process::start_kept_on_host(
+                        link, argv, root, windows,
+                    )?;
+                    let client = DapClient::over(started, map);
+                    Ok(match status {
+                        Some(status) => {
+                            let waiting = Arc::clone(&status);
+                            client.with_connection_status(
+                                Arc::new(move || waiting.waiting()),
+                                Arc::new(move || status.failure()),
+                            )
+                        }
+                        None => client,
+                    })
                 }
             },
             last: None,
             was_paused: false,
+            was_waiting: false,
             on_host: false,
             sent_marks: None,
             sent_view: None,
@@ -158,23 +173,29 @@ impl DebugState {
                 ..DebugView::default()
             };
         };
-        let status = match session.state() {
-            SessionState::Starting => "starting…".to_string(),
-            SessionState::Running => "running".to_string(),
-            SessionState::Stopped { reason, .. } => match session.current_location() {
-                Some((path, line)) => format!(
-                    "paused ({reason}) at {}:{line}",
-                    path.file_name().unwrap_or_default().to_string_lossy()
-                ),
-                None => format!("paused ({reason})"),
-            },
-            SessionState::Ended(how) => how.clone(),
+        let waiting = session.waiting();
+        let status = if waiting {
+            t!("connection lost; debug session is waiting")
+        } else {
+            match session.state() {
+                SessionState::Starting => "starting…".to_string(),
+                SessionState::Running => "running".to_string(),
+                SessionState::Stopped { reason, .. } => match session.current_location() {
+                    Some((path, line)) => format!(
+                        "paused ({reason}) at {}:{line}",
+                        path.file_name().unwrap_or_default().to_string_lossy()
+                    ),
+                    None => format!("paused ({reason})"),
+                },
+                SessionState::Ended(how) => how.clone(),
+            }
         };
         let paused = matches!(session.state(), SessionState::Stopped { .. });
         DebugView {
             status,
             active: !session.ended(),
             paused,
+            waiting,
             frames: session
                 .frames()
                 .iter()
@@ -216,12 +237,11 @@ impl App {
         match id {
             "debug.start" => self.debug_start(args),
             "debug.continue" => {
-                let paused = self
-                    .debug
-                    .session
-                    .as_ref()
-                    .is_some_and(|s| matches!(s.state(), SessionState::Stopped { .. }));
-                if paused {
+                let session = self.debug.session.as_ref();
+                if session.is_some_and(Session::waiting) {
+                    self.notify(t!("debug connection lost; the session is waiting"));
+                } else if session.is_some_and(|s| matches!(s.state(), SessionState::Stopped { .. }))
+                {
                     self.with_session(Session::resume);
                 } else if self.debug.active() {
                     self.notify(t!("the program is running; Shift+F5 stops it"));
@@ -234,8 +254,9 @@ impl App {
             "debug.step_out" => self.with_session(Session::step_out),
             "debug.pause" => self.with_session(Session::pause),
             "debug.stop" => {
-                if self.debug.active() {
-                    self.with_session(Session::stop);
+                if let Some(session) = self.debug.session.as_mut().filter(|s| !s.ended()) {
+                    session.stop();
+                    self.debug_changed();
                 } else {
                     self.notify(t!("no program is being debugged"));
                 }
@@ -258,6 +279,9 @@ impl App {
 
     fn with_session(&mut self, act: impl FnOnce(&mut Session)) {
         match self.debug.session.as_mut() {
+            Some(session) if session.waiting() => {
+                return self.notify(t!("debug connection lost; the session is waiting"))
+            }
             Some(session) if !session.ended() => act(session),
             _ => {
                 return self.notify(t!(
@@ -429,6 +453,16 @@ impl App {
         if changed {
             self.debug_changed();
         }
+        // The debugger may be the first to notice a lost connection, and only waits for a new one.
+        let waiting = self.debug.session.as_ref().is_some_and(Session::waiting);
+        if waiting && !self.debug.was_waiting {
+            let link = self.remote.workspace.as_ref();
+            let link = link.and_then(|ws| ws.file_ops.host_link());
+            if link.is_none_or(|link| link.connected().is_none()) {
+                self.remote_check_connection();
+            }
+        }
+        self.debug.was_waiting = waiting;
         let paused_at = self
             .debug
             .session
