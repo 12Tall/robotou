@@ -1751,16 +1751,18 @@ mod tests {
     #[test]
     fn an_open_buffer_moved_before_the_write_answer_reloads_at_its_new_path() {
         let project = tempfile::tempdir().unwrap();
-        let file = project.path().join("a.txt");
-        let moved = project.path().join("b.txt");
+        // As the agent names files: on Windows that is not how the folder is written.
+        let root = project.path().canonicalize().unwrap();
+        let file = root.join("a.txt");
+        let moved = root.join("b.txt");
         std::fs::write(&file, "needle\n").unwrap();
-        let (files, block) = TestFiles::answer_blocked(project.path());
-        let mut app = App::new_with_root(project.path());
+        let (files, block) = TestFiles::answer_blocked(&root);
+        let mut app = App::new_with_root(&root);
         replace_with_test_files(&mut app, files);
 
         app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
         block.started.recv_timeout(Duration::from_secs(5)).unwrap();
-        let (ok, result) = app.open_tool(project.path(), &serde_json::json!({"path": "a.txt"}));
+        let (ok, result) = app.open_tool(&root, &serde_json::json!({"path": "a.txt"}));
         assert!(ok, "{result}");
         block.proceed.send(()).unwrap();
         block
@@ -1790,16 +1792,18 @@ mod tests {
     #[test]
     fn a_move_answer_after_the_write_answer_reloads_the_moved_buffer() {
         let project = tempfile::tempdir().unwrap();
-        let file = project.path().join("a.txt");
-        let moved = project.path().join("b.txt");
+        // As the agent names files: on Windows that is not how the folder is written.
+        let root = project.path().canonicalize().unwrap();
+        let file = root.join("a.txt");
+        let moved = root.join("b.txt");
         std::fs::write(&file, "needle\n").unwrap();
-        let (files, block) = TestFiles::answer_blocked(project.path());
-        let mut app = App::new_with_root(project.path());
+        let (files, block) = TestFiles::answer_blocked(&root);
+        let mut app = App::new_with_root(&root);
         replace_with_test_files(&mut app, files);
 
         app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
         block.started.recv_timeout(Duration::from_secs(5)).unwrap();
-        let (ok, result) = app.open_tool(project.path(), &serde_json::json!({"path": "a.txt"}));
+        let (ok, result) = app.open_tool(&root, &serde_json::json!({"path": "a.txt"}));
         assert!(ok, "{result}");
         block.proceed.send(()).unwrap();
         block
