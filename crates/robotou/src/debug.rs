@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use robotou_core::t;
 use robotou_core::{
@@ -50,6 +51,9 @@ pub fn spawn_here(
 /// The adapter used: gdb's built-in DAP server (GDB 14 or later).
 pub const GDB_DAP: [&str; 4] = ["gdb", "-q", "-i", "dap"];
 
+/// The first pause before the connection of a waiting debugger is checked again.
+pub(crate) const CHECK_AGAIN: Duration = Duration::from_secs(5);
+
 /// Debugging state the app keeps.
 pub struct DebugState {
     /// The current or last session; kept after it ends, for its output and exit status.
@@ -66,8 +70,9 @@ pub struct DebugState {
     last: Option<Vec<String>>,
     /// The session was paused at a known place at the last poll, so a new pause is shown once.
     was_paused: bool,
-    /// Whether the session waited for its connection at the last poll.
-    was_waiting: bool,
+    /// While the session waits for its connection: when to have it checked again, and the pause
+    /// before that.
+    pub(crate) check_again: Option<(Instant, Duration)>,
     /// The session runs on the host of the remote workspace.
     on_host: bool,
     /// What was sent last, so panes hear only of changes.
@@ -113,7 +118,7 @@ impl DebugState {
             },
             last: None,
             was_paused: false,
-            was_waiting: false,
+            check_again: None,
             on_host: false,
             sent_marks: None,
             sent_view: None,
@@ -454,15 +459,11 @@ impl App {
             self.debug_changed();
         }
         // The debugger may be the first to notice a lost connection, and only waits for a new one.
-        let waiting = self.debug.session.as_ref().is_some_and(Session::waiting);
-        if waiting && !self.debug.was_waiting {
-            let link = self.remote.workspace.as_ref();
-            let link = link.and_then(|ws| ws.file_ops.host_link());
-            if link.is_none_or(|link| link.connected().is_none()) {
-                self.remote_check_connection();
-            }
+        if self.debug.session.as_ref().is_some_and(Session::waiting) {
+            self.check_debug_connection();
+        } else {
+            self.debug.check_again = None;
         }
-        self.debug.was_waiting = waiting;
         let paused_at = self
             .debug
             .session
@@ -474,6 +475,30 @@ impl App {
         }
         self.debug.was_paused = paused_at;
         changed
+    }
+
+    /// Has a connection that is said to be up checked when the debugger has none. Each check can
+    /// be a login, so the pauses between them grow.
+    fn check_debug_connection(&mut self) {
+        let now = Instant::now();
+        let link = self.remote.workspace.as_ref();
+        let link = link.and_then(|ws| ws.file_ops.host_link());
+        let up =
+            self.remote.connection.as_ref().is_some_and(|c| {
+                matches!(c.state(), robotou_remote::ConnectionState::Connected(_))
+            });
+        if !up
+            || link.is_some_and(|link| link.connected().is_some())
+            || self.debug.check_again.is_some_and(|(at, _)| now < at)
+        {
+            return;
+        }
+        let wait = match self.debug.check_again {
+            Some((_, wait)) => (wait * 2).min(Duration::from_secs(300)),
+            None => CHECK_AGAIN,
+        };
+        self.debug.check_again = Some((now + wait, wait));
+        self.remote_check_connection();
     }
 
     /// Opens the editor where the program is paused (the selected frame).

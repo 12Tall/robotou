@@ -1065,7 +1065,7 @@ fn a_partly_consumed_output_frame_resumes_after_the_last_delivered_byte() {
     let cwd = std::env::temp_dir().to_string_lossy().into_owned();
     let expected = b"abcdefghij";
     let command = if cfg!(windows) {
-        shell("<nul set /p =abcdefghij")
+        shell("<nul set /p =abcdefghij& exit 0")
     } else {
         shell("printf abcdefghij")
     };
@@ -1319,7 +1319,7 @@ fn a_taken_over_client_cannot_acknowledge_the_new_clients_output() {
     let server = TestServer::start();
     let cwd = std::env::temp_dir().to_string_lossy().into_owned();
     let command = if cfg!(windows) {
-        shell("<nul set /p =abcdefghij & ping -n 30 127.0.0.1 >nul")
+        shell("<nul set /p =abcdefghij& ping -n 30 127.0.0.1 >nul")
     } else {
         shell("printf abcdefghij; sleep 30")
     };

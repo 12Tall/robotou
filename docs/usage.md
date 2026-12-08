@@ -780,7 +780,8 @@ refused until the host is back, breakpoints can be changed, and `debug stop` wor
 reconnect (by itself, or with `ssh connect <host>`) the same session goes on where it was, with the
 output of the time between. If the host's robotou server restarted or gdb ended meanwhile, the pane
 says that the session ended; F5 starts it again. Without a connection for two hours the host ends
-it. `debug stop`, closing the remote workspace and quitting robotou end it too. With an older
+it. `debug stop`, closing the remote workspace and quitting robotou end it too; after closing or
+quitting without a connection, it ends on the host after those two hours. With an older
 robotou server on the host a lost connection ends the session, as before.
 
 ## Agent

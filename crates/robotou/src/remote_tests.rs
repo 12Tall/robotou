@@ -4732,8 +4732,20 @@ fn a_debugger_that_loses_its_connection_has_the_app_reconnect() {
     app.poll_debug();
     assert!(
         matches!(state(&app), ConnectionState::Connected(_)),
-        "checked again and again"
+        "checked again at once"
     );
+    // The new connection was lost too, before the debugger was back on it.
+    app.debug.check_again = app
+        .debug
+        .check_again
+        .map(|(_, wait)| (Instant::now(), wait));
+    app.poll_debug();
+    assert!(!matches!(state(&app), ConnectionState::Connected(_)));
+    let wait = app.debug.check_again.unwrap().1;
+    assert!(wait > crate::debug::CHECK_AGAIN, "the pauses grow");
+    lost.store(false, Ordering::SeqCst);
+    app.poll_debug();
+    assert!(app.debug.check_again.is_none());
 }
 
 #[test]
@@ -7625,15 +7637,19 @@ fn make_database(path: &std::path::Path) {
 }
 
 fn database_rows(path: &std::path::Path) -> usize {
-    robotou_sql::Database::open(path, robotou_sql::OpenMode::ReadOnly)
-        .unwrap()
-        .execute(
-            "SELECT name FROM items ORDER BY name",
-            Arc::new(AtomicBool::new(false)),
-        )
-        .unwrap()
-        .rows
-        .len()
+    let start = Instant::now();
+    loop {
+        let db = robotou_sql::Database::open(path, robotou_sql::OpenMode::ReadOnly).unwrap();
+        let query = "SELECT name FROM items ORDER BY name";
+        match db.execute(query, Arc::new(AtomicBool::new(false))) {
+            Ok(result) => return result.rows.len(),
+            // The app may be committing, which takes a while on a slow disk.
+            Err(e) if format!("{e:#}").contains("database is locked") => {
+                assert!(start.elapsed() < Duration::from_secs(10), "{e:#}");
+            }
+            Err(e) => panic!("{e:#}"),
+        }
+    }
 }
 
 #[test]
