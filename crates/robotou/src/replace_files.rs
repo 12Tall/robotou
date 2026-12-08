@@ -1089,7 +1089,8 @@ impl App {
         for snapshot in remote.open.values_mut() {
             snapshot.issue = self.remote_replace_issue(&snapshot.path, true);
         }
-        let protected = self.remote_replace_protected_paths();
+        let mut protected = self.remote_replace_protected_paths();
+        protected.extend(remote.open.keys().cloned());
         replacing.remote_protected = protected.clone();
         let candidates = closed_candidates(search.rows, search.more, &remote.open);
         let mut tasks = Vec::new();
