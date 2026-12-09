@@ -16,7 +16,7 @@ use robotou_core::keymap::Keymap;
 use robotou_core::session::{load_session, save_session};
 use robotou_core::{DividerId, Hit, Layout, PaneKind, SplitDir};
 
-use crate::app::{App, DockKind, Focus};
+use crate::app::{App, DockKind, Focus, Launcher};
 use crate::modes::Mode;
 use crate::ui;
 
@@ -3781,30 +3781,36 @@ fn ctrl_space_relists_palette_paths() {
 }
 
 #[test]
-fn mail_is_a_panel_and_one_tab_of_the_code_tab() {
+fn mail_is_a_box_with_the_panel_beside_one_mail_pane() {
     let mut app = App::new_default();
+    let code = app.ws.active_tab().layout.clone();
     assert!(!app.ws.tabs.iter().any(|t| t.name == "mail"));
-    // `mail`, `tab mail` and Alt+7 show the panel and focus it.
+    // `mail`, `tab mail`, the launcher and Alt+7 open the box with the panel focused.
     app.execute("mail.open", Vec::new()).unwrap();
-    assert_eq!(app.focus, Focus::Dock(DockKind::Mail));
+    assert_eq!(app.modal, Some(Launcher::Mail));
+    assert_eq!(app.focus, Focus::Modal);
     assert_eq!(app.panes[&app.focused_id()].kind(), PaneKind::MailPanel);
     press(&mut app, KeyCode::Char('7'), KeyModifiers::ALT);
-    assert!(!app.ws.active_tab().docks.mail, "Alt+7 hides it again");
+    assert_eq!(app.modal, None, "Alt+7 closes it again");
     app.execute("tab.goto", vec!["mail".into()]).unwrap();
-    assert!(app.ws.active_tab().docks.mail);
+    assert_eq!(app.modal, Some(Launcher::Mail));
     app.execute("tab.goto", vec!["sql".into()]).unwrap();
-    assert_eq!(app.modal, Some(crate::app::Launcher::Db));
+    assert_eq!(app.modal, Some(Launcher::Db));
 
-    // Whatever the panel asks for is shown in the one mail tab of the code tab.
+    // Whatever the panel asks for is shown in the box's one mail pane, beside the panel.
     app.execute("otp.open", Vec::new()).unwrap();
     let args = |list: &[&str]| list.iter().map(|a| a.to_string()).collect::<Vec<_>>();
     let me = "me@example.com";
     app.execute("mail.open_folder", args(&[me, "INBOX"]))
         .unwrap();
-    assert_eq!(active_name(&app), "code");
-    let tab = app.focused_id();
-    assert_eq!(app.panes[&tab].kind(), PaneKind::Mail);
-    assert_eq!(app.panes[&tab].title(), "Mail (locked)");
+    assert_eq!(app.modal, Some(Launcher::Mail));
+    let mail = app.focused_id();
+    assert_eq!(app.panes[&mail].kind(), PaneKind::Mail);
+    assert_eq!(app.panes[&mail].title(), "Mail (locked)");
+    assert_eq!(
+        app.boxes[&Launcher::Mail].pane_ids(),
+        [app.docks.mail, mail]
+    );
     for (command, with) in [
         ("mail.open_message", args(&[me, "INBOX", "7"])),
         ("mail.compose", args(&[me])),
@@ -3814,15 +3820,23 @@ fn mail_is_a_panel_and_one_tab_of_the_code_tab() {
     ] {
         app.execute("otp.open", Vec::new()).unwrap();
         app.execute(command, with).unwrap();
-        assert_eq!(app.focused_id(), tab, "{command}");
-        assert_eq!(app.ws.active_tab().layout.stack_of(tab).len(), 2);
+        assert_eq!(app.focused_id(), mail, "{command}");
+        assert_eq!(app.boxes[&Launcher::Mail].pane_ids().len(), 2);
     }
     for wrong in [args(&[me, "INBOX", "seven"]), args(&[me])] {
         assert!(app.execute("mail.open_message", wrong).is_err());
     }
+    assert_eq!(
+        app.ws.active_tab().layout,
+        code,
+        "the code tab is left alone"
+    );
+    app.execute("focus.left", Vec::new()).unwrap();
+    assert_eq!(app.focused_id(), app.docks.mail);
 
-    // Kept with the session; one saved with a tab for each folder and message has one now.
+    // Kept with the session; an older one with a mail tab in the code tab has one, in the box.
     let state = serde_json::json!({"part": "message", "account": me, "folder": "INBOX", "uid": 7});
+    app.close_modal();
     app.open_in_stack(crate::panes::make_pane(&PaneKind::Mail, &state));
     let back = App::from_session(app.capture(), "test", Keymap::defaults());
     let states: Vec<_> = back
@@ -3835,9 +3849,31 @@ fn mail_is_a_panel_and_one_tab_of_the_code_tab() {
         states,
         [serde_json::json!({"account": me, "folder": "Sent"})]
     );
-    assert_eq!(back.ws.active_tab().layout.pane_ids().len(), 2);
+    assert_eq!(back.ws.active_tab().layout.pane_ids().len(), 1);
+    assert_eq!(back.boxes[&Launcher::Mail].pane_ids().len(), 2);
+
+    // Closing the mail pane leaves the panel; closing the panel closes the box.
+    app.focus_pane(mail);
+    app.execute("pane.close", Vec::new()).unwrap();
+    assert!(!app.panes.contains_key(&mail));
+    assert_eq!(app.focused_id(), app.docks.mail);
+    assert_eq!(app.modal, Some(Launcher::Mail));
+    app.execute("pane.close", Vec::new()).unwrap();
+    assert_eq!(app.modal, None);
 
     app.execute("mail.lock", Vec::new()).unwrap();
+}
+
+/// The Mail box: the accounts and folders beside the folder that is open.
+#[test]
+fn the_mail_box_screen() {
+    let mut app = App::new_default();
+    app.execute(
+        "mail.open_folder",
+        vec!["me@example.com".into(), "INBOX".into()],
+    )
+    .unwrap();
+    insta::assert_snapshot!(screen(&mut app));
 }
 
 #[test]
@@ -4179,19 +4215,13 @@ fn a_stack_of_panes_shows_tabs_that_keys_clicks_and_sessions_follow() {
     assert!(!app.panes.contains_key(&second));
 }
 
-/// The left column with its panels and the code tab's stack of an editor and a mail folder,
-/// under the DB box: the databases beside a SQL console, at 100 and 200 columns.
+/// The left column with its panels and the code tab's stack of two editors, under the DB box:
+/// the databases beside a SQL console, at 100 and 200 columns.
 #[test]
 fn panels_and_stacked_tabs_screen() {
     let mut app = App::new_default();
+    app.execute("stack.new", Vec::new()).unwrap();
     app.execute("panel.toggle_git", Vec::new()).unwrap();
-    app.execute("panel.toggle_db", Vec::new()).unwrap();
-    app.execute("panel.toggle_mail", Vec::new()).unwrap();
-    app.execute(
-        "mail.open_folder",
-        vec!["me@example.com".into(), "INBOX".into()],
-    )
-    .unwrap();
     app.execute("sql.focus", Vec::new()).unwrap();
     insta::assert_snapshot!("panels_and_stacked_tabs_100", screen_at(&mut app, 100));
     insta::assert_snapshot!("panels_and_stacked_tabs_200", screen_at(&mut app, 200));
@@ -4605,16 +4635,15 @@ fn the_top_row_is_clicked_where_it_is_drawn() {
     }
 }
 
-/// Mail, a console and the like are closed with the `×` of their tab, Alt+W, or the tab's menu; the
+/// Problems, a preview and the like are closed with the `×` of their tab, Alt+W, or the tab's menu; the
 /// last one leaves an empty editor.
 #[test]
 fn tabs_opened_into_the_main_area_can_be_closed() {
-    let folder = || vec!["me@example.com".to_string(), "INBOX".to_string()];
     for how in ["x", "alt+w", "menu", "ctrl+f4"] {
         let mut app = App::new_default();
         let editor = app.focused_id();
-        app.execute("mail.open_folder", folder()).unwrap();
-        let mail = app.focused_id();
+        app.execute("problems.open", Vec::new()).unwrap();
+        let opened = app.focused_id();
         let close = |app: &mut App, id| {
             draw(app);
             match how {
@@ -4632,18 +4661,18 @@ fn tabs_opened_into_the_main_area_can_be_closed() {
                 }
             }
         };
-        close(&mut app, mail);
-        assert!(!app.panes.contains_key(&mail), "{how}");
+        close(&mut app, opened);
+        assert!(!app.panes.contains_key(&opened), "{how}");
         assert_eq!(app.focused_id(), editor, "{how}");
 
         // Alone in the main area: an empty editor takes its place.
-        app.execute("mail.open_folder", folder()).unwrap();
-        let mail = app.focused_id();
+        app.execute("problems.open", Vec::new()).unwrap();
+        let opened = app.focused_id();
         app.focus_pane(editor);
         app.execute("pane.close", Vec::new()).unwrap();
-        assert_eq!(app.ws.active_tab().layout.pane_ids(), [mail], "{how}");
-        close(&mut app, mail);
-        assert!(!app.panes.contains_key(&mail), "{how}");
+        assert_eq!(app.ws.active_tab().layout.pane_ids(), [opened], "{how}");
+        close(&mut app, opened);
+        assert!(!app.panes.contains_key(&opened), "{how}");
         assert_eq!(app.focused_kind(), PaneKind::Editor, "{how}");
         draw(&mut app);
         assert!(app.execute("pane.close", Vec::new()).is_err(), "{how}");
