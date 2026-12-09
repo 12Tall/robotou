@@ -137,6 +137,31 @@ pub fn session_for_folder(folder: &Path) -> String {
     format!("folder-{name}-{hex}")
 }
 
+/// The own session of folder `root` on host `key`, as [`session_for_folder`] is a local
+/// folder's: opening a host folder never changes what another session reopens.
+pub fn session_for_host_folder(key: &str, root: &str) -> String {
+    let base = root
+        .trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|name| !name.is_empty())
+        .unwrap_or("root");
+    let name: String = format!("{key}-{base}")
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(40)
+        .collect();
+    let hash = Sha256::digest(format!("{key}\n{root}").as_bytes());
+    let hex: String = hash[..4].iter().map(|b| format!("{b:02x}")).collect();
+    format!("folder-{name}-{hex}")
+}
+
 /// Whether a session is a folder's own (rather than one saved under a name).
 fn is_folder_session(name: &str) -> bool {
     name.starts_with("folder-")

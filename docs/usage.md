@@ -257,8 +257,10 @@ lines are clickable), or Alt+O, which lists:
 - the recent workspaces, local and remote, newest first; Del takes one off the list;
 - the sessions saved under a name (`session save <name>`); Del twice deletes one.
 
-Each local folder has a session of its own, so its tabs, open files and panels come back when it
-is opened again. `workspace parent` opens the folder above the current local or remote workspace;
+Each folder, local or on a host, has a session of its own, so its tabs, open files and panels
+come back when it is opened again. A session saved under a name keeps reopening the folder it
+was saved in: opening another folder from it goes on under that folder's own session, and closing
+a host folder returns to the local session you left. `workspace parent` opens the folder above the current local or remote workspace;
 the same action is the `..` row at the top of the files panel. Switching saves the session of the
 one you leave (unsaved files are asked about first, as on quit). `robotou <folder>` starts in a folder; a plain `robotou` starts with the last
 workspace; `robotou --session <name>` with a named session. The recent list is kept in

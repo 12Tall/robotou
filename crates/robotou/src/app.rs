@@ -183,6 +183,10 @@ pub struct App {
     pub detached: bool,
     /// Name of the session that is saved and autosaved.
     pub session_name: String,
+    /// The host folder (key, root) this session reopens; `None` for a local one.
+    pub session_place: Option<(String, String)>,
+    /// The local session left when a host folder opened, to go back to when it closes.
+    pub session_before_host: Option<String>,
     /// Size of the whole screen as of the last render or resize.
     pub screen: Rect,
     /// When true, the focused centre pane fills the body.
@@ -373,6 +377,8 @@ impl App {
             status: None,
             quit: false,
             session_name,
+            session_place: None,
+            session_before_host: None,
             screen: Rect::new(0, 0, 100, 30),
             zoomed: false,
             palette_recent: None,
@@ -1902,6 +1908,13 @@ impl App {
                 }
                 if let Some(name) = args.first() {
                     self.session_name = name.clone();
+                    // A session saved under a name reopens the place it was saved in.
+                    self.session_place = self
+                        .remote
+                        .workspace
+                        .as_ref()
+                        .map(|ws| (ws.key.clone(), ws.root.clone()));
+                    self.session_before_host = None;
                 }
                 self.save_now()?;
                 self.notify(t!("session saved: {name}", name = self.session_name));
