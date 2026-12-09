@@ -1052,6 +1052,7 @@ impl App {
         if root.split('/').any(|part| part == "..") {
             return Err(t!("write the folder {root} without ..", root));
         }
+        self.follow_host_folder_session(&key, &root);
         let base = self
             .remote
             .cache_base()
@@ -1574,6 +1575,43 @@ impl App {
     }
 
     /// `remote close`: back to the local files tree. The connection stays.
+    /// Opening a host folder other than the one this session reopens: the session is saved as
+    /// it was, and the work goes on under the folder's own session, so `--session NAME` keeps
+    /// opening what NAME was saved with.
+    fn follow_host_folder_session(&mut self, key: &str, root: &str) {
+        if self
+            .session_place
+            .as_ref()
+            .is_some_and(|(k, r)| k == key && r == root)
+        {
+            return;
+        }
+        if let Err(e) = self.save_now() {
+            tracing::warn!("session {} not saved: {e:#}", self.session_name);
+        }
+        if self.session_place.is_none() {
+            self.session_before_host = Some(self.session_name.clone());
+        }
+        self.session_name = crate::workspaces::session_for_host_folder(key, root);
+        self.session_place = Some((key.to_string(), root.to_string()));
+        if self.persist {
+            crate::workspaces::set_last_session(&self.session_name);
+        }
+    }
+
+    /// After the host folder closed (its session saved before): the local session left for it,
+    /// or the local folder's own, goes on.
+    fn leave_host_folder_session(&mut self) {
+        self.session_place = None;
+        self.session_name = self
+            .session_before_host
+            .take()
+            .unwrap_or_else(|| crate::workspaces::session_for_folder(&self.files_root()));
+        if self.persist {
+            crate::workspaces::set_last_session(&self.session_name);
+        }
+    }
+
     pub(crate) fn remote_close(&mut self) {
         self.remote.cancel_opening();
         if self.replace_is_applying() {
@@ -1583,6 +1621,12 @@ impl App {
         if let Err(message) = self.remote_workspace_ready_to_replace() {
             self.notify(message);
             return;
+        }
+        if self.remote.workspace.is_some() {
+            // Saved while it still shows the host folder.
+            if let Err(e) = self.save_now() {
+                tracing::warn!("session {} not saved: {e:#}", self.session_name);
+            }
         }
         match self.remote.workspace.take() {
             Some(mut ws) => {
@@ -1613,6 +1657,7 @@ impl App {
                     connection.set_auto_reconnect(false);
                 }
                 self.notify(message);
+                self.leave_host_folder_session();
             }
             None => self.notify(t!("no remote workspace is open")),
         }

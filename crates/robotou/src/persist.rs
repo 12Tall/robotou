@@ -191,6 +191,7 @@ pub fn start(
     // Resume: the remote workspace that was open, and its terminals on the host.
     if let Some(reopen) = reopen {
         app.remote.reopen_terminals = reopen.terminals;
+        app.session_place = Some((reopen.target.clone(), reopen.root.clone()));
         app.remote_open_at(&reopen.target, Some(reopen.root));
     }
     app

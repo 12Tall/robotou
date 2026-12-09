@@ -1385,6 +1385,67 @@ fn only_the_newest_remote_open_can_switch_the_workspace() {
 }
 
 #[test]
+fn a_session_keeps_the_host_folder_it_was_saved_with() {
+    let (_host, mut app) = test_workspace("session-per-host-folder");
+    let root = app.remote.workspace.as_ref().unwrap().root.clone();
+    // The local session left for the host folder, and the folder's own session.
+    assert_eq!(
+        app.session_name,
+        crate::workspaces::session_for_host_folder("dev", &root)
+    );
+    assert_eq!(app.session_before_host.as_deref(), Some("default"));
+
+    // As if `--session robotou` had reopened this folder: another folder opened from it goes
+    // on under that folder's own session, and `robotou` still reopens this one.
+    app.session_name = "robotou".into();
+    app.remote.open_files = open_host_or_subfolder;
+    app.remote_open_at("dev", Some(format!("{root}/src")));
+    settle(&mut app);
+    assert_eq!(
+        app.remote.workspace.as_ref().unwrap().root,
+        format!("{root}/src")
+    );
+    assert_eq!(
+        app.session_name,
+        crate::workspaces::session_for_host_folder("dev", &format!("{root}/src"))
+    );
+    assert_eq!(
+        app.session_place,
+        Some(("dev".to_string(), format!("{root}/src")))
+    );
+
+    app.execute("remote.close", Vec::new()).unwrap();
+    assert!(app.remote.workspace.is_none());
+    assert_eq!(app.session_name, "default");
+    assert_eq!(app.session_place, None);
+}
+
+#[test]
+fn reopening_a_sessions_own_host_folder_keeps_its_name() {
+    let (_host, mut app) = test_workspace("session-own-host-folder");
+    let root = app.remote.workspace.as_ref().unwrap().root.clone();
+    app.session_name = "robotou".into();
+    app.remote_open_at("dev", Some(root.clone()));
+    settle(&mut app);
+    assert_eq!(app.session_name, "robotou");
+}
+
+#[test]
+fn host_folder_sessions_are_valid_and_apart() {
+    let a = crate::workspaces::session_for_host_folder("dev", "/home/deb/p");
+    let b = crate::workspaces::session_for_host_folder("other", "/home/deb/p");
+    let c = crate::workspaces::session_for_host_folder("dev", "C:\\Users\\deb\\p");
+    assert!(a.starts_with("folder-dev-p-"), "{a}");
+    assert_ne!(a, b);
+    for name in [&a, &b, &c] {
+        assert!(
+            robotou_core::session::session_path(name).is_some(),
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn refusing_a_cross_host_open_keeps_the_current_connection() {
     let (_, mut app) = test_workspace("cross-host-refusal");
     let copy = open_main(&mut app);
