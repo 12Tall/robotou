@@ -9,6 +9,7 @@ use unicode_width::UnicodeWidthStr;
 use zeroize::Zeroizing;
 
 use robotou_core::i18n::{pad, tr};
+use robotou_core::suggest::{Action as SuggestAction, SuggestionList};
 
 /// Text being typed, with a cursor (a char index).
 #[derive(Default)]
@@ -17,6 +18,8 @@ pub struct Field {
     cursor: usize,
     pub multiline: bool,
     pub secret: bool,
+    path: bool,
+    pub suggestions: SuggestionList,
 }
 
 impl Field {
@@ -33,6 +36,12 @@ impl Field {
             secret: true,
             ..Self::default()
         }
+    }
+
+    pub fn path(text: &str) -> Self {
+        let mut field = Self::line(text);
+        field.path = true;
+        field
     }
 
     pub fn lines(text: &str) -> Self {
@@ -104,6 +113,22 @@ impl Field {
     /// Edits for a key; false for keys it does not take (Enter in a one-line field, Tab, …).
     pub fn key(&mut self, key: &KeyEvent) -> bool {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if self.path {
+            if key.code == KeyCode::Char(' ') && ctrl {
+                self.refresh_path(false);
+                return true;
+            }
+            match self.suggestions.key(key) {
+                SuggestAction::Accept(candidate) => {
+                    self.set(&candidate.value);
+                    self.refresh_path(candidate.folder);
+                    return true;
+                }
+                SuggestAction::Consumed => return true,
+                SuggestAction::Ignored => {}
+            }
+        }
+        let mut edited = false;
         match key.code {
             KeyCode::Char('u') if ctrl => {
                 // The text before the cursor, on this line.
@@ -112,6 +137,7 @@ impl Field {
                 let (a, b) = (self.byte(start), self.byte(self.cursor));
                 self.text.replace_range(a..b, "");
                 self.cursor = start;
+                edited = true;
             }
             KeyCode::Char(c)
                 if !key
@@ -119,17 +145,23 @@ impl Field {
                     .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
                 self.insert(&c.to_string());
+                edited = true;
             }
-            KeyCode::Enter if self.multiline && !ctrl => self.insert("\n"),
+            KeyCode::Enter if self.multiline && !ctrl => {
+                self.insert("\n");
+                edited = true;
+            }
             KeyCode::Backspace if self.cursor > 0 => {
                 let (a, b) = (self.byte(self.cursor - 1), self.byte(self.cursor));
                 self.text.replace_range(a..b, "");
                 self.cursor -= 1;
+                edited = true;
             }
             KeyCode::Backspace => {}
             KeyCode::Delete if self.cursor < self.len() => {
                 let (a, b) = (self.byte(self.cursor), self.byte(self.cursor + 1));
                 self.text.replace_range(a..b, "");
+                edited = true;
             }
             KeyCode::Delete => {}
             KeyCode::Left => self.cursor = self.cursor.saturating_sub(1),
@@ -158,7 +190,26 @@ impl Field {
             }
             _ => return false,
         }
+        if edited && self.path {
+            self.refresh_path(false);
+        }
         true
+    }
+
+    fn refresh_path(&mut self, after_folder: bool) {
+        if self.secret || !self.path {
+            return;
+        }
+        let cwd = std::env::current_dir().unwrap_or_default();
+        if after_folder {
+            self.suggestions.path_after_folder(&self.text, &cwd, false);
+        } else {
+            self.suggestions.path(&self.text, &cwd, false);
+        }
+    }
+
+    pub fn poll_suggestions(&mut self) -> bool {
+        self.path && !self.secret && self.suggestions.poll(&self.text)
     }
 
     /// The text as shown: dots for a secret.
@@ -437,6 +488,33 @@ mod tests {
         assert!(!line.key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
         line.paste("a@b.c\n");
         assert_eq!(line.text.as_str(), "xa@b.c");
+    }
+
+    #[test]
+    fn an_attachment_path_field_uses_suggestions_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("message.txt");
+        std::fs::write(&file, "").unwrap();
+        let mut field = Field::path("");
+        for c in dir.path().join("mess").display().to_string().chars() {
+            press(&mut field, KeyCode::Char(c));
+        }
+        let start = std::time::Instant::now();
+        while !field.poll_suggestions() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(5));
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(field.suggestions.is_open());
+        press(&mut field, KeyCode::Tab);
+        assert_eq!(field.text.as_str(), file.display().to_string());
+    }
+
+    #[test]
+    fn secret_fields_never_open_the_shared_suggestion_list() {
+        let mut field = Field::secret();
+        field.key(&KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL));
+        assert!(!field.suggestions.is_open());
+        assert!(!field.poll_suggestions());
     }
 
     #[test]

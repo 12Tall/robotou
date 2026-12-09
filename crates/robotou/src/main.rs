@@ -24,6 +24,7 @@ mod persist;
 mod plugin_requests;
 mod plugins;
 mod ports;
+mod preview;
 mod project;
 mod remember;
 mod remote;

@@ -20,10 +20,12 @@ pub mod keymap;
 pub mod layout;
 pub mod links;
 pub mod lsp;
+pub mod marking;
 pub mod pane;
 pub mod path_complete;
 pub mod session;
 pub mod sessions;
+pub mod suggest;
 pub mod tabstrip;
 pub mod text_search;
 pub mod theme;
@@ -42,6 +44,7 @@ pub use lsp::{
     LspCallKind, LspPos, LspRange, LspReply, Severity, SignatureInfo, SignatureParam, SymbolC,
     TextEditC,
 };
+pub use marking::Marking;
 pub use pane::{
     Ctx, Handled, MenuItem, PageLoad, PageSnapshot, Pane, PaneEvent, PaneId, PaneKind, Request,
     SqlSnapshot, Tool, WorkspaceFileOperation,

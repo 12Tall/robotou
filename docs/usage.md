@@ -151,6 +151,22 @@ A setting found among everything (`keep running`, `language`, `icons`) opens the
 its row. `@` asks the file's
 language server once, when you type it; without a server it says so.
 
+### Suggestions in fields
+
+Path fields list files and folders as you type; Ctrl+Space asks for the list explicitly. Folders
+come first and end in `/`, `~` and relative paths keep the form you typed, and hidden names appear
+only after a dot. While a form's list is open, ↑↓ moves the highlight, Tab takes it, Esc closes only
+the list, and a click takes a row; the wheel scrolls it. Enter takes a row only after ↑↓ or a click,
+otherwise it keeps the field's normal meaning. The palette keeps its usual Esc (close the palette),
+and Ctrl+Space relists its path rows. Taking a folder lists its contents with no row highlighted, so
+a second Tab still moves to the next field. Local-only fields (uploads, downloads,
+exports, OTP imports, saved attachments and key files) never show host paths; remote workspace
+paths never show files from this machine. Secret fields never show suggestions.
+
+This applies to palette path arguments (open, create, move, upload/download, SQL and debug paths),
+the SQL database form, OTP import, mail attachment saving and the settings key-file field. The
+palette keeps its own row style.
+
 After `>` you can also type a whole command line, which runs as typed on Enter. Commands are named
 `<pane> <action>`, such as `sql filter`, `term run` or `git commit`. A few that belong to no pane
 are one word (`open`, `split`, `quit`, `keys`); none of them is also a pane's action, so a bare
@@ -227,7 +243,25 @@ workspace; `robotou --session <name>` with a named session. The recent list is k
 ### Files panel
 
 ↑↓ choose, ←/→ fold and unfold, Enter opens a file (or folds a folder), `r` or F5 reads the tree
-again. The tree follows what changes on disk by itself: a file made, removed or renamed in a
+again. Space marks or unmarks the chosen entry and moves down; Shift+↑/↓ extends the marks in
+either direction, Ctrl+A marks the shown entries in its folder, and Esc clears marks. Ctrl+click
+toggles a mark and Shift+click marks from the selected entry. A plain click clears marks; pressing
+a marked entry can instead drag all marked entries, and releasing without dragging clears them.
+Marked rows have a `✓`, and the panel title counts marks even inside folded folders. Marks follow
+their paths through refreshes and are not saved in the session. Enter opens all marked files
+(folders are skipped, and more than 20 files asks again).
+
+With marks, Delete, `m`, `d`, dragging and the right-click menu act only on the marked entries;
+right-clicking an unmarked entry clears the marks and acts on that entry. A marked folder takes
+everything below it, so marked children are not operated on twice. Delete is still pressed twice,
+but asks once for the whole set and checks every entry for unsaved or unsent text before deleting
+any. Move asks for one destination folder. Download asks for one folder on this machine, skips
+folders and does not replace files already there. These operations run one entry at a time;
+ordinary failures do not stop later entries, while a lost connection or Esc stops after the entry
+in progress. The final message counts successes and failures, and failed or unstarted entries stay
+marked.
+
+The tree follows what changes on disk by itself: a file made, removed or renamed in a
 folder it has read shows within a second or so, here and in a remote workspace (where the host's
 robotou server watches); a build writing thousands of files reads the open folders again at most
 once a second. Open files follow too: one changed on disk (or on the host) is read again in
@@ -275,6 +309,38 @@ moment. A database opened in the SQL tab does not follow: connect to its new pat
 has unsent text of an earlier file with the new name, it keeps it as `<name>.robotou-kept`, on this
 computer.
 Resting the pointer on an entry shows its path from the top and its git state.
+
+### File preview and opening outside
+
+`file preview [path]` opens a read-only text tab. In the files panel, use `p` or the right-click
+menu; without a path, the command previews the file shown by the editor. The tab scrolls, `/`
+finds, `n`/`N` move between matches, `y` copies, `r` converts again, and Esc stops a conversion.
+Preview tabs are left out of saved sessions.
+
+HTML is laid out by robotou without loading scripts, network resources or other local files. PDF
+uses `pdftotext -layout`, then `mutool`; Office files use LibreOffice with a private temporary
+profile, then `pandoc` or the `catdoc` family; archives
+are listed with `unzip`, `tar` or `bsdtar`; image headers show the kind, pixel size and byte size.
+Other binary files show what `file` says and a short hex dump. Output is cleaned of terminal control
+characters and limited to 8 MiB and 60 seconds for the whole conversion. Conversion runs on a
+remote workspace's host first; a configured converter is retried here before the built-ins. When
+the host has no suitable tool, robotou fetches the file (up to the normal 16 MiB open limit), tries
+this machine and says that it used a copy. Office files on Windows hosts are fetched for LibreOffice
+conversion here. Missing-tool messages name the useful packages and robotou never installs one.
+
+User-only `config.toml` can put a converter before the built-ins. The key is the extension, the
+command is a list of words (not a shell line), and `{file}` is replaced inside each word:
+
+```toml
+[preview.foo]
+command = ["foo-to-text", "--", "{file}"]
+html = false # true means that the command prints HTML for robotou to lay out
+```
+
+`file open_outside [path]` asks the reachable desktop to open an allowed local file: PDF, Office
+and OpenDocument files without macros, images except SVG, audio, video, plain text, Markdown or CSV.
+A remote file is fetched first and opened as a read-only copy. Over SSH without a reachable desktop
+it points to preview and download instead. HTML, unknown kinds, executables and scripts are refused.
 
 ### Git panel
 
@@ -417,7 +483,7 @@ Set `ROBOTOU_HOME` to a folder to keep everything elsewhere: configuration in `$
 and sessions, logs and other data in `$ROBOTOU_HOME/data`. The tests use this to stay out of your
 real folders.
 
-`config.toml` holds LSP, Agent/provider and browser settings; `keymap.toml` holds key overrides.
+`config.toml` holds LSP, Agent/provider, browser and file-preview settings; `keymap.toml` holds key overrides.
 Keep API keys in environment variables, not in configuration or sessions.
 
 The **settings** tab is a form of every setting, grouped by section (appearance and language,

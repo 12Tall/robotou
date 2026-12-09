@@ -37,8 +37,8 @@ impl RelPath {
         RelPath(String::new())
     }
 
-    /// Parses a `/`-separated relative path. `""` is the root; empty, `.` and `..` components,
-    /// backslashes and NUL are refused, so a parsed path never leaves the root.
+    /// Parses a `/`-separated relative path. `""` is the root; empty, `.` and `..` components
+    /// and NUL are refused. Backslashes are names on Unix and separators on Windows.
     pub fn parse(text: &str) -> Result<RelPath, RelPathError> {
         if text.is_empty() {
             return Ok(RelPath::root());
@@ -129,7 +129,8 @@ fn valid_components(text: &str) -> bool {
     for (at, byte) in bytes.iter().enumerate() {
         match byte {
             b'/' if valid(&bytes[start..at]) => start = at + 1,
-            b'/' | b'\\' | 0 => return false,
+            b'/' | 0 => return false,
+            b'\\' if cfg!(windows) => return false,
             _ => {}
         }
     }
@@ -140,7 +141,8 @@ fn valid_component(part: &str) -> bool {
     !part.is_empty()
         && part != "."
         && part != ".."
-        && !part.contains(['/', '\\', '\0'])
+        && !part.contains(['/', '\0'])
+        && (!cfg!(windows) || !part.contains('\\'))
         // `C:` and similar would turn into a drive prefix on Windows.
         && !(part.len() == 2 && part.ends_with(':'))
 }
@@ -546,11 +548,15 @@ mod tests {
             "a//b",
             "a/./b",
             "a/",
-            "a\\b",
             "C:",
             "a\0b",
         ] {
             assert!(RelPath::parse(bad).is_err(), "{bad:?} was accepted");
+        }
+        if cfg!(windows) {
+            assert!(RelPath::parse("a\\b").is_err());
+        } else {
+            assert_eq!(RelPath::parse("a\\b").unwrap().as_str(), "a\\b");
         }
     }
 
