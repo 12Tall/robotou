@@ -977,6 +977,54 @@ fn editor_find_goto_and_replace_keys_reach_the_pane() {
 }
 
 #[test]
+fn an_open_editor_find_bar_dispatches_bindings_before_editing() {
+    let file = TempFile::new("find-bindings.txt", "first line\nsecond line\n");
+    let mut app = App::new_default();
+    app.execute(
+        "editor.open",
+        vec![file.path.to_string_lossy().into_owned()],
+    )
+    .unwrap();
+    app.keymap
+        .merge_toml("[[bind]]\nkey='ctrl+y'\ncommand='palette.open'")
+        .unwrap();
+    press(&mut app, KeyCode::Char('f'), KeyModifiers::CONTROL);
+
+    press(
+        &mut app,
+        KeyCode::Char('a'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    );
+    assert!(matches!(app.mode, Mode::Palette(_)));
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+
+    press(&mut app, KeyCode::Char('y'), KeyModifiers::CONTROL);
+    assert!(matches!(app.mode, Mode::Palette(_)));
+    assert_eq!(
+        app.panes[&app.focused_id()]
+            .open_file_text(&file.path)
+            .as_deref(),
+        Some("first line\nsecond line\n")
+    );
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+
+    type_text(&mut app, "first");
+    assert!(
+        screen(&mut app).contains("1/1"),
+        "typing still reaches find"
+    );
+    press(
+        &mut app,
+        KeyCode::Char('r'),
+        KeyModifiers::ALT | KeyModifiers::SHIFT,
+    );
+    assert!(
+        screen(&mut app).contains("1/1"),
+        "Alt+Shift+R stays with find"
+    );
+}
+
+#[test]
 fn an_open_find_bar_keeps_alt_shift_r_for_regex() {
     for (code, modifiers) in [
         (KeyCode::Char('r'), KeyModifiers::ALT | KeyModifiers::SHIFT),
@@ -1556,6 +1604,31 @@ fn slash_web_searches_with_the_configured_engine() {
     press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     wait_for(&mut app, |app| screen(app).contains("results for rust"));
     assert!(screen(&mut app).contains("/search?q=rust"));
+}
+
+#[test]
+fn an_open_browser_address_bar_dispatches_bindings_before_page_keys() {
+    let mut app = App::new_default();
+    app.execute("browser.open", vec!["about:home".into()])
+        .unwrap();
+    app.execute("browser.focus_address", Vec::new()).unwrap();
+    app.keymap
+        .merge_toml("[[bind]]\nkey='ctrl+y'\ncommand='palette.open'")
+        .unwrap();
+
+    press(&mut app, KeyCode::Char('a'), KeyModifiers::ALT);
+    assert!(matches!(app.mode, Mode::Palette(_)));
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+
+    press(&mut app, KeyCode::Char('y'), KeyModifiers::CONTROL);
+    assert!(matches!(app.mode, Mode::Palette(_)));
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    let shown = screen(&mut app);
+    assert!(shown.contains("about:home") && !shown.contains("about:homey"));
+
+    press(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+    type_text(&mut app, "unique-address");
+    assert!(screen(&mut app).contains("unique-address"));
 }
 
 #[test]

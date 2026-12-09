@@ -303,7 +303,7 @@ impl Form {
                 KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                     input.insert(&c.to_string());
                 }
-                _ => {}
+                _ => return Outcome::Ignored,
             }
             return Outcome::None;
         }

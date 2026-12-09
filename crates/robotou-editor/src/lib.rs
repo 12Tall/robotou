@@ -672,24 +672,27 @@ impl EditorPane {
         }
     }
 
-    /// Editing keys. Returns `No` for keys the editor does not use, such as Alt+arrows.
-    fn key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
+    /// Keys taken by an open bar or popup before bindings.
+    fn priority_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
         if self.hover.is_some() && self.hover_key(key) {
             return Handled::Yes;
         }
-        if let Some(handled) = self.popup_key(key, ctx) {
-            return handled;
-        }
-        if let Some(handled) = self.snippet_key(&key) {
+        if let Some(handled) = self.language_popup_key(key, ctx) {
             return handled;
         }
         if self.goto.is_some() {
-            return self.goto_key(key, ctx);
+            return self.goto_key(key, ctx).unwrap_or(Handled::No);
         }
         if self.find.open {
-            if let Some(handled) = self.find_key(key, ctx) {
-                return handled;
-            }
+            return self.find_key(key, ctx).unwrap_or(Handled::No);
+        }
+        Handled::No
+    }
+
+    /// Editing keys. Returns `No` for keys the editor does not use, such as Alt+arrows.
+    fn key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
+        if let Some(handled) = self.snippet_key(&key) {
+            return handled;
         }
         let before = self.active_buffer().map_or(0, Buffer::version);
         let snippet = self.snippet_before();
@@ -1175,14 +1178,12 @@ impl Pane for EditorPane {
         self.key(key, ctx)
     }
 
-    fn key_before_keymap(&self) -> bool {
-        self.find.open
-            || self.goto.is_some()
-            || self.hover.is_some()
-            || self.completion.is_some()
-            || self.signature.is_some()
-            || self.actions.is_some()
-            || self.rename.is_some()
+    fn popup_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
+        self.close_armed = None;
+        if self.buffers.is_empty() {
+            return Handled::No;
+        }
+        self.priority_key(key, ctx)
     }
 
     fn handle_event(&mut self, ev: &PaneEvent, ctx: &mut Ctx) {
@@ -1579,7 +1580,10 @@ mod tests {
 
     fn press(pane: &mut EditorPane, code: KeyCode, mods: KeyModifiers) -> Ctx {
         let mut ctx = Ctx::new();
-        pane.handle_key(KeyEvent::new(code, mods), &mut ctx);
+        let key = KeyEvent::new(code, mods);
+        if pane.popup_key(key, &mut ctx) == Handled::No {
+            pane.handle_key(key, &mut ctx);
+        }
         ctx
     }
 
@@ -2441,7 +2445,10 @@ mod find_tests {
 
     fn press(pane: &mut EditorPane, code: KeyCode, mods: KeyModifiers) -> Ctx {
         let mut ctx = Ctx::new();
-        pane.handle_key(KeyEvent::new(code, mods), &mut ctx);
+        let key = KeyEvent::new(code, mods);
+        if pane.popup_key(key, &mut ctx) == Handled::No {
+            pane.handle_key(key, &mut ctx);
+        }
         ctx
     }
 

@@ -858,12 +858,7 @@ impl App {
 
     pub fn handle_normal_key(&mut self, key: KeyEvent) {
         crate::hintbar::learn(self, &key);
-        if self
-            .panes
-            .get(&self.focused_id())
-            .is_some_and(|pane| pane.key_before_keymap())
-            && self.dispatch_to_pane(key) == Handled::Yes
-        {
+        if self.dispatch_popup_to_pane(key) == Handled::Yes {
             return;
         }
         let context = self.focused_kind().context().to_string();
@@ -894,6 +889,18 @@ impl App {
         self.panes
             .get(&self.focused_id())
             .map_or(0, |pane| pane.sub_tab_count())
+    }
+
+    fn dispatch_popup_to_pane(&mut self, key: KeyEvent) -> Handled {
+        let id = self.focused_id();
+        let mut ctx = Ctx::new();
+        let handled = self
+            .panes
+            .get_mut(&id)
+            .map_or(Handled::No, |pane| pane.popup_key(key, &mut ctx));
+        self.process_requests(ctx.take_requests());
+        self.refresh_replace_open_epochs();
+        handled
     }
 
     fn dispatch_to_pane(&mut self, key: KeyEvent) -> Handled {

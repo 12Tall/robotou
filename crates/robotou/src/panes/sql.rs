@@ -2621,25 +2621,7 @@ impl Pane for SqlPane {
         false
     }
 
-    fn key_before_keymap(&self) -> bool {
-        self.confirm_write
-            || self.wizard.is_some()
-            || self.params.is_some()
-            || self.confirm_save.is_some()
-            || self.cell_edit.is_some()
-            || (!self.results_focus && self.editor.key_before_keymap())
-    }
-
-    fn handle_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
-        // The db panel has only its tree.
-        if self.panel {
-            self.tree.focus = true;
-            return if self.tree_key(key, ctx) {
-                Handled::Yes
-            } else {
-                Handled::No
-            };
-        }
+    fn popup_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
         if self.confirm_write {
             match key.code {
                 KeyCode::Enter => {
@@ -2657,7 +2639,7 @@ impl Pane for SqlPane {
                     self.confirm_write = false;
                     self.message = t!("Writable mode rejected.");
                 }
-                _ => {}
+                _ => return Handled::No,
             }
             return Handled::Yes;
         }
@@ -2673,6 +2655,7 @@ impl Pane for SqlPane {
                     let result = self.run_with_params();
                     self.report(result, ctx);
                 }
+                params::Action::Ignored => return Handled::No,
             }
             return Handled::Yes;
         }
@@ -2689,6 +2672,7 @@ impl Pane for SqlPane {
                         }
                     }
                 }
+                wizard::Action::Ignored => return Handled::No,
             }
             return Handled::Yes;
         }
@@ -2702,7 +2686,7 @@ impl Pane for SqlPane {
                     self.confirm_save = None;
                     self.data_message();
                 }
-                _ => {}
+                _ => return Handled::No,
             }
             return Handled::Yes;
         }
@@ -2722,9 +2706,28 @@ impl Pane for SqlPane {
                 KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                     edit.text.push(c);
                 }
-                _ => {}
+                _ => return Handled::No,
             }
             return Handled::Yes;
+        }
+        if !self.results_focus {
+            return self.editor.popup_key(key, ctx);
+        }
+        Handled::No
+    }
+
+    fn handle_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
+        if self.popup_key(key, ctx) == Handled::Yes {
+            return Handled::Yes;
+        }
+        // The db panel has only its tree.
+        if self.panel {
+            self.tree.focus = true;
+            return if self.tree_key(key, ctx) {
+                Handled::Yes
+            } else {
+                Handled::No
+            };
         }
         if key.code == KeyCode::Esc && self.busy() {
             let result = self.command("sql.cancel", &[]);

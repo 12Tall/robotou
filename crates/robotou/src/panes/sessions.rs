@@ -182,7 +182,7 @@ impl SessionsPane {
     }
 
     /// A key while the filter is being typed.
-    fn type_filter(&mut self, key: &KeyEvent) {
+    fn type_filter(&mut self, key: &KeyEvent) -> Handled {
         match key.code {
             KeyCode::Char(c)
                 if !key
@@ -199,9 +199,10 @@ impl SessionsPane {
                 self.filter.clear();
                 self.filtering = false;
             }
-            _ => return,
+            _ => return Handled::No,
         }
         self.cursor.selected = 0;
+        Handled::Yes
     }
 
     /// The rows in the order drawn: sessions here, on the host, the host's jobs, then what is
@@ -540,17 +541,19 @@ impl Pane for SessionsPane {
         );
     }
 
-    fn key_before_keymap(&self) -> bool {
-        self.confirm.is_some() || self.filtering
-    }
-
-    fn handle_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
+    fn popup_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
         if let Some(confirm) = self.confirm.take() {
             self.answer(confirm, &key, ctx);
             return Handled::Yes;
         }
         if self.filtering {
-            self.type_filter(&key);
+            return self.type_filter(&key);
+        }
+        Handled::No
+    }
+
+    fn handle_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
+        if self.popup_key(key, ctx) == Handled::Yes {
             return Handled::Yes;
         }
         let count = self.items().len();
@@ -1049,6 +1052,36 @@ mod tests {
         assert_eq!(pane.cursor.selected, 3);
         pane.handle_key(key(KeyCode::Char('y')), &mut ctx);
         assert!(runs(&mut ctx).is_empty());
+    }
+
+    #[test]
+    fn an_open_sessions_filter_dispatches_bindings_before_list_keys() {
+        let mut app = crate::app::App::new_default();
+        let id = app.focused_id();
+        let mut sessions = pane();
+        sessions.filtering = true;
+        sessions.filter = "seed".into();
+        app.panes.insert(id, Box::new(sessions));
+        app.keymap
+            .merge_toml("[[bind]]\nkey='ctrl+y'\ncommand='palette.open'")
+            .unwrap();
+
+        app.handle_key(KeyEvent::new(
+            KeyCode::Char('a'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ));
+        assert!(matches!(app.mode, crate::modes::Mode::Palette(_)));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL));
+        assert!(matches!(app.mode, crate::modes::Mode::Palette(_)));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(crate::tests::screen(&mut app).contains("/ seed"));
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert!(crate::tests::screen(&mut app).contains("/ seedx"));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!crate::tests::screen(&mut app).contains("/ seedx"));
     }
 
     #[test]

@@ -807,15 +807,11 @@ impl Pane for BrowserPane {
         keys::handle_key(self, key, ctx)
     }
 
-    fn key_before_keymap(&self) -> bool {
-        self.address.is_some()
-            || self.hints.is_some()
-            || self.active_tab().field_edit.is_some()
-            || self
-                .active_tab()
-                .find
-                .as_ref()
-                .is_some_and(|find| find.editing)
+    fn popup_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
+        if key.kind == KeyEventKind::Release {
+            return Handled::No;
+        }
+        keys::popup_key(self, key, ctx)
     }
 
     fn handle_mouse(&mut self, ev: MouseEvent, ctx: &mut Ctx) -> Handled {

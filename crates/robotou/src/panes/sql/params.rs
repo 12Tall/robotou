@@ -21,6 +21,7 @@ pub(super) enum Action {
     None,
     Cancel,
     Submit,
+    Ignored,
 }
 
 #[derive(Debug, Clone)]
@@ -82,7 +83,7 @@ impl ParamsForm {
                     value.push(c);
                 }
             }
-            _ => {}
+            _ => return Action::Ignored,
         }
         Action::None
     }

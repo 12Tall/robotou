@@ -357,11 +357,9 @@ impl EditorPane {
         Some(handled)
     }
 
-    /// Keys while the go-to-line prompt is open. Every key is used by the prompt.
-    pub(crate) fn goto_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
-        let Some(text) = self.goto.as_mut() else {
-            return Handled::No;
-        };
+    /// Keys while the go-to-line prompt is open. Returns `None` for unrelated chords.
+    pub(crate) fn goto_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Option<Handled> {
+        let text = self.goto.as_mut()?;
         match key.code {
             KeyCode::Esc => self.goto = None,
             KeyCode::Backspace => {
@@ -371,7 +369,7 @@ impl EditorPane {
             KeyCode::Enter => {
                 let line = text.clone();
                 if line.trim().is_empty() {
-                    return Handled::Yes;
+                    return Some(Handled::Yes);
                 }
                 match parse_goto(&line) {
                     Some(_) => {
@@ -381,9 +379,9 @@ impl EditorPane {
                     None => ctx.notify(t!("not a line number: {line}", line)),
                 }
             }
-            _ => {}
+            _ => return None,
         }
-        Handled::Yes
+        Some(Handled::Yes)
     }
 
     /// Moves the cursor to `line[:col]` (counted from 1), clamped to the text. Clears any

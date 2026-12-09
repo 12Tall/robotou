@@ -15,22 +15,26 @@ const HINT_KEYS: &[u8] = b"asdfghjkl";
 /// Most digits of a number typed for "go to".
 const MAX_DIGITS: usize = 7;
 
-pub(super) fn handle_key(p: &mut BrowserPane, key: KeyEvent, ctx: &mut Ctx) -> Handled {
+pub(super) fn popup_key(p: &mut BrowserPane, key: KeyEvent, ctx: &mut Ctx) -> Handled {
     if p.address.is_some() {
-        address_key(p, key, ctx);
+        address_key(p, key, ctx)
     } else if p.hints.is_some() {
         hint_key(p, key, ctx);
+        Handled::Yes
     } else if p.active_tab().field_edit.is_some() {
-        field_key(p, key, ctx);
+        field_key(p, key, ctx)
     } else if p.active_tab().find.as_ref().is_some_and(|f| f.editing) {
-        find_key(p, key);
+        find_key(p, key)
     } else {
-        return page_key(p, key, ctx);
+        Handled::No
     }
-    Handled::Yes
 }
 
-fn address_key(p: &mut BrowserPane, key: KeyEvent, ctx: &mut Ctx) {
+pub(super) fn handle_key(p: &mut BrowserPane, key: KeyEvent, ctx: &mut Ctx) -> Handled {
+    page_key(p, key, ctx)
+}
+
+fn address_key(p: &mut BrowserPane, key: KeyEvent, ctx: &mut Ctx) -> Handled {
     match key.code {
         KeyCode::Esc => p.address = None,
         KeyCode::Enter => {
@@ -38,11 +42,14 @@ fn address_key(p: &mut BrowserPane, key: KeyEvent, ctx: &mut Ctx) {
             p.navigate_text(&text, ctx);
         }
         _ => {
-            if let Some(edit) = p.address.as_mut() {
-                apply_line_key(edit, &key);
-            }
+            let used = p
+                .address
+                .as_mut()
+                .is_some_and(|edit| apply_line_key(edit, &key));
+            return if used { Handled::Yes } else { Handled::No };
         }
     }
+    Handled::Yes
 }
 
 enum HintStep {
@@ -91,11 +98,11 @@ fn hint_key(p: &mut BrowserPane, key: KeyEvent, ctx: &mut Ctx) {
 }
 
 /// Keys while a text field is being edited: the text changes in the document as it is typed.
-fn field_key(p: &mut BrowserPane, key: KeyEvent, ctx: &mut Ctx) {
+fn field_key(p: &mut BrowserPane, key: KeyEvent, ctx: &mut Ctx) -> Handled {
     let i = p.active;
     let tab = &mut p.tabs[i];
     let Some((n, edit)) = tab.field_edit.as_mut() else {
-        return;
+        return Handled::No;
     };
     let n = *n;
     match key.code {
@@ -109,21 +116,23 @@ fn field_key(p: &mut BrowserPane, key: KeyEvent, ctx: &mut Ctx) {
             p.cycle_selection(key.code == KeyCode::Tab);
         }
         _ => {
-            if apply_line_key(edit, &key) {
-                let text = edit.text.clone();
-                if let Some(field) = tab
-                    .doc
-                    .as_mut()
-                    .and_then(|doc| doc.fields.iter_mut().find(|f| f.n == n))
-                {
-                    field.value = text;
-                }
+            if !apply_line_key(edit, &key) {
+                return Handled::No;
+            }
+            let text = edit.text.clone();
+            if let Some(field) = tab
+                .doc
+                .as_mut()
+                .and_then(|doc| doc.fields.iter_mut().find(|f| f.n == n))
+            {
+                field.value = text;
             }
         }
     }
+    Handled::Yes
 }
 
-fn find_key(p: &mut BrowserPane, key: KeyEvent) {
+fn find_key(p: &mut BrowserPane, key: KeyEvent) -> Handled {
     let i = p.active;
     let tab = &mut p.tabs[i];
     match key.code {
@@ -137,14 +146,18 @@ fn find_key(p: &mut BrowserPane, key: KeyEvent) {
             let PageTab {
                 find, doc, scroll, ..
             } = tab;
-            if let Some(find) = find.as_mut() {
-                if apply_line_key(&mut find.query, &key) {
-                    refresh_matches(find, doc.as_ref());
-                    show_match(find, scroll);
+            let used = find.as_mut().is_some_and(|find| {
+                if !apply_line_key(&mut find.query, &key) {
+                    return false;
                 }
-            }
+                refresh_matches(find, doc.as_ref());
+                show_match(find, scroll);
+                true
+            });
+            return if used { Handled::Yes } else { Handled::No };
         }
     }
+    Handled::Yes
 }
 
 /// Finds the lines of `doc` that contain the query (without case), and selects the first one.

@@ -78,6 +78,7 @@ pub(super) enum Action {
     None,
     Cancel,
     Submit,
+    Ignored,
 }
 
 impl Wizard {
@@ -155,7 +156,7 @@ impl Wizard {
                 };
                 self.color = (self.color + by) % COLORS.len();
             }
-            _ => {}
+            _ => return Action::Ignored,
         }
         self.error = None;
         Action::None
