@@ -290,6 +290,12 @@ pub struct App {
     told_on_a_thread: bool,
     /// The `config.toml` text the browser reads its `[browser]` section from.
     pub(crate) browser_config: String,
+    /// Validated file-preview commands from the user's `config.toml`.
+    pub(crate) preview_settings: crate::preview::Settings,
+    /// A desktop open that is fetching or starting outside the UI thread.
+    pub(crate) outside_job: Option<crate::preview::OutsideJob>,
+    /// Read-only copies opened by desktop programs, kept until this workspace closes.
+    pub(crate) outside_copies: Vec<tempfile::TempDir>,
     /// Whether pages the agent reads are shown in a background browser tab (`[agent] show_pages`).
     pub(crate) show_pages: bool,
     /// Remote host profiles and the SSH connection.
@@ -389,6 +395,9 @@ impl App {
             local_link: None,
             told_on_a_thread: false,
             browser_config: String::new(),
+            preview_settings: crate::preview::Settings::default(),
+            outside_job: None,
+            outside_copies: Vec::new(),
             show_pages: true,
             remote: crate::remote::RemoteState::new(),
             debug: crate::debug::DebugState::new(),
@@ -758,6 +767,7 @@ impl App {
         dirty |= self.poll_debug();
         dirty |= self.poll_sessions();
         dirty |= self.poll_agent_jobs();
+        dirty |= self.poll_outside_open();
         if self
             .status
             .as_ref()
@@ -1069,6 +1079,13 @@ impl App {
             };
             if let Err(err) = self.execute(command, vec![arg]) {
                 self.notify(format!("{err:#}"));
+            }
+            return;
+        }
+        if crate::preview::previews_on_open(&path) {
+            if let Err(message) = self.preview_file_command(&[path.to_string_lossy().into_owned()])
+            {
+                self.notify(message);
             }
             return;
         }
@@ -1565,6 +1582,7 @@ impl App {
         let in_place = id.starts_with("settings.")
             || id.starts_with("debug.")
             || id.starts_with("sessions.")
+            || id.starts_with("preview.")
             || id == "otp.lock"
             || id == "mail.lock"
             || (id.starts_with("editor.") && id != "editor.open")
@@ -1690,6 +1708,17 @@ impl App {
                 };
                 self.open_file(path);
             }
+            "preview.configure" => {
+                self.preview_settings =
+                    crate::preview::Settings::from_toml(args.first().map_or("", String::as_str))
+                        .map_err(anyhow::Error::msg)?;
+            }
+            "file.preview" => self
+                .preview_file_command(&args)
+                .map_err(anyhow::Error::msg)?,
+            "file.open_outside" => self
+                .open_outside_command(&args)
+                .map_err(anyhow::Error::msg)?,
             "cmdline.prefill" => self.prefill_cmdline(&args),
             "files.delete_now" => self.delete_entry(&args),
             "files.rename" | "files.move" => self.relocate_entry(id, &args),
@@ -1865,6 +1894,8 @@ impl App {
                 self.notify(t!("replacements are still being applied"));
             }
             "app.quit" | "app.detach" => {
+                let deadline = Instant::now() + crate::remote::QUIT_WAIT;
+                self.prepare_previews_to_close_before(deadline);
                 let unsaved = self.unsaved_files().join(", ");
                 let unanswered = self.unanswered_move();
                 if !self.quit_armed && (!unsaved.is_empty() || unanswered.is_some()) {
@@ -1896,7 +1927,6 @@ impl App {
                         return Ok(());
                     }
                 }
-                let deadline = Instant::now() + crate::remote::QUIT_WAIT;
                 self.remote.cancel_opening();
                 if id == "app.quit" {
                     // Start both debugger stops before either one gets the shared wait.
@@ -2048,6 +2078,16 @@ impl App {
         if touched.is_empty() {
             return;
         }
+        for path in &touched {
+            let event = PaneEvent::FilesChanged(Some(path.clone()));
+            for pane in self
+                .panes
+                .values_mut()
+                .filter(|pane| pane.kind() == PaneKind::Preview)
+            {
+                pane.handle_event(&event, &mut Ctx::new());
+            }
+        }
         if self.remote.workspace.is_some() {
             for path in touched {
                 self.remote_follow_host(&path);
@@ -2144,6 +2184,16 @@ impl App {
     pub(crate) fn prepare_panes_to_close(&mut self) {
         for pane in self.panes.values_mut() {
             pane.prepare_close();
+        }
+    }
+
+    pub(crate) fn prepare_previews_to_close_before(&mut self, deadline: Instant) {
+        for pane in self
+            .panes
+            .values_mut()
+            .filter(|pane| pane.kind() == PaneKind::Preview)
+        {
+            pane.prepare_close_before(deadline);
         }
     }
 
@@ -2486,6 +2536,12 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("editor.open", "Open file")
             .slash("open")
             .args("<path>"),
+        CommandSpec::new("file.preview", "Preview file as text")
+            .slash("file preview")
+            .args("[path]"),
+        CommandSpec::new("file.open_outside", "Open file in the desktop program")
+            .slash("file open_outside")
+            .args("[path]"),
         CommandSpec::new("editor.next_tab", "Editor: next tab"),
         CommandSpec::new("editor.prev_tab", "Editor: previous tab"),
         CommandSpec::new("editor.close_tab", "Editor: close tab").slash("editor close"),

@@ -3,12 +3,13 @@
 //! machine (M10-4).
 
 use std::io::{self, Read, Write};
+#[cfg(all(test, unix))]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
-use robotou_lsp::process::{Process, Started};
-use robotou_server::proto::{Signal, CAN_KEEP_PROCESS, CHUNK};
+use robotou_lsp::process::{Process, ProcessExit, Started};
+use robotou_server::proto::{Closed, Signal, CAN_KEEP_PROCESS, CHUNK};
 use robotou_server::window::Taken;
 use robotou_server::{Channel, ChannelEvent, KeptProcess};
 
@@ -176,15 +177,15 @@ fn spawn_kept(link: &HostLink, argv: &[String], cwd: &str, windows: bool) -> io:
 
 /// The streams and handle of `process`.
 pub fn started(process: robotou_server::Process) -> Started {
-    let ended = Arc::new(AtomicBool::new(false));
+    let exit = Arc::new(Mutex::new(None));
     Started {
         stdout: Box::new(ChannelReader::new(
             process.channel.clone(),
-            Some(Arc::clone(&ended)),
+            Some(Arc::clone(&exit)),
         )),
         stdin: Box::new(ChannelWriter(process.channel.clone())),
         stderr: Some(Box::new(ChannelReader::new(process.stderr.clone(), None))),
-        process: Box::new(OnHost { process, ended }),
+        process: Box::new(OnHost { process, exit }),
     }
 }
 
@@ -783,20 +784,20 @@ impl Drop for OnKept {
 }
 
 /// What a channel carries, read as a stream; it ends when the channel closes or the connection
-/// ends, and then `ended` is set.
+/// ends, and keeps the program's exit status when the server sent one.
 struct ChannelReader {
     channel: Channel,
-    ended: Option<Arc<AtomicBool>>,
+    exit: Option<Arc<Mutex<Option<Closed>>>>,
     held: Vec<u8>,
     at: usize,
     done: bool,
 }
 
 impl ChannelReader {
-    fn new(channel: Channel, ended: Option<Arc<AtomicBool>>) -> ChannelReader {
+    fn new(channel: Channel, exit: Option<Arc<Mutex<Option<Closed>>>>) -> ChannelReader {
         ChannelReader {
             channel,
-            ended,
+            exit,
             held: Vec::new(),
             at: 0,
             done: false,
@@ -815,12 +816,13 @@ impl Read for ChannelReader {
                     self.held = data;
                     self.at = 0;
                 }
-                Ok(Some(ChannelEvent::Closed(_)) | None) | Err(_) => {
+                Ok(Some(ChannelEvent::Closed(how))) => {
                     self.done = true;
-                    if let Some(ended) = &self.ended {
-                        ended.store(true, Ordering::SeqCst);
+                    if let Some(exit) = &self.exit {
+                        *exit.lock().unwrap_or_else(|e| e.into_inner()) = Some(how);
                     }
                 }
+                Ok(None) | Err(_) => self.done = true,
             }
         }
         let n = buf.len().min(self.held.len() - self.at);
@@ -853,12 +855,33 @@ impl Drop for ChannelWriter {
 /// A program on the host, as a [`Process`].
 struct OnHost {
     process: robotou_server::Process,
-    ended: Arc<AtomicBool>,
+    exit: Arc<Mutex<Option<Closed>>>,
 }
 
 impl Process for OnHost {
     fn ended(&mut self) -> io::Result<bool> {
-        Ok(self.ended.load(Ordering::SeqCst) || self.process.channel.client().is_closed())
+        Ok(self
+            .exit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+            || self.process.channel.client().is_closed())
+    }
+
+    fn exit(&mut self) -> io::Result<Option<ProcessExit>> {
+        if let Some(how) = self.exit.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            return Ok(Some(ProcessExit {
+                code: how.code,
+                error: how.error,
+            }));
+        }
+        if self.process.channel.client().is_closed() {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "the process connection ended",
+            ));
+        }
+        Ok(None)
     }
 
     fn kill(&mut self) {
