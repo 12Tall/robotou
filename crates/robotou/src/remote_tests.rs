@@ -3339,6 +3339,83 @@ fn deleting_on_the_host_takes_the_copy_along_but_never_changes_it_does_not_have(
         .all(|p| p.open_file_text(&copy).is_none()));
 }
 
+fn start_marked_delete_with_first_entry_held(app: &mut App, host: &DirFiles) {
+    host.hold_removes.store(true, Ordering::SeqCst);
+    app.execute("panel.toggle_files", Vec::new()).unwrap();
+    wait_until(app, "the files tree did not appear", |app| {
+        crate::tests::screen(app).contains("z.txt")
+    });
+    press(app, KeyCode::Home);
+    for _ in 0..4 {
+        press(app, KeyCode::Char(' '));
+    }
+    press(app, KeyCode::Delete);
+    std::thread::sleep(Duration::from_millis(650));
+    press(app, KeyCode::Delete);
+    wait_until(app, "the first marked delete did not start", |_| {
+        host.remove_started.load(Ordering::SeqCst)
+    });
+}
+
+fn make_second_delete_unsaved(app: &mut App) -> PathBuf {
+    let readme = app.files_root().join("README.md");
+    app.open_file(readme.clone());
+    editor_text(app, &readme);
+    app.execute("editor.insert_text", vec!["UNSAVED\n".into()])
+        .unwrap();
+    readme
+}
+
+#[test]
+fn every_marked_local_delete_rechecks_unsaved_text_and_continues() {
+    let files = new_host("marked-local-fresh-check");
+    std::fs::write(files.root.join("z.txt"), "later\n").unwrap();
+    let mut app = App::new_with_root(&files.root);
+    let mut pane = robotou_files::FilesPane::with_backend(&files.root, files.clone());
+    assert!(pane.wait_idle(Duration::from_secs(10)));
+    app.panes.insert(app.docks.files, Box::new(pane));
+
+    start_marked_delete_with_first_entry_held(&mut app, &files);
+    let readme = make_second_delete_unsaved(&mut app);
+    files.hold_removes.store(false, Ordering::SeqCst);
+    wait_until(&mut app, "the local marked delete did not finish", |app| {
+        status_line(app).contains("2 done, 1 not done")
+    });
+
+    assert!(!files.root.join("src").exists());
+    assert!(readme.exists());
+    assert!(!files.root.join("z.txt").exists());
+    assert!(app.current_text(&readme).unwrap().starts_with("UNSAVED\n"));
+    assert!(crate::tests::screen(&mut app).contains("1 marked"));
+    let said = status_line(&mut app);
+    assert!(said.contains("unsaved changes in README.md"), "{said}");
+}
+
+#[test]
+fn every_marked_host_delete_rechecks_unsaved_text_and_continues() {
+    let host = new_host("marked-host-fresh-check");
+    std::fs::write(host.root.join("z.txt"), "later\n").unwrap();
+    let mut app = remote_workspace_app(
+        &scratch("marked-host-fresh-check-local"),
+        &scratch("marked-host-fresh-check-cache"),
+    );
+
+    start_marked_delete_with_first_entry_held(&mut app, &host);
+    let readme = make_second_delete_unsaved(&mut app);
+    host.hold_removes.store(false, Ordering::SeqCst);
+    wait_until(&mut app, "the host marked delete did not finish", |app| {
+        files_idle(app) && status_line(app).contains("2 done, 1 not done")
+    });
+
+    assert!(!host.root.join("src").exists());
+    assert!(host.root.join("README.md").exists());
+    assert!(!host.root.join("z.txt").exists());
+    assert!(app.current_text(&readme).unwrap().starts_with("UNSAVED\n"));
+    assert!(crate::tests::screen(&mut app).contains("1 marked"));
+    let said = status_line(&mut app);
+    assert!(said.contains("unsaved changes in README.md"), "{said}");
+}
+
 #[test]
 fn a_marked_host_delete_stops_after_the_running_entry() {
     let (host, mut app) = test_workspace("marked-delete-stop");

@@ -1329,7 +1329,7 @@ impl FilesPane {
         };
         let queued = Some((queue_id, operation_id));
         match action {
-            QueueAction::Delete(path) => self.delete_now(&path, queued, ctx),
+            QueueAction::Delete(path) => ctx.check_delete_entry(queue_id, operation_id, path),
             QueueAction::Move { from, into } => {
                 if from.parent() == Some(into.as_path()) {
                     return self.complete_queue_entry(true, String::new(), ctx);
@@ -1687,6 +1687,26 @@ impl Pane for FilesPane {
                     }
                 }
             }
+            PaneEvent::DeleteEntryChecked {
+                queue,
+                operation_id,
+                path,
+                refused,
+            } => {
+                let belongs = self.queue.as_ref().is_some_and(|running| {
+                    running.id == *queue
+                        && running.running.as_ref().is_some_and(|entry| {
+                            entry.operation_id == *operation_id && entry.path == *path
+                        })
+                });
+                if belongs {
+                    if let Some(reason) = refused {
+                        self.complete_queue_entry(false, reason.clone(), ctx);
+                    } else {
+                        self.delete_now(path, Some((*queue, *operation_id)), ctx);
+                    }
+                }
+            }
             PaneEvent::WorkspaceFileOperationInterrupted {
                 queue,
                 operation_id,
@@ -1971,6 +1991,7 @@ mod tests {
             .unwrap_or_default()
     }
 
+    #[cfg(unix)]
     fn awkward_names() -> [(&'static str, &'static str); 9] {
         [
             (" leading.txt", "leading.txt"),
@@ -1985,6 +2006,7 @@ mod tests {
         ]
     }
 
+    #[cfg(unix)]
     fn make_awkward_files(root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
         let mut marked = Vec::new();
         let mut unmarked = Vec::new();
@@ -2419,16 +2441,36 @@ mod tests {
         notes(&ctx.take_requests())
     }
 
+    fn approve_delete_checks(pane: &mut FilesPane, ctx: &mut Ctx) {
+        for request in ctx.take_requests() {
+            match request {
+                Request::Run { command, args } => {
+                    assert!(pane.run_command(command.as_str(), &args, ctx));
+                }
+                Request::CheckDeleteEntry {
+                    queue,
+                    operation_id,
+                    path,
+                } => pane.handle_event(
+                    &PaneEvent::DeleteEntryChecked {
+                        queue,
+                        operation_id,
+                        path,
+                        refused: None,
+                    },
+                    ctx,
+                ),
+                _ => {}
+            }
+        }
+    }
+
     fn drive_queue(pane: &mut FilesPane, ctx: &mut Ctx) {
         for _ in 0..100 {
             if pane.queue.is_none() {
                 return;
             }
-            for request in ctx.take_requests() {
-                if let Request::Run { command, args } = request {
-                    assert!(pane.run_command(command.as_str(), &args, ctx));
-                }
-            }
+            approve_delete_checks(pane, ctx);
             if pane.transfer.is_some() {
                 pane.wait_transfer(ctx);
             }
@@ -2803,11 +2845,7 @@ mod tests {
             .collect();
         let mut ctx = Ctx::new();
         pane.start_queue(pane.marks.generation(), actions, Vec::new(), &mut ctx);
-        for request in ctx.take_requests() {
-            if let Request::Run { command, args } = request {
-                pane.run_command(command.as_str(), &args, &mut ctx);
-            }
-        }
+        approve_delete_checks(&mut pane, &mut ctx);
         press(&mut pane, KeyCode::Esc);
         release.send(()).unwrap();
         pane.wait_transfer(&mut ctx);

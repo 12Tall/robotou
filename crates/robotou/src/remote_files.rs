@@ -1434,6 +1434,17 @@ impl App {
         self.broadcast(&PaneEvent::DeleteGroupChecked { id, refused });
     }
 
+    /// Repeats the single-delete check immediately before one queued entry starts.
+    pub(crate) fn check_delete_entry(&mut self, queue: u64, operation_id: u64, path: PathBuf) {
+        let refused = self.delete_refusal(std::slice::from_ref(&path));
+        self.broadcast(&PaneEvent::DeleteEntryChecked {
+            queue,
+            operation_id,
+            path,
+            refused,
+        });
+    }
+
     /// `files.delete_now <path>`, the second Delete in the files panel: deletes it, unless text that
     /// is nowhere else would be lost.
     pub(crate) fn delete_entry(&mut self, args: &[String]) {

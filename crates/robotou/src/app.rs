@@ -978,6 +978,11 @@ impl App {
                     self.remote_workspace_file_operation(operation)
                 }
                 Request::CheckDeleteGroup { id, paths } => self.check_delete_group(id, &paths),
+                Request::CheckDeleteEntry {
+                    queue,
+                    operation_id,
+                    path,
+                } => self.check_delete_entry(queue, operation_id, path),
                 Request::Moved { from, to } => self.moved(from, to),
                 Request::Removed(path) => self.removed(&path),
                 Request::OpenAt { path, line, col } => {

@@ -224,6 +224,13 @@ pub enum PaneEvent {
     Sessions(Arc<crate::sessions::SessionsView>),
     /// The app checked every entry of a marked delete before allowing its first deletion.
     DeleteGroupChecked { id: u64, refused: Option<String> },
+    /// The app repeated the single-delete safety check just before a queued entry starts.
+    DeleteEntryChecked {
+        queue: u64,
+        operation_id: u64,
+        path: PathBuf,
+        refused: Option<String>,
+    },
     /// A queued host operation saw a lost connection before its final result was known.
     WorkspaceFileOperationInterrupted { queue: u64, operation_id: u64 },
     /// One queued host file operation finished or was refused before it started.
@@ -291,6 +298,12 @@ pub enum Request {
     WorkspaceFileOperation(WorkspaceFileOperation),
     /// Check all marked delete targets before the first one is allowed to start.
     CheckDeleteGroup { id: u64, paths: Vec<PathBuf> },
+    /// Repeat the single-delete safety check just before a queued entry starts.
+    CheckDeleteEntry {
+        queue: u64,
+        operation_id: u64,
+        path: PathBuf,
+    },
     /// A file or folder of the workspace was moved or renamed (by the files panel).
     Moved {
         /// Where it was.
@@ -388,6 +401,15 @@ impl Ctx {
     /// Asks the app to check every marked delete target together.
     pub fn check_delete_group(&mut self, id: u64, paths: Vec<PathBuf>) {
         self.requests.push(Request::CheckDeleteGroup { id, paths });
+    }
+
+    /// Asks the app to repeat the single-delete check for a queued entry.
+    pub fn check_delete_entry(&mut self, queue: u64, operation_id: u64, path: PathBuf) {
+        self.requests.push(Request::CheckDeleteEntry {
+            queue,
+            operation_id,
+            path,
+        });
     }
 
     /// Says that the workspace's file or folder `from` is now `to`.

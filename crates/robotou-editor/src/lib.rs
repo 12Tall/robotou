@@ -1197,6 +1197,7 @@ impl Pane for EditorPane {
             | PaneEvent::Debug(_)
             | PaneEvent::Sessions(_)
             | PaneEvent::DeleteGroupChecked { .. }
+            | PaneEvent::DeleteEntryChecked { .. }
             | PaneEvent::WorkspaceFileOperationInterrupted { .. }
             | PaneEvent::WorkspaceFileOperationFinished { .. }
             | PaneEvent::ReplaceApplying
