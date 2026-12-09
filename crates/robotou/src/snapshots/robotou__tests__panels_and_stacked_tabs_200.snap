@@ -1,14 +1,15 @@
 ---
 source: crates/robotou/src/tests.rs
+assertion_line: 2682
 expression: "screen_at(&mut app, 200)"
 ---
 " File Edit View Go Run Help │  1 code   2 web   3 otp   4 settings                                                                                              files   git   db   mail   term   agent  "
 " files ────── +  +/  ⟳  .* ┐ editor × │ Mail (locked) × │ console × ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── ▶  ▶▶  ■ "
-" ▾ 🗁 project               │ SQL [READ ONLY] disconnected | no database                                                                                                                                 "
-" │ ▸ 🗀 src                 │ Use sql connect <path> or sql create <new-path>.                                                                                                                           "
-" │   ⚑ .gitignore          │  1                                                                                                                                                                         "
+"   ..                      │ SQL [READ ONLY] disconnected | no database                                                                                                                                 "
+" ▾ 🗁 project               │ Use sql connect <path> or sql create <new-path>.                                                                                                                           "
+" │ ▸ 🗀 src                 │  1                                                                                                                                                                         "
+" │   ⚑ .gitignore          │                                                                                                                                                                            "
 " │   🗎 README.md           │                                                                                                                                                                            "
-"                           │                                                                                                                                                                            "
 "                           │                                                                                                                                                                            "
 " git ───────────── ⟳  ✓  ⇡ ┤                                                                                                                                                                            "
 " git: not started          │                                                                                                                                                                            "

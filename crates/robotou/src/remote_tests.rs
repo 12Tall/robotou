@@ -158,8 +158,10 @@ fn mark_awkward_host_files(app: &mut App, host: &DirFiles) {
     }
     press(app, KeyCode::Home);
     press(app, KeyCode::Down);
+    press(app, KeyCode::Down);
     press(app, KeyCode::Left);
     press(app, KeyCode::Home);
+    press(app, KeyCode::Down);
     press(app, KeyCode::Down);
     let mut entries: Vec<(String, bool)> = std::fs::read_dir(&host.root)
         .unwrap()
@@ -2246,6 +2248,78 @@ fn open_folder_in_a_remote_workspace_stays_on_the_host() {
 }
 
 #[test]
+fn workspace_parent_on_a_linux_host_selects_the_folder_left() {
+    let _host = new_host("parent-linux");
+    let mut app = remote_workspace_app(
+        &scratch("parent-linux-local"),
+        &scratch("parent-linux-cache"),
+    );
+    app.remote.open_files = open_host_or_subfolder;
+    app.remote_open_at("dev", Some("/home/deb/p/src".into()));
+    settle(&mut app);
+
+    app.execute("workspace.parent", Vec::new()).unwrap();
+    settle(&mut app);
+    wait_until(&mut app, "the folder left was not selected", |app| {
+        app.panes[&app.docks.files].save_state()["selected"] == "src"
+    });
+
+    assert_eq!(app.remote.workspace.as_ref().unwrap().root, "/home/deb/p");
+    assert_eq!(app.panes[&app.docks.files].save_state()["selected"], "src");
+}
+
+#[test]
+fn workspace_parent_understands_a_windows_host_path() {
+    const WINDOWS: &str = "robotou-probe-begin\nos=Windows\narch=x86_64\nhome=C:/Users/deb\nshell=cmd.exe\nserver=C:/robotou.exe\nrobotou-probe-end\n";
+    fn open_windows_parent_or_child(
+        _: Option<Arc<robotou_remote::HostLink>>,
+        root: &str,
+    ) -> Result<Arc<dyn robotou_remote::RemoteFiles>, String> {
+        let parent = HOST.with(|host| host.borrow().clone()).unwrap();
+        match root {
+            "/C:/Users/deb/p" => Ok(parent),
+            "/C:/Users/deb/p/src" => Ok(Arc::new(dir_files(parent.root.join("src")))),
+            _ => panic!("unexpected root {root}"),
+        }
+    }
+
+    new_host("parent-windows");
+    let local = scratch("parent-windows-local");
+    let mut app = App::new_with_root(&local);
+    let fake = Arc::new(FakeSsh {
+        answer: Ok(RunOutput {
+            status: Some(0),
+            stdout: WINDOWS.as_bytes().to_vec(),
+            stderr: String::new(),
+        }),
+        destinations: Mutex::new(Vec::new()),
+    });
+    app.remote.transport = fake;
+    app.remote.hosts = robotou_remote::hosts::profiles_from_toml(
+        "[[remote.hosts]]\nid='dev'\nname='Dev box'\ndestination='deb@dev'\nroot='/C:/Users/deb/p/src'\n",
+    )
+    .unwrap();
+    app.remote.open_files = open_windows_parent_or_child;
+    app.remote.cache_base = Some(scratch("parent-windows-cache"));
+    app.execute("remote.open", vec!["dev".into()]).unwrap();
+    settle(&mut app);
+
+    app.execute("workspace.parent", Vec::new()).unwrap();
+    settle(&mut app);
+    wait_until(
+        &mut app,
+        "the Windows folder left was not selected",
+        |app| app.panes[&app.docks.files].save_state()["selected"] == "src",
+    );
+
+    assert_eq!(
+        app.remote.workspace.as_ref().unwrap().root,
+        "/C:/Users/deb/p"
+    );
+    assert_eq!(app.panes[&app.docks.files].save_state()["selected"], "src");
+}
+
+#[test]
 fn a_folder_missing_on_the_host_is_not_opened() {
     let host = new_host("missing");
     std::fs::remove_dir_all(&host.root).unwrap();
@@ -2769,6 +2843,46 @@ fn closing_a_remote_workspace_is_refused_while_replacements_are_applied() {
 
     host.hold_saves.store(false, Ordering::SeqCst);
     wait_remote_replace_apply(&mut app);
+}
+
+#[test]
+fn a_refused_parent_does_not_retarget_an_opening_already_in_progress() {
+    let (host, mut app) = test_workspace("parent-refused-opening");
+    std::fs::create_dir(host.root.join("p")).unwrap();
+    std::fs::write(host.root.join("README.md"), "needle\n").unwrap();
+    app.remote.open_files = open_host_files_at_any_root;
+    host.list_started.store(false, Ordering::SeqCst);
+    host.hold_lists.store(true, Ordering::SeqCst);
+    assert!(app.remote_open_at("dev", Some("/home/deb/other".into())));
+    wait_until(&mut app, "the other root listing did not start", |_| {
+        host.list_started.load(Ordering::SeqCst)
+    });
+
+    remote_replace_preview(&mut app, "needle", "pin");
+    host.store_started.store(false, Ordering::SeqCst);
+    host.hold_saves.store(true, Ordering::SeqCst);
+    app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+    wait_until(&mut app, "the replace write did not start", |_| {
+        host.store_started.load(Ordering::SeqCst)
+    });
+
+    app.execute("workspace.parent", Vec::new()).unwrap();
+    assert!(message(&app).contains("replacements are still being applied"));
+
+    host.hold_saves.store(false, Ordering::SeqCst);
+    wait_remote_replace_apply(&mut app);
+    host.hold_lists.store(false, Ordering::SeqCst);
+    settle(&mut app);
+    settle_files(&mut app);
+
+    assert_eq!(
+        app.remote
+            .workspace
+            .as_ref()
+            .map(|workspace| workspace.root.as_str()),
+        Some("/home/deb/other")
+    );
+    assert_eq!(app.panes[&app.docks.files].save_state()["selected"], "");
 }
 
 #[test]
@@ -3346,6 +3460,7 @@ fn start_marked_delete_with_first_entry_held(app: &mut App, host: &DirFiles) {
         crate::tests::screen(app).contains("z.txt")
     });
     press(app, KeyCode::Home);
+    press(app, KeyCode::Down);
     for _ in 0..4 {
         press(app, KeyCode::Char(' '));
     }

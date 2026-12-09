@@ -49,6 +49,22 @@ impl App {
     /// Handles a mouse event; `now` is the time of the event, taken as an argument so that
     /// double clicks can be tested.
     pub fn handle_mouse_at(&mut self, ev: MouseEvent, now: Instant) {
+        let input = matches!(
+            ev.kind,
+            MouseEventKind::Down(_) | MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+        );
+        let outer = input && !self.handling_input();
+        if outer {
+            // Mouse input did not clear quit or workspace-switch confirmation on main.
+            self.begin_input(true, true);
+        }
+        self.handle_mouse_at_inner(ev, now);
+        if outer {
+            self.finish_input();
+        }
+    }
+
+    fn handle_mouse_at_inner(&mut self, ev: MouseEvent, now: Instant) {
         if ev.kind == MouseEventKind::Moved {
             self.pointer_moved((ev.column, ev.row), now);
         } else {

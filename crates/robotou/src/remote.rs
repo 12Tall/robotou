@@ -45,6 +45,8 @@ pub(crate) struct PendingOpen {
     key: String,
     /// The root on the host; the home directory when `None`.
     root: Option<String>,
+    /// A direct child to select after the workspace opens.
+    select: Option<String>,
     /// Host terminals restored with a resumed session, consumed only by this opening.
     terminals: Vec<String>,
 }
@@ -823,14 +825,23 @@ impl App {
     /// `remote open <profile id or destination> [root]`: connects and opens `root` (`~/…` and
     /// relative folders are in the home folder), else the profile's root, or the home folder of
     /// a destination that no profile names.
-    pub(crate) fn remote_open_at(&mut self, target: &str, root: Option<String>) {
+    pub(crate) fn remote_open_at(&mut self, target: &str, root: Option<String>) -> bool {
+        self.remote_open_with_selection(target, root, None)
+    }
+
+    fn remote_open_with_selection(
+        &mut self,
+        target: &str,
+        root: Option<String>,
+        select: Option<String>,
+    ) -> bool {
         if self.replace_is_applying() {
             self.notify(t!("replacements are still being applied"));
-            return;
+            return false;
         }
         if let Err(message) = self.remote_workspace_ready_to_replace() {
             self.notify(message);
-            return;
+            return false;
         }
         self.remote.cancel_opening();
         let terminals = std::mem::take(&mut self.remote.reopen_terminals);
@@ -840,6 +851,7 @@ impl App {
                 PendingOpen {
                     key: profile.id.clone(),
                     root: Some(profile.root.clone()),
+                    select: select.clone(),
                     terminals,
                 },
             ),
@@ -848,6 +860,7 @@ impl App {
                 PendingOpen {
                     key: target.to_string(),
                     root: None,
+                    select,
                     terminals,
                 },
             ),
@@ -867,6 +880,17 @@ impl App {
         }
         self.remote.pending_open = Some(pending);
         self.open_pending_workspace();
+        true
+    }
+
+    /// Opens a parent on the same host and selects its child as part of that opening.
+    pub(crate) fn remote_open_parent_at(
+        &mut self,
+        target: &str,
+        root: String,
+        child: String,
+    ) -> bool {
+        self.remote_open_with_selection(target, Some(root), Some(child))
     }
 
     /// Connects to `destination`, replacing (and cancelling) any earlier connection. A remote
@@ -1009,7 +1033,12 @@ impl App {
             files,
             ..
         } = opening;
-        let PendingOpen { key, terminals, .. } = pending;
+        let PendingOpen {
+            key,
+            select,
+            terminals,
+            ..
+        } = pending;
         if self.replace_is_applying() {
             return Err(t!("replacements are still being applied"));
         }
@@ -1073,8 +1102,16 @@ impl App {
                 .collect(),
         };
         let file_ops = RemoteFileOps::new(files, cache_root.clone());
-        let tree =
-            robotou_files::FilesPane::with_remote_backend(&cache_root, file_ops.read_files());
+        let has_parent = crate::workspaces::remote_parent_root(&root, windows)
+            .is_ok_and(|parent| parent.is_some());
+        let mut tree = robotou_files::FilesPane::with_remote_backend(
+            &cache_root,
+            file_ops.read_files(),
+            has_parent,
+        );
+        if let Some(child) = select {
+            tree.reveal(cache_root.join(child));
+        }
         // Git through the host's server, on the files' connection.
         let git = match file_ops.host_link() {
             Some(link) => {
