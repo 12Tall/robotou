@@ -1786,6 +1786,8 @@ fn real_pane_scrollbar_matrix_keeps_mouse_scroll_after_redraw() {
         "-- draft line\n".repeat(100)
     );
     let mut sql_app = App::new_default();
+    // The DB box's console, with the draft and the database.
+    sql_app.execute("sql.focus", Vec::new()).unwrap();
     let sql_id = sql_app.focused_id();
     sql_app.panes.insert(
         sql_id,
@@ -2082,8 +2084,10 @@ fn real_pane_scrollbar_matrix_keeps_mouse_scroll_after_redraw() {
             "{name} has no bar at an exact fit and a bar for one row more"
         );
 
+        // The DB box is a little smaller than the main area: its results need a few more rows.
+        let check_height = if app_index == 1 { 20 } else { 15 };
         app.panes.get_mut(&id).unwrap().set_scrollbar(part, 0);
-        screen_sized(app, 100, 15);
+        screen_sized(app, 100, check_height);
         let region = app
             .scrollbars_drawn
             .iter()
@@ -2101,7 +2105,7 @@ fn real_pane_scrollbar_matrix_keeps_mouse_scroll_after_redraw() {
             ),
             Instant::now(),
         );
-        screen_sized(app, 100, 15);
+        screen_sized(app, 100, check_height);
         let first = app
             .scrollbars_drawn
             .iter()
@@ -2145,7 +2149,7 @@ fn real_pane_scrollbar_matrix_keeps_mouse_scroll_after_redraw() {
             ),
             Instant::now(),
         );
-        screen_sized(app, 100, 15);
+        screen_sized(app, 100, check_height);
         let at_bottom = app
             .scrollbars_drawn
             .iter()
@@ -2173,7 +2177,7 @@ fn real_pane_scrollbar_matrix_keeps_mouse_scroll_after_redraw() {
             mouse(MouseEventKind::Drag(MouseButton::Left), 0, 0),
             Instant::now(),
         );
-        screen_sized(app, 100, 15);
+        screen_sized(app, 100, check_height);
         let at_top = app
             .scrollbars_drawn
             .iter()
@@ -2201,7 +2205,7 @@ fn real_pane_scrollbar_matrix_keeps_mouse_scroll_after_redraw() {
                 Instant::now(),
             );
         }
-        screen_sized(app, 100, 15);
+        screen_sized(app, 100, check_height);
         let wheeled = app
             .scrollbars_drawn
             .iter()
@@ -2212,7 +2216,7 @@ fn real_pane_scrollbar_matrix_keeps_mouse_scroll_after_redraw() {
         app.panes.get_mut(&id).unwrap().set_scrollbar(part, 0);
 
         app.scrollbars = false;
-        screen_sized(app, 100, 15);
+        screen_sized(app, 100, check_height);
         assert!(
             app.scrollbars_drawn
                 .iter()
@@ -3789,7 +3793,7 @@ fn mail_is_a_panel_and_one_tab_of_the_code_tab() {
     app.execute("tab.goto", vec!["mail".into()]).unwrap();
     assert!(app.ws.active_tab().docks.mail);
     app.execute("tab.goto", vec!["sql".into()]).unwrap();
-    assert_eq!(app.focus, Focus::Dock(DockKind::Db));
+    assert_eq!(app.modal, Some(crate::app::Launcher::Db));
 
     // Whatever the panel asks for is shown in the one mail tab of the code tab.
     app.execute("otp.open", Vec::new()).unwrap();
@@ -4175,8 +4179,8 @@ fn a_stack_of_panes_shows_tabs_that_keys_clicks_and_sessions_follow() {
     assert!(!app.panes.contains_key(&second));
 }
 
-/// The left column with all four panels, and the code tab's stack of an editor, a mail folder
-/// and a SQL console, at 100 and 200 columns.
+/// The left column with its panels and the code tab's stack of an editor and a mail folder,
+/// under the DB box: the databases beside a SQL console, at 100 and 200 columns.
 #[test]
 fn panels_and_stacked_tabs_screen() {
     let mut app = App::new_default();
@@ -4217,22 +4221,48 @@ fn tabs_are_dragged_to_other_places() {
     assert_eq!(names, ["code", "logs", "extra", "notes"]);
     assert_eq!(active_name(&app), "notes");
 
-    // A stack's tab onto another: the console goes before the editor.
+    // A stack's tab onto another: the new editor goes before the first.
     app.execute("tab.goto", vec!["code".into()]).unwrap();
     let editor = app.focused_id();
-    app.execute("sql.focus", Vec::new()).unwrap();
-    let console = app.focused_id();
+    app.execute("stack.new", Vec::new()).unwrap();
+    let second = app.focused_id();
     draw(&mut app);
     let (from, to) = (
-        rect_of(&app, &Hit::StackTab(console)),
+        rect_of(&app, &Hit::StackTab(second)),
         rect_of(&app, &Hit::StackTab(editor)),
     );
     drag_to(&mut app, from, to);
     assert_eq!(
         app.ws.active_tab().layout.stack_of(editor),
-        [console, editor]
+        [second, editor]
     );
-    assert_eq!(app.focused_id(), console);
+    assert_eq!(app.focused_id(), second);
+
+    // In the DB box too: its consoles are tabs.
+    app.execute("sql.open_console", vec!["a.db".into()])
+        .unwrap();
+    let first = app.focused_id();
+    app.execute("sql.open_console", vec!["b.db".into()])
+        .unwrap();
+    let other = app.focused_id();
+    assert_eq!(app.box_of(other), Some(crate::app::Launcher::Db));
+    draw(&mut app);
+    let (from, to) = (
+        rect_of(&app, &Hit::StackTab(other)),
+        rect_of(&app, &Hit::StackTab(first)),
+    );
+    drag_to(&mut app, from, to);
+    assert_eq!(
+        app.boxes[&crate::app::Launcher::Db].layout.stack_of(first),
+        [other, first]
+    );
+    // Its `×` closes a console; the box stays open on the other.
+    draw(&mut app);
+    let at = rect_of(&app, &Hit::StackClose(other));
+    click(&mut app, at.x, at.y);
+    assert!(!app.panes.contains_key(&other));
+    assert_eq!(app.modal, Some(crate::app::Launcher::Db));
+    assert_eq!(app.focused_id(), first);
 }
 
 #[test]
@@ -4488,7 +4518,14 @@ fn a_server_on_a_thread_is_told_once() {
 
 /// Every cell of every clickable thing is its own: nothing drawn later, such as a divider, covers it.
 fn assert_all_clickable(app: &App, when: &str) {
-    for (rect, hit) in &app.hitmap.entries {
+    // Under an open box's backdrop nothing is meant to be clicked: only what is drawn over it.
+    let over_backdrop = app
+        .hitmap
+        .entries
+        .iter()
+        .rposition(|(_, hit)| *hit == Hit::Backdrop)
+        .map_or(0, |at| at + 1);
+    for (rect, hit) in &app.hitmap.entries[over_backdrop..] {
         if matches!(hit, Hit::Pane(_) | Hit::Divider(_)) {
             continue;
         }
@@ -4638,9 +4675,12 @@ fn every_tab_of_a_full_row_can_be_reached() {
         let name = format!("数据库 {n}.db");
         app.execute("sql.open_console", vec![name]).unwrap();
     }
-    let stack = app.ws.active_tab().layout.stack_of(app.focused_id());
-    assert_eq!(stack.len(), 13);
-    for step in (0..12).rev() {
+    // The consoles are tabs of the DB box, the first in place of the blank one.
+    let stack = app.boxes[&crate::app::Launcher::Db]
+        .layout
+        .stack_of(app.focused_id());
+    assert_eq!(stack.len(), 12);
+    for step in (0..11).rev() {
         draw(&mut app);
         assert_all_clickable(&app, "a full row");
         rect_of(&app, &Hit::StackClose(app.focused_id()));

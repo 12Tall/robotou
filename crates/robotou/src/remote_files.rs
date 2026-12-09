@@ -34,7 +34,7 @@ use crate::workspaces::strip_verbatim;
 /// The largest remote file opened.
 pub const FETCH_LIMIT: u64 = 16 * 1024 * 1024;
 
-/// The largest SQLite database fetched for the SQL tab.
+/// The largest SQLite database fetched for the DB box.
 pub const DATABASE_FETCH_LIMIT: u64 = 512 * 1024 * 1024;
 
 #[derive(Default)]
@@ -338,9 +338,9 @@ impl Copies {
     ) -> Result<(), String> {
         let entry = self.entries.get(key).cloned();
         if context.databases.contains(old) {
-            // It may be open in the SQL tab, and a file moved under a connection is lost to it.
+            // It may be open in the DB box, and a file moved under a connection is lost to it.
             if !entry.as_ref().is_some_and(CopyEntry::is_the_hosts) {
-                return Err(t!("the database is in use in the SQL tab"));
+                return Err(t!("the database is in use in the DB box"));
             }
             if let Some(entry) = self.entries.get_mut(key) {
                 entry.state = CopyState::Conflict {
@@ -363,7 +363,7 @@ impl Copies {
             .is_some_and(|old| new.canonicalize().ok() == Some(old));
         if !itself && context.databases.iter().any(|path| path.starts_with(new)) {
             // A retained folder can hold a database whose connection still uses this path.
-            return Err(t!("the database is in use in the SQL tab"));
+            return Err(t!("the database is in use in the DB box"));
         }
         let open_at_new = context.open.contains(new);
         if !itself
@@ -567,7 +567,7 @@ impl App {
                 // A buffer whose file is gone has the only text.
                 if sql || !path.is_file() || unsaved.contains(&path) {
                     blocked.push(match sql {
-                        true => t!("{file} (SQL tab)", file = rel.as_str()),
+                        true => t!("{file} (DB box)", file = rel.as_str()),
                         false => rel.as_str().to_string(),
                     });
                 } else {
@@ -679,7 +679,7 @@ impl App {
                     continue;
                 };
                 let name = match pane.kind() {
-                    PaneKind::Sql => t!("{file} (SQL tab)", file = rel.as_str()),
+                    PaneKind::Sql => t!("{file} (DB box)", file = rel.as_str()),
                     PaneKind::Editor => rel.as_str().to_string(),
                     _ => format!("{} ({})", rel.as_str(), pane.title()),
                 };
@@ -766,7 +766,7 @@ impl App {
         let ws = self.remote.workspace.as_ref()?;
         let (path, rel) = ws.copies.target(path)?;
         if ws.file_ops.has_database(&path) {
-            return Some(t!("the database is open in a SQL tab"));
+            return Some(t!("the database is open in the DB box"));
         }
         if let Some(entry) = ws.copies.entries.get(rel.as_str()) {
             if entry.new_file || matches!(entry.state, CopyState::Unsent { .. }) {
@@ -1235,7 +1235,7 @@ impl App {
         true
     }
 
-    /// Opens the database copy in the SQL tab, reporting what goes wrong.
+    /// Opens the database copy in the DB box, reporting what goes wrong.
     fn open_database_copy(&mut self, id: &str, args: Vec<String>) -> bool {
         if let Err(err) = self.run_sql_command(id, args) {
             self.notify(format!("{err:#}"));
@@ -1567,7 +1567,7 @@ impl App {
         }
         if !outcome.databases.is_empty() {
             said.push(t!(
-                "{files}: moved on the host; the database copy is in use in the SQL tab and stays \
+                "{files}: moved on the host; the database copy is in use in the DB box and stays \
                  where it is: connect to the new path to fetch it again",
                 files = outcome.databases.join(", ")
             ));
@@ -1700,7 +1700,7 @@ impl App {
         copies
             .entries
             .retain(|key, _| !root.join(key).starts_with(path));
-        // A database may still be open in the SQL tab.
+        // A database may still be open in the DB box.
         if !database_open {
             let _ = robotou_core::workspace_fs::remove_local(&root, &rel);
         }
@@ -1709,7 +1709,7 @@ impl App {
         }
     }
 
-    /// The editor or SQL tab saved `path`: journal it first, then send the latest text alone.
+    /// The editor or a SQL console saved `path`: journal it first, then send the latest text alone.
     pub(crate) fn remote_file_saved(&mut self, path: &Path) {
         self.queue_remote_save(path, None);
     }

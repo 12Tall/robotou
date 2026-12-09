@@ -26,7 +26,7 @@ pub trait Sources {
     fn terminal(&self) -> Option<String>;
     /// The page the browser shows, if one is loaded.
     fn page(&self) -> Option<PageSnapshot>;
-    /// The SQL tab: its database, statement and last result.
+    /// The SQL console: its database, statement and last result.
     fn sql(&self) -> Option<SqlSnapshot>;
 }
 

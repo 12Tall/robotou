@@ -66,15 +66,32 @@ pub fn modal_area(screen: Rect, hint_row: bool) -> ModalArea {
     ModalArea { outer, inner }
 }
 
+/// The panes of the open box on screen: each pane's place and the part inside its header. A box
+/// of one pane fills the box, without a header.
+pub fn box_panes(app: &App) -> Vec<(PaneId, Rect, Rect)> {
+    let inner = modal_area(app.screen, app.hint_row()).inner;
+    let rects = app.box_rects();
+    if let [(id, _)] = rects.as_slice() {
+        return vec![(*id, inner, inner)];
+    }
+    rects
+        .into_iter()
+        .map(|(id, rect)| (id, rect, chrome(rect, inner).inner))
+        .collect()
+}
+
 /// Draws the open box over the body and records what a click hits there. Returns where the
-/// typing caret is, when the box's pane shows one.
+/// typing caret is, when the focused pane of the box shows one.
 fn render_modal(
     frame: &mut Frame,
     app: &mut App,
     hits: &mut HitMap,
 ) -> Option<ratatui::layout::Position> {
     let launcher = app.modal?;
-    let id = app.modal_pane()?;
+    let focused = app.modal_pane()?;
+    if let Some(area) = app.boxes.get_mut(&launcher) {
+        area.layout.show(focused);
+    }
     let screen = frame.area();
     let body = regions(screen, app.hint_row()).body;
     let ModalArea { outer, inner } = modal_area(screen, app.hint_row());
@@ -92,14 +109,56 @@ fn render_modal(
             .border_style(Style::default().fg(Color::Cyan)),
         outer,
     );
-    hits.push(outer, Hit::Pane(id));
-    let mut bars = Vec::new();
-    if let Some(pane) = app.panes.get_mut(&id) {
-        pane.render(inner, frame.buffer_mut(), true, &mut bars);
+    hits.push(outer, Hit::Pane(focused));
+    let panes = box_panes(app);
+    let alone = panes.len() == 1;
+    let mut caret = None;
+    let mut controls = Vec::new();
+    for (id, rect, pane_inner) in panes {
+        hits.push(rect, Hit::Pane(id));
+        let mut bars = Vec::new();
+        if alone {
+            if let Some(pane) = app.panes.get_mut(&id) {
+                pane.render(pane_inner, frame.buffer_mut(), true, &mut bars);
+            }
+        } else {
+            let stack = app
+                .boxes
+                .get(&launcher)
+                .map(|area| area.layout.stack_of(id))
+                .unwrap_or_default();
+            let tabs: Vec<(PaneId, String)> = if app.can_close(id) || stack.len() > 1 {
+                stack
+                    .iter()
+                    .filter_map(|p| app.panes.get(p).map(|pane| (*p, pane.title())))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if let Some(pane) = app.panes.get_mut(&id) {
+                let (pane_controls, pane_bars) = draw_pane(
+                    frame,
+                    rect,
+                    inner,
+                    pane.as_mut(),
+                    (id, &tabs),
+                    id == focused,
+                );
+                controls.extend(pane_controls);
+                bars = pane_bars;
+            }
+        }
+        app.scrollbars_drawn
+            .extend(bars.into_iter().map(|bar| (id, bar)));
+        let at = robotou_core::caret::take(frame.buffer_mut(), rect);
+        if id == focused {
+            caret = at;
+        }
     }
-    app.scrollbars_drawn
-        .extend(bars.into_iter().map(|bar| (id, bar)));
-    robotou_core::caret::take(frame.buffer_mut(), inner)
+    for (rect, hit) in controls {
+        hits.push(rect, hit);
+    }
+    caret
 }
 
 /// Draws one frame. Also records the screen size, which focus movement uses.
@@ -479,7 +538,7 @@ fn render_tab_bar(frame: &mut Frame, area: Rect, app: &App) -> Vec<(Rect, Hit)> 
     // DB and Mail are launchers now.
     for kind in DockKind::ALL
         .into_iter()
-        .filter(|kind| !matches!(kind, DockKind::Db | DockKind::Mail))
+        .filter(|kind| *kind != DockKind::Mail)
     {
         let style = if kind.visible(tab) {
             Style::default()

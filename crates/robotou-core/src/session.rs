@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::layout::Layout;
 use crate::pane::{PaneId, PaneKind};
 use crate::workspace::{DockSizes, Tab, Workspace, WorkspaceTarget};
 
@@ -61,6 +62,18 @@ pub struct SessionFile {
     /// start, with its terminals on the host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reopen: Option<RemoteReopen>,
+    /// The boxes of the top row's launchers that keep their panes between sessions (the DB
+    /// box's consoles), by launcher name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub boxes: Vec<BoxRecord>,
+}
+
+/// A launcher's box as saved: its name (`db`), its layout and its focused pane.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BoxRecord {
+    pub name: String,
+    pub layout: Layout,
+    pub focus: PaneId,
 }
 
 /// A remote workspace to open again at start: what `remote open <target> <root>` opens, and the
@@ -85,6 +98,7 @@ impl SessionFile {
             panes,
             target: ws.target.clone(),
             reopen: None,
+            boxes: Vec::new(),
         }
     }
 
