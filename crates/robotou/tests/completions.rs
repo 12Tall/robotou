@@ -238,6 +238,11 @@ mod unix {
                 self.seen.extend_from_slice(&bytes);
             }
         }
+
+        fn recorded_arguments(&mut self, record: &Path, call: usize) -> Vec<u8> {
+            self.wait_for(&format!("__CALLED_{call}__"));
+            std::fs::read(format!("{}.{call}", record.display())).unwrap()
+        }
     }
 
     impl Drop for Bash {
@@ -339,15 +344,20 @@ mod unix {
             );
         }
 
-        // Several names match: what they share is inserted first, and must be safe too.
+        // Several names match: without quotes what they share is inserted first, and must be safe
+        // too. Inside quotes nothing is inserted, so the rest is typed in that quote's form.
         for end in ["a", "b"] {
             std::fs::create_dir(dir.path().join(format!("twin$(touch x)`touch y`\\{end}")))
                 .unwrap();
         }
-        for quote in ["", "'", "\""] {
+        for (quote, rest) in [
+            ("", "b"),
+            ("'", "$(touch x)`touch y`\\b"),
+            ("\"", "\\$(touch x)\\`touch y\\`\\\\b"),
+        ] {
             call += 1;
             let output = bash.output_len();
-            bash.send(&format!("robotou {quote}twin\tb\t"));
+            bash.send(&format!("robotou {quote}twin\t{rest}\t"));
             bash.wait_for_completed_folder(output, "twin");
             bash.send("\n");
             bash.wait_for(&format!("__CALLED_{call}__"));
@@ -403,6 +413,131 @@ mod unix {
 
         assert!(!dir.path().join("x").exists());
         assert!(!dir.path().join("y").exists());
+    }
+
+    #[test]
+    fn bash_tab_does_not_insert_a_partial_escape_for_ambiguous_names() {
+        if !shell_available("bash") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        for name in [
+            "pair alpha",
+            "pair(beta",
+            "edge日本'alpha",
+            "edge日本\"beta",
+        ] {
+            std::fs::create_dir(dir.path().join(name)).unwrap();
+        }
+        let script = dir.path().join("robotou.bash");
+        let record = dir.path().join("arguments");
+        completion_script("bash", &script);
+        let mut bash = Bash::start(dir.path(), &script, &record);
+
+        let output = bash.output_len();
+        bash.send("robotou pair\t --help\n");
+        assert_eq!(bash.recorded_arguments(&record, 1), b"pair\0--help\0");
+        let shown = String::from_utf8_lossy(&bash.seen[output..]);
+        assert!(
+            shown.contains("alpha/") && shown.contains("beta/"),
+            "{shown:?}"
+        );
+
+        for (call, quote) in ["", "'", "\""].into_iter().enumerate() {
+            let output = bash.output_len();
+            bash.send(&format!("robotou {quote}edge日本\t{quote} --help\n"));
+            assert_eq!(
+                bash.recorded_arguments(&record, call + 2),
+                "edge日本\0--help\0".as_bytes(),
+                "quote {quote:?}; bash output: {:?}",
+                String::from_utf8_lossy(&bash.seen)
+            );
+            let shown = String::from_utf8_lossy(&bash.seen[output..]);
+            assert!(
+                shown.contains("alpha/") && shown.contains("beta/"),
+                "{shown:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bash_tab_inside_quotes_lists_names_that_share_a_part_and_keeps_the_quote_open() {
+        if !shell_available("bash") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["team alpha one", "team beta two"] {
+            std::fs::create_dir(dir.path().join(name)).unwrap();
+        }
+        let script = dir.path().join("robotou.bash");
+        let record = dir.path().join("arguments");
+        completion_script("bash", &script);
+        let mut bash = Bash::start(dir.path(), &script, &record);
+
+        // Without quotes the shared `team ` is inserted, escaped; inside quotes nothing is, so
+        // the rest is typed and the second Tab completes the one name left.
+        for (call, (quote, rest)) in [("", "alpha\\ o"), ("'", "m alpha o"), ("\"", "m alpha o")]
+            .into_iter()
+            .enumerate()
+        {
+            let output = bash.output_len();
+            bash.send(&format!("robotou {quote}tea\t"));
+            let started = Instant::now();
+            let wanted = if quote.is_empty() {
+                "team\\ "
+            } else {
+                "beta two/"
+            };
+            while !String::from_utf8_lossy(&bash.seen[output..]).contains(wanted) {
+                assert!(
+                    started.elapsed() < Duration::from_secs(10),
+                    "no list for quote {quote:?}: {:?}",
+                    String::from_utf8_lossy(&bash.seen[output..])
+                );
+                if let Ok(bytes) = bash.output.recv_timeout(Duration::from_millis(20)) {
+                    bash.seen.extend_from_slice(&bytes);
+                }
+            }
+            let output = bash.output_len();
+            bash.send(&format!("{rest}\t"));
+            bash.wait_for_completed_folder(output, "one");
+            bash.send(" --help\n");
+            assert_eq!(
+                bash.recorded_arguments(&record, call + 1),
+                b"team alpha one/\0--help\0",
+                "quote {quote:?}; bash output: {:?}",
+                String::from_utf8_lossy(&bash.seen)
+            );
+        }
+    }
+
+    #[test]
+    fn bash_tab_continues_inside_a_backslash_named_folder() {
+        if !shell_available("bash") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("slash\\name/deeper")).unwrap();
+        let script = dir.path().join("robotou.bash");
+        let record = dir.path().join("arguments");
+        completion_script("bash", &script);
+        let mut bash = Bash::start(dir.path(), &script, &record);
+
+        for (call, quote) in ["", "'", "\""].into_iter().enumerate() {
+            let output = bash.output_len();
+            bash.send(&format!("robotou {quote}slash\t"));
+            bash.wait_for_completed_folder(output, "slash");
+            let output = bash.output_len();
+            bash.send("deep\t");
+            bash.wait_for_completed_folder(output, "deeper");
+            bash.send(" --help\n");
+            assert_eq!(
+                bash.recorded_arguments(&record, call + 1),
+                b"slash\\name/deeper/\0--help\0",
+                "quote {quote:?}; bash output: {:?}",
+                String::from_utf8_lossy(&bash.seen)
+            );
+        }
     }
 
     #[test]

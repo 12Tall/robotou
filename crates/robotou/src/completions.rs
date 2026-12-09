@@ -670,9 +670,9 @@ _robotou_context() {
     [[ $quote == plain && $quoted_current == '~/'* ]] && keep_tilde=1
 }
 _robotou_complete() {
-    local candidate current cword is_directory rendered quoted_current bash_current
-    local quote replace_prefix keep_tilde
-    local -a words request_words reply_directories=()
+    local candidate common completion_current current cword display_marker display_quote i is_directory
+    local quote replace_prefix keep_tilde rendered rendered_current request_component request_parent swap
+    local -a words request_words reply_candidates=() reply_directories=()
     COMPREPLY=()
     # Bash 3 has no per-invocation nospace option. Loading is harmless, but it offers nothing.
     type -t compopt >/dev/null || return 0
@@ -681,9 +681,15 @@ _robotou_complete() {
     _robotou_context
     request_words=("${words[@]}")
     # On Unix a backslash can be in a name, while the cross-platform folder lookup treats it as a
-    # separator. Ask for the wider prefix, then narrow the answers here.
-    if [[ $OSTYPE != msys* && $OSTYPE != cygwin* && $current == *\\* ]]; then
-        request_words[cword]=${current%%\\*}
+    # separator. Broaden only the final component, keeping its real parent for the lookup.
+    if [[ $OSTYPE != msys* && $OSTYPE != cygwin* && ${current##*/} == *\\* ]]; then
+        request_parent=
+        request_component=$current
+        if [[ $current == */* ]]; then
+            request_parent=${current%/*}/
+            request_component=${current##*/}
+        fi
+        request_words[cword]=$request_parent${request_component%%\\*}
     fi
     while IFS=$'\t' read -r candidate _; do
         [[ -n $candidate && $candidate == "$current"* ]] || continue
@@ -694,6 +700,7 @@ _robotou_complete() {
             [[ $candidate == "$replace_prefix"* ]] || continue
             candidate=${candidate#"$replace_prefix"}
         fi
+        reply_candidates+=("$candidate")
         case $quote in
             single) rendered=$(_robotou_quote_single "$candidate") ;;
             double) rendered=$(_robotou_quote_double "$candidate") ;;
@@ -702,6 +709,62 @@ _robotou_complete() {
         COMPREPLY+=("$rendered")
         reply_directories+=("$is_directory")
     done < <(command robotou __complete "$((cword - 1))" -- "${request_words[@]:1}" 2>/dev/null)
+    if [[ ${#COMPREPLY[@]} -gt 1 ]]; then
+        common=${reply_candidates[0]}
+        for candidate in "${reply_candidates[@]:1}"; do
+            while [[ $candidate != "$common"* ]]; do
+                common=${common:0:${#common}-1}
+            done
+        done
+        completion_current=$current
+        [[ -n $replace_prefix ]] && completion_current=${current#"$replace_prefix"}
+        # Only without quotes: inside them bash closes the quote after a single offer, and the
+        # shared part would end the argument. There the names are listed and nothing is inserted.
+        if [[ $quote == plain ]] && ((${#common} > ${#completion_current})); then
+            rendered=$(_robotou_quote_plain "$common" "$keep_tilde")
+            COMPREPLY=("$rendered")
+            compopt -o nospace
+            return
+        fi
+        case $quote in
+            single)
+                rendered_current=$(_robotou_quote_single "$completion_current")
+                display_quote="''"
+                display_marker="'"
+                ;;
+            double)
+                rendered_current=$(_robotou_quote_double "$completion_current")
+                display_quote='""'
+                display_marker='"'
+                ;;
+            *)
+                rendered_current=$(_robotou_quote_plain "$completion_current" "$keep_tilde")
+                display_quote="''"
+                display_marker="'"
+                ;;
+        esac
+        # Put an empty quote just after what was typed, so Bash displays the names but shares no
+        # more rendered text. If their quoting is not prefix-preserving, offering nothing is safer.
+        i=-1
+        for candidate in "${!COMPREPLY[@]}"; do
+            if [[ ${COMPREPLY[candidate]} != "$rendered_current"* ]]; then
+                COMPREPLY=()
+                return
+            fi
+            rendered=${COMPREPLY[candidate]#"$rendered_current"}
+            [[ $i == -1 && $rendered != "$display_marker"* ]] && i=$candidate
+        done
+        if ((i < 0)); then
+            COMPREPLY=()
+            return
+        fi
+        if ((i != 0)); then
+            swap=${COMPREPLY[0]}
+            COMPREPLY[0]=${COMPREPLY[i]}
+            COMPREPLY[i]=$swap
+        fi
+        COMPREPLY[1]=$rendered_current$display_quote${COMPREPLY[1]#"$rendered_current"}
+    fi
     if [[ ${#COMPREPLY[@]} -eq 1 && ${reply_directories[0]} == 1 ]]; then
         [[ $quote == single ]] && COMPREPLY[0]+="'"
         [[ $quote == double ]] && COMPREPLY[0]+='"'
