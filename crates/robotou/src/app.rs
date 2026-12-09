@@ -1676,7 +1676,13 @@ impl App {
                 if args.is_empty() {
                     bail!(t!("usage: open <path>"));
                 }
-                self.open_file(PathBuf::from(args.join(" ")));
+                let typed = args.join(" ");
+                let path = if self.remote.workspace.is_some() {
+                    PathBuf::from(typed)
+                } else {
+                    robotou_core::cmdline::expand_home(&typed)
+                };
+                self.open_file(path);
             }
             "cmdline.prefill" => self.prefill_cmdline(&args),
             "files.delete_now" => self.delete_entry(&args),

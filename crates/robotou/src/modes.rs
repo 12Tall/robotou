@@ -365,7 +365,7 @@ impl App {
         head: &str,
         rest: &str,
         spaced: bool,
-    ) -> Vec<(String, String)> {
+    ) -> Vec<(String, String, bool)> {
         let split = match rest.split_once(char::is_whitespace) {
             None if spaced => Some((rest, "")),
             other => other,
@@ -380,7 +380,7 @@ impl App {
             return names
                 .into_iter()
                 .take(crate::palette::MAX_ROWS)
-                .map(|name| (format!("{head}{name} "), name))
+                .map(|name| (format!("{head}{name} "), name, false))
                 .collect();
         };
         let typed = typed.trim_start();
@@ -407,14 +407,9 @@ impl App {
             crate::remote_dirs::complete(dirs, typed, crate::palette::MAX_ROWS).unwrap_or_default();
         folders
             .into_iter()
-            .filter(|f| f != typed.trim_matches('"'))
             .map(|folder| {
-                let quoted = if folder.contains(char::is_whitespace) {
-                    format!("\"{folder}\"")
-                } else {
-                    folder.clone()
-                };
-                (format!("{head}{target} {quoted}"), folder)
+                let quoted = robotou_core::cmdline::quote_arg(&folder);
+                (format!("{head}{target} {quoted}"), folder, true)
             })
             .collect()
     }

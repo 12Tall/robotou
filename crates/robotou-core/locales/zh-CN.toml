@@ -1746,6 +1746,7 @@
 "{who} refused that password; try again" = "{who} 拒绝了该密码，请重试"
 "{why}. /editor overwrite saves yours; /editor revert takes the one on disk" = "{why}。/editor overwrite 保存你的内容；/editor revert 采用磁盘上的内容"
 "↑↓ choose · Enter/Space change · ←→ pick · Del default · c config.toml · k keymap.toml · p provider" = "↑↓ 选择 · Enter/空格 修改 · ←→ 切换 · Del 恢复默认 · c config.toml · k keymap.toml · p 提供方"
+"↑↓ choose · Tab fill in · Enter choose · Esc close" = "↑↓ 选择 · Tab 填入 · Enter 选取 · Esc 关闭"
 "(only the start was read)" = "（只读取了开头部分）"
 "A BLOB cannot be copied as text" = "BLOB 无法作为文本复制"
 "Click to sort by this column" = "点击按此列排序"

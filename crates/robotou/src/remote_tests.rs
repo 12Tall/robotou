@@ -8267,8 +8267,17 @@ fn remote_open_completes_hosts_then_folders_on_the_host() {
     let all = suggestions_when(&mut app, 2);
     let labels: Vec<&str> = all.iter().map(|(l, _)| l.as_str()).collect();
     assert_eq!(labels, ["docs/", "src/"]);
-    type_text(&mut app, "src/");
+    type_text(&mut app, "s");
+    assert_eq!(suggestions_when(&mut app, 1)[0].0, "src/");
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(cmdline_text(&app), "remote open dev src/");
     let inner = suggestions_when(&mut app, 2);
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(
+        cmdline_text(&app),
+        "remote open dev src/",
+        "a second Tab does not enter an unchosen child"
+    );
     assert_eq!(
         inner,
         [

@@ -1,0 +1,884 @@
+//! A small suggestion list shared by forms. A field owns its text; this owns only candidates,
+//! selection, asynchronous path listing, keys, mouse targets and the overlay.
+
+use std::cmp::Ordering;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, sync_channel, Receiver, SyncSender, TryRecvError};
+use std::sync::{Arc, Mutex};
+
+use crate::workspace_fs::{FileSystemBackend, RelPath};
+
+use ratatui::buffer::Buffer;
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::Line;
+use ratatui::widgets::{Block, Clear, Paragraph, Widget};
+
+use crate::cells;
+use crate::i18n::tr;
+
+/// Most candidates kept from one folder. The worker may inspect a large folder, but never sends
+/// an unbounded result back to the UI.
+pub const CANDIDATE_LIMIT: usize = 200;
+
+/// One value a field can take.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Candidate {
+    /// What replaces the field's text.
+    pub value: String,
+    /// What the list shows.
+    pub label: String,
+    /// A path folder; accepting it immediately lists its contents.
+    pub folder: bool,
+}
+
+/// What a key or mouse event did to an open list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    Ignored,
+    Consumed,
+    Accept(Candidate),
+}
+
+struct Request {
+    generation: u64,
+    highlight: bool,
+    work: Box<dyn FnOnce() -> Vec<Candidate> + Send>,
+}
+
+#[derive(Debug)]
+struct Answer {
+    generation: u64,
+    candidates: Vec<Candidate>,
+    highlight: bool,
+}
+
+struct Worker {
+    newest: Arc<Mutex<Option<Request>>>,
+    wake: SyncSender<()>,
+    answers: Receiver<Answer>,
+}
+
+impl std::fmt::Debug for Worker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Worker").finish_non_exhaustive()
+    }
+}
+
+impl Worker {
+    fn start() -> Self {
+        let newest = Arc::new(Mutex::new(None::<Request>));
+        let work = Arc::clone(&newest);
+        let (wake, pending) = sync_channel(1);
+        let (done, answers) = channel();
+        std::thread::spawn(move || {
+            while pending.recv().is_ok() {
+                let Some(request) = work.lock().unwrap().take() else {
+                    continue;
+                };
+                let answer = Answer {
+                    generation: request.generation,
+                    candidates: (request.work)(),
+                    highlight: request.highlight,
+                };
+                if done.send(answer).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            newest,
+            wake,
+            answers,
+        }
+    }
+
+    fn request(&self, request: Request) {
+        *self.newest.lock().unwrap() = Some(request);
+        let _ = self.wake.try_send(());
+    }
+}
+
+/// Filtering, selection and drawing shared by every text field that offers values.
+#[derive(Debug, Default)]
+pub struct SuggestionList {
+    candidates: Vec<Candidate>,
+    selected: Option<usize>,
+    moved: bool,
+    open: bool,
+    scroll: usize,
+    generation: u64,
+    worker: Option<Worker>,
+    /// Candidate rows in pane-local coordinates.
+    targets: Vec<(Rect, usize)>,
+}
+
+impl Clone for SuggestionList {
+    fn clone(&self) -> Self {
+        Self {
+            candidates: self.candidates.clone(),
+            selected: self.selected,
+            moved: self.moved,
+            open: self.open,
+            scroll: self.scroll,
+            generation: self.generation,
+            worker: None,
+            targets: Vec::new(),
+        }
+    }
+}
+
+impl SuggestionList {
+    /// Whether candidates are visible.
+    pub fn is_open(&self) -> bool {
+        self.open && !self.candidates.is_empty()
+    }
+
+    /// The visible values, mainly for forms and tests.
+    pub fn candidates(&self) -> &[Candidate] {
+        &self.candidates
+    }
+
+    /// Closes only this list.
+    pub fn close(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.open = false;
+        self.moved = false;
+        self.targets.clear();
+    }
+
+    /// Offers fixed values. This is also the entry point Step 2 can use for non-path fields.
+    pub fn values(&mut self, typed: &str, values: impl IntoIterator<Item = Candidate>) {
+        let typed_lower = typed.to_lowercase();
+        let mut candidates: Vec<Candidate> = values
+            .into_iter()
+            .filter(|c| {
+                typed.is_empty()
+                    || c.label.to_lowercase().contains(&typed_lower)
+                    || c.value.to_lowercase().contains(&typed_lower)
+            })
+            .collect();
+        candidates.sort_by(|a, b| value_order(a, b, &typed_lower));
+        candidates.truncate(CANDIDATE_LIMIT);
+        self.install(candidates, true, typed);
+    }
+
+    /// Lists a local path on a worker. Relative paths use `cwd`; `~` uses HOME/USERPROFILE.
+    pub fn path(&mut self, typed: &str, cwd: &Path, folders_only: bool) {
+        self.path_with_highlight(typed, cwd, folders_only, true);
+    }
+
+    /// As [`SuggestionList::path`], but with no initial highlight after a folder was accepted.
+    pub fn path_after_folder(&mut self, typed: &str, cwd: &Path, folders_only: bool) {
+        self.path_with_highlight(typed, cwd, folders_only, false);
+    }
+
+    /// Lists a path relative to a workspace through its local or host backend.
+    pub fn workspace_path(
+        &mut self,
+        typed: &str,
+        backend: Arc<dyn FileSystemBackend>,
+        folders_only: bool,
+        after_folder: bool,
+    ) {
+        let typed = typed.to_string();
+        self.request(!after_folder, move || {
+            list_workspace_path(&typed, &*backend, folders_only)
+        });
+    }
+
+    fn path_with_highlight(
+        &mut self,
+        typed: &str,
+        cwd: &Path,
+        folders_only: bool,
+        highlight: bool,
+    ) {
+        let typed = typed.to_string();
+        let cwd = cwd.to_path_buf();
+        self.request(highlight, move || list_path(&typed, &cwd, folders_only));
+    }
+
+    /// Starts arbitrary candidate work. One worker per field keeps only its newest queued job.
+    pub fn request(
+        &mut self,
+        highlight: bool,
+        work: impl FnOnce() -> Vec<Candidate> + Send + 'static,
+    ) {
+        self.generation = self.generation.wrapping_add(1);
+        let generation = self.generation;
+        let worker = self.worker.get_or_insert_with(Worker::start);
+        worker.request(Request {
+            generation,
+            highlight,
+            work: Box::new(work),
+        });
+        self.candidates.clear();
+        self.selected = None;
+        self.open = false;
+        self.moved = false;
+        self.scroll = 0;
+    }
+
+    /// Takes a worker answer without waiting. True when the list changed.
+    pub fn poll(&mut self, typed: &str) -> bool {
+        let Some(worker) = &self.worker else {
+            return false;
+        };
+        loop {
+            let answer = match worker.answers.try_recv() {
+                Ok(answer) => answer,
+                Err(TryRecvError::Empty | TryRecvError::Disconnected) => return false,
+            };
+            if answer.generation == self.generation {
+                self.install(answer.candidates, answer.highlight, typed);
+                return true;
+            }
+        }
+    }
+
+    fn install(&mut self, candidates: Vec<Candidate>, highlight: bool, typed: &str) {
+        let whole = candidates.iter().any(|c| c.value == typed);
+        self.candidates = candidates;
+        self.open = !self.candidates.is_empty();
+        self.selected = (self.open && highlight && !whole).then_some(0);
+        self.moved = false;
+        self.scroll = 0;
+    }
+
+    /// Opens existing candidates on demand. A caller should also start/restart its candidate
+    /// source before this when needed.
+    pub fn open(&mut self) {
+        self.open = !self.candidates.is_empty();
+    }
+
+    /// Handles only list keys. When it returns `Ignored`, the field keeps its old key behavior.
+    pub fn key(&mut self, key: &KeyEvent) -> Action {
+        let ctrl_space =
+            key.code == KeyCode::Char(' ') && key.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl_space {
+            self.open();
+            return Action::Consumed;
+        }
+        if !self.is_open() {
+            return Action::Ignored;
+        }
+        let count = self.candidates.len();
+        match key.code {
+            KeyCode::Esc => {
+                self.close();
+                Action::Consumed
+            }
+            KeyCode::Up => {
+                self.selected = Some(match self.selected {
+                    Some(at) => (at + count - 1) % count,
+                    None => count - 1,
+                });
+                self.moved = true;
+                Action::Consumed
+            }
+            KeyCode::Down => {
+                self.selected = Some(match self.selected {
+                    Some(at) => (at + 1) % count,
+                    None => 0,
+                });
+                self.moved = true;
+                Action::Consumed
+            }
+            KeyCode::Tab => self.accept_selected(),
+            KeyCode::Enter if self.moved => self.accept_selected(),
+            _ => Action::Ignored,
+        }
+    }
+
+    fn accept_selected(&mut self) -> Action {
+        let Some(candidate) = self.selected.and_then(|i| self.candidates.get(i)).cloned() else {
+            return Action::Ignored;
+        };
+        self.close();
+        Action::Accept(candidate)
+    }
+
+    /// Clicks take a row; the wheel scrolls its highlight. Coordinates are pane-local.
+    pub fn mouse(&mut self, ev: &MouseEvent) -> Action {
+        if !self.is_open() {
+            return Action::Ignored;
+        }
+        match ev.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                let Some((_, index)) = self
+                    .targets
+                    .iter()
+                    .find(|(r, _)| r.contains((ev.column, ev.row).into()))
+                else {
+                    return Action::Ignored;
+                };
+                self.selected = Some(*index);
+                self.moved = true;
+                self.accept_selected()
+            }
+            MouseEventKind::ScrollUp => {
+                let at = self.selected.unwrap_or(0).saturating_sub(3);
+                self.selected = Some(at);
+                self.moved = true;
+                Action::Consumed
+            }
+            MouseEventKind::ScrollDown => {
+                let at = self
+                    .selected
+                    .unwrap_or(0)
+                    .saturating_add(3)
+                    .min(self.candidates.len() - 1);
+                self.selected = Some(at);
+                self.moved = true;
+                Action::Consumed
+            }
+            _ => Action::Ignored,
+        }
+    }
+
+    /// Draws over `screen`, below `field` when possible and above it otherwise. Both rectangles
+    /// use buffer coordinates; mouse targets are stored relative to `screen`.
+    pub fn render(&mut self, screen: Rect, field: Rect, origin: (u16, u16), buf: &mut Buffer) {
+        self.targets.clear();
+        if !self.is_open() || screen.width == 0 || screen.height < 2 {
+            return;
+        }
+        let wanted_rows = self.candidates.len().min(8) as u16;
+        let below = screen.bottom().saturating_sub(field.bottom());
+        let above = field.y.saturating_sub(screen.y);
+        let available = below.max(above);
+        if available < 2 {
+            return;
+        }
+        let height = (wanted_rows + 2).min(available).max(2);
+        let rows = height.saturating_sub(2) as usize;
+        if rows == 0 {
+            return;
+        }
+        let widest = self
+            .candidates
+            .iter()
+            .map(|c| crate::cells::width(&c.label))
+            .max()
+            .unwrap_or(1)
+            .saturating_add(4) as u16;
+        let width = widest.max(field.width.min(24)).min(screen.width);
+        let x = field
+            .x
+            .min(screen.right().saturating_sub(width))
+            .max(screen.x);
+        let y = if below >= height {
+            field.bottom()
+        } else {
+            field.y.saturating_sub(height).max(screen.y)
+        };
+        let area = Rect::new(x, y, width, height);
+        let block = Block::bordered().border_style(Style::default().fg(Color::Cyan));
+        let inner = block.inner(area);
+        Clear.render(area, buf);
+        block.render(area, buf);
+
+        if let Some(selected) = self.selected {
+            if selected < self.scroll {
+                self.scroll = selected;
+            } else if selected >= self.scroll + rows {
+                self.scroll = selected + 1 - rows;
+            }
+        }
+        self.scroll = self
+            .scroll
+            .min(self.candidates.len().saturating_sub(rows.max(1)));
+        let mut lines = Vec::new();
+        for (n, (index, candidate)) in self
+            .candidates
+            .iter()
+            .enumerate()
+            .skip(self.scroll)
+            .take(rows)
+            .enumerate()
+        {
+            let style = if self.selected == Some(index) {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            } else if candidate.folder {
+                Style::default().fg(Color::Cyan)
+            } else {
+                Style::default()
+            };
+            lines.push(Line::styled(
+                format!(
+                    " {}",
+                    cells::cut(&candidate.label, inner.width.saturating_sub(2) as usize)
+                ),
+                style,
+            ));
+            self.targets.push((
+                Rect::new(
+                    inner.x.saturating_sub(origin.0),
+                    inner.y.saturating_add(n as u16).saturating_sub(origin.1),
+                    inner.width,
+                    1,
+                ),
+                index,
+            ));
+        }
+        Paragraph::new(lines).render(inner, buf);
+    }
+
+    /// Text for a form's hint row while the list is visible.
+    pub fn hints(&self) -> Option<String> {
+        self.is_open()
+            .then(|| tr("↑↓ choose · Tab fill in · Enter choose · Esc close").to_string())
+    }
+}
+
+fn value_order(a: &Candidate, b: &Candidate, typed_lower: &str) -> Ordering {
+    let a_start = a.label.to_lowercase().starts_with(typed_lower);
+    let b_start = b.label.to_lowercase().starts_with(typed_lower);
+    b.folder
+        .cmp(&a.folder)
+        .then(b_start.cmp(&a_start))
+        .then_with(|| a.label.to_lowercase().cmp(&b.label.to_lowercase()))
+        .then_with(|| a.label.cmp(&b.label))
+}
+
+/// Splits a typed path at its last accepted separator. Kept public for platform-neutral tests.
+pub fn split_path<'a>(text: &'a str, separators: &[char]) -> (&'a str, &'a str, char) {
+    let split = text
+        .char_indices()
+        .rev()
+        .find(|(_, c)| separators.contains(c))
+        .map_or(0, |(at, c)| at + c.len_utf8());
+    let separator = text[..split]
+        .chars()
+        .rev()
+        .find(|c| separators.contains(c))
+        .unwrap_or(std::path::MAIN_SEPARATOR);
+    let (dir, name) = text.split_at(split);
+    (dir, name, separator)
+}
+
+fn list_path(text: &str, cwd: &Path, folders_only: bool) -> Vec<Candidate> {
+    let separators: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
+    let (dir, typed, separator) = if text == "~" {
+        ("~/", "", '/')
+    } else {
+        split_path(text, separators)
+    };
+    let Some(folder) = folder_of(dir, cwd, separators) else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return Vec::new();
+    };
+    let smart_insensitive = cfg!(windows) || typed.chars().all(|c| !c.is_uppercase());
+    let needle = if smart_insensitive {
+        typed.to_lowercase()
+    } else {
+        typed.to_string()
+    };
+    let mut found = Vec::new();
+    for entry in entries.flatten().take(100_000) {
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if name.starts_with('.') && !typed.starts_with('.') {
+            continue;
+        }
+        let is_dir = entry.file_type().map_or_else(
+            |_| std::fs::metadata(entry.path()).is_ok_and(|m| m.is_dir()),
+            |kind| {
+                kind.is_dir()
+                    || kind.is_symlink()
+                        && std::fs::metadata(entry.path()).is_ok_and(|m| m.is_dir())
+            },
+        );
+        if folders_only && !is_dir {
+            continue;
+        }
+        let hay = if smart_insensitive {
+            name.to_lowercase()
+        } else {
+            name.clone()
+        };
+        if !needle.is_empty() && !hay.contains(&needle) {
+            continue;
+        }
+        let suffix = if is_dir {
+            separator.to_string()
+        } else {
+            String::new()
+        };
+        found.push(Candidate {
+            value: format!("{dir}{name}{suffix}"),
+            label: format!("{name}{suffix}"),
+            folder: is_dir,
+        });
+    }
+    found.sort_by(|a, b| value_order(a, b, &needle));
+    found.truncate(CANDIDATE_LIMIT);
+    found
+}
+
+fn list_workspace_path(
+    text: &str,
+    backend: &dyn FileSystemBackend,
+    folders_only: bool,
+) -> Vec<Candidate> {
+    let (dir, typed, _) = split_path(text, &['/']);
+    let normalized = dir.trim_start_matches("./").trim_end_matches('/');
+    let Ok(folder) = RelPath::parse(normalized) else {
+        return Vec::new();
+    };
+    let Ok(entries) = backend.list_dir_all(&folder) else {
+        return Vec::new();
+    };
+    let smart_insensitive = typed.chars().all(|c| !c.is_uppercase());
+    let needle = if smart_insensitive {
+        typed.to_lowercase()
+    } else {
+        typed.to_string()
+    };
+    let mut found = Vec::new();
+    for entry in entries.into_iter().take(100_000) {
+        if entry.name.starts_with('.') && !typed.starts_with('.') {
+            continue;
+        }
+        if folders_only && !entry.is_dir {
+            continue;
+        }
+        let hay = if smart_insensitive {
+            entry.name.to_lowercase()
+        } else {
+            entry.name.clone()
+        };
+        if !needle.is_empty() && !hay.contains(&needle) {
+            continue;
+        }
+        let suffix = if entry.is_dir { "/" } else { "" };
+        found.push(Candidate {
+            value: format!("{dir}{}{suffix}", entry.name),
+            label: format!("{}{suffix}", entry.name),
+            folder: entry.is_dir,
+        });
+    }
+    found.sort_by(|a, b| value_order(a, b, &needle));
+    found.truncate(CANDIDATE_LIMIT);
+    found
+}
+
+fn folder_of(dir: &str, cwd: &Path, separators: &[char]) -> Option<PathBuf> {
+    if dir.is_empty() {
+        return Some(cwd.to_path_buf());
+    }
+    if let Some(rest) = dir.strip_prefix('~') {
+        if !rest.is_empty() && !rest.starts_with(separators) {
+            return None;
+        }
+        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+        return Some(PathBuf::from(home).join(rest.trim_start_matches(separators)));
+    }
+    let path = PathBuf::from(dir);
+    Some(if path.is_absolute() {
+        path
+    } else {
+        cwd.join(path)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Barrier};
+    use std::time::{Duration, Instant};
+
+    fn wait(list: &mut SuggestionList, typed: &str) {
+        let start = Instant::now();
+        while !list.poll(typed) {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn paths_keep_spaces_tildes_hidden_names_case_and_folder_order() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("alpha folder")).unwrap();
+        std::fs::create_dir(dir.path().join("betaAlpha")).unwrap();
+        std::fs::write(dir.path().join("alpha.txt"), "").unwrap();
+        std::fs::write(dir.path().join("Alpha.rs"), "").unwrap();
+        std::fs::write(dir.path().join(".alpha"), "").unwrap();
+        let mut list = SuggestionList::default();
+        list.path("alpha", dir.path(), false);
+        wait(&mut list, "alpha");
+        let values: Vec<&str> = list.candidates().iter().map(|c| c.value.as_str()).collect();
+        assert_eq!(
+            values[0],
+            format!("alpha folder{}", std::path::MAIN_SEPARATOR)
+        );
+        assert!(values.contains(&"alpha.txt") && values.contains(&"Alpha.rs"));
+        assert!(!values.contains(&".alpha"));
+        list.path(".", dir.path(), false);
+        wait(&mut list, ".");
+        assert!(list.candidates().iter().any(|c| c.value == ".alpha"));
+        list.path("Alpha", dir.path(), false);
+        wait(&mut list, "Alpha");
+        if cfg!(windows) {
+            assert!(list.candidates().iter().any(|c| c.value == "alpha.txt"));
+        } else {
+            assert!(
+                list.candidates().iter().all(|c| c.value.contains("Alpha")),
+                "uppercase is smart-case on case-sensitive filesystems"
+            );
+        }
+
+        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+        if home.as_ref().is_some_and(|h| Path::new(h).is_dir()) {
+            list.path("~/", Path::new("/"), true);
+            wait(&mut list, "~/");
+            assert!(list.candidates().iter().all(|c| c.value.starts_with("~/")));
+        }
+    }
+
+    #[test]
+    fn windows_separators_and_quotes_are_kept_by_pure_path_parts() {
+        assert_eq!(
+            split_path(r"C:\\Users\\me\\fi", &['/', '\\']),
+            (r"C:\\Users\\me\\", "fi", '\\')
+        );
+        assert_eq!(
+            split_path("C:/Users/me/fi", &['/', '\\']),
+            ("C:/Users/me/", "fi", '/')
+        );
+        assert_eq!(
+            split_path("folder with space/file", &['/']),
+            ("folder with space/", "file", '/')
+        );
+        // Quotes belong to command-line parsing, not filesystem path splitting, and stay intact.
+        assert_eq!(
+            split_path("\"folder with space/fi", &['/']).0,
+            "\"folder with space/"
+        );
+    }
+
+    #[test]
+    fn keys_do_not_take_enter_until_the_highlight_was_moved() {
+        let mut list = SuggestionList::default();
+        list.values(
+            "a",
+            [Candidate {
+                value: "alpha".into(),
+                label: "alpha".into(),
+                folder: false,
+            }],
+        );
+        assert_eq!(list.key(&KeyEvent::from(KeyCode::Enter)), Action::Ignored);
+        assert_eq!(list.key(&KeyEvent::from(KeyCode::Down)), Action::Consumed);
+        assert!(matches!(
+            list.key(&KeyEvent::from(KeyCode::Enter)),
+            Action::Accept(_)
+        ));
+
+        list.values(
+            "alpha",
+            [Candidate {
+                value: "alpha".into(),
+                label: "alpha".into(),
+                folder: false,
+            }],
+        );
+        assert_eq!(list.key(&KeyEvent::from(KeyCode::Tab)), Action::Ignored);
+    }
+
+    #[test]
+    fn mouse_click_takes_a_row_and_the_wheel_moves_the_highlight() {
+        use ratatui::crossterm::event::{MouseButton, MouseEventKind};
+
+        let candidates = ["alpha", "beta", "gamma", "omega"].map(|name| Candidate {
+            value: name.into(),
+            label: name.into(),
+            folder: false,
+        });
+        let mut list = SuggestionList::default();
+        list.values("", candidates);
+        let screen = Rect::new(0, 0, 20, 8);
+        let mut buf = Buffer::empty(screen);
+        list.render(screen, Rect::new(0, 0, 10, 1), (0, 0), &mut buf);
+        let mouse = |kind, row| MouseEvent {
+            kind,
+            column: 2,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert_eq!(
+            list.mouse(&mouse(MouseEventKind::ScrollDown, 2)),
+            Action::Consumed
+        );
+        assert!(matches!(
+            list.mouse(&mouse(MouseEventKind::Down(MouseButton::Left), 2)),
+            Action::Accept(Candidate { .. })
+        ));
+    }
+
+    #[test]
+    fn a_folder_acceptance_can_open_its_children_without_a_highlight() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("folder")).unwrap();
+        std::fs::write(dir.path().join("folder/file"), "").unwrap();
+        let mut list = SuggestionList::default();
+        list.path("fol", dir.path(), false);
+        wait(&mut list, "fol");
+        list.key(&KeyEvent::from(KeyCode::Down));
+        let Action::Accept(folder) = list.key(&KeyEvent::from(KeyCode::Tab)) else {
+            panic!()
+        };
+        list.path_after_folder(&folder.value, dir.path(), false);
+        wait(&mut list, &folder.value);
+        assert!(list.is_open());
+        assert_eq!(list.key(&KeyEvent::from(KeyCode::Tab)), Action::Ignored);
+    }
+
+    #[test]
+    fn a_late_answer_never_replaces_a_newer_one_and_listing_does_not_block_typing() {
+        let gate = Arc::new(Barrier::new(2));
+        let worker = gate.clone();
+        let (entered, started_work) = channel();
+        let mut list = SuggestionList::default();
+        let started = Instant::now();
+        list.request(true, move || {
+            let _ = entered.send(());
+            worker.wait();
+            vec![Candidate {
+                value: "old".into(),
+                label: "old".into(),
+                folder: false,
+            }]
+        });
+        assert!(started.elapsed() < Duration::from_millis(50));
+        started_work.recv_timeout(Duration::from_secs(5)).unwrap();
+        list.request(true, || {
+            vec![Candidate {
+                value: "new".into(),
+                label: "new".into(),
+                folder: false,
+            }]
+        });
+        gate.wait();
+        wait(&mut list, "n");
+        assert_eq!(list.candidates()[0].value, "new");
+    }
+
+    #[test]
+    fn closing_a_field_invalidates_its_pending_answer() {
+        let gate = Arc::new(Barrier::new(2));
+        let worker = gate.clone();
+        let mut list = SuggestionList::default();
+        list.request(true, move || {
+            worker.wait();
+            vec![Candidate {
+                value: "late".into(),
+                label: "late".into(),
+                folder: false,
+            }]
+        });
+        list.close();
+        gate.wait();
+        std::thread::sleep(Duration::from_millis(10));
+        assert!(!list.poll("late"));
+        assert!(!list.is_open());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn folder_completion_follows_directory_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("real")).unwrap();
+        symlink("real", dir.path().join("link")).unwrap();
+        let mut list = SuggestionList::default();
+        list.path("li", dir.path(), true);
+        wait(&mut list, "li");
+        assert!(list
+            .candidates()
+            .iter()
+            .any(|candidate| candidate.value.starts_with("link") && candidate.folder));
+    }
+
+    #[test]
+    fn workspace_entries_share_hidden_filtering_and_folder_order() {
+        use crate::workspace_fs::{DirEntry, FileSystemBackend};
+        use std::io;
+
+        struct Files;
+        impl FileSystemBackend for Files {
+            fn list_dir(&self, _: &RelPath) -> io::Result<Vec<DirEntry>> {
+                Ok(vec![
+                    DirEntry {
+                        name: ".hidden".into(),
+                        is_dir: false,
+                    },
+                    DirEntry {
+                        name: "README.md".into(),
+                        is_dir: false,
+                    },
+                    DirEntry {
+                        name: "empty".into(),
+                        is_dir: true,
+                    },
+                ])
+            }
+
+            fn list_files(&self, _: usize) -> io::Result<Vec<RelPath>> {
+                Ok(Vec::new())
+            }
+        }
+
+        let mut list = SuggestionList::default();
+        list.workspace_path("", Arc::new(Files), false, false);
+        wait(&mut list, "");
+        let values: Vec<&str> = list
+            .candidates()
+            .iter()
+            .map(|candidate| candidate.value.as_str())
+            .collect();
+        assert_eq!(values, ["empty/", "README.md"]);
+        list.workspace_path(".", Arc::new(Files), false, false);
+        wait(&mut list, ".");
+        assert!(list
+            .candidates()
+            .iter()
+            .any(|candidate| candidate.value == ".hidden"));
+    }
+
+    #[test]
+    fn drawing_stays_inside_edges_in_a_small_window_with_wide_text() {
+        let mut list = SuggestionList::default();
+        list.values(
+            "",
+            [Candidate {
+                value: "中文文件".into(),
+                label: "中文文件".into(),
+                folder: false,
+            }],
+        );
+        let screen = Rect::new(5, 3, 9, 3);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 20, 10));
+        list.render(
+            screen,
+            Rect::new(12, 5, 2, 1),
+            (screen.x, screen.y),
+            &mut buf,
+        );
+        assert!(list
+            .targets
+            .iter()
+            .all(|(r, _)| r.right() <= screen.width && r.bottom() <= screen.height));
+    }
+}

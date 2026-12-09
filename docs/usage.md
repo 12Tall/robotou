@@ -151,6 +151,22 @@ A setting found among everything (`keep running`, `language`, `icons`) opens the
 its row. `@` asks the file's
 language server once, when you type it; without a server it says so.
 
+### Suggestions in fields
+
+Path fields list files and folders as you type; Ctrl+Space asks for the list explicitly. Folders
+come first and end in `/`, `~` and relative paths keep the form you typed, and hidden names appear
+only after a dot. While a form's list is open, ↑↓ moves the highlight, Tab takes it, Esc closes only
+the list, and a click takes a row; the wheel scrolls it. Enter takes a row only after ↑↓ or a click,
+otherwise it keeps the field's normal meaning. The palette keeps its usual Esc (close the palette),
+and Ctrl+Space relists its path rows. Taking a folder lists its contents with no row highlighted, so
+a second Tab still moves to the next field. Local-only fields (uploads, downloads,
+exports, OTP imports, saved attachments and key files) never show host paths; remote workspace
+paths never show files from this machine. Secret fields never show suggestions.
+
+This applies to palette path arguments (open, create, move, upload/download, SQL and debug paths),
+the SQL database form, OTP import, mail attachment saving and the settings key-file field. The
+palette keeps its own row style.
+
 After `>` you can also type a whole command line, which runs as typed on Enter. Commands are named
 `<pane> <action>`, such as `sql filter`, `term run` or `git commit`. A few that belong to no pane
 are one word (`open`, `split`, `quit`, `keys`); none of them is also a pane's action, so a bare
