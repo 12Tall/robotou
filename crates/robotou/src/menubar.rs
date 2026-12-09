@@ -71,6 +71,15 @@ fn entries(app: &App, index: usize) -> Vec<(&'static str, &'static str, Applies)
                 ("Replace in files", "project.replace", Always),
                 ("Duplicate line", "editor.duplicate_line", Text),
                 ("Comment", "editor.toggle_comment", Editor),
+                ("Add cursor at next match", "editor.cursor_next_match", Text),
+                ("Remove last cursor", "editor.cursor_remove_last", Text),
+                (
+                    "Add cursors at all matches",
+                    "editor.cursor_all_matches",
+                    Text,
+                ),
+                ("Add cursor above", "editor.cursor_above", Text),
+                ("Add cursor below", "editor.cursor_below", Text),
                 ("Format", "lsp.format", Editor),
                 ("Rename", "lsp.rename", Editor),
             ]

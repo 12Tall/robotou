@@ -209,6 +209,14 @@ pub struct App {
     close_armed: Option<PaneId>,
     /// The first quit with unsaved files was shown; a second one quits.
     pub quit_armed: bool,
+    /// Choosing another workspace with unsaved files was shown; choosing one again switches.
+    pub(crate) workspace_switch_armed: bool,
+    /// Leaving through the parent row was asked about; only that action may confirm it.
+    pub(crate) workspace_parent_armed: bool,
+    /// The parent confirmation available to the input currently being handled.
+    pub(crate) repeating_workspace_parent: bool,
+    /// A key, click or direct command is being handled, so nested commands share its confirmation.
+    handling_input: bool,
     /// The project files the palette searches, listed the first time they are needed and
     /// dropped when it closes.
     pub palette_files: Option<FileListing>,
@@ -359,6 +367,10 @@ impl App {
             last_sql: None,
             close_armed: None,
             quit_armed: false,
+            workspace_switch_armed: false,
+            workspace_parent_armed: false,
+            repeating_workspace_parent: false,
+            handling_input: false,
             detached: false,
             palette_files: None,
             palette_remote_dirs: None,
@@ -793,11 +805,15 @@ impl App {
         if key.kind == KeyEventKind::Release {
             return;
         }
+        let outer = !self.handling_input;
+        if outer {
+            self.begin_input(
+                self.preserves_quit_confirmation(&key),
+                self.preserves_workspace_switch_confirmation(&key),
+            );
+        }
         self.hide_tooltip();
         self.changed = true;
-        if !self.is_quit_key(&key) {
-            self.quit_armed = false;
-        }
         match &self.mode {
             Mode::Normal => self.handle_normal_key(key),
             Mode::Palette(_) => self.handle_palette_key(key),
@@ -809,13 +825,59 @@ impl App {
             Mode::HostKey(_) => self.handle_host_key_key(key),
         }
         self.note_editor_focus();
+        if outer {
+            self.finish_input();
+        }
     }
 
-    /// True when the key is bound to quit or detach.
-    fn is_quit_key(&self, key: &KeyEvent) -> bool {
-        self.keymap
-            .lookup(key, None)
-            .is_some_and(|b| matches!(b.command.as_str(), "app.quit" | "app.detach"))
+    pub(crate) fn handling_input(&self) -> bool {
+        self.handling_input
+    }
+
+    pub(crate) fn begin_input(&mut self, preserve_quit: bool, preserve_switch: bool) {
+        debug_assert!(!self.handling_input);
+        self.handling_input = true;
+        self.repeating_workspace_parent = std::mem::take(&mut self.workspace_parent_armed);
+        if !preserve_quit || self.repeating_workspace_parent {
+            self.quit_armed = false;
+        }
+        if !preserve_switch || self.repeating_workspace_parent {
+            self.workspace_switch_armed = false;
+        }
+    }
+
+    pub(crate) fn finish_input(&mut self) {
+        self.repeating_workspace_parent = false;
+        self.handling_input = false;
+    }
+
+    /// Whether this key continues the same quit action rather than taking its question back.
+    fn preserves_quit_confirmation(&self, key: &KeyEvent) -> bool {
+        if self.keymap.lookup(key, None).is_some_and(|binding| {
+            matches!(binding.command.as_str(), "app.quit" | "app.detach")
+                || (self.quit_armed
+                    && binding.command.as_str() == "menu.bar"
+                    && binding.args.first().is_some_and(|arg| arg == "0"))
+        }) {
+            return true;
+        }
+        let Mode::Context(menu) = &self.mode else {
+            return false;
+        };
+        let KeyCode::Char(c) = key.code else {
+            return false;
+        };
+        menu.items.iter().any(|item| {
+            item.key == c.to_string() && matches!(item.command.as_str(), "app.quit" | "app.detach")
+        })
+    }
+
+    /// Whether this key continues choosing another workspace.
+    fn preserves_workspace_switch_confirmation(&self, key: &KeyEvent) -> bool {
+        (key.code == KeyCode::Enter && matches!(self.mode, Mode::Workspaces(_)))
+            || self.keymap.lookup(key, None).is_some_and(|binding| {
+                self.workspace_switch_armed && binding.command.as_str() == "workspace.pick"
+            })
     }
 
     /// Remembers the centre editor that has focus, so that `open` goes there.
@@ -1600,7 +1662,21 @@ impl App {
     }
 
     /// Runs the command `id` with its arguments.
-    pub fn execute(&mut self, id: &str, mut args: Vec<String>) -> anyhow::Result<()> {
+    pub fn execute(&mut self, id: &str, args: Vec<String>) -> anyhow::Result<()> {
+        let outer = !self.handling_input;
+        if outer {
+            // Direct commands did not clear leave confirmations before parent confirmation was
+            // added; keep that behaviour while still giving the parent action its own scope.
+            self.begin_input(true, true);
+        }
+        let result = self.execute_inner(id, args);
+        if outer {
+            self.finish_input();
+        }
+        result
+    }
+
+    fn execute_inner(&mut self, id: &str, mut args: Vec<String>) -> anyhow::Result<()> {
         if matches!(
             id,
             "editor.open_path" | "editor.open_at" | "editor.open_remote_copy"
@@ -1632,6 +1708,7 @@ impl App {
                     | "workspace.pick"
                     | "changes.show"
                     | "workspace.open_prompt"
+                    | "workspace.parent_selected"
                     | "menu.main"
                     | "panel.hide_terminal"
                     | "remote.push"
@@ -1806,6 +1883,8 @@ impl App {
             "workspace.pick" => self.open_workspace_picker(),
             "changes.show" => self.show_changes(),
             "workspace.open_prompt" => self.prompt_open_folder(),
+            "workspace.parent_selected" => self.keep_workspace_parent_confirmation(),
+            "workspace.parent" => self.workspace_parent(),
             "workspace.open" => {
                 let text = args.join(" ");
                 if text.trim().is_empty() {
@@ -1922,6 +2001,7 @@ impl App {
                 self.notify(t!("replacements are still being applied"));
             }
             "app.quit" | "app.detach" => {
+                self.workspace_switch_armed = false;
                 let deadline = Instant::now() + crate::remote::QUIT_WAIT;
                 self.prepare_previews_to_close_before(deadline);
                 let unsaved = self.unsaved_files().join(", ");
@@ -2593,6 +2673,11 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("editor.redo", "Redo"),
         CommandSpec::new("editor.duplicate_line", "Duplicate line"),
         CommandSpec::new("editor.toggle_comment", "Toggle comment"),
+        CommandSpec::new("editor.cursor_next_match", "Add cursor at next match"),
+        CommandSpec::new("editor.cursor_remove_last", "Remove last cursor"),
+        CommandSpec::new("editor.cursor_all_matches", "Add cursors at all matches"),
+        CommandSpec::new("editor.cursor_above", "Add cursor above"),
+        CommandSpec::new("editor.cursor_below", "Add cursor below"),
         CommandSpec::new("editor.find", "Find in file")
             .slash("editor find")
             .args("[text]"),
@@ -2658,6 +2743,8 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("workspace.open", "Workspaces: open a local folder")
             .slash("workspace open")
             .args("<folder>"),
+        CommandSpec::new("workspace.parent", "Workspaces: open the parent folder")
+            .slash("workspace parent"),
         CommandSpec::new(
             "remote.terminal",
             "Remote: a terminal on the host (kept by its server)",

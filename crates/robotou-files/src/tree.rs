@@ -79,8 +79,8 @@ pub struct Row {
 
 /// Directory listings answered by a worker thread, in the order they were asked for.
 struct Loader {
-    /// A directory to list, and whether with the entries the ignore rules exclude.
-    requests: Sender<(RelPath, bool)>,
+    /// A directory to list, whether with ignored entries, and one ignored name to include.
+    requests: Sender<(RelPath, bool, Option<String>)>,
     replies: Receiver<(RelPath, io::Result<Vec<DirEntry>>)>,
     /// Requests sent and not answered yet.
     in_flight: usize,
@@ -88,15 +88,28 @@ struct Loader {
 
 impl Loader {
     fn spawn(backend: Arc<dyn FileSystemBackend>) -> Loader {
-        let (requests, jobs) = channel::<(RelPath, bool)>();
+        let (requests, jobs) = channel::<(RelPath, bool, Option<String>)>();
         let (done, replies) = channel();
         // The thread ends when the tree, and with it `requests`, is dropped.
         thread::spawn(move || {
-            for (dir, all) in jobs {
+            for (dir, all, include) in jobs {
                 let result = if all {
                     backend.list_dir_all(&dir)
                 } else {
-                    backend.list_dir(&dir)
+                    backend.list_dir(&dir).and_then(|mut entries| {
+                        if let Some(name) =
+                            include.filter(|name| entries.iter().all(|entry| entry.name != *name))
+                        {
+                            if let Some(entry) = backend
+                                .list_dir_all(&dir)?
+                                .into_iter()
+                                .find(|entry| entry.name == name)
+                            {
+                                entries.push(entry);
+                            }
+                        }
+                        Ok(entries)
+                    })
                 };
                 if done.send((dir, result)).is_err() {
                     break;
@@ -110,8 +123,8 @@ impl Loader {
         }
     }
 
-    fn request(&mut self, dir: RelPath, all: bool) {
-        if self.requests.send((dir, all)).is_ok() {
+    fn request(&mut self, dir: RelPath, all: bool, include: Option<String>) {
+        if self.requests.send((dir, all, include)).is_ok() {
             self.in_flight += 1;
         }
     }
@@ -126,6 +139,8 @@ pub struct Tree {
     pending_expand: HashSet<PathBuf>,
     /// Whether files the ignore rules exclude are listed too.
     show_ignored: bool,
+    /// One requested path included even when an ignore rule hides it; not part of saved state.
+    included_path: Option<PathBuf>,
     backend: Arc<dyn FileSystemBackend>,
     watching: Watching,
 }
@@ -205,6 +220,7 @@ impl Tree {
             loader: Loader::spawn(Arc::clone(&backend)),
             pending_expand: HashSet::new(),
             show_ignored: false,
+            included_path: None,
             backend,
             watching: Watching::default(),
         };
@@ -278,9 +294,20 @@ impl Tree {
                 if let Some(node) = find_mut(&mut self.root, &dir) {
                     node.loading = true;
                 }
-                self.loader.request(rel, self.show_ignored);
+                self.request(rel);
             }
         }
+    }
+
+    /// Includes one requested path even when an ignore rule hides it. Other ignored entries stay
+    /// hidden, and this exception is not saved with the panel.
+    pub fn include_path(&mut self, path: &Path) {
+        if path == self.root.path || !path.starts_with(&self.root.path) {
+            return;
+        }
+        self.included_path = Some(path.to_path_buf());
+        self.root.loading = true;
+        self.request(RelPath::root());
     }
 
     /// Whether files the ignore rules exclude (`.gitignore`) are listed.
@@ -296,7 +323,7 @@ impl Tree {
             // The root may not have been read yet (a pane being restored): ask again with the
             // flag; this listing comes after the first and replaces it.
             if self.root.children.is_none() {
-                self.loader.request(RelPath::root(), on);
+                self.request(RelPath::root());
             }
         }
     }
@@ -446,7 +473,7 @@ impl Tree {
                 continue;
             }
             node.loading = true;
-            self.loader.request(rel, self.show_ignored);
+            self.request(rel);
             asked = true;
         }
         asked
@@ -498,7 +525,22 @@ impl Tree {
             return;
         }
         node.loading = true;
-        self.loader.request(rel, self.show_ignored);
+        self.request(rel);
+    }
+
+    fn request(&mut self, dir: RelPath) {
+        let path = dir.to_local(&self.root.path);
+        let include = self.included_path.as_ref().and_then(|included| {
+            included
+                .strip_prefix(path)
+                .ok()?
+                .components()
+                .next()?
+                .as_os_str()
+                .to_str()
+                .map(str::to_string)
+        });
+        self.loader.request(dir, self.show_ignored, include);
     }
 
     /// Puts a listing into the tree. A directory that was read before keeps the expansion and
