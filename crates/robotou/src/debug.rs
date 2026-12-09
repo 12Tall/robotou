@@ -135,6 +135,15 @@ impl DebugState {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_pending_for_test(&mut self, result: mpsc::Receiver<io::Result<DapClient>>) {
+        self.pending = Some(PendingDebug {
+            result,
+            words: Vec::new(),
+            launch: serde_json::Value::Null,
+        });
+    }
+
     /// A session runs (paused or not).
     fn active(&self) -> bool {
         self.pending.is_some() || self.session.as_ref().is_some_and(|s| !s.ended())
@@ -491,6 +500,11 @@ impl App {
     /// all cancelled ones were told to stop. The workers end with the app.
     pub(crate) fn cancel_debug_start_before(&mut self, deadline: Instant) {
         self.cancel_debug_start();
+        self.wait_for_cancelled_debug_starts_before(deadline);
+    }
+
+    /// Waits for starts already cancelled, at most until `deadline`.
+    pub(crate) fn wait_for_cancelled_debug_starts_before(&mut self, deadline: Instant) {
         for start in std::mem::take(&mut self.debug.cancelled) {
             let _ = start.recv_timeout(deadline.saturating_duration_since(Instant::now()));
         }
