@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use ratatui::style::{Color, Modifier, Style};
 use robotou_core::theme::style_for_capture;
@@ -15,7 +16,9 @@ use scraper::{ElementRef, Html, Node, Selector};
 use url::Url;
 
 use crate::fetch::{FetchRequest, Method};
-use crate::wrap::{cells_of, cells_width, spans_of, text_width, trim_end, wrap, Cell};
+use crate::wrap::{
+    cells_of, cells_width, spans_of, text_width, trim_end, wrap, wrap_cancellable, Cell,
+};
 
 /// What a span belongs to: a link or a form field, by its number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -208,43 +211,151 @@ fn encode_pairs(pairs: &[(String, String)]) -> String {
     ser.finish()
 }
 
+/// A document after the width-independent reading needed before layout.
+pub struct PreparedDoc {
+    source: PreparedSource,
+}
+
+enum PreparedSource {
+    Html {
+        document: Html,
+        title: String,
+        base: Url,
+    },
+    Text(Vec<PreparedTextLine>),
+}
+
+struct PreparedTextLine {
+    indent: usize,
+    body: Vec<Cell>,
+}
+
+impl PreparedDoc {
+    /// Parses HTML and keeps the tree for layouts at more than one width.
+    pub fn html(html: &str, base: &Url) -> Self {
+        let document = Html::parse_document(html);
+        let title_sel = selector("title");
+        let title = document
+            .select(&title_sel)
+            .next()
+            .map(|t| collapse_ws(&t.text().collect::<String>()))
+            .unwrap_or_default();
+        let base_sel = selector("base[href]");
+        let base = document
+            .select(&base_sel)
+            .next()
+            .and_then(|b| b.attr("href"))
+            .and_then(|href| base.join(href.trim()).ok())
+            .unwrap_or_else(|| base.clone());
+        Self {
+            source: PreparedSource::Html {
+                document,
+                title,
+                base,
+            },
+        }
+    }
+
+    /// Expands tabs and makes cells once for layouts at more than one width.
+    pub fn text(text: &str) -> Self {
+        let lines = text
+            .lines()
+            .map(|raw| {
+                let expanded = expand_tabs(raw);
+                let indent = expanded.chars().take_while(|c| *c == ' ').count();
+                PreparedTextLine {
+                    indent,
+                    body: cells_of(&expanded[indent..], Style::default(), None),
+                }
+            })
+            .collect();
+        Self {
+            source: PreparedSource::Text(lines),
+        }
+    }
+
+    /// Lays out the prepared document, stopping when `cancel` is set.
+    pub fn layout(&self, width: u16, cancel: &AtomicBool) -> Option<Doc> {
+        match &self.source {
+            PreparedSource::Html {
+                document,
+                title,
+                base,
+            } => {
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                let mut builder = Builder::new(base.clone(), usize::from(width), Some(cancel));
+                builder.element(document.root_element());
+                builder.finish(title.clone())
+            }
+            PreparedSource::Text(lines) => layout_prepared_text(lines, width, Some(cancel)),
+        }
+    }
+}
+
 /// Lays out an HTML page for `width` columns. `base` is the page URL; a `<base href>` in the
 /// document takes precedence for relative links and forms.
 pub fn layout(html: &str, base: &Url, width: u16) -> Doc {
-    let document = Html::parse_document(html);
-    let title_sel = selector("title");
-    let title = document
-        .select(&title_sel)
-        .next()
-        .map(|t| collapse_ws(&t.text().collect::<String>()))
-        .unwrap_or_default();
-    let base_sel = selector("base[href]");
-    let base = document
-        .select(&base_sel)
-        .next()
-        .and_then(|b| b.attr("href"))
-        .and_then(|href| base.join(href.trim()).ok())
-        .unwrap_or_else(|| base.clone());
-    let mut builder = Builder::new(base, usize::from(width));
-    builder.element(document.root_element());
-    builder.finish(title)
+    let prepared = PreparedDoc::html(html, base);
+    let cancel = AtomicBool::new(false);
+    prepared
+        .layout(width, &cancel)
+        .expect("an uncancelled layout")
+}
+
+/// Lays out an HTML page, returning `None` when `cancel` is set during the tree walk.
+pub fn layout_cancellable(html: &str, base: &Url, width: u16, cancel: &AtomicBool) -> Option<Doc> {
+    let prepared = PreparedDoc::html(html, base);
+    prepared.layout(width, cancel)
 }
 
 /// Lays out plain text for `width` columns. Each line keeps its leading indentation; long lines
 /// wrap with the same indentation. Tabs expand to 8-column stops.
 pub fn layout_text(text: &str, width: u16) -> Doc {
+    let prepared = PreparedDoc::text(text);
+    layout_prepared_text(
+        match &prepared.source {
+            PreparedSource::Text(lines) => lines,
+            PreparedSource::Html { .. } => unreachable!(),
+        },
+        width,
+        None,
+    )
+    .expect("an uncancelled layout")
+}
+
+/// Lays out plain text, returning `None` when `cancel` is set while wrapping it.
+pub fn layout_text_cancellable(text: &str, width: u16, cancel: &AtomicBool) -> Option<Doc> {
+    PreparedDoc::text(text).layout(width, cancel)
+}
+
+fn layout_prepared_text(
+    prepared: &[PreparedTextLine],
+    width: u16,
+    cancel: Option<&AtomicBool>,
+) -> Option<Doc> {
     let width = usize::from(width).max(1);
     let mut lines = Vec::new();
-    for raw in text.lines() {
-        let expanded = expand_tabs(raw);
-        let indent = expanded.chars().take_while(|c| *c == ' ').count();
-        let body = cells_of(&expanded[indent..], Style::default(), None);
-        if body.is_empty() {
+    for line in prepared {
+        if cancelled(cancel) {
+            return None;
+        }
+        if line.body.is_empty() {
             lines.push(DocLine::default());
             continue;
         }
-        let pad = cells_of(&" ".repeat(indent), Style::default(), None);
-        for part in &wrap(&body, width.saturating_sub(indent).max(1)) {
+        let pad = cells_of(&" ".repeat(line.indent), Style::default(), None);
+        let wrapped = match cancel {
+            Some(cancel) => {
+                wrap_cancellable(&line.body, width.saturating_sub(line.indent).max(1), cancel)?
+            }
+            None => wrap(&line.body, width.saturating_sub(line.indent).max(1)),
+        };
+        for part in &wrapped {
+            if cancelled(cancel) {
+                return None;
+            }
             let mut cells = pad.clone();
             cells.extend(part.iter().copied());
             lines.push(DocLine {
@@ -254,13 +365,17 @@ pub fn layout_text(text: &str, width: u16) -> Doc {
     }
     let mut links = Vec::new();
     let mut fields = Vec::new();
-    locate_items(&lines, &mut links, &mut fields);
-    Doc {
+    locate_items(&lines, &mut links, &mut fields, cancel)?;
+    Some(Doc {
         lines,
         links,
         fields,
         ..Doc::default()
-    }
+    })
+}
+
+fn cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
 }
 
 fn expand_tabs(s: &str) -> String {
@@ -379,8 +494,9 @@ struct Frame {
     style: Style,
 }
 
-struct Builder {
+struct Builder<'a> {
     width: usize,
+    cancel: Option<&'a AtomicBool>,
     base: Url,
     lines: Vec<DocLine>,
     /// Whether each entry of `lines` is blank (no visible text).
@@ -410,10 +526,11 @@ struct Builder {
     cell_mode: usize,
 }
 
-impl Builder {
-    fn new(base: Url, width: usize) -> Self {
+impl<'a> Builder<'a> {
+    fn new(base: Url, width: usize, cancel: Option<&'a AtomicBool>) -> Self {
         Self {
             width: width.max(1),
+            cancel,
             base,
             lines: Vec::new(),
             blank: Vec::new(),
@@ -438,7 +555,10 @@ impl Builder {
         }
     }
 
-    fn finish(mut self, title: String) -> Doc {
+    fn finish(mut self, title: String) -> Option<Doc> {
+        if self.stopped() {
+            return None;
+        }
         self.flush(false);
         while self.blank.last() == Some(&true) {
             self.blank.pop();
@@ -449,15 +569,19 @@ impl Builder {
             self.anchors.entry(id).or_insert(end);
         }
         self.links.sort_by_key(|l| l.n);
-        locate_items(&self.lines, &mut self.links, &mut self.fields);
-        Doc {
+        locate_items(&self.lines, &mut self.links, &mut self.fields, self.cancel)?;
+        Some(Doc {
             title,
             lines: self.lines,
             links: self.links,
             fields: self.fields,
             forms: self.forms,
             anchors: self.anchors,
-        }
+        })
+    }
+
+    fn stopped(&self) -> bool {
+        cancelled(self.cancel)
     }
 
     fn next_number(&mut self) -> usize {
@@ -549,7 +673,13 @@ impl Builder {
             vec![trim_end(&self.buf)]
         } else {
             let avail = self.width.saturating_sub(self.prefix_width()).max(1);
-            wrap(&self.buf, avail)
+            match self.cancel {
+                Some(cancel) => match wrap_cancellable(&self.buf, avail, cancel) {
+                    Some(body) => body,
+                    None => return,
+                },
+                None => wrap(&self.buf, avail),
+            }
         };
         self.buf.clear();
         for (i, line) in body.into_iter().enumerate() {
@@ -613,7 +743,10 @@ impl Builder {
             s
         };
         if self.pre > 0 {
-            for ch in s.chars() {
+            for (index, ch) in s.chars().enumerate() {
+                if index.is_multiple_of(256) && self.stopped() {
+                    return;
+                }
                 match ch {
                     '\n' => self.flush(true),
                     '\r' => {}
@@ -628,7 +761,10 @@ impl Builder {
             }
             return;
         }
-        for ch in s.chars() {
+        for (index, ch) in s.chars().enumerate() {
+            if index.is_multiple_of(256) && self.stopped() {
+                return;
+            }
             if matches!(ch, ' ' | '\t' | '\n' | '\r' | '\u{0C}') {
                 if self.buf.last().is_some_and(|c| !c.is_space()) {
                     self.push(' ');
@@ -657,6 +793,9 @@ impl Builder {
 
     fn children(&mut self, el: ElementRef) {
         for child in el.children() {
+            if self.stopped() {
+                return;
+            }
             match child.value() {
                 Node::Text(t) => self.text(t),
                 Node::Element(_) => {
@@ -670,6 +809,9 @@ impl Builder {
     }
 
     fn element(&mut self, el: ElementRef) {
+        if self.stopped() {
+            return;
+        }
         let name = el.value().name();
         if SKIPPED.contains(&name) || is_hidden(el) {
             return;
@@ -1079,12 +1221,23 @@ impl Builder {
             .take_while(|r| r.iter().any(|t| t.header))
             .count();
         for (ri, row) in rows.iter().enumerate() {
-            let wrapped: Vec<Vec<Vec<Cell>>> = (0..cols)
-                .map(|c| {
-                    row.get(c)
-                        .map_or_else(Vec::new, |t| wrap(&t.content, widths[c]))
-                })
-                .collect();
+            if self.stopped() {
+                return;
+            }
+            let mut wrapped: Vec<Vec<Vec<Cell>>> = Vec::with_capacity(cols);
+            for (c, &width) in widths.iter().enumerate().take(cols) {
+                let lines = match row.get(c) {
+                    Some(cell) => match self.cancel {
+                        Some(cancel) => match wrap_cancellable(&cell.content, width, cancel) {
+                            Some(lines) => lines,
+                            None => return,
+                        },
+                        None => wrap(&cell.content, width),
+                    },
+                    None => Vec::new(),
+                };
+                wrapped.push(lines);
+            }
             let height = wrapped.iter().map(Vec::len).max().unwrap_or(0).max(1);
             for line in 0..height {
                 let mut body = Vec::new();
@@ -1115,6 +1268,9 @@ impl Builder {
 
     fn collect_rows(&mut self, el: ElementRef, rows: &mut Vec<Vec<TCell>>) {
         for child in el.children().filter_map(ElementRef::wrap) {
+            if self.stopped() {
+                return;
+            }
             if is_hidden(child) {
                 continue;
             }
@@ -1123,6 +1279,9 @@ impl Builder {
                 "tr" => {
                     let mut row = Vec::new();
                     for cell in child.children().filter_map(ElementRef::wrap) {
+                        if self.stopped() {
+                            return;
+                        }
                         let header = match cell.value().name() {
                             "th" => true,
                             "td" => false,
@@ -1168,6 +1327,9 @@ impl Builder {
             })
             .unwrap_or_default();
         for row in rows.iter().filter(|r| !r.iter().any(|t| t.header)) {
+            if self.stopped() {
+                return;
+            }
             for (c, cell) in row.iter().enumerate() {
                 let label = labels
                     .get(c)
@@ -1210,7 +1372,12 @@ fn fit_columns(maxw: &[usize], room: usize) -> Vec<usize> {
 }
 
 /// Fills in `line`, `cols` and `segments` of every link and field from where its spans landed.
-fn locate_items(lines: &[DocLine], links: &mut [Link], fields: &mut [Field]) {
+fn locate_items(
+    lines: &[DocLine],
+    links: &mut [Link],
+    fields: &mut [Field],
+    cancel: Option<&AtomicBool>,
+) -> Option<()> {
     let link_pos: HashMap<usize, usize> = links.iter().enumerate().map(|(i, l)| (l.n, i)).collect();
     let field_pos: HashMap<usize, usize> = fields
         .iter()
@@ -1219,6 +1386,9 @@ fn locate_items(lines: &[DocLine], links: &mut [Link], fields: &mut [Field]) {
         .map(|(i, f)| (f.n, i))
         .collect();
     for (li, line) in lines.iter().enumerate() {
+        if li.is_multiple_of(256) && cancelled(cancel) {
+            return None;
+        }
         let mut col = 0;
         for (text, _, r) in &line.spans {
             let w = text_width(text);
@@ -1246,6 +1416,7 @@ fn locate_items(lines: &[DocLine], links: &mut [Link], fields: &mut [Field]) {
             field.cols = cols;
         }
     }
+    Some(())
 }
 
 fn add_segment(segments: &mut Vec<(usize, Range<usize>)>, line: usize, cols: Range<usize>) {
@@ -1261,6 +1432,23 @@ fn add_segment(segments: &mut Vec<(usize, Range<usize>)>, line: usize, cols: Ran
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    #[test]
+    fn a_plain_text_layout_can_be_cancelled() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let text = "x".repeat(8 * 1024 * 1024);
+            let _ = tx.send(layout_text_cancellable(&text, 1, &worker_cancel));
+        });
+        std::thread::sleep(Duration::from_millis(5));
+        cancel.store(true, Ordering::Relaxed);
+
+        assert!(rx.recv_timeout(Duration::from_secs(1)).unwrap().is_none());
+    }
 
     #[test]
     fn fit_columns_caps_then_spreads_spare_width() {

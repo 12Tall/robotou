@@ -2,6 +2,8 @@
 //! spaces and the boundaries next to wide (CJK) characters; a word longer than the width is
 //! broken hard.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use ratatui::style::Style;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -54,11 +56,26 @@ pub fn cells_of(s: &str, style: Style, r: Option<SpanRef>) -> Vec<Cell> {
 /// Greedy wrap of `cells` to `width` columns. Leading and trailing spaces of each line are dropped.
 /// A single cell wider than `width` still gets its own line.
 pub fn wrap(cells: &[Cell], width: usize) -> Vec<Vec<Cell>> {
+    wrap_inner(cells, width, None).expect("an uncancelled wrap")
+}
+
+pub(crate) fn wrap_cancellable(
+    cells: &[Cell],
+    width: usize,
+    cancel: &AtomicBool,
+) -> Option<Vec<Vec<Cell>>> {
+    wrap_inner(cells, width, Some(cancel))
+}
+
+fn wrap_inner(cells: &[Cell], width: usize, cancel: Option<&AtomicBool>) -> Option<Vec<Vec<Cell>>> {
     let width = width.max(1);
     let n = cells.len();
     let mut lines = Vec::new();
-    let mut start = skip_spaces(cells, 0);
+    let mut start = skip_spaces(cells, 0, cancel)?;
     while start < n {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return None;
+        }
         let mut used = 0;
         let mut i = start;
         while i < n && (i == start || used + cells[i].width <= width) {
@@ -74,9 +91,9 @@ pub fn wrap(cells: &[Cell], width: usize) -> Vec<Vec<Cell>> {
             .find(|&j| breakable(cells, j))
             .unwrap_or(i);
         lines.push(trim_end(&cells[start..end]));
-        start = skip_spaces(cells, end);
+        start = skip_spaces(cells, end, cancel)?;
     }
-    lines
+    Some(lines)
 }
 
 /// Whether a line may end just before `j` (`j > 0`).
@@ -88,11 +105,14 @@ fn breakable(cells: &[Cell], j: usize) -> bool {
     before.is_space() || before.width == 2 || cells[j].width == 2
 }
 
-fn skip_spaces(cells: &[Cell], mut i: usize) -> usize {
+fn skip_spaces(cells: &[Cell], mut i: usize, cancel: Option<&AtomicBool>) -> Option<usize> {
     while i < cells.len() && cells[i].is_space() {
+        if i.is_multiple_of(256) && cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return None;
+        }
         i += 1;
     }
-    i
+    Some(i)
 }
 
 pub fn trim_end(cells: &[Cell]) -> Vec<Cell> {
