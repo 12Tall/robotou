@@ -1645,6 +1645,19 @@ impl App {
         dirty |= self.remote.retry_opening_on_successor();
         if self.remote.workspace_generation_changed() {
             dirty = true;
+            let queued = self
+                .remote
+                .workspace
+                .as_ref()
+                .and_then(|workspace| workspace.file_ops.queued_operation());
+            if let Some((queue, operation_id)) = queued {
+                self.broadcast(
+                    &robotou_core::PaneEvent::WorkspaceFileOperationInterrupted {
+                        queue,
+                        operation_id,
+                    },
+                );
+            }
             if let Some(workspace) = self.remote.workspace.as_mut() {
                 workspace.retry_unsent = true;
             }

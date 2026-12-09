@@ -1072,7 +1072,20 @@ impl App {
 
     /// Starts a content operation parsed by the remote files pane.
     pub(crate) fn remote_workspace_file_operation(&mut self, operation: WorkspaceFileOperation) {
-        let mut operation = operation;
+        let (queued, mut operation) = match operation {
+            WorkspaceFileOperation::Queued {
+                queue,
+                operation_id,
+                operation,
+            } => (Some((queue, operation_id)), *operation),
+            operation => (None, operation),
+        };
+        let queue_path = match &operation {
+            WorkspaceFileOperation::Move { from, .. } => Some(from.clone()),
+            WorkspaceFileOperation::Delete(path) => Some(path.clone()),
+            WorkspaceFileOperation::Download { source, .. } => Some(source.clone()),
+            _ => None,
+        };
         if let WorkspaceFileOperation::Download { target, .. } = &mut operation {
             let typed = target.clone();
             let resolved = real_local_path(&typed).and_then(|target| {
@@ -1088,18 +1101,38 @@ impl App {
             });
             match resolved {
                 Ok((resolved, own)) if own.iter().any(|dir| resolved.starts_with(dir)) => {
-                    self.notify(t!(
-                        "not downloaded: choose a path outside robotou's data folder"
-                    ));
+                    let message = t!("not downloaded: choose a path outside robotou's data folder");
+                    if let (Some((queue, operation_id)), Some(path)) = (queued, queue_path.clone())
+                    {
+                        self.broadcast(&PaneEvent::WorkspaceFileOperationFinished {
+                            queue,
+                            operation_id,
+                            path,
+                            error: Some(message),
+                        });
+                    } else {
+                        self.notify(message);
+                    }
                     return;
                 }
                 Ok((resolved, _)) => *target = resolved,
                 Err(error) => {
-                    self.notify(t!(
+                    let message = t!(
                         "not downloaded: cannot resolve {path}: {error}",
                         path = typed.display(),
                         error
-                    ));
+                    );
+                    if let (Some((queue, operation_id)), Some(path)) = (queued, queue_path.clone())
+                    {
+                        self.broadcast(&PaneEvent::WorkspaceFileOperationFinished {
+                            queue,
+                            operation_id,
+                            path,
+                            error: Some(message),
+                        });
+                    } else {
+                        self.notify(message);
+                    }
                     return;
                 }
             }
@@ -1115,7 +1148,7 @@ impl App {
                     return;
                 };
                 ws.file_ops
-                    .start_move(from, to, from_rel, to_rel)
+                    .start_move(from, to, from_rel, to_rel, queued)
                     .map_err(|busy| ("move", busy.path))
             }
             WorkspaceFileOperation::Delete(path) => {
@@ -1123,9 +1156,11 @@ impl App {
                     return;
                 };
                 let shown = rel.clone();
-                let result = ws.file_ops.start_delete(path, rel);
+                let result = ws.file_ops.start_delete(path, rel, queued);
                 if result.is_ok() {
-                    self.notify(t!("deleting {path}…", path = shown));
+                    if queued.is_none() {
+                        self.notify(t!("deleting {path}…", path = shown));
+                    }
                     self.tell_sql_deletes();
                 }
                 result.map_err(|busy| ("delete", busy.path))
@@ -1180,25 +1215,38 @@ impl App {
                     .unwrap_or_default()
                     .to_string_lossy()
                     .into_owned();
-                let result = ws.file_ops.start_download(source, rel, target, overwrite);
-                if result.is_ok() {
+                let result = ws
+                    .file_ops
+                    .start_download(source, rel, target, overwrite, queued);
+                if result.is_ok() && queued.is_none() {
                     self.notify(t!("downloading {name}…", name));
                 }
                 result.map_err(|busy| ("download", busy.path))
             }
+            WorkspaceFileOperation::Queued { .. } => unreachable!("unwrapped above"),
         };
-        if let Err((kind, path)) = result {
-            let shown = path.as_str();
-            if kind == "move" {
-                self.notify(t!(
-                    "not moved: files of {path} are being fetched or saved; try again in a moment",
-                    path = shown
-                ));
-            } else {
-                self.notify(format!(
-                    "{shown}: {}",
-                    tr("wait for the operation to finish first")
-                ));
+        match result {
+            Ok(()) => {}
+            Err((kind, busy)) => {
+                let shown = busy.as_str();
+                let message = if kind == "move" {
+                    t!(
+                        "not moved: files of {path} are being fetched or saved; try again in a moment",
+                        path = shown
+                    )
+                } else {
+                    format!("{shown}: {}", tr("wait for the operation to finish first"))
+                };
+                if let (Some((queue, operation_id)), Some(path)) = (queued, queue_path) {
+                    self.broadcast(&PaneEvent::WorkspaceFileOperationFinished {
+                        queue,
+                        operation_id,
+                        path,
+                        error: Some(message),
+                    });
+                } else {
+                    self.notify(message);
+                }
             }
         }
     }
@@ -1335,6 +1383,75 @@ impl App {
         self.flush_remote_uploads();
     }
 
+    fn delete_refusal(&self, paths: &[PathBuf]) -> Option<String> {
+        let name = |path: &Path| {
+            path.file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        };
+        let targets: Vec<PathBuf> = paths
+            .iter()
+            .map(|path| {
+                self.remote
+                    .workspace
+                    .as_ref()
+                    .and_then(|workspace| workspace.copies.target(path).map(|(local, _)| local))
+                    .unwrap_or_else(|| normalize_local_path(path))
+            })
+            .collect();
+        let mut unsaved: Vec<String> = targets
+            .iter()
+            .flat_map(|path| self.unsaved_under(path))
+            .map(|path| name(&path))
+            .collect();
+        unsaved.sort();
+        unsaved.dedup();
+        if !unsaved.is_empty() {
+            return Some(t!(
+                "not deleted: unsaved changes in {files}; save or close first",
+                files = unsaved.join(", ")
+            ));
+        }
+        let mut unsent: Vec<String> = self.remote.workspace.as_ref().map_or_else(Vec::new, |ws| {
+            ws.copies
+                .entries
+                .iter()
+                .filter(|(key, entry)| {
+                    let local = ws.copies.cache_root.join(key);
+                    targets.iter().any(|target| local.starts_with(target))
+                        && (entry.state != CopyState::OnHost || ws.file_ops.uploading(&local))
+                })
+                .map(|(key, _)| key.clone())
+                .collect()
+        });
+        unsent.sort();
+        unsent.dedup();
+        (!unsent.is_empty()).then(|| {
+            t!(
+                "not deleted: your changes to {files} are not on the host; remote push or remote revert first",
+                files = unsent.join(", ")
+            )
+        })
+    }
+
+    /// Checks every marked delete before the first one starts.
+    pub(crate) fn check_delete_group(&mut self, id: u64, paths: &[PathBuf]) {
+        let refused = self.delete_refusal(paths);
+        self.broadcast(&PaneEvent::DeleteGroupChecked { id, refused });
+    }
+
+    /// Repeats the single-delete check immediately before one queued entry starts.
+    pub(crate) fn check_delete_entry(&mut self, queue: u64, operation_id: u64, path: PathBuf) {
+        let refused = self.delete_refusal(std::slice::from_ref(&path));
+        self.broadcast(&PaneEvent::DeleteEntryChecked {
+            queue,
+            operation_id,
+            path,
+            refused,
+        });
+    }
+
     /// `files.delete_now <path>`, the second Delete in the files panel: deletes it, unless text that
     /// is nowhere else would be lost.
     pub(crate) fn delete_entry(&mut self, args: &[String]) {
@@ -1345,50 +1462,11 @@ impl App {
                 .target(Path::new(path))
                 .map(|(local, _)| local)
         });
-        let gone = remote
-            .clone()
-            .unwrap_or_else(|| normalize_local_path(Path::new(path)));
-        let name = |path: &Path| {
-            path.file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned()
-        };
-        let unsaved: Vec<String> = self
-            .unsaved_under(&gone)
-            .iter()
-            .map(|path| name(path))
-            .collect();
-        if !unsaved.is_empty() {
-            self.notify(t!(
-                "not deleted: unsaved changes in {files}; save or close first",
-                files = unsaved.join(", ")
-            ));
-            return;
-        }
-        let unsent: Vec<String> = self.remote.workspace.as_ref().map_or_else(Vec::new, |ws| {
-            let mut unsent: Vec<String> = ws
-                .copies
-                .entries
-                .iter()
-                .filter(|(key, entry)| {
-                    let local = ws.copies.cache_root.join(key);
-                    local.starts_with(&gone)
-                        && (entry.state != CopyState::OnHost || ws.file_ops.uploading(&local))
-                })
-                .map(|(key, _)| key.clone())
-                .collect();
-            unsent.sort();
-            unsent
-        });
-        if !unsent.is_empty() {
-            self.notify(t!(
-                "not deleted: your changes to {files} are not on the host; remote push or remote revert first",
-                files = unsent.join(", ")
-            ));
-            return;
-        }
         let target = remote.unwrap_or_else(|| PathBuf::from(path));
+        if let Some(message) = self.delete_refusal(std::slice::from_ref(&target)) {
+            self.notify(message);
+            return;
+        }
         self.offer_to_panes("files.delete_now", &[target.to_string_lossy().into_owned()]);
     }
 
@@ -1746,19 +1824,48 @@ impl App {
                     result,
                 } => self.upload_done(&path, Some(generation), result),
                 Finished::Diff { path, result } => self.diff_done(&path, result),
-                Finished::MoveUncertain { from, to } => self.notify(t!(
-                    "checking whether {from} moved to {to} on the host…",
-                    from = from.as_str(),
-                    to = to.as_str()
-                )),
+                Finished::MoveUncertain {
+                    from,
+                    to,
+                    queued,
+                    connection_lost,
+                } => {
+                    if let Some((queue, operation_id)) = queued.filter(|_| connection_lost) {
+                        self.broadcast(&PaneEvent::WorkspaceFileOperationInterrupted {
+                            queue,
+                            operation_id,
+                        });
+                    }
+                    self.notify(t!(
+                        "checking whether {from} moved to {to} on the host…",
+                        from = from.as_str(),
+                        to = to.as_str()
+                    ));
+                }
                 Finished::Move {
                     from,
                     to,
                     from_rel,
                     to_rel,
+                    queued,
                     result,
-                } => self.move_done(from, to, from_rel, to_rel, result),
-                Finished::Delete { path, rel, result } => self.delete_done(path, rel, result),
+                } => {
+                    let path = from.clone();
+                    let error = result.as_ref().err().cloned();
+                    self.move_done(from, to, from_rel, to_rel, result, queued.is_some());
+                    self.finish_queued_file_operation(queued, path, error);
+                }
+                Finished::Delete {
+                    path,
+                    rel,
+                    queued,
+                    result,
+                } => {
+                    let source = path.clone();
+                    let error = result.as_ref().err().cloned();
+                    self.delete_done(path, rel, result, queued.is_some());
+                    self.finish_queued_file_operation(queued, source, error);
+                }
                 Finished::Create {
                     path,
                     rel,
@@ -1774,8 +1881,14 @@ impl App {
                     source,
                     rel,
                     target,
+                    queued,
                     result,
-                } => self.download_done(source, rel, target, result),
+                } => {
+                    let path = source.clone();
+                    let error = result.as_ref().err().cloned();
+                    self.download_done(source, rel, target, result, queued.is_some());
+                    self.finish_queued_file_operation(queued, path, error);
+                }
                 Finished::Checked { tool, result } => self.remote_checked_tool_done(tool, result),
                 Finished::ReplaceFetch { operation, result } => {
                     self.remote_replace_fetch_result(operation, result)
@@ -1816,6 +1929,32 @@ impl App {
             self.remote_check_connection();
         }
         changed
+    }
+
+    fn finish_queued_file_operation(
+        &mut self,
+        queued: Option<(u64, u64)>,
+        path: PathBuf,
+        error: Option<OpError>,
+    ) {
+        let Some((queue, operation_id)) = queued else {
+            return;
+        };
+        if error
+            .as_ref()
+            .is_some_and(|error| connection_lost(error.kind))
+        {
+            self.broadcast(&PaneEvent::WorkspaceFileOperationInterrupted {
+                queue,
+                operation_id,
+            });
+        }
+        self.broadcast(&PaneEvent::WorkspaceFileOperationFinished {
+            queue,
+            operation_id,
+            path,
+            error: error.map(|error| error.message),
+        });
     }
 
     fn fetch_done(&mut self, path: &Path, purpose: Purpose, generation: u64, result: FetchResult) {
@@ -2010,29 +2149,42 @@ impl App {
         from_rel: RelPath,
         to_rel: RelPath,
         result: Result<(), OpError>,
+        queued: bool,
     ) {
         match result {
             Ok(()) => {
-                self.notify(t!(
-                    "moved {from} to {to}",
-                    from = from_rel.as_str(),
-                    to = to_rel.as_str()
-                ));
+                if !queued {
+                    self.notify(t!(
+                        "moved {from} to {to}",
+                        from = from_rel.as_str(),
+                        to = to_rel.as_str()
+                    ));
+                }
                 self.moved(from, to.clone());
                 self.broadcast(&PaneEvent::FilesChanged(Some(to)));
             }
             Err(error) if error.kind == std::io::ErrorKind::AlreadyExists => {
-                self.notify(t!("{path} already exists", path = to_rel.as_str()));
+                if !queued {
+                    self.notify(t!("{path} already exists", path = to_rel.as_str()));
+                }
                 self.flush_remote_uploads();
             }
             Err(error) => {
-                self.notify(t!("not moved: {e}", e = error.message));
+                if !queued {
+                    self.notify(t!("not moved: {e}", e = error.message));
+                }
                 self.flush_remote_uploads();
             }
         }
     }
 
-    fn delete_done(&mut self, path: PathBuf, rel: RelPath, result: Result<(), OpError>) {
+    fn delete_done(
+        &mut self,
+        path: PathBuf,
+        rel: RelPath,
+        result: Result<(), OpError>,
+        queued: bool,
+    ) {
         self.tell_sql_deletes();
         match result {
             Ok(()) => {
@@ -2042,7 +2194,9 @@ impl App {
                     .as_mut()
                     .map_or_else(Vec::new, |ws| ws.file_ops.cancel_saves_under(&path));
                 if pending.is_empty() {
-                    self.notify(t!("deleted {path}", path = rel.as_str()));
+                    if !queued {
+                        self.notify(t!("deleted {path}", path = rel.as_str()));
+                    }
                     self.removed(&path);
                 } else {
                     let mut files = Vec::new();
@@ -2071,9 +2225,11 @@ impl App {
                     for wait in waits {
                         self.answer_agent(wait.chat_id, wait.call_id, false, message.clone());
                     }
-                    self.notify(message);
-                    if let Some(message) = save_error {
+                    if !queued {
                         self.notify(message);
+                        if let Some(message) = save_error {
+                            self.notify(message);
+                        }
                     }
                 }
                 self.broadcast(&PaneEvent::FilesChanged(
@@ -2081,7 +2237,9 @@ impl App {
                 ));
             }
             Err(error) => {
-                self.notify(t!("not deleted: {e}", e = error.message));
+                if !queued {
+                    self.notify(t!("not deleted: {e}", e = error.message));
+                }
                 self.flush_remote_uploads();
             }
         }
@@ -2137,8 +2295,12 @@ impl App {
         _rel: RelPath,
         target: PathBuf,
         result: Result<(), OpError>,
+        queued: bool,
     ) {
         let name = source.file_name().unwrap_or_default().to_string_lossy();
+        if queued {
+            return;
+        }
         match result {
             Ok(()) => self.notify(t!(
                 "downloaded {name} to {path}",
