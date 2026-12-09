@@ -2608,6 +2608,11 @@ impl Pane for SqlPane {
                 | "editor.undo"
                 | "editor.redo"
                 | "editor.duplicate_line"
+                | "editor.cursor_next_match"
+                | "editor.cursor_remove_last"
+                | "editor.cursor_all_matches"
+                | "editor.cursor_above"
+                | "editor.cursor_below"
                 // F2 / Shift+F2: to the error underlined in the draft.
                 | "problems.next"
                 | "problems.prev"

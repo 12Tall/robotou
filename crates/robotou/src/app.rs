@@ -2482,6 +2482,11 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("editor.redo", "Redo"),
         CommandSpec::new("editor.duplicate_line", "Duplicate line"),
         CommandSpec::new("editor.toggle_comment", "Toggle comment"),
+        CommandSpec::new("editor.cursor_next_match", "Add cursor at next match"),
+        CommandSpec::new("editor.cursor_remove_last", "Remove last cursor"),
+        CommandSpec::new("editor.cursor_all_matches", "Add cursors at all matches"),
+        CommandSpec::new("editor.cursor_above", "Add cursor above"),
+        CommandSpec::new("editor.cursor_below", "Add cursor below"),
         CommandSpec::new("editor.find", "Find in file")
             .slash("editor find")
             .args("[text]"),
