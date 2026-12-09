@@ -494,6 +494,10 @@ impl App {
         if let Err(err) = self.save_now() {
             self.notify(t!("session not saved: {err}", err));
         }
+        if let Some(pane) = self.panes.get_mut(&self.docks.terminal) {
+            pane.detach_host_terminals(deadline);
+            pane.wait_host_terminals(deadline);
+        }
         self.lsp.shutdown_all();
         self.workspace_changed();
         self.switch_to = Some(to);
