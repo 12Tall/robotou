@@ -1218,6 +1218,7 @@ impl Pane for AgentPane {
             | PaneEvent::DebugMarks(_)
             | PaneEvent::Debug(_)
             | PaneEvent::Sessions(_)
+            | PaneEvent::SessionsEnded(_)
             | PaneEvent::DeleteGroupChecked { .. }
             | PaneEvent::DeleteEntryChecked { .. }
             | PaneEvent::WorkspaceFileOperationInterrupted { .. }

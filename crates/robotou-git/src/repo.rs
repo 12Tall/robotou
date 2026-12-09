@@ -347,16 +347,26 @@ impl GitRepo {
     /// Throws away the working tree's changes: `tracked` files go back to what the index has,
     /// `untracked` files are deleted. The index is not touched.
     pub fn discard(&self, tracked: &[PathBuf], untracked: &[PathBuf]) -> Result<()> {
-        if !tracked.is_empty() {
-            // `git checkout --` for a git older than `restore`.
-            if self.run_paths(&["restore", "--worktree"], tracked).is_err() {
-                self.run_paths(&["checkout", "-q"], tracked)?;
-            }
+        self.discard_tracked(tracked)?;
+        self.discard_untracked(untracked)
+    }
+
+    pub(crate) fn discard_tracked(&self, paths: &[PathBuf]) -> Result<()> {
+        if paths.is_empty() {
+            return Ok(());
         }
-        if !untracked.is_empty() {
-            self.run_paths(&["clean", "-f", "-q"], untracked)?;
+        // `git checkout --` for a git older than `restore`.
+        if self.run_paths(&["restore", "--worktree"], paths).is_err() {
+            self.run_paths(&["checkout", "-q"], paths)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn discard_untracked(&self, paths: &[PathBuf]) -> Result<()> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        self.run_paths(&["clean", "-f", "-q"], paths)
     }
 
     /// Commits the index with `message`.

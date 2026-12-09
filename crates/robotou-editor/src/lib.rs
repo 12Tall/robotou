@@ -1382,6 +1382,7 @@ impl Pane for EditorPane {
             | PaneEvent::AgentPreview { .. }
             | PaneEvent::Debug(_)
             | PaneEvent::Sessions(_)
+            | PaneEvent::SessionsEnded(_)
             | PaneEvent::DeleteGroupChecked { .. }
             | PaneEvent::DeleteEntryChecked { .. }
             | PaneEvent::WorkspaceFileOperationInterrupted { .. }

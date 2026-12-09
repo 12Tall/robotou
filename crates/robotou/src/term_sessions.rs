@@ -34,6 +34,11 @@ struct Listing {
     jobs: Option<Result<Vec<JobInfo>, String>>,
 }
 
+struct EndManyResult {
+    text: String,
+    succeeded: Vec<String>,
+}
+
 /// How often the workspace's jobs are looked at for ends to tell, when the tab is not open.
 const NOTICE_EVERY: Duration = Duration::from_secs(10);
 
@@ -63,6 +68,8 @@ pub struct SessionsState {
     unseen: usize,
     /// What the actions on their own threads have to say, for the status line.
     told: Option<(Sender<String>, Receiver<String>)>,
+    /// Per-key results of marked end actions.
+    ended: Option<(Sender<EndManyResult>, Receiver<EndManyResult>)>,
 }
 
 /// On the host, through its server: ends `end` (exact names), then its clock (this machine's
@@ -146,6 +153,7 @@ impl App {
                 let (place, name) = target()?;
                 self.end_session(place, &name);
             }
+            "sessions.end_many" => self.end_many(args)?,
             "sessions.others" => {
                 self.sessions.others = !self.sessions.others;
                 self.refresh_sessions();
@@ -279,7 +287,8 @@ impl App {
     /// Takes a listing that arrived and shows it; lists again every few seconds while the tab
     /// is open. True when the tab changed.
     pub(crate) fn poll_sessions(&mut self) -> bool {
-        let told = self.poll_job_output() | self.poll_job_notices() | self.poll_told();
+        let told =
+            self.poll_job_output() | self.poll_job_notices() | self.poll_told() | self.poll_ended();
         let Some(id) = self.find_center_pane(&PaneKind::Sessions) else {
             self.sessions.pending = None;
             return told;
@@ -444,6 +453,25 @@ impl App {
         let any = !said.is_empty();
         for text in said {
             self.notify(text);
+        }
+        any
+    }
+
+    fn end_teller(&mut self) -> Sender<EndManyResult> {
+        self.sessions.ended.get_or_insert_with(channel).0.clone()
+    }
+
+    fn poll_ended(&mut self) -> bool {
+        let results: Vec<EndManyResult> = match &self.sessions.ended {
+            Some((_, rx)) => rx.try_iter().collect(),
+            None => return false,
+        };
+        let any = !results.is_empty();
+        for result in results {
+            if let Some(id) = self.find_center_pane(&PaneKind::Sessions) {
+                self.deliver(id, &PaneEvent::SessionsEnded(result.succeeded));
+            }
+            self.notify(result.text);
         }
         any
     }
@@ -856,6 +884,157 @@ impl App {
         }
         self.focus_terminal_panel();
         self.refresh_sessions();
+        Ok(())
+    }
+
+    /// Ends the marked sessions and jobs after the tab's one question. Terminal tabs are all
+    /// told first; only then are hidden sessions killed and jobs terminated.
+    fn end_many(&mut self, args: &[String]) -> anyhow::Result<()> {
+        let mut sessions = Vec::new();
+        let mut jobs = Vec::new();
+        for arg in args {
+            let mut parts = arg.split('\t');
+            match parts.next() {
+                Some("s") => {
+                    let place = match parts.next() {
+                        Some("local") => SessionPlace::Local,
+                        Some("host") => SessionPlace::Host,
+                        _ => bail!(t!("bad marked session")),
+                    };
+                    let name = parts.next().context(t!("bad marked session"))?.to_string();
+                    sessions.push((place, name));
+                }
+                Some("j") => jobs.push(parts.next().context(t!("bad marked job"))?.to_string()),
+                _ => bail!(t!("bad marked session or job")),
+            }
+        }
+        if sessions.is_empty() && jobs.is_empty() {
+            return Ok(());
+        }
+
+        let local_shown = self.local_sessions_shown();
+        let host_shown = self.host_sessions_shown();
+        let mut local_hidden = Vec::new();
+        let mut host_hidden = Vec::new();
+        let mut done = 0usize;
+        let mut succeeded = Vec::new();
+        for (place, name) in &sessions {
+            match place {
+                SessionPlace::Local => match local_shown.get(name) {
+                    Some(tab) => {
+                        self.run_on_terminal("term.close_named", std::slice::from_ref(tab));
+                        done += 1;
+                        succeeded.push(format!("s local {name}"));
+                    }
+                    None => local_hidden.push(name.clone()),
+                },
+                SessionPlace::Host => {
+                    let ended = self
+                        .panes
+                        .get_mut(&self.docks.terminal)
+                        .and_then(|pane| pane.end_host_terminal(name));
+                    match ended {
+                        Some((tab, worker_owns_kill)) => {
+                            if let Some(ws) = self.remote.workspace.as_mut() {
+                                ws.terminals.retain(|saved| *saved != tab);
+                            }
+                            if worker_owns_kill {
+                                done += 1;
+                                succeeded.push(format!("s host {name}"));
+                            } else {
+                                host_hidden.push(name.clone());
+                            }
+                        }
+                        None => {
+                            let _ = host_shown.get(name);
+                            host_hidden.push(name.clone());
+                        }
+                    }
+                }
+            }
+        }
+        for name in local_hidden {
+            kept::end(&name);
+            done += 1;
+            succeeded.push(format!("s local {name}"));
+        }
+
+        let host_link = self
+            .remote
+            .workspace
+            .as_ref()
+            .and_then(|ws| ws.file_ops.host_link());
+        let jobs_link = self.jobs_link().map(|(link, _)| link);
+        let running: std::collections::HashSet<String> = self
+            .sessions
+            .jobs
+            .iter()
+            .filter(|job| matches!(job.state, JobState::Starting | JobState::Running))
+            .map(|job| job.id.clone())
+            .collect();
+        let not_running = jobs.iter().filter(|job| !running.contains(*job)).count();
+        let jobs: Vec<String> = jobs
+            .into_iter()
+            .filter(|job| running.contains(job))
+            .collect();
+        let tell = self.end_teller();
+        std::thread::spawn(move || {
+            use robotou_server::proto::Signal;
+            let mut failed = not_running;
+            let mut first = (not_running > 0).then(|| t!("a marked job has already ended"));
+            for name in host_hidden {
+                let result = host_link
+                    .as_ref()
+                    .context(t!("no connection to the host's robotou server"))
+                    .and_then(|link| link.with_once(|c| c.kill(&name)).map_err(Into::into));
+                match result {
+                    Ok(()) => {
+                        done += 1;
+                        succeeded.push(format!("s host {name}"));
+                    }
+                    Err(e) => {
+                        failed += 1;
+                        first.get_or_insert_with(|| e.to_string());
+                    }
+                }
+            }
+            let mut terminated = Vec::new();
+            for job in jobs {
+                let result = jobs_link
+                    .as_ref()
+                    .context(t!("no connection to the robotou server"))
+                    .and_then(|link| {
+                        link.with_once(|c| c.job_signal(&job, Signal::Terminate))
+                            .map_err(Into::into)
+                    });
+                match result {
+                    Ok(()) => {
+                        done += 1;
+                        succeeded.push(format!("j {job}"));
+                        terminated.push(job);
+                    }
+                    Err(e) => {
+                        failed += 1;
+                        first.get_or_insert_with(|| e.to_string());
+                    }
+                }
+            }
+            if !terminated.is_empty() {
+                std::thread::sleep(Duration::from_secs(5));
+                if let Some(link) = jobs_link {
+                    for job in terminated {
+                        let _ = link.with_once(|c| c.job_signal(&job, Signal::Kill));
+                    }
+                }
+            }
+            let mut text = t!("{done} done, {failed} not done", done, failed);
+            if let Some(reason) = first {
+                text.push_str(": ");
+                text.push_str(&reason);
+            }
+            let _ = tell.send(EndManyResult { text, succeeded });
+        });
+        self.list_again_soon();
         Ok(())
     }
 

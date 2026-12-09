@@ -226,6 +226,8 @@ pub enum PaneEvent {
     },
     /// The workspace's terminal sessions, for the Sessions tab.
     Sessions(Arc<crate::sessions::SessionsView>),
+    /// Keys successfully ended by one marked sessions action.
+    SessionsEnded(Vec<String>),
     /// The app checked every entry of a marked delete before allowing its first deletion.
     DeleteGroupChecked { id: u64, refused: Option<String> },
     /// The app repeated the single-delete safety check just before a queued entry starts.

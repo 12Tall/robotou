@@ -156,6 +156,84 @@ impl GitHost for FakeHost {
     }
 }
 
+struct ReviewGitHost {
+    root: PathBuf,
+    fail_path: Option<&'static str>,
+    fail_clean: bool,
+    asked: std::sync::Mutex<Vec<String>>,
+}
+
+impl GitHost for ReviewGitHost {
+    fn run(&self, _dir: &Path, args: &[&str]) -> std::io::Result<GitOutput> {
+        self.asked.lock().unwrap().push(args.join(" "));
+        let failed = (self.fail_clean && args.contains(&"clean"))
+            || self
+                .fail_path
+                .is_some_and(|path| args.contains(&"add") && args.contains(&path));
+        let stdout = if args.contains(&"rev-parse") {
+            format!("{}\n", self.root.display()).into_bytes()
+        } else if args.contains(&"status") {
+            b" M crates/app/src/main.rs\0?? notes.md\0".to_vec()
+        } else {
+            Vec::new()
+        };
+        Ok(GitOutput {
+            code: Some(if failed { 1 } else { 0 }),
+            stdout,
+            stderr: if failed {
+                b"refused".to_vec()
+            } else {
+                Vec::new()
+            },
+        })
+    }
+
+    fn null_device(&self) -> &'static str {
+        "/dev/null"
+    }
+
+    fn available(&self) -> bool {
+        true
+    }
+}
+
+fn wait_for_marked_writes(pane: &mut GitPane, ctx: &mut Ctx) {
+    let start = std::time::Instant::now();
+    while !pane.marked_writes.is_empty() {
+        pane.tick_ctx(ctx);
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn several_git_paths_are_one_request_per_action_on_a_host() {
+    let root = std::env::temp_dir().join(format!("robotou-git-batch-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let host = Arc::new(FakeHost {
+        root: root.clone(),
+        asked: std::sync::Mutex::new(Vec::new()),
+    });
+    let repo = GitRepo::discover_with(&root, host.clone()).unwrap();
+    host.asked.lock().unwrap().clear();
+    let paths = [PathBuf::from("a file"), PathBuf::from("b")];
+    repo.stage(&paths).unwrap();
+    repo.unstage(&paths).unwrap();
+    repo.discard(&paths, &paths).unwrap();
+    let asked = host.asked.lock().unwrap();
+    for action in [
+        "add -A",
+        "restore --staged",
+        "restore --worktree",
+        "clean -f -q",
+    ] {
+        let calls: Vec<&String> = asked.iter().filter(|call| call.contains(action)).collect();
+        assert_eq!(calls.len(), 1, "{action}: {asked:?}");
+        assert!(calls[0].contains("a file") && calls[0].contains("b"));
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
 #[test]
 fn a_remote_workspaces_files_get_their_marks_from_git_on_the_host() {
     let cache = std::env::temp_dir().join(format!("robotou-marks-host-{}", std::process::id()));
@@ -381,15 +459,262 @@ fn shortcut_commands_open_the_palette_before_commit_or_push() {
 }
 
 #[test]
-fn space_without_a_worker_reports_instead_of_failing() {
+fn stage_key_without_a_worker_reports_instead_of_failing() {
     let mut pane = GitPane::preloaded(Path::new("/repo"), sample_commits(), sample_changes());
     let mut ctx = Ctx::new();
     pane.handle_event(&PaneEvent::SubTab(1), &mut ctx);
-    pane.handle_key(key(KeyCode::Char(' '), KeyModifiers::NONE), &mut ctx);
+    pane.handle_key(key(KeyCode::Char('i'), KeyModifiers::NONE), &mut ctx);
     assert_eq!(
         ctx.take_requests(),
         vec![Request::Notify("git is not running in this pane".into())]
     );
+}
+
+#[test]
+fn changes_mark_with_the_files_keys_and_follow_refreshes() {
+    let mut pane = GitPane::preloaded(Path::new("/repo"), sample_commits(), sample_changes());
+    let mut ctx = Ctx::new();
+    pane.handle_event(&PaneEvent::SubTab(1), &mut ctx);
+    pane.handle_key(key(KeyCode::Char(' '), KeyModifiers::NONE), &mut ctx);
+    assert_eq!(pane.marks.len(), 1);
+    assert!(pane.title().contains("1 marked"));
+    pane.handle_key(key(KeyCode::Down, KeyModifiers::SHIFT), &mut ctx);
+    assert!(!pane.marks.is_empty());
+    pane.handle_key(key(KeyCode::Char('a'), KeyModifiers::CONTROL), &mut ctx);
+    assert_eq!(pane.marks.len(), 3);
+
+    let marked = pane.marked_keys_in_order();
+    pane.set_data(sample_commits(), sample_changes());
+    assert_eq!(pane.marked_keys_in_order(), marked);
+    let mut fewer = sample_changes();
+    fewer.retain(|change| change.path != Path::new("notes.md"));
+    pane.set_data(sample_commits(), fewer);
+    assert_eq!(pane.marks.len(), 2);
+    pane.handle_key(key(KeyCode::Esc, KeyModifiers::NONE), &mut ctx);
+    assert!(pane.marks.is_empty());
+}
+
+#[test]
+fn ctrl_and_shift_click_mark_changes_and_plain_click_clears() {
+    let mut pane = GitPane::preloaded(Path::new("/repo"), sample_commits(), sample_changes());
+    pane.sub = SubTab::Changes;
+    let files: Vec<usize> = pane
+        .rows
+        .iter()
+        .enumerate()
+        .filter_map(|(i, row)| (row.kind == RowKind::File).then_some(i))
+        .collect();
+    let mut ctrl_click = mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        2,
+        files[0] as u16 + 1,
+    );
+    ctrl_click.modifiers = KeyModifiers::CONTROL;
+    mouse_ctx(&mut pane, ctrl_click, false);
+    assert_eq!(pane.marks.len(), 1);
+    let mut shift_click = mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        2,
+        files[2] as u16 + 1,
+    );
+    shift_click.modifiers = KeyModifiers::SHIFT;
+    mouse_ctx(&mut pane, shift_click, false);
+    assert_eq!(pane.marks.len(), 3);
+    mouse_ctx(
+        &mut pane,
+        mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            2,
+            files[1] as u16 + 1,
+        ),
+        false,
+    );
+    assert!(pane.marks.is_empty());
+}
+
+#[test]
+fn a_changed_marked_discard_question_only_arms_the_new_group() {
+    let mut pane = GitPane::preloaded(Path::new("/repo"), sample_commits(), sample_changes());
+    pane.sub = SubTab::Changes;
+    let changes: Vec<ChangeKey> = pane
+        .visible_change_keys()
+        .into_iter()
+        .filter(|key| key.section == Section::Changes)
+        .collect();
+    pane.marks.set([changes[0].clone()], None);
+    let mut ctx = Ctx::new();
+    pane.discard(&mut ctx);
+    pane.marks.toggle(changes[1].clone());
+    ctx.take_requests();
+    pane.discard(&mut ctx);
+    assert!(matches!(
+        ctx.take_requests().as_slice(),
+        [Request::Notify(text)] if text.starts_with("Delete again")
+    ));
+}
+
+#[test]
+fn a_partial_marked_write_keeps_only_the_failed_marks() {
+    let mut pane = GitPane::preloaded(Path::new("/repo"), sample_commits(), sample_changes());
+    let keys = pane.visible_change_keys();
+    pane.marks.set([keys[0].clone(), keys[1].clone()], None);
+    pane.marked_writes.insert(
+        7,
+        MarkedWrite {
+            remaining: 2,
+            parts: [
+                (
+                    0,
+                    [(PathBuf::from(&keys[0].path), keys[0].clone())]
+                        .into_iter()
+                        .collect(),
+                ),
+                (
+                    1,
+                    [(PathBuf::from(&keys[1].path), keys[1].clone())]
+                        .into_iter()
+                        .collect(),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            ..MarkedWrite::default()
+        },
+    );
+    let mut ctx = Ctx::new();
+    pane.apply(
+        GitResult::BatchWritten {
+            id: 7,
+            part: 0,
+            results: vec![worker::BatchWriteResult {
+                paths: vec![PathBuf::from(&keys[0].path)],
+                result: Ok(()),
+            }],
+        },
+        &mut ctx,
+    );
+    pane.apply(
+        GitResult::BatchWritten {
+            id: 7,
+            part: 1,
+            results: vec![worker::BatchWriteResult {
+                paths: vec![PathBuf::from(&keys[1].path)],
+                result: Err("refused".into()),
+            }],
+        },
+        &mut ctx,
+    );
+    assert!(!pane.marks.contains(&keys[0]));
+    assert!(pane.marks.contains(&keys[1]));
+    assert!(matches!(
+        ctx.take_requests().last(),
+        Some(Request::Notify(text)) if text == "1 done, 1 not done: refused"
+    ));
+}
+
+#[test]
+fn two_marked_writes_keep_their_own_results() {
+    let root = std::env::temp_dir().join(format!("robotou-git-batches-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let host = Arc::new(ReviewGitHost {
+        root: root.clone(),
+        fail_path: Some("notes.md"),
+        fail_clean: false,
+        asked: std::sync::Mutex::new(Vec::new()),
+    });
+    let worker = GitWorker::spawn_with(root.clone(), host);
+    let mut pane = GitPane::preloaded(&root, sample_commits(), sample_changes());
+    pane.worker = Some(worker);
+    pane.sub = SubTab::Changes;
+    let main = pane
+        .visible_change_keys()
+        .into_iter()
+        .find(|key| key.path.ends_with("main.rs"))
+        .unwrap();
+    let notes = pane
+        .visible_change_keys()
+        .into_iter()
+        .find(|key| key.path == "notes.md")
+        .unwrap();
+    let mut ctx = Ctx::new();
+
+    pane.marks.set([main.clone()], None);
+    pane.toggle_stage(&mut ctx);
+    pane.marks.set([notes.clone()], None);
+    pane.toggle_stage(&mut ctx);
+    wait_for_marked_writes(&mut pane, &mut ctx);
+
+    let notices: Vec<String> = ctx
+        .take_requests()
+        .into_iter()
+        .filter_map(|request| match request {
+            Request::Notify(text) => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert!(notices.iter().any(|text| text == "1 done, 0 not done"));
+    assert!(notices
+        .iter()
+        .any(|text| text == "0 done, 1 not done: git add: refused"));
+    assert!(pane.marks.contains(&notes));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn partial_discard_counts_each_git_group() {
+    let root = std::env::temp_dir().join(format!("robotou-git-discard-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let host = Arc::new(ReviewGitHost {
+        root: root.clone(),
+        fail_path: None,
+        fail_clean: true,
+        asked: std::sync::Mutex::new(Vec::new()),
+    });
+    let worker = GitWorker::spawn_with(root.clone(), host.clone());
+    let mut pane = GitPane::preloaded(&root, sample_commits(), sample_changes());
+    pane.worker = Some(worker);
+    pane.sub = SubTab::Changes;
+    let keys = pane.visible_change_keys();
+    let main = keys
+        .iter()
+        .find(|key| key.path.ends_with("main.rs"))
+        .unwrap()
+        .clone();
+    let notes = keys
+        .iter()
+        .find(|key| key.path == "notes.md")
+        .unwrap()
+        .clone();
+    pane.marks.set([main.clone(), notes.clone()], None);
+    let mut ctx = Ctx::new();
+
+    pane.discard(&mut ctx);
+    ctx.take_requests();
+    pane.discard(&mut ctx);
+    wait_for_marked_writes(&mut pane, &mut ctx);
+
+    assert!(!pane.marks.contains(&main));
+    assert!(pane.marks.contains(&notes));
+    assert!(ctx.take_requests().iter().any(
+        |request| matches!(request, Request::Notify(text) if text == "1 done, 1 not done: git clean: refused")
+    ));
+    let asked = host.asked.lock().unwrap();
+    assert_eq!(
+        asked
+            .iter()
+            .filter(|call| call.contains("restore --worktree"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        asked
+            .iter()
+            .filter(|call| call.contains("clean -f -q"))
+            .count(),
+        1
+    );
+    drop(asked);
+    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]

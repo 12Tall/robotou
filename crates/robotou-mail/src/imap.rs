@@ -183,10 +183,10 @@ impl Imap {
         Ok(out)
     }
 
-    fn select(&mut self, folder: &str) -> Result<u32, MailError> {
+    fn select(&mut self, folder: &str) -> Result<(u32, u32), MailError> {
         let mailbox = self.session.select(folder).map_err(imap_err("SELECT"))?;
         self.selected = Some(folder.to_string());
-        Ok(mailbox.exists)
+        Ok((mailbox.exists, mailbox.uid_validity.unwrap_or(0)))
     }
 
     fn ensure_selected(&mut self, folder: &str) -> Result<(), MailError> {
@@ -196,11 +196,24 @@ impl Imap {
         Ok(())
     }
 
+    /// Refuses a queued mutation when the mailbox has been replaced since its rows were listed.
+    pub fn require_uid_validity(&mut self, folder: &str, expected: u32) -> Result<(), MailError> {
+        let (_, current) = self.select(folder)?;
+        if current != expected {
+            return Err(MailError::MailboxChanged);
+        }
+        Ok(())
+    }
+
     /// The newest `count` messages of `folder`, newest first, and how many it holds.
-    pub fn list(&mut self, folder: &str, count: u32) -> Result<(Vec<Summary>, u32), MailError> {
-        let exists = self.select(folder)?;
+    pub fn list(
+        &mut self,
+        folder: &str,
+        count: u32,
+    ) -> Result<(Vec<Summary>, u32, u32), MailError> {
+        let (exists, uid_validity) = self.select(folder)?;
         if exists == 0 || count == 0 {
-            return Ok((Vec::new(), exists));
+            return Ok((Vec::new(), exists, uid_validity));
         }
         let first = exists.saturating_sub(count - 1).max(1);
         let fetches = self
@@ -232,7 +245,7 @@ impl Imap {
             })
             .collect();
         out.sort_by_key(|m| std::cmp::Reverse(m.uid));
-        Ok((out, exists))
+        Ok((out, exists, uid_validity))
     }
 
     /// The whole message `uid` of `folder`, without marking it read.
@@ -248,7 +261,25 @@ impl Imap {
             .ok_or_else(|| MailError::Imap(format!("message {uid} is gone")))
     }
 
-    /// Sets or clears `flag` (`\Seen`, `\Flagged`) on message `uid`.
+    /// Sets or clears `flag` (`\Seen`, `\Flagged`) on a UID set.
+    pub fn set_flags(
+        &mut self,
+        folder: &str,
+        uids: &[u32],
+        flag: &str,
+        on: bool,
+    ) -> Result<(), MailError> {
+        if uids.is_empty() {
+            return Ok(());
+        }
+        self.ensure_selected(folder)?;
+        let sign = if on { '+' } else { '-' };
+        self.session
+            .uid_store(uid_set(uids), format!("{sign}FLAGS.SILENT ({flag})"))
+            .map_err(imap_err("STORE"))?;
+        Ok(())
+    }
+
     pub fn set_flag(
         &mut self,
         folder: &str,
@@ -256,23 +287,26 @@ impl Imap {
         flag: &str,
         on: bool,
     ) -> Result<(), MailError> {
-        self.ensure_selected(folder)?;
-        let sign = if on { '+' } else { '-' };
-        self.session
-            .uid_store(uid.to_string(), format!("{sign}FLAGS.SILENT ({flag})"))
-            .map_err(imap_err("STORE"))?;
-        Ok(())
+        self.set_flags(folder, &[uid], flag, on)
     }
 
     /// Moves message `uid` to `trash`, or deletes it for good when there is no trash or it is
     /// already there.
-    pub fn delete(&mut self, folder: &str, uid: u32, trash: Option<&str>) -> Result<(), MailError> {
+    pub fn delete_many(
+        &mut self,
+        folder: &str,
+        uids: &[u32],
+        trash: Option<&str>,
+    ) -> Result<(), MailError> {
+        if uids.is_empty() {
+            return Ok(());
+        }
         self.ensure_selected(folder)?;
         let caps = self
             .session
             .capabilities()
             .map_err(imap_err("CAPABILITY"))?;
-        let uid_set = uid.to_string();
+        let uid_set = uid_set(uids);
         match trash {
             Some(trash) if trash != folder => {
                 if caps.has_str("MOVE") {
@@ -281,13 +315,51 @@ impl Imap {
                         .uid_mv(&uid_set, trash)
                         .map_err(imap_err("MOVE"));
                 }
-                // The imap crate sends COPY's folder as given: quote it here.
                 self.session
                     .uid_copy(&uid_set, quoted(trash)?)
                     .map_err(imap_err("COPY"))?;
             }
             _ => {}
         }
+        self.session
+            .uid_store(&uid_set, "+FLAGS.SILENT (\\Deleted)")
+            .map_err(imap_err("STORE"))?;
+        if caps.has_str("UIDPLUS") {
+            self.session
+                .uid_expunge(&uid_set)
+                .map_err(imap_err("EXPUNGE"))?;
+        } else {
+            self.session.expunge().map_err(imap_err("EXPUNGE"))?;
+        }
+        Ok(())
+    }
+
+    pub fn delete(&mut self, folder: &str, uid: u32, trash: Option<&str>) -> Result<(), MailError> {
+        self.delete_many(folder, &[uid], trash)
+    }
+
+    /// Moves a UID set to another folder.
+    pub fn move_many(&mut self, folder: &str, uids: &[u32], to: &str) -> Result<(), MailError> {
+        if uids.is_empty() {
+            return Ok(());
+        }
+        if folder == to {
+            return Err(MailError::Imap(
+                "the message is already in that folder".into(),
+            ));
+        }
+        self.ensure_selected(folder)?;
+        let caps = self
+            .session
+            .capabilities()
+            .map_err(imap_err("CAPABILITY"))?;
+        let uid_set = uid_set(uids);
+        if caps.has_str("MOVE") {
+            return self.session.uid_mv(&uid_set, to).map_err(imap_err("MOVE"));
+        }
+        self.session
+            .uid_copy(&uid_set, quoted(to)?)
+            .map_err(imap_err("COPY"))?;
         self.session
             .uid_store(&uid_set, "+FLAGS.SILENT (\\Deleted)")
             .map_err(imap_err("STORE"))?;
@@ -319,6 +391,13 @@ impl Imap {
     pub fn logout(mut self) {
         let _ = self.session.logout();
     }
+}
+
+fn uid_set(uids: &[u32]) -> String {
+    uids.iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// `name` as an IMAP quoted string. A name with a line break is refused: it would end the
@@ -464,8 +543,8 @@ mod tests {
         assert_eq!(folders[2].role, Some(Role::Trash));
         assert_eq!(folders[1].role, Some(Role::Sent));
 
-        let (list, exists) = imap.list("INBOX", 2).unwrap();
-        assert_eq!(exists, 3);
+        let (list, exists, uid_validity) = imap.list("INBOX", 2).unwrap();
+        assert_eq!((exists, uid_validity), (3, 1));
         assert_eq!(list.len(), 2);
         assert_eq!((list[0].uid, list[0].seen), (12, false));
         assert_eq!((list[1].uid, list[1].seen), (11, true));

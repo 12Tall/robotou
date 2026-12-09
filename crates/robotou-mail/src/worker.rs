@@ -23,19 +23,33 @@ pub enum Request {
     /// Message `uid` of `folder`, which is then marked read.
     Read {
         folder: String,
+        /// The folder's UIDVALIDITY the message was listed under; a reset folder refuses it.
+        /// `None` when it was not listed (a jump to a message of another folder).
+        uid_validity: Option<u32>,
         uid: u32,
     },
     SetFlag {
+        batch: Option<u64>,
         folder: String,
-        uid: u32,
+        uid_validity: u32,
+        uids: Vec<u32>,
         flag: String,
         on: bool,
     },
     /// To `trash` (deleted for good when `None` or the same folder).
     Delete {
+        batch: Option<u64>,
         folder: String,
-        uid: u32,
+        uid_validity: u32,
+        uids: Vec<u32>,
         trash: Option<String>,
+    },
+    Move {
+        batch: Option<u64>,
+        folder: String,
+        uid_validity: u32,
+        uids: Vec<u32>,
+        to: String,
     },
     /// Sends `draft`, then keeps a copy in `sent` (when the server does not do it itself).
     Send {
@@ -52,9 +66,11 @@ pub enum Reply {
         folder: String,
         messages: Vec<Summary>,
         total: u32,
+        uid_validity: u32,
     },
     Read {
         folder: String,
+        uid_validity: Option<u32>,
         uid: u32,
         raw: Vec<u8>,
         message: Box<Message>,
@@ -154,34 +170,69 @@ impl State {
             Request::Folders => self.with_imap(|i| i.folders()).map(Reply::Folders),
             Request::List { folder, count } => {
                 self.with_imap(|i| i.list(folder, *count))
-                    .map(|(messages, total)| Reply::List {
+                    .map(|(messages, total, uid_validity)| Reply::List {
                         folder: folder.clone(),
                         messages,
                         total,
+                        uid_validity,
                     })
             }
-            Request::Read { folder, uid } => self
+            Request::Read {
+                folder,
+                uid_validity,
+                uid,
+            } => self
                 .with_imap(|i| {
+                    if let Some(expected) = uid_validity {
+                        i.require_uid_validity(folder, *expected)?;
+                    }
                     let raw = i.fetch(folder, *uid)?;
                     i.set_flag(folder, *uid, "\\Seen", true)?;
                     Ok(raw)
                 })
                 .map(|raw| Reply::Read {
                     folder: folder.clone(),
+                    uid_validity: *uid_validity,
                     uid: *uid,
                     message: Box::new(message::parse(&raw)),
                     raw,
                 }),
             Request::SetFlag {
                 folder,
-                uid,
+                uid_validity,
+                uids,
                 flag,
                 on,
+                ..
             } => self
-                .with_imap(|i| i.set_flag(folder, *uid, flag, *on))
+                .with_imap(|i| {
+                    i.require_uid_validity(folder, *uid_validity)?;
+                    i.set_flags(folder, uids, flag, *on)
+                })
                 .map(|_| Reply::Done(request.clone())),
-            Request::Delete { folder, uid, trash } => self
-                .with_imap(|i| i.delete(folder, *uid, trash.as_deref()))
+            Request::Delete {
+                folder,
+                uid_validity,
+                uids,
+                trash,
+                ..
+            } => self
+                .with_imap(|i| {
+                    i.require_uid_validity(folder, *uid_validity)?;
+                    i.delete_many(folder, uids, trash.as_deref())
+                })
+                .map(|_| Reply::Done(request.clone())),
+            Request::Move {
+                folder,
+                uid_validity,
+                uids,
+                to,
+                ..
+            } => self
+                .with_imap(|i| {
+                    i.require_uid_validity(folder, *uid_validity)?;
+                    i.move_many(folder, uids, to)
+                })
                 .map(|_| Reply::Done(request.clone())),
             Request::Send { draft, sent } => self.send_mail(draft, sent.as_deref()),
         };
@@ -270,6 +321,7 @@ mod tests {
         });
         worker.send(Request::Read {
             folder: "INBOX".into(),
+            uid_validity: None,
             uid: 4,
         });
         match worker.recv().unwrap() {

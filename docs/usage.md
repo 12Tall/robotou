@@ -359,14 +359,21 @@ it points to preview and download instead. HTML, unknown kinds, executables and 
 ### Git panel
 
 Alt+9 (or `git` in the top row) shows it: the log and the changes, a click on `log` or `changes`
-in its first row (or Alt+←/→) switches between them. In the changes, Space stages or unstages the
-selected file, folder or section, Enter (or a double click) shows the diff, F4 opens the file,
-`v` switches between folders and a flat list. In the JetBrains preset Ctrl+K commits and
-Ctrl+Shift+K pushes; while this panel is focused Alt+K pushes in either preset. Delete
-throws away a change that is not staged, after a second Delete: the file goes back to what the
-index has, and a new file is deleted. In the log, Enter (or a double click) shows the commit.
-A right click selects the row under the pointer and opens the panel's menu for it. Resting the
-pointer on a change says what kind it is; on a commit, its hash, author, age and branches.
+in its first row (or Alt+←/→) switches between them. In the changes, Space marks or unmarks a
+file and moves down; Shift+↑/↓ extends, Ctrl+A marks all shown files, Esc clears, Ctrl+click
+toggles, Shift+click marks a range, and a plain click clears. Marked rows have `✓` and the title
+counts them. `i` stages or unstages every marked file (or the selected file, folder or section
+with no marks), Enter (or a double click) shows the diff, F4 opens the file, and `v` switches
+between folders and a flat list. Space used to stage here; `i` is the equivalent action and is
+also in the right-click menu. In the JetBrains preset Ctrl+K commits and Ctrl+Shift+K pushes;
+while this panel is focused Alt+K pushes in either preset. Delete throws away every marked
+unstaged change after one confirmation for the group; with no marks it acts on the selected
+change as before. The file goes back to what the index has, and a new file is deleted. Successful
+files lose their marks; failures stay marked and the result counts both. Marks follow paths and
+the staged/unstaged side through refreshes. The commit log has no marks because none of its
+actions takes several commits. In the log, Enter (or a double click) shows the commit. A right
+click selects the row under the pointer and opens the panel's menu for it. Resting the pointer
+on a change says what kind it is; on a commit, its hash, author, age and branches.
 
 ### Editor
 
@@ -395,9 +402,11 @@ moving cursors and copying. The SQL draft and Settings text editor use the same 
 
 In the list panes (Problems, Usages, Debug, Sessions, the 2FA tab's list and the mail panel and
 folder tabs) a click selects an item, a double click does what Enter does, and the wheel moves
-the selection. A right click selects the item under the pointer before its menu opens: in
-Problems and Usages `open`, in Sessions `show`, `end…`, the job actions and `refresh`. In Problems, Usages,
-Debug and Sessions, resting the pointer on a row cut at the pane's edge shows all of it.
+the selection. Sessions and the mail message list also use the files panel's marking mouse:
+Ctrl+click toggles, Shift+click marks a range, and a plain click clears marks. A right click
+selects the item under the pointer before its menu opens: in Problems and Usages `open`, in
+Sessions `show`, `end…`, the job actions and `refresh`. In Problems, Usages, Debug and Sessions,
+resting the pointer on a row cut at the pane's edge shows all of it.
 
 ### Right-click menu
 
@@ -461,9 +470,14 @@ With the shells kept:
 sessions kept here and, in a remote workspace, kept by robotou's server on its host. Each row shows whether a
 terminal shows it (green `here`; yellow `elsewhere`, another robotou or terminal; grey
 `detached`), how long it has been idle, the program in front, its name and its folder. It lists
-them again every 3 seconds while open (`r` at once). Enter shows the session in the terminal
-panel; `x` asks `End this session?` with its name and folder, and only `y` ends it (closing its
-sub-tab here too). `i` types Ctrl+C into a session (shown or not). `d` detaches the other
+them again every 3 seconds while open (`r` at once). Space marks or unmarks a session or job and
+moves down; Shift+↑/↓ extends, Ctrl+A marks all shown sessions and jobs, and Esc clears. Mouse
+marking is the same as in files. Marks have `✓`, are counted in the title, follow session and job
+IDs through refreshes, and disappear when a row does. Enter shows the session in the terminal
+panel; `x` asks once to end all marked sessions and running jobs, naming the count, or asks about
+the selected row when nothing is marked. Only `y` ends them (closing their sub-tabs here too).
+All terminal input is sent before the kills; successful rows disappear and failures stay marked,
+with one counted result. `i` types Ctrl+C into a session (shown or not). `d` detaches the other
 terminals showing it (another robotou, or a terminal attached by hand): it keeps running. A
 robotou that was showing a host session says `another robotou took this terminal` instead of
 reconnecting (its Sessions tab shows it again); one showing a local kept shell closes that
@@ -1322,17 +1336,28 @@ In the mail tab:
 | Key | Action |
 | --- | --- |
 | ↑↓, PgUp/PgDn | Choose |
+| Space; Shift+↑/↓; Ctrl+A; Esc | Mark/unmark and move down; extend; mark all shown; clear |
+| Ctrl+click; Shift+click; click | Toggle; mark a range; clear marks |
 | Enter | Read (marks it read) |
 | `c` | Write a new message |
 | `r`, `R` | Reply, reply to all (without your own address) |
 | `f` | Forward |
 | `d` | Delete, after `y`: to the trash, or for good when already there |
+| `m` | Move to another folder, after `y` |
 | `u` | Read / unread |
 | `s` | Star |
 | `g` | Refresh |
 | `M` | Show 50 more |
 | `F` | Show another folder |
 | Tab, Shift+Tab | Next, previous account |
+
+Marked messages have `✓` and are counted in the tab title. Delete, move and read/unread act on
+all marks; delete and move ask once and name the count. The server receives one UID set per
+folder rather than one request per message. Marks follow the folder's UIDVALIDITY and message UID
+through refreshes; rows that are gone lose their marks. A changed marked group is never used by
+an older question. Successful messages lose their marks, failures keep them, and the result says
+how many were and were not done. With no marks every existing action still targets the selected
+message.
 
 A message is shown as text; mail with only HTML is shown as its text. Its attachments are listed
 with numbers: `1` to `9` save one (the path is asked, `~/Downloads` by default; existing files

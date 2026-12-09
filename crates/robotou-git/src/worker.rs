@@ -38,6 +38,12 @@ pub enum GitJob {
     /// Throw away the working tree's changes to these paths: tracked ones, then untracked ones
     /// (deleted).
     Discard(Vec<PathBuf>, Vec<PathBuf>),
+    /// One request belonging to a marked write batch.
+    BatchWrite {
+        id: u64,
+        part: u64,
+        write: BatchWrite,
+    },
     /// Commit the index.
     Commit {
         /// The message.
@@ -50,6 +56,24 @@ pub enum GitJob {
         /// Path relative to the repository root.
         path: PathBuf,
     },
+}
+
+/// A write whose result belongs to one marked batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BatchWrite {
+    Stage(Vec<PathBuf>),
+    Unstage(Vec<PathBuf>),
+    Discard {
+        tracked: Vec<PathBuf>,
+        untracked: Vec<PathBuf>,
+    },
+}
+
+/// The result for one set of paths in a marked write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchWriteResult {
+    pub paths: Vec<PathBuf>,
+    pub result: Result<(), String>,
 }
 
 /// What the worker sends back. Errors are already text.
@@ -84,6 +108,12 @@ pub enum GitResult {
         success: String,
         /// Whether git succeeded.
         result: Result<(), String>,
+    },
+    /// Answer to one request in a marked write batch.
+    BatchWritten {
+        id: u64,
+        part: u64,
+        results: Vec<BatchWriteResult>,
     },
     /// Answer to [`GitJob::DiffLines`].
     Lines {
@@ -179,6 +209,17 @@ fn execute(repo: Option<&GitRepo>, job: GitJob) -> GitResult {
                 path,
                 marks: Err(why),
             },
+            GitJob::BatchWrite { id, part, write } => GitResult::BatchWritten {
+                id,
+                part,
+                results: batch_paths(write)
+                    .into_iter()
+                    .map(|paths| BatchWriteResult {
+                        paths,
+                        result: Err(why.clone()),
+                    })
+                    .collect(),
+            },
             GitJob::Stage(_)
             | GitJob::Unstage(_)
             | GitJob::Discard(..)
@@ -219,6 +260,37 @@ fn execute(repo: Option<&GitRepo>, job: GitJob) -> GitResult {
                 .discard(&tracked, &untracked)
                 .map_err(|e| format!("{e:#}")),
         },
+        GitJob::BatchWrite { id, part, write } => {
+            let results = match write {
+                BatchWrite::Stage(paths) => vec![BatchWriteResult {
+                    result: repo.stage(&paths).map_err(|e| format!("{e:#}")),
+                    paths,
+                }],
+                BatchWrite::Unstage(paths) => vec![BatchWriteResult {
+                    result: repo.unstage(&paths).map_err(|e| format!("{e:#}")),
+                    paths,
+                }],
+                BatchWrite::Discard { tracked, untracked } => {
+                    let mut results = Vec::new();
+                    if !tracked.is_empty() {
+                        results.push(BatchWriteResult {
+                            result: repo.discard_tracked(&tracked).map_err(|e| format!("{e:#}")),
+                            paths: tracked,
+                        });
+                    }
+                    if !untracked.is_empty() {
+                        results.push(BatchWriteResult {
+                            result: repo
+                                .discard_untracked(&untracked)
+                                .map_err(|e| format!("{e:#}")),
+                            paths: untracked,
+                        });
+                    }
+                    results
+                }
+            };
+            GitResult::BatchWritten { id, part, results }
+        }
         GitJob::Commit { msg } => GitResult::Written {
             success: t!("committed"),
             result: repo.commit(&msg).map_err(|e| format!("{e:#}")),
@@ -231,6 +303,16 @@ fn execute(repo: Option<&GitRepo>, job: GitJob) -> GitResult {
             marks: repo.diff_lines(&path).map_err(|e| format!("{e:#}")),
             path,
         },
+    }
+}
+
+fn batch_paths(write: BatchWrite) -> Vec<Vec<PathBuf>> {
+    match write {
+        BatchWrite::Stage(paths) | BatchWrite::Unstage(paths) => vec![paths],
+        BatchWrite::Discard { tracked, untracked } => [tracked, untracked]
+            .into_iter()
+            .filter(|paths| !paths.is_empty())
+            .collect(),
     }
 }
 
