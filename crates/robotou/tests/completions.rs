@@ -43,7 +43,7 @@ mod unix {
         std::fs::write(path, output.stdout).unwrap();
     }
 
-    const NAMES: [(&str, &str); 11] = [
+    const NAMES: [(&str, &str); 22] = [
         ("space name", "space"),
         ("double\"quote", "double"),
         ("single'quote", "single"),
@@ -55,6 +55,17 @@ mod unix {
         ("has:colon", "has:"),
         ("~leading", "~l"),
         ("-leading", "./-l"),
+        ("slash\\name", "slash"),
+        ("bang!name", "bang"),
+        ("left(name", "left"),
+        ("right)name", "right"),
+        ("brace{a,b}", "brace"),
+        ("bracket[x]", "bracket"),
+        ("hash#name", "hash"),
+        ("equal=name", "equal"),
+        ("less<name", "less"),
+        ("pipe|name", "pipe"),
+        ("日本語", "日"),
     ];
 
     fn test_folder() -> tempfile::TempDir {
@@ -62,7 +73,6 @@ mod unix {
         for (name, _) in NAMES {
             std::fs::create_dir(dir.path().join(name)).unwrap();
         }
-        std::fs::create_dir(dir.path().join("日本語")).unwrap();
         std::fs::create_dir(dir.path().join("control\u{1b}")).unwrap();
         dir
     }
@@ -171,7 +181,7 @@ mod unix {
                 _master: pair.master,
             };
             bash.send(
-                "PS1=; PS2=; bind 'set show-all-if-ambiguous on'; . \"$SCRIPT\"; n=0; robotou() { n=$((n+1)); printf '%s\\0' \"$@\" > \"$RECORD.$n\"; printf '__CALLED_%s__\\n' \"$n\"; }; printf '__READY__\\n'\n",
+                "PS1=; PS2=; set -H; bind 'set show-all-if-ambiguous on'; . \"$SCRIPT\"; n=0; robotou() { n=$((n+1)); printf '%s\\0' \"$@\" > \"$RECORD.$n\"; printf '__CALLED_%s__\\n' \"$n\"; }; printf '__READY__\\n'\n",
             );
             bash.wait_for("__READY__");
             bash
@@ -252,6 +262,9 @@ mod unix {
         let mut call = 0;
         for quote in ["", "'", "\""] {
             for (name, prefix) in NAMES {
+                if quote == "\"" && name.contains('!') {
+                    continue;
+                }
                 call += 1;
                 let output = bash.output_len();
                 bash.send(&format!("robotou {quote}{prefix}\t"));
@@ -285,6 +298,96 @@ mod unix {
             }
         }
 
+        // A completed quoted folder can be continued after its closing quote.
+        for quote in ["", "'", "\""] {
+            std::fs::create_dir_all(dir.path().join("space name/deeper")).unwrap();
+            call += 1;
+            let output = bash.output_len();
+            bash.send(&format!("robotou {quote}space\tdeep\t"));
+            bash.wait_for_completed_folder(output, "deeper");
+            bash.send("\n");
+            bash.wait_for(&format!("__CALLED_{call}__"));
+            assert_eq!(
+                String::from_utf8(std::fs::read(format!("{}.{call}", record.display())).unwrap())
+                    .unwrap(),
+                "space name/deeper/\0",
+                "continued quote {quote:?}; bash output: {:?}",
+                String::from_utf8_lossy(&bash.seen)
+            );
+        }
+
+        // Quotes can begin and end inside a word, and an escaped space can precede a slash.
+        std::fs::create_dir_all(dir.path().join("dir/space name/deeper")).unwrap();
+        std::fs::create_dir_all(dir.path().join("a b/child")).unwrap();
+        for (typed, shown, expected) in [
+            ("dir/\"sp", "space name", "dir/space name/"),
+            ("\"a b\"/c", "child", "a b/child/"),
+            ("a\\ b/c", "child", "a b/child/"),
+        ] {
+            call += 1;
+            let output = bash.output_len();
+            bash.send(&format!("robotou {typed}\t"));
+            bash.wait_for_completed_folder(output, shown);
+            bash.send("\n");
+            bash.wait_for(&format!("__CALLED_{call}__"));
+            assert_eq!(
+                String::from_utf8(std::fs::read(format!("{}.{call}", record.display())).unwrap())
+                    .unwrap(),
+                format!("{expected}\0"),
+                "typed {typed:?}; bash output: {:?}",
+                String::from_utf8_lossy(&bash.seen)
+            );
+        }
+
+        // Several names match: what they share is inserted first, and must be safe too.
+        for end in ["a", "b"] {
+            std::fs::create_dir(dir.path().join(format!("twin$(touch x)`touch y`\\{end}")))
+                .unwrap();
+        }
+        for quote in ["", "'", "\""] {
+            call += 1;
+            let output = bash.output_len();
+            bash.send(&format!("robotou {quote}twin\tb\t"));
+            bash.wait_for_completed_folder(output, "twin");
+            bash.send("\n");
+            bash.wait_for(&format!("__CALLED_{call}__"));
+            assert_eq!(
+                String::from_utf8(std::fs::read(format!("{}.{call}", record.display())).unwrap())
+                    .unwrap(),
+                "twin$(touch x)`touch y`\\b/\0",
+                "quote {quote:?}; bash output: {:?}",
+                String::from_utf8_lossy(&bash.seen)
+            );
+        }
+
+        // History expansion cannot safely represent ! inside an open double quote.
+        let output = bash.output_len();
+        bash.send("robotou \"bang\t");
+        let started = Instant::now();
+        while !bash.seen[output..].contains(&7) {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "bash did not reject a double-quoted ! name: {:?}",
+                String::from_utf8_lossy(&bash.seen[output..])
+            );
+            bash.seen
+                .extend_from_slice(&bash.output.recv_timeout(Duration::from_millis(20)).unwrap());
+        }
+        bash.send("\u{3}");
+        std::thread::sleep(Duration::from_millis(50));
+        let reset = bash.output_len();
+        bash.send("printf '__RESET__\\n'\n");
+        let started = Instant::now();
+        while String::from_utf8_lossy(&bash.seen[reset..])
+            .matches("__RESET__")
+            .count()
+            < 2
+        {
+            assert!(started.elapsed() < Duration::from_secs(10));
+            bash.seen
+                .extend_from_slice(&bash.output.recv_timeout(Duration::from_millis(20)).unwrap());
+        }
+
         call += 1;
         let output = bash.output_len();
         bash.send("robotou ~/home\t");
@@ -310,6 +413,12 @@ mod unix {
         let dir = test_folder();
         let script = dir.path().join("robotou.bash");
         completion_script("bash", &script);
+        assert!(
+            !std::fs::read_to_string(&script)
+                .unwrap()
+                .contains("filenames"),
+            "bash must insert only the quoting the script supplied"
+        );
         let command = "source \"$SCRIPT\"; COMP_WORDS=(robotou ''); COMP_CWORD=1; COMP_LINE='robotou '; COMP_POINT=8; _robotou_complete; printf '%s\\n' \"${COMPREPLY[@]}\"";
         let mut process = Command::new("bash");
         process
@@ -317,7 +426,31 @@ mod unix {
             .current_dir(dir.path())
             .env("SCRIPT", &script);
         isolated_env(&mut process, dir.path());
-        assert_safe_candidates(process.output().unwrap(), dir.path());
+        let output = process.output().unwrap();
+        assert!(
+            output.status.success(),
+            "stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            stdout
+                .chars()
+                .all(|c| !c.is_control() || matches!(c, '\n' | '\t')),
+            "control character in {stdout:?}"
+        );
+        for name in [
+            "space\\ name/",
+            "dollar\\$\\(touch\\ x\\)/",
+            "\\~leading/",
+            "has:colon/",
+            "日本語/",
+        ] {
+            assert!(stdout.contains(name), "{name:?} not in {stdout:?}");
+        }
+        assert!(!dir.path().join("x").exists());
+        assert!(!dir.path().join("y").exists());
     }
 
     #[test]

@@ -568,11 +568,48 @@ _robotou_unquote() {
     done
     printf %s "$out"
 }
+_robotou_quote_plain() {
+    local text=$1 keep_tilde=$2 out= char code i
+    for ((i = 0; i < ${#text}; i++)); do
+        char=${text:i:1}
+        printf -v code %d "'$char"
+        case $char in
+            [A-Za-z0-9_./:,+@%-]) out+=$char ;;
+            '~')
+                if ((i == 0 && keep_tilde)); then out+=~; else out+=\\~; fi
+                ;;
+            *)
+                if ((code > 127)); then out+=$char; else out+=\\$char; fi
+                ;;
+        esac
+    done
+    printf %s "$out"
+}
+_robotou_quote_double() {
+    local text=$1 out= char i
+    for ((i = 0; i < ${#text}; i++)); do
+        char=${text:i:1}
+        case $char in
+            [\\\"\$\`]) out+=\\$char ;;
+            *) out+=$char ;;
+        esac
+    done
+    printf %s "$out"
+}
+_robotou_quote_single() {
+    local text=$1 out= char i
+    for ((i = 0; i < ${#text}; i++)); do
+        char=${text:i:1}
+        if [[ $char == \' ]]; then out+="'\\''"; else out+=$char; fi
+    done
+    printf %s "$out"
+}
 _robotou_words() {
     local i j line ref
     local -a raw=()
     line=$COMP_LINE
     cword=$COMP_CWORD
+    bash_current=${COMP_WORDS[COMP_CWORD]-}
     for ((i = 0, j = 0; i < ${#COMP_WORDS[@]}; i++, j++)); do
         while [[ $i -gt 0 && ${COMP_WORDS[i]} && -z ${COMP_WORDS[i]//:/} ]]; do
             [[ $line != [[:blank:]]* ]] && ((j >= 2)) && ((j--))
@@ -598,45 +635,80 @@ _robotou_words() {
         words[i]=$(_robotou_unquote "${raw[i]}")
     done
 }
+_robotou_context() {
+    local text=$quoted_current logical= char i open=0
+    quote=plain
+    replace_prefix=
+    keep_tilde=0
+    for ((i = 0; i < ${#text}; i++)); do
+        char=${text:i:1}
+        case $quote:$char in
+            plain:\\)
+                ((i++))
+                ((i < ${#text})) && logical+=${text:i:1}
+                ;;
+            plain:\') quote=single; open=${#logical} ;;
+            plain:\") quote=double; open=${#logical} ;;
+            single:\') quote=plain ;;
+            double:\") quote=plain ;;
+            double:\\)
+                if ((i + 1 < ${#text})) && [[ ${text:i+1:1} == [\\\"\`\$] ]]; then
+                    ((i++))
+                    logical+=${text:i:1}
+                else
+                    logical+=\\
+                fi
+                ;;
+            *) logical+=$char ;;
+        esac
+    done
+    if [[ $quote != plain ]]; then
+        replace_prefix=${logical:0:open}
+    elif [[ $current == *:* && $COMP_WORDBREAKS == *:* && $bash_current != "$quoted_current" ]]; then
+        replace_prefix=${current%"${current##*:}"}
+    fi
+    [[ $quote == plain && $quoted_current == '~/'* ]] && keep_tilde=1
+}
 _robotou_complete() {
-    local candidate current colon_prefix cword directory=0 quoted_current
-    local -a words
+    local candidate current cword is_directory rendered quoted_current bash_current
+    local quote replace_prefix keep_tilde
+    local -a words request_words reply_directories=()
     COMPREPLY=()
-    _robotou_words :
+    # Bash 3 has no per-invocation nospace option. Loading is harmless, but it offers nothing.
+    type -t compopt >/dev/null || return 0
+    _robotou_words
     current=${words[cword]-}
+    _robotou_context
+    request_words=("${words[@]}")
+    # On Unix a backslash can be in a name, while the cross-platform folder lookup treats it as a
+    # separator. Ask for the wider prefix, then narrow the answers here.
+    if [[ $OSTYPE != msys* && $OSTYPE != cygwin* && $current == *\\* ]]; then
+        request_words[cword]=${current%%\\*}
+    fi
     while IFS=$'\t' read -r candidate _; do
-        if [[ $candidate == */ ]]; then
-            if [[ $current != *:* || $quoted_current == [\'\"]* ]]; then
-                candidate=${candidate%/}
-            fi
-            directory=1
+        [[ -n $candidate && $candidate == "$current"* ]] || continue
+        [[ $quote == double && $candidate == *'!'* ]] && continue
+        is_directory=0
+        [[ $candidate == */ ]] && is_directory=1
+        if [[ -n $replace_prefix ]]; then
+            [[ $candidate == "$replace_prefix"* ]] || continue
+            candidate=${candidate#"$replace_prefix"}
         fi
-        [[ -n $candidate ]] && COMPREPLY+=("$candidate")
-    done < <(command robotou __complete "$((cword - 1))" -- "${words[@]:1}" 2>/dev/null)
-    if [[ $current == *:* && $COMP_WORDBREAKS == *:* && $quoted_current != [\'\"]* ]]; then
-        colon_prefix=${current%"${current##*:}"}
-        COMPREPLY=("${COMPREPLY[@]#"$colon_prefix"}")
-    fi
-    if [[ ${#COMPREPLY[@]} -eq 1 && $directory == 1 && ${COMPREPLY[0]} =~ ^\./-[[:alnum:]_.-]+$ ]]; then
-        if [[ $quoted_current == \'* ]]; then
-            COMPREPLY[0]+="/'"
-            compopt +o filenames
-            compopt -o nospace
-            return
-        elif [[ $quoted_current == \"* ]]; then
-            COMPREPLY[0]+='/"'
-            compopt +o filenames
-            compopt -o nospace
-            return
-        fi
-    fi
-    # Bash filename completion quotes metacharacters for the current quote context.
-    compopt -o filenames
-    if [[ ${#COMPREPLY[@]} -eq 1 && $directory == 1 ]]; then
+        case $quote in
+            single) rendered=$(_robotou_quote_single "$candidate") ;;
+            double) rendered=$(_robotou_quote_double "$candidate") ;;
+            *) rendered=$(_robotou_quote_plain "$candidate" "$keep_tilde") ;;
+        esac
+        COMPREPLY+=("$rendered")
+        reply_directories+=("$is_directory")
+    done < <(command robotou __complete "$((cword - 1))" -- "${request_words[@]:1}" 2>/dev/null)
+    if [[ ${#COMPREPLY[@]} -eq 1 && ${reply_directories[0]} == 1 ]]; then
+        [[ $quote == single ]] && COMPREPLY[0]+="'"
+        [[ $quote == double ]] && COMPREPLY[0]+='"'
         compopt -o nospace
     fi
 }
-complete -o filenames -F _robotou_complete robotou
+complete -F _robotou_complete robotou
 "#;
 
 const ZSH: &str = r#"# robotou completion
