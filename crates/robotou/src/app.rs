@@ -12,8 +12,8 @@ use robotou_core::layout::split_rect;
 use robotou_core::t;
 use robotou_core::{
     neighbor_in, CommandRegistry, CommandSpec, Ctx, Diagnostic, Direction, DividerId,
-    DockVisibility, HitMap, LspPos, Pane, PaneEvent, PaneId, PaneKind, Request, SplitDir, Tab,
-    Workspace,
+    DockVisibility, Handled, HitMap, LspPos, Pane, PaneEvent, PaneId, PaneKind, Request, SplitDir,
+    Tab, Workspace,
 };
 use robotou_lsp::LspManager;
 use serde_json::Value;
@@ -207,8 +207,16 @@ pub struct App {
     pub last_sql: Option<PaneId>,
     /// A console whose draft is not empty, after a first close: the next close discards it.
     close_armed: Option<PaneId>,
-    /// The first Ctrl+Q with unsaved files was shown; a second one quits.
+    /// The first quit with unsaved files was shown; a second one quits.
     pub quit_armed: bool,
+    /// Choosing another workspace with unsaved files was shown; choosing one again switches.
+    pub(crate) workspace_switch_armed: bool,
+    /// Leaving through the parent row was asked about; only that action may confirm it.
+    pub(crate) workspace_parent_armed: bool,
+    /// The parent confirmation available to the input currently being handled.
+    pub(crate) repeating_workspace_parent: bool,
+    /// A key, click or direct command is being handled, so nested commands share its confirmation.
+    handling_input: bool,
     /// The project files the palette searches, listed the first time they are needed and
     /// dropped when it closes.
     pub palette_files: Option<FileListing>,
@@ -359,6 +367,10 @@ impl App {
             last_sql: None,
             close_armed: None,
             quit_armed: false,
+            workspace_switch_armed: false,
+            workspace_parent_armed: false,
+            repeating_workspace_parent: false,
+            handling_input: false,
             detached: false,
             palette_files: None,
             palette_remote_dirs: None,
@@ -793,11 +805,15 @@ impl App {
         if key.kind == KeyEventKind::Release {
             return;
         }
+        let outer = !self.handling_input;
+        if outer {
+            self.begin_input(
+                self.preserves_quit_confirmation(&key),
+                self.preserves_workspace_switch_confirmation(&key),
+            );
+        }
         self.hide_tooltip();
         self.changed = true;
-        if !self.is_quit_key(&key) {
-            self.quit_armed = false;
-        }
         match &self.mode {
             Mode::Normal => self.handle_normal_key(key),
             Mode::Palette(_) => self.handle_palette_key(key),
@@ -809,13 +825,59 @@ impl App {
             Mode::HostKey(_) => self.handle_host_key_key(key),
         }
         self.note_editor_focus();
+        if outer {
+            self.finish_input();
+        }
     }
 
-    /// True when the key is bound to quit or detach.
-    fn is_quit_key(&self, key: &KeyEvent) -> bool {
-        self.keymap
-            .lookup(key, None)
-            .is_some_and(|b| matches!(b.command.as_str(), "app.quit" | "app.detach"))
+    pub(crate) fn handling_input(&self) -> bool {
+        self.handling_input
+    }
+
+    pub(crate) fn begin_input(&mut self, preserve_quit: bool, preserve_switch: bool) {
+        debug_assert!(!self.handling_input);
+        self.handling_input = true;
+        self.repeating_workspace_parent = std::mem::take(&mut self.workspace_parent_armed);
+        if !preserve_quit || self.repeating_workspace_parent {
+            self.quit_armed = false;
+        }
+        if !preserve_switch || self.repeating_workspace_parent {
+            self.workspace_switch_armed = false;
+        }
+    }
+
+    pub(crate) fn finish_input(&mut self) {
+        self.repeating_workspace_parent = false;
+        self.handling_input = false;
+    }
+
+    /// Whether this key continues the same quit action rather than taking its question back.
+    fn preserves_quit_confirmation(&self, key: &KeyEvent) -> bool {
+        if self.keymap.lookup(key, None).is_some_and(|binding| {
+            matches!(binding.command.as_str(), "app.quit" | "app.detach")
+                || (self.quit_armed
+                    && binding.command.as_str() == "menu.bar"
+                    && binding.args.first().is_some_and(|arg| arg == "0"))
+        }) {
+            return true;
+        }
+        let Mode::Context(menu) = &self.mode else {
+            return false;
+        };
+        let KeyCode::Char(c) = key.code else {
+            return false;
+        };
+        menu.items.iter().any(|item| {
+            item.key == c.to_string() && matches!(item.command.as_str(), "app.quit" | "app.detach")
+        })
+    }
+
+    /// Whether this key continues choosing another workspace.
+    fn preserves_workspace_switch_confirmation(&self, key: &KeyEvent) -> bool {
+        (key.code == KeyCode::Enter && matches!(self.mode, Mode::Workspaces(_)))
+            || self.keymap.lookup(key, None).is_some_and(|binding| {
+                self.workspace_switch_armed && binding.command.as_str() == "workspace.pick"
+            })
     }
 
     /// Remembers the centre editor that has focus, so that `open` goes there.
@@ -847,6 +909,15 @@ impl App {
         }
         let id = self.focused_id();
         let mut ctx = Ctx::new();
+        if self
+            .panes
+            .get_mut(&id)
+            .is_some_and(|pane| pane.popup_paste(text, &mut ctx) == Handled::Yes)
+        {
+            self.process_requests(ctx.take_requests());
+            self.refresh_replace_open_epochs();
+            return;
+        }
         if let Some(pane) = self.panes.get_mut(&id) {
             let command = match pane.kind() {
                 PaneKind::Editor | PaneKind::Sql | PaneKind::Settings => "editor.insert_text",
@@ -868,6 +939,9 @@ impl App {
 
     pub fn handle_normal_key(&mut self, key: KeyEvent) {
         crate::hintbar::learn(self, &key);
+        if self.dispatch_popup_to_pane(key) == Handled::Yes {
+            return;
+        }
         let context = self.focused_kind().context().to_string();
         let hit = self
             .keymap
@@ -892,20 +966,34 @@ impl App {
     }
 
     /// Sub-tabs (open files) of the focused pane; 0 for a pane without any.
-    fn focused_sub_tab_count(&self) -> usize {
+    pub(crate) fn focused_sub_tab_count(&self) -> usize {
         self.panes
             .get(&self.focused_id())
             .map_or(0, |pane| pane.sub_tab_count())
     }
 
-    fn dispatch_to_pane(&mut self, key: KeyEvent) {
+    fn dispatch_popup_to_pane(&mut self, key: KeyEvent) -> Handled {
         let id = self.focused_id();
         let mut ctx = Ctx::new();
-        if let Some(pane) = self.panes.get_mut(&id) {
-            pane.handle_key(key, &mut ctx);
-        }
+        let handled = self
+            .panes
+            .get_mut(&id)
+            .map_or(Handled::No, |pane| pane.popup_key(key, &mut ctx));
         self.process_requests(ctx.take_requests());
         self.refresh_replace_open_epochs();
+        handled
+    }
+
+    fn dispatch_to_pane(&mut self, key: KeyEvent) -> Handled {
+        let id = self.focused_id();
+        let mut ctx = Ctx::new();
+        let handled = self
+            .panes
+            .get_mut(&id)
+            .map_or(Handled::No, |pane| pane.handle_key(key, &mut ctx));
+        self.process_requests(ctx.take_requests());
+        self.refresh_replace_open_epochs();
+        handled
     }
 
     /// Alt+←/→: the focused pane's next or previous sub-tab; past its last or first one, the
@@ -1497,8 +1585,8 @@ impl App {
         Ok(())
     }
 
-    /// Runs a `term.*` command on the terminal dock, whether or not it has focus. `term run` also
-    /// shows and focuses the dock so the output can be seen.
+    /// Runs a `term.*` command on the terminal dock, whether or not it has focus. Starting a
+    /// terminal or a command also shows and focuses the dock so the output can be seen.
     fn run_terminal_command(&mut self, id: &str, args: Vec<String>) -> anyhow::Result<()> {
         if id == "term.run" {
             if args.is_empty() {
@@ -1507,6 +1595,8 @@ impl App {
             if self.remote.workspace.is_some() {
                 return self.remote_run(&args.join(" "));
             }
+        }
+        if matches!(id, "term.run" | "term.new") {
             DockKind::Terminal.set_visible(self.ws.active_tab_mut(), true);
             self.focus = Focus::Dock(DockKind::Terminal);
         }
@@ -1572,7 +1662,21 @@ impl App {
     }
 
     /// Runs the command `id` with its arguments.
-    pub fn execute(&mut self, id: &str, mut args: Vec<String>) -> anyhow::Result<()> {
+    pub fn execute(&mut self, id: &str, args: Vec<String>) -> anyhow::Result<()> {
+        let outer = !self.handling_input;
+        if outer {
+            // Direct commands did not clear leave confirmations before parent confirmation was
+            // added; keep that behaviour while still giving the parent action its own scope.
+            self.begin_input(true, true);
+        }
+        let result = self.execute_inner(id, args);
+        if outer {
+            self.finish_input();
+        }
+        result
+    }
+
+    fn execute_inner(&mut self, id: &str, mut args: Vec<String>) -> anyhow::Result<()> {
         if matches!(
             id,
             "editor.open_path" | "editor.open_at" | "editor.open_remote_copy"
@@ -1604,6 +1708,7 @@ impl App {
                     | "workspace.pick"
                     | "changes.show"
                     | "workspace.open_prompt"
+                    | "workspace.parent_selected"
                     | "menu.main"
                     | "panel.hide_terminal"
                     | "remote.push"
@@ -1694,7 +1799,7 @@ impl App {
             "subtab.new" => self.send_subtab(PaneEvent::NewSubTab),
             "subtab.close" => self.close_subtab()?,
             "pane.send_esc" => {
-                self.dispatch_to_pane(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+                self.dispatch_to_pane(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
             }
             "editor.open" => {
                 if args.is_empty() {
@@ -1778,6 +1883,8 @@ impl App {
             "workspace.pick" => self.open_workspace_picker(),
             "changes.show" => self.show_changes(),
             "workspace.open_prompt" => self.prompt_open_folder(),
+            "workspace.parent_selected" => self.keep_workspace_parent_confirmation(),
+            "workspace.parent" => self.workspace_parent(),
             "workspace.open" => {
                 let text = args.join(" ");
                 if text.trim().is_empty() {
@@ -1894,6 +2001,7 @@ impl App {
                 self.notify(t!("replacements are still being applied"));
             }
             "app.quit" | "app.detach" => {
+                self.workspace_switch_armed = false;
                 let deadline = Instant::now() + crate::remote::QUIT_WAIT;
                 self.prepare_previews_to_close_before(deadline);
                 let unsaved = self.unsaved_files().join(", ");
@@ -1968,7 +2076,7 @@ impl App {
                 self.jump_to(PathBuf::from(path), pos);
             }
             "lsp.status" => self.lsp_command(&args)?,
-            "problems.open" => self.open_problems(),
+            "problems.open" => self.open_problems(true),
             "messages.show" => self.show_messages(),
             "menu.bar" => {
                 let index = args.first().and_then(|a| a.parse().ok()).unwrap_or(0);
@@ -2368,11 +2476,16 @@ impl App {
     }
 
     fn show_keys(&mut self) {
-        let mut lines: Vec<String> = self
-            .keymap
-            .bindings
-            .iter()
-            .map(|b| {
+        let mut lines = Vec::new();
+        for (topic, bindings) in self.keymap.grouped_bindings() {
+            if bindings.is_empty() {
+                continue;
+            }
+            if !lines.is_empty() {
+                lines.push(String::new());
+            }
+            lines.push(robotou_core::i18n::tr(topic).to_string());
+            for b in bindings {
                 let mut command = b.command.0.clone();
                 for arg in &b.args {
                     command.push(' ');
@@ -2383,9 +2496,9 @@ impl App {
                     .as_ref()
                     .map(|w| format!("  [{}]", w.0))
                     .unwrap_or_default();
-                format!("{:<22} {command}{when}", b.chord.to_string())
-            })
-            .collect();
+                lines.push(format!("{:<22} {command}{when}", b.chord.to_string()));
+            }
+        }
         lines.push(String::new());
         lines.push(t!(
             "Mouse: click, wheel and drag work. Shift+drag selects text in most terminals."
@@ -2630,6 +2743,8 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("workspace.open", "Workspaces: open a local folder")
             .slash("workspace open")
             .args("<folder>"),
+        CommandSpec::new("workspace.parent", "Workspaces: open the parent folder")
+            .slash("workspace parent"),
         CommandSpec::new(
             "remote.terminal",
             "Remote: a terminal on the host (kept by its server)",

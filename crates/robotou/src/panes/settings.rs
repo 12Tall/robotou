@@ -14,7 +14,9 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Paragraph, Widget, Wrap},
 };
-use robotou_core::{CommandSpec, Ctx, Handled, MenuItem, Pane, PaneEvent, PaneKind};
+use robotou_core::{
+    is_text_field_key, CommandSpec, Ctx, Handled, MenuItem, Pane, PaneEvent, PaneKind,
+};
 use robotou_editor::EditorPane;
 use std::path::PathBuf;
 use storage::{Document, FileKind};
@@ -600,13 +602,14 @@ impl Pane for SettingsPane {
             || self.pending.is_some()
             || (self.document.is_some() && (self.help || self.editor.wants_esc()))
     }
-    fn handle_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
+    fn popup_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
         if self.error.is_some() {
             match key.code {
                 KeyCode::Esc => self.error = None,
                 KeyCode::PageDown => self.info_scroll = self.info_scroll.saturating_add(8),
                 KeyCode::PageUp => self.info_scroll = self.info_scroll.saturating_sub(8),
-                _ => {}
+                _ if is_text_field_key(&key) => {}
+                _ => return Handled::No,
             }
             return Handled::Yes;
         }
@@ -621,6 +624,8 @@ impl Pane for SettingsPane {
                     let result = self.save_provider(plan);
                     self.report(result, ctx);
                 }
+                wizard::Outcome::Ignored if is_text_field_key(&key) => {}
+                wizard::Outcome::Ignored => return Handled::No,
             }
             return Handled::Yes;
         }
@@ -632,9 +637,54 @@ impl Pane for SettingsPane {
                     self.pending = None;
                     Ok(())
                 }
-                _ => Ok(()),
+                _ if is_text_field_key(&key) => Ok(()),
+                _ => return Handled::No,
             };
             self.report(result, ctx);
+            return Handled::Yes;
+        }
+        if self.showing_form() && self.form.editing.is_some() {
+            let result = match self.form.handle_key(&key) {
+                form::Outcome::Change(change, name) => self.change_setting(change, &name),
+                form::Outcome::Run(id, args) => {
+                    self.run_command(id, &args, ctx);
+                    Ok(())
+                }
+                form::Outcome::None => Ok(()),
+                form::Outcome::Ignored if is_text_field_key(&key) => Ok(()),
+                form::Outcome::Ignored => return Handled::No,
+            };
+            self.report(result, ctx);
+            return Handled::Yes;
+        }
+        if self.document.is_some() {
+            return self.editor.popup_key(key, ctx);
+        }
+        Handled::No
+    }
+
+    fn popup_paste(&mut self, text: &str, ctx: &mut Ctx) -> Handled {
+        if self.error.is_some() || self.pending.is_some() {
+            return Handled::Yes;
+        }
+        if let Some(wizard) = &mut self.wizard {
+            wizard.paste(text);
+            return Handled::Yes;
+        }
+        if self.showing_form() {
+            if let Some(input) = &mut self.form.editing {
+                input.insert(text);
+                return Handled::Yes;
+            }
+        }
+        if self.document.is_some() {
+            return self.editor.popup_paste(text, ctx);
+        }
+        Handled::No
+    }
+
+    fn handle_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
+        if self.popup_key(key, ctx) == Handled::Yes {
             return Handled::Yes;
         }
         if key.code == KeyCode::F(1) {

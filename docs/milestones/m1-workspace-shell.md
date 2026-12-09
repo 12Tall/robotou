@@ -16,7 +16,7 @@ shell) and the first slices of M2 (terminal) and M3 (editor), so the result is u
   sub-tabs.
 - Esc opens the which-key menu; Esc then `/` opens the command line with completion and history;
   Ctrl+Shift+A (fallback Alt+A) opens the fuzzy command palette.
-- Quit with Ctrl+Q and run again: tabs, splits, open files with cursor positions, panel visibility and
+- Quit with Alt+Q and run again: tabs, splits, open files with cursor positions, panel visibility and
   terminal working directories come back.
 - `cargo fmt --check`, `cargo clippy -D warnings` and `cargo test` pass on Linux and Windows CI.
 
@@ -83,7 +83,7 @@ toml, anyhow, thiserror, tracing, tracing-appender, unicode-width, nucleo-matche
 | Ctrl+Shift+A, fallback Alt+A | command palette |
 | Ctrl+Shift+N, fallback Alt+N | go to file (fuzzy over the project) |
 | Ctrl+Alt+S | save session |
-| Ctrl+Q | save session and quit |
+| Alt+Q | save session and quit |
 | Esc | which-key menu (when the focused pane has nothing to cancel) |
 | Esc then / | command line |
 

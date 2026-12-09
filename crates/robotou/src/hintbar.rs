@@ -256,10 +256,10 @@ pub fn english(app: &App) -> (Vec<Hint>, usize) {
         smart && hint.action != HintAction::None && learning.count(&hint.id) >= uses
     };
     hints.retain(|hint| !known(hint, KNOWN));
-    let palette = app
-        .keymap
-        .chord_for("palette.open")
-        .unwrap_or_else(|| "Ctrl+Shift+A".to_string());
+    let palette = match app.chord_of("palette.open") {
+        key if !key.is_empty() => key,
+        _ => "Ctrl+Shift+A".to_string(),
+    };
     let esc_hint = app
         .panes
         .get(&app.focused_id())
@@ -275,10 +275,10 @@ pub fn english(app: &App) -> (Vec<Hint>, usize) {
             action: HintAction::None,
         }];
         if app.focused_kind() == PaneKind::Terminal {
-            let leave = app
-                .keymap
-                .chord_for("panel.toggle_terminal")
-                .unwrap_or_else(|| "Alt+F12".to_string());
+            let leave = match app.chord_of("panel.toggle_terminal") {
+                key if !key.is_empty() => key,
+                _ => "Alt+F12".to_string(),
+            };
             global.push(Hint::command(
                 leave,
                 "terminal panel",
@@ -288,10 +288,10 @@ pub fn english(app: &App) -> (Vec<Hint>, usize) {
         global.push(Hint::command(palette, "all actions", "palette.open"));
         global
     } else {
-        let search = app
-            .keymap
-            .chord_for("goto.file")
-            .unwrap_or_else(|| "Ctrl+Shift+N".to_string());
+        let search = match app.chord_of("goto.file") {
+            key if !key.is_empty() => key,
+            _ => "Ctrl+Shift+N".to_string(),
+        };
         vec![
             Hint::command(search, "search", "goto.file"),
             Hint::command(palette, "all actions", "palette.open"),

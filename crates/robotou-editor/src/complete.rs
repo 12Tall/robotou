@@ -1,6 +1,6 @@
 //! The language popups of the editor: completion, signature help, the rename prompt, and the
 //! code-action list, plus the formatting and workspace edits that come back from the servers.
-//! Each popup is a small state on [`EditorPane`]; keys reach it through [`EditorPane::popup_key`]
+//! Each popup is a small state on [`EditorPane`]; keys reach it through the pane's priority step
 //! and it closes itself when the text under it moves away.
 
 use robotou_core::cells;
@@ -13,8 +13,8 @@ use nucleo_matcher::{Config, Matcher, Utf32Str};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use robotou_core::t;
 use robotou_core::{
-    CodeActionC, CompletionItem, Ctx, FileEdits, Handled, LspCall, LspCallKind, LspPos, LspRange,
-    SignatureInfo, SignatureParam, TextEditC,
+    is_text_field_key, CodeActionC, CompletionItem, Ctx, FileEdits, Handled, LspCall, LspCallKind,
+    LspPos, LspRange, SignatureInfo, SignatureParam, TextEditC,
 };
 
 use ratatui::buffer::Buffer as Screen;
@@ -624,12 +624,12 @@ impl EditorPane {
     /// Keys of the popups that take them: the rename prompt takes every key, the code-action list
     /// and the completion popup take their navigation keys, and Esc closes the signature popup.
     /// Returns `None` for keys that go on to the text.
-    pub(crate) fn popup_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Option<Handled> {
+    pub(crate) fn language_popup_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Option<Handled> {
         if self.rename.is_some() {
-            return Some(self.rename_key(key, ctx));
+            return self.rename_key(key, ctx);
         }
         if self.actions.is_some() {
-            return Some(self.actions_key(key, ctx));
+            return self.actions_key(key, ctx);
         }
         if self.completion.is_some() {
             if let Some(handled) = self.completion_key(key) {
@@ -688,10 +688,8 @@ impl EditorPane {
         }
     }
 
-    fn actions_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
-        let Some(list) = self.actions.as_mut() else {
-            return Handled::No;
-        };
+    fn actions_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Option<Handled> {
+        let list = self.actions.as_mut()?;
         match key.code {
             KeyCode::Up => move_in_window(&mut list.selected, &mut list.top, list.items.len(), -1),
             KeyCode::Down => move_in_window(&mut list.selected, &mut list.top, list.items.len(), 1),
@@ -716,9 +714,9 @@ impl EditorPane {
                     }
                 }
             }
-            _ => {}
+            _ => return None,
         }
-        Handled::Yes
+        Some(Handled::Yes)
     }
 
     /// Applies a chosen code action: its edit goes through the app, its command to the server.
@@ -760,10 +758,8 @@ impl EditorPane {
         self.rename = Some(name);
     }
 
-    fn rename_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
-        let Some(text) = self.rename.as_mut() else {
-            return Handled::No;
-        };
+    fn rename_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Option<Handled> {
+        let text = self.rename.as_mut()?;
         match key.code {
             KeyCode::Esc => self.rename = None,
             KeyCode::Backspace => {
@@ -783,9 +779,10 @@ impl EditorPane {
                     self.request_rename(name, ctx);
                 }
             }
-            _ => {}
+            _ if is_text_field_key(&key) => {}
+            _ => return None,
         }
-        Handled::Yes
+        Some(Handled::Yes)
     }
 
     fn request_rename(&mut self, name: String, ctx: &mut Ctx) {
@@ -857,7 +854,10 @@ mod tests {
         }));
         let mut ctx = Ctx::new();
         let key = |pane: &mut EditorPane, code: KeyCode, ctx: &mut Ctx| {
-            pane.handle_key(KeyEvent::new(code, KeyModifiers::NONE), ctx);
+            let key = KeyEvent::new(code, KeyModifiers::NONE);
+            if pane.popup_key(key, ctx) == Handled::No {
+                pane.handle_key(key, ctx);
+            }
         };
         for c in "é us".chars() {
             key(&mut pane, KeyCode::Char(c), &mut ctx);
@@ -965,7 +965,10 @@ mod tests {
 
     fn press(pane: &mut EditorPane, code: KeyCode, mods: KeyModifiers) -> Ctx {
         let mut ctx = Ctx::new();
-        pane.handle_key(KeyEvent::new(code, mods), &mut ctx);
+        let key = KeyEvent::new(code, mods);
+        if pane.popup_key(key, &mut ctx) == Handled::No {
+            pane.handle_key(key, &mut ctx);
+        }
         ctx
     }
 

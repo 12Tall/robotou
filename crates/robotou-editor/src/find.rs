@@ -12,7 +12,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span as TextSpan};
 use ratatui::widgets::{Paragraph, Widget};
 use robotou_core::t;
-use robotou_core::{Ctx, Handled};
+use robotou_core::{is_text_field_key, Ctx, Handled};
 
 use crate::buffer::Buffer;
 use crate::search::{to_char_ranges, Matcher};
@@ -287,7 +287,7 @@ impl EditorPane {
     }
 
     /// Changes the query or the replacement after a typed char or backspace.
-    fn edit_field(&mut self, edit: impl FnOnce(&mut String)) {
+    pub(crate) fn edit_field(&mut self, edit: impl FnOnce(&mut String)) {
         let field = self.find.field;
         match field {
             Field::Find => {
@@ -355,16 +355,15 @@ impl EditorPane {
                 self.edit_field(|s| s.push(c));
                 Handled::Yes
             }
+            _ if is_text_field_key(&key) => Handled::Yes,
             _ => return None,
         };
         Some(handled)
     }
 
-    /// Keys while the go-to-line prompt is open. Every key is used by the prompt.
-    pub(crate) fn goto_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
-        let Some(text) = self.goto.as_mut() else {
-            return Handled::No;
-        };
+    /// Keys while the go-to-line prompt is open. Returns `None` for unrelated chords.
+    pub(crate) fn goto_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Option<Handled> {
+        let text = self.goto.as_mut()?;
         match key.code {
             KeyCode::Esc => self.goto = None,
             KeyCode::Backspace => {
@@ -374,7 +373,7 @@ impl EditorPane {
             KeyCode::Enter => {
                 let line = text.clone();
                 if line.trim().is_empty() {
-                    return Handled::Yes;
+                    return Some(Handled::Yes);
                 }
                 match parse_goto(&line) {
                     Some(_) => {
@@ -384,9 +383,10 @@ impl EditorPane {
                     None => ctx.notify(t!("not a line number: {line}", line)),
                 }
             }
-            _ => {}
+            _ if is_text_field_key(&key) => {}
+            _ => return None,
         }
-        Handled::Yes
+        Some(Handled::Yes)
     }
 
     /// Moves the cursor to `line[:col]` (counted from 1), clamped to the text. Clears any

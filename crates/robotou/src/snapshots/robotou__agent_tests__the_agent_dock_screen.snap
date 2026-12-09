@@ -1,15 +1,14 @@
 ---
 source: crates/robotou/src/agent_tests.rs
-assertion_line: 226
 expression: screen(&mut app)
 ---
 " File Edit View Go Run Help │  1 code   2 web   3 otp   4   files   git   db   mail   term   agent  "
 " files ────── +  +/  ⟳  .* ┐ editor ───────────────────────┐ agent ─────────────────────────── +  ■ "
-" ▾ 🗁 project               │ Welcome to robotou.           │  What is robotou? ×                    "
-" │ ▸ 🗀 src                 │                               │ ◆ claude-opus-5-5 · med                "
-" │   ⚑ .gitignore          │ Start                         │ you › What is robotou?                 "
-" │   🗎 README.md           │   Open folder…                │                                        "
-"                           │   Connect to host…            │ ◆ robotou                              "
+"   ..                      │ Welcome to robotou.           │  What is robotou? ×                    "
+" ▾ 🗁 project               │                               │ ◆ claude-opus-5-5 · med                "
+" │ ▸ 🗀 src                 │ Start                         │ you › What is robotou?                 "
+" │   ⚑ .gitignore          │   Open folder…                │                                        "
+" │   🗎 README.md           │   Connect to host…            │ ◆ robotou                              "
 "                           │   Recent workspaces…      Alt+│                                        "
 "                           │                               │   A terminal workspace with an agent   "
 "                           │ Ctrl+Shift+N   search files, a│   dock.                                "
@@ -18,8 +17,8 @@ expression: screen(&mut app)
 "                           │ Alt+PgUp/PgDn  tabs           │   • terminal                           "
 "                           │ Alt+F12        terminal       │                                        "
 "                           │ top right      show files, git│                                        "
-"                           │ Ctrl+Q         quit           │                                        "
-"                           │                (Ctrl+Shift+Q /│                                        "
+"                           │ Alt+Q          quit           │                                        "
+"                           │                (Ctrl+Shift+Q a│                                        "
 "                           │                               │                                        "
 "                           │                               │                                        "
 "                           │                               │                                        "

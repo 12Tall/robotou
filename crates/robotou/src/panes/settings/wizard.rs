@@ -116,6 +116,7 @@ pub enum Outcome {
     Stay,
     Cancel,
     Save(Plan),
+    Ignored,
 }
 
 /// What to save.
@@ -455,7 +456,7 @@ impl Wizard {
                         self.problem = Some(e.to_string());
                     }
                 }
-                _ => {}
+                _ => return Outcome::Ignored,
             }
             return Outcome::Stay;
         }
@@ -464,7 +465,7 @@ impl Wizard {
                 KeyCode::Char('t') if self.testing.is_none() => self.test(),
                 KeyCode::Char('d') => self.make_default = !self.make_default,
                 KeyCode::Enter => return Outcome::Save(self.plan()),
-                _ => {}
+                _ => return Outcome::Ignored,
             }
             return Outcome::Stay;
         }
@@ -473,7 +474,11 @@ impl Wizard {
                 self.problem = Some(e.to_string());
             }
         } else if let Some(input) = self.input() {
-            input.key(key);
+            if !input.key(key) {
+                return Outcome::Ignored;
+            }
+        } else {
+            return Outcome::Ignored;
         }
         Outcome::Stay
     }

@@ -524,6 +524,79 @@ fn ctrl_f4_closes_an_editor_tab_while_there_are_several_then_the_pane() {
 }
 
 #[test]
+fn repeated_ctrl_f4_closes_a_dirty_editor_tab_and_an_intervening_key_disarms_it() {
+    let a = TempFile::new("dirty_f4_a.txt", "a\n");
+    let b = TempFile::new("dirty_f4_b.txt", "b\n");
+    let mut app = App::new_default();
+    app.execute("editor.open", vec![a.path.to_string_lossy().into_owned()])
+        .unwrap();
+    app.execute("editor.open", vec![b.path.to_string_lossy().into_owned()])
+        .unwrap();
+    press(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);
+
+    press(&mut app, KeyCode::F(4), KeyModifiers::CONTROL);
+    assert_eq!(app.panes[&app.focused_id()].sub_tab_count(), 2);
+    press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+    press(&mut app, KeyCode::F(4), KeyModifiers::CONTROL);
+    assert_eq!(
+        app.panes[&app.focused_id()]
+            .open_file_text(&b.path)
+            .as_deref(),
+        Some("xyb\n"),
+        "the intervening key disarmed the first close"
+    );
+
+    press(&mut app, KeyCode::F(4), KeyModifiers::CONTROL);
+    assert_eq!(app.panes[&app.focused_id()].sub_tab_count(), 1);
+    assert_eq!(
+        app.panes[&app.focused_id()]
+            .open_file_text(&a.path)
+            .as_deref(),
+        Some("a\n")
+    );
+    assert!(app.panes[&app.focused_id()]
+        .open_file_text(&b.path)
+        .is_none());
+}
+
+#[test]
+fn keys_taken_by_the_find_bar_disarm_a_pending_close() {
+    let a = TempFile::new("find_f4_a.txt", "a\n");
+    let b = TempFile::new("find_f4_b.txt", "xb\n");
+    let mut app = App::new_default();
+    app.execute("editor.open", vec![a.path.to_string_lossy().into_owned()])
+        .unwrap();
+    app.execute("editor.open", vec![b.path.to_string_lossy().into_owned()])
+        .unwrap();
+    press(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);
+
+    // The warning, then a replacement in the find bar, which is closed again.
+    press(&mut app, KeyCode::F(4), KeyModifiers::CONTROL);
+    press(&mut app, KeyCode::Char('r'), KeyModifiers::CONTROL);
+    press(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);
+    press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    let text = app.panes[&app.focused_id()].open_file_text(&b.path);
+    assert!(
+        text.as_deref().is_some_and(|text| text.contains('y')),
+        "{text:?}"
+    );
+
+    press(&mut app, KeyCode::F(4), KeyModifiers::CONTROL);
+    assert_eq!(
+        app.panes[&app.focused_id()].sub_tab_count(),
+        2,
+        "the changed file is still open after a new warning"
+    );
+    assert_eq!(app.panes[&app.focused_id()].open_file_text(&b.path), text);
+
+    press(&mut app, KeyCode::F(4), KeyModifiers::CONTROL);
+    assert_eq!(app.panes[&app.focused_id()].sub_tab_count(), 1);
+}
+
+#[test]
 fn close_file_and_next_tab_commands_reach_the_editor() {
     let a = TempFile::new("cmd_tab_a.txt", "a\n");
     let b = TempFile::new("cmd_tab_b.txt", "b\n");
@@ -606,11 +679,14 @@ fn alt_digits_are_jetbrains_tool_windows_and_ctrl_shift_f12_hides_them_all() {
     press(&mut app, KeyCode::Char('9'), KeyModifiers::ALT);
     assert_eq!(app.focus, Focus::Center);
     assert!(!app.ws.active_tab().docks.git);
-    // Alt+0 is the agent; Alt+2 is no longer bound.
+    // Alt+0 is the agent; Alt+2 opens and then closes the Sessions pane.
     press(&mut app, KeyCode::Char('0'), KeyModifiers::ALT);
     assert_eq!(app.focus, Focus::Dock(DockKind::Agent));
     press(&mut app, KeyCode::Char('2'), KeyModifiers::ALT);
-    assert_eq!(app.focus, Focus::Dock(DockKind::Agent));
+    assert_eq!(app.focus, Focus::Center);
+    assert_eq!(app.focused_kind(), PaneKind::Sessions);
+    press(&mut app, KeyCode::Char('2'), KeyModifiers::ALT);
+    assert!(app.find_center_pane(&PaneKind::Sessions).is_none());
     // Ctrl+Shift+F12 hides every panel, and brings back the same ones.
     let shown: Vec<DockKind> = DockKind::ALL
         .into_iter()
@@ -681,6 +757,26 @@ fn the_palette_lists_every_action_with_its_key_and_one_enter_runs_it() {
     open_actions(&mut app);
     assert_eq!(palette(&app).rows[0].label, "Split right");
     assert_eq!(palette(&app).rows[0].group, crate::palette::Group::Recent);
+}
+
+#[test]
+fn usage_explains_how_to_push_when_shift_is_not_reported() {
+    let usage = include_str!("../../../docs/usage.md");
+    assert!(usage
+        .contains("If Shift is not reported, open the palette, type `git push`, then press Enter"));
+}
+
+#[test]
+fn the_vscode_palette_does_not_show_ctrl_k_for_commit_in_the_editor() {
+    let mut app = App::new_default();
+    app.keymap = Keymap::vscode();
+    open_actions(&mut app);
+    let commit = palette(&app)
+        .rows
+        .iter()
+        .find(|row| row.label == "Git commit")
+        .expect("git commit is listed");
+    assert!(commit.key.is_empty(), "the editor uses Ctrl+K for hover");
 }
 
 #[test]
@@ -817,12 +913,12 @@ fn terminal_commands_reach_the_dock_while_it_is_hidden() {
     type_text(&mut app, "term new build");
     press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     assert!(
-        !app.ws.active_tab().docks.terminal,
-        "term new leaves the dock hidden"
+        app.ws.active_tab().docks.terminal,
+        "term new shows the dock"
     );
+    assert_eq!(app.focus, Focus::Dock(DockKind::Terminal));
     assert!(status_text(&app).is_none(), "no unknown-command message");
 
-    press(&mut app, KeyCode::F(12), KeyModifiers::ALT);
     assert!(
         screen(&mut app).contains(" 1 build"),
         "the new session is there"
@@ -890,7 +986,6 @@ fn the_palette_runs_the_focused_editor_s_save() {
 fn terminal_menu_r_prefills_the_rename_command_line() {
     let mut app = App::new_default();
     app.execute("term.new", vec!["first".into()]).unwrap();
-    press(&mut app, KeyCode::F(12), KeyModifiers::ALT);
     draw(&mut app);
     press(&mut app, KeyCode::F(10), KeyModifiers::SHIFT);
     press(&mut app, KeyCode::Char('r'), KeyModifiers::NONE);
@@ -946,6 +1041,111 @@ fn editor_find_goto_and_replace_keys_reach_the_pane() {
         screen(&mut app).contains("Replace:"),
         "Ctrl+R shows the replace row"
     );
+}
+
+#[test]
+fn go_to_line_keeps_text_input_out_of_the_file() {
+    let file = TempFile::new("goto-input.txt", "first\nsecond\n");
+    let mut app = App::new_default();
+    app.execute(
+        "editor.open",
+        vec![file.path.to_string_lossy().into_owned()],
+    )
+    .unwrap();
+
+    press(&mut app, KeyCode::Char('g'), KeyModifiers::CONTROL);
+    press(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Delete, KeyModifiers::NONE);
+    app.handle_paste("not a line");
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+
+    assert_eq!(
+        app.panes[&app.focused_id()]
+            .open_file_text(&file.path)
+            .as_deref(),
+        Some("first\nsecond\n")
+    );
+    assert_eq!(
+        std::fs::read_to_string(&file.path).unwrap(),
+        "first\nsecond\n"
+    );
+}
+
+#[test]
+fn an_open_editor_find_bar_dispatches_bindings_before_editing() {
+    let file = TempFile::new("find-bindings.txt", "first line\nsecond line\n");
+    let mut app = App::new_default();
+    app.execute(
+        "editor.open",
+        vec![file.path.to_string_lossy().into_owned()],
+    )
+    .unwrap();
+    app.keymap
+        .merge_toml("[[bind]]\nkey='ctrl+y'\ncommand='palette.open'")
+        .unwrap();
+    press(&mut app, KeyCode::Char('f'), KeyModifiers::CONTROL);
+
+    press(
+        &mut app,
+        KeyCode::Char('a'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    );
+    assert!(matches!(app.mode, Mode::Palette(_)));
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+
+    press(&mut app, KeyCode::Char('y'), KeyModifiers::CONTROL);
+    assert!(matches!(app.mode, Mode::Palette(_)));
+    assert_eq!(
+        app.panes[&app.focused_id()]
+            .open_file_text(&file.path)
+            .as_deref(),
+        Some("first line\nsecond line\n")
+    );
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+
+    type_text(&mut app, "first");
+    assert!(
+        screen(&mut app).contains("1/1"),
+        "typing still reaches find"
+    );
+    press(
+        &mut app,
+        KeyCode::Char('r'),
+        KeyModifiers::ALT | KeyModifiers::SHIFT,
+    );
+    assert!(
+        screen(&mut app).contains("1/1"),
+        "Alt+Shift+R stays with find"
+    );
+}
+
+#[test]
+fn an_open_find_bar_keeps_alt_shift_r_for_regex() {
+    for (code, modifiers) in [
+        (KeyCode::Char('r'), KeyModifiers::ALT | KeyModifiers::SHIFT),
+        (KeyCode::Char('R'), KeyModifiers::ALT),
+    ] {
+        let file = TempFile::new("find-regex.txt", "a. ab\n");
+        let mut app = App::new_default();
+        app.execute(
+            "editor.open",
+            vec![file.path.to_string_lossy().into_owned()],
+        )
+        .unwrap();
+        app.keymap
+            .merge_toml("[[bind]]\nkey='alt+shift+r'\ncommand='messages.show'")
+            .unwrap();
+        press(&mut app, KeyCode::Char('f'), KeyModifiers::CONTROL);
+        type_text(&mut app, "a.");
+        assert!(screen(&mut app).contains("1/1"));
+        press(&mut app, code, modifiers);
+        let shown = screen(&mut app);
+        assert!(shown.contains("Find:") && shown.contains("1/2"), "{shown}");
+    }
 }
 
 #[test]
@@ -1037,11 +1237,17 @@ fn git_commit_without_a_message_says_so() {
 }
 
 #[test]
-fn ctrl_k_prefills_the_commit_command_line() {
+fn git_shortcuts_wait_in_the_palette_for_confirmation() {
     let mut app = App::new_default();
-    app.execute("panel.toggle_git", Vec::new()).unwrap();
     press(&mut app, KeyCode::Char('k'), KeyModifiers::CONTROL);
-    assert_eq!(palette(&app).text(), ">commit ");
+    assert_eq!(palette(&app).text(), ">git commit ");
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    press(
+        &mut app,
+        KeyCode::Char('k'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    );
+    assert_eq!(palette(&app).text(), ">git push");
 }
 
 #[test]
@@ -1497,6 +1703,31 @@ fn slash_web_searches_with_the_configured_engine() {
     press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     wait_for(&mut app, |app| screen(app).contains("results for rust"));
     assert!(screen(&mut app).contains("/search?q=rust"));
+}
+
+#[test]
+fn an_open_browser_address_bar_dispatches_bindings_before_page_keys() {
+    let mut app = App::new_default();
+    app.execute("browser.open", vec!["about:home".into()])
+        .unwrap();
+    app.execute("browser.focus_address", Vec::new()).unwrap();
+    app.keymap
+        .merge_toml("[[bind]]\nkey='ctrl+y'\ncommand='palette.open'")
+        .unwrap();
+
+    press(&mut app, KeyCode::Char('a'), KeyModifiers::ALT);
+    assert!(matches!(app.mode, Mode::Palette(_)));
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+
+    press(&mut app, KeyCode::Char('y'), KeyModifiers::CONTROL);
+    assert!(matches!(app.mode, Mode::Palette(_)));
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    let shown = screen(&mut app);
+    assert!(shown.contains("about:home") && !shown.contains("about:homey"));
+
+    press(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+    type_text(&mut app, "unique-address");
+    assert!(screen(&mut app).contains("unique-address"));
 }
 
 #[test]
@@ -1995,6 +2226,379 @@ fn workspace_open_switches_to_the_folders_own_session() {
     );
     assert_eq!(std::fs::canonicalize(to.folder.unwrap()).unwrap(), folder);
     assert!(app.quit, "the main loop starts the folder");
+}
+
+/// `path` as robotou names a folder it opens: Windows also has short names (`RUNNER~1`).
+fn real_path(path: &std::path::Path) -> PathBuf {
+    crate::workspaces::strip_verbatim(std::fs::canonicalize(path).unwrap())
+}
+
+#[test]
+fn workspace_parent_asks_for_unsaved_text_then_selects_the_folder_left() {
+    let parent = tempfile::tempdir().unwrap();
+    let child = parent.path().join("child");
+    std::fs::create_dir(&child).unwrap();
+    let file = child.join("note.txt");
+    std::fs::write(&file, "saved\n").unwrap();
+    let mut app = App::new_with_root(&child);
+    app.open_file(file);
+    app.execute("editor.insert_text", vec!["unsaved ".into()])
+        .unwrap();
+
+    app.execute("workspace.parent", Vec::new()).unwrap();
+    assert!(app.switch_to.is_none());
+    assert!(
+        status_text(&app)
+            .unwrap_or_default()
+            .starts_with("unsaved files:"),
+        "the ordinary workspace warning is used"
+    );
+
+    app.execute("workspace.parent", Vec::new()).unwrap();
+    let switched = app.switch_to.expect("the second command switches");
+    assert_eq!(switched.folder, Some(real_path(parent.path())));
+    assert_eq!(switched.select, Some(real_path(&child)));
+}
+
+#[test]
+fn enter_on_parent_twice_confirms_the_named_unsaved_file() {
+    let parent = tempfile::tempdir().unwrap();
+    let child = parent.path().join("child");
+    std::fs::create_dir(&child).unwrap();
+    let file = child.join("note.txt");
+    std::fs::write(&file, "saved\n").unwrap();
+    let mut app = App::new_with_root(&child);
+    app.open_file(file);
+    app.execute("editor.insert_text", vec!["unsaved ".into()])
+        .unwrap();
+    press(&mut app, KeyCode::Char('1'), KeyModifiers::ALT);
+    press(&mut app, KeyCode::Home, KeyModifiers::NONE);
+
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(app.switch_to.is_none());
+    assert!(status_text(&app).unwrap_or_default().contains("note.txt"));
+
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(
+        app.switch_to.and_then(|switch| switch.folder),
+        Some(real_path(parent.path()))
+    );
+}
+
+#[test]
+fn another_key_cancels_parent_confirmation() {
+    let parent = tempfile::tempdir().unwrap();
+    let child = parent.path().join("child");
+    std::fs::create_dir(&child).unwrap();
+    let file = child.join("note.txt");
+    std::fs::write(&file, "saved\n").unwrap();
+    let mut app = App::new_with_root(&child);
+    app.open_file(file);
+    app.execute("editor.insert_text", vec!["unsaved ".into()])
+        .unwrap();
+    press(&mut app, KeyCode::Char('1'), KeyModifiers::ALT);
+    press(&mut app, KeyCode::Home, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+
+    press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Home, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+
+    assert!(app.switch_to.is_none());
+    assert!(status_text(&app).unwrap_or_default().contains("note.txt"));
+}
+
+#[test]
+fn parent_and_quit_questions_do_not_confirm_each_other() {
+    let parent = tempfile::tempdir().unwrap();
+    let child = parent.path().join("child");
+    std::fs::create_dir(&child).unwrap();
+    let file = child.join("note.txt");
+    std::fs::write(&file, "saved\n").unwrap();
+    let mut app = App::new_with_root(&child);
+    app.open_file(file);
+    app.execute("editor.insert_text", vec!["unsaved ".into()])
+        .unwrap();
+
+    app.execute("workspace.parent", Vec::new()).unwrap();
+    app.execute("app.quit", Vec::new()).unwrap();
+    assert!(!app.quit);
+    assert!(status_text(&app)
+        .unwrap_or_default()
+        .contains("quit again to confirm"));
+
+    app.execute("workspace.parent", Vec::new()).unwrap();
+    assert!(app.switch_to.is_none());
+    assert!(status_text(&app).unwrap_or_default().contains("note.txt"));
+}
+
+#[test]
+fn a_second_double_click_on_parent_confirms_the_named_unsaved_file() {
+    let parent = tempfile::tempdir().unwrap();
+    let child = parent.path().join("child");
+    std::fs::create_dir(&child).unwrap();
+    let file = child.join("note.txt");
+    std::fs::write(&file, "saved\n").unwrap();
+    let mut app = App::new_with_root(&child);
+    app.open_file(file);
+    app.execute("editor.insert_text", vec!["unsaved ".into()])
+        .unwrap();
+    screen(&mut app);
+    let inner = app.pane_inner(app.docks.files).unwrap();
+    let at = Instant::now();
+    let click_parent = |app: &mut App, at: Instant| {
+        app.handle_mouse_at(
+            mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                inner.x + 1,
+                inner.y,
+            ),
+            at,
+        );
+        app.handle_mouse_at(
+            mouse(MouseEventKind::Up(MouseButton::Left), inner.x + 1, inner.y),
+            at + Duration::from_millis(20),
+        );
+    };
+
+    click_parent(&mut app, at);
+    click_parent(&mut app, at + Duration::from_millis(100));
+    assert!(app.switch_to.is_none());
+    assert!(status_text(&app).unwrap_or_default().contains("note.txt"));
+
+    click_parent(&mut app, at + Duration::from_secs(1));
+    click_parent(
+        &mut app,
+        at + Duration::from_secs(1) + Duration::from_millis(100),
+    );
+    assert_eq!(
+        app.switch_to.and_then(|switch| switch.folder),
+        Some(real_path(parent.path()))
+    );
+}
+
+#[test]
+fn quit_confirmation_survives_its_key_or_mouse_action_after_a_parent_question() {
+    for by_mouse in [false, true] {
+        let parent = tempfile::tempdir().unwrap();
+        let child = parent.path().join(if by_mouse { "mouse" } else { "keys" });
+        std::fs::create_dir(&child).unwrap();
+        let file = child.join("note.txt");
+        std::fs::write(&file, "saved\n").unwrap();
+        let mut app = App::new_with_root(&child);
+        app.open_file(file);
+        app.execute("editor.insert_text", vec!["unsaved ".into()])
+            .unwrap();
+        press(&mut app, KeyCode::Char('1'), KeyModifiers::ALT);
+        press(&mut app, KeyCode::Home, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(status_text(&app).unwrap_or_default().contains("note.txt"));
+
+        for attempt in 0..2 {
+            if by_mouse {
+                screen(&mut app);
+                let file_menu = rect_of(&app, &Hit::Menu(0));
+                click(&mut app, file_menu.x + 1, file_menu.y);
+                let (area, row) = match &app.mode {
+                    Mode::Context(menu) => (
+                        menu.area(app.screen),
+                        menu.items
+                            .iter()
+                            .position(|item| item.command.as_str() == "app.quit")
+                            .unwrap(),
+                    ),
+                    other => panic!("no File menu: {other:?}"),
+                };
+                click(&mut app, area.x + 2, area.y + 1 + row as u16);
+            } else {
+                press(&mut app, KeyCode::Char('f'), KeyModifiers::ALT);
+                let quit = match &app.mode {
+                    Mode::Context(menu) => menu
+                        .items
+                        .iter()
+                        .find(|item| item.command.as_str() == "app.quit")
+                        .and_then(|item| item.key.chars().next())
+                        .unwrap(),
+                    other => panic!("no File menu: {other:?}"),
+                };
+                press(&mut app, KeyCode::Char(quit), KeyModifiers::NONE);
+            }
+            assert_eq!(app.quit, attempt == 1);
+        }
+    }
+}
+
+#[test]
+fn workspace_switch_confirmation_survives_its_key_or_mouse_action_after_a_parent_question() {
+    for by_mouse in [false, true] {
+        let parent = tempfile::tempdir().unwrap();
+        let child = parent.path().join(if by_mouse { "mouse" } else { "keys" });
+        let other = parent.path().join("other");
+        std::fs::create_dir(&child).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let file = child.join("note.txt");
+        std::fs::write(&file, "saved\n").unwrap();
+        let mut app = App::new_with_root(&child);
+        app.open_file(file);
+        app.execute("editor.insert_text", vec!["unsaved ".into()])
+            .unwrap();
+        press(&mut app, KeyCode::Char('1'), KeyModifiers::ALT);
+        press(&mut app, KeyCode::Home, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(status_text(&app).unwrap_or_default().contains("note.txt"));
+
+        let choice = crate::workspaces::Choice::Recent {
+            place: crate::workspaces::Place::Local(other.clone()),
+            current: false,
+        };
+        for attempt in 0..2 {
+            app.mode = Mode::Workspaces(crate::workspaces::PickerState {
+                choices: vec![choice.clone()],
+                ..Default::default()
+            });
+            if by_mouse {
+                screen(&mut app);
+                let area = ui::popup_area(app.screen);
+                click(&mut app, area.x + 2, area.y + 2);
+            } else {
+                press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            }
+            assert_eq!(app.switch_to.is_some(), attempt == 1);
+        }
+        assert_eq!(
+            app.switch_to.and_then(|switch| switch.folder),
+            Some(real_path(&other))
+        );
+    }
+}
+
+#[test]
+fn quit_and_workspace_switch_questions_do_not_confirm_each_other() {
+    let parent = tempfile::tempdir().unwrap();
+    let child = parent.path().join("child");
+    let other = parent.path().join("other");
+    std::fs::create_dir(&child).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    let file = child.join("note.txt");
+    std::fs::write(&file, "saved\n").unwrap();
+    let mut app = App::new_with_root(&child);
+    app.open_file(file);
+    app.execute("editor.insert_text", vec!["unsaved ".into()])
+        .unwrap();
+    press(&mut app, KeyCode::Char('1'), KeyModifiers::ALT);
+    press(&mut app, KeyCode::Home, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+
+    let choice = crate::workspaces::Choice::Recent {
+        place: crate::workspaces::Place::Local(other),
+        current: false,
+    };
+    app.mode = Mode::Workspaces(crate::workspaces::PickerState {
+        choices: vec![choice.clone()],
+        ..Default::default()
+    });
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(app.switch_to.is_none());
+
+    press(&mut app, KeyCode::Char('f'), KeyModifiers::ALT);
+    let quit = match &app.mode {
+        Mode::Context(menu) => menu
+            .items
+            .iter()
+            .find(|item| item.command.as_str() == "app.quit")
+            .and_then(|item| item.key.chars().next())
+            .unwrap(),
+        other => panic!("no File menu: {other:?}"),
+    };
+    press(&mut app, KeyCode::Char(quit), KeyModifiers::NONE);
+    assert!(!app.quit);
+    assert!(status_text(&app)
+        .unwrap_or_default()
+        .contains("quit again to confirm"));
+
+    app.mode = Mode::Workspaces(crate::workspaces::PickerState {
+        choices: vec![choice],
+        ..Default::default()
+    });
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(app.switch_to.is_none());
+    assert!(status_text(&app)
+        .unwrap_or_default()
+        .contains("choose it again"));
+}
+
+#[test]
+fn going_up_from_git_keeps_it_hidden_and_selects_the_parent_root() {
+    let parent = tempfile::tempdir().unwrap();
+    let git = parent.path().join(".git");
+    std::fs::create_dir(&git).unwrap();
+    let mut app = App::new_with_root(&git);
+    press(&mut app, KeyCode::Char('1'), KeyModifiers::ALT);
+    press(&mut app, KeyCode::Home, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    let selected = app
+        .switch_to
+        .as_ref()
+        .and_then(|switch| switch.select.clone())
+        .expect("the departed folder");
+
+    let mut pane = robotou_files::FilesPane::new(parent.path());
+    pane.reveal(selected);
+    assert!(pane.wait_idle(Duration::from_secs(10)));
+    let state = robotou_core::Pane::save_state(&pane);
+    assert_eq!(state["selected"], "");
+}
+
+#[test]
+fn parent_row_is_not_previewed_or_opened_outside() {
+    let project = tempfile::tempdir().unwrap();
+    let child = project.path().join("child");
+    std::fs::create_dir(&child).unwrap();
+    let mut app = App::new_with_root(&child);
+    press(&mut app, KeyCode::Char('1'), KeyModifiers::ALT);
+    press(&mut app, KeyCode::Home, KeyModifiers::NONE);
+
+    assert_eq!(
+        app.execute("file.preview", Vec::new())
+            .unwrap_err()
+            .to_string(),
+        "focus a file or give its path"
+    );
+    assert_eq!(
+        app.execute("file.open_outside", Vec::new())
+            .unwrap_err()
+            .to_string(),
+        "focus a file or give its path"
+    );
+    assert!(app.outside_job.is_none());
+}
+
+#[test]
+fn workspace_parent_reports_a_top_or_an_unknown_root() {
+    let fixture = Fixture::new();
+    let backend = std::sync::Arc::new(robotou_core::workspace_fs::LocalBackend::new(
+        &fixture.root(),
+    ));
+    let mut app = App::new_default();
+    app.panes.insert(
+        app.docks.files,
+        Box::new(robotou_files::FilesPane::with_backend(
+            std::path::Path::new("/"),
+            backend.clone(),
+        )),
+    );
+    app.execute("workspace.parent", Vec::new()).unwrap();
+    assert_eq!(status_text(&app), Some("there is no parent folder"));
+
+    app.panes.insert(
+        app.docks.files,
+        Box::new(robotou_files::FilesPane::with_backend(
+            std::path::Path::new("relative"),
+            backend,
+        )),
+    );
+    app.execute("workspace.parent", Vec::new()).unwrap();
+    assert_eq!(status_text(&app), Some("the parent folder is not known"));
 }
 
 #[test]
@@ -2686,6 +3290,19 @@ fn a_toolbar_button_runs_its_command_in_its_pane() {
 }
 
 #[test]
+fn git_toolbar_tooltips_show_the_effective_safe_shortcuts() {
+    let mut app = App::new_default();
+    app.execute("panel.toggle_git", Vec::new()).unwrap();
+    draw(&mut app);
+    let git = app.docks.git;
+    for (index, key) in [(1, "Ctrl+K"), (2, "Ctrl+Shift+K")] {
+        let button = rect_of(&app, &Hit::Tool(git, index));
+        let tip = app.tooltip_at((button.x, button.y)).unwrap().join(" ");
+        assert!(tip.contains(key), "{tip}");
+    }
+}
+
+#[test]
 fn resting_the_pointer_shows_a_tooltip_that_a_move_or_a_key_takes_away() {
     let mut app = App::new_default();
     draw(&mut app);
@@ -2775,8 +3392,10 @@ fn a_pane_gives_the_tooltip_for_the_cell_under_the_pointer() {
     draw(&mut app);
     let files = app.docks.files;
     let inner = app.pane_inner(files).unwrap();
-    // The first row is the root: its full path.
+    // The first row is the parent, then the root with its full path.
     let tip = app.tooltip_at((inner.x + 2, inner.y)).unwrap();
+    assert_eq!(tip[0], "..");
+    let tip = app.tooltip_at((inner.x + 2, inner.y + 1)).unwrap();
     assert_eq!(tip[0], app.files_root().display().to_string());
     // On the border, nothing.
     assert_eq!(app.tooltip_at((inner.x + 2, inner.y - 1)), None);

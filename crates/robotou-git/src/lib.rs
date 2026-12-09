@@ -614,7 +614,7 @@ impl GitPane {
         }
     }
 
-    /// Ctrl+Shift+K or Alt+K: push.
+    /// Pushes to the configured upstream.
     fn push(&mut self, ctx: &mut Ctx) {
         self.submit(GitJob::Push, ctx);
     }
@@ -896,6 +896,9 @@ impl Pane for GitPane {
 
     fn run_command(&mut self, id: &str, args: &[String], ctx: &mut Ctx) -> bool {
         match id {
+            "git.commit" if args == ["--prompt"] => {
+                ctx.run("cmdline.prefill", vec!["git commit ".into()])
+            }
             "git.commit" => {
                 let msg = args.join(" ");
                 if msg.trim().is_empty() {
@@ -903,6 +906,9 @@ impl Pane for GitPane {
                 } else {
                     self.submit(GitJob::Commit { msg }, ctx);
                 }
+            }
+            "git.push" if args == ["--confirm"] => {
+                ctx.run("cmdline.prefill", vec!["git push".into()])
             }
             "git.push" => self.push(ctx),
             "git.refresh" => {

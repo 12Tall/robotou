@@ -82,6 +82,31 @@ fn places(answer: &str, root: &Path, pattern: &Regex) -> (Vec<(Location, String)
 impl App {
     /// `project find [--regex] <text>`; without a text, the command line to type it on.
     pub(crate) fn find_in_files(&mut self, args: &[String]) {
+        if args == ["--focus-last"] {
+            let prefix = t!("Find: {text}", text = "");
+            let last = self
+                .ws
+                .active_tab()
+                .layout
+                .pane_ids()
+                .into_iter()
+                .find(|id| {
+                    self.panes.get(id).is_some_and(|pane| {
+                        pane.kind() == robotou_core::PaneKind::Usages
+                            && pane.title().starts_with(&prefix)
+                    })
+                });
+            if let Some(id) = last {
+                if self.focus == crate::app::Focus::Center && self.ws.active_tab().focus == id {
+                    self.run_command("pane.close", Vec::new());
+                } else {
+                    self.focus_pane(id);
+                }
+            } else {
+                self.prefill_cmdline(&["project find ".to_string()]);
+            }
+            return;
+        }
         let Some((text, source)) = pattern(args) else {
             return self.prefill_cmdline(&["project find ".to_string()]);
         };
@@ -234,8 +259,14 @@ mod tests {
             .values()
             .any(|p| p.open_file_text(&file).is_some()));
 
-        // Without a text the command line opens, to type it.
-        app.execute("project.find", Vec::new()).unwrap();
+        // Alt+3 returns to the last results, then hides them when they are focused.
+        app.handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::ALT));
+        assert_eq!(app.focused_id(), list);
+        app.handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::ALT));
+        assert!(!app.panes.contains_key(&list));
+
+        // Without open results Alt+3 opens the command line to type a search.
+        app.handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::ALT));
         assert!(
             matches!(&app.mode, crate::modes::Mode::Palette(st) if st.query() == "project find ")
         );

@@ -350,6 +350,8 @@ impl PickerState {
 pub struct Switch {
     pub session: String,
     pub folder: Option<PathBuf>,
+    /// A folder to select in the new workspace's files panel.
+    pub select: Option<PathBuf>,
 }
 
 impl App {
@@ -401,7 +403,9 @@ impl App {
             Choice::Recent {
                 place: Place::Remote { target, root },
                 ..
-            } => self.remote_open_at(&target, Some(root)),
+            } => {
+                self.remote_open_at(&target, Some(root));
+            }
             Choice::Session { name, root } => {
                 if name == self.session_name {
                     return self.notify(t!("session {name} is open", name));
@@ -409,6 +413,7 @@ impl App {
                 self.switch_workspace(Switch {
                     session: name,
                     folder: root.filter(|r| r.is_dir()),
+                    select: None,
                 });
             }
         }
@@ -454,26 +459,99 @@ impl App {
         state.selected = state.selected.min(state.matches().len().saturating_sub(1));
     }
 
+    /// The parent folder of the current workspace. A relative local root is not enough to know
+    /// where its parent really is.
+    fn parent_place(&self) -> Result<Option<Place>, ()> {
+        match self.workspace_place() {
+            Place::Local(root) => std::fs::canonicalize(root)
+                .map(strip_verbatim)
+                .map_err(|_| ())
+                .map(|root| root.parent().map(|path| Place::Local(path.to_path_buf()))),
+            Place::Remote { target, root } => remote_parent_root(
+                &root,
+                self.remote.workspace.as_ref().is_some_and(|ws| ws.windows),
+            )
+            .map(|parent| parent.map(|root| Place::Remote { target, root })),
+        }
+    }
+
+    fn prefill_open_place(&mut self, place: Place) {
+        match place {
+            Place::Local(start) => {
+                let mut text = tilde(&start);
+                if !text.ends_with('/') {
+                    text.push('/');
+                }
+                self.run_command("cmdline.prefill", vec![format!("workspace open {text}")]);
+            }
+            Place::Remote { target, root } => {
+                let end = if root.ends_with('/') { "" } else { "/" };
+                self.run_command(
+                    "cmdline.prefill",
+                    vec![format!("remote open {target} {root}{end}")],
+                );
+            }
+        }
+    }
+
     /// Open folder…: the command line, ready for a folder, with folders completed as typed. In
     /// a remote workspace, a folder on the same host.
     pub(crate) fn prompt_open_folder(&mut self) {
-        let start = match self.workspace_place() {
-            Place::Local(root) => root.parent().map(Path::to_path_buf).unwrap_or(root),
-            Place::Remote { target, root } => {
-                let parent = match root.trim_end_matches('/').rsplit_once('/') {
-                    Some(("", _)) | None => "/",
-                    Some((parent, _)) => parent,
-                };
-                let parent = parent.trim_end_matches('/');
-                let line = format!("remote open {target} {parent}/");
-                return self.run_command("cmdline.prefill", vec![line]);
-            }
-        };
-        let mut text = tilde(&start);
-        if !text.ends_with('/') {
-            text.push('/');
+        let start = self
+            .parent_place()
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| self.workspace_place());
+        self.prefill_open_place(start);
+    }
+
+    pub(crate) fn keep_workspace_parent_confirmation(&mut self) {
+        if self.repeating_workspace_parent {
+            self.workspace_parent_armed = true;
         }
-        self.run_command("cmdline.prefill", vec![format!("workspace open {text}")]);
+    }
+
+    /// `workspace parent`: opens the parent as the workspace and selects this folder there.
+    pub(crate) fn workspace_parent(&mut self) {
+        let confirming = std::mem::take(&mut self.repeating_workspace_parent);
+        self.workspace_parent_armed = false;
+        self.quit_armed = false;
+        self.workspace_switch_armed = false;
+        let current = self.workspace_place();
+        let parent = match self.parent_place() {
+            Err(()) => return self.notify(t!("the parent folder is not known")),
+            Ok(None) => return self.notify(t!("there is no parent folder")),
+            Ok(Some(parent)) => parent,
+        };
+        match (current, parent) {
+            (Place::Local(child), Place::Local(parent)) => {
+                let child = match std::fs::canonicalize(child).map(strip_verbatim) {
+                    Ok(child) => child,
+                    Err(_) => return self.notify(t!("the parent folder is not known")),
+                };
+                self.workspace_switch_armed = confirming;
+                self.workspace_open(&parent);
+                if let Some(switch) = &mut self.switch_to {
+                    switch.select = Some(child);
+                } else if self.workspace_switch_armed {
+                    self.workspace_switch_armed = false;
+                    self.workspace_parent_armed = true;
+                }
+            }
+            (
+                Place::Remote {
+                    root: child_root, ..
+                },
+                Place::Remote { target, root },
+            ) => {
+                let windows = self.remote.workspace.as_ref().is_some_and(|ws| ws.windows);
+                let Some(child) = remote_leaf(&child_root, windows) else {
+                    return self.notify(t!("the parent folder is not known"));
+                };
+                self.remote_open_parent_at(&target, root, child);
+            }
+            _ => unreachable!("a workspace and its parent have the same kind"),
+        }
     }
 
     /// `workspace open <folder>`: switches to the folder, with its own session (made fresh the
@@ -497,24 +575,26 @@ impl App {
         self.switch_workspace(Switch {
             session: session_for_folder(&folder),
             folder: Some(folder),
+            select: None,
         });
     }
 
     /// Leaves this workspace for `to`: like quitting (unsaved files are asked about first, and
     /// the session is saved), after which the main loop starts `to`.
     pub(crate) fn switch_workspace(&mut self, to: Switch) {
+        self.quit_armed = false;
         if self.replace_is_applying() {
             self.notify(t!("replacements are still being applied"));
             return;
         }
         let unsaved = self.unsaved_files();
-        let ask = !unsaved.is_empty() && !self.quit_armed;
+        let ask = !unsaved.is_empty() && !self.workspace_switch_armed;
         if let Err(message) = self.remote_workspace_ready_to_replace() {
             self.notify(message);
             return;
         }
         if ask {
-            self.quit_armed = true;
+            self.workspace_switch_armed = true;
             return self.notify(t!(
                 "unsaved files: {files} — choose it again to leave them",
                 files = unsaved.join(", ")
@@ -540,6 +620,76 @@ impl App {
         self.switch_to = Some(to);
         self.quit = true;
     }
+}
+
+/// The parent of an absolute path on a host. Windows roots are in SFTP form (`/C:/…`), but the
+/// forms users type are accepted too for old sessions and tests.
+pub(crate) fn remote_parent_root(root: &str, windows: bool) -> Result<Option<String>, ()> {
+    let path = if windows {
+        root.trim().replace('\\', "/")
+    } else {
+        root.trim().to_string()
+    };
+    if windows {
+        let without_slash = path.strip_prefix('/').unwrap_or(&path);
+        let drive = without_slash.as_bytes().get(1) == Some(&b':')
+            && without_slash
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphabetic);
+        if drive {
+            let drive = &without_slash[..2];
+            let rest = without_slash[2..].trim_matches('/');
+            if rest.is_empty() {
+                return Ok(None);
+            }
+            let parent = rest.rsplit_once('/').map_or("", |(parent, _)| parent);
+            return Ok(Some(if parent.is_empty() {
+                format!("/{drive}")
+            } else {
+                format!("/{drive}/{parent}")
+            }));
+        }
+        if path.starts_with("//") {
+            let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+            if parts.len() < 2 {
+                return Err(());
+            }
+            if parts.len() == 2 {
+                return Ok(None);
+            }
+            return Ok(Some(format!("//{}", parts[..parts.len() - 1].join("/"))));
+        }
+    }
+    if !path.starts_with('/') {
+        return Err(());
+    }
+    let path = path.trim_end_matches('/');
+    if path.is_empty() {
+        return Ok(None);
+    }
+    let parent = path.rsplit_once('/').map_or("", |(parent, _)| parent);
+    Ok(Some(if parent.is_empty() {
+        "/".into()
+    } else {
+        parent.into()
+    }))
+}
+
+fn remote_leaf(root: &str, windows: bool) -> Option<String> {
+    let root = root.trim_end_matches(if windows {
+        &['/', '\\'][..]
+    } else {
+        &['/'][..]
+    });
+    root.rsplit(if windows {
+        &['/', '\\'][..]
+    } else {
+        &['/'][..]
+    })
+    .next()
+    .filter(|part| !part.is_empty())
+    .map(str::to_string)
 }
 
 /// Windows' `\\?\C:\…` from canonicalize, as people write it.
@@ -584,6 +734,31 @@ mod tests {
         assert_eq!(tilde(&home), "~");
         assert_eq!(expand("~/src"), home.join("src"));
         assert_eq!(expand("/etc"), PathBuf::from("/etc"));
+    }
+
+    #[test]
+    fn host_parents_stop_at_roots_drives_and_shares() {
+        assert_eq!(
+            remote_parent_root("/home/deb/p", false),
+            Ok(Some("/home/deb".into()))
+        );
+        assert_eq!(remote_parent_root("/", false), Ok(None));
+        assert_eq!(
+            remote_parent_root(r"C:\work\app", true),
+            Ok(Some("/C:/work".into()))
+        );
+        assert_eq!(remote_parent_root("/C:/", true), Ok(None));
+        assert_eq!(remote_parent_root(r"\\server\share", true), Ok(None));
+        assert_eq!(remote_parent_root("relative", false), Err(()));
+        assert_eq!(
+            remote_parent_root(r"/srv/team\project", false),
+            Ok(Some("/srv".into()))
+        );
+        assert_eq!(
+            remote_leaf(r"/srv/team\project", false).as_deref(),
+            Some(r"team\project")
+        );
+        assert_eq!(remote_leaf(r"C:\work\app", true).as_deref(), Some("app"));
     }
 
     #[test]

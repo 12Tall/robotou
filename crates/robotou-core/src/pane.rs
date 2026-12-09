@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use ratatui::buffer::Buffer;
-use ratatui::crossterm::event::{KeyEvent, MouseEvent};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
 use ratatui::layout::Rect;
 use serde::{Deserialize, Serialize};
 
@@ -600,6 +600,19 @@ pub struct PageLoad {
     pub truncated: bool,
 }
 
+/// Whether a text field must keep this key from changing the text behind it.
+pub fn is_text_field_key(key: &KeyEvent) -> bool {
+    match key.code {
+        KeyCode::Char(_) => !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT),
+        KeyCode::Enter | KeyCode::Tab | KeyCode::BackTab | KeyCode::Backspace | KeyCode::Delete => {
+            !key.modifiers.contains(KeyModifiers::ALT)
+        }
+        _ => false,
+    }
+}
+
 /// The contract every pane implements.
 pub trait Pane {
     /// The kind of this pane.
@@ -614,6 +627,14 @@ pub trait Pane {
     fn render(&mut self, area: Rect, buf: &mut Buffer, focused: bool);
     /// Handles a key press while focused.
     fn handle_key(&mut self, _key: KeyEvent, _ctx: &mut Ctx) -> Handled {
+        Handled::No
+    }
+    /// Lets an open bar, form or popup take its own keys before keymap bindings.
+    fn popup_key(&mut self, _key: KeyEvent, _ctx: &mut Ctx) -> Handled {
+        Handled::No
+    }
+    /// Lets an open text field take pasted text before the pane behind it.
+    fn popup_paste(&mut self, _text: &str, _ctx: &mut Ctx) -> Handled {
         Handled::No
     }
     /// Handles a mouse event. `ev` is relative to the pane's inner area (the rectangle inside
