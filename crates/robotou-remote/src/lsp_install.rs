@@ -431,7 +431,8 @@ where
         .ok_or_else(|| t!("no installer is known for {language}", language))?;
     let info = host.info().map_err(|error| error.to_string())?;
     let platform = Platform::new(&info.os, &info.arch);
-    if host.can_install() {
+    let can_install = host.can_install();
+    if can_install {
         match host.install(language, None, cancel) {
             Ok(root) => return Ok(root),
             Err(error)
@@ -448,6 +449,17 @@ where
     if cancel.load(Ordering::Relaxed) {
         return Err(t!("language server installation cancelled"));
     }
+    if !can_install {
+        match spec.method {
+            InstallMethod::Npm { .. } | InstallMethod::Go { .. } => {
+                return Err(t!(
+                    "the robotou server on the host cannot install packages; run `remote server install` to upgrade it, or install the language server manually"
+                ));
+            }
+            InstallMethod::Manual(reason) => return Err(install::manual_note(reason)),
+            InstallMethod::Release => {}
+        }
+    }
     let pinned = install::release_asset(spec, &platform)
         .ok_or_else(|| install::unsupported_note(spec, &platform))?;
     let (asset, bytes) = download(&pinned)?;
@@ -455,7 +467,7 @@ where
     if cancel.load(Ordering::Relaxed) {
         return Err(t!("language server installation cancelled"));
     }
-    if !host.can_install() {
+    if !can_install {
         return copy_old_server(host, &info, spec, &asset, &bytes, cancel);
     }
     let windows = info.os == "windows";
@@ -742,6 +754,57 @@ mod tests {
     }
 
     #[test]
+    fn old_hosts_explain_that_npm_and_go_package_installation_need_server_support() {
+        for language in ["python", "go"] {
+            let host = FakeHost::new("linux", "x86_64", false, Err("unused".into()));
+            let downloads = AtomicU64::new(0);
+            let error = install_with(&host, language, &AtomicBool::new(false), &|_| {
+                downloads.fetch_add(1, Ordering::Relaxed);
+                Err("download started".into())
+            })
+            .unwrap_err();
+            assert!(error.contains("robotou server"), "{language}: {error}");
+            assert!(
+                error.contains("remote server install"),
+                "{language}: {error}"
+            );
+            assert!(error.contains("manually"), "{language}: {error}");
+            assert_eq!(downloads.load(Ordering::Relaxed), 0);
+            assert!(host.installs.lock().unwrap().is_empty());
+            assert!(host.files.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_supported_host_forwards_npm_errors_without_release_fallback() {
+        let host = FakeHost::new("linux", "x86_64", true, Err("npm failed on host".into()));
+        let downloads = AtomicU64::new(0);
+        let error = install_with(&host, "python", &AtomicBool::new(false), &|_| {
+            downloads.fetch_add(1, Ordering::Relaxed);
+            Err("download started".into())
+        })
+        .unwrap_err();
+        assert_eq!(error, "npm failed on host");
+        assert_eq!(downloads.load(Ordering::Relaxed), 0);
+        assert_eq!(*host.installs.lock().unwrap(), [None]);
+    }
+
+    #[test]
+    fn cancellation_precedes_the_old_host_package_capability_error() {
+        let host = FakeHost::new("linux", "x86_64", false, Err("unused".into()));
+        let downloads = AtomicU64::new(0);
+        let error = install_with(&host, "python", &AtomicBool::new(true), &|_| {
+            downloads.fetch_add(1, Ordering::Relaxed);
+            Err("download started".into())
+        })
+        .unwrap_err();
+        assert!(error.contains("cancelled"));
+        assert!(!error.contains("remote server install"));
+        assert_eq!(downloads.load(Ordering::Relaxed), 0);
+        assert!(host.installs.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn cancelling_the_host_install_does_not_start_the_fallback_download() {
         let mut host = FakeHost::new("linux", "x86_64", true, Err("cancelled".into()));
         host.cancel_on_direct = true;
@@ -792,12 +855,9 @@ mod tests {
     }
 
     #[test]
-    fn old_linux_and_windows_hosts_receive_verified_extracted_files() {
+    fn old_linux_and_windows_hosts_receive_verified_extracted_release_files() {
         for (os, arch) in [("linux", "x86_64"), ("windows", "x86_64")] {
             let host = FakeHost::new(os, arch, false, Err("unsupported".into()));
-            let spec = install::spec("rust").unwrap();
-            let platform = Platform::new(os, arch);
-            let mut asset = install::release_asset(spec, &platform).unwrap();
             let bytes = if os == "windows" {
                 let mut archive = Cursor::new(Vec::new());
                 {
@@ -814,15 +874,11 @@ mod tests {
             } else {
                 gzip_binary(b"server")
             };
-            asset.sha256 = digest(&bytes);
-            let root = copy_old_server(
-                &host,
-                &host.info,
-                spec,
-                &asset,
-                &bytes,
-                &AtomicBool::new(false),
-            )
+            let root = install_with(&host, "rust", &AtomicBool::new(false), &|asset| {
+                let mut asset = asset.clone();
+                asset.sha256 = digest(&bytes);
+                Ok((asset, bytes.clone()))
+            })
             .unwrap();
             assert!(root.contains("rust-analyzer"));
             assert!(host

@@ -428,7 +428,10 @@ impl LspManager {
             },
         );
         self.out.push(LspReply::Status {
-            message: t!("installing the {language} server…", language_owned),
+            message: t!(
+                "installing the {language} server…",
+                language = language_owned
+            ),
         });
     }
 

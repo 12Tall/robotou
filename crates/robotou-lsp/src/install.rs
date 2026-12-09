@@ -377,6 +377,282 @@ fn tool(name: &str) -> Option<PathBuf> {
     on_path(OsStr::new(name))
 }
 
+// Unix npm bins use an env-node shebang. Keep the selected interpreter available both to
+// the installer and to later launches, without changing the daemon or generic spawn paths.
+// Windows retains npm's own .cmd launchers and the existing PATHEXT lookup.
+#[cfg(unix)]
+mod npm_runtime {
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::time::Instant;
+
+    use super::*;
+
+    const PRIVATE_RUNTIME: &str = ".robotou-runtime";
+
+    pub(super) struct Runtime {
+        node: PathBuf,
+        npm: PathBuf,
+    }
+
+    fn absolute_env(name: &str) -> Option<PathBuf> {
+        std::env::var_os(name)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    }
+
+    fn fnm_roots() -> Vec<PathBuf> {
+        // An explicit root is authoritative, even when its default is missing or broken.
+        if let Some(root) = std::env::var_os("FNM_DIR").filter(|value| !value.is_empty()) {
+            let root = PathBuf::from(root);
+            return root.is_absolute().then_some(root).into_iter().collect();
+        }
+        let mut roots = Vec::new();
+        if let Some(data) = absolute_env("XDG_DATA_HOME") {
+            roots.push(data.join("fnm"));
+        }
+        if let Some(home) = absolute_env("HOME") {
+            #[cfg(target_os = "macos")]
+            roots.push(home.join("Library/Application Support/fnm"));
+            roots.push(home.join(".local/share/fnm"));
+            // Older fnm installers used this location.
+            roots.push(home.join(".fnm"));
+        }
+        roots
+    }
+
+    // Quote bytes, not a lossy path string. No path or argument is evaluated as shell code.
+    fn quoted(value: &OsStr) -> Vec<u8> {
+        let mut out = vec![b'\''];
+        for byte in value.as_bytes() {
+            if *byte == b'\'' {
+                out.extend_from_slice(b"'\\''");
+            } else {
+                out.push(*byte);
+            }
+        }
+        out.push(b'\'');
+        out
+    }
+
+    fn probe(mut command: Command, cancel: &AtomicBool) -> Result<bool> {
+        if cancel.load(Ordering::Relaxed) {
+            bail!("{}", t!("language server installation cancelled"));
+        }
+        command
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        prepare_process_group(&mut command);
+        let Ok(mut child) = command.spawn() else {
+            return Ok(false);
+        };
+        let started = Instant::now();
+        loop {
+            let cancelled = cancel.load(Ordering::Relaxed);
+            if cancelled || started.elapsed() >= Duration::from_secs(5) {
+                kill_process_tree(&mut child);
+                let _ = child.wait();
+                if cancelled {
+                    bail!("{}", t!("language server installation cancelled"));
+                }
+                return Ok(false);
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => return Ok(status.success()),
+                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+                Err(_) => {
+                    kill_process_tree(&mut child);
+                    let _ = child.wait();
+                    return Ok(false);
+                }
+            }
+        }
+    }
+
+    impl Runtime {
+        fn from_tools(node: PathBuf, npm: PathBuf) -> Option<Self> {
+            fn stable_command(path: &Path) -> Option<PathBuf> {
+                // Resolve directory links such as fnm's multishell, but keep the invocation
+                // name: dispatchers may behave differently when called as node or npm.
+                let parent = path
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                let stable = fs::canonicalize(parent).ok()?.join(path.file_name()?);
+                runnable(&stable).then_some(stable)
+            }
+            Some(Self {
+                node: stable_command(&node)?,
+                npm: stable_command(&npm)?,
+            })
+        }
+
+        fn fnm_default(root: &Path) -> Option<Self> {
+            // fnm aliases can point directly to the installation or to its version folder.
+            // Follow only that default, never enumerate versions or invoke fnm.
+            let default = fs::canonicalize(root.join("aliases/default")).ok()?;
+            [default.clone(), default.join("installation")]
+                .into_iter()
+                .find_map(|installation| {
+                    let installation = fs::canonicalize(installation).ok()?;
+                    let bin = installation.join("bin");
+                    let runtime = Self::from_tools(bin.join("node"), bin.join("npm"))?;
+                    (fs::canonicalize(&runtime.node)
+                        .ok()?
+                        .starts_with(&installation)
+                        && fs::canonicalize(&runtime.npm)
+                            .ok()?
+                            .starts_with(&installation))
+                    .then_some(runtime)
+                })
+        }
+
+        fn bin(&self) -> &Path {
+            self.node.parent().expect("canonical node has a parent")
+        }
+
+        fn prepare(&self, staging: &Path) -> Result<()> {
+            let mut shim = b"#!/bin/sh\nexec ".to_vec();
+            shim.extend(quoted(self.node.as_os_str()));
+            shim.extend_from_slice(b" \"$@\"\n");
+            // This is robotou's own file, created before npm runs, not an npm bin symlink.
+            write_file(
+                &staging.join(PRIVATE_RUNTIME).join("node"),
+                &shim,
+                Some(0o755),
+            )
+            .context(t!("cannot prepare the npm runtime environment"))
+        }
+
+        pub(super) fn command(&self, staging: &Path) -> Result<Command> {
+            let private = fs::canonicalize(staging)?.join(PRIVATE_RUNTIME);
+            let mut path = std::env::join_paths([private.as_path(), self.bin()])
+                .context(t!("cannot prepare the npm runtime environment"))?;
+            if let Some(inherited) = std::env::var_os("PATH") {
+                path.push(":");
+                path.push(inherited);
+            }
+            let mut command = Command::new(&self.npm);
+            command.env("PATH", path);
+            Ok(command)
+        }
+
+        fn usable(&self, staging: &Path, cancel: &AtomicBool) -> Result<bool> {
+            if !probe(Command::new(&self.node), cancel)? {
+                return Ok(false);
+            }
+            self.prepare(staging)?;
+            probe(self.command(staging)?, cancel)
+        }
+
+        pub(super) fn discover(staging: &Path, cancel: &AtomicBool) -> Result<Self> {
+            if let Some(runtime) = tool("node")
+                .zip(tool("npm"))
+                .and_then(|(node, npm)| Self::from_tools(node, npm))
+            {
+                if runtime.usable(staging, cancel)? {
+                    return Ok(runtime);
+                }
+            }
+            for root in fnm_roots() {
+                if let Some(runtime) = Self::fnm_default(&root) {
+                    if runtime.usable(staging, cancel)? {
+                        return Ok(runtime);
+                    }
+                }
+            }
+            bail!(
+                "{}",
+                t!("the installer environment cannot find usable node and npm on PATH or in an installed fnm default")
+            )
+        }
+
+        fn launcher(&self, relative: &Path) -> Vec<u8> {
+            // Only builtins are needed before exec. The trailing slash keeps command
+            // substitution from stripping any trailing newlines in a directory name.
+            let mut script = b"#!/bin/sh\nbasedir=$(CDPATH= cd -P -- \"${0%/*}\" && printf '%s/' \"$PWD\") || exit 1\nPATH=\"${basedir}../../.robotou-runtime\":".to_vec();
+            script.extend(quoted(self.bin().as_os_str()));
+            script.extend_from_slice(b"${PATH+\":$PATH\"}\nexport PATH\nexec \"$basedir\"/");
+            script.extend(quoted(Path::new("../..").join(relative).as_os_str()));
+            script.extend_from_slice(b" \"$@\"\n");
+            script
+        }
+
+        pub(super) fn persist_launchers(&self, staging: &Path) -> Result<()> {
+            self.wrap_bins(staging)
+                .context(t!("cannot create persistent npm language server launchers"))
+        }
+
+        fn wrap_bins(&self, staging: &Path) -> Result<()> {
+            let root = fs::canonicalize(staging)?;
+            let bin = root.join("node_modules/.bin");
+            if fs::canonicalize(&bin)? != bin {
+                bail!(
+                    "{}",
+                    t!("cannot create persistent npm language server launchers")
+                );
+            }
+            let mut entries = Vec::new();
+            // Resolve every target before changing any entry, including bin-to-bin links.
+            for entry in fs::read_dir(&bin)? {
+                let entry = entry?;
+                let path = entry.path();
+                let target = fs::canonicalize(&path)?;
+                if !target.starts_with(&root) || !runnable(&target) {
+                    bail!(
+                        "{}",
+                        t!("cannot create persistent npm language server launchers")
+                    );
+                }
+                let saved = if entry.file_type()?.is_symlink() {
+                    None
+                } else {
+                    // A regular file (possibly a hardlink) must also be preserved, at the
+                    // same directory depth so its own relative imports keep working.
+                    let mut name = OsString::from(".robotou-original-");
+                    name.push(entry.file_name());
+                    let saved = bin.join(name);
+                    if fs::symlink_metadata(&saved).is_ok() {
+                        bail!(
+                            "{}",
+                            t!("cannot create persistent npm language server launchers")
+                        );
+                    }
+                    Some(saved)
+                };
+                entries.push((path, target, saved));
+            }
+            for (path, _, saved) in &entries {
+                if let Some(saved) = saved {
+                    fs::rename(path, saved)?;
+                }
+            }
+            for (path, target, saved) in &entries {
+                let target = entries
+                    .iter()
+                    .find_map(
+                        |(path, _, saved)| {
+                            if path == target {
+                                saved.as_ref()
+                            } else {
+                                None
+                            }
+                        },
+                    )
+                    .unwrap_or(target);
+                let relative = target.strip_prefix(&root)?;
+                if saved.is_none() {
+                    // Unlink the npm symlink; writing through it would destroy package JS.
+                    fs::remove_file(path)?;
+                }
+                write_file(path, &self.launcher(relative), Some(0o755))?;
+            }
+            Ok(())
+        }
+    }
+}
+
 fn drain_stderr(mut stderr: impl Read) -> Vec<u8> {
     let mut kept = Vec::new();
     let mut chunk = [0; 8192];
@@ -438,6 +714,9 @@ fn kill_process_tree(child: &mut std::process::Child) {
 }
 
 fn run(mut command: Command, cancel: &AtomicBool) -> Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        bail!("{}", t!("language server installation cancelled"));
+    }
     command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -504,44 +783,61 @@ fn install_package(data: &Path, spec: &InstallSpec, cancel: &AtomicBool) -> Resu
     fs::create_dir_all(&staging)
         .with_context(|| t!("cannot make {path}", path = staging.display()))?;
     let result = (|| -> Result<()> {
+        if cancel.load(Ordering::Relaxed) {
+            bail!("{}", t!("language server installation cancelled"));
+        }
         match spec.method {
             InstallMethod::Npm { package } => {
-                let npm = tool("npm").context(t!("npm is not installed"))?;
-                let mut command = Command::new(npm);
+                #[cfg(unix)]
+                let runtime = npm_runtime::Runtime::discover(&staging, cancel)?;
+                #[cfg(unix)]
+                let mut command = runtime.command(&staging)?;
+                #[cfg(not(unix))]
+                let mut command = Command::new(tool("npm").context(t!(
+                    "the installer environment cannot find {tool} on PATH",
+                    tool = "npm"
+                ))?);
                 command.args(["install", "--no-audit", "--no-fund", "--prefix"]);
                 command
                     .arg(&staging)
                     .arg(format!("{package}@{}", spec.version));
-                run(command, cancel)
+                run(command, cancel)?;
+                #[cfg(unix)]
+                runtime.persist_launchers(&staging)?;
             }
             InstallMethod::Go { module } => {
-                let go = tool("go").context(t!("Go is not installed"))?;
+                let go = tool("go").context(t!(
+                    "the installer environment cannot find {tool} on PATH",
+                    tool = "Go"
+                ))?;
                 let mut command = Command::new(go);
                 command
                     .arg("install")
                     .arg(format!("{module}@{}", spec.version));
                 command.env("GOBIN", &staging).env("GOTOOLCHAIN", "local");
-                run(command, cancel)
+                run(command, cancel)?;
             }
             _ => unreachable!("package install method"),
         }
+        let executable = staging.join(executable_relative(spec, &Platform::current()));
+        if !runnable(&executable) {
+            bail!(
+                "{}",
+                t!(
+                    "the installer did not create {path}",
+                    path = executable.display()
+                )
+            );
+        }
+        if cancel.load(Ordering::Relaxed) {
+            bail!("{}", t!("language server installation cancelled"));
+        }
+        publish(&staging, &final_dir)
     })();
     if let Err(error) = result {
         let _ = fs::remove_dir_all(&staging);
         return Err(error);
     }
-    let executable = staging.join(executable_relative(spec, &Platform::current()));
-    if !runnable(&executable) {
-        let _ = fs::remove_dir_all(&staging);
-        bail!(
-            "{}",
-            t!(
-                "the installer did not create {path}",
-                path = executable.display()
-            )
-        );
-    }
-    publish(&staging, &final_dir)?;
     Ok(final_dir)
 }
 
@@ -1114,8 +1410,520 @@ mod tests {
         test_env_lock()
     }
 
+    // Callers hold test_env_lock. Restore even on panic, and never discover the real HOME.
+    #[cfg(unix)]
+    struct TestEnvironment(Vec<(&'static str, Option<OsString>)>);
+
+    #[cfg(unix)]
+    impl TestEnvironment {
+        fn new(root: &Path) -> Self {
+            let saved = ["PATH", "HOME", "XDG_DATA_HOME", "FNM_DIR"]
+                .map(|key| (key, std::env::var_os(key)))
+                .to_vec();
+            for (key, relative) in [
+                ("PATH", "minimal"),
+                ("HOME", "home"),
+                ("XDG_DATA_HOME", "xdg"),
+                ("FNM_DIR", "fnm"),
+            ] {
+                let path = root.join(relative);
+                fs::create_dir_all(&path).unwrap();
+                std::env::set_var(key, path);
+            }
+            Self(saved)
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for TestEnvironment {
+        fn drop(&mut self) {
+            for (key, value) in &self.0 {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn fake_node(bin: &Path, label: &str) {
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then printf 'v22.0.0\\n'; exit 0; fi\nFAKE_NODE={label}; export FAKE_NODE\nexec /bin/sh \"$@\"\n"
+        );
+        write_file(&bin.join("node"), script.as_bytes(), Some(0o755)).unwrap();
+    }
+
     fn sha(bytes: &[u8]) -> String {
         hex(&Sha256::digest(bytes))
+    }
+
+    #[cfg(unix)]
+    mod npm_environment {
+        use std::os::unix::fs::{symlink, PermissionsExt as _};
+
+        use super::*;
+
+        const SERVER: &str = "#!/usr/bin/env node\nprintf '%s\\000' \"$FAKE_NODE\" \"$@\"\n";
+        const TARGET: &str = "node_modules/fixture/server ' \" $.js";
+
+        fn runtime(installation: &Path, label: &str) -> PathBuf {
+            let bin = installation.join("bin");
+            fake_node(&bin, label);
+            let npm = r#"#!/usr/bin/env node
+[ "$FAKE_NODE" = @LABEL@ ] || exit 41
+[ "$1" = --version ] && exit 0
+[ "$#" = 6 ] && [ "$1" = install ] && [ "$2" = --no-audit ] && [ "$3" = --no-fund ] && [ "$4" = --prefix ] || exit 42
+root=$5
+case "$6" in
+  bash-language-server@5.4.3) names='bash-language-server' ;;
+  vscode-langservers-extracted@4.10.0) names='vscode-json-language-server vscode-html-language-server vscode-css-language-server vscode-eslint-language-server' ;;
+  *) exit 43 ;;
+esac
+/bin/mkdir -p "$root/node_modules/.bin" "$root/node_modules/fixture"
+printf '%s' "$PATH" > "$root/installer-path"
+printf '%s' "$HOME" > "$root/installer-home"
+target="$root/node_modules/fixture/server ' \" \$.js"
+/bin/cat > "$target" <<'SERVER'
+#!/usr/bin/env node
+printf '%s\000' "$FAKE_NODE" "$@"
+SERVER
+/bin/chmod +x "$target"
+for name in $names; do
+  /bin/ln -s "../fixture/server ' \" \$.js" "$root/node_modules/.bin/$name"
+done
+/bin/cp "$target" "$root/node_modules/.bin/plain-command"
+/bin/ln -s plain-command "$root/node_modules/.bin/also-plain"
+"#
+            .replace("@LABEL@", label);
+            write_file(
+                &installation.join("lib/node_modules/npm/bin/npm-cli.js"),
+                npm.as_bytes(),
+                Some(0o755),
+            )
+            .unwrap();
+            symlink("../lib/node_modules/npm/bin/npm-cli.js", bin.join("npm")).unwrap();
+            bin
+        }
+
+        fn fnm(root: &Path, label: &str) -> PathBuf {
+            let bin = runtime(&root.join("node-versions/v22.0.0/installation"), label);
+            fs::create_dir_all(root.join("aliases")).unwrap();
+            symlink(
+                "../node-versions/v22.0.0/installation",
+                root.join("aliases/default"),
+            )
+            .unwrap();
+            bin
+        }
+
+        fn install_language(data: &Path, language: &str) -> Result<PathBuf> {
+            install(
+                data,
+                spec(language).unwrap(),
+                &Platform::current(),
+                &AtomicBool::new(false),
+            )
+        }
+
+        fn launch(executable: &Path, label: &str) {
+            let args = [
+                "--stdio",
+                "two words",
+                "a'b\"c",
+                "",
+                "$(not-code);$HOME",
+                "line\nbreak",
+            ];
+            let output = Command::new(executable)
+                .args(args)
+                .env_clear()
+                .env("PATH", executable.parent().unwrap().join(".empty-path"))
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{:?}", output);
+            let expected: Vec<u8> = std::iter::once(label)
+                .chain(args)
+                .flat_map(|arg| arg.as_bytes().iter().copied().chain([0]))
+                .collect();
+            assert_eq!(output.stdout, expected);
+            assert!(output.stderr.is_empty());
+        }
+
+        fn assert_no_staging(data: &Path, language: &str) {
+            let root = install_dir(data, spec(language).unwrap());
+            assert!(fs::read_dir(root.parent().unwrap())
+                .unwrap()
+                .all(|entry| entry.unwrap().path() == root));
+        }
+
+        #[test]
+        fn fnm_default_installs_and_launches_after_publish_without_shell_initialization() {
+            let _guard = env_lock();
+            let temp = tempfile::tempdir().unwrap();
+            let unusual = temp.path().join("spaces ' quotes \" and $dollars");
+            let _env = TestEnvironment::new(&unusual);
+            let fnm_root = unusual.join("fnm");
+            let bin = fnm(&fnm_root, "fnm");
+            let data = unusual.join("data");
+            let old_path = std::env::var_os("PATH").unwrap();
+            let old_home = std::env::var_os("HOME").unwrap();
+
+            assert!(tool("npm").is_none());
+            assert!(tool("node").is_none());
+            // The unmodified env-node npm entry really fails in the daemon-like PATH.
+            assert!(!Command::new(bin.join("npm"))
+                .arg("--version")
+                .output()
+                .unwrap()
+                .status
+                .success());
+            let root = install_language(&data, "bash").unwrap();
+            assert_eq!(std::env::var_os("PATH"), Some(old_path.clone()));
+            assert_eq!(std::env::var_os("HOME"), Some(old_home.clone()));
+            assert_eq!(std::env::var_os("FNM_DIR"), Some(fnm_root.into_os_string()));
+            assert_eq!(
+                fs::read(root.join("installer-home")).unwrap(),
+                old_home.as_encoded_bytes()
+            );
+            assert!(fs::read(root.join("installer-path"))
+                .unwrap()
+                .ends_with(old_path.as_encoded_bytes()));
+            assert_eq!(fs::read_to_string(root.join(TARGET)).unwrap(), SERVER);
+            assert_no_staging(&data, "bash");
+
+            let executable = installed_executable(&data, spec("bash").unwrap());
+            assert!(!fs::symlink_metadata(&executable)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            let shim = fs::read_to_string(root.join(".robotou-runtime/node")).unwrap();
+            assert!(!shim.contains("aliases/default"));
+            assert!(!shim.contains(".part-"));
+            assert!(!fs::read_to_string(&executable).unwrap().contains(".part-"));
+            launch(&executable, "fnm");
+
+            // A fresh resolution and child environment need neither the alias nor FNM_DIR.
+            fs::remove_file(unusual.join("fnm/aliases/default")).unwrap();
+            std::env::remove_var("FNM_DIR");
+            let resolved = resolve_executable(
+                OsStr::new("bash-language-server"),
+                &data,
+                spec("bash").unwrap(),
+            )
+            .unwrap();
+            launch(&resolved, "fnm");
+            fs::remove_file(bin.join("node")).unwrap();
+            assert!(!Command::new(&resolved)
+                .env_clear()
+                .env("PATH", unusual.join("minimal"))
+                .output()
+                .unwrap()
+                .status
+                .success());
+        }
+
+        #[test]
+        fn fnm_default_can_also_point_to_a_version_folder() {
+            let _guard = env_lock();
+            let temp = tempfile::tempdir().unwrap();
+            let _env = TestEnvironment::new(temp.path());
+            let root = temp.path().join("fnm");
+            fnm(&root, "nested");
+            fs::remove_file(root.join("aliases/default")).unwrap();
+            symlink("../node-versions/v22.0.0", root.join("aliases/default")).unwrap();
+            let data = temp.path().join("data");
+            install_language(&data, "bash").unwrap();
+            launch(
+                &installed_executable(&data, spec("bash").unwrap()),
+                "nested",
+            );
+        }
+
+        #[test]
+        fn usable_path_pair_wins_and_multishell_paths_are_not_persisted() {
+            let _guard = env_lock();
+            let temp = tempfile::tempdir().unwrap();
+            let _env = TestEnvironment::new(temp.path());
+            fnm(&temp.path().join("fnm"), "default");
+            let bin = runtime(&temp.path().join("selected runtime"), "path");
+            fs::rename(bin.join("node"), bin.join("node-real")).unwrap();
+            symlink("node-real", bin.join("node")).unwrap();
+            // PATH's npm need not live beside PATH's Node, but must use that interpreter.
+            let npm_bin = runtime(&temp.path().join("npm-tools"), "path");
+            fs::remove_file(npm_bin.join("node")).unwrap();
+            fs::remove_file(bin.join("npm")).unwrap();
+            let multishell = temp.path().join("fnm_multishells/session");
+            fs::create_dir_all(multishell.parent().unwrap()).unwrap();
+            symlink(&bin, &multishell).unwrap();
+            let path =
+                std::env::join_paths([multishell, npm_bin, temp.path().join("minimal")]).unwrap();
+            std::env::set_var("PATH", &path);
+            let data = temp.path().join("data");
+            let root = install_language(&data, "bash").unwrap();
+            assert_eq!(std::env::var_os("PATH"), Some(path.clone()));
+            assert!(fs::read(root.join("installer-path"))
+                .unwrap()
+                .ends_with(path.as_encoded_bytes()));
+            let shim = fs::read_to_string(root.join(".robotou-runtime/node")).unwrap();
+            let stable_node = fs::canonicalize(&bin).unwrap().join("node");
+            assert!(shim.contains(stable_node.to_str().unwrap()));
+            assert!(!shim.contains("fnm_multishells"));
+            // Only the transient directory alias is disposable. The stable command name
+            // remains part of the installed runtime, including for dispatcher symlinks.
+            fs::remove_dir_all(temp.path().join("fnm_multishells")).unwrap();
+            launch(&installed_executable(&data, spec("bash").unwrap()), "path");
+        }
+
+        #[test]
+        fn path_dispatcher_shims_keep_their_node_and_npm_invocation_names() {
+            let _guard = env_lock();
+            let temp = tempfile::tempdir().unwrap();
+            let _env = TestEnvironment::new(temp.path());
+            let bin = runtime(&temp.path().join("path-runtime"), "path");
+            let node = bin.join("node");
+            let dispatcher = bin.join("node-dispatcher");
+            fs::rename(&node, &dispatcher).unwrap();
+            let script = fs::read_to_string(&dispatcher).unwrap().replacen(
+                "#!/bin/sh\n",
+                "#!/bin/sh\n[ \"${0##*/}\" = node ] || exit 64\n",
+                1,
+            );
+            fs::write(&dispatcher, script).unwrap();
+            symlink("node-dispatcher", &node).unwrap();
+            let npm = bin.join("npm");
+            let script = fs::read_to_string(&npm).unwrap().replacen(
+                "#!/usr/bin/env node\n",
+                "#!/usr/bin/env node\n[ \"${0##*/}\" = npm ] || exit 65\n",
+                1,
+            );
+            fs::write(&npm, script).unwrap();
+            std::env::set_var("PATH", &bin);
+            for program in [&node, &npm] {
+                assert!(Command::new(program)
+                    .arg("--version")
+                    .output()
+                    .unwrap()
+                    .status
+                    .success());
+            }
+            let data = temp.path().join("data");
+            install_language(&data, "bash").unwrap();
+            launch(&installed_executable(&data, spec("bash").unwrap()), "path");
+        }
+
+        #[test]
+        fn conventional_fnm_roots_are_used_only_without_an_explicit_root() {
+            let _guard = env_lock();
+            let temp = tempfile::tempdir().unwrap();
+            let _env = TestEnvironment::new(temp.path());
+            std::env::remove_var("FNM_DIR");
+            let mut roots = vec![
+                temp.path().join("xdg/fnm"),
+                temp.path().join("home/.local/share/fnm"),
+                temp.path().join("home/.fnm"),
+            ];
+            if cfg!(target_os = "macos") {
+                roots.push(temp.path().join("home/Library/Application Support/fnm"));
+            }
+            let data = temp.path().join("data");
+            for root in roots {
+                fnm(&root, "default");
+                install_language(&data, "bash").unwrap();
+                launch(
+                    &installed_executable(&data, spec("bash").unwrap()),
+                    "default",
+                );
+                std::env::set_var("FNM_DIR", temp.path().join("missing-explicit-root"));
+                assert!(install_language(&data, "bash").is_err());
+                std::env::remove_var("FNM_DIR");
+                fs::remove_dir_all(root).unwrap();
+                assert_no_staging(&data, "bash");
+            }
+        }
+
+        #[test]
+        fn incomplete_or_unusable_path_tools_do_not_mix_with_the_fnm_pair() {
+            let _guard = env_lock();
+            for problem in ["no-node", "no-npm", "bad-node", "bad-npm"] {
+                let temp = tempfile::tempdir().unwrap();
+                let _env = TestEnvironment::new(temp.path());
+                fnm(&temp.path().join("fnm"), "default");
+                let path_bin = runtime(&temp.path().join("path-runtime"), "path");
+                match problem {
+                    "no-node" => fs::remove_file(path_bin.join("node")).unwrap(),
+                    "no-npm" => fs::remove_file(path_bin.join("npm")).unwrap(),
+                    "bad-node" => fs::write(path_bin.join("node"), "#!/bin/sh\nexit 1\n").unwrap(),
+                    "bad-npm" => fs::write(path_bin.join("npm"), "#!/bin/sh\nexit 1\n").unwrap(),
+                    _ => unreachable!(),
+                }
+                std::env::set_var("PATH", path_bin);
+                let data = temp.path().join("data");
+                install_language(&data, "bash").unwrap();
+                launch(
+                    &installed_executable(&data, spec("bash").unwrap()),
+                    "default",
+                );
+            }
+        }
+
+        #[test]
+        fn invalid_fnm_defaults_never_scan_versions_or_publish_partial_installs() {
+            let _guard = env_lock();
+            for problem in [
+                "no-alias",
+                "broken-alias",
+                "no-installation",
+                "no-node",
+                "no-npm",
+                "node-mode",
+                "npm-mode",
+                "bad-node",
+                "bad-npm",
+            ] {
+                let temp = tempfile::tempdir().unwrap();
+                let _env = TestEnvironment::new(temp.path());
+                let root = temp.path().join("fnm");
+                let bin = fnm(&root, "default");
+                match problem {
+                    "no-alias" => fs::remove_file(root.join("aliases/default")).unwrap(),
+                    "broken-alias" => {
+                        fs::remove_file(root.join("aliases/default")).unwrap();
+                        symlink(
+                            "../node-versions/not-installed",
+                            root.join("aliases/default"),
+                        )
+                        .unwrap();
+                    }
+                    "no-installation" => fs::remove_dir_all(bin.parent().unwrap()).unwrap(),
+                    "no-node" => fs::remove_file(bin.join("node")).unwrap(),
+                    "no-npm" => fs::remove_file(bin.join("npm")).unwrap(),
+                    "node-mode" => {
+                        fs::set_permissions(bin.join("node"), fs::Permissions::from_mode(0o644))
+                            .unwrap();
+                    }
+                    "npm-mode" => {
+                        fs::set_permissions(bin.join("npm"), fs::Permissions::from_mode(0o644))
+                            .unwrap();
+                    }
+                    "bad-node" => fs::write(bin.join("node"), "#!/missing-interpreter\n").unwrap(),
+                    "bad-npm" => fs::write(bin.join("npm"), "#!/missing-interpreter\n").unwrap(),
+                    _ => unreachable!(),
+                }
+                let data = temp.path().join("data");
+                let old = installed_executable(&data, spec("bash").unwrap());
+                write_file(&old, b"old private install", Some(0o755)).unwrap();
+                let error = install_language(&data, "bash").unwrap_err().to_string();
+                assert!(
+                    error.contains("installer environment"),
+                    "{problem}: {error}"
+                );
+                assert!(!error.contains(temp.path().to_str().unwrap()));
+                assert_eq!(fs::read(&old).unwrap(), b"old private install");
+                assert_eq!(
+                    resolve_executable(
+                        OsStr::new("bash-language-server"),
+                        &data,
+                        spec("bash").unwrap()
+                    ),
+                    Some(old)
+                );
+                assert_no_staging(&data, "bash");
+            }
+        }
+
+        #[test]
+        fn unsafe_bin_targets_are_preserved_and_the_install_is_not_published() {
+            let _guard = env_lock();
+            let temp = tempfile::tempdir().unwrap();
+            let _env = TestEnvironment::new(temp.path());
+            let bin = fnm(&temp.path().join("fnm"), "default");
+            let outside = temp.path().join("home/outside.js");
+            write_file(&outside, SERVER.as_bytes(), Some(0o755)).unwrap();
+            let npm = bin.join("npm");
+            let mut script = fs::read_to_string(&npm).unwrap();
+            script.push_str(
+                "\n/bin/rm \"$root/node_modules/.bin/bash-language-server\"\n/bin/ln -s \"$HOME/outside.js\" \"$root/node_modules/.bin/bash-language-server\"\n",
+            );
+            fs::write(npm, script).unwrap();
+            let data = temp.path().join("data");
+            let error = install_language(&data, "bash").unwrap_err().to_string();
+            assert!(error.contains("persistent npm language server launchers"));
+            assert_eq!(fs::read_to_string(outside).unwrap(), SERVER);
+            assert!(!install_dir(&data, spec("bash").unwrap()).exists());
+            assert_no_staging(&data, "bash");
+        }
+
+        #[test]
+        fn cancelling_runtime_discovery_kills_probe_descendants_and_cleans_staging() {
+            let _guard = env_lock();
+            let temp = tempfile::tempdir().unwrap();
+            let _env = TestEnvironment::new(temp.path());
+            let bin = fnm(&temp.path().join("fnm"), "default");
+            fs::write(
+                bin.join("node"),
+                "#!/bin/sh\nprintf ready > \"$HOME/probe-ready\"\n( /bin/sleep 1; printf escaped > \"$HOME/escaped\" ) &\n/bin/sleep 10\n",
+            )
+            .unwrap();
+            let cancel = std::sync::Arc::new(AtomicBool::new(false));
+            let worker_cancel = cancel.clone();
+            let data = temp.path().join("data");
+            let worker_data = data.clone();
+            let worker = std::thread::spawn(move || {
+                install(
+                    &worker_data,
+                    spec("bash").unwrap(),
+                    &Platform::current(),
+                    &worker_cancel,
+                )
+            });
+            let start = Instant::now();
+            while !temp.path().join("home/probe-ready").exists() {
+                assert!(start.elapsed() < Duration::from_secs(2));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            cancel.store(true, Ordering::Relaxed);
+            assert!(worker
+                .join()
+                .unwrap()
+                .unwrap_err()
+                .to_string()
+                .contains("cancelled"));
+            std::thread::sleep(Duration::from_millis(1200));
+            assert!(!temp.path().join("home/escaped").exists());
+            assert!(!install_dir(&data, spec("bash").unwrap()).exists());
+            assert_no_staging(&data, "bash");
+        }
+
+        #[test]
+        fn shared_package_bins_and_regular_files_all_survive_wrapping() {
+            let _guard = env_lock();
+            let temp = tempfile::tempdir().unwrap();
+            let _env = TestEnvironment::new(temp.path());
+            fnm(&temp.path().join("fnm"), "shared");
+            let data = temp.path().join("data");
+            let root = install_language(&data, "json").unwrap();
+            for language in ["json", "html", "css"] {
+                launch(
+                    &installed_executable(&data, spec(language).unwrap()),
+                    "shared",
+                );
+            }
+            for name in [
+                "vscode-eslint-language-server",
+                "plain-command",
+                "also-plain",
+            ] {
+                launch(&root.join("node_modules/.bin").join(name), "shared");
+            }
+            assert_eq!(fs::read_to_string(root.join(TARGET)).unwrap(), SERVER);
+            assert_eq!(
+                fs::read_to_string(root.join("node_modules/.bin/.robotou-original-plain-command"))
+                    .unwrap(),
+                SERVER
+            );
+            assert_no_staging(&data, "json");
+        }
     }
 
     fn zip_file(name: &str, contents: &[u8]) -> Vec<u8> {
@@ -1437,7 +2245,10 @@ mod tests {
         let _guard = env_lock();
         let tools = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
+        let _env = TestEnvironment::new(tools.path());
+        fake_node(tools.path(), "path");
         let script = r#"#!/bin/sh
+[ "$1" = --version ] && exit 0
 kind=${0##*/}
 case "$kind" in
   npm) while [ "$1" != "--prefix" ]; do shift; done; root=$2; out="$root/node_modules/.bin/fake" ;;
@@ -1445,15 +2256,19 @@ case "$kind" in
 esac
 dir=${out%/*}
 /bin/mkdir -p "$dir"
-printf ok > "$out"
+printf '#!/bin/sh\nexit 0\n' > "$out"
 /bin/chmod +x "$out"
 "#;
         for name in ["npm", "go"] {
             let path = tools.path().join(name);
+            let script = if name == "npm" {
+                script.replacen("#!/bin/sh", "#!/usr/bin/env node", 1)
+            } else {
+                script.to_string()
+            };
             fs::write(&path, script).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let old = std::env::var_os("PATH");
         std::env::set_var("PATH", tools.path());
         for (server, method) in [
             ("npm-test", InstallMethod::Npm { package: "fake" }),
@@ -1476,7 +2291,7 @@ printf ok > "$out"
                 .join(executable_relative(&spec, &Platform::current()))
                 .is_file());
         }
-        std::env::set_var("PATH", "");
+        std::env::set_var("PATH", tools.path().join("minimal"));
         let spec = InstallSpec {
             language: "test",
             server: "refused",
@@ -1488,10 +2303,6 @@ printf ok > "$out"
             .unwrap_err()
             .to_string()
             .contains("npm"));
-        match old {
-            Some(path) => std::env::set_var("PATH", path),
-            None => std::env::remove_var("PATH"),
-        }
     }
 
     #[cfg(unix)]
@@ -1539,10 +2350,13 @@ printf ok > "$out"
         let _guard = env_lock();
         let tools = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
+        let _env = TestEnvironment::new(tools.path());
+        fake_node(tools.path(), "path");
         let npm = tools.path().join("npm");
         fs::write(
             &npm,
-            r#"#!/bin/sh
+            r#"#!/usr/bin/env node
+[ "$1" = --version ] && exit 0
 while [ "$1" != "--prefix" ]; do shift; done
 root=$2
 /bin/mkdir -p "$root"
@@ -1553,7 +2367,6 @@ printf ready > "$root/ready"
         )
         .unwrap();
         fs::set_permissions(&npm, fs::Permissions::from_mode(0o755)).unwrap();
-        let old = std::env::var_os("PATH");
         std::env::set_var("PATH", tools.path());
         let cancel = std::sync::Arc::new(AtomicBool::new(false));
         let worker_cancel = cancel.clone();
@@ -1587,10 +2400,6 @@ printf ready > "$root/ready"
         assert!(fs::read_dir(data.path().join("lsp/cancelled"))
             .map(|mut entries| entries.next().is_none())
             .unwrap_or(true));
-        match old {
-            Some(path) => std::env::set_var("PATH", path),
-            None => std::env::remove_var("PATH"),
-        }
     }
 
     #[cfg(unix)]
@@ -1600,14 +2409,15 @@ printf ready > "$root/ready"
         let _guard = env_lock();
         let tools = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
+        let _env = TestEnvironment::new(tools.path());
+        fake_node(tools.path(), "path");
         let npm = tools.path().join("npm");
         fs::write(
             &npm,
-            "#!/bin/sh\ni=0; while [ $i -lt 20000 ]; do printf 'diagnostic line diagnostic line diagnostic line\\n' >&2; i=$((i+1)); done; exit 2\n",
+            "#!/usr/bin/env node\n[ \"$1\" = --version ] && exit 0\ni=0; while [ $i -lt 20000 ]; do printf 'diagnostic line diagnostic line diagnostic line\\n' >&2; i=$((i+1)); done; exit 2\n",
         )
         .unwrap();
         fs::set_permissions(&npm, fs::Permissions::from_mode(0o755)).unwrap();
-        let old = std::env::var_os("PATH");
         std::env::set_var("PATH", tools.path());
         let spec = InstallSpec {
             language: "test",
@@ -1621,10 +2431,6 @@ printf ready > "$root/ready"
         assert!(start.elapsed() < Duration::from_secs(5));
         assert!(error.to_string().contains("diagnostic"));
         assert!(error.to_string().len() <= STDERR_LIMIT + 100);
-        match old {
-            Some(path) => std::env::set_var("PATH", path),
-            None => std::env::remove_var("PATH"),
-        }
     }
 
     #[cfg(unix)]
