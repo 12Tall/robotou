@@ -1377,6 +1377,136 @@ fn presses_further_apart_than_400_ms_are_not_a_double_click() {
 }
 
 #[test]
+fn a_scrollbar_pages_and_drags_without_reaching_the_text() {
+    let text: String = (0..200).map(|n| format!("line {n}\n")).collect();
+    let file = TempFile::new("scrollbar.txt", &text);
+    let mut app = App::new_default();
+    app.execute(
+        "editor.open",
+        vec![file.path.to_string_lossy().into_owned()],
+    )
+    .unwrap();
+    screen(&mut app);
+    let id = app.focused_id();
+    let bar = app
+        .scrollbars_drawn
+        .iter()
+        .find(|(pane, region)| *pane == id && region.part == robotou_core::ScrollbarPart::Editor)
+        .map(|(_, region)| region.bar)
+        .unwrap();
+    assert_eq!(bar.track.x + 1, app.pane_inner(id).unwrap().right());
+
+    app.handle_mouse_at(
+        mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            bar.track.x,
+            bar.track.bottom() - 1,
+        ),
+        Instant::now(),
+    );
+    assert!(app.press_target.is_none());
+    screen(&mut app);
+    let paged = app
+        .scrollbars_drawn
+        .iter()
+        .find(|(pane, region)| *pane == id && region.part == robotou_core::ScrollbarPart::Editor)
+        .map(|(_, region)| region.bar)
+        .unwrap();
+    assert!(paged.position.first > 0);
+
+    let grip = paged.thumb.y;
+    app.handle_mouse_at(
+        mouse(MouseEventKind::Down(MouseButton::Left), paged.thumb.x, grip),
+        Instant::now() + Duration::from_millis(10),
+    );
+    app.handle_mouse_at(
+        mouse(
+            MouseEventKind::Drag(MouseButton::Left),
+            0,
+            paged.track.bottom() + 10,
+        ),
+        Instant::now() + Duration::from_millis(20),
+    );
+    screen(&mut app);
+    let dragged = app
+        .scrollbars_drawn
+        .iter()
+        .find(|(pane, region)| *pane == id && region.part == robotou_core::ScrollbarPart::Editor)
+        .map(|(_, region)| region.bar)
+        .unwrap();
+    assert_eq!(dragged.position.first, dragged.position.last());
+    app.handle_mouse_at(
+        mouse(MouseEventKind::Up(MouseButton::Left), 0, 0),
+        Instant::now() + Duration::from_millis(30),
+    );
+    assert!(app.scrollbar_drag.is_none());
+}
+
+#[test]
+fn right_press_on_a_scrollbar_does_not_reach_the_editor() {
+    let text: String = (0..200).map(|n| format!("line {n}\n")).collect();
+    let file = TempFile::new("scrollbar-right.txt", &text);
+    let mut app = App::new_default();
+    app.execute(
+        "editor.open",
+        vec![file.path.to_string_lossy().into_owned()],
+    )
+    .unwrap();
+    screen(&mut app);
+    let id = app.focused_id();
+    let before = app.panes[&id].status();
+    let bar = app
+        .scrollbars_drawn
+        .iter()
+        .find(|(pane, region)| *pane == id && region.part == robotou_core::ScrollbarPart::Editor)
+        .map(|(_, region)| region.bar)
+        .unwrap();
+    app.handle_mouse_at(
+        mouse(
+            MouseEventKind::Down(MouseButton::Right),
+            bar.track.x,
+            bar.track.y + 5,
+        ),
+        Instant::now(),
+    );
+    assert_eq!(app.panes[&id].status(), before);
+    assert!(matches!(app.mode, Mode::Normal));
+}
+
+#[test]
+fn editor_thumb_uses_the_viewport_finalized_by_ctrl_end() {
+    let text: String = (0..200).map(|n| format!("line {n}\n")).collect();
+    let file = TempFile::new("scrollbar-end.txt", &text);
+    let mut app = App::new_default();
+    app.execute(
+        "editor.open",
+        vec![file.path.to_string_lossy().into_owned()],
+    )
+    .unwrap();
+    screen(&mut app);
+    press(&mut app, KeyCode::End, KeyModifiers::CONTROL);
+    screen(&mut app);
+    let id = app.focused_id();
+    let bar = app
+        .scrollbars_drawn
+        .iter()
+        .find(|(pane, region)| *pane == id && region.part == robotou_core::ScrollbarPart::Editor)
+        .map(|(_, region)| region.bar)
+        .unwrap();
+    assert_eq!(bar.position.first, bar.position.last());
+    assert_eq!(app.panes[&id].status().as_deref(), Some("Ln 201, Col 1"));
+}
+
+#[test]
+fn off_hides_the_palette_scrollbar() {
+    let mut app = App::new_default();
+    app.scrollbars = false;
+    open_actions(&mut app);
+    screen(&mut app);
+    assert!(app.palette_scrollbar.is_none());
+}
+
+#[test]
 fn scrolling_an_unfocused_files_pane_leaves_focus_alone() {
     let mut app = App::new_default();
     draw(&mut app);
@@ -2532,6 +2662,16 @@ fn hints_show_the_bound_key_and_known_ones_give_their_place() {
     // "always" keeps every hint and learns nothing.
     app.hint_learning.mode = crate::hintbar::HintsMode::Always;
     assert!(find(&app, "undo").is_some() && find(&app, "search").is_some());
+}
+
+#[test]
+fn scrollbars_are_auto_by_default_and_can_be_turned_off() {
+    use crate::persist::ui_scrollbars;
+    assert_eq!(ui_scrollbars(""), Ok(true));
+    assert_eq!(ui_scrollbars("[ui]\nscrollbars = \"auto\"\n"), Ok(true));
+    assert_eq!(ui_scrollbars("[ui]\nscrollbars = \"off\"\n"), Ok(false));
+    assert!(ui_scrollbars("[ui]\nscrollbars = true\n").is_err());
+    assert!(ui_scrollbars("[ui]\nscrollbars = \"always\"\n").is_err());
 }
 
 #[test]

@@ -46,11 +46,25 @@ fn dim() -> Style {
 }
 
 /// Draws the whole pane into `area` and records the sizes that scrolling needs.
-pub(super) fn render(pane: &mut AgentPane, area: Rect, buf: &mut Buffer, focused: bool) {
+pub(super) fn render(
+    pane: &mut AgentPane,
+    area: Rect,
+    buf: &mut Buffer,
+    focused: bool,
+    scrollbars: &mut Vec<robotou_core::ScrollbarRegion>,
+) {
     if area.is_empty() {
         return;
     }
-    let width = usize::from(area.width);
+    let chat = &pane.chats[pane.active];
+    let content_id = chat.id
+        ^ (chat.view.as_ptr() as usize as u64).rotate_left(17)
+        ^ (chat.view.len() as u64).rotate_left(33);
+    let reserved = pane
+        .scrollbar_layout
+        .filter(|(id, width, _)| *id == content_id && *width == area.width)
+        .is_some_and(|(_, _, needed)| needed);
+    let width = usize::from(area.width.saturating_sub(u16::from(reserved)));
     let [strip_area, model_area, rest] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(1),
@@ -69,11 +83,28 @@ pub(super) fn render(pane: &mut AgentPane, area: Rect, buf: &mut Buffer, focused
         .len()
         .clamp(1, INPUT_MAX_ROWS)
         .min(usize::from(rest.height).saturating_sub(1).max(1));
-    let [msg_area, input_area] =
+    let [full_msg_area, input_area] =
         Layout::vertical([Constraint::Min(0), Constraint::Length(input_h as u16)]).areas(rest);
 
     let (lines, buttons) = view_lines(chat, width, pane.frame, &pane.expanded);
-    let height = usize::from(msg_area.height);
+    let height = usize::from(full_msg_area.height);
+    let needed = reserved
+        || robotou_core::Scrollbar::new(
+            full_msg_area,
+            robotou_core::ScrollPosition::new(lines.len(), height, 0),
+        )
+        .is_some();
+    if pane.scrollbar_layout != Some((content_id, area.width, needed)) {
+        pane.scrollbar_layout = Some((content_id, area.width, needed));
+    }
+    let msg_area = if needed {
+        Rect {
+            width: full_msg_area.width.saturating_sub(1),
+            ..full_msg_area
+        }
+    } else {
+        full_msg_area
+    };
     pane.view_height = height.max(1);
     pane.max_scroll = lines.len().saturating_sub(height);
     let chat = &mut pane.chats[pane.active];
@@ -119,6 +150,19 @@ pub(super) fn render(pane: &mut AgentPane, area: Rect, buf: &mut Buffer, focused
 
     let chat = &pane.chats[pane.active];
     draw_input(chat, &rows, cursor_row, input_h, input_area, buf, focused);
+    let first = pane
+        .max_scroll
+        .saturating_sub(chat.scroll.min(pane.max_scroll));
+    if let Some(region) = robotou_core::scrollbar::draw(
+        full_msg_area,
+        robotou_core::ScrollPosition::new(lines.len(), height, first),
+        robotou_core::ScrollbarPart::AgentChat,
+        content_id,
+        focused,
+        buf,
+    ) {
+        scrollbars.push(region);
+    }
 }
 
 fn draw_strip(pane: &mut AgentPane, area: Rect, buf: &mut Buffer) {

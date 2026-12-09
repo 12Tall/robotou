@@ -136,6 +136,13 @@ pub fn start(
         }
         Err(err) => Some(err),
     };
+    let scrollbars_notice = match ui_scrollbars(&config_text) {
+        Ok(on) => {
+            app.scrollbars = on;
+            None
+        }
+        Err(err) => Some(err),
+    };
     let terminal_notice = match terminal_keep_running(&config_text) {
         Ok(keep) => {
             if keep.unwrap_or(true) && robotou_term::kept::available() {
@@ -174,6 +181,7 @@ pub fn start(
         .or(files_notice)
         .or(hints_notice)
         .or(tooltips_notice)
+        .or(scrollbars_notice)
         .or(terminal_notice)
         .or(update_notice)
         .or(tmux_notice)
@@ -218,6 +226,17 @@ pub fn ui_tooltips(text: &str) -> Result<bool, String> {
         None => Ok(true),
         Some(toml::Value::Boolean(on)) => Ok(*on),
         Some(_) => Err(t!("[ui] tooltips must be true or false")),
+    }
+}
+
+/// `[ui] scrollbars`: auto (the default) or off.
+pub fn ui_scrollbars(text: &str) -> Result<bool, String> {
+    let value: toml::Table = toml::from_str(text).map_err(|e| e.to_string())?;
+    match value.get("ui").and_then(|ui| ui.get("scrollbars")) {
+        None => Ok(true),
+        Some(toml::Value::String(name)) if name == "auto" => Ok(true),
+        Some(toml::Value::String(name)) if name == "off" => Ok(false),
+        Some(_) => Err(t!("[ui] scrollbars must be auto or off")),
     }
 }
 

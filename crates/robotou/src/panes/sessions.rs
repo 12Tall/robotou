@@ -24,7 +24,7 @@ use robotou_core::sessions::{
 use robotou_core::t;
 use robotou_core::{Ctx, Handled, Pane, PaneEvent, PaneKind};
 
-use super::list::{enter, menu_item, render_rows, row_tip, ListCursor, ListMouse, OPEN};
+use super::list::{enter, menu_item, render_rows, row_tip, set_first, ListCursor, ListMouse, OPEN};
 
 /// A row that can be selected.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -524,20 +524,49 @@ impl Pane for SessionsPane {
         serde_json::Value::Null
     }
 
-    fn render(&mut self, area: Rect, screen: &mut Buffer, _focused: bool) {
+    fn set_scrollbar(&mut self, part: robotou_core::ScrollbarPart, first: usize) {
+        if part != robotou_core::ScrollbarPart::Sessions {
+            return;
+        }
+        let rows = self.lines().1;
+        set_first(&mut self.cursor, first, &rows);
+    }
+
+    fn render(
+        &mut self,
+        area: Rect,
+        screen: &mut Buffer,
+        focused: bool,
+        scrollbars: &mut Vec<robotou_core::ScrollbarRegion>,
+    ) {
         let (lines, at) = self.lines();
         if at.is_empty() {
             Paragraph::new(lines).render(area, screen);
             return;
         }
         self.cursor.clamp(at.len());
+        let total = lines.len();
+        let position =
+            robotou_core::ScrollPosition::new(total, area.height as usize, self.cursor.top);
+        let content =
+            robotou_core::Scrollbar::new(area, position).map_or(area, |bar| bar.content_area(area));
         render_rows(
-            area,
+            content,
             screen,
             lines,
             at[self.cursor.selected],
             &mut self.cursor,
         );
+        if let Some(region) = robotou_core::scrollbar::draw(
+            area,
+            robotou_core::ScrollPosition::new(total, area.height as usize, self.cursor.top),
+            robotou_core::ScrollbarPart::Sessions,
+            Arc::as_ptr(&self.view) as usize as u64,
+            focused,
+            screen,
+        ) {
+            scrollbars.push(region);
+        }
     }
 
     fn handle_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {

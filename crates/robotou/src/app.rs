@@ -12,8 +12,8 @@ use robotou_core::layout::split_rect;
 use robotou_core::t;
 use robotou_core::{
     neighbor_in, CommandRegistry, CommandSpec, Ctx, Diagnostic, Direction, DividerId,
-    DockVisibility, HitMap, LspPos, Pane, PaneEvent, PaneId, PaneKind, Request, SplitDir, Tab,
-    Workspace,
+    DockVisibility, HitMap, LspPos, Pane, PaneEvent, PaneId, PaneKind, Request, Scrollbar,
+    ScrollbarRegion, SplitDir, Tab, Workspace,
 };
 use robotou_lsp::LspManager;
 use serde_json::Value;
@@ -236,8 +236,22 @@ pub struct App {
     pub hint_targets: Vec<(Rect, crate::hintbar::HintAction)>,
     /// The palette's box and where its rows were drawn (row index), for clicks.
     pub palette_targets: (Rect, Vec<(Rect, usize)>),
+    /// The palette list's bar, when it overflows.
+    pub palette_scrollbar: Option<Scrollbar>,
+    /// A palette thumb drag.
+    pub palette_scrollbar_drag: Option<robotou_core::scrollbar::ScrollDrag>,
+    /// The workspace, host or ports picker's bar.
+    pub overlay_scrollbar: Option<Scrollbar>,
+    /// A picker thumb drag.
+    pub overlay_scrollbar_drag: Option<robotou_core::scrollbar::ScrollDrag>,
     /// A divider is being dragged.
     pub drag: Option<Drag>,
+    /// The bars drawn in the last frame, by pane and scrolling part.
+    pub scrollbars_drawn: Vec<(PaneId, ScrollbarRegion)>,
+    /// A scrollbar thumb being dragged.
+    pub scrollbar_drag: Option<(PaneId, robotou_core::scrollbar::ScrollDrag)>,
+    /// `[ui] scrollbars`.
+    pub scrollbars: bool,
     /// A tab being dragged (a top-row tab or a stack's tab), and the tab it last changed
     /// places with: the pointer has to leave that one before they swap again.
     /// The pointer and the tooltip shown there.
@@ -372,7 +386,14 @@ impl App {
             hitmap: HitMap::new(),
             hint_targets: Vec::new(),
             palette_targets: (Rect::default(), Vec::new()),
+            palette_scrollbar: None,
+            palette_scrollbar_drag: None,
+            overlay_scrollbar: None,
+            overlay_scrollbar_drag: None,
             drag: None,
+            scrollbars_drawn: Vec::new(),
+            scrollbar_drag: None,
+            scrollbars: true,
             moving: None,
             hover: None,
             tooltips: true,

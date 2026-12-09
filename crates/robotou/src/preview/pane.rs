@@ -107,6 +107,8 @@ pub struct PreviewPane {
     find_job: Option<FindJob>,
     doc: Option<Doc>,
     width: u16,
+    choice_width: u16,
+    bar_needed: bool,
     scroll: usize,
     page: usize,
     find: Option<String>,
@@ -133,6 +135,8 @@ impl PreviewPane {
             find_job: None,
             doc: None,
             width: 0,
+            choice_width: 0,
+            bar_needed: false,
             scroll: 0,
             page: 1,
             find: None,
@@ -154,6 +158,8 @@ impl PreviewPane {
         self.layout_job = None;
         self.find_job = None;
         self.doc = None;
+        self.choice_width = 0;
+        self.bar_needed = false;
         self.scroll = 0;
         self.matches.clear();
         self.changed = false;
@@ -175,9 +181,6 @@ impl PreviewPane {
         {
             return;
         }
-        self.doc = None;
-        self.find_job = None;
-        self.width = width;
         self.layout_job = Some(LayoutJob::start(
             preview.clone(),
             self.source.path.clone(),
@@ -261,11 +264,42 @@ impl Pane for PreviewPane {
         format!("{name} · {}", self.tool())
     }
 
-    fn render(&mut self, area: Rect, buf: &mut Buffer, _focused: bool) {
-        self.rebuild(area.width);
+    fn set_scrollbar(&mut self, part: robotou_core::ScrollbarPart, first: usize) {
+        if part == robotou_core::ScrollbarPart::Preview {
+            self.scroll = first.min(self.max_scroll());
+        }
+    }
+
+    fn render(
+        &mut self,
+        area: Rect,
+        buf: &mut Buffer,
+        focused: bool,
+        scrollbars: &mut Vec<robotou_core::ScrollbarRegion>,
+    ) {
+        let shown = usize::from(area.height)
+            .saturating_sub(
+                self.result
+                    .as_ref()
+                    .and_then(|result| result.as_ref().ok())
+                    .map_or(0, |preview| self.notice_rows(preview)),
+            )
+            .saturating_sub(usize::from(self.editing_find));
+        if self.choice_width != area.width && self.layout_job.is_none() {
+            self.choice_width = area.width;
+        }
+        if self.width == area.width && self.layout_job.is_none() {
+            self.bar_needed = self.doc.as_ref().is_some_and(|doc| doc.lines.len() > shown);
+        }
+        let target_width = area.width.saturating_sub(u16::from(self.bar_needed));
+        self.rebuild(target_width);
+        let content = Rect {
+            width: target_width,
+            ..area
+        };
         let Some(result) = &self.result else {
             buf.set_string(
-                area.x,
+                content.x,
                 area.y,
                 t!("Converting preview… Esc stops"),
                 Style::default(),
@@ -275,10 +309,10 @@ impl Pane for PreviewPane {
         let Ok(preview) = result else {
             let message = result.as_ref().err().cloned().unwrap_or_default();
             buf.set_stringn(
-                area.x,
+                content.x,
                 area.y,
                 message,
-                usize::from(area.width),
+                usize::from(content.width),
                 Style::default().fg(Color::Red),
             );
             return;
@@ -292,40 +326,40 @@ impl Pane for PreviewPane {
         let mut row = 0u16;
         if self.source.unsaved && row < area.height {
             buf.set_stringn(
-                area.x,
+                content.x,
                 area.y + row,
                 t!("This preview is the file on disk; unsaved editor changes are not included."),
-                usize::from(area.width),
+                usize::from(content.width),
                 Style::default().fg(Color::Yellow),
             );
             row += 1;
         }
         if preview.converted_here && row < area.height {
             buf.set_stringn(
-                area.x,
+                content.x,
                 area.y + row,
                 t!("Converted on this machine from a fetched copy."),
-                usize::from(area.width),
+                usize::from(content.width),
                 Style::default().fg(Color::DarkGray),
             );
             row += 1;
         }
         if preview.truncated && row < area.height {
             buf.set_stringn(
-                area.x,
+                content.x,
                 area.y + row,
                 t!("Output stopped at the 8 MiB text limit."),
-                usize::from(area.width),
+                usize::from(content.width),
                 Style::default().fg(Color::Yellow),
             );
             row += 1;
         }
         if self.changed && row < area.height {
             buf.set_stringn(
-                area.x,
+                content.x,
                 area.y + row,
                 t!("The file changed since this preview was made; press r to convert again."),
-                usize::from(area.width),
+                usize::from(content.width),
                 Style::default().fg(Color::Yellow),
             );
             row += 1;
@@ -333,7 +367,7 @@ impl Pane for PreviewPane {
         let Some(doc) = &self.doc else {
             if row < area.height {
                 buf.set_string(
-                    area.x,
+                    content.x,
                     area.y + row,
                     t!("Laying out preview…"),
                     Style::default(),
@@ -357,17 +391,17 @@ impl Pane for PreviewPane {
             } else {
                 Style::default()
             };
-            let mut x = area.x;
+            let mut x = content.x;
             for (text, style, _) in &line.spans {
                 let (next, _) = buf.set_stringn(
                     x,
                     area.y + row + screen_row as u16,
                     text,
-                    usize::from(area.x + area.width - x),
+                    usize::from(content.x + content.width - x),
                     style.patch(mark),
                 );
                 x = next;
-                if x >= area.x + area.width {
+                if x >= content.x + content.width {
                     break;
                 }
             }
@@ -375,15 +409,25 @@ impl Pane for PreviewPane {
         if self.editing_find && area.height > 0 {
             let text = format!("/{}", self.find.as_deref().unwrap_or_default());
             buf.set_stringn(
-                area.x,
+                content.x,
                 area.y + area.height - 1,
                 text,
-                usize::from(area.width),
+                usize::from(content.width),
                 Style::default().fg(Color::Black).bg(Color::White),
             );
         }
+        let bar_area = Rect::new(area.x, area.y + row, area.width, height);
+        if let Some(region) = robotou_core::scrollbar::draw(
+            bar_area,
+            robotou_core::ScrollPosition::new(doc.lines.len(), height as usize, self.scroll),
+            robotou_core::ScrollbarPart::Preview,
+            doc.lines.as_ptr() as usize as u64,
+            focused,
+            buf,
+        ) {
+            scrollbars.push(region);
+        }
     }
-
     fn handle_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
         if self.editing_find {
             match key.code {
@@ -470,6 +514,7 @@ impl Pane for PreviewPane {
         if let Some(job) = &self.layout_job {
             match job.rx.try_recv() {
                 Ok(doc) => {
+                    self.width = job.width;
                     self.doc = Some(doc);
                     self.layout_job = None;
                     self.refresh_matches();
@@ -633,17 +678,38 @@ mod tests {
     }
 
     #[test]
+    fn preview_keeps_its_bar_while_narrow_layout_is_pending() {
+        let text = (0..100).map(|n| format!("line {n}\n")).collect::<String>();
+        let mut pane = finished_pane(&text, false);
+        let area = Rect::new(0, 0, 80, 10);
+        let mut buf = Buffer::empty(area);
+        let mut bars = Vec::new();
+        pane.render(area, &mut buf, true, &mut bars);
+        assert_eq!(bars[0].bar.track.x, 79);
+
+        let (tx, rx) = mpsc::channel();
+        pane.layout_job = Some(LayoutJob { width: 79, rx });
+        for _ in 0..2 {
+            bars.clear();
+            pane.render(area, &mut buf, true, &mut bars);
+            assert_eq!(bars[0].bar.track.x, 79);
+            assert!(pane.doc.is_some());
+        }
+        drop(tx);
+    }
+
+    #[test]
     fn notices_are_excluded_from_the_scroll_viewport() {
         let text = (1..=10).map(|n| format!("line {n}\n")).collect::<String>();
         let mut pane = finished_pane(&text, true);
         let area = Rect::new(0, 0, 80, 5);
         let mut buf = Buffer::empty(area);
-        pane.render(area, &mut buf, true);
+        pane.render(area, &mut buf, true, &mut Vec::new());
         pane.handle_key(
             KeyEvent::new(KeyCode::End, KeyModifiers::NONE),
             &mut Ctx::new(),
         );
-        pane.render(area, &mut buf, true);
+        pane.render(area, &mut buf, true, &mut Vec::new());
         let shown = (0..5)
             .map(|row| {
                 (0..80)

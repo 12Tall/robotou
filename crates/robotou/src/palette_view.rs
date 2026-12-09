@@ -57,7 +57,11 @@ pub fn area(screen: Rect, lines: usize, signature: bool) -> Rect {
 }
 
 /// Draws the palette. Returns its box and where each row was drawn, by row index.
-pub fn render(frame: &mut Frame, screen: Rect, state: &PaletteState) -> (Rect, Vec<(Rect, usize)>) {
+pub fn render(
+    frame: &mut Frame,
+    screen: Rect,
+    state: &PaletteState,
+) -> (Rect, Vec<(Rect, usize)>, Option<robotou_core::Scrollbar>) {
     let items = items(state);
     let extra = state.signature.is_some() || state.loading;
     let area = area(screen, items.len(), extra);
@@ -76,7 +80,7 @@ pub fn render(frame: &mut Frame, screen: Rect, state: &PaletteState) -> (Rect, V
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.height == 0 || inner.width == 0 {
-        return (area, Vec::new());
+        return (area, Vec::new(), None);
     }
     let width = inner.width as usize;
     let dim = Style::default().fg(Color::DarkGray);
@@ -103,6 +107,22 @@ pub fn render(frame: &mut Frame, screen: Rect, state: &PaletteState) -> (Rect, V
     let top = inner.y + lines.len() as u16;
     let visible = inner.bottom().saturating_sub(top) as usize;
 
+    let at = items
+        .iter()
+        .position(|item| *item == Item::Row(state.selected))
+        .unwrap_or(0);
+    // A heading right above the first row shown comes with it.
+    let mut first = (at + 1).saturating_sub(visible);
+    if first > 0 && matches!(items[first - 1], Item::Heading(_)) && at < first + visible - 1 {
+        first -= 1;
+    }
+    let list_area = Rect::new(inner.x, top, inner.width, visible as u16);
+    let bar = robotou_core::Scrollbar::new(
+        list_area,
+        robotou_core::ScrollPosition::new(items.len(), visible, first),
+    );
+    let list_width = width.saturating_sub(usize::from(bar.is_some()));
+
     let mut targets = Vec::new();
     if items.is_empty() && !state.loading {
         let empty = match state.scope() {
@@ -115,15 +135,6 @@ pub fn render(frame: &mut Frame, screen: Rect, state: &PaletteState) -> (Rect, V
         };
         lines.push(Line::styled(format!(" {empty}"), dim));
     } else {
-        let at = items
-            .iter()
-            .position(|item| *item == Item::Row(state.selected))
-            .unwrap_or(0);
-        // A heading right above the first row shown comes with it.
-        let mut first = (at + 1).saturating_sub(visible);
-        if first > 0 && matches!(items[first - 1], Item::Heading(_)) && at < first + visible - 1 {
-            first -= 1;
-        }
         for (n, item) in items.iter().skip(first).take(visible).enumerate() {
             let y = top + n as u16;
             match *item {
@@ -134,12 +145,12 @@ pub fn render(frame: &mut Frame, screen: Rect, state: &PaletteState) -> (Rect, V
                     ));
                 }
                 Item::Row(i) => {
-                    lines.push(row_line(state, i, width));
+                    lines.push(row_line(state, i, list_width));
                     targets.push((
                         Rect {
                             x: inner.x,
                             y,
-                            width: inner.width,
+                            width: inner.width.saturating_sub(u16::from(bar.is_some())),
                             height: 1,
                         },
                         i,
@@ -149,7 +160,37 @@ pub fn render(frame: &mut Frame, screen: Rect, state: &PaletteState) -> (Rect, V
         }
     }
     frame.render_widget(Paragraph::new(lines), inner);
-    (area, targets)
+    if let Some(scrollbar) = bar {
+        let (track, thumb) = robotou_core::theme::scrollbar_styles(true);
+        scrollbar.draw(frame.buffer_mut(), track, thumb);
+    }
+    (area, targets, bar)
+}
+
+/// Makes `first` the first list line by selecting the last row of that page.
+pub fn set_first_row(state: &mut PaletteState, first: usize, shown: usize) {
+    let items = items(state);
+    let line = first
+        .saturating_add(shown.saturating_sub(1))
+        .min(items.len().saturating_sub(1));
+    let selected = items[..=line]
+        .iter()
+        .rev()
+        .find_map(|item| match item {
+            Item::Row(i) => Some(*i),
+            Item::Heading(_) => None,
+        })
+        .or_else(|| {
+            items.iter().find_map(|item| match item {
+                Item::Row(i) => Some(*i),
+                Item::Heading(_) => None,
+            })
+        });
+    if let Some(selected) = selected {
+        state.selected = selected;
+        state.path_unhighlighted = false;
+        state.arrowed = true;
+    }
 }
 
 /// Row `i` as a line `width` cells wide: label, detail dimmed, key at the right.

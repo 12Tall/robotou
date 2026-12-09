@@ -2379,8 +2379,31 @@ impl Pane for SqlPane {
         }
         self.console.clone().unwrap_or_else(|| "sql".into())
     }
-    fn render(&mut self, area: Rect, buf: &mut Buffer, focused: bool) {
-        self.draw(area, buf, focused);
+    fn set_scrollbar(&mut self, part: robotou_core::ScrollbarPart, first: usize) {
+        match part {
+            robotou_core::ScrollbarPart::SqlTree => {
+                let total = self.tree.nodes(&self.conns, &self.saved).len();
+                let shown = self.tree.area.height as usize;
+                self.tree.set_first_row(first, total, shown);
+            }
+            robotou_core::ScrollbarPart::SqlResult => {
+                let shown = self.result_area.height.saturating_sub(2) as usize;
+                self.top = first.min(self.row_count().saturating_sub(shown));
+            }
+            robotou_core::ScrollbarPart::SqlDraft => self
+                .editor
+                .set_scrollbar(robotou_core::ScrollbarPart::Editor, first),
+            _ => {}
+        }
+    }
+    fn render(
+        &mut self,
+        area: Rect,
+        buf: &mut Buffer,
+        focused: bool,
+        scrollbars: &mut Vec<robotou_core::ScrollbarRegion>,
+    ) {
+        self.draw(area, buf, focused, scrollbars);
     }
     fn commands(&self) -> Vec<CommandSpec> {
         commands()

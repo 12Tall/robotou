@@ -92,7 +92,7 @@ fn wait_idle(pane: &mut AgentPane) {
 fn screen(pane: &mut AgentPane, w: u16, h: u16) -> String {
     let area = Rect::new(0, 0, w, h);
     let mut buf = Buffer::empty(area);
-    pane.render(area, &mut buf, true);
+    pane.render(area, &mut buf, true, &mut Vec::new());
     (0..h)
         .map(|y| {
             (0..w)
@@ -1548,7 +1548,7 @@ fn dragging_over_the_messages_selects_text_that_ctrl_c_copies() {
     let shown_after = {
         let area = Rect::new(0, 0, 60, 14);
         let mut buf = Buffer::empty(area);
-        pane.render(area, &mut buf, true);
+        pane.render(area, &mut buf, true, &mut Vec::new());
         buf
     };
     assert!(

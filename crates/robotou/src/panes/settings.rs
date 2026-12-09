@@ -426,7 +426,25 @@ impl Pane for SettingsPane {
         false
     }
     // Deliberately use Pane's null save_state: drafts (possibly secret-bearing) never enter sessions.
-    fn render(&mut self, area: Rect, buf: &mut Buffer, focused: bool) {
+    fn set_scrollbar(&mut self, part: robotou_core::ScrollbarPart, first: usize) {
+        match part {
+            robotou_core::ScrollbarPart::SettingsForm => {
+                let shown = self.editor_area.height as usize;
+                self.form.set_first_row(first, shown);
+            }
+            robotou_core::ScrollbarPart::SettingsEditor => self
+                .editor
+                .set_scrollbar(robotou_core::ScrollbarPart::Editor, first),
+            _ => {}
+        }
+    }
+    fn render(
+        &mut self,
+        area: Rect,
+        buf: &mut Buffer,
+        focused: bool,
+        scrollbars: &mut Vec<robotou_core::ScrollbarRegion>,
+    ) {
         let name = self
             .document
             .as_ref()
@@ -501,10 +519,31 @@ impl Pane for SettingsPane {
                 Paragraph::new(tr("no configuration folder here (HOME is not set)"))
                     .render(body, buf);
             } else {
-                self.form.render(body, (area.x, area.y), buf, focused);
+                let position = self.form.scroll_position(body.height as usize);
+                let content = robotou_core::Scrollbar::new(body, position)
+                    .map_or(body, |bar| bar.content_area(body));
+                self.editor_area = Rect::new(0, 2, content.width, content.height);
+                self.form.render(content, (area.x, area.y), buf, focused);
+                if let Some(region) = robotou_core::scrollbar::draw(
+                    body,
+                    self.form.scroll_position(body.height as usize),
+                    robotou_core::ScrollbarPart::SettingsForm,
+                    &self.form as *const _ as usize as u64,
+                    focused,
+                    buf,
+                ) {
+                    scrollbars.push(region);
+                }
             }
         } else {
-            self.editor.render(body, buf, focused);
+            let mut editor_bars = Vec::new();
+            self.editor.render(body, buf, focused, &mut editor_bars);
+            for mut region in editor_bars {
+                if region.part == robotou_core::ScrollbarPart::Editor {
+                    region.part = robotou_core::ScrollbarPart::SettingsEditor;
+                }
+                scrollbars.push(region);
+            }
         }
         if area.height > 2 {
             let message = if self.showing_form() && self.wizard.is_none() && self.error.is_none() {

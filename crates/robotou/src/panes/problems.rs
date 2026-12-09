@@ -15,7 +15,7 @@ use robotou_core::i18n::tr;
 use robotou_core::t;
 use robotou_core::{Ctx, Diagnostic, Handled, LspReply, Pane, PaneEvent, PaneKind, Severity};
 
-use super::list::{enter, menu_item, render_rows, row_tip, ListCursor, ListMouse, OPEN};
+use super::list::{enter, menu_item, render_rows, row_tip, set_first, ListCursor, ListMouse, OPEN};
 
 /// Diagnostics of every file, by path.
 #[derive(Default)]
@@ -155,14 +155,49 @@ impl Pane for ProblemsPane {
         t!("Problems ({errors}, {warnings})", errors, warnings)
     }
 
-    fn render(&mut self, area: Rect, screen: &mut Buffer, _focused: bool) {
+    fn set_scrollbar(&mut self, part: robotou_core::ScrollbarPart, first: usize) {
+        if part != robotou_core::ScrollbarPart::Problems {
+            return;
+        }
+        let item_rows: Vec<usize> = self
+            .rows()
+            .0
+            .iter()
+            .enumerate()
+            .filter_map(|(i, row)| matches!(row, Row::Problem(_)).then_some(i))
+            .collect();
+        set_first(&mut self.cursor, first, &item_rows);
+    }
+
+    fn render(
+        &mut self,
+        area: Rect,
+        screen: &mut Buffer,
+        focused: bool,
+        scrollbars: &mut Vec<robotou_core::ScrollbarRegion>,
+    ) {
         if self.files.is_empty() {
             Paragraph::new(tr("No problems.")).render(area, screen);
             return;
         }
         let (rows, selected_row) = self.rows();
+        let total = rows.len();
         let lines = self.lines(rows);
-        render_rows(area, screen, lines, selected_row, &mut self.cursor);
+        let position =
+            robotou_core::ScrollPosition::new(total, area.height as usize, self.cursor.top);
+        let content =
+            robotou_core::Scrollbar::new(area, position).map_or(area, |bar| bar.content_area(area));
+        render_rows(content, screen, lines, selected_row, &mut self.cursor);
+        if let Some(region) = robotou_core::scrollbar::draw(
+            area,
+            robotou_core::ScrollPosition::new(total, area.height as usize, self.cursor.top),
+            robotou_core::ScrollbarPart::Problems,
+            &self.files as *const _ as usize as u64,
+            focused,
+            screen,
+        ) {
+            scrollbars.push(region);
+        }
     }
 
     fn handle_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {

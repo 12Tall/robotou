@@ -145,13 +145,9 @@ impl Completion {
         self.shown.get(self.selected).map(|&i| &self.items[i])
     }
 
-    /// The visible rows as text: label, kind, detail.
+    /// Every filtered row as text: label, kind, detail.
     pub fn rows(&self) -> Vec<String> {
-        let end = (self.top + MAX_ROWS).min(self.shown.len());
-        let items: Vec<&CompletionItem> = self.shown[self.top..end]
-            .iter()
-            .map(|&i| &self.items[i])
-            .collect();
+        let items: Vec<&CompletionItem> = self.shown.iter().map(|&i| &self.items[i]).collect();
         let label_width = items
             .iter()
             .map(|item| cells::width(&item.label))
@@ -206,10 +202,9 @@ pub struct Actions {
 }
 
 impl Actions {
-    /// Titles of the visible actions.
+    /// Titles of all actions.
     pub fn rows(&self) -> Vec<String> {
-        let end = (self.top + MAX_ROWS).min(self.items.len());
-        self.items[self.top..end]
+        self.items
             .iter()
             .map(|action| action.title.clone())
             .collect()
@@ -248,7 +243,14 @@ fn lsp_of(pos: (usize, usize)) -> LspPos {
 
 impl EditorPane {
     /// Draws the completion, signature and code-action popups around the cursor.
-    pub(crate) fn draw_popups(&self, area: Rect, screen: &mut Screen) {
+    pub(crate) fn draw_popups(
+        &self,
+        area: Rect,
+        screen: &mut Screen,
+        focused: bool,
+        content_id: u64,
+        scrollbars: &mut Vec<robotou_core::ScrollbarRegion>,
+    ) {
         let Some(buf) = self.active_buffer() else {
             return;
         };
@@ -262,18 +264,33 @@ impl EditorPane {
         }
         if let Some(popup) = &self.completion {
             let rows = popup.rows();
-            let selected = popup.selected - popup.top;
-            view::list_popup(area, screen, anchor, "completion", &rows, Some(selected));
+            view::list_popup(
+                area,
+                screen,
+                anchor,
+                "completion",
+                &rows,
+                popup.top,
+                Some(popup.selected),
+                robotou_core::ScrollbarPart::Completion,
+                focused,
+                content_id ^ 0x434f_4d50,
+                scrollbars,
+            );
         }
         if let Some(list) = &self.actions {
-            let selected = list.selected - list.top;
             view::list_popup(
                 area,
                 screen,
                 anchor,
                 &t!("code actions"),
                 &list.rows(),
-                Some(selected),
+                list.top,
+                Some(list.selected),
+                robotou_core::ScrollbarPart::CodeActions,
+                focused,
+                content_id ^ 0x4143_5449,
+                scrollbars,
             );
         }
     }

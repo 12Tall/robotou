@@ -41,7 +41,7 @@ fn close(p: &mut SqlPane) {
 fn screen(p: &mut SqlPane) -> String {
     let area = Rect::new(0, 0, 80, 20);
     let mut buf = Buffer::empty(area);
-    p.render(area, &mut buf, true);
+    p.render(area, &mut buf, true, &mut Vec::new());
     (0..area.height)
         .map(|y| {
             (0..area.width)
@@ -252,9 +252,32 @@ fn results_navigation_mouse_and_small_sizes() {
     for width in 0..5 {
         for height in 0..5 {
             let area = Rect::new(0, 0, width, height);
-            p.render(area, &mut Buffer::empty(area), true);
+            p.render(area, &mut Buffer::empty(area), true, &mut Vec::new());
         }
     }
+}
+
+#[test]
+fn results_keep_their_scrollbar_while_the_draft_has_focus() {
+    let mut p = SqlPane::from_state(&Value::Null);
+    p.result = Some(QueryResult {
+        columns: vec!["value".into()],
+        rows: (0..100).map(|n| vec![Cell::Integer(n)]).collect(),
+        truncated: false,
+        affected_rows: 0,
+        elapsed: Duration::ZERO,
+    });
+    p.results_focus = false;
+    p.tree.focus = false;
+    let area = Rect::new(0, 0, 80, 20);
+    let mut bars = Vec::new();
+    p.render(area, &mut Buffer::empty(area), true, &mut bars);
+    let results = bars
+        .iter()
+        .find(|region| region.part == robotou_core::ScrollbarPart::SqlResult)
+        .expect("results bar");
+    assert_eq!(results.bar.position.total, 100);
+    assert!(results.bar.position.total > results.bar.position.shown);
 }
 
 #[test]
@@ -1333,7 +1356,7 @@ fn the_draft_is_highlighted_as_sql() {
     let mut p = SqlPane::from_state(&json!({"draft": "SELECT 'x' -- c"}));
     let area = Rect::new(0, 0, 60, 12);
     let mut buf = Buffer::empty(area);
-    p.render(area, &mut buf, true);
+    p.render(area, &mut buf, true, &mut Vec::new());
     let style_of = |text: &str| {
         let y = 2;
         let row: String = (0..area.width).map(|x| buf[(x, y)].symbol()).collect();
@@ -1518,7 +1541,7 @@ fn several_databases_stay_open_and_the_active_one_takes_the_statements() {
 fn tree_rows(p: &mut SqlPane) -> Vec<String> {
     let area = Rect::new(0, 0, 160, 30);
     let mut buf = Buffer::empty(area);
-    p.render(area, &mut buf, true);
+    p.render(area, &mut buf, true, &mut Vec::new());
     let tree = p.tree.area;
     (tree.y..tree.bottom())
         .map(|y| {

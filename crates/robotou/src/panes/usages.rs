@@ -11,7 +11,9 @@ use robotou_core::i18n::tr;
 use robotou_core::t;
 use robotou_core::{Ctx, Handled, Location, Pane, PaneEvent, PaneKind};
 
-use super::list::{enter, menu_item, render_rows, row_tip, rows_from, ListCursor, ListMouse, OPEN};
+use super::list::{
+    enter, menu_item, render_rows, row_tip, rows_from, set_first, ListCursor, ListMouse, OPEN,
+};
 
 /// The locations of the last find, with the text of their lines.
 #[derive(Default)]
@@ -76,14 +78,46 @@ impl Pane for UsagesPane {
         format!("{} ({})", self.heading, self.items.len())
     }
 
-    fn render(&mut self, area: Rect, screen: &mut Buffer, _focused: bool) {
+    fn set_scrollbar(&mut self, part: robotou_core::ScrollbarPart, first: usize) {
+        if part != robotou_core::ScrollbarPart::Usages {
+            return;
+        }
+        let rows = rows_from(0, self.items.len());
+        set_first(&mut self.cursor, first, &rows);
+    }
+
+    fn render(
+        &mut self,
+        area: Rect,
+        screen: &mut Buffer,
+        focused: bool,
+        scrollbars: &mut Vec<robotou_core::ScrollbarRegion>,
+    ) {
         if self.items.is_empty() {
             Paragraph::new(tr("Nothing here.")).render(area, screen);
             return;
         }
         let selected = self.cursor.selected;
         let lines = self.lines();
-        render_rows(area, screen, lines, selected, &mut self.cursor);
+        let position =
+            robotou_core::ScrollPosition::new(lines.len(), area.height as usize, self.cursor.top);
+        let content =
+            robotou_core::Scrollbar::new(area, position).map_or(area, |bar| bar.content_area(area));
+        render_rows(content, screen, lines, selected, &mut self.cursor);
+        if let Some(region) = robotou_core::scrollbar::draw(
+            area,
+            robotou_core::ScrollPosition::new(
+                self.items.len(),
+                area.height as usize,
+                self.cursor.top,
+            ),
+            robotou_core::ScrollbarPart::Usages,
+            self.items.as_ptr() as usize as u64,
+            focused,
+            screen,
+        ) {
+            scrollbars.push(region);
+        }
     }
 
     fn context_menu(&self) -> Vec<robotou_core::MenuItem> {
@@ -224,7 +258,7 @@ mod tests {
             &mut Ctx::new(),
         );
         let area = Rect::new(0, 0, 30, 5);
-        pane.render(area, &mut Buffer::empty(area), true);
+        pane.render(area, &mut Buffer::empty(area), true, &mut Vec::new());
         assert!(pane.tooltip(2, 0).is_none(), "a row that fits has none");
         let tip = pane.tooltip(2, 1).unwrap();
         let place = crate::panes::list::display_path(std::path::Path::new("/p/a.rs"), None);

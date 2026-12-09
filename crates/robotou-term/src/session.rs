@@ -559,6 +559,11 @@ impl TermSession {
         self.dirty.swap(false, Ordering::Relaxed)
     }
 
+    /// Rows retained before the live screen.
+    pub fn scrollback_len(&self) -> usize {
+        lock(&self.parser).screen().scrollback_len()
+    }
+
     /// Rows of scrollback currently shown; 0 is the live screen.
     pub fn scrollback(&self) -> usize {
         lock(&self.parser).screen().scrollback()

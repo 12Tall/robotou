@@ -241,6 +241,13 @@ impl Choosing {
             .unwrap_or(self.rows().len())
     }
 
+    pub fn set_selected(&mut self, selected: usize) {
+        if let Some(port) = self.free.get(selected) {
+            self.text = port.to_string();
+            self.untouched = false;
+        }
+    }
+
     /// Picks the free port `delta` rows on from the one in the input.
     fn step(&mut self, delta: isize) {
         let Some(last) = self.free.len().checked_sub(1) else {

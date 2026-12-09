@@ -23,6 +23,8 @@ pub struct ListCursor {
     pub page: usize,
     /// Columns of the list at the last render: a row wider than this is cut.
     pub width: u16,
+    /// All rendered rows, including headings.
+    pub total: usize,
 }
 
 impl ListCursor {
@@ -120,6 +122,30 @@ pub fn rows_from(first: usize, count: usize) -> Vec<usize> {
     (first..first + count).collect()
 }
 
+/// Sets the first row and moves the selection as list wheels do when it leaves the page.
+pub fn set_first(cursor: &mut ListCursor, first: usize, item_rows: &[usize]) {
+    let last = cursor.total.saturating_sub(cursor.page).min(first);
+    cursor.top = last;
+    if item_rows.is_empty() {
+        return;
+    }
+    let bottom = cursor.top.saturating_add(cursor.page.max(1));
+    let selected_row = item_rows
+        .get(cursor.selected)
+        .copied()
+        .unwrap_or(item_rows[0]);
+    if selected_row < cursor.top {
+        cursor.selected = item_rows
+            .partition_point(|row| *row < cursor.top)
+            .min(item_rows.len() - 1);
+    } else if selected_row >= bottom {
+        cursor.selected = item_rows
+            .partition_point(|row| *row < bottom)
+            .saturating_sub(1)
+            .min(item_rows.len() - 1);
+    }
+}
+
 /// The Enter key, which a double click stands for.
 pub fn enter() -> KeyEvent {
     KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
@@ -189,6 +215,7 @@ pub fn render_rows(
     let page = area.height.max(1) as usize;
     cursor.page = page;
     cursor.width = area.width;
+    cursor.total = rows.len();
     if row < cursor.top {
         cursor.top = row;
     } else if row >= cursor.top + page {

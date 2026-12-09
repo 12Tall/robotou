@@ -178,7 +178,7 @@ fn names(pane: &TerminalPane) -> Vec<String> {
 fn screen_text(pane: &mut TerminalPane, width: u16, height: u16, focused: bool) -> String {
     let area = Rect::new(0, 0, width, height);
     let mut buf = Buffer::empty(area);
-    pane.render(area, &mut buf, focused);
+    pane.render(area, &mut buf, focused, &mut Vec::new());
     let mut out = String::new();
     for y in 0..height {
         for x in 0..width {

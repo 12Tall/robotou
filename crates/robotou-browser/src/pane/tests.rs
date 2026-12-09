@@ -129,7 +129,7 @@ fn open(pane: &mut BrowserPane, url: &str) {
 fn draw(pane: &mut BrowserPane, width: u16, height: u16) -> Vec<String> {
     let area = Rect::new(0, 0, width, height);
     let mut buf = Buffer::empty(area);
-    pane.render(area, &mut buf, true);
+    pane.render(area, &mut buf, true, &mut Vec::new());
     (0..height)
         .map(|y| {
             (0..width)

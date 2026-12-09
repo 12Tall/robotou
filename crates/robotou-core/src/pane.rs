@@ -610,8 +610,17 @@ pub trait Pane {
     fn status_title(&self) -> String {
         self.title()
     }
-    /// Draws the pane into `area`. `focused` selects the accent border.
-    fn render(&mut self, area: Rect, buf: &mut Buffer, focused: bool);
+    /// Draws the pane into `area`. `focused` selects the accent border. Each scrolling part
+    /// appends the bar it actually drew, after settling its rows and first row for this frame.
+    fn render(
+        &mut self,
+        area: Rect,
+        buf: &mut Buffer,
+        focused: bool,
+        scrollbars: &mut Vec<crate::scrollbar::ScrollbarRegion>,
+    );
+    /// Changes only the first shown row of `part`.
+    fn set_scrollbar(&mut self, _part: crate::scrollbar::ScrollbarPart, _first: usize) {}
     /// Handles a key press while focused.
     fn handle_key(&mut self, _key: KeyEvent, _ctx: &mut Ctx) -> Handled {
         Handled::No
@@ -854,7 +863,14 @@ mod tests {
         fn title(&self) -> String {
             "dummy".into()
         }
-        fn render(&mut self, _area: Rect, _buf: &mut Buffer, _focused: bool) {}
+        fn render(
+            &mut self,
+            _area: Rect,
+            _buf: &mut Buffer,
+            _focused: bool,
+            _scrollbars: &mut Vec<crate::ScrollbarRegion>,
+        ) {
+        }
     }
 
     #[test]

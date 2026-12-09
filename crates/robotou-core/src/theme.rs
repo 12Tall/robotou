@@ -3,6 +3,18 @@
 
 use ratatui::style::{Color, Modifier, Style};
 
+/// Track and thumb styles for a scrollbar. The different characters keep it legible without
+/// colour; an unfocused pane stays quiet.
+pub fn scrollbar_styles(focused: bool) -> (Style, Style) {
+    let track = Style::default().fg(Color::Indexed(if focused { 240 } else { 237 }));
+    let thumb = Style::default().fg(if focused {
+        Color::Gray
+    } else {
+        Color::DarkGray
+    });
+    (track, thumb)
+}
+
 /// Style for a highlight capture such as `keyword`, `function.macro` or `diff.plus`.
 ///
 /// An exact name wins over the group: the group is the part before the first `.`, so

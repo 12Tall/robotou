@@ -651,7 +651,34 @@ impl Pane for GitPane {
         "git".into()
     }
 
-    fn render(&mut self, area: Rect, buf: &mut Buffer, _focused: bool) {
+    fn set_scrollbar(&mut self, part: robotou_core::ScrollbarPart, first: usize) {
+        let height = self.page.max(1);
+        match part {
+            robotou_core::ScrollbarPart::GitLog => set_list_top(
+                &mut self.log_top,
+                &mut self.log_sel,
+                self.commits.len(),
+                height,
+                first,
+            ),
+            robotou_core::ScrollbarPart::GitChanges => set_list_top(
+                &mut self.changes_top,
+                &mut self.changes_sel,
+                self.rows.len(),
+                height,
+                first,
+            ),
+            _ => {}
+        }
+    }
+
+    fn render(
+        &mut self,
+        area: Rect,
+        buf: &mut Buffer,
+        focused: bool,
+        scrollbars: &mut Vec<robotou_core::ScrollbarRegion>,
+    ) {
         self.last_render = Some(Instant::now());
         if area.is_empty() {
             return;
@@ -672,6 +699,23 @@ impl Pane for GitPane {
                 }
                 let height = body.height as usize;
                 self.page = height.max(1);
+                let (total, first, part, content_id) = match self.sub {
+                    SubTab::Log => (
+                        self.commits.len(),
+                        self.log_top,
+                        robotou_core::ScrollbarPart::GitLog,
+                        self.commits.as_ptr() as usize as u64,
+                    ),
+                    SubTab::Changes => (
+                        self.rows.len(),
+                        self.changes_top,
+                        robotou_core::ScrollbarPart::GitChanges,
+                        self.rows.as_ptr() as usize as u64,
+                    ),
+                };
+                let position = robotou_core::ScrollPosition::new(total, height, first);
+                let content = robotou_core::Scrollbar::new(body, position)
+                    .map_or(body, |bar| bar.content_area(body));
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs() as i64)
@@ -680,7 +724,7 @@ impl Pane for GitPane {
                     SubTab::Log => {
                         follow(&mut self.log_top, self.log_sel, height);
                         view::draw_log(
-                            body,
+                            content,
                             buf,
                             &self.commits,
                             &self.graph,
@@ -692,12 +736,26 @@ impl Pane for GitPane {
                     SubTab::Changes => {
                         follow(&mut self.changes_top, self.changes_sel, height);
                         if self.rows.is_empty() {
-                            view::message(body, buf, &t!("no changes"));
+                            view::message(content, buf, &t!("no changes"));
                         } else {
                             let (rows, sel, top) = (&self.rows, self.changes_sel, self.changes_top);
-                            view::draw_changes(body, buf, rows, sel, top);
+                            view::draw_changes(content, buf, rows, sel, top);
                         }
                     }
+                }
+                let first = match self.sub {
+                    SubTab::Log => self.log_top,
+                    SubTab::Changes => self.changes_top,
+                };
+                if let Some(region) = robotou_core::scrollbar::draw(
+                    body,
+                    robotou_core::ScrollPosition::new(total, height, first),
+                    part,
+                    content_id,
+                    focused,
+                    buf,
+                ) {
+                    scrollbars.push(region);
                 }
             }
         }
@@ -942,11 +1000,16 @@ fn strip_sub_at(column: u16) -> Option<SubTab> {
 /// Moves the window of a list by `delta` rows. The selection is pulled into the window only
 /// when the window has moved past it.
 fn scroll_list(top: &mut usize, selected: &mut usize, len: usize, height: usize, delta: isize) {
+    let first = top.saturating_add_signed(delta);
+    set_list_top(top, selected, len, height, first);
+}
+
+fn set_list_top(top: &mut usize, selected: &mut usize, len: usize, height: usize, first: usize) {
     let Some(last) = len.checked_sub(1) else {
         return;
     };
     let height = height.max(1);
-    *top = (*top as isize + delta).clamp(0, last as isize) as usize;
+    *top = first.min(last);
     if *selected < *top {
         *selected = *top;
     } else if *selected >= *top + height {

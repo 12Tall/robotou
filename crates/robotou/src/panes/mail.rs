@@ -38,7 +38,9 @@ use unicode_width::UnicodeWidthStr;
 use zeroize::Zeroizing;
 
 use self::fields::{Field, Form, FormField};
-use super::list::{enter, render_rows, render_text, rows_from, ListCursor, ListMouse, WHEEL_STEP};
+use super::list::{
+    enter, render_rows, render_text, rows_from, set_first, ListCursor, ListMouse, WHEEL_STEP,
+};
 
 /// How long the tab stays open without a key press in it.
 pub const AUTO_LOCK: Duration = Duration::from_secs(10 * 60);
@@ -2430,13 +2432,108 @@ impl Pane for MailPane {
         }
     }
 
-    fn render(&mut self, area: Rect, buf: &mut Buffer, _focused: bool) {
+    fn set_scrollbar(&mut self, part: robotou_core::ScrollbarPart, first: usize) {
+        if !matches!(
+            part,
+            robotou_core::ScrollbarPart::MailFolders
+                | robotou_core::ScrollbarPart::MailList
+                | robotou_core::ScrollbarPart::MailMessage
+        ) {
+            return;
+        }
+        let (_, selected_line) = self.lines(80);
+        let State::Open(open) = &mut self.state else {
+            return;
+        };
+        match &mut open.view {
+            View::Read(reading) => {
+                reading.scroll = first.min(reading.message.text.lines().count().saturating_sub(1));
+            }
+            View::Folders(cursor) => {
+                let count = open.boxes.get(open.current).map_or(0, |b| b.folders.len());
+                let Some(line) = selected_line else { return };
+                let rows = rows_from(line.saturating_sub(cursor.selected), count);
+                set_first(cursor, first, &rows);
+            }
+            View::List if self.part == Part::Panel => {
+                let count = self.panel_nodes().len();
+                let Some(line) = selected_line else { return };
+                let rows = rows_from(line.saturating_sub(self.tree.selected), count);
+                set_first(&mut self.tree, first, &rows);
+            }
+            View::List => {
+                let Some(box_) = open.boxes.get_mut(open.current) else {
+                    return;
+                };
+                let Some(line) = selected_line else { return };
+                let rows = rows_from(
+                    line.saturating_sub(box_.cursor.selected),
+                    box_.messages.len(),
+                );
+                set_first(&mut box_.cursor, first, &rows);
+            }
+            _ => {}
+        }
+    }
+
+    fn render(
+        &mut self,
+        area: Rect,
+        buf: &mut Buffer,
+        focused: bool,
+        scrollbars: &mut Vec<robotou_core::ScrollbarRegion>,
+    ) {
         // Shown locked: open with the remembered passphrase, if there is one.
         if matches!(self.state, State::Locked(_)) {
             self.keyring.recall(self.vaults());
         }
         let (lines, selected) = self.lines(area.width);
         let panel = self.part == Part::Panel;
+        let metrics = match &self.state {
+            State::Open(open) => match &open.view {
+                View::Read(reading) => {
+                    let total = reading.message.text.lines().count();
+                    let remaining = total.saturating_sub(reading.scroll);
+                    let head = lines.len().saturating_sub(remaining);
+                    Some((
+                        robotou_core::ScrollbarPart::MailMessage,
+                        total,
+                        usize::from(area.height).saturating_sub(head),
+                        reading.scroll,
+                    ))
+                }
+                View::Folders(cursor) => Some((
+                    robotou_core::ScrollbarPart::MailFolders,
+                    lines.len(),
+                    area.height as usize,
+                    cursor.top,
+                )),
+                View::List if panel => Some((
+                    robotou_core::ScrollbarPart::MailFolders,
+                    lines.len(),
+                    area.height as usize,
+                    self.tree.top,
+                )),
+                View::List => open.boxes.get(open.current).map(|box_| {
+                    (
+                        robotou_core::ScrollbarPart::MailList,
+                        lines.len(),
+                        area.height as usize,
+                        box_.cursor.top,
+                    )
+                }),
+                _ => None,
+            },
+            _ => None,
+        };
+        let content = metrics
+            .and_then(|(_, total, shown, first)| {
+                robotou_core::Scrollbar::new(
+                    area,
+                    robotou_core::ScrollPosition::new(total, shown, first),
+                )
+            })
+            .map_or(area, |bar| bar.content_area(area));
         let cursor = match &mut self.state {
             State::Open(open) => {
                 let current = open.current;
@@ -2450,20 +2547,32 @@ impl Pane for MailPane {
             _ => None,
         };
         match (selected, cursor) {
-            (Some(row), Some(cursor)) => render_rows(area, buf, lines, row, cursor),
-            _ => render_text(area, buf, lines),
+            (Some(row), Some(cursor)) => render_rows(content, buf, lines, row, cursor),
+            _ => render_text(content, buf, lines),
         }
-        let caret = robotou_core::caret::position(buf, area);
+        let caret = robotou_core::caret::position(buf, content);
         if let (Some(caret), State::Open(open)) = (caret, &mut self.state) {
             if let View::Read(reading) = &mut open.view {
                 if let Some((_, field)) = &mut reading.save {
                     field.suggestions.render(
-                        area,
-                        Rect::new(area.x, caret.y, area.width, 1),
-                        (area.x, area.y),
+                        content,
+                        Rect::new(content.x, caret.y, content.width, 1),
+                        (content.x, content.y),
                         buf,
                     );
                 }
+            }
+        }
+        if let Some((part, total, shown, first)) = metrics {
+            if let Some(region) = robotou_core::scrollbar::draw(
+                area,
+                robotou_core::ScrollPosition::new(total, shown, first),
+                part,
+                &self.state as *const _ as usize as u64,
+                focused,
+                buf,
+            ) {
+                scrollbars.push(region);
             }
         }
     }

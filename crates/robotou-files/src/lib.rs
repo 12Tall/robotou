@@ -376,7 +376,7 @@ impl FilesPane {
                 .tree
                 .entries()
                 .into_iter()
-                .map(|row| row.path)
+                .map(|row| row.path.clone())
                 .collect();
             self.marks.retain(|path| existing.contains(path));
         }
@@ -397,9 +397,9 @@ impl FilesPane {
     fn visible_markable(&self) -> Vec<PathBuf> {
         self.tree
             .rows()
-            .into_iter()
+            .iter()
             .skip(1)
-            .map(|row| row.path)
+            .map(|row| row.path.clone())
             .collect()
     }
 
@@ -699,12 +699,7 @@ impl FilesPane {
 impl FilesPane {
     /// The folder an upload goes to: the selected folder, or the selected file's.
     fn upload_dir(&self) -> PathBuf {
-        match self
-            .tree
-            .rows()
-            .into_iter()
-            .find(|r| r.path == self.selected)
-        {
+        match self.tree.rows().iter().find(|r| r.path == self.selected) {
             Some(row) if !row.is_dir => row
                 .path
                 .parent()
@@ -717,9 +712,9 @@ impl FilesPane {
     fn selected_file(&self) -> Option<PathBuf> {
         self.tree
             .rows()
-            .into_iter()
+            .iter()
             .find(|r| r.path == self.selected && !r.is_dir)
-            .map(|r| r.path)
+            .map(|r| r.path.clone())
     }
 
     /// The selected entry as a path from the root; `None` for the root itself.
@@ -1577,11 +1572,27 @@ impl Pane for FilesPane {
         }
     }
 
-    fn render(&mut self, area: Rect, screen: &mut Screen, focused: bool) {
+    fn set_scrollbar(&mut self, part: robotou_core::ScrollbarPart, first: usize) {
+        if part == robotou_core::ScrollbarPart::Files {
+            let total = self.tree.rows().len();
+            self.top = first.min(total.saturating_sub(self.page_height.max(1)));
+        }
+    }
+
+    fn render(
+        &mut self,
+        area: Rect,
+        screen: &mut Screen,
+        focused: bool,
+        scrollbars: &mut Vec<robotou_core::ScrollbarRegion>,
+    ) {
         let height = area.height.max(1) as usize;
         self.page_height = height;
         let rows = self.tree.rows();
         let index = self.index_in(&rows);
+        let position = robotou_core::ScrollPosition::new(rows.len(), height, self.top);
+        let content =
+            robotou_core::Scrollbar::new(area, position).map_or(area, |bar| bar.content_area(area));
         if index < self.top {
             self.top = index;
         } else if index >= self.top + height {
@@ -1595,7 +1606,7 @@ impl Pane for FilesPane {
         };
         let guide = Style::default().fg(Color::Indexed(238));
         let fold = Style::default().fg(Color::Indexed(244));
-        let width = area.width as usize;
+        let width = content.width as usize;
         for (offset, row) in rows.iter().skip(self.top).take(height).enumerate() {
             let y = area.y + offset as u16;
             let selected = self.top + offset == index;
@@ -1616,16 +1627,16 @@ impl Pane for FilesPane {
             };
             screen.set_style(
                 Rect {
-                    x: area.x,
+                    x: content.x,
                     y,
-                    width: area.width,
+                    width: content.width,
                     height: 1,
                 },
                 on(Style::default()),
             );
-            let mut x = area.x;
+            let mut x = content.x;
             let mut put = |x: &mut u16, text: &str, style: Style| {
-                let used = usize::from(*x - area.x);
+                let used = usize::from(*x - content.x);
                 (*x, _) = screen.set_stringn(*x, y, text, width.saturating_sub(used), on(style));
             };
             // Indent guides, one per level. A shape marks rows even without colour.
@@ -1646,7 +1657,7 @@ impl Pane for FilesPane {
             put(&mut x, &row.name, self.row_style(row));
             // The git badge, at the right edge when there is room after the name.
             if let Some((badge, colour)) = self.badge(row) {
-                let right = area.x + area.width.saturating_sub(2);
+                let right = content.x + content.width.saturating_sub(2);
                 if right > x {
                     screen.set_stringn(
                         right,
@@ -1657,6 +1668,16 @@ impl Pane for FilesPane {
                     );
                 }
             }
+        }
+        if let Some(region) = robotou_core::scrollbar::draw(
+            area,
+            robotou_core::ScrollPosition::new(rows.len(), height, self.top),
+            robotou_core::ScrollbarPart::Files,
+            rows.as_ptr() as usize as u64,
+            focused,
+            screen,
+        ) {
+            scrollbars.push(region);
         }
     }
 
@@ -1811,7 +1832,7 @@ impl Pane for FilesPane {
         let on_folder = self
             .tree
             .rows()
-            .into_iter()
+            .iter()
             .find(|row| row.path == self.selected)
             .is_none_or(|row| row.is_dir);
         let here: &[(&str, &str)] = if on_folder {
@@ -2079,6 +2100,7 @@ mod tests {
             Rect::new(0, 0, 30, 10),
             &mut Screen::empty(Rect::new(0, 0, 30, 10)),
             true,
+            &mut Vec::new(),
         );
         let src = row_of(&pane, "src");
         click(&mut pane, src, false);
@@ -2102,6 +2124,7 @@ mod tests {
             Rect::new(0, 0, 30, 10),
             &mut Screen::empty(Rect::new(0, 0, 30, 10)),
             true,
+            &mut Vec::new(),
         );
         press(&mut pane, KeyCode::Down);
         press(&mut pane, KeyCode::Enter);
@@ -2128,6 +2151,7 @@ mod tests {
             Rect::new(0, 0, 30, 2),
             &mut Screen::empty(Rect::new(0, 0, 30, 2)),
             true,
+            &mut Vec::new(),
         );
         let before = selected_name(&pane);
         let mut ctx = Ctx::new();
@@ -2222,6 +2246,7 @@ mod tests {
             Rect::new(0, 0, 40, 10),
             &mut Screen::empty(Rect::new(0, 0, 40, 10)),
             true,
+            &mut Vec::new(),
         );
         let src = row_of(&pane, "src");
         let readme = row_of(&pane, "README.md");
@@ -2312,7 +2337,7 @@ mod tests {
         let project = Project::new("ignore");
         std::fs::create_dir(project.0.join(".git")).unwrap();
         let pane = ready(FilesPane::new(&project.0));
-        let names: Vec<String> = pane.tree.rows().into_iter().map(|r| r.name).collect();
+        let names: Vec<String> = pane.tree.rows().iter().map(|r| r.name.clone()).collect();
         assert!(!names.contains(&"target".to_string()));
         assert!(!names.contains(&".git".to_string()));
         assert!(names.contains(&".gitignore".to_string()));
@@ -2365,7 +2390,7 @@ mod tests {
         let mut pane = ready(FilesPane::new(&project.0));
         let area = Rect::new(0, 0, 40, 6);
         let mut screen = Screen::empty(area);
-        pane.render(area, &mut screen, false);
+        pane.render(area, &mut screen, false, &mut Vec::new());
         let text: String = (0..area.height)
             .map(|y| {
                 (0..area.width)
@@ -2395,7 +2420,7 @@ mod tests {
         );
         let area = Rect::new(0, 0, 60, 8);
         let mut screen = Screen::empty(area);
-        pane.render(area, &mut screen, false);
+        pane.render(area, &mut screen, false, &mut Vec::new());
         // The colour of `name` where it is drawn (its first letter).
         let fg_of = |name: &str| {
             (0..area.height)
@@ -3072,7 +3097,7 @@ mod tests {
     fn h_shows_what_gitignore_leaves_out_and_the_session_keeps_it() {
         let project = Project::new("hidden");
         let names = |pane: &FilesPane| -> Vec<String> {
-            pane.tree.rows().into_iter().map(|r| r.name).collect()
+            pane.tree.rows().iter().map(|r| r.name.clone()).collect()
         };
         let mut pane = ready(FilesPane::new(&project.0));
         assert!(!names(&pane).contains(&"target".to_string()));

@@ -1058,7 +1058,23 @@ impl Pane for TerminalPane {
         "terminal".into()
     }
 
-    fn render(&mut self, area: Rect, buf: &mut Buffer, focused: bool) {
+    fn set_scrollbar(&mut self, part: robotou_core::ScrollbarPart, first: usize) {
+        if part != robotou_core::ScrollbarPart::Terminal {
+            return;
+        }
+        self.selection = None;
+        if let Some(session) = self.sessions.get(self.active) {
+            session.set_scrollback(session.scrollback_len().saturating_sub(first));
+        }
+    }
+
+    fn render(
+        &mut self,
+        area: Rect,
+        buf: &mut Buffer,
+        focused: bool,
+        scrollbars: &mut Vec<robotou_core::ScrollbarRegion>,
+    ) {
         if area.is_empty() {
             return;
         }
@@ -1103,6 +1119,27 @@ impl Pane for TerminalPane {
             session.screen_with(|screen| {
                 view::draw_screen(body, buf, screen, focused, selection.as_ref())
             });
+            let scrollback = session.scrollback();
+            let mouse = session.screen_with(|screen| screen.mouse_protocol_mode());
+            if scrollback > 0 && mouse == MouseProtocolMode::None {
+                let shown = body.height as usize;
+                let history = session.scrollback_len();
+                let position = robotou_core::ScrollPosition::new(
+                    history.saturating_add(shown),
+                    shown,
+                    history.saturating_sub(scrollback),
+                );
+                if let Some(region) = robotou_core::scrollbar::draw(
+                    body,
+                    position,
+                    robotou_core::ScrollbarPart::Terminal,
+                    (self.active as u64) << 32 ^ session as *const _ as usize as u64,
+                    focused,
+                    buf,
+                ) {
+                    scrollbars.push(region.overlay());
+                }
+            }
         }
     }
 

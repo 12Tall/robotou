@@ -13,7 +13,7 @@ use robotou_core::i18n::tr;
 use robotou_core::t;
 use robotou_core::{Ctx, Handled, MenuItem, Pane, PaneEvent, PaneKind};
 
-use super::list::{enter, menu_item, render_rows, row_tip, ListCursor, ListMouse, OPEN};
+use super::list::{enter, menu_item, render_rows, row_tip, set_first, ListCursor, ListMouse, OPEN};
 
 const TOGGLE: &str = "replace.toggle";
 const APPLY: &str = "replace.apply";
@@ -303,7 +303,21 @@ impl Pane for ReplacePane {
         t!("Replace: {lines} lines in {files} files", lines, files)
     }
 
-    fn render(&mut self, area: Rect, screen: &mut Buffer, _focused: bool) {
+    fn set_scrollbar(&mut self, part: robotou_core::ScrollbarPart, first: usize) {
+        if part != robotou_core::ScrollbarPart::Replace {
+            return;
+        }
+        let rows = self.rows().2;
+        set_first(&mut self.cursor, first, &rows);
+    }
+
+    fn render(
+        &mut self,
+        area: Rect,
+        screen: &mut Buffer,
+        focused: bool,
+        scrollbars: &mut Vec<robotou_core::ScrollbarRegion>,
+    ) {
         let (rows, items, item_rows) = self.rows();
         if rows.is_empty() {
             Paragraph::new(tr("Nothing here.")).render(area, screen);
@@ -314,7 +328,22 @@ impl Pane for ReplacePane {
             .get(self.cursor.selected)
             .copied()
             .unwrap_or_default();
-        render_rows(area, screen, rows, selected_row, &mut self.cursor);
+        let total = rows.len();
+        let position =
+            robotou_core::ScrollPosition::new(total, area.height as usize, self.cursor.top);
+        let content =
+            robotou_core::Scrollbar::new(area, position).map_or(area, |bar| bar.content_area(area));
+        render_rows(content, screen, rows, selected_row, &mut self.cursor);
+        if let Some(region) = robotou_core::scrollbar::draw(
+            area,
+            robotou_core::ScrollPosition::new(total, area.height as usize, self.cursor.top),
+            robotou_core::ScrollbarPart::Replace,
+            self.files.as_ptr() as usize as u64,
+            focused,
+            screen,
+        ) {
+            scrollbars.push(region);
+        }
     }
 
     fn context_menu(&self) -> Vec<MenuItem> {
@@ -445,7 +474,7 @@ mod tests {
 
         let area = Rect::new(0, 0, 80, 10);
         let mut screen = Buffer::empty(area);
-        pane.render(area, &mut screen, true);
+        pane.render(area, &mut screen, true, &mut Vec::new());
         let shown: String = screen.content.iter().map(|cell| cell.symbol()).collect();
         let tooltip = pane.tooltip(1, 1).unwrap_or_default().join("\n");
         assert!(shown.contains("needle") || tooltip.contains("needle"));
@@ -522,7 +551,7 @@ mod tests {
         );
 
         let area = Rect::new(0, 0, 50, 8);
-        pane.render(area, &mut Buffer::empty(area), true);
+        pane.render(area, &mut Buffer::empty(area), true, &mut Vec::new());
         let right = super::super::list::mouse_at(MouseEventKind::Down(MouseButton::Right), 4);
         assert_eq!(pane.handle_mouse(right, &mut ctx), Handled::Yes);
         assert_eq!(pane.selected_item(), Some(Item::Line(0, 1)));

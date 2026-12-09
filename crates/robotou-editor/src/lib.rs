@@ -91,6 +91,8 @@ pub struct EditorPane {
     strip_width: usize,
     /// Text lines shown at the last render, used by PgUp and PgDn.
     page_height: usize,
+    /// A scrollbar moved the viewport without moving the cursor.
+    keep_scroll: bool,
     /// Git gutter marks by file, filled by threads started in [`EditorPane::request_marks`].
     git_marks: HashMap<PathBuf, Vec<LineMark>>,
     /// Breakpoints and the paused line of the debug session, from the app.
@@ -166,6 +168,7 @@ impl EditorPane {
             strip_shown: None,
             strip_width: 0,
             page_height: 1,
+            keep_scroll: false,
             git_marks: HashMap::new(),
             disk_warned: std::collections::HashSet::new(),
             unopened: Vec::new(),
@@ -1026,7 +1029,43 @@ impl Pane for EditorPane {
         self.active
     }
 
-    fn render(&mut self, area: Rect, screen: &mut Screen, focused: bool) {
+    fn set_scrollbar(&mut self, part: robotou_core::ScrollbarPart, first: usize) {
+        match part {
+            robotou_core::ScrollbarPart::Editor
+            | robotou_core::ScrollbarPart::SqlDraft
+            | robotou_core::ScrollbarPart::SettingsEditor => {
+                let Some(buf) = self.buffers.get_mut(self.active) else {
+                    return;
+                };
+                buf.scroll.0 = first.min(buf.line_count().saturating_sub(self.page_height.max(1)));
+                self.keep_scroll = true;
+            }
+            robotou_core::ScrollbarPart::Hover => {
+                if let Some(hover) = &mut self.hover {
+                    hover.scroll = first;
+                }
+            }
+            robotou_core::ScrollbarPart::Completion => {
+                if let Some(completion) = &mut self.completion {
+                    completion.top = first.min(completion.shown.len().saturating_sub(1));
+                }
+            }
+            robotou_core::ScrollbarPart::CodeActions => {
+                if let Some(actions) = &mut self.actions {
+                    actions.top = first.min(actions.items.len().saturating_sub(1));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn render(
+        &mut self,
+        area: Rect,
+        screen: &mut Screen,
+        focused: bool,
+        scrollbars: &mut Vec<robotou_core::ScrollbarRegion>,
+    ) {
         if self.buffers.get(self.active).is_none() {
             view::welcome(area, screen);
             return;
@@ -1067,14 +1106,26 @@ impl Pane for EditorPane {
             (Some((at, line)), Some(path)) if at == path => Some(*line),
             _ => None,
         };
+        let content_id = (self.active as u64) << 32
+            ^ (&self.buffers[self.active] as *const Buffer as usize as u64);
+        let total = self.buffers[self.active].line_count();
+        let position = robotou_core::ScrollPosition::new(
+            total,
+            text_area.height as usize,
+            self.buffers[self.active].scroll.0,
+        );
+        let content_area = robotou_core::Scrollbar::new(text_area, position)
+            .map_or(text_area, |scrollbar| scrollbar.content_area(text_area));
         let text = &mut self.buffers[self.active];
         let gutter = view::gutter_width(text.line_count());
-        let width = (text_area.width as usize)
+        let width = (content_area.width as usize)
             .saturating_sub(gutter as usize)
             .max(1);
-        let height = text_area.height as usize;
+        let height = content_area.height as usize;
         self.page_height = height.max(1);
-        text.ensure_visible(height, width);
+        if !self.keep_scroll {
+            text.ensure_visible(height, width);
+        }
         let first = text.scroll.0;
         text.refresh_highlights(first, first + height.max(1) - 1);
         let text: &Buffer = text;
@@ -1090,7 +1141,7 @@ impl Pane for EditorPane {
             stopped,
         };
         view::draw(
-            text_area,
+            content_area,
             screen,
             text,
             text.highlight_spans(),
@@ -1100,19 +1151,40 @@ impl Pane for EditorPane {
         );
         if let Some(hover) = self.hover.as_mut() {
             let (line, col) = hover.at.unwrap_or(text.cursor);
-            let x = text_area.x
+            let x = content_area.x
                 + gutter
                 + text.display_col(line, col).saturating_sub(text.scroll.1) as u16;
-            let y = text_area.y + line.saturating_sub(text.scroll.0) as u16;
-            view::hover_popup(text_area, screen, (x, y), &hover.text, &mut hover.scroll);
+            let y = content_area.y + line.saturating_sub(text.scroll.0) as u16;
+            view::hover_popup(
+                content_area,
+                screen,
+                (x, y),
+                &hover.text,
+                &mut hover.scroll,
+                focused,
+                content_id,
+                scrollbars,
+            );
         }
-        self.draw_popups(text_area, screen);
+        let final_first = text.scroll.0;
+        self.draw_popups(content_area, screen, focused, content_id, scrollbars);
+        if let Some(region) = robotou_core::scrollbar::draw(
+            text_area,
+            robotou_core::ScrollPosition::new(total, height, final_first),
+            robotou_core::ScrollbarPart::Editor,
+            content_id,
+            focused,
+            screen,
+        ) {
+            scrollbars.push(region);
+        }
         if bar > 0 {
             self.draw_bar(bar_area, screen);
         }
     }
 
     fn handle_mouse(&mut self, ev: MouseEvent, ctx: &mut Ctx) -> Handled {
+        self.keep_scroll = false;
         let presses = matches!(
             ev.kind,
             MouseEventKind::Down(_) | MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
@@ -1231,6 +1303,7 @@ impl Pane for EditorPane {
     }
 
     fn handle_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
+        self.keep_scroll = false;
         self.close_armed = None;
         if self.buffers.is_empty() {
             return Handled::No;
@@ -2667,7 +2740,7 @@ mod find_tests {
     fn render(pane: &mut EditorPane, width: u16, height: u16) -> ratatui::buffer::Buffer {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
         terminal
-            .draw(|frame| pane.render(frame.area(), frame.buffer_mut(), true))
+            .draw(|frame| pane.render(frame.area(), frame.buffer_mut(), true, &mut Vec::new()))
             .expect("draw");
         terminal.backend().buffer().clone()
     }
@@ -2684,6 +2757,26 @@ mod find_tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn overflowing_hover_reports_its_own_scrollbar() {
+        let file = Scratch::file("hover.rs", "fn main() {}\n");
+        let mut pane = pane_on(&file.0);
+        pane.hover = Some(lsp::Hover {
+            text: (0..30).map(|n| format!("documentation {n}\n")).collect(),
+            scroll: 0,
+            at: None,
+        });
+        let area = Rect::new(0, 0, 80, 20);
+        let mut screen = Screen::empty(area);
+        let mut bars = Vec::new();
+        pane.render(area, &mut screen, true, &mut bars);
+        let hover = bars
+            .iter()
+            .find(|region| region.part == robotou_core::ScrollbarPart::Hover)
+            .expect("hover bar");
+        assert!(hover.bar.position.total > hover.bar.position.shown);
     }
 
     #[test]
