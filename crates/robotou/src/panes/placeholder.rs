@@ -35,7 +35,13 @@ impl Pane for PlaceholderPane {
         self.title.clone()
     }
 
-    fn render(&mut self, area: Rect, buf: &mut Buffer, _focused: bool) {
+    fn render(
+        &mut self,
+        area: Rect,
+        buf: &mut Buffer,
+        _focused: bool,
+        _scrollbars: &mut Vec<robotou_core::ScrollbarRegion>,
+    ) {
         let mut lines = vec![
             Line::styled(
                 self.title.clone(),

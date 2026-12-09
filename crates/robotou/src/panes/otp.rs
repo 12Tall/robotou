@@ -30,7 +30,7 @@ use robotou_otp::{
 };
 use zeroize::Zeroizing;
 
-use super::list::{enter, render_rows, render_text, rows_from, ListCursor, ListMouse};
+use super::list::{enter, render_rows, render_text, rows_from, set_first, ListCursor, ListMouse};
 
 /// How long the vault stays open without a key press in this tab.
 pub const AUTO_LOCK: Duration = Duration::from_secs(10 * 60);
@@ -136,6 +136,7 @@ pub struct OtpPane {
     path: Option<PathBuf>,
     cost: Cost,
     state: State,
+    content: robotou_core::scrollbar::ScrollContent,
     clipboard: Clipboard,
     /// The last thing that happened, and whether it was a problem.
     message: Option<(String, bool)>,
@@ -177,6 +178,7 @@ impl OtpPane {
             path,
             cost,
             state: State::NoPlace,
+            content: robotou_core::scrollbar::ScrollContent::new(),
             clipboard,
             message: None,
             last_key: Instant::now(),
@@ -835,31 +837,77 @@ impl Pane for OtpPane {
         }
     }
 
-    fn render(&mut self, area: Rect, buf: &mut Buffer, _focused: bool) {
+    fn set_scrollbar(&mut self, part: robotou_core::ScrollbarPart, first: usize) {
+        if part != robotou_core::ScrollbarPart::Otp {
+            return;
+        }
+        let (_, selected_line) = self.lines();
+        let Some(selected_line) = selected_line else {
+            return;
+        };
+        let Some(open) = self.open_mut() else {
+            return;
+        };
+        let base = selected_line.saturating_sub(open.cursor.selected);
+        let rows = rows_from(base, Self::visible(open).len());
+        set_first(&mut open.cursor, first, &rows);
+    }
+
+    fn render(
+        &mut self,
+        area: Rect,
+        buf: &mut Buffer,
+        focused: bool,
+        scrollbars: &mut Vec<robotou_core::ScrollbarRegion>,
+    ) {
         // Shown locked: open with the remembered passphrase, if there is one.
         if matches!(self.state, State::Locked(_)) {
             self.keyring.recall(self.vaults());
         }
         self.drawn_second = (self.now)();
         let (lines, selected) = self.lines();
+        let total = lines.len();
+        let first = match &self.state {
+            State::Open(open) => open.cursor.top,
+            _ => 0,
+        };
+        let position = robotou_core::ScrollPosition::new(total, area.height as usize, first);
+        let content = robotou_core::scrollbar::content_area(area, position.total > position.shown);
         match (selected, self.open_mut()) {
-            (Some(row), Some(open)) => render_rows(area, buf, lines, row, &mut open.cursor),
-            _ => render_text(area, buf, lines),
+            (Some(row), Some(open)) => render_rows(content, buf, lines, row, &mut open.cursor),
+            _ => render_text(content, buf, lines),
         }
-        let cursor = robotou_core::caret::position(buf, area);
+        let cursor = robotou_core::caret::position(buf, content);
         if let (Some(cursor), Some(open)) = (cursor, self.open_mut()) {
             if let Some(Prompt::ImportPath(_, suggestions)) = &mut open.prompt {
                 suggestions.render(
-                    area,
-                    Rect::new(area.x, cursor.y, area.width, 1),
-                    (area.x, area.y),
+                    content,
+                    Rect::new(content.x, cursor.y, content.width, 1),
+                    (content.x, content.y),
                     buf,
                 );
+            }
+        }
+        if selected.is_some() {
+            let first = match &self.state {
+                State::Open(open) => open.cursor.top,
+                _ => 0,
+            };
+            if let Some(region) = robotou_core::scrollbar::draw(
+                area,
+                robotou_core::ScrollPosition::new(total, area.height as usize, first),
+                robotou_core::ScrollbarPart::Otp,
+                self.content.get(),
+                focused,
+                buf,
+            ) {
+                scrollbars.push(region);
             }
         }
     }
 
     fn handle_key(&mut self, key: KeyEvent, _ctx: &mut Ctx) -> Handled {
+        self.content.changed();
         self.last_key = Instant::now();
         self.keyring.touch();
         // Ctrl+V or Ctrl+Shift+V that the terminal sends as a key, not as pasted text.
@@ -1349,7 +1397,7 @@ mod tests {
     fn shown(p: &mut OtpPane) -> String {
         let area = Rect::new(0, 0, 80, 20);
         let mut buf = Buffer::empty(area);
-        p.render(area, &mut buf, true);
+        p.render(area, &mut buf, true, &mut Vec::new());
         text(p)
     }
 

@@ -346,6 +346,7 @@ impl App {
                 .into_iter()
                 .map(|(name, root)| Choice::Session { name, root }),
         );
+        self.overlay_scrollbar_content.changed();
         self.mode = Mode::Workspaces(PickerState {
             choices,
             ..PickerState::default()

@@ -303,6 +303,7 @@ impl App {
             }
             _ => {}
         }
+        self.overlay_scrollbar_content.changed();
         self.mode = Mode::HostPicker(st);
     }
 }
@@ -351,6 +352,7 @@ impl App {
             }
             _ => {}
         }
+        self.overlay_scrollbar_content.changed();
         self.mode = Mode::Workspaces(st);
     }
 }

@@ -23,6 +23,7 @@ pub mod lsp;
 pub mod marking;
 pub mod pane;
 pub mod path_complete;
+pub mod scrollbar;
 pub mod session;
 pub mod sessions;
 pub mod suggest;
@@ -49,6 +50,7 @@ pub use pane::{
     is_text_field_key, Ctx, Handled, MenuItem, PageLoad, PageSnapshot, Pane, PaneEvent, PaneId,
     PaneKind, Request, SqlSnapshot, Tool, WorkspaceFileOperation,
 };
+pub use scrollbar::{ScrollPosition, Scrollbar, ScrollbarPart, ScrollbarRegion};
 pub use session::{PaneRecord, SessionError, SessionFile};
 pub use workspace::{DockSizes, DockVisibility, Tab, Workspace, WorkspaceTarget};
 

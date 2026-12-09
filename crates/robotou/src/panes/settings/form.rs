@@ -282,6 +282,21 @@ impl Form {
         found.is_some()
     }
 
+    pub fn scroll_position(&self, shown: usize) -> robotou_core::ScrollPosition {
+        robotou_core::ScrollPosition::new(self.rows.len(), shown, self.scroll)
+    }
+
+    pub fn set_first_row(&mut self, first: usize, shown: usize) {
+        self.scroll = first.min(self.rows.len().saturating_sub(shown));
+        let end = self.scroll.saturating_add(shown.max(1));
+        if self.selected < self.scroll || self.selected >= end {
+            self.selected = (self.scroll..end.min(self.rows.len()))
+                .find(|&i| self.selectable(i))
+                .or_else(|| (0..self.rows.len()).rev().find(|&i| self.selectable(i)))
+                .unwrap_or(0);
+        }
+    }
+
     pub fn selected_field(&self) -> Option<&Field> {
         match self.rows.get(self.selected) {
             Some(Row::Field(field)) => Some(field),
@@ -829,6 +844,7 @@ fn fixed() -> Vec<(&'static str, Vec<Fixed>)> {
                     "auto",
                 ),
                 ("ui", "hints", choice(&["smart", "always", "off"]), "smart"),
+                ("ui", "scrollbars", choice(&["auto", "off"]), "auto"),
                 ("ui", "tooltips", Control::Toggle, "true"),
             ],
         ),
@@ -888,6 +904,7 @@ pub fn help_of(section: &str, key: &str) -> &'static str {
     match (section, key) {
         ("ui", "language") => "Language of robotou's text: auto, en, zh-CN, ja",
         ("ui", "hints") => "Key hints row: smart (learns), always or off",
+        ("ui", "scrollbars") => "Vertical scrollbars when content does not fit: auto or off",
         ("ui", "tooltips") => "Tooltips when the pointer rests on a button, tab or status item",
         ("keys", "preset") => "Key preset: jetbrains (default) or vscode",
         ("agent", "provider") => "The agent's provider: claude, ollama, …",

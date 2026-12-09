@@ -178,7 +178,7 @@ fn names(pane: &TerminalPane) -> Vec<String> {
 fn screen_text(pane: &mut TerminalPane, width: u16, height: u16, focused: bool) -> String {
     let area = Rect::new(0, 0, width, height);
     let mut buf = Buffer::empty(area);
-    pane.render(area, &mut buf, focused);
+    pane.render(area, &mut buf, focused, &mut Vec::new());
     let mut out = String::new();
     for y in 0..height {
         for x in 0..width {
@@ -297,6 +297,26 @@ fn in_a_remote_workspace_new_sessions_are_asked_of_the_app() {
     pane.run_command("term.remote_mode", &["off".into()], &mut ctx);
     pane.handle_event(&PaneEvent::NewSubTab, &mut ctx);
     assert_eq!(names(&pane), ["shell 1"], "local again");
+}
+
+#[test]
+fn the_scrollback_thumb_can_start_a_drag() {
+    let mut pane = detached();
+    let mut ctx = Ctx::new();
+    pane.handle_event(&PaneEvent::NewSubTab, &mut ctx);
+    screen_text(&mut pane, 20, 6, true);
+    let text = (0..30).map(|n| format!("line {n}\n")).collect::<String>();
+    pane.run_command("term.run", &[text], &mut ctx);
+    pane.handle_key(key(KeyCode::PageUp, KeyModifiers::SHIFT), &mut ctx);
+    let area = Rect::new(0, 0, 20, 6);
+    let mut buf = Buffer::empty(area);
+    let mut bars = Vec::new();
+    pane.render(area, &mut buf, true, &mut bars);
+    let region = bars
+        .into_iter()
+        .find(|region| region.part == robotou_core::ScrollbarPart::Terminal)
+        .expect("terminal bar");
+    assert!(robotou_core::scrollbar::ScrollDrag::start(region, region.bar.thumb.y).is_some());
 }
 
 #[test]

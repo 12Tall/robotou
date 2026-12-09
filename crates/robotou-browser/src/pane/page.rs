@@ -160,6 +160,7 @@ pub struct PageTab {
     pub load: Load,
     pub raw: Option<Raw>,
     pub doc: Option<Doc>,
+    pub content: robotou_core::scrollbar::ScrollContent,
     /// The width `doc` was laid out for.
     pub doc_width: u16,
     pub find: Option<Find>,
@@ -180,6 +181,7 @@ impl PageTab {
             load: Load::Idle,
             raw: None,
             doc: None,
+            content: robotou_core::scrollbar::ScrollContent::new(),
             doc_width: 0,
             find: None,
             stale: false,

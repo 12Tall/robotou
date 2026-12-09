@@ -14,7 +14,7 @@ use ratatui::widgets::{Paragraph, Widget};
 use robotou_core::i18n::tr;
 use robotou_core::{Ctx, DebugView, Handled, Pane, PaneEvent, PaneKind};
 
-use super::list::{display_path, enter, render_rows, row_tip, ListCursor, ListMouse};
+use super::list::{display_path, enter, render_rows, row_tip, set_first, ListCursor, ListMouse};
 
 /// Output lines shown at the bottom of the pane.
 const OUTPUT_SHOWN: usize = 12;
@@ -36,6 +36,7 @@ pub struct DebugPane {
     root: Option<std::path::PathBuf>,
     view: Arc<DebugView>,
     cursor: ListCursor,
+    content: robotou_core::scrollbar::ScrollContent,
 }
 
 impl DebugPane {
@@ -175,7 +176,21 @@ impl Pane for DebugPane {
         serde_json::json!({ "root": self.root.as_ref().map(|r| r.to_string_lossy().into_owned()) })
     }
 
-    fn render(&mut self, area: Rect, screen: &mut Buffer, _focused: bool) {
+    fn set_scrollbar(&mut self, part: robotou_core::ScrollbarPart, first: usize) {
+        if part != robotou_core::ScrollbarPart::Debug {
+            return;
+        }
+        let rows = Self::actionable(&self.rows());
+        set_first(&mut self.cursor, first, &rows);
+    }
+
+    fn render(
+        &mut self,
+        area: Rect,
+        screen: &mut Buffer,
+        focused: bool,
+        scrollbars: &mut Vec<robotou_core::ScrollbarRegion>,
+    ) {
         let rows = self.rows();
         let actionable = Self::actionable(&rows);
         if actionable.is_empty() {
@@ -185,8 +200,22 @@ impl Pane for DebugPane {
         }
         self.cursor.clamp(actionable.len());
         let selected_row = actionable[self.cursor.selected];
+        let total = rows.len();
         let lines = rows.into_iter().map(|(l, _)| l).collect();
-        render_rows(area, screen, lines, selected_row, &mut self.cursor);
+        let position =
+            robotou_core::ScrollPosition::new(total, area.height as usize, self.cursor.top);
+        let content = robotou_core::scrollbar::content_area(area, position.total > position.shown);
+        render_rows(content, screen, lines, selected_row, &mut self.cursor);
+        if let Some(region) = robotou_core::scrollbar::draw(
+            area,
+            robotou_core::ScrollPosition::new(total, area.height as usize, self.cursor.top),
+            robotou_core::ScrollbarPart::Debug,
+            self.content.get(),
+            focused,
+            screen,
+        ) {
+            scrollbars.push(region);
+        }
     }
 
     fn tooltip(&self, _column: u16, row: u16) -> Option<Vec<String>> {
@@ -236,6 +265,7 @@ impl Pane for DebugPane {
     fn handle_event(&mut self, ev: &PaneEvent, _ctx: &mut Ctx) {
         if let PaneEvent::Debug(view) = ev {
             self.view = Arc::clone(view);
+            self.content.changed();
         }
     }
 

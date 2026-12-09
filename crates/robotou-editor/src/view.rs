@@ -368,12 +368,16 @@ pub fn draw(
 
 /// Hover popup: at most 60 by 15 cells, next to `anchor` (the cursor cell), below it when that
 /// fits and above it otherwise. `scroll` is the first visible wrapped line; PgUp and PgDn move it.
+#[allow(clippy::too_many_arguments)]
 pub fn hover_popup(
     area: Rect,
     screen: &mut Screen,
     anchor: (u16, u16),
     text: &str,
     scroll: &mut usize,
+    focused: bool,
+    content_id: u64,
+    scrollbars: &mut Vec<robotou_core::ScrollbarRegion>,
 ) {
     const WIDTH: u16 = 60;
     const ROWS: u16 = 15;
@@ -381,10 +385,9 @@ pub fn hover_popup(
     if width < 6 || area.height < 4 {
         return;
     }
-    let lines = wrap_text(text, usize::from(width - 2));
+    let mut lines = wrap_text(text, usize::from(width - 2));
     let height = (lines.len() as u16 + 2).clamp(3, ROWS).min(area.height);
     let visible = usize::from(height - 2);
-    *scroll = (*scroll).min(lines.len().saturating_sub(visible));
     let ax = anchor.0.clamp(area.x, area.right() - 1);
     let ay = anchor.1.clamp(area.y, area.bottom() - 1);
     let below = ay + 1;
@@ -401,24 +404,47 @@ pub fn hover_popup(
     let block = Block::bordered().title(" documentation ");
     let inner = block.inner(rect);
     block.render(rect, screen);
+    let content = robotou_core::scrollbar::content_area(inner, lines.len() > visible);
+    if content.width != inner.width {
+        lines = wrap_text(text, usize::from(content.width));
+    }
+    *scroll = (*scroll).min(lines.len().saturating_sub(visible));
+    let position = robotou_core::ScrollPosition::new(lines.len(), visible, *scroll);
     let rows: Vec<Line> = lines
         .iter()
         .skip(*scroll)
         .take(visible)
         .map(|line| Line::raw(line.clone()))
         .collect();
-    Paragraph::new(rows).render(inner, screen);
+    Paragraph::new(rows).render(content, screen);
+    if let Some(region) = robotou_core::scrollbar::draw(
+        inner,
+        position,
+        robotou_core::ScrollbarPart::Hover,
+        content_id,
+        focused,
+        screen,
+    ) {
+        scrollbars.push(region);
+    }
 }
 
 /// A list popup (completion, code actions) next to `anchor`, a cell: below its row when the list
 /// fits there, else above. `rows` are the visible rows; `selected` is the highlighted one.
+#[allow(clippy::too_many_arguments)]
 pub fn list_popup(
     area: Rect,
     screen: &mut Screen,
     anchor: (u16, u16),
     title: &str,
     rows: &[String],
+    total: usize,
+    top: usize,
     selected: Option<usize>,
+    part: robotou_core::ScrollbarPart,
+    focused: bool,
+    content_id: u64,
+    scrollbars: &mut Vec<robotou_core::ScrollbarRegion>,
 ) {
     if rows.is_empty() || area.width < 8 || area.height < 3 {
         return;
@@ -426,7 +452,7 @@ pub fn list_popup(
     let widest = rows.iter().map(|row| cells::width(row)).max().unwrap_or(0);
     let wanted = widest.max(cells::width(title)) + 4;
     let width = (wanted as u16).min(area.width);
-    let height = (rows.len() as u16 + 2).min(area.height);
+    let height = ((total.min(crate::complete::MAX_ROWS)) as u16 + 2).min(area.height);
     let ax = anchor.0.clamp(area.x, area.right() - 1);
     let ay = anchor.1.clamp(area.y, area.bottom() - 1);
     let y = if ay + 1 + height <= area.bottom() {
@@ -442,11 +468,16 @@ pub fn list_popup(
     let block = Block::bordered().title(format!(" {title} "));
     let inner = block.inner(rect);
     block.render(rect, screen);
-    let fitted = inner.width as usize;
+    let visible = inner.height as usize;
+    let position = robotou_core::ScrollPosition::new(total, visible, top);
+    let content = robotou_core::scrollbar::content_area(inner, total > visible);
+    let fitted = content.width as usize;
     let lines: Vec<Line> = rows
         .iter()
         .enumerate()
-        .map(|(index, row)| {
+        .take(visible)
+        .map(|(offset, row)| {
+            let index = top + offset;
             let text: String = row.chars().take(cells::char_at(row, fitted)).collect();
             let text = pad(&text, fitted);
             if selected == Some(index) {
@@ -459,7 +490,12 @@ pub fn list_popup(
             }
         })
         .collect();
-    Paragraph::new(lines).render(inner, screen);
+    Paragraph::new(lines).render(content, screen);
+    if let Some(region) =
+        robotou_core::scrollbar::draw(inner, position, part, content_id, focused, screen)
+    {
+        scrollbars.push(region);
+    }
 }
 
 /// Signature popup: three rows above `anchor` (the cursor cell), so that its bottom border sits on
@@ -592,7 +628,20 @@ mod tests {
         let area = Rect::new(0, 0, 40, 10);
         let mut screen = Screen::empty(area);
         let rows = ["重命名变量".to_string(), "plain".to_string()];
-        list_popup(area, &mut screen, (0, 0), "操作", &rows, Some(0));
+        list_popup(
+            area,
+            &mut screen,
+            (0, 0),
+            "操作",
+            &rows,
+            rows.len(),
+            0,
+            Some(0),
+            robotou_core::ScrollbarPart::Completion,
+            true,
+            1,
+            &mut Vec::new(),
+        );
         // The widest row (10 cells) and 4.
         for y in 2..4 {
             assert_eq!(screen[(13, y)].symbol(), "│", "row {y}");

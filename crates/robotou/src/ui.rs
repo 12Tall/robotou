@@ -49,6 +49,7 @@ pub fn regions(area: Rect, hint_row: bool) -> Regions {
 pub fn render(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
     app.screen = area;
+    robotou_core::scrollbar::set_enabled(app.scrollbars);
     let r = regions(area, app.hint_row());
     // The focused pane of the main area is the one its stack shows.
     {
@@ -60,6 +61,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     let focused = app.focused_id();
 
     let mut hits = HitMap::new();
+    app.scrollbars_drawn.clear();
     // Tabs and buttons in the panes' headers.
     let mut controls = Vec::new();
     for &(id, rect) in &rects {
@@ -76,14 +78,17 @@ pub fn render(frame: &mut Frame, app: &mut App) {
             Vec::new()
         };
         if let Some(pane) = app.panes.get_mut(&id) {
-            controls.extend(draw_pane(
+            let (pane_controls, bars) = draw_pane(
                 frame,
                 rect,
                 r.body,
                 pane.as_mut(),
                 (id, &tabs),
                 id == focused,
-            ));
+            );
+            controls.extend(pane_controls);
+            app.scrollbars_drawn
+                .extend(bars.into_iter().map(|bar| (id, bar)));
         }
         // The terminal's cursor is where the focused pane is typed into. A pane without the focus
         // shows none, and a popup takes the keys.
@@ -118,23 +123,33 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         render_message(frame, r.hint, app);
     }
     app.hint_targets = hint_targets;
-    app.palette_targets = match &app.mode {
+    let (palette_area, palette_targets, palette_scrollbar) = match &app.mode {
         Mode::Palette(state) => crate::palette_view::render(frame, area, state),
-        _ => (Rect::default(), Vec::new()),
+        _ => (Rect::default(), Vec::new(), None),
     };
-    match &app.mode {
-        Mode::Context(menu) => crate::context_menu::render(frame, area, menu),
+    app.palette_targets = (palette_area, palette_targets);
+    app.palette_scrollbar = palette_scrollbar;
+    app.overlay_scrollbar = match &app.mode {
         Mode::HostPicker(state) => render_host_picker(frame, area, state),
         Mode::Ports(state) => render_ports(frame, area, app, state),
         Mode::Workspaces(state) => render_workspace_picker(frame, area, state),
-        Mode::Password(state) => render_password(frame, area, state),
+        Mode::Context(menu) => {
+            crate::context_menu::render(frame, area, menu);
+            None
+        }
+        Mode::Password(state) => {
+            render_password(frame, area, state);
+            None
+        }
         Mode::HostKey(state) => {
             let rows = state.rows();
             render_popup(frame, area, " New host ", &state.text, &rows, rows.len());
+            None
         }
-        _ => {}
-    }
+        _ => None,
+    };
     crate::tooltip::render(frame, area, app);
+    robotou_core::scrollbar::set_enabled(true);
 }
 
 /// Where a pane's parts go: a header row with its title and a rule, which also separates it from
@@ -205,7 +220,7 @@ fn draw_pane(
     pane: &mut dyn Pane,
     stack: (PaneId, &[(PaneId, String)]),
     focused: bool,
-) -> Vec<(Rect, Hit)> {
+) -> (Vec<(Rect, Hit)>, Vec<robotou_core::ScrollbarRegion>) {
     let parts = chrome(rect, body);
     let tools = pane.toolbar();
     let title = pane.title();
@@ -315,8 +330,9 @@ fn draw_pane(
             }
         }
     }
-    pane.render(parts.inner, buf, focused);
-    tab_hits
+    let mut scrollbars = Vec::new();
+    pane.render(parts.inner, buf, focused, &mut scrollbars);
+    (tab_hits, scrollbars)
 }
 
 /// Adds one label followed by a space at column `x` of row `y`; a click on either gets `hit`.
@@ -478,7 +494,7 @@ fn render_workspace_picker(
     frame: &mut Frame,
     screen: Rect,
     state: &crate::workspaces::PickerState,
-) {
+) -> Option<robotou_core::Scrollbar> {
     let rows: Vec<String> = state
         .matches()
         .into_iter()
@@ -491,10 +507,15 @@ fn render_workspace_picker(
         &state.query,
         &rows,
         state.selected,
-    );
+    )
 }
 
-fn render_ports(frame: &mut Frame, screen: Rect, app: &App, state: &crate::ports::PortsState) {
+fn render_ports(
+    frame: &mut Frame,
+    screen: Rect,
+    app: &App,
+    state: &crate::ports::PortsState,
+) -> Option<robotou_core::Scrollbar> {
     if let Some(choosing) = &state.choosing {
         return render_popup(
             frame,
@@ -519,10 +540,14 @@ fn render_ports(frame: &mut Frame, screen: Rect, app: &App, state: &crate::ports
         &state.query,
         &rows,
         state.selected,
-    );
+    )
 }
 
-fn render_host_picker(frame: &mut Frame, screen: Rect, state: &HostPickerState) {
+fn render_host_picker(
+    frame: &mut Frame,
+    screen: Rect,
+    state: &HostPickerState,
+) -> Option<robotou_core::Scrollbar> {
     let mut rows: Vec<String> = state.rows().into_iter().map(|h| h.label).collect();
     if rows.is_empty() {
         // Nothing to choose yet: a hint, which Enter and clicks ignore (there is no row).
@@ -535,7 +560,7 @@ fn render_host_picker(frame: &mut Frame, screen: Rect, state: &HostPickerState) 
         &state.query,
         &rows,
         state.selected,
-    );
+    )
 }
 
 fn render_password(frame: &mut Frame, screen: Rect, state: &crate::ssh_password::PasswordState) {
@@ -594,14 +619,28 @@ fn render_popup(
     query: &str,
     rows: &[String],
     selected: usize,
-) {
+) -> Option<robotou_core::Scrollbar> {
     let area = popup_area(screen);
     frame.render_widget(Clear, area);
     let block = Block::bordered().title(format!(" {} ", tr(title.trim())));
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let room = usize::from(inner.width.saturating_sub(3));
+    let visible = inner.height.saturating_sub(1) as usize;
+    let first = popup_first(selected, visible);
+    let list_area = Rect::new(
+        inner.x,
+        inner.y.saturating_add(1),
+        inner.width,
+        visible as u16,
+    );
+    let bar = robotou_core::Scrollbar::new(
+        list_area,
+        robotou_core::ScrollPosition::new(rows.len(), visible, first),
+    );
+    let content = robotou_core::scrollbar::content_area(inner, rows.len() > visible);
+
+    let room = usize::from(content.width.saturating_sub(3));
     let skip = query
         .char_indices()
         .map(|(i, _)| i)
@@ -609,10 +648,8 @@ fn render_popup(
         .find(|i| query[*i..].width() <= room)
         .unwrap_or(query.len());
     let shown = format!("> {}", &query[skip..]);
-    frame.set_cursor_position((inner.x + shown.width() as u16, inner.y));
+    frame.set_cursor_position((content.x + shown.width() as u16, content.y));
     let mut lines = vec![Line::from(shown)];
-    let visible = inner.height.saturating_sub(1) as usize;
-    let first = popup_first(selected, visible);
     for (i, text) in rows.iter().enumerate().skip(first).take(visible) {
         let style = if i == selected {
             Style::default().add_modifier(Modifier::REVERSED)
@@ -621,5 +658,10 @@ fn render_popup(
         };
         lines.push(Line::styled(text.clone(), style));
     }
-    frame.render_widget(Paragraph::new(lines), inner);
+    frame.render_widget(Paragraph::new(lines), content);
+    if let Some(scrollbar) = bar {
+        let (track, thumb) = robotou_core::theme::scrollbar_styles(true);
+        scrollbar.draw(frame.buffer_mut(), track, thumb);
+    }
+    bar
 }

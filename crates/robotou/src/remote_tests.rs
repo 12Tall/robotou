@@ -5264,7 +5264,14 @@ impl robotou_core::Pane for Recorder {
     fn title(&self) -> String {
         "recorder".into()
     }
-    fn render(&mut self, _: ratatui::layout::Rect, _: &mut ratatui::buffer::Buffer, _: bool) {}
+    fn render(
+        &mut self,
+        _: ratatui::layout::Rect,
+        _: &mut ratatui::buffer::Buffer,
+        _: bool,
+        _: &mut Vec<robotou_core::ScrollbarRegion>,
+    ) {
+    }
     fn handle_event(&mut self, ev: &robotou_core::PaneEvent, _: &mut robotou_core::Ctx) {
         if let robotou_core::PaneEvent::AgentToolResult { ok, content, .. } = ev {
             self.0.lock().unwrap().push((*ok, content.clone()));

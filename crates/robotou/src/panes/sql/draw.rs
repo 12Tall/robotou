@@ -30,12 +30,18 @@ pub(super) fn display_cell(cell: &Cell) -> String {
 }
 
 impl SqlPane {
-    pub(super) fn draw(&mut self, area: Rect, buf: &mut Buffer, focused: bool) {
+    pub(super) fn draw(
+        &mut self,
+        area: Rect,
+        buf: &mut Buffer,
+        focused: bool,
+        scrollbars: &mut Vec<robotou_core::ScrollbarRegion>,
+    ) {
         // The db panel is its tree, over the whole pane.
         if self.panel {
             self.tree.focus = true;
             self.tree.area = Rect::new(0, 0, area.width, area.height);
-            self.draw_tree(area, buf, focused);
+            self.draw_tree(area, buf, focused, scrollbars);
             return;
         }
         let mode = if self.conns[self.active].mode == OpenMode::ReadOnly {
@@ -218,6 +224,7 @@ impl SqlPane {
                 Rect::new(area.x, area.y + 2, tree_width, content_height),
                 buf,
                 focused,
+                scrollbars,
             );
         } else {
             self.tree.focus = false;
@@ -231,6 +238,7 @@ impl SqlPane {
             width,
             content_height - editor_height,
         );
+        let mut editor_bars = Vec::new();
         self.editor.render(
             Rect::new(
                 area.x + tree_width,
@@ -240,7 +248,14 @@ impl SqlPane {
             ),
             buf,
             focused && !self.results_focus && !self.tree.focus,
+            &mut editor_bars,
         );
+        for mut region in editor_bars {
+            if region.part == robotou_core::ScrollbarPart::Editor {
+                region.part = robotou_core::ScrollbarPart::SqlDraft;
+            }
+            scrollbars.push(region);
+        }
         let results = Rect::new(
             area.x + self.result_area.x,
             area.y.saturating_add(self.result_area.y),
@@ -278,6 +293,17 @@ impl SqlPane {
             return;
         }
         let visible_rows = results.height.saturating_sub(2) as usize;
+        let total_rows = self.row_count();
+        let scroll_area = Rect::new(
+            results.x,
+            results.y.saturating_add(2),
+            results.width,
+            results.height.saturating_sub(2),
+        );
+        let position = robotou_core::ScrollPosition::new(total_rows, visible_rows, self.top);
+        let result_content =
+            robotou_core::scrollbar::content_area(scroll_area, position.total > position.shown);
+        self.result_area.width = result_content.width;
         if self.selected < self.top {
             self.top = self.selected;
         }
@@ -321,7 +347,7 @@ impl SqlPane {
             let cell_width = width
                 .saturating_sub(1)
                 .max(1)
-                .min(results.right().saturating_sub(x));
+                .min(result_content.right().saturating_sub(x));
             let marker = match (&self.result_kind, &self.data) {
                 (super::ResultKind::Data, Some(view)) => match &view.sort {
                     Some((name, true)) if *name == result.columns[column] => " ▲",
@@ -403,6 +429,16 @@ impl SqlPane {
                     buf,
                 );
             }
+        }
+        if let Some(region) = robotou_core::scrollbar::draw(
+            scroll_area,
+            robotou_core::ScrollPosition::new(total_rows, visible_rows, self.top),
+            robotou_core::ScrollbarPart::SqlResult,
+            self.result_content.get(),
+            focused && self.results_focus,
+            buf,
+        ) {
+            scrollbars.push(region);
         }
     }
 }

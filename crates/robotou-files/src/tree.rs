@@ -4,6 +4,7 @@
 //! every tick. With the local backend, `.gitignore` rules apply even outside a git repository and
 //! `.git` is always hidden; dotfiles other than `.git` are shown.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -143,6 +144,8 @@ pub struct Tree {
     included_path: Option<PathBuf>,
     backend: Arc<dyn FileSystemBackend>,
     watching: Watching,
+    visible_rows: RefCell<Option<Arc<Vec<Row>>>>,
+    content: robotou_core::scrollbar::ScrollContent,
 }
 
 /// Following changes under the root (M8-3b).
@@ -223,6 +226,8 @@ impl Tree {
             included_path: None,
             backend,
             watching: Watching::default(),
+            visible_rows: RefCell::new(None),
+            content: robotou_core::scrollbar::ScrollContent::new(),
         };
         let root_path = tree.root.path.clone();
         tree.load(&root_path);
@@ -237,11 +242,26 @@ impl Tree {
         &self.root.path
     }
 
-    /// Every visible line, top to bottom.
-    pub fn rows(&self) -> Vec<Row> {
+    /// Every visible line, top to bottom. The materialisation is kept until the tree changes,
+    /// because drawing and hit testing ask for the same rows.
+    pub fn rows(&self) -> Arc<Vec<Row>> {
+        if let Some(rows) = self.visible_rows.borrow().as_ref() {
+            return Arc::clone(rows);
+        }
         let mut out = Vec::new();
         push_rows(&self.root, 0, &mut out);
-        out
+        let rows = Arc::new(out);
+        *self.visible_rows.borrow_mut() = Some(Arc::clone(&rows));
+        rows
+    }
+
+    fn invalidate_rows(&self) {
+        *self.visible_rows.borrow_mut() = None;
+        self.content.changed();
+    }
+
+    pub fn content_id(&self) -> u64 {
+        self.content.get()
     }
 
     /// Every entry read so far, including children hidden by folded folders.
@@ -258,6 +278,7 @@ impl Tree {
         if !path.starts_with(&self.root.path) {
             return;
         }
+        self.invalidate_rows();
         if !expanded {
             self.pending_expand.retain(|p| !p.starts_with(path));
             if let Some(node) = find_mut(&mut self.root, path) {
@@ -546,6 +567,7 @@ impl Tree {
     /// Puts a listing into the tree. A directory that was read before keeps the expansion and
     /// loaded children of entries that still exist. A failed listing shows as empty.
     fn apply(&mut self, dir: &RelPath, result: io::Result<Vec<DirEntry>>) {
+        self.invalidate_rows();
         let path = dir.to_local(&self.root.path);
         let Some(node) = find_mut(&mut self.root, &path) else {
             return;
@@ -721,6 +743,20 @@ mod tests {
         fn list_files(&self, cap: usize) -> io::Result<Vec<RelPath>> {
             self.inner.list_files(cap)
         }
+    }
+
+    #[test]
+    fn visible_rows_are_materialized_once_until_the_tree_changes() {
+        let tmp = TempDir::new("rows-cache");
+        std::fs::write(tmp.0.join("a.txt"), "a").unwrap();
+        let mut tree = Tree::new(&tmp.0);
+        settle(&mut tree);
+        let first = tree.rows();
+        let second = tree.rows();
+        assert!(Arc::ptr_eq(&first, &second));
+        tree.set_expanded(&tmp.0, false);
+        let changed = tree.rows();
+        assert!(!Arc::ptr_eq(&first, &changed));
     }
 
     #[test]

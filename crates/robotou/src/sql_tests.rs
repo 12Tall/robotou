@@ -127,7 +127,14 @@ impl robotou_core::Pane for Recorder {
     fn title(&self) -> String {
         "recorder".into()
     }
-    fn render(&mut self, _: ratatui::layout::Rect, _: &mut ratatui::buffer::Buffer, _: bool) {}
+    fn render(
+        &mut self,
+        _: ratatui::layout::Rect,
+        _: &mut ratatui::buffer::Buffer,
+        _: bool,
+        _: &mut Vec<robotou_core::ScrollbarRegion>,
+    ) {
+    }
     fn handle_event(&mut self, ev: &robotou_core::PaneEvent, _: &mut robotou_core::Ctx) {
         if let robotou_core::PaneEvent::AgentToolResult { ok, content, .. } = ev {
             self.0.lock().unwrap().push((*ok, content.clone()));
@@ -428,7 +435,7 @@ fn the_db_panel_opens_a_table_as_a_console_tab_in_the_code_tab() {
     assert_eq!(restored.title(), "shop.db: people");
     let area = ratatui::layout::Rect::new(0, 0, 80, 20);
     let mut buf = ratatui::buffer::Buffer::empty(area);
-    restored.render(area, &mut buf, true);
+    restored.render(area, &mut buf, true, &mut Vec::new());
     let shown: String = buf.content().iter().map(|c| c.symbol()).collect();
     assert!(!shown.contains("new connection"), "{shown}");
     let _ = std::fs::remove_dir_all(&dir);

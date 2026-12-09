@@ -18,7 +18,7 @@ fn screen(p: &mut SettingsPane) -> String {
     // Wide enough for a long temporary folder (Windows), which is then replaced.
     let area = Rect::new(0, 0, 140, 24);
     let mut buf = Buffer::empty(area);
-    p.render(area, &mut buf, true);
+    p.render(area, &mut buf, true, &mut Vec::new());
     let text = (0..area.height)
         .map(|y| {
             (0..area.width)
@@ -279,7 +279,7 @@ fn settings_screen_states() {
     for width in 0..4 {
         for height in 0..4 {
             let area = Rect::new(0, 0, width, height);
-            p.render(area, &mut Buffer::empty(area), true);
+            p.render(area, &mut Buffer::empty(area), true, &mut Vec::new());
         }
     }
 }

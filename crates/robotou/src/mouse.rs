@@ -99,7 +99,10 @@ impl App {
         }
         if matches!(self.mode, Mode::Palette(_)) {
             match ev.kind {
+                MouseEventKind::Down(MouseButton::Left) if self.palette_bar_down(ev) => {}
                 MouseEventKind::Down(MouseButton::Left) => self.click_in_palette(ev),
+                MouseEventKind::Drag(MouseButton::Left) => self.palette_bar_drag(ev.row),
+                MouseEventKind::Up(MouseButton::Left) => self.palette_scrollbar_drag = None,
                 MouseEventKind::ScrollUp => self.scroll_palette(-1),
                 MouseEventKind::ScrollDown => self.scroll_palette(1),
                 _ => {}
@@ -107,8 +110,12 @@ impl App {
             return;
         }
         if !matches!(self.mode, Mode::Normal) {
-            if ev.kind == MouseEventKind::Down(MouseButton::Left) {
-                self.click_in_overlay(ev);
+            match ev.kind {
+                MouseEventKind::Down(MouseButton::Left) if self.overlay_bar_down(ev) => {}
+                MouseEventKind::Down(MouseButton::Left) => self.click_in_overlay(ev),
+                MouseEventKind::Drag(MouseButton::Left) => self.overlay_bar_drag(ev.row),
+                MouseEventKind::Up(MouseButton::Left) => self.overlay_scrollbar_drag = None,
+                _ => {}
             }
             return;
         }
@@ -119,6 +126,7 @@ impl App {
             MouseEventKind::Down(MouseButton::Right) => self.mouse_right(ev),
             MouseEventKind::Up(MouseButton::Left) => {
                 self.drag = None;
+                self.scrollbar_drag = None;
                 self.moving = None;
                 // The pane that got the press gets the release: a terminal ends its selection
                 // there, and a program that asked for the mouse is told the button is up.
@@ -201,15 +209,50 @@ impl App {
         let Some(inner) = self.pane_inner(id) else {
             return;
         };
-        if contains(inner, ev.column, ev.row) {
-            self.press_target = Some(id);
-            self.forward(id, ev, double);
+        if !contains(inner, ev.column, ev.row) {
+            return;
         }
+        if let Some(region) = self
+            .scrollbars_drawn
+            .iter()
+            .find(|(pane, region)| {
+                *pane == id && region.bar.track.contains((ev.column, ev.row).into())
+            })
+            .map(|(_, region)| *region)
+        {
+            if region.bar.on_thumb(ev.column, ev.row) {
+                if let Some(drag) = robotou_core::scrollbar::ScrollDrag::start(region, ev.row) {
+                    self.scrollbar_drag = Some((id, drag));
+                }
+            } else if let Some(pane) = self.panes.get_mut(&id) {
+                pane.set_scrollbar(region.part, region.bar.page_at(ev.row));
+            }
+            return;
+        }
+        self.press_target = Some(id);
+        self.forward(id, ev, double);
     }
 
     /// A drag moves the divider being dragged, or else goes to the pane that got the press.
     fn mouse_drag(&mut self, ev: MouseEvent) {
-        if let Some((moving, swapped)) = self.moving.clone() {
+        if let Some((id, drag)) = self.scrollbar_drag {
+            let Some((region, first)) = self
+                .scrollbars_drawn
+                .iter()
+                .filter(|(pane, _)| *pane == id)
+                .find_map(|(_, region)| {
+                    drag.first_at(*region, ev.row).map(|first| (*region, first))
+                })
+            else {
+                self.scrollbar_drag = None;
+                return;
+            };
+            if let Some(pane) = self.panes.get_mut(&id) {
+                pane.set_scrollbar(region.part, first);
+            } else {
+                self.scrollbar_drag = None;
+            }
+        } else if let Some((moving, swapped)) = self.moving.clone() {
             self.move_tab_to(moving, swapped, ev);
         } else if let Some(drag) = self.drag.clone() {
             self.drag_divider(&drag, ev.column, ev.row);
@@ -271,7 +314,9 @@ impl App {
             .is_some_and(|inner| contains(inner, ev.column, ev.row))
         {
             self.focus_pane(id);
-            self.forward(id, ev, false);
+            if self.bar_at(id, ev.column, ev.row).is_none() {
+                self.forward(id, ev, false);
+            }
         }
     }
 
@@ -295,6 +340,9 @@ impl App {
             .pane_inner(id)
             .is_some_and(|inner| contains(inner, ev.column, ev.row))
         {
+            if self.bar_at(id, ev.column, ev.row).is_some() {
+                return;
+            }
             self.forward(id, ev, false);
         }
         self.open_context_menu((ev.column, ev.row));
@@ -309,7 +357,21 @@ impl App {
             .pane_inner(id)
             .is_some_and(|inner| contains(inner, ev.column, ev.row))
         {
-            self.forward(id, ev, false);
+            if let Some(region) = self.bar_at(id, ev.column, ev.row) {
+                let delta = if ev.kind == MouseEventKind::ScrollUp {
+                    -3
+                } else {
+                    3
+                };
+                let first = (region.bar.position.first as isize + delta)
+                    .clamp(0, region.bar.position.last() as isize)
+                    as usize;
+                if let Some(pane) = self.panes.get_mut(&id) {
+                    pane.set_scrollbar(region.part, first);
+                }
+            } else {
+                self.forward(id, ev, false);
+            }
         }
     }
 
@@ -335,6 +397,13 @@ impl App {
         };
         self.process_requests(ctx.take_requests());
         handled
+    }
+
+    fn bar_at(&self, id: PaneId, column: u16, row: u16) -> Option<robotou_core::ScrollbarRegion> {
+        self.scrollbars_drawn
+            .iter()
+            .find(|(pane, region)| *pane == id && region.bar.track.contains((column, row).into()))
+            .map(|(_, region)| *region)
     }
 
     /// The inner area of a visible pane on the current screen.
@@ -440,6 +509,51 @@ impl App {
         true
     }
 
+    fn palette_bar_down(&mut self, ev: MouseEvent) -> bool {
+        let Some(bar) = self.palette_scrollbar.filter(|bar| {
+            ev.column == bar.track.x && bar.track.contains((ev.column, ev.row).into())
+        }) else {
+            return false;
+        };
+        if bar.on_thumb(ev.column, ev.row) {
+            let Mode::Palette(state) = &self.mode else {
+                return true;
+            };
+            let region = robotou_core::ScrollbarRegion::new(
+                robotou_core::ScrollbarPart::Palette,
+                state.content.get(),
+                bar,
+            );
+            self.palette_scrollbar_drag =
+                robotou_core::scrollbar::ScrollDrag::start(region, ev.row);
+        } else if let Mode::Palette(state) = &mut self.mode {
+            crate::palette_view::set_first_row(state, bar.page_at(ev.row), bar.position.shown);
+        }
+        true
+    }
+
+    fn palette_bar_drag(&mut self, row: u16) {
+        let (Some(drag), Some(bar)) = (self.palette_scrollbar_drag, self.palette_scrollbar) else {
+            return;
+        };
+        let Mode::Palette(state) = &self.mode else {
+            self.palette_scrollbar_drag = None;
+            return;
+        };
+        let region = robotou_core::ScrollbarRegion::new(
+            robotou_core::ScrollbarPart::Palette,
+            state.content.get(),
+            bar,
+        );
+        let Some(first) = drag.first_at(region, row) else {
+            self.palette_scrollbar_drag = None;
+            return;
+        };
+        if let Mode::Palette(state) = &mut self.mode {
+            crate::palette_view::set_first_row(state, first, bar.position.shown);
+        }
+    }
+
     /// A click in the palette runs the row under it; one outside closes the palette.
     fn click_in_palette(&mut self, ev: MouseEvent) {
         let (area, targets) = &self.palette_targets;
@@ -461,6 +575,69 @@ impl App {
             }
             None if inside => self.mode = Mode::Palette(state),
             None => {}
+        }
+    }
+
+    fn overlay_bar_down(&mut self, ev: MouseEvent) -> bool {
+        let Some(bar) = self.overlay_scrollbar.filter(|bar| {
+            ev.column == bar.track.x && bar.track.contains((ev.column, ev.row).into())
+        }) else {
+            return false;
+        };
+        if bar.on_thumb(ev.column, ev.row) {
+            let part = match self.mode {
+                Mode::HostPicker(_) => robotou_core::ScrollbarPart::HostPicker,
+                Mode::Ports(_) => robotou_core::ScrollbarPart::PortPicker,
+                _ => robotou_core::ScrollbarPart::WorkspacePicker,
+            };
+            let region =
+                robotou_core::ScrollbarRegion::new(part, self.overlay_scrollbar_content.get(), bar);
+            self.overlay_scrollbar_drag =
+                robotou_core::scrollbar::ScrollDrag::start(region, ev.row);
+        } else {
+            self.set_overlay_first(bar.page_at(ev.row), bar.position.shown);
+        }
+        true
+    }
+
+    fn overlay_bar_drag(&mut self, row: u16) {
+        let (Some(drag), Some(bar)) = (self.overlay_scrollbar_drag, self.overlay_scrollbar) else {
+            return;
+        };
+        let part = match self.mode {
+            Mode::HostPicker(_) => robotou_core::ScrollbarPart::HostPicker,
+            Mode::Ports(_) => robotou_core::ScrollbarPart::PortPicker,
+            _ => robotou_core::ScrollbarPart::WorkspacePicker,
+        };
+        let region =
+            robotou_core::ScrollbarRegion::new(part, self.overlay_scrollbar_content.get(), bar);
+        let Some(first) = drag.first_at(region, row) else {
+            self.overlay_scrollbar_drag = None;
+            return;
+        };
+        self.set_overlay_first(first, bar.position.shown);
+    }
+
+    fn set_overlay_first(&mut self, first: usize, shown: usize) {
+        let wanted = first.saturating_add(shown.saturating_sub(1));
+        let forwards = self.forward_rows();
+        match &mut self.mode {
+            Mode::Workspaces(state) => {
+                state.selected = wanted.min(state.matches().len().saturating_sub(1));
+            }
+            Mode::HostPicker(state) => {
+                state.selected = wanted.min(state.rows().len().saturating_sub(1));
+            }
+            Mode::Ports(state) => {
+                if let Some(choosing) = &mut state.choosing {
+                    choosing.set_selected(wanted);
+                } else {
+                    let count = crate::ports::rows(state, &forwards).len()
+                        + usize::from(state.note.is_some());
+                    state.selected = wanted.min(count.saturating_sub(1));
+                }
+            }
+            _ => {}
         }
     }
 

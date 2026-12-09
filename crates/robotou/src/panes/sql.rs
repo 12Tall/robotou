@@ -173,6 +173,7 @@ pub struct SqlPane {
     active: usize,
     confirm_write: bool,
     result: Option<QueryResult>,
+    result_content: robotou_core::scrollbar::ScrollContent,
     result_kind: ResultKind,
     results_focus: bool,
     selected: usize,
@@ -233,6 +234,7 @@ pub struct SqlPane {
     schema: Rc<RefCell<Schema>>,
     /// The databases and their tables on the left.
     tree: tree::Tree,
+    tree_content: robotou_core::scrollbar::ScrollContent,
     /// `connections.toml` (`None` keeps nothing: tests, no config folder), what it lists, and
     /// why it could not be read (it is then never overwritten).
     connections_file: Option<PathBuf>,
@@ -321,6 +323,7 @@ impl SqlPane {
             active,
             confirm_write: false,
             result: None,
+            result_content: robotou_core::scrollbar::ScrollContent::new(),
             result_kind: ResultKind::Query,
             results_focus: false,
             selected: 0,
@@ -357,6 +360,7 @@ impl SqlPane {
             data_note: None,
             schema,
             tree: tree::Tree::new(),
+            tree_content: robotou_core::scrollbar::ScrollContent::new(),
             connections_file: None,
             saved: Connections::default(),
             saved_error: None,
@@ -2381,8 +2385,37 @@ impl Pane for SqlPane {
         }
         self.console.clone().unwrap_or_else(|| "sql".into())
     }
-    fn render(&mut self, area: Rect, buf: &mut Buffer, focused: bool) {
-        self.draw(area, buf, focused);
+    fn set_scrollbar(&mut self, part: robotou_core::ScrollbarPart, first: usize) {
+        match part {
+            robotou_core::ScrollbarPart::SqlTree => {
+                let total = self.tree.nodes(&self.conns, &self.saved).len();
+                let shown = self.tree.area.height as usize;
+                self.tree.set_first_row(first, total, shown);
+            }
+            robotou_core::ScrollbarPart::SqlResult => {
+                let total = self.row_count();
+                let shown = self.result_area.height.saturating_sub(2) as usize;
+                self.top = first.min(total.saturating_sub(shown));
+                if self.selected < self.top {
+                    self.selected = self.top;
+                } else if shown > 0 && self.selected >= self.top + shown {
+                    self.selected = self.top + shown - 1;
+                }
+            }
+            robotou_core::ScrollbarPart::SqlDraft => self
+                .editor
+                .set_scrollbar(robotou_core::ScrollbarPart::Editor, first),
+            _ => {}
+        }
+    }
+    fn render(
+        &mut self,
+        area: Rect,
+        buf: &mut Buffer,
+        focused: bool,
+        scrollbars: &mut Vec<robotou_core::ScrollbarRegion>,
+    ) {
+        self.draw(area, buf, focused, scrollbars);
     }
     fn commands(&self) -> Vec<CommandSpec> {
         commands()
@@ -3080,7 +3113,12 @@ impl Pane for SqlPane {
     }
 
     fn tick(&mut self) -> bool {
-        self.tick_ctx(&mut Ctx::new())
+        let changed = self.tick_ctx(&mut Ctx::new());
+        if changed {
+            self.tree_content.changed();
+            self.result_content.changed();
+        }
+        changed
     }
 
     fn tick_ctx(&mut self, ctx: &mut Ctx) -> bool {
