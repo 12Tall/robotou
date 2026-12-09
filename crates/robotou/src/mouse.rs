@@ -439,6 +439,7 @@ impl App {
             Some(i) => {
                 let mut state = state;
                 state.selected = i;
+                state.path_unhighlighted = false;
                 state.arrowed = true;
                 self.run_palette_row(state, i);
             }

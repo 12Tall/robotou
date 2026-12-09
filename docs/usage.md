@@ -151,6 +151,22 @@ A setting found among everything (`keep running`, `language`, `icons`) opens the
 its row. `@` asks the file's
 language server once, when you type it; without a server it says so.
 
+### Suggestions in fields
+
+Path fields list files and folders as you type; Ctrl+Space asks for the list explicitly. Folders
+come first and end in `/`, `~` and relative paths keep the form you typed, and hidden names appear
+only after a dot. While a form's list is open, ↑↓ moves the highlight, Tab takes it, Esc closes only
+the list, and a click takes a row; the wheel scrolls it. Enter takes a row only after ↑↓ or a click,
+otherwise it keeps the field's normal meaning. The palette keeps its usual Esc (close the palette),
+and Ctrl+Space relists its path rows. Taking a folder lists its contents with no row highlighted, so
+a second Tab still moves to the next field. Local-only fields (uploads, downloads,
+exports, OTP imports, saved attachments and key files) never show host paths; remote workspace
+paths never show files from this machine. Secret fields never show suggestions.
+
+This applies to palette path arguments (open, create, move, upload/download, SQL and debug paths),
+the SQL database form, OTP import, mail attachment saving and the settings key-file field. The
+palette keeps its own row style.
+
 After `>` you can also type a whole command line, which runs as typed on Enter. Commands are named
 `<pane> <action>`, such as `sql filter`, `term run` or `git commit`. A few that belong to no pane
 are one word (`open`, `split`, `quit`, `keys`); none of them is also a pane's action, so a bare
@@ -698,9 +714,12 @@ While a remote workspace is open:
 - `remote terminal` opens a sub-tab `<profile> (remote)` in the terminal panel: the workspace's
   own session, `robotou-<profile>-<folder>-<hash of the root>` (two folders on one host never
   share one), kept by robotou's server on the host and shown on the workspace's connection (no
-  extra `ssh`). What runs in it keeps running if the connection drops. Its sub-tab makes up to 3
-  quick reattach tries (1 s doubling) and may show `(ended)` while the host is still away; the
-  workspace connection alone keeps trying about once a minute. When that connection comes back,
+  extra `ssh`). What runs in it keeps running if the connection drops. Its sub-tab says
+  `(connecting…)` while an attachment is on its way. Input is queued up to 4 MiB without holding
+  up the screen, including input typed before the first attachment; a write that would cross the
+  limit is refused whole and reported. Its sub-tab makes up to 3 quick reattach tries (1 s
+  doubling) and may show `(ended)` while the host is still away; the workspace connection alone
+  keeps trying about once a minute. When that connection comes back,
   the sub-tab reattaches once to the same session by itself. `remote terminal` later, even after
   `detach`, also reattaches to it; `quit` ends it. Typing `exit` in it ends it for good. Sessions an
   older robotou left in tmux on the host are not shown any more: attach to them there by hand

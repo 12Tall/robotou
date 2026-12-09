@@ -13,6 +13,7 @@ use ratatui::{
     widgets::{Paragraph, Widget},
 };
 use robotou_core::i18n::{pad, tr};
+use robotou_core::suggest::{Action as SuggestAction, SuggestionList};
 use unicode_width::UnicodeWidthStr;
 
 /// The colours an entry can have in the tree, in the order Space cycles them.
@@ -71,6 +72,9 @@ pub(super) struct Wizard {
     pub(super) editing: Option<PathBuf>,
     /// Why the last Enter was refused.
     pub(super) error: Option<String>,
+    /// Local database paths. A remote form deliberately never lists this machine's files.
+    local_paths: bool,
+    suggestions: SuggestionList,
 }
 
 /// What a key in the form asks for.
@@ -81,7 +85,7 @@ pub(super) enum Action {
 }
 
 impl Wizard {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(local_paths: bool) -> Self {
         Self {
             name: String::new(),
             path: String::new(),
@@ -91,18 +95,26 @@ impl Wizard {
             field: Field::Name,
             editing: None,
             error: None,
+            local_paths,
+            suggestions: SuggestionList::default(),
         }
     }
 
     /// The form for an existing entry (or an open database without one).
-    pub(super) fn edit(name: &str, path: &Path, read_only: bool, color: Option<&str>) -> Self {
+    pub(super) fn edit(
+        name: &str,
+        path: &Path,
+        read_only: bool,
+        color: Option<&str>,
+        local_paths: bool,
+    ) -> Self {
         Self {
             name: name.to_string(),
             path: path.display().to_string(),
             read_only,
             color: COLORS.iter().position(|c| Some(*c) == color).unwrap_or(0),
             editing: Some(path.to_path_buf()),
-            ..Self::new()
+            ..Self::new(local_paths)
         }
     }
 
@@ -117,28 +129,55 @@ impl Wizard {
     }
 
     pub(super) fn key(&mut self, key: KeyEvent) -> Action {
+        if self.field == Field::Path && self.local_paths {
+            if key.code == KeyCode::Char(' ') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                self.refresh_path(false);
+                return Action::None;
+            }
+            match self.suggestions.key(&key) {
+                SuggestAction::Accept(candidate) => {
+                    self.path = candidate.value;
+                    self.refresh_path(candidate.folder);
+                    return Action::None;
+                }
+                SuggestAction::Consumed => return Action::None,
+                SuggestAction::Ignored => {}
+            }
+        }
         let text = match self.field {
             Field::Name => Some(&mut self.name),
             Field::Path => Some(&mut self.path),
             _ => None,
         };
+        let mut path_changed = false;
         match key.code {
             KeyCode::Esc => return Action::Cancel,
             KeyCode::Enter => return Action::Submit,
-            KeyCode::Tab | KeyCode::Down => self.step(1),
-            KeyCode::BackTab | KeyCode::Up => self.step(-1),
+            KeyCode::Tab | KeyCode::Down => {
+                self.suggestions.close();
+                self.step(1);
+            }
+            KeyCode::BackTab | KeyCode::Up => {
+                self.suggestions.close();
+                self.step(-1);
+            }
             KeyCode::Backspace => {
                 if let Some(text) = text {
                     text.pop();
+                    path_changed = self.field == Field::Path;
                 }
             }
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 if let Some(text) = text {
                     text.clear();
+                    path_changed = self.field == Field::Path;
                 }
             }
             KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => match text {
-                Some(text) => text.push(c),
+                Some(text) => {
+                    text.push(c);
+                    path_changed = self.field == Field::Path;
+                }
                 None if c == ' ' => match self.field {
                     Field::Create => self.create = !self.create,
                     Field::ReadOnly => self.read_only = !self.read_only,
@@ -157,11 +196,43 @@ impl Wizard {
             }
             _ => {}
         }
+        if path_changed {
+            self.refresh_path(false);
+        }
         self.error = None;
         Action::None
     }
 
-    pub(super) fn draw(&self, area: Rect, buf: &mut Buffer) {
+    fn refresh_path(&mut self, after_folder: bool) {
+        if !self.local_paths {
+            self.suggestions.close();
+            return;
+        }
+        let cwd = std::env::current_dir().unwrap_or_default();
+        if after_folder {
+            self.suggestions.path_after_folder(&self.path, &cwd, false);
+        } else {
+            self.suggestions.path(&self.path, &cwd, false);
+        }
+    }
+
+    pub(super) fn poll(&mut self) -> bool {
+        self.suggestions.poll(&self.path)
+    }
+
+    pub(super) fn mouse(&mut self, ev: &ratatui::crossterm::event::MouseEvent) -> bool {
+        match self.suggestions.mouse(ev) {
+            SuggestAction::Accept(candidate) => {
+                self.path = candidate.value;
+                self.refresh_path(candidate.folder);
+                true
+            }
+            SuggestAction::Consumed => true,
+            SuggestAction::Ignored => false,
+        }
+    }
+
+    pub(super) fn draw(&mut self, area: Rect, buf: &mut Buffer) {
         let check = |on: bool| if on { "[x]" } else { "[ ]" };
         let color = COLORS[self.color];
         let rows = [
@@ -232,12 +303,74 @@ impl Wizard {
         }
         lines.push(Line::raw(""));
         lines.push(Line::styled(
-            tr("Tab/↑↓ field · Space toggles · Enter saves and opens · Esc cancels"),
+            self.suggestions.hints().unwrap_or_else(|| {
+                tr("Tab/↑↓ field · Space toggles · Enter saves and opens · Esc cancels").to_string()
+            }),
             Style::default().fg(Color::DarkGray),
         ));
         if let Some(error) = &self.error {
             lines.push(Line::styled(error.clone(), Style::default().fg(Color::Red)));
         }
         Paragraph::new(lines).render(area, buf);
+        if self.field == Field::Path && self.local_paths {
+            let value_x = area.x + 4 + width as u16;
+            let field = Rect::new(
+                value_x,
+                area.y.saturating_add(3),
+                area.width.saturating_sub(value_x - area.x),
+                1,
+            );
+            self.suggestions
+                .render(area, field, (area.x, area.y.saturating_sub(1)), buf);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn key(form: &mut Wizard, code: KeyCode) {
+        form.key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    fn wait(form: &mut Wizard) {
+        let start = Instant::now();
+        while !form.poll() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn the_database_file_field_uses_local_path_suggestions_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("sample.sqlite");
+        std::fs::write(&database, "").unwrap();
+        let mut form = Wizard::new(true);
+        key(&mut form, KeyCode::Tab);
+        for c in dir.path().join("sam").display().to_string().chars() {
+            key(&mut form, KeyCode::Char(c));
+        }
+        wait(&mut form);
+        assert!(form.suggestions.is_open());
+        key(&mut form, KeyCode::Tab);
+        assert_eq!(PathBuf::from(&form.path), database);
+    }
+
+    #[test]
+    fn a_remote_database_field_never_lists_local_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("local.sqlite"), "").unwrap();
+        let mut form = Wizard::new(false);
+        key(&mut form, KeyCode::Tab);
+        for c in dir.path().display().to_string().chars() {
+            key(&mut form, KeyCode::Char(c));
+        }
+        key(&mut form, KeyCode::Char(' '));
+        key(&mut form, KeyCode::Backspace);
+        assert!(!form.poll());
+        assert!(!form.suggestions.is_open());
     }
 }
