@@ -146,17 +146,21 @@ pub(crate) enum Finished {
     MoveUncertain {
         from: RelPath,
         to: RelPath,
+        queued: Option<(u64, u64)>,
+        connection_lost: bool,
     },
     Move {
         from: PathBuf,
         to: PathBuf,
         from_rel: RelPath,
         to_rel: RelPath,
+        queued: Option<(u64, u64)>,
         result: Result<(), OpError>,
     },
     Delete {
         path: PathBuf,
         rel: RelPath,
+        queued: Option<(u64, u64)>,
         result: Result<(), OpError>,
     },
     Create {
@@ -174,6 +178,7 @@ pub(crate) enum Finished {
         source: PathBuf,
         rel: RelPath,
         target: PathBuf,
+        queued: Option<(u64, u64)>,
         result: Result<(), OpError>,
     },
     Checked {
@@ -253,6 +258,7 @@ struct Running {
     holds: Vec<HeldPath>,
     local: Option<PathBuf>,
     kind: RunningKind,
+    queued: Option<(u64, u64)>,
 }
 
 struct MoveState {
@@ -435,6 +441,10 @@ impl RemoteFileOps {
         self.running
             .values()
             .any(|running| matches!(running.kind, RunningKind::Move(_)))
+    }
+
+    pub(crate) fn queued_operation(&self) -> Option<(u64, u64)> {
+        self.running.values().find_map(|running| running.queued)
     }
 
     pub(crate) fn held(&self, path: &RelPath) -> bool {
@@ -689,7 +699,15 @@ impl RemoteFileOps {
         }
         let id = self.next_id;
         self.next_id += 1;
-        self.running.insert(id, Running { holds, local, kind });
+        self.running.insert(
+            id,
+            Running {
+                holds,
+                local,
+                kind,
+                queued: None,
+            },
+        );
         Ok(Permit {
             id,
             answers: self.answers.clone(),
@@ -885,6 +903,7 @@ impl RemoteFileOps {
         to: PathBuf,
         from_rel: RelPath,
         to_rel: RelPath,
+        queued: Option<(u64, u64)>,
     ) -> Result<(), Busy> {
         let from = crate::remote_files::normalize_local_path(&from);
         let to = crate::remote_files::normalize_local_path(&to);
@@ -905,6 +924,10 @@ impl RemoteFileOps {
             None,
             RunningKind::Move(state),
         )?;
+        self.running
+            .get_mut(&permit.id)
+            .expect("reserved move")
+            .queued = queued;
         let files = Arc::clone(&self.files);
         spawn_worker(permit, move |id| {
             WorkerResult::Move(id, files.rename(&from_rel, &to_rel).map_err(OpError::from))
@@ -912,17 +935,27 @@ impl RemoteFileOps {
         Ok(())
     }
 
-    pub(crate) fn start_delete(&mut self, path: PathBuf, rel: RelPath) -> Result<(), Busy> {
+    pub(crate) fn start_delete(
+        &mut self,
+        path: PathBuf,
+        rel: RelPath,
+        queued: Option<(u64, u64)>,
+    ) -> Result<(), Busy> {
         let path = crate::remote_files::normalize_local_path(&path);
         let permit = self.reserve(
             vec![HeldPath::subtree(rel.clone())],
             None,
             RunningKind::Delete,
         )?;
+        self.running
+            .get_mut(&permit.id)
+            .expect("reserved delete")
+            .queued = queued;
         let files = Arc::clone(&self.files);
         spawn_finished(permit, move || Finished::Delete {
             path,
             rel: rel.clone(),
+            queued,
             result: files.remove(&rel).map_err(OpError::from),
         });
         Ok(())
@@ -1002,6 +1035,7 @@ impl RemoteFileOps {
         rel: RelPath,
         target: PathBuf,
         overwrite: bool,
+        queued: Option<(u64, u64)>,
     ) -> Result<(), Busy> {
         let source = crate::remote_files::normalize_local_path(&source);
         let permit = self.reserve(
@@ -1009,11 +1043,16 @@ impl RemoteFileOps {
             Some(target.clone()),
             RunningKind::Fetch,
         )?;
+        self.running
+            .get_mut(&permit.id)
+            .expect("reserved download")
+            .queued = queued;
         let files = Arc::clone(&self.files);
         spawn_finished(permit, move || Finished::Download {
             source,
             rel: rel.clone(),
             target: target.clone(),
+            queued,
             result: files
                 .fetch(&rel, 256 << 20)
                 .and_then(|fetched| write_local(&target, &fetched.data, overwrite))
@@ -1108,6 +1147,7 @@ impl RemoteFileOps {
                 *lost_connection |= connection_lost(error.kind);
                 let Some(Running {
                     kind: RunningKind::Move(state),
+                    queued,
                     ..
                 }) = self.running.get_mut(&id)
                 else {
@@ -1117,6 +1157,8 @@ impl RemoteFileOps {
                     finished.push(Finished::MoveUncertain {
                         from: state.from_rel.clone(),
                         to: state.to_rel.clone(),
+                        queued: *queued,
+                        connection_lost: connection_lost(error.kind),
                     });
                 }
                 state.uncertain = Some(error);
@@ -1164,6 +1206,7 @@ impl RemoteFileOps {
     fn finish_move(&mut self, id: u64, result: Result<(), OpError>, finished: &mut Vec<Finished>) {
         let Some(Running {
             kind: RunningKind::Move(state),
+            queued,
             ..
         }) = self.running.remove(&id)
         else {
@@ -1174,6 +1217,7 @@ impl RemoteFileOps {
             to: state.to,
             from_rel: state.from_rel,
             to_rel: state.to_rel,
+            queued,
             result,
         });
     }

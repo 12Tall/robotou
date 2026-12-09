@@ -1202,6 +1202,9 @@ impl Pane for AgentPane {
             | PaneEvent::DebugMarks(_)
             | PaneEvent::Debug(_)
             | PaneEvent::Sessions(_)
+            | PaneEvent::DeleteGroupChecked { .. }
+            | PaneEvent::WorkspaceFileOperationInterrupted { .. }
+            | PaneEvent::WorkspaceFileOperationFinished { .. }
             | PaneEvent::ReplaceApplying
             | PaneEvent::ReplaceResults { .. } => {}
         }

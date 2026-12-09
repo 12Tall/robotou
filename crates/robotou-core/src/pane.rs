@@ -117,6 +117,15 @@ pub enum Handled {
 /// A file operation the workspace runs outside the files pane.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkspaceFileOperation {
+    /// One operation belonging to a files-panel queue. The host still receives only `operation`.
+    Queued {
+        /// Identifies the queue and the marks it was made from.
+        queue: u64,
+        /// Identifies this entry through retries and reconciliation.
+        operation_id: u64,
+        /// The existing one-entry operation.
+        operation: Box<WorkspaceFileOperation>,
+    },
     /// Make an empty file or a folder.
     Create {
         /// The new path.
@@ -213,6 +222,17 @@ pub enum PaneEvent {
     },
     /// The workspace's terminal sessions, for the Sessions tab.
     Sessions(Arc<crate::sessions::SessionsView>),
+    /// The app checked every entry of a marked delete before allowing its first deletion.
+    DeleteGroupChecked { id: u64, refused: Option<String> },
+    /// A queued host operation saw a lost connection before its final result was known.
+    WorkspaceFileOperationInterrupted { queue: u64, operation_id: u64 },
+    /// One queued host file operation finished or was refused before it started.
+    WorkspaceFileOperationFinished {
+        queue: u64,
+        operation_id: u64,
+        path: PathBuf,
+        error: Option<String>,
+    },
     /// A replace preview has started writing its ticked files.
     ReplaceApplying,
     /// The result of applying a replace preview: its summary and a status by file index.
@@ -269,6 +289,8 @@ pub enum Request {
     },
     /// A remote workspace operation parsed by the files pane and run by the app.
     WorkspaceFileOperation(WorkspaceFileOperation),
+    /// Check all marked delete targets before the first one is allowed to start.
+    CheckDeleteGroup { id: u64, paths: Vec<PathBuf> },
     /// A file or folder of the workspace was moved or renamed (by the files panel).
     Moved {
         /// Where it was.
@@ -361,6 +383,11 @@ impl Ctx {
     pub fn workspace_file_operation(&mut self, operation: WorkspaceFileOperation) {
         self.requests
             .push(Request::WorkspaceFileOperation(operation));
+    }
+
+    /// Asks the app to check every marked delete target together.
+    pub fn check_delete_group(&mut self, id: u64, paths: Vec<PathBuf>) {
+        self.requests.push(Request::CheckDeleteGroup { id, paths });
     }
 
     /// Says that the workspace's file or folder `from` is now `to`.

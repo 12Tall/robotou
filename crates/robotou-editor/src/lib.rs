@@ -1196,6 +1196,9 @@ impl Pane for EditorPane {
             | PaneEvent::AgentPreview { .. }
             | PaneEvent::Debug(_)
             | PaneEvent::Sessions(_)
+            | PaneEvent::DeleteGroupChecked { .. }
+            | PaneEvent::WorkspaceFileOperationInterrupted { .. }
+            | PaneEvent::WorkspaceFileOperationFinished { .. }
             | PaneEvent::ReplaceApplying
             | PaneEvent::ReplaceResults { .. } => {}
             PaneEvent::DebugMarks(marks) => self.debug_marks = Arc::clone(marks),

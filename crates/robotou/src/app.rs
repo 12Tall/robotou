@@ -977,6 +977,7 @@ impl App {
                 Request::WorkspaceFileOperation(operation) => {
                     self.remote_workspace_file_operation(operation)
                 }
+                Request::CheckDeleteGroup { id, paths } => self.check_delete_group(id, &paths),
                 Request::Moved { from, to } => self.moved(from, to),
                 Request::Removed(path) => self.removed(&path),
                 Request::OpenAt { path, line, col } => {
