@@ -6503,6 +6503,8 @@ struct RelayState {
     mode: RelayMode,
     epoch: u64,
     hold_server_bytes: bool,
+    /// Connections of an epoch before this one go silent and stay open: a changed address.
+    silent_before: u64,
 }
 
 #[cfg(target_os = "linux")]
@@ -6588,7 +6590,7 @@ fn relay_action(control: &RelayControl, epoch: u64, server_to_client: bool) -> R
         }
     }
     let state = control.state();
-    if state.mode == RelayMode::Frozen {
+    if state.mode == RelayMode::Frozen || epoch < state.silent_before {
         return RelayAction::Pause;
     }
     if state.epoch != epoch {
@@ -6678,6 +6680,7 @@ impl OutageRelay {
                 mode: RelayMode::Mended,
                 epoch: 1,
                 hold_server_bytes: false,
+                silent_before: 0,
             }),
             pairs: Mutex::new(Vec::new()),
             stop: AtomicBool::new(false),
@@ -6772,6 +6775,7 @@ impl OutageRelay {
             state.epoch = state.epoch.wrapping_add(1);
             state.mode = RelayMode::Refusing;
             state.hold_server_bytes = false;
+            state.silent_before = 0;
         }
         *self
             .control
@@ -6787,6 +6791,26 @@ impl OutageRelay {
         state.mode = RelayMode::Frozen;
     }
 
+    /// The client's address changes, as when a VPN reconnects: every open connection goes
+    /// silent without ever being closed (no FIN, no reset), while new ones work at once.
+    fn move_address(&self) {
+        let mut state = self.control.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.epoch = state.epoch.wrapping_add(1);
+        state.silent_before = state.epoch;
+        state.mode = RelayMode::Mended;
+        state.hold_server_bytes = false;
+    }
+
+    /// The host gives up on the connections left silent by [`Self::move_address`] (as sshd
+    /// does after its keepalives): they close.
+    fn end_silent(&self) {
+        self.control
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .silent_before = 0;
+    }
+
     /// Refuses new connections but leaves connections of this epoch alone.
     fn refuse_new(&self) {
         let mut state = self.control.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -6800,6 +6824,7 @@ impl OutageRelay {
             state.epoch = state.epoch.wrapping_add(1);
             state.mode = RelayMode::Mended;
             state.hold_server_bytes = false;
+            state.silent_before = 0;
         }
         *self
             .control
@@ -7842,6 +7867,99 @@ fn cut_and_frozen_connections_to_our_own_sshd_keep_the_remote_workspace() {
         );
     }
 
+    // The address changes, as when a VPN reconnects: the old connections go silent and are
+    // never closed, new ones work at once. The app finds out by itself (ssh's keepalives), and
+    // the save made meanwhile, the terminal and the forward come back on the new address.
+    let moved_saved = "moved-address-saved\n";
+    let moved_at = Instant::now();
+    fixture.relay.move_address();
+    app.focus = crate::app::Focus::Center;
+    app.execute("editor.insert_text", vec![moved_saved.into()])
+        .unwrap();
+    times.key(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+        "Ctrl+S",
+    );
+    let mut last_terminal_try = Instant::now() - Duration::from_secs(2);
+    let mut forward_ok = false;
+    wait_responsive(
+        &mut app,
+        &mut times,
+        Duration::from_secs(180),
+        "the workspace did not move to the new address",
+        |app| {
+            let connected = app.remote.connection.as_ref().is_some_and(|connection| {
+                matches!(connection.state(), ConnectionState::Connected(_))
+            });
+            let moved = app
+                .remote
+                .workspace
+                .as_ref()
+                .and_then(|workspace| workspace.host_link())
+                .is_some_and(|link| link.generation() > generation);
+            if connected && moved && last_terminal_try.elapsed() >= Duration::from_secs(1) {
+                let _ = app.execute(
+                    "term.run",
+                    vec!["echo shell-moved-$ROBOTOU_OUTAGE_TOKEN".into()],
+                );
+                app.focus = crate::app::Focus::Center;
+                last_terminal_try = Instant::now();
+            }
+            if connected && moved && !forward_ok {
+                forward_ok =
+                    short_banner(forward_port).is_some_and(|banner| banner.starts_with("SSH-"));
+            }
+            let host =
+                std::fs::read_to_string(fixture.project.join("notes.txt")).unwrap_or_default();
+            let terminal = app.panes[&app.docks.terminal]
+                .recent_output_in("outage (remote)", 300)
+                .unwrap_or_default();
+            connected
+                && moved
+                && files_idle(app)
+                && host.matches(moved_saved).count() == 1
+                && terminal.contains("shell-moved-kept42")
+                && forward_ok
+        },
+    );
+    let moved_took = moved_at.elapsed();
+    // The app let go of the silent connections by itself: their `ssh` processes ended, though
+    // the host never closed them.
+    let ssh_ended = Instant::now() + Duration::from_secs(60);
+    while fixture.ssh_pids().len() > ssh_baseline {
+        assert!(
+            Instant::now() < ssh_ended,
+            "the ssh processes of the old address did not end: {} -> {}",
+            ssh_baseline,
+            fixture.ssh_pids().len()
+        );
+        times.exercise(&mut app);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let bridges_left = fixture.bridge_pids().len();
+    fixture.relay.end_silent();
+    let resources = resource_use_returns(
+        &mut app,
+        &fixture,
+        baseline,
+        ssh_baseline,
+        bridge_baseline,
+        relay_baseline,
+        &mut times,
+    );
+    eprintln!(
+        "outage rehearsal moved-address: recovered in {moved_took:.1?}; host bridges before the host gave up {bridges_left}; fds {} -> {}, threads {} -> {}, ssh {} -> {}, bridges {} -> {}",
+        baseline.0,
+        resources.0,
+        baseline.1,
+        resources.1,
+        ssh_baseline,
+        fixture.ssh_pids().len(),
+        bridge_baseline,
+        fixture.bridge_pids().len(),
+    );
+
     let final_use = process_use();
     let final_ssh = fixture.ssh_pids().len();
     let final_bridges = fixture.bridge_pids().len();
@@ -7863,7 +7981,7 @@ fn cut_and_frozen_connections_to_our_own_sshd_keep_the_remote_workspace() {
     fixture.relay.cut();
     fixture.relay.mend();
     eprintln!(
-        "outage rehearsal: four cycles in {:.1?}; max app.tick {:?} over {} ticks; max key {:?} ({}) over {} real keys; quit {quit_took:?}; fds {} -> {}, threads {} -> {}, ssh {} -> {}, bridges {} -> {}",
+        "outage rehearsal: four cycles and a moved address in {:.1?}; max app.tick {:?} over {} ticks; max key {:?} ({}) over {} real keys; quit {quit_took:?}; fds {} -> {}, threads {} -> {}, ssh {} -> {}, bridges {} -> {}",
         rehearsed.elapsed(),
         times.tick,
         times.ticks,
