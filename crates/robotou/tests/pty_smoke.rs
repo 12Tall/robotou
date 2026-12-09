@@ -187,3 +187,35 @@ fn a_terminal_opens_where_no_server_can_run_apart() {
     let _ = fs::remove_dir_all(&home);
     assert!(succeeded, "robotou exited with an error:\n{screen}");
 }
+
+/// A session started under a new name is offered by `robotou --session <Tab>` in another shell
+/// while it runs, not only once it quits.
+#[test]
+#[ignore = "starts the binary in a pseudo terminal; run explicitly"]
+fn a_new_session_is_completed_while_it_runs() {
+    let project = scratch_dir("new-session-project");
+    let home = scratch_dir("new-session-home");
+    fs::write(project.join("there.txt"), "").unwrap();
+    let session = format!("pty-new-{}", std::process::id());
+    let mut app = App::start(&project, &home, &session, false);
+    app.wait_for("there.txt");
+    let offered = std::process::Command::new(env!("CARGO_BIN_EXE_robotou"))
+        .args(["__complete", "--groups", "1", "--", "--session", ""])
+        .env(robotou_core::config::HOME_ENV, &home)
+        .output()
+        .unwrap();
+    let offered = String::from_utf8_lossy(&offered.stdout).into_owned();
+    app.send(b"\x1bq");
+    let succeeded = app.wait_exit();
+    let screen = app.contents();
+    drop(app);
+    let _ = fs::remove_dir_all(&project);
+    let _ = fs::remove_dir_all(&home);
+    assert!(succeeded, "robotou exited with an error:\n{screen}");
+    assert!(
+        offered
+            .lines()
+            .any(|line| line.split('\t').next() == Some(session.as_str())),
+        "{session} is not offered: {offered:?}"
+    );
+}

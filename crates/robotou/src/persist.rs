@@ -191,6 +191,13 @@ pub fn start(
     {
         app.notify(message);
     }
+    // A new session is written at once, so `robotou --session <Tab>` in another shell offers it
+    // while this one runs (not only after it quits).
+    if session_path(session_name).is_some_and(|path| !path.exists()) {
+        if let Err(err) = app.save_now() {
+            tracing::warn!("new session {session_name} not saved: {err:#}");
+        }
+    }
     // Resume: the remote workspace that was open, and its terminals on the host.
     if let Some(reopen) = reopen {
         app.remote.reopen_terminals = reopen.terminals;

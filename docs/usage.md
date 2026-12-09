@@ -277,7 +277,8 @@ was saved in: opening another folder from it goes on under that folder's own ses
 a host folder returns to the local session you left. `workspace parent` opens the folder above the current local or remote workspace;
 the same action is the `..` row at the top of the files panel. Switching saves the session of the
 one you leave (unsaved files are asked about first, as on quit). `robotou <folder>` starts in a folder; a plain `robotou` starts with the last
-workspace; `robotou --session <name>` with a named session. The recent list is kept in
+workspace; `robotou --session <name>` with a named session (a new name is saved as it starts, so
+Tab offers it in another shell while it runs). The recent list is kept in
 `<data>/recent.json`.
 
 ### Files panel
