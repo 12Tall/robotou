@@ -524,6 +524,79 @@ fn ctrl_f4_closes_an_editor_tab_while_there_are_several_then_the_pane() {
 }
 
 #[test]
+fn repeated_ctrl_f4_closes_a_dirty_editor_tab_and_an_intervening_key_disarms_it() {
+    let a = TempFile::new("dirty_f4_a.txt", "a\n");
+    let b = TempFile::new("dirty_f4_b.txt", "b\n");
+    let mut app = App::new_default();
+    app.execute("editor.open", vec![a.path.to_string_lossy().into_owned()])
+        .unwrap();
+    app.execute("editor.open", vec![b.path.to_string_lossy().into_owned()])
+        .unwrap();
+    press(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);
+
+    press(&mut app, KeyCode::F(4), KeyModifiers::CONTROL);
+    assert_eq!(app.panes[&app.focused_id()].sub_tab_count(), 2);
+    press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+    press(&mut app, KeyCode::F(4), KeyModifiers::CONTROL);
+    assert_eq!(
+        app.panes[&app.focused_id()]
+            .open_file_text(&b.path)
+            .as_deref(),
+        Some("xyb\n"),
+        "the intervening key disarmed the first close"
+    );
+
+    press(&mut app, KeyCode::F(4), KeyModifiers::CONTROL);
+    assert_eq!(app.panes[&app.focused_id()].sub_tab_count(), 1);
+    assert_eq!(
+        app.panes[&app.focused_id()]
+            .open_file_text(&a.path)
+            .as_deref(),
+        Some("a\n")
+    );
+    assert!(app.panes[&app.focused_id()]
+        .open_file_text(&b.path)
+        .is_none());
+}
+
+#[test]
+fn keys_taken_by_the_find_bar_disarm_a_pending_close() {
+    let a = TempFile::new("find_f4_a.txt", "a\n");
+    let b = TempFile::new("find_f4_b.txt", "xb\n");
+    let mut app = App::new_default();
+    app.execute("editor.open", vec![a.path.to_string_lossy().into_owned()])
+        .unwrap();
+    app.execute("editor.open", vec![b.path.to_string_lossy().into_owned()])
+        .unwrap();
+    press(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);
+
+    // The warning, then a replacement in the find bar, which is closed again.
+    press(&mut app, KeyCode::F(4), KeyModifiers::CONTROL);
+    press(&mut app, KeyCode::Char('r'), KeyModifiers::CONTROL);
+    press(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);
+    press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    let text = app.panes[&app.focused_id()].open_file_text(&b.path);
+    assert!(
+        text.as_deref().is_some_and(|text| text.contains('y')),
+        "{text:?}"
+    );
+
+    press(&mut app, KeyCode::F(4), KeyModifiers::CONTROL);
+    assert_eq!(
+        app.panes[&app.focused_id()].sub_tab_count(),
+        2,
+        "the changed file is still open after a new warning"
+    );
+    assert_eq!(app.panes[&app.focused_id()].open_file_text(&b.path), text);
+
+    press(&mut app, KeyCode::F(4), KeyModifiers::CONTROL);
+    assert_eq!(app.panes[&app.focused_id()].sub_tab_count(), 1);
+}
+
+#[test]
 fn close_file_and_next_tab_commands_reach_the_editor() {
     let a = TempFile::new("cmd_tab_a.txt", "a\n");
     let b = TempFile::new("cmd_tab_b.txt", "b\n");
@@ -967,6 +1040,38 @@ fn editor_find_goto_and_replace_keys_reach_the_pane() {
     assert!(
         screen(&mut app).contains("Replace:"),
         "Ctrl+R shows the replace row"
+    );
+}
+
+#[test]
+fn go_to_line_keeps_text_input_out_of_the_file() {
+    let file = TempFile::new("goto-input.txt", "first\nsecond\n");
+    let mut app = App::new_default();
+    app.execute(
+        "editor.open",
+        vec![file.path.to_string_lossy().into_owned()],
+    )
+    .unwrap();
+
+    press(&mut app, KeyCode::Char('g'), KeyModifiers::CONTROL);
+    press(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Delete, KeyModifiers::NONE);
+    app.handle_paste("not a line");
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+
+    assert_eq!(
+        app.panes[&app.focused_id()]
+            .open_file_text(&file.path)
+            .as_deref(),
+        Some("first\nsecond\n")
+    );
+    assert_eq!(
+        std::fs::read_to_string(&file.path).unwrap(),
+        "first\nsecond\n"
     );
 }
 

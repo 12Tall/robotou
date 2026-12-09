@@ -847,6 +847,15 @@ impl App {
         }
         let id = self.focused_id();
         let mut ctx = Ctx::new();
+        if self
+            .panes
+            .get_mut(&id)
+            .is_some_and(|pane| pane.popup_paste(text, &mut ctx) == Handled::Yes)
+        {
+            self.process_requests(ctx.take_requests());
+            self.refresh_replace_open_epochs();
+            return;
+        }
         if let Some(pane) = self.panes.get_mut(&id) {
             let command = match pane.kind() {
                 PaneKind::Editor | PaneKind::Sql | PaneKind::Settings => "editor.insert_text",

@@ -13,8 +13,8 @@ use nucleo_matcher::{Config, Matcher, Utf32Str};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use robotou_core::t;
 use robotou_core::{
-    CodeActionC, CompletionItem, Ctx, FileEdits, Handled, LspCall, LspCallKind, LspPos, LspRange,
-    SignatureInfo, SignatureParam, TextEditC,
+    is_text_field_key, CodeActionC, CompletionItem, Ctx, FileEdits, Handled, LspCall, LspCallKind,
+    LspPos, LspRange, SignatureInfo, SignatureParam, TextEditC,
 };
 
 use ratatui::buffer::Buffer as Screen;
@@ -755,6 +755,7 @@ impl EditorPane {
                     self.request_rename(name, ctx);
                 }
             }
+            _ if is_text_field_key(&key) => {}
             _ => return None,
         }
         Some(Handled::Yes)

@@ -22,7 +22,7 @@ use robotou_core::sessions::{
     short_duration, short_size, AttachedRow, JobRow, SessionPlace, SessionRow, SessionsView,
 };
 use robotou_core::t;
-use robotou_core::{Ctx, Handled, Pane, PaneEvent, PaneKind};
+use robotou_core::{is_text_field_key, Ctx, Handled, Pane, PaneEvent, PaneKind};
 
 use super::list::{enter, menu_item, render_rows, row_tip, ListCursor, ListMouse, OPEN};
 
@@ -199,6 +199,7 @@ impl SessionsPane {
                 self.filter.clear();
                 self.filtering = false;
             }
+            _ if is_text_field_key(key) => {}
             _ => return Handled::No,
         }
         self.cursor.selected = 0;
@@ -550,6 +551,15 @@ impl Pane for SessionsPane {
             return self.type_filter(&key);
         }
         Handled::No
+    }
+
+    fn popup_paste(&mut self, text: &str, _ctx: &mut Ctx) -> Handled {
+        if !self.filtering {
+            return Handled::No;
+        }
+        self.filter.extend(text.chars().filter(|c| !c.is_control()));
+        self.cursor.selected = 0;
+        Handled::Yes
     }
 
     fn handle_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {

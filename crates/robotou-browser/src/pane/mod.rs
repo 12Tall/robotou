@@ -814,6 +814,10 @@ impl Pane for BrowserPane {
         keys::popup_key(self, key, ctx)
     }
 
+    fn popup_paste(&mut self, text: &str, _ctx: &mut Ctx) -> Handled {
+        keys::popup_paste(self, text)
+    }
+
     fn handle_mouse(&mut self, ev: MouseEvent, ctx: &mut Ctx) -> Handled {
         mouse::handle(self, ev, ctx)
     }

@@ -326,7 +326,11 @@ impl Form {
                 KeyCode::Right => input.cursor = (input.cursor + 1).min(input.text.len()),
                 KeyCode::Home => input.cursor = 0,
                 KeyCode::End => input.cursor = input.text.len(),
-                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                KeyCode::Char(c)
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
                     input.insert(&c.to_string());
                     edited = true;
                 }

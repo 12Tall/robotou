@@ -174,19 +174,25 @@ impl Wizard {
                     path_changed = self.field == Field::Path;
                 }
             }
-            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => match text {
-                Some(text) => {
-                    text.push(c);
-                    path_changed = self.field == Field::Path;
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                match text {
+                    Some(text) => {
+                        text.push(c);
+                        path_changed = self.field == Field::Path;
+                    }
+                    None if c == ' ' => match self.field {
+                        Field::Create => self.create = !self.create,
+                        Field::ReadOnly => self.read_only = !self.read_only,
+                        Field::Color => self.color = (self.color + 1) % COLORS.len(),
+                        _ => {}
+                    },
+                    None => {}
                 }
-                None if c == ' ' => match self.field {
-                    Field::Create => self.create = !self.create,
-                    Field::ReadOnly => self.read_only = !self.read_only,
-                    Field::Color => self.color = (self.color + 1) % COLORS.len(),
-                    _ => {}
-                },
-                None => {}
-            },
+            }
             KeyCode::Left | KeyCode::Right if self.field == Field::Color => {
                 let by = if key.code == KeyCode::Left {
                     COLORS.len() - 1
@@ -202,6 +208,21 @@ impl Wizard {
         }
         self.error = None;
         Action::None
+    }
+
+    pub(super) fn paste(&mut self, pasted: &str) {
+        let text = match self.field {
+            Field::Name => Some(&mut self.name),
+            Field::Path => Some(&mut self.path),
+            _ => None,
+        };
+        if let Some(text) = text {
+            text.extend(pasted.chars().filter(|c| !c.is_control()));
+            if self.field == Field::Path {
+                self.refresh_path(false);
+            }
+            self.error = None;
+        }
     }
 
     fn refresh_path(&mut self, after_folder: bool) {

@@ -689,6 +689,22 @@ impl EditorPane {
         Handled::No
     }
 
+    fn priority_paste(&mut self, text: &str) -> Handled {
+        if let Some(rename) = self.rename.as_mut() {
+            rename.extend(text.chars().filter(|c| !c.is_control()));
+            return Handled::Yes;
+        }
+        if let Some(goto) = self.goto.as_mut() {
+            goto.extend(text.chars().filter(|c| c.is_ascii_digit() || *c == ':'));
+            return Handled::Yes;
+        }
+        if self.find.open {
+            self.edit_field(|field| field.extend(text.chars().filter(|c| !c.is_control())));
+            return Handled::Yes;
+        }
+        Handled::No
+    }
+
     /// Editing keys. Returns `No` for keys the editor does not use, such as Alt+arrows.
     fn key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
         if let Some(handled) = self.snippet_key(&key) {
@@ -1175,15 +1191,32 @@ impl Pane for EditorPane {
         if self.buffers.is_empty() {
             return Handled::No;
         }
+        self.hover = None;
         self.key(key, ctx)
     }
 
     fn popup_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
-        self.close_armed = None;
         if self.buffers.is_empty() {
             return Handled::No;
         }
-        self.priority_key(key, ctx)
+        let handled = self.priority_key(key, ctx);
+        // A key the open bar or popup took is input like any other: a second Ctrl+F4 after it
+        // asks again before throwing changes away.
+        if handled == Handled::Yes {
+            self.close_armed = None;
+        }
+        handled
+    }
+
+    fn popup_paste(&mut self, text: &str, _ctx: &mut Ctx) -> Handled {
+        if self.buffers.is_empty() {
+            return Handled::No;
+        }
+        let handled = self.priority_paste(text);
+        if handled == Handled::Yes {
+            self.close_armed = None;
+        }
+        handled
     }
 
     fn handle_event(&mut self, ev: &PaneEvent, ctx: &mut Ctx) {

@@ -12,7 +12,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span as TextSpan};
 use ratatui::widgets::{Paragraph, Widget};
 use robotou_core::t;
-use robotou_core::{Ctx, Handled};
+use robotou_core::{is_text_field_key, Ctx, Handled};
 
 use crate::buffer::Buffer;
 use crate::search::{to_char_ranges, Matcher};
@@ -284,7 +284,7 @@ impl EditorPane {
     }
 
     /// Changes the query or the replacement after a typed char or backspace.
-    fn edit_field(&mut self, edit: impl FnOnce(&mut String)) {
+    pub(crate) fn edit_field(&mut self, edit: impl FnOnce(&mut String)) {
         let field = self.find.field;
         match field {
             Field::Find => {
@@ -352,6 +352,7 @@ impl EditorPane {
                 self.edit_field(|s| s.push(c));
                 Handled::Yes
             }
+            _ if is_text_field_key(&key) => Handled::Yes,
             _ => return None,
         };
         Some(handled)
@@ -379,6 +380,7 @@ impl EditorPane {
                     None => ctx.notify(t!("not a line number: {line}", line)),
                 }
             }
+            _ if is_text_field_key(&key) => {}
             _ => return None,
         }
         Some(Handled::Yes)

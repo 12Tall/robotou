@@ -3,7 +3,7 @@
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use robotou_core::t;
-use robotou_core::{Ctx, Handled};
+use robotou_core::{is_text_field_key, Ctx, Handled};
 
 use super::page::{apply_line_key, Find, LineEdit, PageTab};
 use super::{BrowserPane, Hints};
@@ -30,8 +30,43 @@ pub(super) fn popup_key(p: &mut BrowserPane, key: KeyEvent, ctx: &mut Ctx) -> Ha
     }
 }
 
+pub(super) fn popup_paste(p: &mut BrowserPane, text: &str) -> Handled {
+    if let Some(edit) = p.address.as_mut() {
+        insert_text(edit, text);
+        return Handled::Yes;
+    }
+    let i = p.active;
+    let tab = &mut p.tabs[i];
+    if let Some((n, edit)) = tab.field_edit.as_mut() {
+        let n = *n;
+        insert_text(edit, text);
+        let value = edit.text.clone();
+        if let Some(field) = tab
+            .doc
+            .as_mut()
+            .and_then(|doc| doc.fields.iter_mut().find(|field| field.n == n))
+        {
+            field.value = value;
+        }
+        return Handled::Yes;
+    }
+    if let Some(find) = tab.find.as_mut().filter(|find| find.editing) {
+        insert_text(&mut find.query, text);
+        refresh_matches(find, tab.doc.as_ref());
+        show_match(find, &mut tab.scroll);
+        return Handled::Yes;
+    }
+    Handled::No
+}
+
 pub(super) fn handle_key(p: &mut BrowserPane, key: KeyEvent, ctx: &mut Ctx) -> Handled {
     page_key(p, key, ctx)
+}
+
+fn insert_text(edit: &mut LineEdit, text: &str) {
+    for c in text.chars().filter(|c| !c.is_control()) {
+        edit.insert(c);
+    }
 }
 
 fn address_key(p: &mut BrowserPane, key: KeyEvent, ctx: &mut Ctx) -> Handled {
@@ -46,7 +81,11 @@ fn address_key(p: &mut BrowserPane, key: KeyEvent, ctx: &mut Ctx) -> Handled {
                 .address
                 .as_mut()
                 .is_some_and(|edit| apply_line_key(edit, &key));
-            return if used { Handled::Yes } else { Handled::No };
+            return if used || is_text_field_key(&key) {
+                Handled::Yes
+            } else {
+                Handled::No
+            };
         }
     }
     Handled::Yes
@@ -117,7 +156,11 @@ fn field_key(p: &mut BrowserPane, key: KeyEvent, ctx: &mut Ctx) -> Handled {
         }
         _ => {
             if !apply_line_key(edit, &key) {
-                return Handled::No;
+                return if is_text_field_key(&key) {
+                    Handled::Yes
+                } else {
+                    Handled::No
+                };
             }
             let text = edit.text.clone();
             if let Some(field) = tab
@@ -154,7 +197,11 @@ fn find_key(p: &mut BrowserPane, key: KeyEvent) -> Handled {
                 show_match(find, scroll);
                 true
             });
-            return if used { Handled::Yes } else { Handled::No };
+            return if used || is_text_field_key(&key) {
+                Handled::Yes
+            } else {
+                Handled::No
+            };
         }
     }
     Handled::Yes
