@@ -43,10 +43,11 @@ mod unix {
         std::fs::write(path, output.stdout).unwrap();
     }
 
-    const NAMES: [(&str, &str); 22] = [
+    const NAMES: [(&str, &str); 23] = [
         ("space name", "space"),
         ("double\"quote", "double"),
         ("single'quote", "single"),
+        ("both'\"quotes", "both"),
         ("dollar$(touch x)", "dollar"),
         ("back`touch y`", "back"),
         ("semi;name", "semi"),
@@ -380,8 +381,10 @@ mod unix {
                 "bash did not reject a double-quoted ! name: {:?}",
                 String::from_utf8_lossy(&bash.seen[output..])
             );
-            bash.seen
-                .extend_from_slice(&bash.output.recv_timeout(Duration::from_millis(20)).unwrap());
+            // A quiet moment is not a failure; only the overall deadline is.
+            if let Ok(bytes) = bash.output.recv_timeout(Duration::from_millis(20)) {
+                bash.seen.extend_from_slice(&bytes);
+            }
         }
         bash.send("\u{3}");
         std::thread::sleep(Duration::from_millis(50));
@@ -394,8 +397,10 @@ mod unix {
             < 2
         {
             assert!(started.elapsed() < Duration::from_secs(10));
-            bash.seen
-                .extend_from_slice(&bash.output.recv_timeout(Duration::from_millis(20)).unwrap());
+            // A quiet moment is not a failure; only the overall deadline is.
+            if let Ok(bytes) = bash.output.recv_timeout(Duration::from_millis(20)) {
+                bash.seen.extend_from_slice(&bytes);
+            }
         }
 
         call += 1;
@@ -505,6 +510,82 @@ mod unix {
             assert_eq!(
                 bash.recorded_arguments(&record, call + 1),
                 b"team alpha one/\0--help\0",
+                "quote {quote:?}; bash output: {:?}",
+                String::from_utf8_lossy(&bash.seen)
+            );
+        }
+    }
+
+    #[test]
+    fn bash_tab_lists_ambiguous_names_with_the_open_quotes_quote() {
+        if !shell_available("bash") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["S'Alpha", "S'Beta", "D\"Alpha", "D\"Beta"] {
+            std::fs::create_dir(dir.path().join(name)).unwrap();
+        }
+        let script = dir.path().join("robotou.bash");
+        let record = dir.path().join("arguments");
+        completion_script("bash", &script);
+        let mut bash = Bash::start(dir.path(), &script, &record);
+
+        for (call, (quote, prefix, rest, expected)) in [
+            ("'", "S", "'\\''A", "S'Alpha/"),
+            ("\"", "D", "\\\"A", "D\"Alpha/"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let output = bash.output_len();
+            bash.send(&format!("robotou {quote}{prefix}\t"));
+            let started = Instant::now();
+            while !["Alpha/", "Beta/"]
+                .iter()
+                .all(|name| String::from_utf8_lossy(&bash.seen[output..]).contains(name))
+            {
+                assert!(
+                    started.elapsed() < Duration::from_secs(10),
+                    "no list for quote {quote:?}: {:?}",
+                    String::from_utf8_lossy(&bash.seen[output..])
+                );
+                if let Ok(bytes) = bash.output.recv_timeout(Duration::from_millis(20)) {
+                    bash.seen.extend_from_slice(&bytes);
+                }
+            }
+            let output = bash.output_len();
+            bash.send(&format!("{rest}\t"));
+            bash.wait_for_completed_folder(output, "Alpha");
+            bash.send(" --help\n");
+            assert_eq!(
+                bash.recorded_arguments(&record, call + 1),
+                format!("{expected}\0--help\0").as_bytes(),
+                "quote {quote:?}; bash output: {:?}",
+                String::from_utf8_lossy(&bash.seen)
+            );
+        }
+    }
+
+    #[test]
+    fn bash_tab_uses_the_colon_boundary_before_a_quoted_part() {
+        if !shell_available("bash") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("a:b:c/child")).unwrap();
+        let script = dir.path().join("robotou.bash");
+        let record = dir.path().join("arguments");
+        completion_script("bash", &script);
+        let mut bash = Bash::start(dir.path(), &script, &record);
+
+        for (call, quote) in ["'", "\""].into_iter().enumerate() {
+            let output = bash.output_len();
+            bash.send(&format!("robotou a:{quote}b:c{quote}/ch\t"));
+            bash.wait_for_completed_folder(output, "child");
+            bash.send(" --help\n");
+            assert_eq!(
+                bash.recorded_arguments(&record, call + 1),
+                b"a:b:c/child/\0--help\0",
                 "quote {quote:?}; bash output: {:?}",
                 String::from_utf8_lossy(&bash.seen)
             );
