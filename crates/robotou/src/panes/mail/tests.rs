@@ -305,6 +305,25 @@ fn microsoft_sign_in_goes_through_the_browser_and_keeps_the_refresh_token() {
 }
 
 #[test]
+fn an_attachment_collision_keeps_a_path_completion_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("replacement.txt");
+    std::fs::write(&file, "").unwrap();
+    let mut field = attachment_path_field(&dir.path().join("replace").display().to_string());
+    field.key(&KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL));
+    let start = std::time::Instant::now();
+    while !field.poll_suggestions() {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(field
+        .suggestions
+        .candidates()
+        .iter()
+        .any(|candidate| candidate.value == file.display().to_string()));
+}
+
+#[test]
 fn file_names_from_mail_cannot_leave_the_folder() {
     assert_eq!(safe_file_name("../../.bashrc"), "bashrc");
     assert_eq!(safe_file_name("a\\b:c.pdf"), "b_c.pdf");

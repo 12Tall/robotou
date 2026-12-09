@@ -193,7 +193,11 @@ impl App {
         };
         ws.terminals
             .iter()
-            .filter(|tab| self.terminal_has(tab))
+            .filter(|tab| {
+                self.panes
+                    .get(&self.docks.terminal)
+                    .is_some_and(|pane| pane.host_terminal_shown(tab))
+            })
             .filter_map(|tab| {
                 let extra = crate::remote::terminal_extra(&ws.key, tab)?;
                 let extra = (!extra.is_empty()).then_some(extra.as_str());
@@ -859,17 +863,22 @@ impl App {
                 None => kept::end(name),
             },
             SessionPlace::Host => {
-                let tab = self.host_sessions_shown().get(name).cloned().or_else(|| {
-                    let tab = format!("{name} (host)");
-                    self.terminal_has(&tab).then_some(tab)
-                });
-                if let Some(tab) = tab {
-                    self.run_on_terminal("term.close_named", std::slice::from_ref(&tab));
-                    if let Some(ws) = self.remote.workspace.as_mut() {
-                        ws.terminals.retain(|t| *t != tab);
+                let ended_here = self
+                    .panes
+                    .get_mut(&self.docks.terminal)
+                    .and_then(|pane| pane.end_host_terminal(name));
+                let worker_owns_kill = match ended_here {
+                    Some((tab, worker_owns_kill)) => {
+                        if let Some(ws) = self.remote.workspace.as_mut() {
+                            ws.terminals.retain(|saved| *saved != tab);
+                        }
+                        worker_owns_kill
                     }
+                    None => false,
+                };
+                if !worker_owns_kill {
+                    self.sessions.end_on_host.push(name.to_string());
                 }
-                self.sessions.end_on_host.push(name.to_string());
                 self.notify(t!("ending {name} on the host", name));
                 self.refresh_sessions();
                 return;

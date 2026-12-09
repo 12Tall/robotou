@@ -25,6 +25,7 @@ pub mod pane;
 pub mod path_complete;
 pub mod session;
 pub mod sessions;
+pub mod suggest;
 pub mod tabstrip;
 pub mod text_search;
 pub mod theme;

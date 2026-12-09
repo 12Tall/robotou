@@ -1757,9 +1757,14 @@ fn a_terminal_waits_without_an_extra_login_and_reattaches_after_automatic_handof
         Duration::from_millis(100),
     )
     .unwrap();
+    let since = Instant::now();
+    while !robotou_core::Pane::host_terminal_shown(&pane, name) {
+        pane.tick();
+        assert!(since.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(5));
+    }
     ssh.down.store(true, Ordering::SeqCst);
     old_client.stop().unwrap();
-    let since = Instant::now();
     while !old_client.is_closed() {
         assert!(since.elapsed() < Duration::from_secs(10));
         std::thread::sleep(Duration::from_millis(5));
@@ -8533,6 +8538,17 @@ fn the_palette_reads_aliases_once_until_it_closes() {
 }
 
 #[test]
+fn a_complete_remote_folder_is_not_replaced_by_tab() {
+    let (mut app, _) = app_with(probe_ok());
+    app.remote.open_dir_lister = fake_dir_lister;
+    app.execute("cmdline.prefill", vec!["remote open dev src/".to_string()])
+        .unwrap();
+    assert_eq!(suggestions_when(&mut app, 2).len(), 2);
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(cmdline_text(&app), "remote open dev src/");
+}
+
+#[test]
 fn remote_open_completes_hosts_then_folders_on_the_host() {
     let (mut app, _) = app_with(probe_ok());
     app.remote.open_dir_lister = fake_dir_lister;
@@ -8549,8 +8565,17 @@ fn remote_open_completes_hosts_then_folders_on_the_host() {
     let all = suggestions_when(&mut app, 2);
     let labels: Vec<&str> = all.iter().map(|(l, _)| l.as_str()).collect();
     assert_eq!(labels, ["docs/", "src/"]);
-    type_text(&mut app, "src/");
+    type_text(&mut app, "s");
+    assert_eq!(suggestions_when(&mut app, 1)[0].0, "src/");
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(cmdline_text(&app), "remote open dev src/");
     let inner = suggestions_when(&mut app, 2);
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(
+        cmdline_text(&app),
+        "remote open dev src/",
+        "a second Tab does not enter an unchosen child"
+    );
     assert_eq!(
         inner,
         [
@@ -9064,11 +9089,282 @@ fn a_database_on_the_host_opens_from_the_files_tree_and_from_the_sql_form() {
         .contains(&"other.sqlite".to_string()));
 }
 
+#[test]
+fn ending_a_shown_host_session_drains_slow_accepted_input_before_killing() {
+    use robotou_core::Pane;
+    use robotou_remote::server_files::Link;
+    use robotou_server::proto::{
+        read_frame, write_frame, Closed, Frame, Kind, Op, Opened, Reply, Request, Welcome, VERSION,
+        WINDOW,
+    };
+
+    let (mut input, client_out) = std::io::pipe().unwrap();
+    let (client_in, output) = std::io::pipe().unwrap();
+    let output = Arc::new(Mutex::new(output));
+    let (full, window_full) = std::sync::mpsc::channel();
+    let (resume, resume_credit) = std::sync::mpsc::channel();
+    let (killed, kill_seen) = std::sync::mpsc::channel();
+    let credit_out = Arc::clone(&output);
+    let credit = std::thread::spawn(move || {
+        resume_credit.recv().unwrap();
+        write_frame(
+            &mut *credit_out.lock().unwrap(),
+            &Frame::credit(106, 3 * 1024 * 1024),
+        )
+        .unwrap();
+    });
+    let server = std::thread::spawn(move || {
+        assert_eq!(read_frame(&mut input).unwrap().unwrap().kind, Kind::Hello);
+        write_frame(
+            &mut *output.lock().unwrap(),
+            &Frame::json(
+                Kind::Welcome,
+                &Welcome {
+                    version: VERSION,
+                    server: String::new(),
+                    error: None,
+                    info: None,
+                    can: Vec::new(),
+                },
+            ),
+        )
+        .unwrap();
+        let mut received = 0;
+        while let Some(frame) = read_frame(&mut input).unwrap() {
+            match frame.kind {
+                Kind::Request => {
+                    let request: Request = frame.parse().unwrap();
+                    match request.op {
+                        Op::Attach { .. } => write_frame(
+                            &mut *output.lock().unwrap(),
+                            &Frame::json(
+                                Kind::Reply,
+                                &Reply::ok(
+                                    request.id,
+                                    Opened {
+                                        channel: 106,
+                                        created: true,
+                                    },
+                                ),
+                            ),
+                        )
+                        .unwrap(),
+                        Op::Kill { .. } => {
+                            write_frame(
+                                &mut *output.lock().unwrap(),
+                                &Frame::json(Kind::Reply, &Reply::ok(request.id, ())),
+                            )
+                            .unwrap();
+                            write_frame(
+                                &mut *output.lock().unwrap(),
+                                &Frame::close(
+                                    106,
+                                    &Closed {
+                                        code: Some(0),
+                                        ..Closed::default()
+                                    },
+                                ),
+                            )
+                            .unwrap();
+                            killed.send(received).unwrap();
+                            break;
+                        }
+                        _ => {
+                            write_frame(
+                                &mut *output.lock().unwrap(),
+                                &Frame::json(
+                                    Kind::Reply,
+                                    &Reply::error(request.id, "unsupported", "not needed"),
+                                ),
+                            )
+                            .unwrap();
+                        }
+                    }
+                }
+                Kind::Data => {
+                    received += frame.channel().unwrap().1.len();
+                    if received == WINDOW as usize {
+                        full.send(()).unwrap();
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+    let client = robotou_server::Client::over(client_in, client_out).unwrap();
+    let opened = client.clone();
+    let link = Arc::new(robotou_remote::HostLink::new(move || {
+        Ok(Link::client(opened.clone()))
+    }));
+    link.client().unwrap();
+    let host = new_host("end-input");
+    *host.link.lock().unwrap() = Some(link);
+    let local = scratch("end-input-local");
+    let mut app = remote_workspace_app(&local, &scratch("end-input-cache"));
+    let mut terminal = robotou_term::TerminalPane::new(local);
+    terminal.set_host_dialer(Arc::new(move || Ok(client.clone())));
+    terminal.run_command(
+        "term.remote_mode",
+        &["on".into()],
+        &mut robotou_core::Ctx::new(),
+    );
+    app.panes.insert(app.docks.terminal, Box::new(terminal));
+    app.execute("remote.terminal", Vec::new()).unwrap();
+    wait_until(&mut app, "attachment", |app| {
+        app.panes[&app.docks.terminal].host_terminal_shown("dev (remote)")
+    });
+    let input = "x".repeat(2 * 1024 * 1024);
+    app.panes
+        .get_mut(&app.docks.terminal)
+        .unwrap()
+        .run_in_named_session("dev (remote)", &input)
+        .unwrap()
+        .unwrap();
+    window_full.recv_timeout(Duration::from_secs(3)).unwrap();
+    app.execute(
+        "sessions.end",
+        vec![
+            "host".into(),
+            crate::remote::host_session_name("dev", "/home/deb/p", None),
+        ],
+    )
+    .unwrap();
+    assert!(
+        kill_seen
+            .recv_timeout(Duration::from_millis(1_200))
+            .is_err(),
+        "End killed while the accepted write was still making no progress"
+    );
+    resume.send(()).unwrap();
+    let received = kill_seen.recv_timeout(Duration::from_secs(3)).unwrap();
+    credit.join().unwrap();
+    server.join().unwrap();
+    assert_eq!(
+        received,
+        input.len() + 1,
+        "End killed before the accepted write drained"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn quit_ends_a_host_session_whose_sub_tab_was_already_closed() {
+    use crate::remote::host_session_name;
+    use robotou_core::Pane;
+
+    let (link, client, run) = host_with_server("quit-hidden");
+    let first = host_session_name("dev", "/home/deb/p", None);
+    let second = host_session_name("dev", "/home/deb/p", Some("2"));
+    for name in [&first, &second] {
+        client
+            .attach(name, &run.to_string_lossy(), "sh", 24, 80)
+            .unwrap()
+            .detach();
+    }
+    let local = scratch("quit-hidden-local");
+    let mut app = remote_workspace_app(&local, &scratch("quit-hidden-cache"));
+    let mut terminal = robotou_term::TerminalPane::new(local);
+    terminal.set_host_dialer(Arc::new(move || {
+        link.try_client().map(|(client, _)| client)
+    }));
+    terminal.run_command(
+        "term.remote_mode",
+        &["on".into()],
+        &mut robotou_core::Ctx::new(),
+    );
+    app.panes.insert(app.docks.terminal, Box::new(terminal));
+    app.execute("remote.terminal", Vec::new()).unwrap();
+    app.execute("remote.terminal_new", vec!["2".into()])
+        .unwrap();
+    wait_until(&mut app, "both host terminals", |app| {
+        app.panes[&app.docks.terminal].host_terminal_shown("dev (remote)")
+            && app.panes[&app.docks.terminal].host_terminal_shown("dev (remote) 2")
+    });
+    app.run_on_terminal("term.close_named", &["dev (remote) 2".into()]);
+    wait_until(&mut app, "second terminal hidden", |_| {
+        client
+            .list()
+            .unwrap()
+            .iter()
+            .any(|session| session.name == second && session.clients == 0)
+    });
+    let started = Instant::now();
+    app.execute("app.quit", Vec::new()).unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(1_500),
+        "quit waited too long: {elapsed:?}"
+    );
+    wait_for_no_sessions(&client);
+    let still_running = host_sessions_of(&client);
+    client.stop().unwrap();
+    assert!(
+        !still_running.contains(&second),
+        "the hidden host session survived quit: {still_running:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn ending_a_connecting_host_session_cancels_its_sub_tab() {
+    use crate::remote::host_session_name;
+    use robotou_core::Pane;
+
+    let (link, client, run) = host_with_server("end-connecting");
+    let name = host_session_name("dev", "/home/deb/p", None);
+    client
+        .attach(&name, &run.to_string_lossy(), "sh", 24, 80)
+        .unwrap()
+        .detach();
+    let local = scratch("end-connecting-local");
+    let mut app = remote_workspace_app(&local, &scratch("end-connecting-cache"));
+    let ready = Arc::new(AtomicBool::new(false));
+    let dial_ready = Arc::clone(&ready);
+    let mut terminal = robotou_term::TerminalPane::new(local);
+    terminal.set_host_dialer(Arc::new(move || {
+        if dial_ready.load(Ordering::SeqCst) {
+            link.try_client().map(|(client, _)| client)
+        } else {
+            Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+        }
+    }));
+    terminal.run_command(
+        "term.remote_mode",
+        &["on".into()],
+        &mut robotou_core::Ctx::new(),
+    );
+    app.panes.insert(app.docks.terminal, Box::new(terminal));
+    app.execute("remote.terminal", Vec::new()).unwrap();
+    assert!(app.terminal_has("dev (remote)"));
+    assert!(!app.panes[&app.docks.terminal].host_terminal_shown("dev (remote)"));
+    app.execute("sessions.open", Vec::new()).unwrap();
+    app.execute("sessions.end", vec!["host".into(), name.clone()])
+        .unwrap();
+    assert!(!app.terminal_has("dev (remote)"));
+    wait_until(&mut app, "host session ended", |_| {
+        !host_sessions_of(&client).contains(&name)
+    });
+    ready.store(true, Ordering::SeqCst);
+    app.run_on_terminal("term.connection_ready", &[]);
+    let started = Instant::now();
+    let mut recreated = false;
+    while started.elapsed() < Duration::from_millis(200) {
+        app.tick();
+        if host_sessions_of(&client).contains(&name) {
+            recreated = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    client.stop().unwrap();
+    assert!(!recreated, "the ended host session was recreated");
+}
+
 #[cfg(unix)]
 #[test]
 fn the_sessions_tab_lists_the_workspaces_host_terminals_and_ends_one_after_asking() {
     use crate::remote::host_session_name;
-    let (_link, client, run) = host_with_server("sessions-tab");
+    let (link, client, run) = host_with_server("sessions-tab");
     let cwd = run.to_string_lossy().into_owned();
     let first = host_session_name("dev", "/home/deb/p", None);
     let second = host_session_name("dev", "/home/deb/p", Some("2"));
@@ -9082,10 +9378,21 @@ fn the_sessions_tab_lists_the_workspaces_host_terminals_and_ends_one_after_askin
     ] {
         client.attach(name, &cwd, "sh", 24, 80).unwrap().detach();
     }
-    let mut app = remote_workspace_app(
-        &scratch("local-sessions-tab"),
-        &scratch("cache-sessions-tab"),
-    );
+    let local = scratch("local-sessions-tab");
+    let mut app = remote_workspace_app(&local, &scratch("cache-sessions-tab"));
+    // This test needs live attachments; the app's ordinary test terminal is detached.
+    let mut terminal = robotou_term::TerminalPane::new(local);
+    terminal.set_host_dialer(Arc::new(move || {
+        link.try_client().map(|(client, _)| client)
+    }));
+    let mut ctx = robotou_core::Ctx::new();
+    assert!(robotou_core::Pane::run_command(
+        &mut terminal,
+        "term.remote_mode",
+        &["on".into()],
+        &mut ctx,
+    ));
+    app.panes.insert(app.docks.terminal, Box::new(terminal));
     app.execute("remote.terminal", Vec::new()).unwrap();
     app.execute("remote.terminal_new", vec!["2".into()])
         .unwrap();

@@ -349,8 +349,32 @@ impl TerminalPane {
                 self.sessions[index].unread = false;
                 return Ok(());
             }
-            // An ended one (it gave up reconnecting, say) is started afresh in its place, which
-            // on a host shows the session its server still runs there.
+            // Before the first attachment, the old session owns accepted input. Revive it rather
+            // than replacing its queue when the user asks for the same terminal again.
+            let reusable = self.sessions[index].is_on_host()
+                && !self.sessions[index].host_was_shown()
+                && self.sessions[index]
+                    .relaunch
+                    .as_ref()
+                    .is_some_and(|r| r.program == program && r.args.as_slice() == args);
+            if reusable {
+                let session = &mut self.sessions[index];
+                let mut retry = session.relaunch.take().expect("checked above");
+                let retrying = retry.retry_now(Instant::now());
+                if retrying && session.begin_host_attachment() {
+                    retry.connecting();
+                }
+                session.relaunch = Some(retry);
+                if retrying {
+                    self.active = index;
+                    session.unread = false;
+                    self.start_error = None;
+                    self.hide = false;
+                    return Ok(());
+                }
+            }
+            // An ended one is otherwise started afresh in its place, which on a host shows the
+            // session its server still runs there.
             self.sessions.remove(index);
         }
         let mut session = if self.detached {
@@ -372,7 +396,11 @@ impl TerminalPane {
                 )
             })?
         };
-        let mut r = relaunch::Relaunch::new(program, args, first_retry);
+        let mut r = if session.is_on_host() {
+            relaunch::Relaunch::pending(program, args, first_retry)
+        } else {
+            relaunch::Relaunch::new(program, args, first_retry)
+        };
         r.once = !relaunch;
         session.relaunch = Some(r);
         self.sessions.push(session);
@@ -409,54 +437,106 @@ impl TerminalPane {
 
     /// Starts again the sessions whose connection was lost and whose wait is over, and notes
     /// on their screens what happened. Returns true when something changed.
-    fn relaunch_due(&mut self, now: Instant) -> bool {
+    fn relaunch_due(&mut self, now: Instant, ctx: &mut Ctx) -> bool {
         let mut changed = false;
         let (root, size) = (self.root.clone(), self.size);
         let host_dialer = self.host_dialer.clone();
-        for session in &mut self.sessions {
+        let mut index = 0;
+        while index < self.sessions.len() {
+            let session = &mut self.sessions[index];
             let Some(mut r) = session.relaunch.take() else {
+                index += 1;
                 continue;
             };
-            if r.state == relaunch::RelaunchState::Running
+            let mut refused_new = false;
+            for event in session.take_host_events() {
+                changed = true;
+                match event {
+                    session::HostEvent::Attached => {
+                        session.host_attachment_succeeded();
+                        r.relaunched(now);
+                    }
+                    session::HostEvent::AttachFailed { connection, error } => {
+                        let attach_error =
+                            format!("{}: {error}", t!("cannot show the terminal on the host"));
+                        if connection {
+                            let gave_up = r.launch_failed(now);
+                            session.note(&format!(
+                                "\r\n[robotou: {}]\r\n",
+                                t!("cannot reconnect: {err}", err = attach_error)
+                            ));
+                            if let Some(note) = gave_up {
+                                session.note(&note);
+                            }
+                        } else if !session.host_was_shown() {
+                            ctx.notify(attach_error);
+                            refused_new = true;
+                            break;
+                        } else {
+                            session.note(&format!("\r\n[robotou: {attach_error}]\r\n"));
+                            r.refused(attach_error);
+                        }
+                    }
+                }
+            }
+            if refused_new {
+                let mut gone = self.sessions.remove(index);
+                gone.kill();
+                self.after_removal(index);
+                continue;
+            }
+            if !session.host_is_closing()
+                && r.state == relaunch::RelaunchState::Running
                 && session.exited()
                 && session.taken_elsewhere()
             {
                 session.note(&r.taken());
                 changed = true;
-            } else if r.state == relaunch::RelaunchState::Running && session.exited() {
+            } else if !session.host_is_closing()
+                && r.state == relaunch::RelaunchState::Running
+                && session.exited()
+            {
                 if let Some(status) = session.exit_status() {
                     session.note(&r.ended(status.exit_code(), status.signal(), now));
                     changed = true;
                 }
             }
-            if r.due(now) {
-                match TermSession::spawn_argv_with_host(
-                    &session.name,
-                    &root,
-                    size,
-                    &r.program,
-                    &r.args,
-                    host_dialer.as_ref(),
-                ) {
-                    Ok(mut fresh) => {
-                        r.relaunched(now);
-                        fresh.unread = session.unread;
-                        *session = fresh;
+            if !session.host_is_closing() && r.due(now) {
+                if r.program == session::HOST_PROGRAM {
+                    if session.begin_host_attachment() {
+                        r.connecting();
+                        changed = true;
                     }
-                    Err(err) => {
-                        let gave_up = r.launch_failed(now);
-                        session.note(&format!(
-                            "\r\n[robotou: {}]\r\n",
-                            t!("cannot reconnect: {err}", err = format!("{err:#}"))
-                        ));
-                        if let Some(note) = gave_up {
-                            session.note(&note);
+                } else {
+                    match TermSession::spawn_argv_with_host(
+                        &session.name,
+                        &root,
+                        size,
+                        &r.program,
+                        &r.args,
+                        host_dialer.as_ref(),
+                    ) {
+                        Ok(mut fresh) => {
+                            r.relaunched(now);
+                            fresh.unread = session.unread;
+                            *session = fresh;
+                        }
+                        Err(err) => {
+                            let gave_up = r.launch_failed(now);
+                            session.note(&format!(
+                                "\r\n[robotou: {}]\r\n",
+                                t!("cannot reconnect: {err}", err = format!("{err:#}"))
+                            ));
+                            if let Some(note) = gave_up {
+                                session.note(&note);
+                            }
                         }
                     }
+                    changed = true;
                 }
-                changed = true;
             }
             session.relaunch = Some(r);
+            index += 1;
         }
         changed
     }
@@ -492,6 +572,53 @@ impl TerminalPane {
             .map(|n| kept::session_name(&self.root, n))
             .find(|name| !used.contains(&name.as_str()) && !kept::attached(name))
             .unwrap_or_default()
+    }
+
+    fn host_terminal_sessions(&self) -> Vec<String> {
+        self.sessions
+            .iter()
+            .filter_map(TermSession::host_session_name)
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Ends one host terminal and removes its sub-tab. Its live worker owns the kill; a waiting
+    /// terminal returns false so the caller can kill it after the tab can no longer reconnect.
+    fn end_host_terminal(&mut self, name: &str) -> Option<(String, bool)> {
+        let index = self
+            .sessions
+            .iter()
+            .position(|session| session.host_session_name() == Some(name))?;
+        let gone = self.sessions.remove(index);
+        let tab = gone.name.clone();
+        let worker_owns_kill = gone.end_host_when_stalled();
+        self.after_removal(index);
+        Some((tab, worker_owns_kill))
+    }
+
+    /// Ends every host terminal after work already queued for a live attachment. The returned
+    /// names are owned by those workers; other names can be killed separately.
+    fn end_host_terminals(&mut self, deadline: Instant) -> Vec<String> {
+        self.sessions
+            .iter()
+            .filter_map(|session| {
+                let name = session.host_session_name()?;
+                session.end_host(deadline).then(|| name.to_string())
+            })
+            .collect()
+    }
+
+    /// Detaches every host terminal while robotou leaves them running.
+    fn detach_host_terminals(&self, deadline: Instant) {
+        for session in &self.sessions {
+            session.detach_host_for_exit(deadline);
+        }
+    }
+
+    fn wait_host_terminals(&self, deadline: Instant) {
+        for session in &self.sessions {
+            session.wait_host_closed(deadline);
+        }
     }
 
     /// Ends every kept session of this pane, started or still waiting to be (`quit`).
@@ -620,7 +747,7 @@ impl TerminalPane {
         line.push(b'\r');
         if let Some(session) = self.sessions.get_mut(self.active) {
             session.set_scrollback(0);
-            session.write(&line);
+            session.write(&line)?;
         }
         Ok(())
     }
@@ -642,8 +769,7 @@ impl TerminalPane {
         bytes.push(b'\r');
         let session = &mut self.sessions[index];
         session.set_scrollback(0);
-        session.write(&bytes);
-        Ok(())
+        session.write(&bytes)
     }
 
     fn open_if_empty(&mut self) -> Result<(), String> {
@@ -742,7 +868,7 @@ impl TerminalPane {
         if let Some(session) = self.sessions.get_mut(self.active) {
             let bytes = keys::paste_bytes(text, session.screen_with(|s| s.bracketed_paste()));
             session.set_scrollback(0);
-            session.write(&bytes);
+            session.write(&bytes)?;
         }
         Ok(())
     }
@@ -866,7 +992,9 @@ impl TerminalPane {
                 };
                 if let Some(session) = self.sessions.get_mut(self.active) {
                     session.set_scrollback(0);
-                    session.write(&bytes);
+                    if let Err(message) = session.write(&bytes) {
+                        ctx.notify(message);
+                    }
                 }
             }
         }
@@ -900,10 +1028,7 @@ impl TerminalPane {
         }
         self.selection = None;
         match self.sessions.get_mut(self.active) {
-            Some(session) => {
-                session.clear();
-                Ok(())
-            }
+            Some(session) => session.clear(),
             None => Err(t!("no terminal session")),
         }
     }
@@ -1024,7 +1149,9 @@ impl Pane for TerminalPane {
             return Handled::No;
         };
         session.set_scrollback(0);
-        session.write(&bytes);
+        if let Err(message) = session.write(&bytes) {
+            ctx.notify(message);
+        }
         self.selection = None;
         Handled::Yes
     }
@@ -1054,8 +1181,35 @@ impl Pane for TerminalPane {
         Some(session.recent_lines(lines).join("\n"))
     }
 
+    fn host_terminal_shown(&self, name: &str) -> bool {
+        self.sessions
+            .iter()
+            .find(|session| session.name == name)
+            .is_some_and(TermSession::host_is_shown)
+    }
+
+    fn host_terminal_sessions(&self) -> Vec<String> {
+        TerminalPane::host_terminal_sessions(self)
+    }
+
+    fn end_host_terminal(&mut self, session: &str) -> Option<(String, bool)> {
+        TerminalPane::end_host_terminal(self, session)
+    }
+
     fn kept_prefix(&self) -> Option<String> {
         Some(kept::workspace_prefix(&self.root))
+    }
+
+    fn end_host_terminals(&mut self, deadline: Instant) -> Vec<String> {
+        TerminalPane::end_host_terminals(self, deadline)
+    }
+
+    fn detach_host_terminals(&mut self, deadline: Instant) {
+        TerminalPane::detach_host_terminals(self, deadline);
+    }
+
+    fn wait_host_terminals(&self, deadline: Instant) {
+        TerminalPane::wait_host_terminals(self, deadline);
     }
 
     fn kept_sessions(&self) -> Vec<(String, String)> {
@@ -1202,7 +1356,7 @@ impl Pane for TerminalPane {
     }
 
     fn tick_ctx(&mut self, ctx: &mut Ctx) -> bool {
-        let mut changed = self.relaunch_due(Instant::now());
+        let mut changed = self.relaunch_due(Instant::now(), ctx);
         changed |= self.remove_ended(ctx);
         if let Some(name) = self.want_remote.take() {
             let args = if name.is_empty() {

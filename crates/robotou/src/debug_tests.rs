@@ -2,8 +2,10 @@
 //! the file given to `debug`, run one line at a time.
 
 use std::collections::BTreeMap;
+use std::io::{self, BufRead, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -324,6 +326,94 @@ fn quitting_stops_the_debugger_before_the_app_leaves() {
     app.execute("app.quit", Vec::new()).unwrap();
     assert!(app.quit);
     assert!(app.debug.session.as_ref().unwrap().ended());
+}
+
+struct EndsWhen(Receiver<()>);
+
+impl Read for EndsWhen {
+    fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+        self.0.recv().ok();
+        Ok(0)
+    }
+}
+
+impl BufRead for EndsWhen {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        self.0.recv().ok();
+        Ok(&[])
+    }
+
+    fn consume(&mut self, _amount: usize) {}
+}
+
+struct UnresponsiveDebugProcess {
+    killed: Arc<AtomicBool>,
+}
+
+impl robotou_lsp::process::Process for UnresponsiveDebugProcess {
+    fn ended(&mut self) -> io::Result<bool> {
+        Ok(false)
+    }
+
+    fn kill(&mut self) {
+        self.killed.store(true, Ordering::SeqCst);
+    }
+}
+
+fn unresponsive_debug_client(
+    killed: Arc<AtomicBool>,
+) -> (robotou_dap::DapClient, std::sync::mpsc::Sender<()>) {
+    let (end, ending) = std::sync::mpsc::channel();
+    let client = robotou_dap::DapClient::over(
+        robotou_lsp::process::Started {
+            stdout: Box::new(EndsWhen(ending)),
+            stdin: Box::new(io::sink()),
+            stderr: None,
+            process: Box::new(UnresponsiveDebugProcess { killed }),
+        },
+        None,
+    );
+    (client, end)
+}
+
+#[test]
+fn quit_shares_its_deadline_between_a_cancelled_start_and_the_running_debugger() {
+    let (mut app, _) = debug_app("shared-quit-deadline");
+    let (late_start, frozen_start) = std::sync::mpsc::channel();
+    app.debug.set_pending_for_test(frozen_start);
+    app.cancel_debug_start();
+
+    let local_killed = Arc::new(AtomicBool::new(false));
+    let (client, local_output) = unresponsive_debug_client(Arc::clone(&local_killed));
+    app.debug.session = Some(robotou_dap::Session::start(
+        client,
+        json!({}),
+        BTreeMap::new(),
+    ));
+
+    let started = Instant::now();
+    app.execute("app.quit", Vec::new()).unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(800),
+        "quit did not give the debugger its grace: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(1_800),
+        "quit used more than one deadline: {elapsed:?}"
+    );
+    assert!(local_killed.load(Ordering::SeqCst));
+    assert!(app.quit);
+
+    let late_killed = Arc::new(AtomicBool::new(false));
+    let (late, late_output) = unresponsive_debug_client(Arc::clone(&late_killed));
+    late_start.send(Ok(late)).unwrap();
+    let since = Instant::now();
+    while !late_killed.load(Ordering::SeqCst) {
+        assert!(since.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    drop((local_output, late_output));
 }
 
 #[test]
