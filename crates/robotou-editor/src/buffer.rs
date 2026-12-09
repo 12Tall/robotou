@@ -1048,7 +1048,9 @@ impl Buffer {
     /// Applies replacements computed against the unchanged text. Overlapping deletions are one
     /// edit, and every cursor is moved by the same transform.
     fn apply_cursor_edits(&mut self, mut edits: Vec<CursorEdit>, group: Option<Group>) {
-        edits.retain(|edit| !edit.range.is_empty() || !edit.text.is_empty());
+        edits.retain(|edit| {
+            !edit.range.is_empty() || !edit.text.is_empty() || !edit.owners.is_empty()
+        });
         if edits.is_empty() {
             self.last_group = None;
             self.normalize_cursors();
@@ -1209,22 +1211,25 @@ impl Buffer {
             return false;
         }
         let mut edits: Vec<CursorEdit> = Vec::new();
+        let mut result_chars = 0;
         for (state, text) in states.into_iter().zip(texts) {
             let at = self.rope.line_to_char(state.cursor.0);
             let text = text.replace("\r\n", "\n").replace('\r', "\n");
+            let text_chars = text.chars().count();
             if let Some(edit) = edits.last_mut().filter(|edit| edit.range.start == at) {
+                result_chars += text_chars;
                 edit.text.push_str(&text);
                 edit.owners.push(EditOwner {
                     id: if state.main { 0 } else { state.added },
-                    cursor: edit.text.chars().count() as isize,
+                    cursor: result_chars as isize,
                     anchor: AnchorEdit::Clear,
                 });
             } else {
-                let result = text.chars().count();
+                result_chars = text_chars;
                 edits.push(CursorEdit {
                     owners: vec![EditOwner {
                         id: if state.main { 0 } else { state.added },
-                        cursor: result as isize,
+                        cursor: result_chars as isize,
                         anchor: AnchorEdit::Clear,
                     }],
                     range: at..at,
@@ -1868,9 +1873,10 @@ impl Buffer {
         let ranges = self.command_line_ranges();
         let mut owners: Vec<Vec<CursorState>> = vec![Vec::new(); ranges.len()];
         for state in self.cursor_states() {
-            let index = ranges.partition_point(|(_, last)| *last < state.cursor.0);
+            let (state_first, state_last) = Self::state_line_range(state);
+            let index = ranges.partition_point(|(_, last)| *last < state_first);
             if let Some((first, last)) = ranges.get(index) {
-                if (*first..=*last).contains(&state.cursor.0) {
+                if *first <= state_first && state_last <= *last {
                     owners[index].push(state);
                 }
             }
@@ -1919,9 +1925,10 @@ impl Buffer {
         let ranges = self.command_line_ranges();
         let mut owners: Vec<Vec<CursorState>> = vec![Vec::new(); ranges.len()];
         for state in self.cursor_states() {
-            let index = ranges.partition_point(|(_, last)| *last < state.cursor.0);
+            let (state_first, state_last) = Self::state_line_range(state);
+            let index = ranges.partition_point(|(_, last)| *last < state_first);
             if let Some((first, last)) = ranges.get(index) {
-                if (*first..=*last).contains(&state.cursor.0) {
+                if *first <= state_first && state_last <= *last {
                     owners[index].push(state);
                 }
             }
@@ -1937,21 +1944,23 @@ impl Buffer {
                 } else {
                     self.rope.len_chars()
                 };
-                let target = if last + 1 >= count && first > 0 {
+                let (target, target_len) = if last + 1 < count {
+                    (0, self.line_len(last + 1))
+                } else if first > 0 {
                     let target = self.rope.line_to_char(first - 1);
                     start -= 1;
                     if start > 0 && self.rope.char(start - 1) == '\r' {
                         start -= 1;
                     }
-                    target as isize - start as isize
+                    (target as isize - start as isize, self.line_len(first - 1))
                 } else {
-                    0
+                    (0, 0)
                 };
                 let owners = states
                     .into_iter()
                     .map(|state| EditOwner {
                         id: if state.main { 0 } else { state.added },
-                        cursor: target,
+                        cursor: target + state.cursor.1.min(target_len) as isize,
                         anchor: AnchorEdit::Clear,
                     })
                     .collect();
@@ -2211,6 +2220,20 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_moves_a_selection_ending_at_column_zero_to_the_copy() {
+        let mut b = buf("abc\ndef");
+        b.move_to((0, 0), false);
+        b.move_to((1, 0), true);
+        b.duplicate_line();
+        assert_eq!(b.rope.to_string(), "abc\nabc\ndef");
+        assert_eq!(b.cursor, (2, 0));
+        assert_eq!(b.anchor, Some((1, 0)));
+
+        b.insert_char('x');
+        assert_eq!(b.rope.to_string(), "abc\nxdef");
+    }
+
+    #[test]
     fn delete_line_in_middle_and_last() {
         let mut b = buf("a\nb\nc");
         b.move_to((1, 0), false);
@@ -2227,6 +2250,35 @@ mod tests {
         let mut b = buf("only");
         b.delete_lines();
         assert_eq!(b.rope.to_string(), "");
+    }
+
+    #[test]
+    fn deleting_or_cutting_a_line_keeps_the_cursor_column() {
+        let mut b = buf("abc\ndef");
+        b.move_to((0, 2), false);
+        b.delete_lines();
+        assert_eq!(b.cursor, (0, 2));
+        b.insert_char('x');
+        assert_eq!(b.rope.to_string(), "dexf");
+
+        let mut b = buf("abc\ndef");
+        b.move_to((0, 2), false);
+        assert_eq!(b.cut_text(), "abc\n");
+        assert_eq!(b.cursor, (0, 2));
+        b.insert_char('x');
+        assert_eq!(b.rope.to_string(), "dexf");
+    }
+
+    #[test]
+    fn cutting_an_empty_line_clears_an_empty_anchor() {
+        let mut b = buf("");
+        b.anchor = Some((0, 0));
+        assert_eq!(b.cut_text(), "\n");
+        assert_eq!(b.rope.to_string(), "");
+        assert_eq!(b.cursor, (0, 0));
+        assert_eq!(b.anchor, None);
+        assert!(b.undo());
+        assert_eq!(b.anchor, Some((0, 0)));
     }
 
     #[test]
@@ -3243,6 +3295,19 @@ end
         b.home(false);
         assert!(started.elapsed() < Duration::from_secs(5));
         assert_eq!(b.cursor_count(), 1, "all indentation cursors meet");
+    }
+
+    #[test]
+    fn same_line_distributed_paste_scales_with_the_inserted_text() {
+        let text = "x ".repeat(MAX_CURSORS);
+        let mut b = buf(&text);
+        assert!(b.select_all_matches());
+        let pieces = vec!["p".repeat(1024); MAX_CURSORS];
+        let inserted: usize = pieces.iter().map(String::len).sum();
+        let started = Instant::now();
+        assert!(b.insert_texts_at_line_starts(&pieces));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(b.rope.len_chars(), text.len() + inserted);
     }
 
     #[test]
