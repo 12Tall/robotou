@@ -27,6 +27,7 @@ use crate::app::App;
 use crate::remote::RemoteWorkspace;
 use crate::remote_file_ops::{
     AgentWait, FetchError, FetchPurpose as Purpose, FetchResult, Finished, OpError,
+    TreeUploadOptions,
 };
 use crate::workspaces::strip_verbatim;
 
@@ -35,6 +36,19 @@ pub const FETCH_LIMIT: u64 = 16 * 1024 * 1024;
 
 /// The largest SQLite database fetched for the SQL tab.
 pub const DATABASE_FETCH_LIMIT: u64 = 512 * 1024 * 1024;
+
+#[derive(Default)]
+pub(crate) struct RemoteFileBatches {
+    next: u64,
+    batches: HashMap<u64, RemoteFileBatch>,
+}
+
+struct RemoteFileBatch {
+    paths: Vec<PathBuf>,
+    results: Vec<Option<bool>>,
+    /// The file to activate once all are placed, when it opened.
+    active: Option<usize>,
+}
 
 /// Where a local copy stands with the host.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -923,6 +937,189 @@ impl App {
         }
     }
 
+    /// Opens marked remote files after only the fetches started for this batch have answered:
+    /// they are placed in the order of `paths`, then `active` (or the last that opened) is
+    /// activated.
+    pub(crate) fn open_remote_file_batch(
+        &mut self,
+        paths: &[PathBuf],
+        active: Option<&Path>,
+    ) -> bool {
+        let root = self.files_root();
+        let Some(ws) = self.remote.workspace.as_ref() else {
+            return false;
+        };
+        let targets: Vec<(PathBuf, RelPath)> = paths
+            .iter()
+            .filter_map(|path| {
+                let path = if path.is_absolute() {
+                    path.clone()
+                } else {
+                    root.join(path)
+                };
+                ws.copies.target(&path)
+            })
+            .map(|(path, rel)| (normalize_local_path(&path), rel))
+            .collect();
+        if targets.len() != paths.len() {
+            return false;
+        }
+
+        let batch = self.remote_file_batches.next;
+        self.remote_file_batches.next = batch.wrapping_add(1);
+        let active = active.and_then(|active| paths.iter().position(|path| path == active));
+        let mut state = RemoteFileBatch {
+            paths: targets.iter().map(|(path, _)| path.clone()).collect(),
+            results: vec![None; targets.len()],
+            active,
+        };
+        for (index, (path, rel)) in targets.into_iter().enumerate() {
+            let (kept, open) = {
+                let ws = self.remote.workspace.as_ref().expect("checked above");
+                let kept = ws
+                    .copies
+                    .entries
+                    .get(rel.as_str())
+                    .filter(|entry| entry.state != CopyState::OnHost && path.is_file())
+                    .cloned();
+                let open = self.panes.values().any(|pane| {
+                    pane.open_copy_paths()
+                        .iter()
+                        .any(|open| robotou_core::same_file(open, &path))
+                });
+                (kept, open)
+            };
+            if let Some(entry) = kept {
+                state.results[index] = Some(true);
+                self.notify(match entry.state {
+                    CopyState::Conflict { why } => t!(
+                        "{rel}: not on the host ({why}); remote overwrite or remote revert",
+                        rel = rel.as_str(),
+                        why
+                    ),
+                    _ => t!(
+                        "{rel}: your changes are not on the host yet; remote push sends them",
+                        rel = rel.as_str()
+                    ),
+                });
+            } else if open {
+                state.results[index] = Some(true);
+            } else if !self.start_fetch(&path, rel, Purpose::OpenBatch { batch, index }) {
+                state.results[index] = Some(false);
+            }
+        }
+        self.remote_file_batches.batches.insert(batch, state);
+        self.finish_remote_file_batch(batch);
+        true
+    }
+
+    fn remote_file_batch_finished(&mut self, batch: u64, index: usize, success: bool) {
+        if let Some(state) = self.remote_file_batches.batches.get_mut(&batch) {
+            if let Some(result) = state.results.get_mut(index) {
+                *result = Some(success);
+            }
+        }
+        self.finish_remote_file_batch(batch);
+    }
+
+    fn finish_remote_file_batch(&mut self, batch: u64) {
+        let finished = self
+            .remote_file_batches
+            .batches
+            .get(&batch)
+            .is_some_and(|state| state.results.iter().all(Option::is_some));
+        if !finished {
+            return;
+        }
+        let state = self
+            .remote_file_batches
+            .batches
+            .remove(&batch)
+            .expect("finished batch exists");
+        let done = state
+            .results
+            .iter()
+            .filter(|result| **result == Some(true))
+            .count();
+        let opened: Vec<(usize, PathBuf)> = state
+            .paths
+            .into_iter()
+            .zip(&state.results)
+            .enumerate()
+            .filter_map(|(index, (path, result))| (*result == Some(true)).then_some((index, path)))
+            .collect();
+        let mut editor_paths = Vec::new();
+        for (_, path) in &opened {
+            if crate::app::is_sqlite(path) {
+                if let Some(ws) = self.remote.workspace.as_mut() {
+                    ws.file_ops.record_database(path.clone());
+                }
+                self.open_database_copy("sql.connect", vec![path.to_string_lossy().into_owned()]);
+            } else if crate::preview::previews_on_open(path) {
+                if let Err(message) = self.preview_cached_file(path) {
+                    self.notify(message);
+                }
+            } else {
+                editor_paths.push(path.clone());
+                self.show_remote_copy(path);
+            }
+        }
+        if !editor_paths.is_empty() {
+            let args = editor_paths
+                .iter()
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect();
+            self.show_in_editor("editor.open_remote_batch", args);
+        }
+        // Only a file that a pane really shows can be activated: the editor may still refuse
+        // one (too large), and the last one that did open then stays in front.
+        let shown = |app: &App, path: &Path| {
+            app.panes.iter().find_map(|(id, pane)| {
+                pane.open_copy_paths()
+                    .iter()
+                    .any(|open| robotou_core::same_file(open, path))
+                    .then_some(*id)
+            })
+        };
+        let placed: Vec<(usize, &PathBuf, robotou_core::PaneId)> = opened
+            .iter()
+            .filter_map(|(index, path)| shown(self, path).map(|pane| (*index, path, pane)))
+            .collect();
+        let front = placed
+            .iter()
+            .find(|(index, _, _)| Some(*index) == state.active)
+            .or(placed.last());
+        if let Some(&(_, path, pane)) = front {
+            if self.panes[&pane].kind() == robotou_core::PaneKind::Editor {
+                // Brings its buffer to the front of the editor as well.
+                self.show_in_editor(
+                    "editor.open_remote_copy",
+                    vec![path.to_string_lossy().into_owned()],
+                );
+            }
+            if let Some(tab) = self
+                .ws
+                .tabs
+                .iter()
+                .position(|tab| tab.layout.contains(pane))
+            {
+                if tab != self.ws.active {
+                    self.ws.active = tab;
+                    self.after_tab_change();
+                }
+            }
+            self.focus_pane(pane);
+        }
+        let not_done = state.results.len() - done;
+        if not_done > 0 {
+            self.notify(t!(
+                "file operation finished: {done} done, {not_done} not done",
+                done,
+                not_done
+            ));
+        }
+    }
+
     fn show_remote_copy_at(&mut self, path: &Path, line: u32, col: u32) {
         let path = normalize_local_path(path);
         self.show_remote_copy(&path);
@@ -967,7 +1164,9 @@ impl App {
         };
         match self.remote_copy_ready(&path) {
             Some(true) => self.show_remote_copy_at(&path, line, col),
-            Some(false) => self.start_fetch(&path, rel, Purpose::OpenAt { line, col }),
+            Some(false) => {
+                self.start_fetch(&path, rel, Purpose::OpenAt { line, col });
+            }
             None => return false,
         }
         true
@@ -1044,13 +1243,13 @@ impl App {
         true
     }
 
-    pub(crate) fn start_fetch(&mut self, path: &Path, rel: RelPath, purpose: Purpose) {
+    pub(crate) fn start_fetch(&mut self, path: &Path, rel: RelPath, purpose: Purpose) -> bool {
         let Some(ws) = self.remote.workspace.as_mut() else {
-            return;
+            return false;
         };
         let refused = ws.file_ops.start_fetch(rel, purpose.clone()).err();
         if refused.is_none() {
-            return;
+            return true;
         }
         let message = self
             .remote_move_message(path)
@@ -1062,6 +1261,7 @@ impl App {
             Purpose::Follow { .. } => {}
             _ => self.notify(message),
         }
+        false
     }
 
     /// `files.rename` and `files.move`: the files pane parses the paths; the workspace owner
@@ -1083,7 +1283,8 @@ impl App {
         let queue_path = match &operation {
             WorkspaceFileOperation::Move { from, .. } => Some(from.clone()),
             WorkspaceFileOperation::Delete(path) => Some(path.clone()),
-            WorkspaceFileOperation::Download { source, .. } => Some(source.clone()),
+            WorkspaceFileOperation::Upload { source, .. }
+            | WorkspaceFileOperation::Download { source, .. } => Some(source.clone()),
             _ => None,
         };
         if let WorkspaceFileOperation::Download { target, .. } = &mut operation {
@@ -1195,9 +1396,9 @@ impl App {
                     target,
                     rel,
                     source_copy,
-                    overwrite,
+                    TreeUploadOptions { overwrite, queued },
                 );
-                if result.is_ok() {
+                if result.is_ok() && queued.is_none() {
                     self.notify(t!("uploading {name}…", name));
                 }
                 result.map_err(|busy| ("upload", busy.path))
@@ -1812,7 +2013,16 @@ impl App {
                     purpose,
                     generation,
                     result,
-                } => self.fetch_done(&path, purpose, generation, result),
+                } => {
+                    let batch = match &purpose {
+                        Purpose::OpenBatch { batch, index } => Some((*batch, *index)),
+                        _ => None,
+                    };
+                    let success = self.fetch_done(&path, purpose, generation, result);
+                    if let Some((batch, index)) = batch {
+                        self.remote_file_batch_finished(batch, index, success);
+                    }
+                }
                 Finished::Upload {
                     path,
                     generation,
@@ -1873,10 +2083,12 @@ impl App {
                     result,
                 } => self.create_done(path, rel, folder, result),
                 Finished::TreeUpload {
+                    source,
                     target,
                     rel,
+                    queued,
                     result,
-                } => self.tree_upload_done(target, rel, result),
+                } => self.tree_upload_done(source, target, rel, queued, result),
                 Finished::Download {
                     source,
                     rel,
@@ -1957,7 +2169,13 @@ impl App {
         });
     }
 
-    fn fetch_done(&mut self, path: &Path, purpose: Purpose, generation: u64, result: FetchResult) {
+    fn fetch_done(
+        &mut self,
+        path: &Path,
+        purpose: Purpose,
+        generation: u64,
+        result: FetchResult,
+    ) -> bool {
         let saved_after_start = self
             .remote
             .workspace
@@ -1990,11 +2208,12 @@ impl App {
                 }
             }
             let result = result.map_err(|error| error.message);
-            return self.remote_agent_after_fetch(chat_id, call_id, &tool, &input, result, missing);
+            self.remote_agent_after_fetch(chat_id, call_id, &tool, &input, result, missing);
+            return false;
         }
         if let Purpose::Follow { base, text } = &purpose {
             // Gone from the host, or not reachable: nothing to show; the next change says more.
-            let Ok(fetched) = result else { return };
+            let Ok(fetched) = result else { return false };
             let unchanged = fetched.version == *base;
             let typed = self
                 .panes
@@ -2012,7 +2231,7 @@ impl App {
                     Err(error) => self.notify(error.message),
                 }
             }
-            return;
+            return false;
         }
         let fetched = match result {
             Ok(fetched) => fetched,
@@ -2021,10 +2240,10 @@ impl App {
         if saved_after_start {
             if matches!(&purpose, Purpose::Revert) {
                 let Some(ws) = self.remote.workspace.as_mut() else {
-                    return;
+                    return false;
                 };
                 let Some(rel) = ws.copies.rel(path) else {
-                    return;
+                    return false;
                 };
                 if let Some(entry) = ws.copies.entries.get_mut(rel.as_str()) {
                     entry.base = fetched.version;
@@ -2034,7 +2253,8 @@ impl App {
                     };
                 }
             }
-            return;
+            return matches!(purpose, Purpose::OpenBatch { .. })
+                && self.remote_copy_ready(path) == Some(true);
         }
         let version = match self.cache_fetched(path, fetched) {
             Ok(version) => version,
@@ -2042,17 +2262,25 @@ impl App {
         };
         self.record_copy(path, version);
         let Some(rel) = self.copies().and_then(|copies| copies.rel(path)) else {
-            return;
+            return false;
         };
         match purpose {
-            Purpose::Open => self.show_remote_copy(path),
+            Purpose::Open => {
+                self.show_remote_copy(path);
+                true
+            }
+            Purpose::OpenBatch { .. } => true,
             Purpose::Database => {
                 if let Some(ws) = self.remote.workspace.as_mut() {
                     ws.file_ops.record_database(path.to_path_buf());
                 }
                 self.open_database_copy("sql.connect", vec![path.to_string_lossy().into_owned()]);
+                false
             }
-            Purpose::OpenAt { line, col } => self.show_remote_copy_at(path, line, col),
+            Purpose::OpenAt { line, col } => {
+                self.show_remote_copy_at(path, line, col);
+                false
+            }
             Purpose::Revert => {
                 let waits = self
                     .remote
@@ -2065,6 +2293,7 @@ impl App {
                 }
                 self.reload_in_editors(path);
                 self.notify(message);
+                false
             }
             Purpose::Agent { .. } | Purpose::Follow { .. } => unreachable!("handled above"),
         }
@@ -2089,7 +2318,7 @@ impl App {
 
     /// A fetch failed. When the host cannot be reached and a copy of the file is in the cache,
     /// the copy opens, so work goes on offline; saving keeps it here until the host is back.
-    fn fetch_failed(&mut self, path: &Path, purpose: &Purpose, e: FetchError) {
+    fn fetch_failed(&mut self, path: &Path, purpose: &Purpose, e: FetchError) -> bool {
         let lost = connection_lost(e.kind);
         if lost {
             self.remote_check_connection();
@@ -2099,19 +2328,26 @@ impl App {
                 .copies()
                 .and_then(|c| c.rel(path).map(|rel| c.entries.contains_key(rel.as_str())))
                 .unwrap_or(false);
-        if *purpose == Purpose::Open && e.kind != std::io::ErrorKind::NotFound && has_copy {
-            self.show_remote_copy(path);
+        if matches!(purpose, Purpose::Open | Purpose::OpenBatch { .. })
+            && e.kind != std::io::ErrorKind::NotFound
+            && has_copy
+        {
+            if *purpose == Purpose::Open {
+                self.show_remote_copy(path);
+            }
             let rel = self
                 .copies()
                 .and_then(|c| c.rel(path))
                 .map(|r| r.as_str().to_string())
                 .unwrap_or_default();
-            return self.notify(format!(
+            self.notify(format!(
                 "offline: {rel} could not be read from the host, so the copy from the last visit \
                  is open; saving keeps it here and sends it once the host is back"
             ));
+            return true;
         }
         self.notify(e.message);
+        false
     }
 
     /// Records that the copy at `path` is the host's file at `version`.
@@ -2269,24 +2505,46 @@ impl App {
 
     fn tree_upload_done(
         &mut self,
+        source: PathBuf,
         target: PathBuf,
         rel: RelPath,
+        queued: Option<(u64, u64)>,
         result: Result<Version, StoreError>,
     ) {
         let name = target.file_name().unwrap_or_default().to_string_lossy();
         let dir = rel.as_str().rsplit_once('/').map_or(".", |(dir, _)| dir);
-        match result {
+        let error = match result {
             Ok(_) => {
-                self.notify(t!("uploaded {name} to {dir}", name, dir));
+                if queued.is_none() {
+                    self.notify(t!("uploaded {name} to {dir}", name, dir));
+                }
                 self.broadcast(&PaneEvent::FilesChanged(Some(target)));
+                None
             }
-            Err(StoreError::Conflict(_)) => self.notify(t!(
-                "{name} is already in {dir}: files upload --overwrite replaces it",
-                name,
-                dir
-            )),
-            Err(StoreError::Failed(error)) => self.notify(t!("not uploaded: {e}", e = error)),
+            Err(StoreError::Conflict(why)) => Some(OpError {
+                kind: std::io::ErrorKind::AlreadyExists,
+                message: if queued.is_some() {
+                    why
+                } else {
+                    t!(
+                        "{name} is already in {dir}: files upload --overwrite replaces it",
+                        name,
+                        dir
+                    )
+                },
+            }),
+            Err(StoreError::Failed(error)) => Some(error.into()),
+        };
+        if queued.is_none() {
+            if let Some(error) = &error {
+                self.notify(if error.kind == std::io::ErrorKind::AlreadyExists {
+                    error.message.clone()
+                } else {
+                    t!("not uploaded: {e}", e = error.message)
+                });
+            }
         }
+        self.finish_queued_file_operation(queued, source, error);
     }
 
     fn download_done(

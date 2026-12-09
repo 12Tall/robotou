@@ -128,7 +128,7 @@ settings form) picks `"smart"` (the default, learning), `"always"` (every hint s
 | Open | Keys shown |
 | --- | --- |
 | Nothing (keys go to the focused pane) | The pane's own keys, then search and all actions; with a full-screen program in the terminal (vim, htop, tmux) Esc goes to it, and the line says so |
-| The palette | Enter run, ↑↓ choose, Tab fill in, `?` what to type, Esc close |
+| The palette | Enter run/open, ↑↓ choose, Insert or Ctrl+Space mark files, Shift+↑/↓ extend file marks, Tab fill in, `?` what to type, Esc clear marks/close |
 | The host picker | Enter connect (or choose its folder, from `remote open`); a typed `user@host` is a row too; ↑↓ choose, type to filter |
 
 ### The palette
@@ -152,9 +152,13 @@ row at once: a file opens, an action runs. An action that needs an argument (`se
 the line and values offered as you type (project files for `open`, tab names for `tab`, folders
 for `workspace open`, hosts and their folders for `remote open`); Enter then runs it. ↑↓ (or
 PgUp/PgDn, or the wheel) choose a row, Tab puts the highlighted action in the box to add
-arguments, Ctrl+U clears, Esc closes. A click on a row runs it; a click outside closes the
-palette. The last 50 files and actions run from it are remembered (`palette.json` in the data
-folder) and come first.
+arguments, Ctrl+U clears, Esc closes. On file rows, Insert or Ctrl+Space marks or unmarks and
+moves down, Shift+↑/↓ extends the marks, and Esc clears marks before closing; Space remains text.
+Enter opens only marked files in mark order. If the selected file is marked, it opens last and
+is active; an unmarked selected row is not added. Marks are paths, so they survive filtering and
+hidden marked files remain in the count. A click on a row runs it;
+a click outside closes the palette. The last 50 files and actions run from it are remembered
+(`palette.json` in the data folder) and come first.
 
 A setting found among everything (`keep running`, `language`, `icons`) opens the settings form at
 its row. `@` asks the file's
@@ -166,8 +170,12 @@ Path fields list files and folders as you type; Ctrl+Space asks for the list exp
 come first and end in `/`, `~` and relative paths keep the form you typed, and hidden names appear
 only after a dot. While a form's list is open, ↑↓ moves the highlight, Tab takes it, Esc closes only
 the list, and a click takes a row; the wheel scrolls it. Enter takes a row only after ↑↓ or a click,
-otherwise it keeps the field's normal meaning. The palette keeps its usual Esc (close the palette),
-and Ctrl+Space relists its path rows. Taking a folder lists its contents with no row highlighted, so
+otherwise it keeps the field's normal meaning. Upload and compose-attachment fields also take
+several files: Insert or Ctrl+Space toggles a file and moves down, Shift+↑/↓ extends over files,
+Enter takes only the marked files, and Esc clears marks before closing the list. Folders cannot be
+marked. Palette path arguments use the same clear-then-close Esc order; Ctrl+Space relists path
+rows only in fields that do not allow marks. Taking a folder lists its contents with no row
+highlighted, so
 a second Tab still moves to the next field. Local-only fields (uploads, downloads,
 exports, OTP imports, saved attachments and key files) never show host paths; remote workspace
 paths never show files from this machine. Secret fields never show suggestions.
@@ -297,8 +305,11 @@ show, `.git` never does. It works on a host too; a local workspace keeps the cho
 to a host starts with them hidden. Two keys copy files between this machine and the workspace, which matters most in a remote
 workspace (the copy then goes through the host's robotou server):
 
-- `u` (`files upload [--overwrite] <local file>`) copies a file of this machine into the selected
-  folder, or the selected file's folder, and selects it;
+- `u` (`files upload [--overwrite] <local file>`) copies files of this machine into the selected
+  folder, or the selected file's folder, and selects the last one. In its palette path list,
+  mark several files with Insert or Ctrl+Space and Enter queues only those files as one operation;
+  the highlighted unmarked row is not added, and the final message counts done and not done. With
+  no marks, a typed path still uploads one file;
 - `d` (`files download [--overwrite] [local path]`) copies the selected file to this machine: the
   palette is filled in with `~/Downloads/<name>` (your home folder when there is no
   Downloads); a folder given as the path takes the file's name.
@@ -1376,10 +1387,13 @@ picture fetched from there tells the sender that you read the message. `O` loads
 too. The page is given out by robotou on this machine only, for two minutes, and is not written
 to a file by robotou; over SSH the browser of your own computer cannot reach it.
 
-While writing, Tab moves between To, Cc, Bcc, Subject and the message; addresses are separated
-with commas. `Ctrl+S` (or `Ctrl+Enter`) sends, Esc asks before discarding. A sent message is
-kept in the Sent folder, except with Gmail and Outlook, whose servers keep it themselves. Bcc
-addresses are not written into the message.
+While writing, Tab moves between To, Cc, Bcc, Subject, Attachments and the message; addresses are
+separated with commas. In Attachments, type one local file and press Enter, or mark several files
+in its suggestion list with Insert or Ctrl+Space (Shift+↑/↓ extends) and press Enter. Enter adds
+only marked files, not an unmarked highlighted row. A file is added only once and folders cannot
+be marked. `Ctrl+S` (or `Ctrl+Enter`) sends, Esc asks before
+discarding. A sent message is kept in the Sent folder, except with Gmail and Outlook, whose servers
+keep it themselves. Bcc addresses are not written into the message.
 
 ## Browser
 

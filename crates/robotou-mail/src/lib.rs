@@ -20,7 +20,7 @@ pub mod worker;
 use zeroize::Zeroizing;
 
 pub use account::{Account, Auth};
-pub use compose::Draft;
+pub use compose::{ComposeError, Draft};
 pub use message::{Message, Summary};
 pub use vault::{Vault, VaultError};
 pub use worker::{Reply, Request, Worker};
@@ -42,7 +42,7 @@ pub enum MailError {
     #[error("{0}")]
     OAuth(String),
     #[error("{0}")]
-    Compose(String),
+    Compose(ComposeError),
 }
 
 impl MailError {

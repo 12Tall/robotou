@@ -328,6 +328,33 @@ impl EditorPane {
         Ok(())
     }
 
+    fn open_remote_batch(&mut self, paths: &[String], ctx: &mut Ctx) {
+        for path in paths {
+            match self.open(Path::new(path)) {
+                Ok(()) => self.buffers[self.active].remote_copy = true,
+                Err(message) => ctx.notify(message),
+            }
+        }
+        let mut at = self.buffers.len();
+        let mut ordered = Vec::new();
+        for path in paths {
+            if let Some(index) = self.buffers.iter().position(|buffer| {
+                buffer
+                    .path
+                    .as_deref()
+                    .is_some_and(|open| robotou_core::same_file(open, Path::new(path)))
+            }) {
+                at = at.min(index);
+                ordered.push(self.buffers.remove(index));
+            }
+        }
+        at = at.min(self.buffers.len());
+        for (offset, buffer) in ordered.into_iter().enumerate() {
+            self.buffers.insert(at + offset, buffer);
+            self.active = at + offset;
+        }
+    }
+
     /// Reads the open file `path` from disk again, replacing its text, keeping the cursor where it
     /// can be. Refused while it has unsaved changes; a file that is not open is left alone.
     fn reload(&mut self, path: &Path) -> Result<(), String> {
@@ -1719,6 +1746,7 @@ impl Pane for EditorPane {
                     }
                 }
             }
+            "editor.open_remote_batch" => self.open_remote_batch(args, ctx),
             // A watch saw these change (none: every open file).
             "editor.follow_disk" => {
                 let paths: Vec<PathBuf> = if args.is_empty() {

@@ -240,12 +240,10 @@ impl State {
     }
 
     fn send_mail(&mut self, draft: &Draft, sent: Option<&str>) -> Result<Reply, MailError> {
-        let recipients = draft
-            .recipients()
-            .map_err(|e| MailError::Compose(e.to_string()))?;
+        let recipients = draft.recipients().map_err(MailError::Compose)?;
         let raw = draft
             .build(&self.account.display_name, &self.account.address)
-            .map_err(|e| MailError::Compose(e.to_string()))?;
+            .map_err(MailError::Compose)?;
         let c = self.credentials()?;
         smtp::send(
             &self.account.smtp,

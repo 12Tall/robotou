@@ -58,8 +58,19 @@ type Copied = Result<(String, Option<PathBuf>), String>;
 #[derive(Debug, Clone)]
 enum QueueAction {
     Delete(PathBuf),
-    Move { from: PathBuf, into: PathBuf },
-    Download { source: PathBuf, target: PathBuf },
+    Move {
+        from: PathBuf,
+        into: PathBuf,
+    },
+    Upload {
+        source: PathBuf,
+        target: PathBuf,
+        overwrite: bool,
+    },
+    Download {
+        source: PathBuf,
+        target: PathBuf,
+    },
 }
 
 impl QueueAction {
@@ -67,7 +78,7 @@ impl QueueAction {
         match self {
             QueueAction::Delete(path) => path,
             QueueAction::Move { from, .. } => from,
-            QueueAction::Download { source, .. } => source,
+            QueueAction::Upload { source, .. } | QueueAction::Download { source, .. } => source,
         }
     }
 }
@@ -1287,26 +1298,79 @@ impl FilesPane {
             return;
         }
         let source = expand_home(&text);
-        let Some(name) = source.file_name().map(|n| n.to_os_string()) else {
+        let Some(name) = source.file_name().map(|name| name.to_os_string()) else {
             ctx.notify(t!("not a file: {path}", path = source.display()));
             return;
         };
         let Some(dir) = self.upload_dir() else {
             return ctx.notify(t!("select a file or a folder"));
         };
-        let target = dir.join(&name);
+        self.upload_file(source, dir.join(name), overwrite, None, ctx);
+    }
+
+    fn upload_many(&mut self, args: &[String], ctx: &mut Ctx) {
+        let overwrite = args.first().is_some_and(|arg| arg == "--overwrite");
+        let paths = if overwrite { &args[1..] } else { args };
+        if paths.is_empty() {
+            ctx.notify(t!("usage: files upload [--overwrite] <local file>"));
+            return;
+        }
+        let Some(dir) = self.upload_dir() else {
+            return ctx.notify(t!("select a file or a folder"));
+        };
+        let mut actions = VecDeque::new();
+        let mut failed = Vec::new();
+        for text in paths {
+            let source = expand_home(text);
+            let Some(name) = source.file_name() else {
+                failed.push((
+                    source.clone(),
+                    t!("not a file: {path}", path = source.display()),
+                ));
+                continue;
+            };
+            actions.push_back(QueueAction::Upload {
+                target: dir.join(name),
+                source,
+                overwrite,
+            });
+        }
+        self.start_queue(self.marks.generation(), actions, failed, ctx);
+    }
+
+    fn upload_file(
+        &mut self,
+        source: PathBuf,
+        target: PathBuf,
+        overwrite: bool,
+        queued: Option<(u64, u64)>,
+        ctx: &mut Ctx,
+    ) {
         let rel = match RelPath::from_local(self.root(), &target) {
             Ok(rel) => rel,
             Err(e) => return ctx.notify(e.to_string()),
         };
-        let name = name.to_string_lossy().into_owned();
-        let shown_dir = RelPath::from_local(self.root(), &dir)
-            .map_or_else(|_| dir.display().to_string(), |d| d.to_string());
+        let name = source
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let dir = target.parent().unwrap_or_else(|| self.root());
+        let shown_dir = RelPath::from_local(self.root(), dir)
+            .map_or_else(|_| dir.display().to_string(), |dir| dir.to_string());
         if self.app_file_operations {
-            ctx.workspace_file_operation(WorkspaceFileOperation::Upload {
+            let operation = WorkspaceFileOperation::Upload {
                 source,
                 target,
                 overwrite,
+            };
+            ctx.workspace_file_operation(match queued {
+                Some((queue, operation_id)) => WorkspaceFileOperation::Queued {
+                    queue,
+                    operation_id,
+                    operation: Box::new(operation),
+                },
+                None => operation,
             });
             return;
         }
@@ -1477,6 +1541,11 @@ impl FilesPane {
                 let target = into.join(from.file_name().unwrap_or_default());
                 self.relocate_path(from, target, queued, ctx);
             }
+            QueueAction::Upload {
+                source,
+                target,
+                overwrite,
+            } => self.upload_file(source, target, overwrite, queued, ctx),
             QueueAction::Download { source, target } => {
                 self.download_file(source, target, false, queued, ctx)
             }
@@ -2054,6 +2123,7 @@ impl Pane for FilesPane {
             "files.refresh" => self.refresh(),
             "files.connection_ready" => self.tree.connection_ready(),
             "files.upload" => self.upload(args, ctx),
+            "files.upload_many" => self.upload_many(args, ctx),
             "files.download" => self.download(args, ctx),
             "files.download_marked" => self.download_marked(args, ctx),
             "files.upload_prompt" => self.upload_prompt(ctx),
@@ -3302,6 +3372,36 @@ mod tests {
         assert!(said.last().unwrap().starts_with("not uploaded"), "{said:?}");
         let said = copy(&mut pane, "files.upload", &[]);
         assert!(said[0].starts_with("usage"), "{said:?}");
+    }
+
+    #[test]
+    fn several_upload_paths_run_in_one_queue() {
+        let project = Project::new("upload-many");
+        let outside = Project::new("upload-many-src");
+        let sources = [outside.0.join("one.txt"), outside.0.join("two.txt")];
+        std::fs::write(&sources[0], "one").unwrap();
+        std::fs::write(&sources[1], "two").unwrap();
+        let mut pane = ready(FilesPane::new(&project.0));
+        press(&mut pane, KeyCode::Down);
+        assert_eq!(selected_name(&pane), "src");
+        let mut ctx = Ctx::new();
+        let args = sources
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert!(pane.run_command("files.upload_many", &args, &mut ctx));
+        drive_queue(&mut pane, &mut ctx);
+        assert_eq!(
+            std::fs::read_to_string(project.0.join("src/one.txt")).unwrap(),
+            "one"
+        );
+        assert_eq!(
+            std::fs::read_to_string(project.0.join("src/two.txt")).unwrap(),
+            "two"
+        );
+        assert!(notes(&ctx.take_requests())
+            .last()
+            .is_some_and(|message| message.contains("2 done, 0 not done")));
     }
 
     #[test]
