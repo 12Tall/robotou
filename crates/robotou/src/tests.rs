@@ -1997,6 +1997,11 @@ fn workspace_open_switches_to_the_folders_own_session() {
     assert!(app.quit, "the main loop starts the folder");
 }
 
+/// `path` as robotou names a folder it opens: Windows also has short names (`RUNNER~1`).
+fn real_path(path: &Path) -> PathBuf {
+    crate::workspaces::strip_verbatim(std::fs::canonicalize(path).unwrap())
+}
+
 #[test]
 fn workspace_parent_asks_for_unsaved_text_then_selects_the_folder_left() {
     let parent = tempfile::tempdir().unwrap();
@@ -2020,8 +2025,8 @@ fn workspace_parent_asks_for_unsaved_text_then_selects_the_folder_left() {
 
     app.execute("workspace.parent", Vec::new()).unwrap();
     let switched = app.switch_to.expect("the second command switches");
-    assert_eq!(switched.folder.as_deref(), Some(parent.path()));
-    assert_eq!(switched.select.as_deref(), Some(child.as_path()));
+    assert_eq!(switched.folder, Some(real_path(parent.path())));
+    assert_eq!(switched.select, Some(real_path(&child)));
 }
 
 #[test]
@@ -2044,10 +2049,8 @@ fn enter_on_parent_twice_confirms_the_named_unsaved_file() {
 
     press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     assert_eq!(
-        app.switch_to
-            .as_ref()
-            .and_then(|switch| switch.folder.as_deref()),
-        Some(parent.path())
+        app.switch_to.and_then(|switch| switch.folder),
+        Some(real_path(parent.path()))
     );
 }
 
@@ -2138,10 +2141,8 @@ fn a_second_double_click_on_parent_confirms_the_named_unsaved_file() {
         at + Duration::from_secs(1) + Duration::from_millis(100),
     );
     assert_eq!(
-        app.switch_to
-            .as_ref()
-            .and_then(|switch| switch.folder.as_deref()),
-        Some(parent.path())
+        app.switch_to.and_then(|switch| switch.folder),
+        Some(real_path(parent.path()))
     );
 }
 
@@ -2234,10 +2235,8 @@ fn workspace_switch_confirmation_survives_its_key_or_mouse_action_after_a_parent
             assert_eq!(app.switch_to.is_some(), attempt == 1);
         }
         assert_eq!(
-            app.switch_to
-                .as_ref()
-                .and_then(|switch| switch.folder.as_deref()),
-            Some(other.as_path())
+            app.switch_to.and_then(|switch| switch.folder),
+            Some(real_path(&other))
         );
     }
 }
