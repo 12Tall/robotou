@@ -1998,7 +1998,7 @@ fn workspace_open_switches_to_the_folders_own_session() {
 }
 
 /// `path` as robotou names a folder it opens: Windows also has short names (`RUNNER~1`).
-fn real_path(path: &Path) -> PathBuf {
+fn real_path(path: &std::path::Path) -> PathBuf {
     crate::workspaces::strip_verbatim(std::fs::canonicalize(path).unwrap())
 }
 
