@@ -185,22 +185,52 @@ pub fn folder_completions(typed: &str, limit: usize) -> Vec<String> {
         return Vec::new();
     };
     let show_hidden = prefix.starts_with('.');
-    let mut names: Vec<String> = entries
-        .flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()) || e.path().is_dir())
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|n| n.starts_with(prefix) && (show_hidden || !n.starts_with('.')))
-        .collect();
-    names.sort_by_key(|n| n.to_lowercase());
+    let names = bounded_folder_names(
+        entries.flatten().map(|entry| {
+            (entry.file_type().is_ok_and(|kind| kind.is_dir()) || entry.path().is_dir())
+                .then(|| entry.file_name().to_string_lossy().into_owned())
+        }),
+        prefix,
+        show_hidden,
+        limit,
+    );
     names
         .into_iter()
-        .take(limit)
-        .map(|n| format!("{dir_text}{n}/"))
+        .map(|name| {
+            let safe_prefix = if dir_text.is_empty() && name.starts_with('-') {
+                "./"
+            } else {
+                dir_text
+            };
+            format!("{safe_prefix}{name}/")
+        })
         .collect()
 }
 
-/// The saved sessions with a name of their own (not a folder's), and the folder each shows.
-fn named_sessions() -> Vec<(String, Option<PathBuf>)> {
+fn bounded_folder_names(
+    entries: impl Iterator<Item = Option<String>>,
+    prefix: &str,
+    show_hidden: bool,
+    limit: usize,
+) -> Vec<String> {
+    let started = Instant::now();
+    let scan_limit = limit.saturating_mul(10).max(100);
+    let mut names = Vec::new();
+    for name in entries.take(scan_limit).flatten() {
+        if started.elapsed() >= std::time::Duration::from_millis(15) {
+            break;
+        }
+        if name.starts_with(prefix) && (show_hidden || !name.starts_with('.')) {
+            names.push(name);
+        }
+    }
+    names.sort_by_key(|name| name.to_lowercase());
+    names.truncate(limit);
+    names
+}
+
+/// The saved sessions with a name of their own (not a folder's).
+pub(crate) fn named_session_names() -> Vec<String> {
     let Some(dir) =
         robotou_core::session::session_path("x").and_then(|p| p.parent().map(Path::to_path_buf))
     else {
@@ -209,7 +239,7 @@ fn named_sessions() -> Vec<(String, Option<PathBuf>)> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
-    let mut sessions: Vec<(String, Option<PathBuf>)> = entries
+    let mut sessions: Vec<String> = entries
         .flatten()
         .filter_map(|e| {
             let name = e
@@ -218,14 +248,22 @@ fn named_sessions() -> Vec<(String, Option<PathBuf>)> {
                 .strip_suffix(".json")?
                 .to_string();
             (!is_folder_session(&name) && robotou_core::session::session_path(&name).is_some())
-                .then_some((name, None))
+                .then_some(name)
         })
         .collect();
-    for (name, root) in &mut sessions {
-        *root = session_root(name);
-    }
     sessions.sort();
     sessions
+}
+
+/// The named sessions and the folder each shows.
+fn named_sessions() -> Vec<(String, Option<PathBuf>)> {
+    named_session_names()
+        .into_iter()
+        .map(|name| {
+            let root = session_root(&name);
+            (name, root)
+        })
+        .collect()
 }
 
 /// The folder a saved session shows in its files tree.
@@ -566,6 +604,18 @@ mod tests {
             folder_completions(&format!("{base}/.h"), 10),
             [format!("{base}/.hidden/")]
         );
+    }
+
+    #[test]
+    fn folder_completion_stops_scanning_after_a_bounded_number_of_entries() {
+        let scanned = std::cell::Cell::new(0);
+        let entries = (0..1000).map(|index| {
+            scanned.set(scanned.get() + 1);
+            Some(format!("folder-{index}"))
+        });
+        let names = bounded_folder_names(entries, "never", false, 10);
+        assert!(names.is_empty());
+        assert_eq!(scanned.get(), 100);
     }
 
     #[test]

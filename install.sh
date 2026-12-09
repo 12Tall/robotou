@@ -4,8 +4,8 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/12Tall/robotou/main/install.sh | sh
 #
-# Installs to ~/.local/bin, or to $ROBOTOU_INSTALL_DIR, and puts that on PATH in the shell's
-# startup file (not with ROBOTOU_NO_MODIFY_PATH=1). Later, `robotou update` updates it.
+# Installs to ~/.local/bin, or to $ROBOTOU_INSTALL_DIR, puts that on PATH and installs shell
+# completion (not with ROBOTOU_NO_MODIFY_PATH=1). Later, `robotou update` updates it.
 set -eu
 
 repo="12Tall/robotou"
@@ -101,5 +101,9 @@ elif [ "${ROBOTOU_NO_MODIFY_PATH:-}" = 1 ]; then
     echo "note: $dir is not on your PATH (ROBOTOU_NO_MODIFY_PATH=1: startup files left alone)"
 else
     add_to_path
+fi
+if [ "${ROBOTOU_NO_MODIFY_PATH:-}" != 1 ]; then
+    "$dir/robotou" completions install ||
+        echo "note: shell completion was not installed; run: robotou completions install"
 fi
 echo "update later with: robotou update"

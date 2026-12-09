@@ -192,6 +192,15 @@ in that pane, and a dimmed one does not apply now:
 Some terminals cannot tell Ctrl+Shift+letter from Ctrl+letter; Alt+N and Alt+A open the palette
 there.
 
+### Shell completion
+
+Run `robotou completions install` to install completion for the shell named by `$SHELL` (PowerShell
+on Windows), or give it explicitly, such as `robotou completions install bash`. Open a new shell
+as the command says. `robotou completions bash|zsh|fish|powershell` prints the script instead.
+
+Tab completes robotou's commands and options, recent local workspaces, folders, saved sessions,
+and the terminal names accepted by `robotou server attach` and `kill`.
+
 ### Workspaces
 
 A workspace is a local folder or a folder on a host, as in a desktop editor. Open one from the

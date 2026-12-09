@@ -3,8 +3,8 @@
 #
 #   irm https://raw.githubusercontent.com/12Tall/robotou/main/install.ps1 | iex
 #
-# Installs to %LOCALAPPDATA%\Programs\robotou (or $env:ROBOTOU_INSTALL_DIR) and adds it to your
-# user PATH. Later, `robotou update` updates it.
+# Installs to %LOCALAPPDATA%\Programs\robotou (or $env:ROBOTOU_INSTALL_DIR), adds it to your
+# user PATH and installs PowerShell completion. Later, `robotou update` updates it.
 $ErrorActionPreference = 'Stop'
 
 $repo = '12Tall/robotou'
@@ -51,5 +51,15 @@ $path = [Environment]::GetEnvironmentVariable('Path', 'User')
 if (-not (($path -split ';') -contains $dir)) {
     [Environment]::SetEnvironmentVariable('Path', ($(if ($path) { "$path;" } else { '' }) + $dir), 'User')
     Write-Host "added $dir to your user PATH; open a new terminal to use it"
+}
+if ($env:ROBOTOU_NO_MODIFY_PATH -ne '1') {
+    try {
+        & $exe completions install
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host 'note: shell completion was not installed; run: robotou completions install'
+        }
+    } catch {
+        Write-Host 'note: shell completion was not installed; run: robotou completions install'
+    }
 }
 Write-Host 'update later with: robotou update'
