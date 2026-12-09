@@ -469,6 +469,7 @@ pub struct MailPane {
     path: Option<PathBuf>,
     cost: Cost,
     state: State,
+    content: robotou_core::scrollbar::ScrollContent,
     clipboard: Clipboard,
     message: Option<(String, bool)>,
     last_key: Instant,
@@ -542,6 +543,7 @@ impl MailPane {
             folded: Default::default(),
             tree: ListCursor::default(),
             state: State::NoPlace,
+            content: robotou_core::scrollbar::ScrollContent::new(),
             path,
             cost,
             clipboard,
@@ -2435,9 +2437,7 @@ impl Pane for MailPane {
     fn set_scrollbar(&mut self, part: robotou_core::ScrollbarPart, first: usize) {
         if !matches!(
             part,
-            robotou_core::ScrollbarPart::MailFolders
-                | robotou_core::ScrollbarPart::MailList
-                | robotou_core::ScrollbarPart::MailMessage
+            robotou_core::ScrollbarPart::MailFolders | robotou_core::ScrollbarPart::MailList
         ) {
             return;
         }
@@ -2446,9 +2446,6 @@ impl Pane for MailPane {
             return;
         };
         match &mut open.view {
-            View::Read(reading) => {
-                reading.scroll = first.min(reading.message.text.lines().count().saturating_sub(1));
-            }
             View::Folders(cursor) => {
                 let count = open.boxes.get(open.current).map_or(0, |b| b.folders.len());
                 let Some(line) = selected_line else { return };
@@ -2491,17 +2488,6 @@ impl Pane for MailPane {
         let panel = self.part == Part::Panel;
         let metrics = match &self.state {
             State::Open(open) => match &open.view {
-                View::Read(reading) => {
-                    let total = reading.message.text.lines().count();
-                    let remaining = total.saturating_sub(reading.scroll);
-                    let head = lines.len().saturating_sub(remaining);
-                    Some((
-                        robotou_core::ScrollbarPart::MailMessage,
-                        total,
-                        usize::from(area.height).saturating_sub(head),
-                        reading.scroll,
-                    ))
-                }
                 View::Folders(cursor) => Some((
                     robotou_core::ScrollbarPart::MailFolders,
                     lines.len(),
@@ -2526,14 +2512,10 @@ impl Pane for MailPane {
             },
             _ => None,
         };
-        let content = metrics
-            .and_then(|(_, total, shown, first)| {
-                robotou_core::Scrollbar::new(
-                    area,
-                    robotou_core::ScrollPosition::new(total, shown, first),
-                )
-            })
-            .map_or(area, |bar| bar.content_area(area));
+        let content = robotou_core::scrollbar::content_area(
+            area,
+            metrics.is_some_and(|(_, total, shown, _)| total > shown),
+        );
         let cursor = match &mut self.state {
             State::Open(open) => {
                 let current = open.current;
@@ -2568,7 +2550,7 @@ impl Pane for MailPane {
                 area,
                 robotou_core::ScrollPosition::new(total, shown, first),
                 part,
-                &self.state as *const _ as usize as u64,
+                self.content.get(),
                 focused,
                 buf,
             ) {
@@ -2578,6 +2560,7 @@ impl Pane for MailPane {
     }
 
     fn handle_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
+        self.content.changed();
         let handled = self.take_key(key);
         for (command, args) in self.asks.drain(..) {
             ctx.run(command, args);
@@ -2632,7 +2615,11 @@ impl Pane for MailPane {
     }
 
     fn tick(&mut self) -> bool {
-        self.tick_mail()
+        let changed = self.tick_mail();
+        if changed {
+            self.content.changed();
+        }
+        changed
     }
 
     fn wants_esc(&self) -> bool {

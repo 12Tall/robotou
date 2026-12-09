@@ -385,6 +385,7 @@ impl App {
                 .map_err(|e| e.to_string());
             let _ = tx.send(result);
         });
+        self.overlay_scrollbar_content.changed();
         self.mode = Mode::Ports(PortsState {
             note: Some(t!("asking the host which ports it listens on…")),
             pending: Some(rx),

@@ -36,6 +36,7 @@ pub struct DebugPane {
     root: Option<std::path::PathBuf>,
     view: Arc<DebugView>,
     cursor: ListCursor,
+    content: robotou_core::scrollbar::ScrollContent,
 }
 
 impl DebugPane {
@@ -203,14 +204,13 @@ impl Pane for DebugPane {
         let lines = rows.into_iter().map(|(l, _)| l).collect();
         let position =
             robotou_core::ScrollPosition::new(total, area.height as usize, self.cursor.top);
-        let content =
-            robotou_core::Scrollbar::new(area, position).map_or(area, |bar| bar.content_area(area));
+        let content = robotou_core::scrollbar::content_area(area, position.total > position.shown);
         render_rows(content, screen, lines, selected_row, &mut self.cursor);
         if let Some(region) = robotou_core::scrollbar::draw(
             area,
             robotou_core::ScrollPosition::new(total, area.height as usize, self.cursor.top),
             robotou_core::ScrollbarPart::Debug,
-            &self.view as *const _ as usize as u64,
+            self.content.get(),
             focused,
             screen,
         ) {
@@ -265,6 +265,7 @@ impl Pane for DebugPane {
     fn handle_event(&mut self, ev: &PaneEvent, _ctx: &mut Ctx) {
         if let PaneEvent::Debug(view) = ev {
             self.view = Arc::clone(view);
+            self.content.changed();
         }
     }
 

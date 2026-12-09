@@ -483,12 +483,7 @@ impl SuggestionList {
             inner,
             crate::ScrollPosition::new(self.candidates.len(), rows, self.scroll),
         );
-        let content = Rect {
-            width: inner
-                .width
-                .saturating_sub(u16::from(absolute_bar.is_some())),
-            ..inner
-        };
+        let content = crate::scrollbar::content_area(inner, self.candidates.len() > rows);
         self.bar = absolute_bar.map(|bar| {
             Box::new(crate::Scrollbar {
                 track: Rect::new(

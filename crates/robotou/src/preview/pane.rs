@@ -106,6 +106,7 @@ pub struct PreviewPane {
     layout_job: Option<LayoutJob>,
     find_job: Option<FindJob>,
     doc: Option<Doc>,
+    content: robotou_core::scrollbar::ScrollContent,
     width: u16,
     choice_width: u16,
     bar_needed: bool,
@@ -134,6 +135,7 @@ impl PreviewPane {
             layout_job: None,
             find_job: None,
             doc: None,
+            content: robotou_core::scrollbar::ScrollContent::new(),
             width: 0,
             choice_width: 0,
             bar_needed: false,
@@ -158,6 +160,7 @@ impl PreviewPane {
         self.layout_job = None;
         self.find_job = None;
         self.doc = None;
+        self.content.changed();
         self.choice_width = 0;
         self.bar_needed = false;
         self.scroll = 0;
@@ -291,12 +294,8 @@ impl Pane for PreviewPane {
         if self.width == area.width && self.layout_job.is_none() {
             self.bar_needed = self.doc.as_ref().is_some_and(|doc| doc.lines.len() > shown);
         }
-        let target_width = area.width.saturating_sub(u16::from(self.bar_needed));
-        self.rebuild(target_width);
-        let content = Rect {
-            width: target_width,
-            ..area
-        };
+        let content = robotou_core::scrollbar::content_area(area, self.bar_needed);
+        self.rebuild(content.width);
         let Some(result) = &self.result else {
             buf.set_string(
                 content.x,
@@ -421,7 +420,7 @@ impl Pane for PreviewPane {
             bar_area,
             robotou_core::ScrollPosition::new(doc.lines.len(), height as usize, self.scroll),
             robotou_core::ScrollbarPart::Preview,
-            doc.lines.as_ptr() as usize as u64,
+            self.content.get(),
             focused,
             buf,
         ) {
@@ -501,6 +500,7 @@ impl Pane for PreviewPane {
                     self.result = Some(result);
                     self.job = None;
                     self.doc = None;
+                    self.content.changed();
                     changed = true;
                 }
                 Err(TryRecvError::Disconnected) => {
@@ -516,6 +516,7 @@ impl Pane for PreviewPane {
                 Ok(doc) => {
                     self.width = job.width;
                     self.doc = Some(doc);
+                    self.content.changed();
                     self.layout_job = None;
                     self.refresh_matches();
                     changed = true;
@@ -695,6 +696,23 @@ mod tests {
             assert_eq!(bars[0].bar.track.x, 79);
             assert!(pane.doc.is_some());
         }
+        drop(tx);
+    }
+
+    #[test]
+    fn disabled_bars_do_not_narrow_a_pending_preview_layout() {
+        let text = format!("{}Z\n", "a".repeat(79)).repeat(100);
+        let mut pane = finished_pane(&text, false);
+        pane.bar_needed = true;
+        let (tx, rx) = mpsc::channel();
+        pane.layout_job = Some(LayoutJob { width: 79, rx });
+        let area = Rect::new(0, 0, 80, 10);
+        let mut buf = Buffer::empty(area);
+        robotou_core::scrollbar::set_enabled(false);
+        pane.render(area, &mut buf, true, &mut Vec::new());
+        robotou_core::scrollbar::set_enabled(true);
+        assert_eq!(pane.width, 80);
+        assert_eq!(buf[(79, 0)].symbol(), "Z");
         drop(tx);
     }
 

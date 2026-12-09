@@ -1133,11 +1133,11 @@ impl Pane for TerminalPane {
                     body,
                     position,
                     robotou_core::ScrollbarPart::Terminal,
-                    (self.active as u64) << 32 ^ session as *const _ as usize as u64,
+                    session.scroll_content.get(),
                     focused,
                     buf,
                 ) {
-                    scrollbars.push(region.overlay());
+                    scrollbars.push(region);
                 }
             }
         }

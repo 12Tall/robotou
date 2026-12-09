@@ -87,6 +87,7 @@ pub struct ReplacePane {
     cursor: ListCursor,
     applying: bool,
     applied: bool,
+    content: robotou_core::scrollbar::ScrollContent,
 }
 
 impl ReplacePane {
@@ -112,6 +113,7 @@ impl ReplacePane {
             cursor: ListCursor::default(),
             applying: false,
             applied: false,
+            content: robotou_core::scrollbar::ScrollContent::new(),
         }
     }
 
@@ -124,6 +126,7 @@ impl ReplacePane {
             cursor: ListCursor::default(),
             applying: false,
             applied: true,
+            content: robotou_core::scrollbar::ScrollContent::new(),
         }
     }
 
@@ -331,14 +334,13 @@ impl Pane for ReplacePane {
         let total = rows.len();
         let position =
             robotou_core::ScrollPosition::new(total, area.height as usize, self.cursor.top);
-        let content =
-            robotou_core::Scrollbar::new(area, position).map_or(area, |bar| bar.content_area(area));
+        let content = robotou_core::scrollbar::content_area(area, position.total > position.shown);
         render_rows(content, screen, rows, selected_row, &mut self.cursor);
         if let Some(region) = robotou_core::scrollbar::draw(
             area,
             robotou_core::ScrollPosition::new(total, area.height as usize, self.cursor.top),
             robotou_core::ScrollbarPart::Replace,
-            self.files.as_ptr() as usize as u64,
+            self.content.get(),
             focused,
             screen,
         ) {
@@ -394,6 +396,7 @@ impl Pane for ReplacePane {
     }
 
     fn handle_event(&mut self, ev: &PaneEvent, _ctx: &mut Ctx) {
+        self.content.changed();
         match ev {
             PaneEvent::ReplaceApplying => {
                 self.applying = true;

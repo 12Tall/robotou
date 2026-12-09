@@ -136,6 +136,7 @@ pub struct OtpPane {
     path: Option<PathBuf>,
     cost: Cost,
     state: State,
+    content: robotou_core::scrollbar::ScrollContent,
     clipboard: Clipboard,
     /// The last thing that happened, and whether it was a problem.
     message: Option<(String, bool)>,
@@ -177,6 +178,7 @@ impl OtpPane {
             path,
             cost,
             state: State::NoPlace,
+            content: robotou_core::scrollbar::ScrollContent::new(),
             clipboard,
             message: None,
             last_key: Instant::now(),
@@ -870,8 +872,7 @@ impl Pane for OtpPane {
             _ => 0,
         };
         let position = robotou_core::ScrollPosition::new(total, area.height as usize, first);
-        let content =
-            robotou_core::Scrollbar::new(area, position).map_or(area, |bar| bar.content_area(area));
+        let content = robotou_core::scrollbar::content_area(area, position.total > position.shown);
         match (selected, self.open_mut()) {
             (Some(row), Some(open)) => render_rows(content, buf, lines, row, &mut open.cursor),
             _ => render_text(content, buf, lines),
@@ -896,7 +897,7 @@ impl Pane for OtpPane {
                 area,
                 robotou_core::ScrollPosition::new(total, area.height as usize, first),
                 robotou_core::ScrollbarPart::Otp,
-                &self.state as *const _ as usize as u64,
+                self.content.get(),
                 focused,
                 buf,
             ) {
@@ -906,6 +907,7 @@ impl Pane for OtpPane {
     }
 
     fn handle_key(&mut self, key: KeyEvent, _ctx: &mut Ctx) -> Handled {
+        self.content.changed();
         self.last_key = Instant::now();
         self.keyring.touch();
         // Ctrl+V or Ctrl+Shift+V that the terminal sends as a key, not as pasted text.

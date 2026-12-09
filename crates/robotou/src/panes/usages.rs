@@ -22,6 +22,7 @@ pub struct UsagesPane {
     heading: String,
     items: Vec<(Location, String)>,
     cursor: ListCursor,
+    content: robotou_core::scrollbar::ScrollContent,
 }
 
 impl UsagesPane {
@@ -101,8 +102,7 @@ impl Pane for UsagesPane {
         let lines = self.lines();
         let position =
             robotou_core::ScrollPosition::new(lines.len(), area.height as usize, self.cursor.top);
-        let content =
-            robotou_core::Scrollbar::new(area, position).map_or(area, |bar| bar.content_area(area));
+        let content = robotou_core::scrollbar::content_area(area, position.total > position.shown);
         render_rows(content, screen, lines, selected, &mut self.cursor);
         if let Some(region) = robotou_core::scrollbar::draw(
             area,
@@ -112,7 +112,7 @@ impl Pane for UsagesPane {
                 self.cursor.top,
             ),
             robotou_core::ScrollbarPart::Usages,
-            self.items.as_ptr() as usize as u64,
+            self.content.get(),
             focused,
             screen,
         ) {
@@ -170,6 +170,7 @@ impl Pane for UsagesPane {
             self.heading = title.clone();
             self.items = items.clone();
             self.cursor = ListCursor::default();
+            self.content.changed();
         }
     }
 

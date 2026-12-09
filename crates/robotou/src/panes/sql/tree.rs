@@ -51,6 +51,11 @@ pub(super) struct Tree {
 impl Tree {
     pub(super) fn set_first_row(&mut self, first: usize, total: usize, shown: usize) {
         self.top = first.min(total.saturating_sub(shown));
+        if self.selected < self.top {
+            self.selected = self.top;
+        } else if shown > 0 && self.selected >= self.top + shown {
+            self.selected = self.top + shown - 1;
+        }
     }
 
     pub(super) fn new() -> Self {
@@ -239,8 +244,8 @@ impl SqlPane {
             ..area
         };
         let position = robotou_core::ScrollPosition::new(nodes.len(), height, self.tree.top);
-        let content = robotou_core::Scrollbar::new(scroll_area, position)
-            .map_or(scroll_area, |bar| bar.content_area(scroll_area));
+        let content =
+            robotou_core::scrollbar::content_area(scroll_area, position.total > position.shown);
         self.tree.selected = self.tree.selected.min(nodes.len().saturating_sub(1));
         if self.tree.selected < self.tree.top {
             self.tree.top = self.tree.selected;
@@ -270,7 +275,7 @@ impl SqlPane {
             scroll_area,
             robotou_core::ScrollPosition::new(nodes.len(), height, self.tree.top),
             robotou_core::ScrollbarPart::SqlTree,
-            self.conns.as_ptr() as usize as u64,
+            self.tree_content.get(),
             focused && self.tree.focus,
             buf,
         ) {

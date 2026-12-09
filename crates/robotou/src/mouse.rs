@@ -516,8 +516,14 @@ impl App {
             return false;
         };
         if bar.on_thumb(ev.column, ev.row) {
-            let region =
-                robotou_core::ScrollbarRegion::new(robotou_core::ScrollbarPart::Palette, 1, bar);
+            let Mode::Palette(state) = &self.mode else {
+                return true;
+            };
+            let region = robotou_core::ScrollbarRegion::new(
+                robotou_core::ScrollbarPart::Palette,
+                state.content.get(),
+                bar,
+            );
             self.palette_scrollbar_drag =
                 robotou_core::scrollbar::ScrollDrag::start(region, ev.row);
         } else if let Mode::Palette(state) = &mut self.mode {
@@ -530,8 +536,15 @@ impl App {
         let (Some(drag), Some(bar)) = (self.palette_scrollbar_drag, self.palette_scrollbar) else {
             return;
         };
-        let region =
-            robotou_core::ScrollbarRegion::new(robotou_core::ScrollbarPart::Palette, 1, bar);
+        let Mode::Palette(state) = &self.mode else {
+            self.palette_scrollbar_drag = None;
+            return;
+        };
+        let region = robotou_core::ScrollbarRegion::new(
+            robotou_core::ScrollbarPart::Palette,
+            state.content.get(),
+            bar,
+        );
         let Some(first) = drag.first_at(region, row) else {
             self.palette_scrollbar_drag = None;
             return;
@@ -572,11 +585,13 @@ impl App {
             return false;
         };
         if bar.on_thumb(ev.column, ev.row) {
-            let region = robotou_core::ScrollbarRegion::new(
-                robotou_core::ScrollbarPart::WorkspacePicker,
-                2,
-                bar,
-            );
+            let part = match self.mode {
+                Mode::HostPicker(_) => robotou_core::ScrollbarPart::HostPicker,
+                Mode::Ports(_) => robotou_core::ScrollbarPart::PortPicker,
+                _ => robotou_core::ScrollbarPart::WorkspacePicker,
+            };
+            let region =
+                robotou_core::ScrollbarRegion::new(part, self.overlay_scrollbar_content.get(), bar);
             self.overlay_scrollbar_drag =
                 robotou_core::scrollbar::ScrollDrag::start(region, ev.row);
         } else {
@@ -589,11 +604,13 @@ impl App {
         let (Some(drag), Some(bar)) = (self.overlay_scrollbar_drag, self.overlay_scrollbar) else {
             return;
         };
-        let region = robotou_core::ScrollbarRegion::new(
-            robotou_core::ScrollbarPart::WorkspacePicker,
-            2,
-            bar,
-        );
+        let part = match self.mode {
+            Mode::HostPicker(_) => robotou_core::ScrollbarPart::HostPicker,
+            Mode::Ports(_) => robotou_core::ScrollbarPart::PortPicker,
+            _ => robotou_core::ScrollbarPart::WorkspacePicker,
+        };
+        let region =
+            robotou_core::ScrollbarRegion::new(part, self.overlay_scrollbar_content.get(), bar);
         let Some(first) = drag.first_at(region, row) else {
             self.overlay_scrollbar_drag = None;
             return;

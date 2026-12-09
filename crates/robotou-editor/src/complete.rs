@@ -145,9 +145,13 @@ impl Completion {
         self.shown.get(self.selected).map(|&i| &self.items[i])
     }
 
-    /// Every filtered row as text: label, kind, detail.
+    /// Visible filtered rows as text: label, kind, detail.
     pub fn rows(&self) -> Vec<String> {
-        let items: Vec<&CompletionItem> = self.shown.iter().map(|&i| &self.items[i]).collect();
+        let end = (self.top + MAX_ROWS).min(self.shown.len());
+        let items: Vec<&CompletionItem> = self.shown[self.top..end]
+            .iter()
+            .map(|&i| &self.items[i])
+            .collect();
         let label_width = items
             .iter()
             .map(|item| cells::width(&item.label))
@@ -202,9 +206,10 @@ pub struct Actions {
 }
 
 impl Actions {
-    /// Titles of all actions.
+    /// Titles of the visible actions.
     pub fn rows(&self) -> Vec<String> {
-        self.items
+        let end = (self.top + MAX_ROWS).min(self.items.len());
+        self.items[self.top..end]
             .iter()
             .map(|action| action.title.clone())
             .collect()
@@ -248,7 +253,6 @@ impl EditorPane {
         area: Rect,
         screen: &mut Screen,
         focused: bool,
-        content_id: u64,
         scrollbars: &mut Vec<robotou_core::ScrollbarRegion>,
     ) {
         let Some(buf) = self.active_buffer() else {
@@ -270,11 +274,12 @@ impl EditorPane {
                 anchor,
                 "completion",
                 &rows,
+                popup.shown.len(),
                 popup.top,
                 Some(popup.selected),
                 robotou_core::ScrollbarPart::Completion,
                 focused,
-                content_id ^ 0x434f_4d50,
+                self.completion_content.get(),
                 scrollbars,
             );
         }
@@ -285,11 +290,12 @@ impl EditorPane {
                 anchor,
                 &t!("code actions"),
                 &list.rows(),
+                list.items.len(),
                 list.top,
                 Some(list.selected),
                 robotou_core::ScrollbarPart::CodeActions,
                 focused,
-                content_id ^ 0x4143_5449,
+                self.actions_content.get(),
                 scrollbars,
             );
         }
@@ -445,6 +451,7 @@ impl EditorPane {
             }
             return;
         }
+        self.completion_content.changed();
         self.completion = Some(popup);
     }
 
@@ -531,6 +538,7 @@ impl EditorPane {
             return;
         }
         self.close_popups();
+        self.actions_content.changed();
         self.actions = Some(Actions {
             items: items.to_vec(),
             selected: 0,
@@ -901,6 +909,38 @@ mod tests {
         assert_eq!(pane.completion.as_ref().unwrap().shown.len(), 3);
         key(&mut pane, KeyCode::Esc, &mut ctx);
         assert!(pane.completion.is_none());
+    }
+
+    #[test]
+    fn large_popup_lists_format_only_the_visible_rows() {
+        let items: Vec<CompletionItem> = (0..10_000)
+            .map(|n| item(&format!("completion {n}")))
+            .collect();
+        let completion = Completion {
+            line: 0,
+            start: 0,
+            shown: (0..items.len()).collect(),
+            items,
+            selected: 5_000,
+            top: 5_000,
+        };
+        let rows = completion.rows();
+        assert_eq!(rows.len(), MAX_ROWS);
+        assert!(rows[0].contains("completion 5000"));
+
+        let actions = Actions {
+            items: (0..10_000)
+                .map(|n| CodeActionC {
+                    title: format!("action {n}"),
+                    edit: None,
+                    command: None,
+                })
+                .collect(),
+            selected: 5_000,
+            top: 5_000,
+        };
+        assert_eq!(actions.rows().len(), MAX_ROWS);
+        assert_eq!(actions.rows()[0], "action 5000");
     }
 
     #[test]

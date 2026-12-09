@@ -227,6 +227,7 @@ struct OnHost {
 pub struct TermSession {
     /// Name shown on the sub-tab.
     pub name: String,
+    pub(crate) scroll_content: robotou_core::scrollbar::ScrollContent,
     /// Directory the session was started in.
     pub cwd: PathBuf,
     pty: Option<Pty>,
@@ -315,6 +316,7 @@ impl TermSession {
         );
         Ok(TermSession {
             name: name.to_string(),
+            scroll_content: robotou_core::scrollbar::ScrollContent::new(),
             cwd: cwd.to_path_buf(),
             pty: Some(Pty {
                 master: pair.master,
@@ -389,6 +391,7 @@ impl TermSession {
         });
         let mut term = TermSession {
             name: name.to_string(),
+            scroll_content: robotou_core::scrollbar::ScrollContent::new(),
             cwd: cwd.to_path_buf(),
             pty: None,
             host: Some(OnHost { shared, dialer }),
@@ -411,6 +414,7 @@ impl TermSession {
         let size = clamp_size(size);
         TermSession {
             name: name.to_string(),
+            scroll_content: robotou_core::scrollbar::ScrollContent::new(),
             cwd: cwd.to_path_buf(),
             pty: None,
             host: None,

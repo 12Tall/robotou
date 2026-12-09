@@ -198,6 +198,7 @@ impl EditorPane {
                         ctx.notify(t!("no documentation"));
                     }
                 } else if self.active_path() == Some(path.as_path()) {
+                    self.hover_content.changed();
                     self.hover = Some(Hover {
                         text: text.clone(),
                         scroll: 0,

@@ -95,9 +95,11 @@ pub struct GitPane {
     /// Keys of folded folders, see [`changes::folder_key`].
     collapsed: HashSet<String>,
     commits: Vec<Commit>,
+    log_content: robotou_core::scrollbar::ScrollContent,
     graph: Vec<GraphRow>,
     changes: Vec<Change>,
     rows: Vec<Row>,
+    changes_content: robotou_core::scrollbar::ScrollContent,
     log_sel: usize,
     log_top: usize,
     changes_sel: usize,
@@ -136,9 +138,11 @@ impl GitPane {
             flat: false,
             collapsed: HashSet::new(),
             commits: Vec::new(),
+            log_content: robotou_core::scrollbar::ScrollContent::new(),
             graph: Vec::new(),
             changes: Vec::new(),
             rows: Vec::new(),
+            changes_content: robotou_core::scrollbar::ScrollContent::new(),
             log_sel: 0,
             log_top: 0,
             changes_sel: 0,
@@ -252,6 +256,7 @@ impl GitPane {
     fn set_data(&mut self, commits: Vec<Commit>, changes: Vec<Change>) {
         self.graph = layout_graph(&commits);
         self.commits = commits;
+        self.log_content.changed();
         self.changes = changes;
         self.log_sel = self.log_sel.min(self.commits.len().saturating_sub(1));
         self.rebuild_rows();
@@ -263,6 +268,7 @@ impl GitPane {
         let staged = changes::entries(&self.changes, Section::Staged);
         let unstaged = changes::entries(&self.changes, Section::Changes);
         self.rows = changes::build_rows(&staged, &unstaged, self.flat, &self.collapsed);
+        self.changes_content.changed();
         self.changes_sel = old_key
             .and_then(|key| self.rows.iter().position(|r| r.key == key))
             .unwrap_or_else(|| self.first_file_row());
@@ -704,18 +710,18 @@ impl Pane for GitPane {
                         self.commits.len(),
                         self.log_top,
                         robotou_core::ScrollbarPart::GitLog,
-                        self.commits.as_ptr() as usize as u64,
+                        self.log_content.get(),
                     ),
                     SubTab::Changes => (
                         self.rows.len(),
                         self.changes_top,
                         robotou_core::ScrollbarPart::GitChanges,
-                        self.rows.as_ptr() as usize as u64,
+                        self.changes_content.get(),
                     ),
                 };
                 let position = robotou_core::ScrollPosition::new(total, height, first);
-                let content = robotou_core::Scrollbar::new(body, position)
-                    .map_or(body, |bar| bar.content_area(body));
+                let content =
+                    robotou_core::scrollbar::content_area(body, position.total > position.shown);
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs() as i64)

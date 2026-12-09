@@ -301,8 +301,8 @@ impl SqlPane {
             results.height.saturating_sub(2),
         );
         let position = robotou_core::ScrollPosition::new(total_rows, visible_rows, self.top);
-        let result_content = robotou_core::Scrollbar::new(scroll_area, position)
-            .map_or(scroll_area, |bar| bar.content_area(scroll_area));
+        let result_content =
+            robotou_core::scrollbar::content_area(scroll_area, position.total > position.shown);
         self.result_area.width = result_content.width;
         if self.selected < self.top {
             self.top = self.selected;
@@ -434,7 +434,7 @@ impl SqlPane {
             scroll_area,
             robotou_core::ScrollPosition::new(total_rows, visible_rows, self.top),
             robotou_core::ScrollbarPart::SqlResult,
-            result.rows.as_ptr() as usize as u64,
+            self.result_content.get(),
             focused && self.results_focus,
             buf,
         ) {

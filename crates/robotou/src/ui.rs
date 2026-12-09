@@ -638,10 +638,7 @@ fn render_popup(
         list_area,
         robotou_core::ScrollPosition::new(rows.len(), visible, first),
     );
-    let content = Rect {
-        width: inner.width.saturating_sub(u16::from(bar.is_some())),
-        ..inner
-    };
+    let content = robotou_core::scrollbar::content_area(inner, rows.len() > visible);
 
     let room = usize::from(content.width.saturating_sub(3));
     let skip = query

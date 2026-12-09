@@ -347,6 +347,7 @@ impl BrowserPane {
                     let tab = &mut self.tabs[i];
                     tab.raw = None;
                     tab.doc = None;
+                    tab.content.changed();
                     tab.load = Load::Error(t!("there is no about:{name} page", name));
                 }
             }
@@ -365,6 +366,7 @@ impl BrowserPane {
         let tab = &mut self.tabs[i];
         tab.raw = None;
         tab.doc = None;
+        tab.content.changed();
         tab.stale = false;
         tab.load = Load::Loading {
             rx,
@@ -393,6 +395,7 @@ impl BrowserPane {
         tab.doc_width = width;
         tab.doc = Some(doc);
         tab.raw = Some(raw);
+        tab.content.changed();
         if record && url.scheme() != "about" {
             self.remember(url, title);
         }
@@ -612,6 +615,7 @@ impl BrowserPane {
                     let tab = &mut self.tabs[i];
                     tab.raw = None;
                     tab.doc = None;
+                    tab.content.changed();
                     tab.load = Load::Error(message);
                 }
             }

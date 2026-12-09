@@ -1,6 +1,7 @@
 //! A vertical scrollbar shared by panes and popups.
 
 use std::cell::Cell;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -12,6 +13,38 @@ pub const MIN_WIDTH: u16 = 4;
 
 thread_local! {
     static ENABLED: Cell<bool> = const { Cell::new(true) };
+}
+
+static NEXT_CONTENT: AtomicU64 = AtomicU64::new(1);
+
+/// A stable region identity that changes when its part starts showing other content.
+#[derive(Debug)]
+pub struct ScrollContent(Cell<u64>);
+
+impl ScrollContent {
+    pub fn new() -> Self {
+        Self(Cell::new(NEXT_CONTENT.fetch_add(1, Ordering::Relaxed)))
+    }
+
+    pub fn get(&self) -> u64 {
+        self.0.get()
+    }
+
+    pub fn changed(&self) {
+        self.0.set(NEXT_CONTENT.fetch_add(1, Ordering::Relaxed));
+    }
+}
+
+impl Clone for ScrollContent {
+    fn clone(&self) -> Self {
+        Self::new()
+    }
+}
+
+impl Default for ScrollContent {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// Sets `[ui] scrollbars` for drawing on this thread.
@@ -37,7 +70,6 @@ pub enum ScrollbarPart {
     Replace,
     MailFolders,
     MailList,
-    MailMessage,
     Otp,
     SqlTree,
     SqlResult,
@@ -61,7 +93,7 @@ pub enum ScrollbarPart {
 }
 
 impl ScrollbarPart {
-    pub const ALL: [Self; 31] = [
+    pub const ALL: [Self; 30] = [
         Self::Files,
         Self::GitLog,
         Self::GitChanges,
@@ -72,7 +104,6 @@ impl ScrollbarPart {
         Self::Replace,
         Self::MailFolders,
         Self::MailList,
-        Self::MailMessage,
         Self::Otp,
         Self::SqlTree,
         Self::SqlResult,
@@ -128,15 +159,27 @@ pub struct Scrollbar {
     pub position: ScrollPosition,
 }
 
+/// The content rectangle after applying the shared setting, narrow limit and overflow rule.
+pub fn content_area(area: Rect, overflow: bool) -> Rect {
+    if eligible(area, overflow) {
+        Rect {
+            width: area.width - 1,
+            ..area
+        }
+    } else {
+        area
+    }
+}
+
+fn eligible(area: Rect, overflow: bool) -> bool {
+    enabled() && area.width >= MIN_WIDTH && area.height >= 2 && overflow
+}
+
 impl Scrollbar {
     /// Lays out a bar in the last column of `area`. Exactly fitting content and narrow, empty
     /// or one-cell-high areas have no bar.
     pub fn new(area: Rect, position: ScrollPosition) -> Option<Self> {
-        if !enabled()
-            || area.width < MIN_WIDTH
-            || area.height < 2
-            || position.total <= position.shown
-        {
+        if !eligible(area, position.total > position.shown) {
             return None;
         }
         let position = ScrollPosition::new(position.total, position.shown, position.first);
@@ -152,13 +195,6 @@ impl Scrollbar {
             thumb: Rect::new(track.x, track.y + thumb_top as u16, 1, thumb_len as u16),
             position,
         })
-    }
-
-    pub fn content_area(self, area: Rect) -> Rect {
-        Rect {
-            width: area.width.saturating_sub(1),
-            ..area
-        }
     }
 
     pub fn on_thumb(self, column: u16, row: u16) -> bool {
@@ -390,6 +426,14 @@ mod tests {
     }
 
     #[test]
+    fn content_identity_is_a_counter_changed_by_the_owner() {
+        let content = ScrollContent::new();
+        let first = content.get();
+        content.changed();
+        assert!(content.get() > first);
+    }
+
+    #[test]
     fn dragging_ends_when_same_sized_content_changes() {
         let bar = bar(12, 100, 10, 30).unwrap();
         let drag = ScrollDrag::start(region(bar, 7), bar.thumb.y).unwrap();
@@ -406,7 +450,7 @@ mod tests {
     #[test]
     fn every_scrolling_part_obeys_the_same_fit_input_and_off_rules() {
         set_enabled(true);
-        assert_eq!(ScrollbarPart::ALL.len(), 31);
+        assert_eq!(ScrollbarPart::ALL.len(), 30);
         for part in ScrollbarPart::ALL {
             let area = Rect::new(2, 3, 12, 5);
             assert!(
@@ -416,7 +460,7 @@ mod tests {
             for total in [6, 1_000_000] {
                 let bar = Scrollbar::new(area, ScrollPosition::new(total, 5, 0)).unwrap();
                 assert_eq!(bar.track.x, area.right() - 1, "{part:?}");
-                assert_eq!(bar.content_area(area).right(), bar.track.x, "{part:?}");
+                assert_eq!(content_area(area, true).right(), bar.track.x, "{part:?}");
                 assert!(bar.page_at(bar.track.bottom() - 1) > 0, "{part:?}");
                 let selection = 2;
                 let region = ScrollbarRegion::new(part, 9, bar);

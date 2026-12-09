@@ -54,6 +54,7 @@ pub struct PaletteState {
     pub loading: bool,
     /// Said instead of rows: why there are none yet (no file open, no language server, …).
     pub notice: Option<String>,
+    pub(crate) content: robotou_core::scrollbar::ScrollContent,
     /// Hosts read for `remote open`, kept until this palette closes.
     host_choices: Option<Vec<HostChoice>>,
     /// Local path work for command arguments. The palette keeps its own rows and drawing.
@@ -261,6 +262,7 @@ impl App {
 
     /// Works out the rows for what is typed.
     pub(crate) fn refresh_palette(&mut self, st: &mut PaletteState) {
+        st.content.changed();
         st.rows.clear();
         st.selected = 0;
         st.arrowed = false;

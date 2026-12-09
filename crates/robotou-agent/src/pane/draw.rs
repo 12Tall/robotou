@@ -57,14 +57,12 @@ pub(super) fn render(
         return;
     }
     let chat = &pane.chats[pane.active];
-    let content_id = chat.id
-        ^ (chat.view.as_ptr() as usize as u64).rotate_left(17)
-        ^ (chat.view.len() as u64).rotate_left(33);
+    let content_id = chat.id;
     let reserved = pane
         .scrollbar_layout
         .filter(|(id, width, _)| *id == content_id && *width == area.width)
         .is_some_and(|(_, _, needed)| needed);
-    let width = usize::from(area.width.saturating_sub(u16::from(reserved)));
+    let width = usize::from(robotou_core::scrollbar::content_area(area, reserved).width);
     let [strip_area, model_area, rest] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(1),
@@ -97,14 +95,7 @@ pub(super) fn render(
     if pane.scrollbar_layout != Some((content_id, area.width, needed)) {
         pane.scrollbar_layout = Some((content_id, area.width, needed));
     }
-    let msg_area = if needed {
-        Rect {
-            width: full_msg_area.width.saturating_sub(1),
-            ..full_msg_area
-        }
-    } else {
-        full_msg_area
-    };
+    let msg_area = robotou_core::scrollbar::content_area(full_msg_area, needed);
     pane.view_height = height.max(1);
     pane.max_scroll = lines.len().saturating_sub(height);
     let chat = &mut pane.chats[pane.active];

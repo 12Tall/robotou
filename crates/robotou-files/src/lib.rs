@@ -1704,8 +1704,17 @@ impl Pane for FilesPane {
 
     fn set_scrollbar(&mut self, part: robotou_core::ScrollbarPart, first: usize) {
         if part == robotou_core::ScrollbarPart::Files {
-            let total = self.rows().len();
-            self.top = first.min(total.saturating_sub(self.page_height.max(1)));
+            let rows = self.rows();
+            let height = self.page_height.max(1);
+            self.top = first.min(rows.len().saturating_sub(height));
+            let index = self.index_in(&rows);
+            if index < self.top {
+                self.selected = rows[self.top].path.clone();
+            } else if index >= self.top + height {
+                self.selected = rows[(self.top + height - 1).min(rows.len() - 1)]
+                    .path
+                    .clone();
+            }
         }
     }
 
@@ -1721,8 +1730,7 @@ impl Pane for FilesPane {
         let rows = self.rows();
         let index = self.index_in(&rows);
         let position = robotou_core::ScrollPosition::new(rows.len(), height, self.top);
-        let content =
-            robotou_core::Scrollbar::new(area, position).map_or(area, |bar| bar.content_area(area));
+        let content = robotou_core::scrollbar::content_area(area, position.total > position.shown);
         if index < self.top {
             self.top = index;
         } else if index >= self.top + height {
@@ -1807,7 +1815,7 @@ impl Pane for FilesPane {
             area,
             robotou_core::ScrollPosition::new(rows.len(), height, self.top),
             robotou_core::ScrollbarPart::Files,
-            rows.as_ptr() as usize as u64,
+            self.tree.content_id(),
             focused,
             screen,
         ) {

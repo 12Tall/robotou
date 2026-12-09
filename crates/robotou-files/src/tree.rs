@@ -145,6 +145,7 @@ pub struct Tree {
     backend: Arc<dyn FileSystemBackend>,
     watching: Watching,
     visible_rows: RefCell<Option<Arc<Vec<Row>>>>,
+    content: robotou_core::scrollbar::ScrollContent,
 }
 
 /// Following changes under the root (M8-3b).
@@ -226,6 +227,7 @@ impl Tree {
             backend,
             watching: Watching::default(),
             visible_rows: RefCell::new(None),
+            content: robotou_core::scrollbar::ScrollContent::new(),
         };
         let root_path = tree.root.path.clone();
         tree.load(&root_path);
@@ -255,6 +257,11 @@ impl Tree {
 
     fn invalidate_rows(&self) {
         *self.visible_rows.borrow_mut() = None;
+        self.content.changed();
+    }
+
+    pub fn content_id(&self) -> u64 {
+        self.content.get()
     }
 
     /// Every entry read so far, including children hidden by folded folders.

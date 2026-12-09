@@ -23,6 +23,7 @@ pub struct ProblemsPane {
     root: Option<PathBuf>,
     files: BTreeMap<PathBuf, Vec<Diagnostic>>,
     cursor: ListCursor,
+    content: robotou_core::scrollbar::ScrollContent,
 }
 
 /// One row of the list: a file heading or a problem.
@@ -119,6 +120,7 @@ impl ProblemsPane {
         }
         let count = self.problems().len();
         self.cursor.clamp(count);
+        self.content.changed();
     }
 }
 
@@ -185,14 +187,13 @@ impl Pane for ProblemsPane {
         let lines = self.lines(rows);
         let position =
             robotou_core::ScrollPosition::new(total, area.height as usize, self.cursor.top);
-        let content =
-            robotou_core::Scrollbar::new(area, position).map_or(area, |bar| bar.content_area(area));
+        let content = robotou_core::scrollbar::content_area(area, position.total > position.shown);
         render_rows(content, screen, lines, selected_row, &mut self.cursor);
         if let Some(region) = robotou_core::scrollbar::draw(
             area,
             robotou_core::ScrollPosition::new(total, area.height as usize, self.cursor.top),
             robotou_core::ScrollbarPart::Problems,
-            &self.files as *const _ as usize as u64,
+            self.content.get(),
             focused,
             screen,
         ) {

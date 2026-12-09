@@ -252,6 +252,7 @@ pub struct App {
     pub overlay_scrollbar: Option<Scrollbar>,
     /// A picker thumb drag.
     pub overlay_scrollbar_drag: Option<robotou_core::scrollbar::ScrollDrag>,
+    pub overlay_scrollbar_content: robotou_core::scrollbar::ScrollContent,
     /// A divider is being dragged.
     pub drag: Option<Drag>,
     /// The bars drawn in the last frame, by pane and scrolling part.
@@ -402,6 +403,7 @@ impl App {
             palette_scrollbar_drag: None,
             overlay_scrollbar: None,
             overlay_scrollbar_drag: None,
+            overlay_scrollbar_content: robotou_core::scrollbar::ScrollContent::new(),
             drag: None,
             scrollbars_drawn: Vec::new(),
             scrollbar_drag: None,

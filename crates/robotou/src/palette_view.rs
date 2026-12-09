@@ -121,7 +121,8 @@ pub fn render(
         list_area,
         robotou_core::ScrollPosition::new(items.len(), visible, first),
     );
-    let list_width = width.saturating_sub(usize::from(bar.is_some()));
+    let content = robotou_core::scrollbar::content_area(list_area, items.len() > visible);
+    let list_width = usize::from(content.width);
 
     let mut targets = Vec::new();
     if items.is_empty() && !state.loading {
@@ -150,7 +151,7 @@ pub fn render(
                         Rect {
                             x: inner.x,
                             y,
-                            width: inner.width.saturating_sub(u16::from(bar.is_some())),
+                            width: content.width,
                             height: 1,
                         },
                         i,

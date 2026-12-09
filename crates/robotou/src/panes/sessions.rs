@@ -115,6 +115,7 @@ pub struct SessionsPane {
     /// Keys go to the filter (after `/`, until Enter or Esc).
     filtering: bool,
     sort: JobSort,
+    content: robotou_core::scrollbar::ScrollContent,
 }
 
 impl Default for SessionsPane {
@@ -137,6 +138,7 @@ impl SessionsPane {
             filter: String::new(),
             filtering: false,
             sort: JobSort::default(),
+            content: robotou_core::scrollbar::ScrollContent::new(),
         }
     }
 
@@ -548,8 +550,7 @@ impl Pane for SessionsPane {
         let total = lines.len();
         let position =
             robotou_core::ScrollPosition::new(total, area.height as usize, self.cursor.top);
-        let content =
-            robotou_core::Scrollbar::new(area, position).map_or(area, |bar| bar.content_area(area));
+        let content = robotou_core::scrollbar::content_area(area, position.total > position.shown);
         render_rows(
             content,
             screen,
@@ -561,7 +562,7 @@ impl Pane for SessionsPane {
             area,
             robotou_core::ScrollPosition::new(total, area.height as usize, self.cursor.top),
             robotou_core::ScrollbarPart::Sessions,
-            Arc::as_ptr(&self.view) as usize as u64,
+            self.content.get(),
             focused,
             screen,
         ) {
@@ -736,6 +737,7 @@ impl Pane for SessionsPane {
             // The highlight stays on the same row when the list changes under it.
             let was = self.selected().map(|item| item.key());
             self.view = Arc::clone(view);
+            self.content.changed();
             if let Some(at) =
                 was.and_then(|key| self.items().iter().position(|item| item.key() == key))
             {

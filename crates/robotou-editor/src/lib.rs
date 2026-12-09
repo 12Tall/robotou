@@ -107,16 +107,19 @@ pub struct EditorPane {
     read_only_warned: bool,
     /// Documentation popup of the last hover request.
     hover: Option<lsp::Hover>,
+    hover_content: robotou_core::scrollbar::ScrollContent,
     /// Where the pointer rested to ask for documentation, until the answer comes.
     pointer_hover: Option<buffer::Pos>,
     /// Completion candidates popup.
     completion: Option<Completion>,
+    completion_content: robotou_core::scrollbar::ScrollContent,
     /// The last completion request was typed by the user (Ctrl+Space): say when nothing came.
     completion_explicit: bool,
     /// Parameter help popup.
     signature: Option<Signature>,
     /// Code actions list.
     actions: Option<Actions>,
+    actions_content: robotou_core::scrollbar::ScrollContent,
     /// The rename prompt, with the new name typed so far.
     rename: Option<String>,
     /// Completions for a buffer without a file (a draft), where no language server can answer.
@@ -179,11 +182,14 @@ impl EditorPane {
             mark_rx,
             read_only_warned: false,
             hover: None,
+            hover_content: robotou_core::scrollbar::ScrollContent::new(),
             pointer_hover: None,
             completion: None,
+            completion_content: robotou_core::scrollbar::ScrollContent::new(),
             completion_explicit: false,
             signature: None,
             actions: None,
+            actions_content: robotou_core::scrollbar::ScrollContent::new(),
             rename: None,
             completer: None,
         }
@@ -1106,16 +1112,15 @@ impl Pane for EditorPane {
             (Some((at, line)), Some(path)) if at == path => Some(*line),
             _ => None,
         };
-        let content_id = (self.active as u64) << 32
-            ^ (&self.buffers[self.active] as *const Buffer as usize as u64);
+        let content_id = self.buffers[self.active].scroll_content.get();
         let total = self.buffers[self.active].line_count();
         let position = robotou_core::ScrollPosition::new(
             total,
             text_area.height as usize,
             self.buffers[self.active].scroll.0,
         );
-        let content_area = robotou_core::Scrollbar::new(text_area, position)
-            .map_or(text_area, |scrollbar| scrollbar.content_area(text_area));
+        let content_area =
+            robotou_core::scrollbar::content_area(text_area, position.total > position.shown);
         let text = &mut self.buffers[self.active];
         let gutter = view::gutter_width(text.line_count());
         let width = (content_area.width as usize)
@@ -1162,12 +1167,12 @@ impl Pane for EditorPane {
                 &hover.text,
                 &mut hover.scroll,
                 focused,
-                content_id,
+                self.hover_content.get(),
                 scrollbars,
             );
         }
         let final_first = text.scroll.0;
-        self.draw_popups(content_area, screen, focused, content_id, scrollbars);
+        self.draw_popups(content_area, screen, focused, scrollbars);
         if let Some(region) = robotou_core::scrollbar::draw(
             text_area,
             robotou_core::ScrollPosition::new(total, height, final_first),
@@ -2777,6 +2782,20 @@ mod find_tests {
             .find(|region| region.part == robotou_core::ScrollbarPart::Hover)
             .expect("hover bar");
         assert!(hover.bar.position.total > hover.bar.position.shown);
+    }
+
+    #[test]
+    fn hover_wraps_at_the_width_left_by_its_scrollbar() {
+        let file = Scratch::file("hover-width.rs", "fn main() {}\n");
+        let mut pane = pane_on(&file.0);
+        let line = format!("{}Z\n", "a".repeat(57));
+        pane.hover = Some(lsp::Hover {
+            text: line.repeat(30),
+            scroll: 0,
+            at: None,
+        });
+        let screen = render(&mut pane, 80, 20);
+        assert!(screen_text(&screen).contains('Z'));
     }
 
     #[test]

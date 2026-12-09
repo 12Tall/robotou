@@ -385,10 +385,9 @@ pub fn hover_popup(
     if width < 6 || area.height < 4 {
         return;
     }
-    let lines = wrap_text(text, usize::from(width - 2));
+    let mut lines = wrap_text(text, usize::from(width - 2));
     let height = (lines.len() as u16 + 2).clamp(3, ROWS).min(area.height);
     let visible = usize::from(height - 2);
-    *scroll = (*scroll).min(lines.len().saturating_sub(visible));
     let ax = anchor.0.clamp(area.x, area.right() - 1);
     let ay = anchor.1.clamp(area.y, area.bottom() - 1);
     let below = ay + 1;
@@ -405,9 +404,12 @@ pub fn hover_popup(
     let block = Block::bordered().title(" documentation ");
     let inner = block.inner(rect);
     block.render(rect, screen);
+    let content = robotou_core::scrollbar::content_area(inner, lines.len() > visible);
+    if content.width != inner.width {
+        lines = wrap_text(text, usize::from(content.width));
+    }
+    *scroll = (*scroll).min(lines.len().saturating_sub(visible));
     let position = robotou_core::ScrollPosition::new(lines.len(), visible, *scroll);
-    let content =
-        robotou_core::Scrollbar::new(inner, position).map_or(inner, |bar| bar.content_area(inner));
     let rows: Vec<Line> = lines
         .iter()
         .skip(*scroll)
@@ -419,7 +421,7 @@ pub fn hover_popup(
         inner,
         position,
         robotou_core::ScrollbarPart::Hover,
-        content_id ^ 0x0048_4f56_4552,
+        content_id,
         focused,
         screen,
     ) {
@@ -436,6 +438,7 @@ pub fn list_popup(
     anchor: (u16, u16),
     title: &str,
     rows: &[String],
+    total: usize,
     top: usize,
     selected: Option<usize>,
     part: robotou_core::ScrollbarPart,
@@ -449,7 +452,7 @@ pub fn list_popup(
     let widest = rows.iter().map(|row| cells::width(row)).max().unwrap_or(0);
     let wanted = widest.max(cells::width(title)) + 4;
     let width = (wanted as u16).min(area.width);
-    let height = ((rows.len().min(crate::complete::MAX_ROWS)) as u16 + 2).min(area.height);
+    let height = ((total.min(crate::complete::MAX_ROWS)) as u16 + 2).min(area.height);
     let ax = anchor.0.clamp(area.x, area.right() - 1);
     let ay = anchor.1.clamp(area.y, area.bottom() - 1);
     let y = if ay + 1 + height <= area.bottom() {
@@ -466,16 +469,15 @@ pub fn list_popup(
     let inner = block.inner(rect);
     block.render(rect, screen);
     let visible = inner.height as usize;
-    let position = robotou_core::ScrollPosition::new(rows.len(), visible, top);
-    let content =
-        robotou_core::Scrollbar::new(inner, position).map_or(inner, |bar| bar.content_area(inner));
+    let position = robotou_core::ScrollPosition::new(total, visible, top);
+    let content = robotou_core::scrollbar::content_area(inner, total > visible);
     let fitted = content.width as usize;
     let lines: Vec<Line> = rows
         .iter()
         .enumerate()
-        .skip(top)
         .take(visible)
-        .map(|(index, row)| {
+        .map(|(offset, row)| {
+            let index = top + offset;
             let text: String = row.chars().take(cells::char_at(row, fitted)).collect();
             let text = pad(&text, fitted);
             if selected == Some(index) {
@@ -632,6 +634,7 @@ mod tests {
             (0, 0),
             "操作",
             &rows,
+            rows.len(),
             0,
             Some(0),
             robotou_core::ScrollbarPart::Completion,

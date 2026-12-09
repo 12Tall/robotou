@@ -45,6 +45,7 @@ pub struct SettingsPane {
     wizard: Option<wizard::Wizard>,
     /// The settings form, shown when no file is being edited as text.
     pub(crate) form: form::Form,
+    form_content: robotou_core::scrollbar::ScrollContent,
 }
 
 impl SettingsPane {
@@ -65,6 +66,7 @@ impl SettingsPane {
             editor_area: Rect::default(),
             wizard: None,
             form: form::Form::new(""),
+            form_content: robotou_core::scrollbar::ScrollContent::new(),
         }
         .with_form()
     }
@@ -520,15 +522,15 @@ impl Pane for SettingsPane {
                     .render(body, buf);
             } else {
                 let position = self.form.scroll_position(body.height as usize);
-                let content = robotou_core::Scrollbar::new(body, position)
-                    .map_or(body, |bar| bar.content_area(body));
+                let content =
+                    robotou_core::scrollbar::content_area(body, position.total > position.shown);
                 self.editor_area = Rect::new(0, 2, content.width, content.height);
                 self.form.render(content, (area.x, area.y), buf, focused);
                 if let Some(region) = robotou_core::scrollbar::draw(
                     body,
                     self.form.scroll_position(body.height as usize),
                     robotou_core::ScrollbarPart::SettingsForm,
-                    &self.form as *const _ as usize as u64,
+                    self.form_content.get(),
                     focused,
                     buf,
                 ) {
@@ -640,6 +642,7 @@ impl Pane for SettingsPane {
             || (self.document.is_some() && (self.help || self.editor.wants_esc()))
     }
     fn handle_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
+        self.form_content.changed();
         if self.error.is_some() {
             match key.code {
                 KeyCode::Esc => self.error = None,
