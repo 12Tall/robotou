@@ -1158,6 +1158,7 @@ fn path_argument(id: &str, rest: &str) -> Option<PathArgument> {
         "files.new_folder" => Some(make(String::new(), rest, true, PathSource::Workspace)),
         "sql.connect" | "sql.create" => Some(make(String::new(), rest, false, PathSource::Sql)),
         "workspace.open" => Some(make(String::new(), rest, true, PathSource::LocalCwd)),
+        "files.download_marked" => Some(make(String::new(), rest, true, PathSource::LocalCwd)),
         "files.upload" | "files.download" => {
             let (before, path) = match parsed.first().filter(|word| word.value == "--overwrite") {
                 Some(flag) => {
@@ -1176,6 +1177,7 @@ fn path_argument(id: &str, rest: &str) -> Option<PathArgument> {
         }
         "files.rename" => (!parsed.iter().any(|word| word.value == "--to"))
             .then(|| make(String::new(), rest, false, PathSource::Workspace)),
+        "files.move_marked" => Some(make(String::new(), rest, true, PathSource::Workspace)),
         "files.move" => match parsed.iter().find(|word| word.value == "--into") {
             Some(flag) => {
                 let tail = &rest[flag.range.end..];
@@ -1322,6 +1324,12 @@ mod path_tests {
             path_argument("sql.connect", "database.db").unwrap().source,
             PathSource::Sql
         );
+        let moved = path_argument("files.move_marked", "folder").unwrap();
+        assert_eq!(moved.source, PathSource::Workspace);
+        assert!(moved.folders_only);
+        let downloaded = path_argument("files.download_marked", "folder").unwrap();
+        assert_eq!(downloaded.source, PathSource::LocalCwd);
+        assert!(downloaded.folders_only);
     }
 
     #[test]
