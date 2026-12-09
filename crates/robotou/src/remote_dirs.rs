@@ -81,11 +81,11 @@ impl RemoteDirs {
 }
 
 /// The completions of `typed` (a folder on the host being typed) from the folders of the folder
-/// it is in, or `None` while that folder's listing is on its way.
-pub fn complete(dirs: &mut RemoteDirs, typed: &str, limit: usize) -> Option<Vec<String>> {
+/// it is in, and whether it already names that listed folder. `None` means its listing is pending.
+pub fn complete(dirs: &mut RemoteDirs, typed: &str, limit: usize) -> Option<(Vec<String>, bool)> {
     let typed = typed.trim_matches('"');
     if typed == "~" {
-        return Some(vec!["~/".into()]);
+        return Some((vec!["~/".into()], false));
     }
     let (dir, prefix) = match typed.rfind('/') {
         Some(i) => (&typed[..=i], &typed[i + 1..]),
@@ -98,13 +98,14 @@ pub fn complete(dirs: &mut RemoteDirs, typed: &str, limit: usize) -> Option<Vec<
         .filter(|n| n.starts_with(prefix) && (show_hidden || !n.starts_with('.')))
         .collect();
     names.sort_by_key(|n| n.to_lowercase());
-    Some(
+    Some((
         names
             .into_iter()
             .take(limit)
             .map(|n| format!("{dir}{n}/"))
             .collect(),
-    )
+        typed.ends_with('/'),
+    ))
 }
 
 /// The real lister: one connection to the host's robotou server, made at the first listing.

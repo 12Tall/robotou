@@ -1,5 +1,14 @@
 //! Parsing of command-line input such as `open "my file.rs"`.
 
+use std::ops::Range;
+
+/// One parsed word and the bytes it occupies in the source text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Word {
+    pub value: String,
+    pub range: Range<usize>,
+}
+
 /// Splits a command-line string into a command name and its arguments.
 ///
 /// A leading `/` is optional. Arguments are separated by whitespace; double or single quotes
@@ -11,10 +20,36 @@
 /// assert_eq!(args, vec!["src/main.rs"]);
 /// ```
 pub fn parse_cmdline(line: &str) -> Option<(String, Vec<String>)> {
-    let words = split_words(line.trim().strip_prefix('/').unwrap_or(line.trim()));
-    let mut iter = words.into_iter();
+    let words = words(line);
+    let mut iter = words.into_iter().map(|word| word.value);
     let name = iter.next()?;
     Some((name, iter.collect()))
+}
+
+/// Parses words while retaining their byte ranges. The same parser is used for execution and
+/// for finding the argument currently being completed.
+pub fn words(line: &str) -> Vec<Word> {
+    let start = command_start(line);
+    split_words(&line[start..], start)
+}
+
+/// Parses a fragment that contains arguments but no command name. A leading `/` is data here.
+pub fn fragment_words(text: &str) -> Vec<Word> {
+    split_words(text, 0)
+}
+
+/// Byte where the text after the first `count` words begins. Leading separators are included in
+/// the prefix; trailing whitespace remains in the returned tail.
+pub fn rest_start(line: &str, count: usize) -> usize {
+    let parsed = words(line);
+    let Some(word) = parsed.get(count.saturating_sub(1)) else {
+        return line.len();
+    };
+    let mut at = word.range.end;
+    while let Some(c) = line[at..].chars().next().filter(|c| c.is_whitespace()) {
+        at += c.len_utf8();
+    }
+    at
 }
 
 /// The text after the first `words` words, trimmed, exactly as typed: the argument of a raw
@@ -24,15 +59,28 @@ pub fn parse_cmdline(line: &str) -> Option<(String, Vec<String>)> {
 /// let rest = robotou_core::cmdline::rest_after("sql filter name = 'x'", 2);
 /// assert_eq!(rest, "name = 'x'");
 /// ```
-pub fn rest_after(line: &str, words: usize) -> &str {
-    let mut rest = line.trim();
-    rest = rest.strip_prefix('/').unwrap_or(rest);
-    for _ in 0..words {
-        rest = rest
-            .split_once(char::is_whitespace)
-            .map_or("", |(_, after)| after.trim_start());
+pub fn rest_after(line: &str, count: usize) -> &str {
+    line.get(rest_start(line, count)..).unwrap_or("").trim()
+}
+
+/// Quotes one command-line argument so parsing returns it unchanged.
+pub fn quote_arg(value: &str) -> String {
+    if !value
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '\'' | '"'))
+    {
+        return value.to_string();
     }
-    rest.trim()
+    let mut quoted = String::with_capacity(value.len() + 2);
+    quoted.push('"');
+    for c in value.chars() {
+        if matches!(c, '\\' | '"') {
+            quoted.push('\\');
+        }
+        quoted.push(c);
+    }
+    quoted.push('"');
+    quoted
 }
 
 /// A typed path with `~/` (or a lone `~`) read as the home folder; other paths are kept as they
@@ -48,33 +96,57 @@ pub fn expand_home(text: &str) -> std::path::PathBuf {
     }
 }
 
-fn split_words(text: &str) -> Vec<String> {
+fn command_start(line: &str) -> usize {
+    let mut at = 0;
+    while let Some(c) = line[at..].chars().next().filter(|c| c.is_whitespace()) {
+        at += c.len_utf8();
+    }
+    if line[at..].starts_with('/') {
+        at += 1;
+    }
+    at
+}
+
+fn split_words(text: &str, offset: usize) -> Vec<Word> {
     let mut words = Vec::new();
     let mut current = String::new();
-    let mut in_word = false;
+    let mut start = None;
     let mut quote: Option<char> = None;
-    for c in text.chars() {
+    let mut chars = text.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
         match quote {
+            Some('"') if c == '\\' => match chars.peek().copied() {
+                Some((_, next @ ('\\' | '"'))) => {
+                    chars.next();
+                    current.push(next);
+                }
+                _ => current.push(c),
+            },
             Some(q) if c == q => quote = None,
             Some(_) => current.push(c),
             None if c == '"' || c == '\'' => {
+                start.get_or_insert(at);
                 quote = Some(c);
-                in_word = true;
             }
             None if c.is_whitespace() => {
-                if in_word {
-                    words.push(std::mem::take(&mut current));
-                    in_word = false;
+                if let Some(from) = start.take() {
+                    words.push(Word {
+                        value: std::mem::take(&mut current),
+                        range: offset + from..offset + at,
+                    });
                 }
             }
             None => {
+                start.get_or_insert(at);
                 current.push(c);
-                in_word = true;
             }
         }
     }
-    if in_word {
-        words.push(current);
+    if let Some(from) = start {
+        words.push(Word {
+            value: current,
+            range: offset + from..offset + text.len(),
+        });
     }
     words
 }
@@ -113,6 +185,14 @@ mod tests {
     }
 
     #[test]
+    fn word_ranges_preserve_compound_trailing_spaces() {
+        let line = "files move data --into ";
+        assert_eq!(&line[rest_start(line, 2)..], "data --into ");
+        let line = "sql export csv ";
+        assert_eq!(&line[rest_start(line, 2)..], "csv ");
+    }
+
+    #[test]
     fn quotes_group_words() {
         let (name, args) = parse_cmdline(r#"open "my notes/a b.txt""#).unwrap();
         assert_eq!(name, "open");
@@ -121,6 +201,35 @@ mod tests {
         assert_eq!(args, vec!["run", "echo hi", "x"]);
         let (_, args) = parse_cmdline(r#"/x "" y"#).unwrap();
         assert_eq!(args, vec!["", "y"]);
+    }
+
+    #[test]
+    fn every_palette_path_round_trips_through_quoting() {
+        let fixed = [
+            "plain",
+            "two words",
+            "O'Brien.txt",
+            "a\"b'c.txt",
+            r"C:\\Users\\me\\a b.txt",
+            "--leading-dash",
+        ];
+        for value in fixed
+            .into_iter()
+            .map(str::to_string)
+            .chain((0..128).map(|n| {
+                let pieces = ["a b", "'", "\"", "\\", "--", "中"];
+                format!(
+                    "{}{}{}",
+                    pieces[n % pieces.len()],
+                    n,
+                    pieces[(n * 5 + 1) % pieces.len()]
+                )
+            }))
+        {
+            let line = format!("open {}", quote_arg(&value));
+            let (_, args) = parse_cmdline(&line).unwrap();
+            assert_eq!(args, [value], "{line}");
+        }
     }
 
     #[test]

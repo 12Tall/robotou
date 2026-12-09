@@ -496,6 +496,10 @@ fn expand_home(text: &str) -> PathBuf {
     }
 }
 
+fn attachment_path_field(path: &str) -> Field {
+    Field::path(path)
+}
+
 /// A file name that is safe to write: no folders, no leading dot.
 fn safe_file_name(name: &str) -> String {
     let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
@@ -1358,7 +1362,7 @@ impl MailPane {
         if path.exists() {
             let p = path.display().to_string();
             self.warn(t!("{p} exists; choose another name", p));
-            reading.save = Some((n, Field::line(&p)));
+            reading.save = Some((n, attachment_path_field(&p)));
             return;
         }
         let p = path.display().to_string();
@@ -1492,13 +1496,15 @@ impl MailPane {
 
     fn read_key(&mut self, mut reading: Box<Reading>, key: &KeyEvent) -> Handled {
         if reading.save.is_some() {
-            match key.code {
-                KeyCode::Enter => self.save_attachment(&mut reading),
-                KeyCode::Esc => reading.save = None,
-                _ => {
-                    if let Some((_, f)) = &mut reading.save {
-                        f.key(key);
-                    }
+            let field_took = reading
+                .save
+                .as_mut()
+                .is_some_and(|(_, field)| field.key(key));
+            if !field_took {
+                match key.code {
+                    KeyCode::Enter => self.save_attachment(&mut reading),
+                    KeyCode::Esc => reading.save = None,
+                    _ => {}
                 }
             }
             if let Some(open) = self.open_mut() {
@@ -1565,7 +1571,10 @@ impl MailPane {
                         .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
                         .unwrap_or_default();
                     let name = safe_file_name(&reading.message.attachments[0].name);
-                    reading.save = Some((0, Field::line(&dir.join(name).display().to_string())));
+                    reading.save = Some((
+                        0,
+                        attachment_path_field(&dir.join(name).display().to_string()),
+                    ));
                 }
             }
             KeyCode::Char(c @ '1'..='9') if reading.save.is_none() => {
@@ -1578,7 +1587,8 @@ impl MailPane {
                             .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
                             .unwrap_or_default();
                         let path = dir.join(safe_file_name(&a.name));
-                        reading.save = Some((n, Field::line(&path.display().to_string())));
+                        reading.save =
+                            Some((n, attachment_path_field(&path.display().to_string())));
                     }
                     None => self.warn(t!("no attachment {n}", n = n + 1)),
                 }
@@ -2443,6 +2453,19 @@ impl Pane for MailPane {
             (Some(row), Some(cursor)) => render_rows(area, buf, lines, row, cursor),
             _ => render_text(area, buf, lines),
         }
+        let caret = robotou_core::caret::position(buf, area);
+        if let (Some(caret), State::Open(open)) = (caret, &mut self.state) {
+            if let View::Read(reading) = &mut open.view {
+                if let Some((_, field)) = &mut reading.save {
+                    field.suggestions.render(
+                        area,
+                        Rect::new(area.x, caret.y, area.width, 1),
+                        (area.x, area.y),
+                        buf,
+                    );
+                }
+            }
+        }
     }
 
     fn handle_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
@@ -2456,6 +2479,28 @@ impl Pane for MailPane {
     /// The folder and message lists take clicks and the wheel (a double click opens, as Enter
     /// does); the wheel scrolls a message being read. Forms and questions take keys only.
     fn handle_mouse(&mut self, ev: MouseEvent, ctx: &mut Ctx) -> Handled {
+        if let State::Open(open) = &mut self.state {
+            if let View::Read(reading) = &mut open.view {
+                if let Some((_, field)) = &mut reading.save {
+                    match field.suggestions.mouse(&ev) {
+                        robotou_core::suggest::Action::Accept(candidate) => {
+                            field.set(&candidate.value);
+                            let cwd = std::env::current_dir().unwrap_or_default();
+                            if candidate.folder {
+                                field
+                                    .suggestions
+                                    .path_after_folder(&field.text, &cwd, false);
+                            } else {
+                                field.suggestions.close();
+                            }
+                            return Handled::Yes;
+                        }
+                        robotou_core::suggest::Action::Consumed => return Handled::Yes,
+                        robotou_core::suggest::Action::Ignored => {}
+                    }
+                }
+            }
+        }
         // Each folder or message is one row whatever the width.
         let (_, selected_line) = self.lines(80);
         if self.part == Part::Panel {
@@ -2653,7 +2698,14 @@ impl MailPane {
     }
 
     fn tick_mail(&mut self) -> bool {
-        let followed = self.follow_keyring() | self.follow_saves();
+        let mut followed = self.follow_keyring() | self.follow_saves();
+        if let State::Open(open) = &mut self.state {
+            if let View::Read(reading) = &mut open.view {
+                if let Some((_, field)) = &mut reading.save {
+                    followed |= field.poll_suggestions();
+                }
+            }
+        }
         if let State::Unlocking(rx, typed) = &self.state {
             match rx.try_recv() {
                 Ok(Ok(mut vault)) => {
@@ -2778,7 +2830,23 @@ impl MailPane {
                     ("A", "add account"),
                     ("L", "lock"),
                 ],
-                View::Read(r) if r.save.is_some() => &[("Enter", "save"), ("Esc", "cancel")],
+                View::Read(r)
+                    if r.save
+                        .as_ref()
+                        .is_some_and(|(_, field)| field.suggestions.is_open()) =>
+                {
+                    &[
+                        ("↑↓", "choose"),
+                        ("Tab", "fill in"),
+                        ("Enter", "choose"),
+                        ("Esc", "close"),
+                    ]
+                }
+                View::Read(r) if r.save.is_some() => &[
+                    ("Ctrl+Space", "complete"),
+                    ("Enter", "save"),
+                    ("Esc", "cancel"),
+                ],
                 View::Read(_) => &[
                     ("r", "reply"),
                     ("R", "reply all"),

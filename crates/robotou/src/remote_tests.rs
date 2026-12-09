@@ -8256,6 +8256,17 @@ fn the_palette_reads_aliases_once_until_it_closes() {
 }
 
 #[test]
+fn a_complete_remote_folder_is_not_replaced_by_tab() {
+    let (mut app, _) = app_with(probe_ok());
+    app.remote.open_dir_lister = fake_dir_lister;
+    app.execute("cmdline.prefill", vec!["remote open dev src/".to_string()])
+        .unwrap();
+    assert_eq!(suggestions_when(&mut app, 2).len(), 2);
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(cmdline_text(&app), "remote open dev src/");
+}
+
+#[test]
 fn remote_open_completes_hosts_then_folders_on_the_host() {
     let (mut app, _) = app_with(probe_ok());
     app.remote.open_dir_lister = fake_dir_lister;
@@ -8272,8 +8283,17 @@ fn remote_open_completes_hosts_then_folders_on_the_host() {
     let all = suggestions_when(&mut app, 2);
     let labels: Vec<&str> = all.iter().map(|(l, _)| l.as_str()).collect();
     assert_eq!(labels, ["docs/", "src/"]);
-    type_text(&mut app, "src/");
+    type_text(&mut app, "s");
+    assert_eq!(suggestions_when(&mut app, 1)[0].0, "src/");
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(cmdline_text(&app), "remote open dev src/");
     let inner = suggestions_when(&mut app, 2);
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(
+        cmdline_text(&app),
+        "remote open dev src/",
+        "a second Tab does not enter an unchosen child"
+    );
     assert_eq!(
         inner,
         [
