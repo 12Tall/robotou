@@ -7,9 +7,10 @@
 use std::path::{Path, PathBuf};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use robotou_core::cmdline::parse_cmdline;
+use robotou_core::cmdline::{fragment_words, parse_cmdline, quote_arg, rest_start, words};
 use robotou_core::command::Resolved;
 use robotou_core::i18n::tr;
+use robotou_core::suggest::{Candidate, SuggestionList};
 use robotou_core::t;
 use serde::{Deserialize, Serialize};
 
@@ -42,6 +43,8 @@ pub struct PaletteState {
     /// The highlight was moved with the keys or the wheel: Enter takes that row even where it
     /// would otherwise run what is typed.
     pub arrowed: bool,
+    /// A folder was just filled: its children are visible but none is highlighted yet.
+    pub path_unhighlighted: bool,
     /// Once a command is typed out: its name, arguments and title.
     pub signature: Option<String>,
     /// Whether Enter runs the typed command line rather than the highlighted value (an
@@ -53,6 +56,34 @@ pub struct PaletteState {
     pub notice: Option<String>,
     /// Hosts read for `remote open`, kept until this palette closes.
     host_choices: Option<Vec<HostChoice>>,
+    /// Local path work for command arguments. The palette keeps its own rows and drawing.
+    path_suggestions: SuggestionList,
+    path_context: Option<PathContext>,
+}
+
+#[derive(Debug, Clone)]
+struct PathContext {
+    head: String,
+    before: String,
+    typed: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PathSource {
+    /// Relative to the workspace root; on a host, use its backend.
+    Workspace,
+    /// Relative to this process's working directory, always on this machine.
+    LocalCwd,
+    /// SQL uses the workspace host remotely and this process's working directory locally.
+    Sql,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PathArgument {
+    before: String,
+    typed: String,
+    folders_only: bool,
+    source: PathSource,
 }
 
 impl PaletteState {
@@ -187,6 +218,8 @@ pub struct Row {
     pub detail: String,
     /// A command's key, at the right.
     pub key: String,
+    /// This value is a folder, independently of how accepting the row is represented.
+    pub path_folder: bool,
     pub action: Action,
 }
 
@@ -231,10 +264,12 @@ impl App {
         st.rows.clear();
         st.selected = 0;
         st.arrowed = false;
+        st.path_unhighlighted = false;
         st.signature = None;
         st.typed_wins = false;
         st.loading = false;
         st.notice = None;
+        st.path_context = None;
         let query = st.query();
         match st.scope() {
             Scope::Help => st.rows = help_rows(),
@@ -246,6 +281,7 @@ impl App {
                         label: t!("Go to line {place}", place),
                         detail: String::new(),
                         key: String::new(),
+                        path_folder: false,
                         action: Action::GotoLine(place.to_string()),
                     });
                 }
@@ -275,6 +311,7 @@ impl App {
             label: tr(title).to_string(),
             detail,
             key: self.chord_of(&spec.id.0),
+            path_folder: false,
             action: Action::Command {
                 id: spec.id.0.clone(),
                 line,
@@ -316,6 +353,7 @@ impl App {
             label: name,
             detail: folder,
             key: String::new(),
+            path_folder: false,
             action: Action::File(path.to_path_buf()),
         }
     }
@@ -379,6 +417,7 @@ impl App {
                         label: name,
                         detail: tr(what).to_string(),
                         key: String::new(),
+                        path_folder: false,
                         action: Action::Setting(section, key),
                     });
                 }
@@ -438,6 +477,7 @@ impl App {
                     label: symbol.name.clone(),
                     detail,
                     key: format!(":{}", symbol.pos.line + 1),
+                    path_folder: false,
                     action: Action::Jump(path.clone(), symbol.pos),
                 }
             })
@@ -469,7 +509,7 @@ impl App {
     /// for its argument.
     fn command_rows(&mut self, st: &mut PaletteState, query: &str) {
         let scope = self.focused_kind().scope();
-        let words: Vec<String> = query.split_whitespace().map(str::to_string).collect();
+        let words: Vec<String> = words(query).into_iter().map(|word| word.value).collect();
         // A name that a longer one starts with (`git` of `git commit`) is still a search.
         let typed = query.trim();
         let longer = self
@@ -540,82 +580,102 @@ impl App {
 
     /// Values for the argument being typed after command `id`, which took `used` words.
     fn value_rows(&mut self, st: &mut PaletteState, id: &str, query: &str, used: usize) {
-        let rest = robotou_core::cmdline::rest_after(query, used);
-        let head = if rest.is_empty() {
-            query.to_string()
-        } else {
-            query.trim_end()[..query.trim_end().len() - rest.len()].to_string()
-        };
-        let values: Vec<(String, String)> = match id {
-            "remote.open" => {
-                let spaced = query.ends_with(char::is_whitespace);
-                let host_typed = rest.contains(char::is_whitespace) || spaced && !rest.is_empty();
-                let choices = st.host_choices.get_or_insert_with(|| self.remote.choices());
-                // A host typed in full, or a folder typed by hand, runs as typed.
-                let known = choices.iter().any(|h| {
-                    h.destination == rest.trim() || h.profile.as_deref() == Some(rest.trim())
-                });
-                st.typed_wins = host_typed || known;
-                self.remote_open_completions(choices, &head, rest, spaced)
-            }
-            _ => {
-                let typed = rest.trim_matches('"');
-                let values: Vec<String> = match id {
-                    "editor.open" => {
-                        // A path of its own (`/tmp/x`, `~/notes`) is opened as typed.
-                        st.typed_wins = Path::new(typed).is_absolute()
-                            || typed.starts_with('~')
-                            || typed.starts_with("./");
-                        match self.palette_file_list() {
-                            Some(files) => goto_matches(files, typed)
-                                .into_iter()
-                                .take(MAX_ROWS)
-                                // Forward slashes on every system: they work everywhere and need
-                                // no escaping on the line.
-                                .map(|i| files[i].to_string_lossy().replace('\\', "/"))
-                                .collect(),
-                            None => Vec::new(),
-                        }
-                    }
-                    "workspace.open" => {
-                        st.typed_wins = !typed.is_empty();
-                        crate::workspaces::folder_completions(typed, MAX_ROWS)
-                    }
-                    "plugins.picked" => match &self.plugins.picking {
-                        Some(picking) => {
-                            st.signature = Some(picking.title.clone());
-                            let typed = typed.to_lowercase();
-                            picking
-                                .items
-                                .iter()
-                                .filter(|i| i.to_lowercase().contains(&typed))
-                                .take(MAX_ROWS)
-                                .cloned()
-                                .collect()
-                        }
-                        None => Vec::new(),
-                    },
-                    "tab.goto" => self
-                        .ws
-                        .tabs
-                        .iter()
-                        .map(|tab| tab.name.clone())
-                        .filter(|name| name.starts_with(typed) && name != typed)
-                        .collect(),
-                    _ => Vec::new(),
+        let rest_at = rest_start(query, used);
+        let head = query[..rest_at].to_string();
+        let rest = &query[rest_at..];
+        if let Some(path) = path_argument(id, rest) {
+            st.typed_wins = true;
+            st.path_context = Some(PathContext {
+                head,
+                before: path.before,
+                typed: path.typed.clone(),
+            });
+            let on_host = self.remote.workspace.is_some()
+                && matches!(path.source, PathSource::Workspace | PathSource::Sql);
+            if on_host {
+                st.path_suggestions.workspace_path(
+                    &path.typed,
+                    self.listed_files(),
+                    path.folders_only,
+                    false,
+                );
+            } else {
+                let cwd = if path.source == PathSource::Workspace {
+                    self.files_root()
+                } else {
+                    std::env::current_dir().unwrap_or_default()
                 };
-                values
-                    .into_iter()
-                    .map(|value| {
-                        let quoted = if value.contains(char::is_whitespace) {
-                            format!("\"{value}\"")
-                        } else {
-                            value.clone()
-                        };
-                        (format!("{head}{quoted}"), value)
-                    })
-                    .collect()
+                st.path_suggestions
+                    .path(&path.typed, &cwd, path.folders_only);
             }
+            return;
+        }
+        if id == "remote.open" {
+            let spaced = query.ends_with(char::is_whitespace);
+            let host_typed = rest.contains(char::is_whitespace) || spaced && !rest.is_empty();
+            let choices = st.host_choices.get_or_insert_with(|| self.remote.choices());
+            let known = choices
+                .iter()
+                .any(|h| h.destination == rest.trim() || h.profile.as_deref() == Some(rest.trim()));
+            st.typed_wins = host_typed || known;
+            let (values, whole_folder) = self.remote_open_completions(choices, &head, rest, spaced);
+            st.path_unhighlighted |= whole_folder;
+            st.rows = values
+                .into_iter()
+                .map(|(line, label, folder)| Row {
+                    group: Group::Values,
+                    label,
+                    detail: String::new(),
+                    key: String::new(),
+                    path_folder: folder,
+                    action: if line.ends_with(' ') || folder {
+                        Action::Fill(format!(">{line}"))
+                    } else {
+                        Action::Line(line)
+                    },
+                })
+                .collect();
+            return;
+        }
+        let values: Vec<(String, String)> = {
+            let typed = rest.trim_matches('"');
+            let values: Vec<String> = match id {
+                "editor.open" => match self.palette_file_list() {
+                    Some(files) => goto_matches(files, typed)
+                        .into_iter()
+                        .take(MAX_ROWS)
+                        .map(|i| files[i].to_string_lossy().replace('\\', "/"))
+                        .collect(),
+                    None => Vec::new(),
+                },
+                "workspace.open" => unreachable!("paths handled above"),
+                "plugins.picked" => match &self.plugins.picking {
+                    Some(picking) => {
+                        st.signature = Some(picking.title.clone());
+                        let typed = typed.to_lowercase();
+                        picking
+                            .items
+                            .iter()
+                            .filter(|i| i.to_lowercase().contains(&typed))
+                            .take(MAX_ROWS)
+                            .cloned()
+                            .collect()
+                    }
+                    None => Vec::new(),
+                },
+                "tab.goto" => self
+                    .ws
+                    .tabs
+                    .iter()
+                    .map(|tab| tab.name.clone())
+                    .filter(|name| name.starts_with(typed) && name != typed)
+                    .collect(),
+                _ => Vec::new(),
+            };
+            values
+                .into_iter()
+                .map(|value| (format!("{head}{}", quote_arg(&value)), value))
+                .collect()
         };
         st.rows = values
             .into_iter()
@@ -624,12 +684,46 @@ impl App {
                 label,
                 detail: String::new(),
                 key: String::new(),
+                path_folder: false,
                 // A line that ends in a space has another argument to come.
                 action: if line.ends_with(' ') {
                     Action::Fill(format!(">{line}"))
                 } else {
                     Action::Line(line)
                 },
+            })
+            .collect();
+    }
+
+    fn set_palette_path_rows(
+        &self,
+        st: &mut PaletteState,
+        head: &str,
+        before: &str,
+        typed: &str,
+        candidates: Vec<Candidate>,
+        whole: bool,
+    ) {
+        st.path_unhighlighted |= whole;
+        st.rows = candidates
+            .into_iter()
+            .filter(|candidate| candidate.value != typed)
+            .take(MAX_ROWS)
+            .map(|candidate| {
+                let quoted = quote_arg(&candidate.value);
+                let line = format!("{head}{before}{quoted}");
+                Row {
+                    group: Group::Values,
+                    label: candidate.value.clone(),
+                    detail: String::new(),
+                    key: String::new(),
+                    path_folder: candidate.folder,
+                    action: if candidate.folder {
+                        Action::Fill(format!(">{line}"))
+                    } else {
+                        Action::Line(line)
+                    },
+                }
             })
             .collect();
     }
@@ -679,8 +773,10 @@ impl App {
                 self.run_cmdline(&line);
             }
             Action::Fill(text) => {
+                let folder = row.path_folder;
                 st.set_text(&text);
                 self.refresh_palette(&mut st);
+                st.path_unhighlighted = folder;
                 self.mode = Mode::Palette(st);
             }
             Action::File(path) => {
@@ -710,6 +806,9 @@ impl App {
 
     /// Tab: puts the highlighted row in the box, to add arguments to it.
     fn fill_palette_row(&mut self, st: &mut PaletteState) {
+        if st.path_unhighlighted {
+            return;
+        }
         let Some(row) = st.rows.get(st.selected) else {
             return;
         };
@@ -731,8 +830,10 @@ impl App {
             Action::Fill(text) => text.clone(),
             _ => return,
         };
+        let folder = row.path_folder;
         st.set_text(&text);
         self.refresh_palette(st);
+        st.path_unhighlighted = folder;
     }
 
     /// Keys of the open palette.
@@ -751,6 +852,11 @@ impl App {
         let mut edited = false;
         match key.code {
             KeyCode::Esc => return,
+            KeyCode::Char(' ') if ctrl => {
+                self.palette_files = None;
+                self.palette_remote_dirs = None;
+                self.refresh_palette(&mut st);
+            }
             KeyCode::Enter => {
                 let selected = st.selected;
                 self.run_palette_row(st, selected);
@@ -758,19 +864,31 @@ impl App {
             }
             KeyCode::Tab => self.fill_palette_row(&mut st),
             KeyCode::Up | KeyCode::BackTab if count > 0 => {
-                st.selected = (st.selected + count - 1) % count;
+                st.selected = if st.path_unhighlighted {
+                    count - 1
+                } else {
+                    (st.selected + count - 1) % count
+                };
+                st.path_unhighlighted = false;
                 st.arrowed = true;
             }
             KeyCode::Down if count > 0 => {
-                st.selected = (st.selected + 1) % count;
+                st.selected = if st.path_unhighlighted {
+                    0
+                } else {
+                    (st.selected + 1) % count
+                };
+                st.path_unhighlighted = false;
                 st.arrowed = true;
             }
             KeyCode::PageUp if count > 0 => {
                 st.selected = st.selected.saturating_sub(PAGE);
+                st.path_unhighlighted = false;
                 st.arrowed = true;
             }
             KeyCode::PageDown if count > 0 => {
                 st.selected = (st.selected + PAGE).min(count - 1);
+                st.path_unhighlighted = false;
                 st.arrowed = true;
             }
             KeyCode::Left => st.cursor = st.cursor.saturating_sub(1),
@@ -826,6 +944,7 @@ impl App {
             let count = st.rows.len();
             if count > 0 {
                 st.selected = st.selected.saturating_add_signed(delta).min(count - 1);
+                st.path_unhighlighted = false;
                 st.arrowed = true;
             }
         }
@@ -839,6 +958,32 @@ impl App {
             self.palette_symbols = None;
             return false;
         }
+        let path_answer = match &mut self.mode {
+            Mode::Palette(st) => st.path_context.clone().and_then(|context| {
+                st.path_suggestions.poll(&context.typed).then(|| {
+                    (
+                        context,
+                        st.path_suggestions.candidates().to_vec(),
+                        st.path_suggestions.is_whole_value(),
+                    )
+                })
+            }),
+            _ => None,
+        };
+        if let Some((context, candidates, whole)) = path_answer {
+            if let Mode::Palette(mut st) = std::mem::take(&mut self.mode) {
+                self.set_palette_path_rows(
+                    &mut st,
+                    &context.head,
+                    &context.before,
+                    &context.typed,
+                    candidates,
+                    whole,
+                );
+                self.mode = Mode::Palette(st);
+            }
+            return true;
+        }
         // `|`, not `||`: both are polled.
         let arrived = self
             .palette_files
@@ -850,12 +995,14 @@ impl App {
                 .is_some_and(crate::remote_dirs::RemoteDirs::poll);
         if arrived {
             if let Mode::Palette(mut st) = std::mem::take(&mut self.mode) {
-                let (selected, arrowed) = (st.selected, st.arrowed);
+                let (selected, arrowed, path_unhighlighted) =
+                    (st.selected, st.arrowed, st.path_unhighlighted);
                 self.refresh_palette(&mut st);
                 if arrowed && selected < st.rows.len() {
                     st.selected = selected;
                     st.arrowed = true;
                 }
+                st.path_unhighlighted |= path_unhighlighted;
                 self.mode = Mode::Palette(st);
             }
         }
@@ -975,9 +1122,106 @@ fn help_rows() -> Vec<Row> {
         },
         detail: tr(what).to_string(),
         key: String::new(),
+        path_folder: false,
         action: Action::Fill(prefix.to_string()),
     })
     .collect()
+}
+
+/// The path argument currently being typed and the same resolution policy its command uses.
+fn path_argument(id: &str, rest: &str) -> Option<PathArgument> {
+    let parsed = fragment_words(rest);
+    let decoded = |text: &str| {
+        let values: Vec<String> = fragment_words(text)
+            .into_iter()
+            .map(|word| word.value)
+            .collect();
+        values.join(" ")
+    };
+    let make = |before: String, text: &str, folders_only, source| PathArgument {
+        before,
+        typed: decoded(text),
+        folders_only,
+        source,
+    };
+    match id {
+        "editor.open" | "file.preview" | "file.open_outside" => {
+            let typed = decoded(rest);
+            let path_like = Path::new(&typed).is_absolute()
+                || typed.starts_with('~')
+                || typed.starts_with("./")
+                || typed.starts_with(".\\")
+                || typed.contains(['/', '\\']);
+            path_like.then(|| make(String::new(), rest, false, PathSource::Workspace))
+        }
+        "files.new_file" => Some(make(String::new(), rest, false, PathSource::Workspace)),
+        "files.new_folder" => Some(make(String::new(), rest, true, PathSource::Workspace)),
+        "sql.connect" | "sql.create" => Some(make(String::new(), rest, false, PathSource::Sql)),
+        "workspace.open" => Some(make(String::new(), rest, true, PathSource::LocalCwd)),
+        "files.download_marked" => Some(make(String::new(), rest, true, PathSource::LocalCwd)),
+        "files.upload" | "files.download" => {
+            let (before, path) = match parsed.first().filter(|word| word.value == "--overwrite") {
+                Some(flag) => {
+                    let tail = &rest[flag.range.end..];
+                    if !tail.starts_with(char::is_whitespace) {
+                        return None;
+                    }
+                    let at = tail
+                        .find(|c: char| !c.is_whitespace())
+                        .map_or(rest.len(), |n| flag.range.end + n);
+                    (rest[..at].to_string(), &rest[at..])
+                }
+                None => (String::new(), rest),
+            };
+            Some(make(before, path, false, PathSource::LocalCwd))
+        }
+        "files.rename" => (!parsed.iter().any(|word| word.value == "--to"))
+            .then(|| make(String::new(), rest, false, PathSource::Workspace)),
+        "files.move_marked" => Some(make(String::new(), rest, true, PathSource::Workspace)),
+        "files.move" => match parsed.iter().find(|word| word.value == "--into") {
+            Some(flag) => {
+                let tail = &rest[flag.range.end..];
+                if !tail.starts_with(char::is_whitespace) {
+                    return None;
+                }
+                let at = tail
+                    .find(|c: char| !c.is_whitespace())
+                    .map_or(rest.len(), |n| flag.range.end + n);
+                Some(make(
+                    rest[..at].to_string(),
+                    &rest[at..],
+                    true,
+                    PathSource::Workspace,
+                ))
+            }
+            None => Some(make(String::new(), rest, false, PathSource::Workspace)),
+        },
+        "sql.export" => {
+            let format = parsed.first()?;
+            let tail = &rest[format.range.end..];
+            if !tail.starts_with(char::is_whitespace) {
+                return None;
+            }
+            let at = tail
+                .find(|c: char| !c.is_whitespace())
+                .map_or(rest.len(), |n| format.range.end + n);
+            Some(make(
+                rest[..at].to_string(),
+                &rest[at..],
+                false,
+                PathSource::LocalCwd,
+            ))
+        }
+        "debug.start" => {
+            let has_more = parsed.get(1).is_some()
+                || parsed.first().is_some_and(|word| {
+                    word.range.end < rest.len()
+                        && rest[word.range.end..].chars().any(char::is_whitespace)
+                });
+            (!has_more).then(|| make(String::new(), rest, false, PathSource::Workspace))
+        }
+        _ => None,
+    }
 }
 
 /// Whether the characters of `needle` appear in `hay` in order.
@@ -1059,5 +1303,67 @@ impl App {
             words[used..].to_vec()
         };
         self.run_command(&id, args)
+    }
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+
+    #[test]
+    fn path_policies_keep_local_and_host_commands_separate() {
+        assert_eq!(
+            path_argument("workspace.open", "folder").unwrap().source,
+            PathSource::LocalCwd
+        );
+        assert_eq!(
+            path_argument("files.new_file", "file").unwrap().source,
+            PathSource::Workspace
+        );
+        assert_eq!(
+            path_argument("sql.connect", "database.db").unwrap().source,
+            PathSource::Sql
+        );
+        let moved = path_argument("files.move_marked", "folder").unwrap();
+        assert_eq!(moved.source, PathSource::Workspace);
+        assert!(moved.folders_only);
+        let downloaded = path_argument("files.download_marked", "folder").unwrap();
+        assert_eq!(downloaded.source, PathSource::LocalCwd);
+        assert!(downloaded.folders_only);
+    }
+
+    #[test]
+    fn preview_paths_complete_like_open_paths() {
+        let open = path_argument("editor.open", "./docs/report.pdf");
+        assert_eq!(path_argument("file.preview", "./docs/report.pdf"), open);
+        assert_eq!(
+            path_argument("file.open_outside", "./docs/report.pdf"),
+            open
+        );
+        assert!(path_argument("file.preview", "report.pdf").is_none());
+    }
+
+    #[test]
+    fn compound_path_arguments_include_an_empty_destination() {
+        let moved = path_argument("files.move", "data --into ").unwrap();
+        assert_eq!(moved.before, "data --into ");
+        assert_eq!(moved.typed, "");
+        assert!(moved.folders_only);
+
+        let exported = path_argument("sql.export", "csv ").unwrap();
+        assert_eq!(exported.before, "csv ");
+        assert_eq!(exported.typed, "");
+        assert_eq!(exported.source, PathSource::LocalCwd);
+    }
+
+    #[test]
+    fn a_next_path_argument_needs_its_separator() {
+        assert!(path_argument("sql.export", "csv").is_none());
+        assert!(path_argument("files.move", "data --into").is_none());
+        assert!(path_argument("files.upload", "--overwrite").is_none());
+
+        assert!(path_argument("sql.export", "csv ").is_some());
+        assert!(path_argument("files.move", "data --into ").is_some());
+        assert!(path_argument("files.upload", "--overwrite ").is_some());
     }
 }

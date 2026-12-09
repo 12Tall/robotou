@@ -36,6 +36,8 @@ pub enum PaneKind {
     Usages,
     /// A preview of replacements across project files.
     Replace,
+    /// Read-only text preview of a file converted by host tools.
+    Preview,
     /// Text-mode web browser with page tabs.
     Browser,
     /// SQLite connection, query draft and results.
@@ -70,6 +72,7 @@ impl PaneKind {
             PaneKind::Problems => "problems",
             PaneKind::Usages => "usages",
             PaneKind::Replace => "replace",
+            PaneKind::Preview => "preview",
             PaneKind::Browser => "browser",
             PaneKind::Sql => "sql",
             PaneKind::SqlPanel => "db",
@@ -93,6 +96,7 @@ impl PaneKind {
             PaneKind::Terminal => "term",
             PaneKind::Agent => "agent",
             PaneKind::Problems => "problems",
+            PaneKind::Preview => "file",
             PaneKind::Browser => "web",
             PaneKind::Sql | PaneKind::SqlPanel => "sql",
             PaneKind::Settings => "settings",
@@ -117,6 +121,15 @@ pub enum Handled {
 /// A file operation the workspace runs outside the files pane.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkspaceFileOperation {
+    /// One operation belonging to a files-panel queue. The host still receives only `operation`.
+    Queued {
+        /// Identifies the queue and the marks it was made from.
+        queue: u64,
+        /// Identifies this entry through retries and reconciliation.
+        operation_id: u64,
+        /// The existing one-entry operation.
+        operation: Box<WorkspaceFileOperation>,
+    },
     /// Make an empty file or a folder.
     Create {
         /// The new path.
@@ -213,6 +226,24 @@ pub enum PaneEvent {
     },
     /// The workspace's terminal sessions, for the Sessions tab.
     Sessions(Arc<crate::sessions::SessionsView>),
+    /// The app checked every entry of a marked delete before allowing its first deletion.
+    DeleteGroupChecked { id: u64, refused: Option<String> },
+    /// The app repeated the single-delete safety check just before a queued entry starts.
+    DeleteEntryChecked {
+        queue: u64,
+        operation_id: u64,
+        path: PathBuf,
+        refused: Option<String>,
+    },
+    /// A queued host operation saw a lost connection before its final result was known.
+    WorkspaceFileOperationInterrupted { queue: u64, operation_id: u64 },
+    /// One queued host file operation finished or was refused before it started.
+    WorkspaceFileOperationFinished {
+        queue: u64,
+        operation_id: u64,
+        path: PathBuf,
+        error: Option<String>,
+    },
     /// A replace preview has started writing its ticked files.
     ReplaceApplying,
     /// The result of applying a replace preview: its summary and a status by file index.
@@ -269,6 +300,14 @@ pub enum Request {
     },
     /// A remote workspace operation parsed by the files pane and run by the app.
     WorkspaceFileOperation(WorkspaceFileOperation),
+    /// Check all marked delete targets before the first one is allowed to start.
+    CheckDeleteGroup { id: u64, paths: Vec<PathBuf> },
+    /// Repeat the single-delete safety check just before a queued entry starts.
+    CheckDeleteEntry {
+        queue: u64,
+        operation_id: u64,
+        path: PathBuf,
+    },
     /// A file or folder of the workspace was moved or renamed (by the files panel).
     Moved {
         /// Where it was.
@@ -361,6 +400,20 @@ impl Ctx {
     pub fn workspace_file_operation(&mut self, operation: WorkspaceFileOperation) {
         self.requests
             .push(Request::WorkspaceFileOperation(operation));
+    }
+
+    /// Asks the app to check every marked delete target together.
+    pub fn check_delete_group(&mut self, id: u64, paths: Vec<PathBuf>) {
+        self.requests.push(Request::CheckDeleteGroup { id, paths });
+    }
+
+    /// Asks the app to repeat the single-delete check for a queued entry.
+    pub fn check_delete_entry(&mut self, queue: u64, operation_id: u64, path: PathBuf) {
+        self.requests.push(Request::CheckDeleteEntry {
+            queue,
+            operation_id,
+            path,
+        });
     }
 
     /// Says that the workspace's file or folder `from` is now `to`.
@@ -694,6 +747,10 @@ pub trait Pane {
     }
     /// Drops work that has not started when closing this pane is requested.
     fn prepare_close(&mut self) {}
+    /// Stops work before leaving, waiting no later than `deadline` for cleanup.
+    fn prepare_close_before(&mut self, _deadline: std::time::Instant) {
+        self.prepare_close();
+    }
     /// The file of the active editor buffer and its cursor line (from 1); `None` when the
     /// pane is not an editor or the buffer has no file.
     fn active_file(&self) -> Option<(std::path::PathBuf, usize)> {

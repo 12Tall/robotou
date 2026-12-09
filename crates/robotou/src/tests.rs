@@ -181,7 +181,7 @@ fn open_same_file_again_switches_to_its_sub_tab() {
 }
 
 #[test]
-fn bad_files_are_refused_with_a_message() {
+fn a_binary_file_opens_as_a_text_preview() {
     let file = TempFile::new("bin.dat", "");
     std::fs::write(&file.path, [0xffu8, 0xfe, 0x00]).unwrap();
     let mut app = App::new_default();
@@ -190,14 +190,8 @@ fn bad_files_are_refused_with_a_message() {
         vec![file.path.to_string_lossy().into_owned()],
     )
     .unwrap();
-    assert_eq!(
-        status_text(&app),
-        Some("cannot open bin.dat: not UTF-8 text")
-    );
-    assert!(
-        screen(&mut app).contains("Welcome to robotou"),
-        "nothing was opened"
-    );
+    assert_eq!(app.focused_kind(), PaneKind::Preview);
+    wait_for(&mut app, |app| screen(app).contains("00000000"));
 }
 
 /// An open file changed on disk (the tree's watch said so, M8-3b) is read again when nothing is
@@ -2268,6 +2262,7 @@ fn the_welcome_pages_start_actions_are_clickable() {
 fn workspace_open_completes_folders_on_the_command_line() {
     let root = TempFile::new("a.txt", "");
     std::fs::create_dir(root.dir.join("nested-folder")).unwrap();
+    std::fs::create_dir(root.dir.join("nested-folder/child")).unwrap();
     let mut app = App::new_default();
     let base = root.dir.to_string_lossy().replace('\\', "/");
     app.execute(
@@ -2275,14 +2270,116 @@ fn workspace_open_completes_folders_on_the_command_line() {
         vec![format!("workspace open {base}/nes")],
     )
     .unwrap();
-    let labels = palette_labels(&app);
-    assert!(
-        labels.contains(&format!("{base}/nested-folder/")),
-        "{labels:?}"
-    );
+    let start = Instant::now();
+    let labels = loop {
+        let labels = palette_labels(&app);
+        if labels.contains(&format!("{base}/nested-folder/")) {
+            break labels;
+        }
+        assert!(start.elapsed() < Duration::from_secs(5), "{labels:?}");
+        app.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    assert!(labels.contains(&format!("{base}/nested-folder/")));
+    press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+    assert!(palette(&app).path_unhighlighted);
+    while palette_labels(&app).is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        app.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
     // A folder typed by hand runs as typed; one chosen with the arrows runs as chosen.
     press(&mut app, KeyCode::Down, KeyModifiers::NONE);
     assert!(palette(&app).arrowed);
+    assert!(!palette(&app).path_unhighlighted);
+}
+
+#[test]
+fn a_complete_palette_path_is_not_replaced_by_tab() {
+    let dir = tempfile::tempdir().unwrap();
+    let exact = dir.path().join("data");
+    std::fs::write(&exact, "").unwrap();
+    std::fs::write(dir.path().join("data.backup"), "").unwrap();
+    let mut app = App::new_default();
+    let line = format!("files new_file {}", exact.display());
+    app.execute("cmdline.prefill", vec![line.clone()]).unwrap();
+    let start = Instant::now();
+    while !palette(&app).path_unhighlighted {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        app.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(palette_labels(&app)
+        .iter()
+        .any(|label| label.ends_with("data.backup")));
+    press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+    assert_eq!(palette(&app).text(), format!(">{line}"));
+}
+
+#[test]
+fn a_complete_palette_folder_is_not_replaced_by_tab() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("parent");
+    std::fs::create_dir_all(folder.join("child")).unwrap();
+    let separator = std::path::MAIN_SEPARATOR;
+    let line = format!("workspace open {}{separator}", folder.display());
+    let mut app = App::new_default();
+    app.execute("cmdline.prefill", vec![line.clone()]).unwrap();
+    let start = Instant::now();
+    while !palette(&app).path_unhighlighted {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        app.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(palette_labels(&app)
+        .iter()
+        .any(|label| label.ends_with(&format!("child{separator}"))));
+    press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+    assert_eq!(palette(&app).text(), format!(">{line}"));
+}
+
+#[test]
+fn enter_runs_an_empty_path_argument_instead_of_filling_a_row() {
+    let project = tempfile::tempdir().unwrap();
+    std::fs::create_dir(project.path().join("alpha")).unwrap();
+    let mut app = App::new_default();
+    let mut files = robotou_files::FilesPane::new(project.path());
+    assert!(files.wait_idle(Duration::from_secs(10)));
+    app.panes.insert(app.docks.files, Box::new(files));
+    app.execute("cmdline.prefill", vec!["files new_folder ".into()])
+        .unwrap();
+    let start = Instant::now();
+    while palette_labels(&app).is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        app.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(!matches!(app.mode, Mode::Palette(_)));
+}
+
+#[test]
+fn ctrl_space_relists_palette_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new_default();
+    let prefix = dir.path().join("new").display().to_string();
+    app.execute("cmdline.prefill", vec![format!("workspace open {prefix}")])
+        .unwrap();
+    for _ in 0..20 {
+        app.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    std::fs::create_dir(dir.path().join("new-folder")).unwrap();
+    press(&mut app, KeyCode::Char(' '), KeyModifiers::CONTROL);
+    let start = Instant::now();
+    while !palette_labels(&app)
+        .iter()
+        .any(|label| label.ends_with(&format!("new-folder{}", std::path::MAIN_SEPARATOR)))
+    {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        app.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
 }
 
 #[test]

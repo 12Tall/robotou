@@ -228,6 +228,13 @@ impl Tree {
         out
     }
 
+    /// Every entry read so far, including children hidden by folded folders.
+    pub fn entries(&self) -> Vec<Row> {
+        let mut out = Vec::new();
+        push_entries(&self.root, 0, &mut out);
+        out
+    }
+
     /// Expands or collapses the directory at `path`. Expanding also expands its ancestors
     /// inside the root, so the entry becomes visible; a path whose ancestors were not read yet is
     /// expanded when their listings arrive.
@@ -557,19 +564,32 @@ fn display_name(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
-fn push_rows(node: &Node, depth: usize, out: &mut Vec<Row>) {
-    out.push(Row {
+fn row(node: &Node, depth: usize) -> Row {
+    Row {
         path: node.path.clone(),
         name: node.name.clone(),
         depth,
         is_dir: node.is_dir,
         expanded: node.expanded,
-    });
+    }
+}
+
+fn push_rows(node: &Node, depth: usize, out: &mut Vec<Row>) {
+    out.push(row(node, depth));
     if node.expanded {
         if let Some(children) = &node.children {
             for child in children {
                 push_rows(child, depth + 1, out);
             }
+        }
+    }
+}
+
+fn push_entries(node: &Node, depth: usize, out: &mut Vec<Row>) {
+    out.push(row(node, depth));
+    if let Some(children) = &node.children {
+        for child in children {
+            push_entries(child, depth + 1, out);
         }
     }
 }

@@ -117,6 +117,81 @@ fn press(app: &mut App, code: KeyCode) {
     app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
 }
 
+#[cfg(unix)]
+fn awkward_names() -> [(&'static str, &'static str); 9] {
+    [
+        (" leading.txt", "leading.txt"),
+        ("trailing.txt ", "trailing.txt"),
+        ("say'hi'.txt", "sayhi.txt"),
+        ("-dash.txt", "dash.txt"),
+        ("--into", "into"),
+        ("--marked=1", "marked=1"),
+        ("--queue=7", "queue=7"),
+        (r"back\slash.txt", "backslash.txt"),
+        ("宽字符.txt", "字符.txt"),
+    ]
+}
+
+#[cfg(unix)]
+fn make_awkward_host_files(root: &std::path::Path) {
+    for (marked, unmarked) in awkward_names() {
+        std::fs::write(root.join(marked), format!("marked: {marked}")).unwrap();
+        std::fs::write(root.join(unmarked), format!("unmarked: {unmarked}")).unwrap();
+    }
+}
+
+#[cfg(unix)]
+fn mark_awkward_host_files(app: &mut App, host: &DirFiles) {
+    let calls = host.list_calls.load(Ordering::SeqCst);
+    let mut ctx = robotou_core::Ctx::new();
+    app.panes
+        .get_mut(&app.docks.files)
+        .unwrap()
+        .run_command("files.refresh", &[], &mut ctx);
+    app.process_requests(ctx.take_requests());
+    wait_until(app, "the awkward host names were not listed", |_| {
+        host.list_calls.load(Ordering::SeqCst) > calls
+    });
+    for _ in 0..10 {
+        app.tick();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    press(app, KeyCode::Home);
+    press(app, KeyCode::Down);
+    press(app, KeyCode::Left);
+    press(app, KeyCode::Home);
+    press(app, KeyCode::Down);
+    let mut entries: Vec<(String, bool)> = std::fs::read_dir(&host.root)
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            (
+                entry.file_name().to_string_lossy().into_owned(),
+                entry.file_type().unwrap().is_dir(),
+            )
+        })
+        .collect();
+    entries.sort_by(|(a, a_dir), (b, b_dir)| {
+        b_dir
+            .cmp(a_dir)
+            .then_with(|| a.to_lowercase().cmp(&b.to_lowercase()))
+            .then_with(|| a.cmp(b))
+    });
+    let marked: Vec<&str> = awkward_names().into_iter().map(|(name, _)| name).collect();
+    for (name, _) in entries {
+        press(
+            app,
+            if marked.contains(&name.as_str()) {
+                KeyCode::Char(' ')
+            } else {
+                KeyCode::Down
+            },
+        );
+    }
+    let shown = crate::tests::screen(app);
+    assert!(shown.contains("9 marked"), "{shown}");
+}
+
 #[test]
 fn ssh_connect_shows_the_connection_whatever_has_focus_and_disconnect_clears_it() {
     let (mut app, fake) = app_with(probe_ok());
@@ -797,6 +872,8 @@ struct DirFiles {
     hold_removes: AtomicBool,
     /// Makes a delete fail after its wait.
     fail_removes: AtomicBool,
+    /// Makes a delete report that its connection was lost.
+    lose_removes: AtomicBool,
     /// Whether a held delete has reached its wait.
     remove_started: AtomicBool,
     /// The host's robotou server, when the test has one.
@@ -849,6 +926,12 @@ impl robotou_core::workspace_fs::FileSystemBackend for DirFiles {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "delete refused by the test host",
+            ));
+        }
+        if self.lose_removes.load(Ordering::SeqCst) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "the test host connection was lost",
             ));
         }
         robotou_core::workspace_fs::LocalBackend::new(&self.root).remove(path)
@@ -1074,6 +1157,7 @@ fn dir_files(root: PathBuf) -> DirFiles {
         fetch_started: AtomicBool::new(false),
         hold_removes: AtomicBool::new(false),
         fail_removes: AtomicBool::new(false),
+        lose_removes: AtomicBool::new(false),
         remove_started: AtomicBool::new(false),
         link: Mutex::new(None),
     }
@@ -3253,6 +3337,281 @@ fn deleting_on_the_host_takes_the_copy_along_but_never_changes_it_does_not_have(
         .panes
         .values()
         .all(|p| p.open_file_text(&copy).is_none()));
+}
+
+fn start_marked_delete_with_first_entry_held(app: &mut App, host: &DirFiles) {
+    host.hold_removes.store(true, Ordering::SeqCst);
+    app.execute("panel.toggle_files", Vec::new()).unwrap();
+    wait_until(app, "the files tree did not appear", |app| {
+        crate::tests::screen(app).contains("z.txt")
+    });
+    press(app, KeyCode::Home);
+    for _ in 0..4 {
+        press(app, KeyCode::Char(' '));
+    }
+    press(app, KeyCode::Delete);
+    std::thread::sleep(Duration::from_millis(650));
+    press(app, KeyCode::Delete);
+    wait_until(app, "the first marked delete did not start", |_| {
+        host.remove_started.load(Ordering::SeqCst)
+    });
+}
+
+fn make_second_delete_unsaved(app: &mut App) -> PathBuf {
+    let readme = app.files_root().join("README.md");
+    app.open_file(readme.clone());
+    editor_text(app, &readme);
+    app.execute("editor.insert_text", vec!["UNSAVED\n".into()])
+        .unwrap();
+    readme
+}
+
+#[test]
+fn every_marked_local_delete_rechecks_unsaved_text_and_continues() {
+    let files = new_host("marked-local-fresh-check");
+    std::fs::write(files.root.join("z.txt"), "later\n").unwrap();
+    let mut app = App::new_with_root(&files.root);
+    let mut pane = robotou_files::FilesPane::with_backend(&files.root, files.clone());
+    assert!(pane.wait_idle(Duration::from_secs(10)));
+    app.panes.insert(app.docks.files, Box::new(pane));
+
+    start_marked_delete_with_first_entry_held(&mut app, &files);
+    let readme = make_second_delete_unsaved(&mut app);
+    files.hold_removes.store(false, Ordering::SeqCst);
+    wait_until(&mut app, "the local marked delete did not finish", |app| {
+        status_line(app).contains("2 done, 1 not done")
+    });
+
+    assert!(!files.root.join("src").exists());
+    assert!(readme.exists());
+    assert!(!files.root.join("z.txt").exists());
+    assert!(app.current_text(&readme).unwrap().starts_with("UNSAVED\n"));
+    assert!(crate::tests::screen(&mut app).contains("1 marked"));
+    let said = status_line(&mut app);
+    assert!(said.contains("unsaved changes in README.md"), "{said}");
+}
+
+#[test]
+fn every_marked_host_delete_rechecks_unsaved_text_and_continues() {
+    let host = new_host("marked-host-fresh-check");
+    std::fs::write(host.root.join("z.txt"), "later\n").unwrap();
+    let mut app = remote_workspace_app(
+        &scratch("marked-host-fresh-check-local"),
+        &scratch("marked-host-fresh-check-cache"),
+    );
+
+    start_marked_delete_with_first_entry_held(&mut app, &host);
+    let readme = make_second_delete_unsaved(&mut app);
+    host.hold_removes.store(false, Ordering::SeqCst);
+    wait_until(&mut app, "the host marked delete did not finish", |app| {
+        files_idle(app) && status_line(app).contains("2 done, 1 not done")
+    });
+
+    assert!(!host.root.join("src").exists());
+    assert!(host.root.join("README.md").exists());
+    assert!(!host.root.join("z.txt").exists());
+    assert!(app.current_text(&readme).unwrap().starts_with("UNSAVED\n"));
+    assert!(crate::tests::screen(&mut app).contains("1 marked"));
+    let said = status_line(&mut app);
+    assert!(said.contains("unsaved changes in README.md"), "{said}");
+}
+
+#[test]
+fn a_marked_host_delete_stops_after_the_running_entry() {
+    let (host, mut app) = test_workspace("marked-delete-stop");
+    host.hold_removes.store(true, Ordering::SeqCst);
+    wait_until(&mut app, "the host tree did not appear", |app| {
+        crate::tests::screen(app).contains("README.md")
+    });
+    app.execute("panel.toggle_files", Vec::new()).unwrap();
+    press(&mut app, KeyCode::Char(' '));
+    press(&mut app, KeyCode::Char(' '));
+    press(&mut app, KeyCode::Char(' '));
+    press(&mut app, KeyCode::Delete);
+    std::thread::sleep(Duration::from_millis(650));
+    press(&mut app, KeyCode::Delete);
+    wait_until(&mut app, "the marked delete did not start", |_| {
+        host.remove_started.load(Ordering::SeqCst)
+    });
+    press(&mut app, KeyCode::Esc);
+    host.hold_removes.store(false, Ordering::SeqCst);
+    wait_until(
+        &mut app,
+        "the running marked delete did not finish",
+        |app| files_idle(app) && !host.root.join("src").exists(),
+    );
+    assert!(
+        host.root.join("README.md").exists(),
+        "the unstarted entry stayed"
+    );
+    assert!(status_line(&mut app).contains("1 done, 1 not done"));
+}
+
+#[test]
+fn a_lost_connection_stops_the_rest_of_a_marked_host_delete() {
+    let (host, mut app) = test_workspace("marked-delete-lost");
+    host.lose_removes.store(true, Ordering::SeqCst);
+    wait_until(&mut app, "the host tree did not appear", |app| {
+        crate::tests::screen(app).contains("README.md")
+    });
+    app.execute("panel.toggle_files", Vec::new()).unwrap();
+    press(&mut app, KeyCode::Char(' '));
+    press(&mut app, KeyCode::Char(' '));
+    press(&mut app, KeyCode::Char(' '));
+    press(&mut app, KeyCode::Delete);
+    std::thread::sleep(Duration::from_millis(650));
+    press(&mut app, KeyCode::Delete);
+    wait_until(&mut app, "the marked delete did not stop", |app| {
+        status_line(app).contains("0 done, 2 not done")
+    });
+    assert!(host.root.join("src").exists());
+    assert!(host.root.join("README.md").exists());
+    assert!(crate::tests::screen(&mut app).contains("2 marked"));
+}
+
+#[test]
+fn an_unrelated_rename_does_not_finish_a_queued_delete() {
+    let host = new_host("marked-delete-unrelated-rename");
+    std::fs::write(host.root.join("z.txt"), "unrelated\n").unwrap();
+    let mut app = remote_workspace_app(
+        &scratch("marked-delete-unrelated-rename-local"),
+        &scratch("marked-delete-unrelated-rename-cache"),
+    );
+    host.hold_removes.store(true, Ordering::SeqCst);
+    app.execute("panel.toggle_files", Vec::new()).unwrap();
+    wait_until(&mut app, "the host tree did not refresh", |app| {
+        crate::tests::screen(app).contains("z.txt")
+    });
+    press(&mut app, KeyCode::Home);
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Char(' '));
+    press(&mut app, KeyCode::Char(' '));
+    press(&mut app, KeyCode::Delete);
+    std::thread::sleep(Duration::from_millis(650));
+    press(&mut app, KeyCode::Delete);
+    wait_until(&mut app, "the queued delete did not start", |_| {
+        host.remove_started.load(Ordering::SeqCst)
+    });
+
+    app.execute(
+        "files.rename",
+        vec!["z.txt".into(), "--to".into(), "renamed.txt".into()],
+    )
+    .unwrap();
+    wait_until(&mut app, "the unrelated rename did not finish", |_| {
+        host.root.join("renamed.txt").is_file()
+    });
+    assert_eq!(
+        app.remote
+            .workspace
+            .as_ref()
+            .unwrap()
+            .file_ops
+            .deletes()
+            .count(),
+        1,
+        "the second queued delete must not start"
+    );
+
+    host.hold_removes.store(false, Ordering::SeqCst);
+    wait_until(&mut app, "the queued delete did not finish", |app| {
+        files_idle(app)
+    });
+}
+
+#[test]
+fn a_lost_move_reply_stops_unstarted_marked_moves() {
+    let host = new_host("marked-move-lost-reply");
+    std::fs::write(host.root.join("z.txt"), "second\n").unwrap();
+    let mut app = remote_workspace_app(
+        &scratch("marked-move-lost-reply-local"),
+        &scratch("marked-move-lost-reply-cache"),
+    );
+    host.lose_move_reply.store(true, Ordering::SeqCst);
+    app.execute("panel.toggle_files", Vec::new()).unwrap();
+    wait_until(&mut app, "the host tree did not refresh", |app| {
+        crate::tests::screen(app).contains("z.txt")
+    });
+    press(&mut app, KeyCode::Home);
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Char(' '));
+    press(&mut app, KeyCode::Char(' '));
+    app.execute("files.move_prompt", Vec::new()).unwrap();
+    app.execute("files.move_marked", vec!["src".into()])
+        .unwrap();
+
+    wait_until(&mut app, "the uncertain move queue did not finish", |app| {
+        files_idle(app) && status_line(app).contains("1 done, 1 not done")
+    });
+    assert!(host.root.join("src/README.md").is_file());
+    assert!(host.root.join("z.txt").is_file());
+    assert!(!host.root.join("src/z.txt").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn awkward_marked_names_are_the_only_fake_host_delete_move_and_download_targets() {
+    let host = new_host("awkward-marked-host");
+    make_awkward_host_files(&host.root);
+    std::fs::create_dir(host.root.join("moved")).unwrap();
+    let mut app = remote_workspace_app(
+        &scratch("awkward-marked-host-local"),
+        &scratch("awkward-marked-host-cache"),
+    );
+    let download = scratch("awkward-marked-host-download");
+    app.execute("panel.toggle_files", Vec::new()).unwrap();
+    wait_until(&mut app, "the initial host tree did not appear", |app| {
+        crate::tests::screen(app).contains("README.md")
+    });
+
+    mark_awkward_host_files(&mut app, &host);
+    press(&mut app, KeyCode::Delete);
+    std::thread::sleep(Duration::from_millis(650));
+    press(&mut app, KeyCode::Delete);
+    wait_until(&mut app, "the awkward host delete did not finish", |app| {
+        files_idle(app) && status_line(app).contains("9 done, 0 not done")
+    });
+    for (marked, unmarked) in awkward_names() {
+        assert!(!host.root.join(marked).exists(), "{marked}");
+        assert!(host.root.join(unmarked).is_file(), "{unmarked}");
+    }
+
+    make_awkward_host_files(&host.root);
+    mark_awkward_host_files(&mut app, &host);
+    app.execute("files.move_prompt", Vec::new()).unwrap();
+    app.execute("files.move_marked", vec!["moved".into()])
+        .unwrap();
+    app.mode = Mode::Normal;
+    wait_until(&mut app, "the awkward host move did not finish", |app| {
+        files_idle(app) && status_line(app).contains("9 done, 0 not done")
+    });
+    for (marked, unmarked) in awkward_names() {
+        assert!(!host.root.join(marked).exists(), "{marked}");
+        assert!(host.root.join("moved").join(marked).is_file(), "{marked}");
+        assert!(host.root.join(unmarked).is_file(), "{unmarked}");
+    }
+
+    make_awkward_host_files(&host.root);
+    mark_awkward_host_files(&mut app, &host);
+    app.execute("files.download_prompt", Vec::new()).unwrap();
+    app.execute(
+        "files.download_marked",
+        vec![download.to_string_lossy().into_owned()],
+    )
+    .unwrap();
+    wait_until(
+        &mut app,
+        "the awkward host download did not finish",
+        |app| files_idle(app),
+    );
+    let said = status_line(&mut app);
+    assert!(said.contains("9 done, 0 not done"), "{said}");
+    for (marked, unmarked) in awkward_names() {
+        assert!(download.join(marked).is_file(), "{marked}");
+        assert!(!download.join(unmarked).exists(), "{unmarked}");
+        assert!(host.root.join(unmarked).is_file(), "{unmarked}");
+    }
 }
 
 #[test]
@@ -8256,6 +8615,17 @@ fn the_palette_reads_aliases_once_until_it_closes() {
 }
 
 #[test]
+fn a_complete_remote_folder_is_not_replaced_by_tab() {
+    let (mut app, _) = app_with(probe_ok());
+    app.remote.open_dir_lister = fake_dir_lister;
+    app.execute("cmdline.prefill", vec!["remote open dev src/".to_string()])
+        .unwrap();
+    assert_eq!(suggestions_when(&mut app, 2).len(), 2);
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(cmdline_text(&app), "remote open dev src/");
+}
+
+#[test]
 fn remote_open_completes_hosts_then_folders_on_the_host() {
     let (mut app, _) = app_with(probe_ok());
     app.remote.open_dir_lister = fake_dir_lister;
@@ -8272,8 +8642,17 @@ fn remote_open_completes_hosts_then_folders_on_the_host() {
     let all = suggestions_when(&mut app, 2);
     let labels: Vec<&str> = all.iter().map(|(l, _)| l.as_str()).collect();
     assert_eq!(labels, ["docs/", "src/"]);
-    type_text(&mut app, "src/");
+    type_text(&mut app, "s");
+    assert_eq!(suggestions_when(&mut app, 1)[0].0, "src/");
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(cmdline_text(&app), "remote open dev src/");
     let inner = suggestions_when(&mut app, 2);
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(
+        cmdline_text(&app),
+        "remote open dev src/",
+        "a second Tab does not enter an unchosen child"
+    );
     assert_eq!(
         inner,
         [

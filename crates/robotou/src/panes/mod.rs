@@ -55,6 +55,7 @@ pub fn make_pane(kind: &PaneKind, state: &Value) -> Box<dyn robotou_core::Pane> 
         PaneKind::Mail => return Box::new(mail::MailPane::from_state(state)),
         PaneKind::Usages => return Box::new(UsagesPane::from_state(state)),
         PaneKind::Replace => return Box::new(ReplacePane::expired()),
+        PaneKind::Preview => ("preview".into(), vec![t!("This preview was not restored.")]),
         PaneKind::Placeholder(name) if name == "keys" => ("keys".into(), saved_lines(state)),
         PaneKind::Placeholder(name) if name == "empty" => {
             ("empty".into(), vec![t!("Nothing here yet.")])
