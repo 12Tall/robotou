@@ -10,7 +10,9 @@
 use std::sync::Arc;
 
 use ratatui::buffer::Buffer;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -18,6 +20,7 @@ use ratatui::widgets::{Paragraph, Widget};
 use robotou_core::cells;
 use robotou_core::clipboard::Clipboard;
 use robotou_core::i18n::{pad, tr};
+use robotou_core::marking::Marking;
 use robotou_core::sessions::{
     short_duration, short_size, AttachedRow, JobRow, SessionPlace, SessionRow, SessionsView,
 };
@@ -43,6 +46,13 @@ impl Item {
             Item::Attached(row) => format!("a {} {}", row.kind, row.what),
         }
     }
+
+    fn mark_key(&self) -> Option<String> {
+        match self {
+            Item::Session(_) | Item::Job(_) => Some(self.key()),
+            Item::Attached(_) => None,
+        }
+    }
 }
 
 /// What `x` asked to end, waiting for `y`.
@@ -50,6 +60,11 @@ impl Item {
 enum Confirm {
     Session(SessionRow),
     Job(JobRow),
+    Many {
+        generation: u64,
+        keys: Vec<String>,
+        items: Vec<Item>,
+    },
 }
 
 /// The order of the jobs (`s` goes to the next).
@@ -115,6 +130,7 @@ pub struct SessionsPane {
     /// Keys go to the filter (after `/`, until Enter or Esc).
     filtering: bool,
     sort: JobSort,
+    marks: Marking<String>,
     content: robotou_core::scrollbar::ScrollContent,
 }
 
@@ -138,6 +154,7 @@ impl SessionsPane {
             filter: String::new(),
             filtering: false,
             sort: JobSort::default(),
+            marks: Marking::default(),
             content: robotou_core::scrollbar::ScrollContent::new(),
         }
     }
@@ -228,6 +245,40 @@ impl SessionsPane {
         self.items().get(self.cursor.selected).cloned()
     }
 
+    fn markable_keys(&self) -> Vec<String> {
+        self.items()
+            .into_iter()
+            .filter_map(|item| item.mark_key())
+            .collect()
+    }
+
+    fn all_markable_items(&self) -> Vec<Item> {
+        self.view
+            .rows
+            .iter()
+            .cloned()
+            .map(Item::Session)
+            .chain(self.view.jobs.iter().flatten().cloned().map(Item::Job))
+            .collect()
+    }
+
+    fn marked_items(&self) -> Vec<Item> {
+        self.all_markable_items()
+            .into_iter()
+            .filter(|item| item.mark_key().is_some_and(|key| self.marks.contains(&key)))
+            .collect()
+    }
+
+    fn marked_keys(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self
+            .marked_items()
+            .into_iter()
+            .filter_map(|item| item.mark_key())
+            .collect();
+        keys.sort();
+        keys
+    }
+
     /// The lines drawn, and the line of each row (in [`SessionsPane::items`] order).
     fn lines(&self) -> (Vec<Line<'static>>, Vec<usize>) {
         let bold = Style::default().add_modifier(Modifier::BOLD);
@@ -278,7 +329,11 @@ impl SessionsPane {
                 .unwrap_or(0);
             for row in rows {
                 at.push(lines.len());
-                lines.push(session_line(row, width));
+                let key = Item::Session(row.clone()).key();
+                lines.push(mark_line(
+                    session_line(row, width),
+                    self.marks.contains(&key),
+                ));
             }
         }
         if self.view.jobs.is_some() {
@@ -307,7 +362,8 @@ impl SessionsPane {
                 .min(32);
             for job in jobs {
                 at.push(lines.len());
-                lines.push(job_line(job, width));
+                let key = Item::Job(job.clone()).key();
+                lines.push(mark_line(job_line(job, width), self.marks.contains(&key)));
             }
         }
         let attached = self.attached();
@@ -335,6 +391,32 @@ impl SessionsPane {
             }
             (Confirm::Job(job), true) => ctx.run("sessions.job_end", vec![job.id]),
             (Confirm::Job(job), false) => ctx.notify(t!("{name} keeps running", name = job.name)),
+            (
+                Confirm::Many {
+                    generation,
+                    keys,
+                    items,
+                },
+                true,
+            ) => {
+                let now = self.marked_keys();
+                if generation != self.marks.generation() || keys != now {
+                    ctx.notify(t!("marks changed; nothing was ended"));
+                    return;
+                }
+                let args = items
+                    .into_iter()
+                    .filter_map(|item| match item {
+                        Item::Session(row) => {
+                            Some(format!("s\t{}\t{}", row.place.word(), row.session.name))
+                        }
+                        Item::Job(job) => Some(format!("j\t{}", job.id)),
+                        Item::Attached(_) => None,
+                    })
+                    .collect();
+                ctx.run("sessions.end_many", args);
+            }
+            (Confirm::Many { .. }, false) => ctx.notify(t!("the sessions and jobs keep running")),
         }
     }
 
@@ -387,13 +469,13 @@ fn confirm_lines(confirm: &Confirm, lines: &mut Vec<Line<'static>>) {
                 )
             };
             (
-                tr("End this session? y ends it, other keys keep it"),
+                tr("End this session? y ends it, other keys keep it").to_string(),
                 row.session.name.clone(),
                 detail,
             )
         }
         Confirm::Job(job) => (
-            tr("End this job? y ends it (made to after 5 s), other keys keep it"),
+            tr("End this job? y ends it (made to after 5 s), other keys keep it").to_string(),
             job.name.clone(),
             t!(
                 "running {command} in {dir}",
@@ -401,7 +483,20 @@ fn confirm_lines(confirm: &Confirm, lines: &mut Vec<Line<'static>>) {
                 dir = job.dir
             ),
         ),
+        Confirm::Many { items, .. } => (
+            t!(
+                "End {count} marked sessions and jobs? y ends them, other keys keep them",
+                count = items.len()
+            ),
+            String::new(),
+            String::new(),
+        ),
     };
+    if matches!(confirm, Confirm::Many { .. }) {
+        lines.push(Line::styled(question, ask));
+        lines.push(Line::raw(""));
+        return;
+    }
     lines.push(Line::styled(question, ask));
     lines.push(Line::styled(format!("  {name}"), ask));
     lines.push(Line::styled(
@@ -409,6 +504,17 @@ fn confirm_lines(confirm: &Confirm, lines: &mut Vec<Line<'static>>) {
         Style::default().fg(Color::Yellow),
     ));
     lines.push(Line::raw(""));
+}
+
+fn mark_line(mut line: Line<'static>, marked: bool) -> Line<'static> {
+    if let Some(first) = line.spans.first_mut() {
+        let rest = first.content.strip_prefix("  ").unwrap_or(&first.content);
+        first.content = format!("{}{rest}", if marked { "✓ " } else { "  " }).into();
+        if marked {
+            first.style = first.style.add_modifier(Modifier::BOLD);
+        }
+    }
+    line
 }
 
 /// One session, the short facts first so a narrow tab still shows them: a dot (green: shown
@@ -517,11 +623,15 @@ impl Pane for SessionsPane {
     }
 
     fn title(&self) -> String {
-        // A mark for jobs that ended unseen.
-        match self.view.unseen {
-            0 => t!("Sessions"),
-            n => format!("{} •{n}", t!("Sessions")),
+        let mut title = if self.marks.is_empty() {
+            t!("Sessions")
+        } else {
+            t!("Sessions ({count} marked)", count = self.marks.len())
+        };
+        if self.view.unseen > 0 {
+            title.push_str(&format!(" •{}", self.view.unseen));
         }
+        title
     }
 
     fn save_state(&self) -> serde_json::Value {
@@ -596,7 +706,26 @@ impl Pane for SessionsPane {
         if self.popup_key(key, ctx) == Handled::Yes {
             return Handled::Yes;
         }
-        let count = self.items().len();
+        let items = self.items();
+        let count = items.len();
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        if ctrl && key.code == KeyCode::Char('a') {
+            let keys = items.iter().filter_map(Item::mark_key).collect::<Vec<_>>();
+            let anchor = self.selected().and_then(|item| item.mark_key());
+            self.marks.set(keys, anchor);
+            return Handled::Yes;
+        }
+        if shift && matches!(key.code, KeyCode::Up | KeyCode::Down) {
+            let from = self.selected().and_then(|item| item.mark_key());
+            self.cursor.handle_key(&key, count);
+            let to = self.selected().and_then(|item| item.mark_key());
+            if let Some(to) = to {
+                let from = from.unwrap_or_else(|| to.clone());
+                self.marks.anchored_range(&self.markable_keys(), &from, &to);
+            }
+            return Handled::Yes;
+        }
         if self.cursor.handle_key(&key, count) {
             return Handled::Yes;
         }
@@ -618,6 +747,21 @@ impl Pane for SessionsPane {
                 }
                 None => {}
             },
+            KeyCode::Char(' ') => {
+                if let Some(key) = self.selected().and_then(|item| item.mark_key()) {
+                    self.marks.toggle(key);
+                }
+                self.cursor.selected = (self.cursor.selected + 1).min(count.saturating_sub(1));
+            }
+            KeyCode::Char('x') | KeyCode::Delete if !self.marks.is_empty() => {
+                let items = self.marked_items();
+                let keys = self.marked_keys();
+                self.confirm = Some(Confirm::Many {
+                    generation: self.marks.generation(),
+                    keys,
+                    items,
+                });
+            }
             KeyCode::Char('x') | KeyCode::Delete => match self.selected() {
                 Some(Item::Session(row)) => self.confirm = Some(Confirm::Session(row)),
                 Some(Item::Job(job)) if job.running => self.confirm = Some(Confirm::Job(job)),
@@ -637,6 +781,7 @@ impl Pane for SessionsPane {
                 self.filter.clear();
                 self.cursor.selected = 0;
             }
+            KeyCode::Esc if !self.marks.is_empty() => self.marks.clear(),
             KeyCode::Char('s') => {
                 self.sort = self.sort.next();
                 ctx.notify(t!("jobs: {order}", order = self.sort.word()));
@@ -742,43 +887,94 @@ impl Pane for SessionsPane {
             return Handled::No;
         }
         let rows = self.lines().1;
-        match self.cursor.mouse(&ev, ctx.double_click(), &rows) {
-            Some(ListMouse::Activate) => self.handle_key(enter(), ctx),
-            Some(ListMouse::Moved) => Handled::Yes,
+        let old = self.selected().and_then(|item| item.mark_key());
+        let action = self.cursor.mouse(&ev, ctx.double_click(), &rows);
+        if matches!(
+            ev.kind,
+            MouseEventKind::Down(MouseButton::Left | MouseButton::Right)
+        ) && action.is_some()
+        {
+            let key = self.selected().and_then(|item| item.mark_key());
+            let ctrl = ev.modifiers.contains(KeyModifiers::CONTROL);
+            let shift = ev.modifiers.contains(KeyModifiers::SHIFT);
+            if ev.kind == MouseEventKind::Down(MouseButton::Left) && ctrl {
+                if let Some(key) = key {
+                    self.marks.toggle(key);
+                }
+            } else if ev.kind == MouseEventKind::Down(MouseButton::Left) && shift {
+                if let (Some(from), Some(to)) = (old, key) {
+                    self.marks.range(&self.markable_keys(), &from, &to);
+                }
+            } else if ev.kind == MouseEventKind::Down(MouseButton::Left)
+                || key.as_ref().is_none_or(|key| !self.marks.contains(key))
+            {
+                self.marks.clear();
+            }
+        }
+        match action {
+            Some(ListMouse::Activate) if ev.modifiers.is_empty() => self.handle_key(enter(), ctx),
+            Some(_) => Handled::Yes,
             None => Handled::No,
         }
     }
 
     fn handle_event(&mut self, ev: &PaneEvent, _ctx: &mut Ctx) {
-        if let PaneEvent::Sessions(view) = ev {
-            // The highlight stays on the same row when the list changes under it.
-            let was = self.selected().map(|item| item.key());
-            self.view = Arc::clone(view);
-            self.content.changed();
-            if let Some(at) =
-                was.and_then(|key| self.items().iter().position(|item| item.key() == key))
-            {
-                self.cursor.selected = at;
+        match ev {
+            PaneEvent::Sessions(view) => {
+                // The highlight stays on the same row when the list changes under it.
+                let was = self.selected().map(|item| item.key());
+                self.view = Arc::clone(view);
+                self.content.changed();
+                let existing: std::collections::HashSet<String> = self
+                    .all_markable_items()
+                    .into_iter()
+                    .filter_map(|item| item.mark_key())
+                    .collect();
+                self.marks.retain(|key| existing.contains(key));
+                if let Some(at) =
+                    was.and_then(|key| self.items().iter().position(|item| item.key() == key))
+                {
+                    self.cursor.selected = at;
+                }
+                // A row asked about that is gone, or a job that has ended, is not ended by a late
+                // `y`.
+                let still = match &self.confirm {
+                    Some(Confirm::Session(row)) => self
+                        .view
+                        .rows
+                        .iter()
+                        .any(|r| r.place == row.place && r.session.name == row.session.name),
+                    Some(Confirm::Job(job)) => self
+                        .view
+                        .jobs
+                        .iter()
+                        .flatten()
+                        .any(|j| j.id == job.id && j.running),
+                    Some(Confirm::Many { .. }) => true,
+                    None => true,
+                };
+                if !still {
+                    self.confirm = None;
+                }
             }
-            // A row asked about that is gone, or a job that has ended, is not ended by a late
-            // `y`.
-            let still = match &self.confirm {
-                Some(Confirm::Session(row)) => self
-                    .view
-                    .rows
-                    .iter()
-                    .any(|r| r.place == row.place && r.session.name == row.session.name),
-                Some(Confirm::Job(job)) => self
-                    .view
-                    .jobs
-                    .iter()
-                    .flatten()
-                    .any(|j| j.id == job.id && j.running),
-                None => true,
-            };
-            if !still {
-                self.confirm = None;
+            PaneEvent::SessionsEnded(keys) => {
+                for key in keys {
+                    self.marks.remove(key);
+                }
             }
+            _ => {}
+        }
+    }
+
+    fn wants_esc(&self) -> bool {
+        self.filtering || !self.filter.is_empty() || !self.marks.is_empty()
+    }
+
+    fn esc_hint(&self) -> String {
+        if self.filtering || !self.filter.is_empty() {
+            t!("clear filter")
+        } else {
+            t!("clear marks")
         }
     }
 
@@ -792,6 +988,7 @@ impl Pane for SessionsPane {
         let keys: &[(&str, &str)] = match (&self.confirm, self.selected()) {
             (Some(_), _) => &[("y", "end it"), ("other", "keep")],
             (None, Some(Item::Session(_))) => &[
+                ("Space", "mark"),
                 ("Enter", "show"),
                 ("x", "end…"),
                 ("i", "interrupt"),
@@ -801,6 +998,7 @@ impl Pane for SessionsPane {
             ],
             (None, Some(Item::Attached(_))) => &[("R", "restart"), ("c", "copy"), ("/", "filter")],
             (None, Some(Item::Job(job))) if job.running => &[
+                ("Space", "mark"),
                 ("Enter", "output"),
                 ("x", "end…"),
                 ("i", "interrupt"),
@@ -811,6 +1009,7 @@ impl Pane for SessionsPane {
                 ("o", "all workspaces"),
             ],
             (None, Some(Item::Job(_))) => &[
+                ("Space", "mark"),
                 ("Enter", "output"),
                 ("a", "run again"),
                 ("f", "forget"),
@@ -1093,6 +1292,109 @@ mod tests {
         assert_eq!(pane.cursor.selected, 3);
         pane.handle_key(key(KeyCode::Char('y')), &mut ctx);
         assert!(runs(&mut ctx).is_empty());
+    }
+
+    #[test]
+    fn files_keys_mark_sessions_and_jobs_and_marks_follow_refreshes() {
+        let mut pane = with_jobs();
+        let mut ctx = Ctx::new();
+        pane.handle_key(key(KeyCode::Char(' ')), &mut ctx);
+        assert_eq!(pane.marks.len(), 1);
+        assert_eq!(pane.cursor.selected, 1);
+        pane.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT), &mut ctx);
+        assert!(pane.marks.len() >= 2);
+        pane.handle_key(
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
+            &mut ctx,
+        );
+        assert_eq!(pane.marks.len(), 4, "attached programs cannot be ended");
+        assert!(pane.title().contains("4 marked"));
+
+        let mut view = (*pane.view).clone();
+        view.rows.pop();
+        pane.handle_event(&PaneEvent::Sessions(Arc::new(view)), &mut ctx);
+        assert_eq!(pane.marks.len(), 3);
+        pane.handle_key(key(KeyCode::Esc), &mut ctx);
+        assert!(pane.marks.is_empty());
+    }
+
+    #[test]
+    fn session_marking_mouse_matches_the_files_list() {
+        let mut pane = pane();
+        let (_, at) = pane.lines();
+        let mut ctx = Ctx::new();
+        let mut ctrl_click =
+            crate::panes::list::mouse_at(MouseEventKind::Down(MouseButton::Left), at[0] as u16);
+        ctrl_click.modifiers = KeyModifiers::CONTROL;
+        pane.handle_mouse(ctrl_click, &mut ctx);
+        assert_eq!(pane.marks.len(), 1);
+        let mut shift_click =
+            crate::panes::list::mouse_at(MouseEventKind::Down(MouseButton::Left), at[1] as u16);
+        shift_click.modifiers = KeyModifiers::SHIFT;
+        pane.handle_mouse(shift_click, &mut ctx);
+        assert_eq!(pane.marks.len(), 2);
+        pane.handle_mouse(crate::panes::list::click_at(at[0] as u16), &mut ctx);
+        assert!(pane.marks.is_empty());
+    }
+
+    #[test]
+    fn a_successfully_ended_job_loses_its_mark_even_when_its_row_stays() {
+        let mut pane = with_jobs();
+        pane.marks.set(["j j1".to_string()], None);
+        let mut view = (*pane.view).clone();
+        view.jobs.as_mut().unwrap()[0].running = false;
+        pane.handle_event(&PaneEvent::Sessions(Arc::new(view)), &mut Ctx::new());
+        assert!(pane.marks.contains(&"j j1".to_string()));
+
+        pane.handle_event(
+            &PaneEvent::SessionsEnded(vec!["j j1".to_string()]),
+            &mut Ctx::new(),
+        );
+
+        assert!(!pane.marks.contains(&"j j1".to_string()));
+        assert!(pane
+            .view
+            .jobs
+            .iter()
+            .flatten()
+            .any(|job| job.id == "j1" && !job.running));
+    }
+
+    #[test]
+    fn one_question_names_all_marks_and_changed_marks_end_nothing() {
+        let mut pane = with_jobs();
+        let mut ctx = Ctx::new();
+        pane.handle_key(
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
+            &mut ctx,
+        );
+        pane.handle_key(key(KeyCode::Char('x')), &mut ctx);
+        assert!(pane.lines().0[0].to_string().contains("4 marked"));
+        pane.marks.toggle("j j1".into());
+        pane.handle_key(key(KeyCode::Char('y')), &mut ctx);
+        let requests = ctx.take_requests();
+        assert!(requests
+            .iter()
+            .all(|request| !matches!(request, Request::Run { .. })));
+        assert!(requests.iter().any(
+            |request| matches!(request, Request::Notify(text) if text.contains("marks changed"))
+        ));
+    }
+
+    #[test]
+    fn marked_end_is_one_batch_command() {
+        let mut pane = pane();
+        let mut ctx = Ctx::new();
+        pane.handle_key(
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
+            &mut ctx,
+        );
+        pane.handle_key(key(KeyCode::Char('x')), &mut ctx);
+        pane.handle_key(key(KeyCode::Char('y')), &mut ctx);
+        let requests = runs(&mut ctx);
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].0, "sessions.end_many");
+        assert_eq!(requests[0].1.len(), 2);
     }
 
     #[test]

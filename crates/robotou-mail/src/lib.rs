@@ -35,6 +35,8 @@ pub enum MailError {
     SignIn(String),
     #[error("IMAP: {0}")]
     Imap(String),
+    #[error("the mailbox changed; refresh it and try again")]
+    MailboxChanged,
     #[error("SMTP: {0}")]
     Smtp(String),
     #[error("{0}")]

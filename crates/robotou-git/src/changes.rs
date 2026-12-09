@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashSet};
 use crate::repo::Change;
 
 /// Which list an entry belongs to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Section {
     /// Changes in the index.
     Staged,

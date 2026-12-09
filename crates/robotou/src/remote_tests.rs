@@ -10055,6 +10055,52 @@ fn host_with_server(
     (link, client, run)
 }
 
+#[cfg(unix)]
+#[test]
+fn a_marked_job_that_ends_on_the_host_loses_its_mark() {
+    use robotou_server::jobs::JobState;
+    let (_link, client, run) = host_with_server("sessions-marked-end");
+    let cwd = run.to_string_lossy().into_owned();
+    let job = client
+        .job_start(
+            &["sh".into(), "-c".into(), "sleep 60".into()],
+            &cwd,
+            &Default::default(),
+            "marked-job",
+            "/home/deb/p",
+        )
+        .unwrap();
+    let ssh = Arc::new(FakeSsh {
+        answer: probe_ok(),
+        destinations: Mutex::new(Vec::new()),
+    });
+    let mut app = remote_workspace_app_with(
+        &scratch("local-sessions-marked-end"),
+        &scratch("cache-sessions-marked-end"),
+        ssh,
+    );
+    app.execute("sessions.open", Vec::new()).unwrap();
+    wait_until(&mut app, "the job was never listed", |app| {
+        screen_text_sized(app, 220, 50).contains("marked-job")
+    });
+
+    press(&mut app, KeyCode::Char(' '));
+    press(&mut app, KeyCode::Char('x'));
+    press(&mut app, KeyCode::Char('y'));
+    wait_until(&mut app, "the marked end never completed", |app| {
+        status_line(app).contains("1 done, 0 not done")
+    });
+    wait_until(&mut app, "the ended job row was never shown", |app| {
+        let ended = app
+            .sessions
+            .jobs
+            .iter()
+            .any(|item| item.id == job && item.state == JobState::Ended);
+        let screen = screen_text_sized(app, 220, 50);
+        ended && screen.contains("marked-job") && !screen.contains("Sessions (1 marked)")
+    });
+}
+
 /// The rest of the Sessions tab (M8-5d) against a real server: a busy job's processor and
 /// memory, renaming it, the tab's mark for an end it did not show, and a host terminal
 /// interrupted and taken from another viewer.

@@ -19,12 +19,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ratatui::buffer::Buffer;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use robotou_core::clipboard::Clipboard;
 use robotou_core::i18n::{pad, tr};
+use robotou_core::marking::Marking;
 use robotou_core::t;
 use robotou_core::{Ctx, Handled, Pane, PaneKind};
 use robotou_mail::account::{self, Account, Auth};
@@ -175,6 +178,13 @@ fn security_of(name: &str) -> Security {
     }
 }
 
+fn mail_error_text(error: &MailError) -> String {
+    match error {
+        MailError::MailboxChanged => t!("the mailbox changed; refresh it and try again"),
+        _ => error.to_string(),
+    }
+}
+
 /// What to do once a message being fetched arrives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Then {
@@ -296,6 +306,13 @@ enum Node {
 }
 
 /// One account, its thread and what the tab shows of it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct MailKey {
+    folder: String,
+    uid_validity: u32,
+    uid: u32,
+}
+
 struct Mailbox {
     worker: Worker,
     folders: Vec<Folder>,
@@ -303,6 +320,8 @@ struct Mailbox {
     folder: String,
     messages: Vec<Summary>,
     total: u32,
+    uid_validity: u32,
+    marks: Marking<MailKey>,
     /// How many of the newest messages are asked for.
     count: u32,
     cursor: ListCursor,
@@ -321,6 +340,8 @@ impl Mailbox {
             folder: folder.into(),
             messages: Vec::new(),
             total: 0,
+            uid_validity: 0,
+            marks: Marking::default(),
             count: PAGE,
             cursor: ListCursor::default(),
             loading: false,
@@ -345,6 +366,8 @@ impl Mailbox {
         self.folder = folder.to_string();
         self.messages.clear();
         self.total = 0;
+        self.uid_validity = 0;
+        self.marks.clear();
         self.count = PAGE;
         self.cursor = ListCursor::default();
         self.refresh();
@@ -375,12 +398,34 @@ impl Mailbox {
     fn selected(&self) -> Option<&Summary> {
         self.messages.get(self.cursor.selected)
     }
+
+    fn key(&self, uid: u32) -> MailKey {
+        MailKey {
+            folder: self.folder.clone(),
+            uid_validity: self.uid_validity,
+            uid,
+        }
+    }
+
+    fn shown_keys(&self) -> Vec<MailKey> {
+        self.messages.iter().map(|m| self.key(m.uid)).collect()
+    }
+
+    fn marked_keys(&self) -> Vec<MailKey> {
+        self.messages
+            .iter()
+            .map(|m| self.key(m.uid))
+            .filter(|key| self.marks.contains(key))
+            .collect()
+    }
 }
 
 /// A message read.
 struct Reading {
     account: usize,
     folder: String,
+    /// The folder's UIDVALIDITY when the message was read.
+    uid_validity: u32,
     uid: u32,
     raw: Vec<u8>,
     message: Box<Message>,
@@ -413,9 +458,22 @@ struct SigningIn {
     send_pasted: std::sync::mpsc::Sender<String>,
 }
 
+#[derive(Clone)]
+struct MessageGroup {
+    boxes: Vec<(usize, u64, Vec<MailKey>)>,
+    marked: bool,
+}
+
+impl MessageGroup {
+    fn len(&self) -> usize {
+        self.boxes.iter().map(|(_, _, keys)| keys.len()).sum()
+    }
+}
+
 enum View {
     List,
     Folders(ListCursor),
+    MoveFolders(ListCursor, MessageGroup),
     Read(Box<Reading>),
     Compose(Box<Compose>),
     AddAccount(Box<Form>),
@@ -424,9 +482,27 @@ enum View {
 
 /// A question a key answers: y does it.
 enum Confirm {
-    DeleteMessage { folder: String, uid: u32 },
+    /// The folder's UIDVALIDITY when it was asked, so a reset folder refuses the delete.
+    DeleteMessage {
+        folder: String,
+        uid_validity: u32,
+        uid: u32,
+    },
+    DeleteMessages(MessageGroup),
+    MoveMessages {
+        to: String,
+        group: MessageGroup,
+    },
     RemoveAccount(usize),
     Discard,
+}
+
+#[derive(Default)]
+struct BulkResult {
+    pending: usize,
+    done: usize,
+    failed: usize,
+    first_error: Option<String>,
 }
 
 struct Open {
@@ -435,6 +511,8 @@ struct Open {
     current: usize,
     view: View,
     confirm: Option<Confirm>,
+    bulks: std::collections::HashMap<u64, BulkResult>,
+    next_bulk: u64,
 }
 
 enum State {
@@ -673,7 +751,11 @@ impl MailPane {
                     b.go_to(&folder);
                 }
                 b.opening = Some((uid, then));
-                b.worker.send(Request::Read { folder, uid });
+                b.worker.send(Request::Read {
+                    folder,
+                    uid_validity: None,
+                    uid,
+                });
                 self.say(t!("opening…"));
             }
             Go::Compose { .. } => self.compose(index, Draft::default(), None),
@@ -1241,6 +1323,7 @@ impl MailPane {
         b.opening = Some((uid, then));
         b.worker.send(Request::Read {
             folder: b.folder.clone(),
+            uid_validity: Some(b.uid_validity),
             uid,
         });
         self.say(t!("opening…"));
@@ -1313,10 +1396,139 @@ impl MailPane {
         self.say(t!("sending…"));
     }
 
-    fn delete_selected(&mut self, folder: String, uid: u32) {
+    fn delete_selected(&mut self, folder: String, uid_validity: u32, uid: u32) {
         let Some(b) = self.current() else { return };
         let trash = b.folder_with(Role::Trash);
-        b.worker.send(Request::Delete { folder, uid, trash });
+        b.worker.send(Request::Delete {
+            batch: None,
+            folder,
+            uid_validity,
+            uids: vec![uid],
+            trash,
+        });
+    }
+
+    fn message_group(open: &Open) -> Option<MessageGroup> {
+        let mut boxes = Vec::new();
+        for (index, b) in open.boxes.iter().enumerate() {
+            let keys = b.marked_keys();
+            if !keys.is_empty() {
+                boxes.push((index, b.marks.generation(), keys));
+            }
+        }
+        if !boxes.is_empty() {
+            return Some(MessageGroup {
+                boxes,
+                marked: true,
+            });
+        }
+        let b = open.boxes.get(open.current)?;
+        let message = b.selected()?;
+        Some(MessageGroup {
+            boxes: vec![(open.current, b.marks.generation(), vec![b.key(message.uid)])],
+            marked: false,
+        })
+    }
+
+    fn group_unchanged(open: &Open, group: &MessageGroup) -> bool {
+        !group.marked
+            || group.boxes.iter().all(|(index, generation, keys)| {
+                open.boxes.get(*index).is_some_and(|b| {
+                    b.marks.generation() == *generation && b.marked_keys() == *keys
+                })
+            })
+    }
+
+    fn start_delete_group(&mut self, group: MessageGroup) {
+        let Some(open) = self.open_mut() else { return };
+        if !Self::group_unchanged(open, &group) {
+            self.warn(t!("marks changed; nothing was done"));
+            return;
+        }
+        let batch = group.marked.then(|| {
+            let id = open.next_bulk;
+            open.next_bulk = open.next_bulk.wrapping_add(1).max(1);
+            id
+        });
+        let mut pending = 0;
+        for (index, _, keys) in &group.boxes {
+            let Some(b) = open.boxes.get(*index) else {
+                continue;
+            };
+            let folder = keys[0].folder.clone();
+            let uid_validity = keys[0].uid_validity;
+            let uids = keys.iter().map(|key| key.uid).collect();
+            let trash = b.folder_with(Role::Trash);
+            if b.worker.send(Request::Delete {
+                batch,
+                folder,
+                uid_validity,
+                uids,
+                trash,
+            }) {
+                pending += 1;
+            }
+        }
+        if let Some(batch) = batch {
+            open.bulks.insert(
+                batch,
+                BulkResult {
+                    pending,
+                    ..BulkResult::default()
+                },
+            );
+        }
+        self.say(t!("deleting…"));
+    }
+
+    fn start_move_group(&mut self, group: MessageGroup, to: String) {
+        if group
+            .boxes
+            .iter()
+            .flat_map(|(_, _, keys)| keys)
+            .all(|key| key.folder == to)
+        {
+            self.warn(t!("the message is already in that folder"));
+            return;
+        }
+        let Some(open) = self.open_mut() else { return };
+        if !Self::group_unchanged(open, &group) {
+            self.warn(t!("marks changed; nothing was done"));
+            return;
+        }
+        let batch = group.marked.then(|| {
+            let id = open.next_bulk;
+            open.next_bulk = open.next_bulk.wrapping_add(1).max(1);
+            id
+        });
+        let mut pending = 0;
+        for (index, _, keys) in &group.boxes {
+            let Some(b) = open.boxes.get(*index) else {
+                continue;
+            };
+            let folder = keys[0].folder.clone();
+            let uid_validity = keys[0].uid_validity;
+            let uids = keys.iter().map(|key| key.uid).collect();
+            if b.worker.send(Request::Move {
+                batch,
+                folder,
+                uid_validity,
+                uids,
+                to: to.clone(),
+            }) {
+                pending += 1;
+            }
+        }
+        if let Some(batch) = batch {
+            open.bulks.insert(
+                batch,
+                BulkResult {
+                    pending,
+                    ..BulkResult::default()
+                },
+            );
+        }
+        self.say(t!("moving…"));
     }
 
     fn toggle_flag(&mut self, flag: &str) {
@@ -1337,11 +1549,70 @@ impl MailPane {
         };
         let uid = m.uid;
         b.worker.send(Request::SetFlag {
+            batch: None,
             folder,
-            uid,
+            uid_validity: b.uid_validity,
+            uids: vec![uid],
             flag: flag.to_string(),
             on,
         });
+    }
+
+    fn toggle_marked_seen(&mut self) {
+        let group = match &self.state {
+            State::Open(open) => Self::message_group(open),
+            _ => None,
+        };
+        let Some(group) = group.filter(|group| group.marked) else {
+            self.toggle_flag("\\Seen");
+            return;
+        };
+        let Some(open) = self.open_mut() else { return };
+        if !Self::group_unchanged(open, &group) {
+            self.warn(t!("marks changed; nothing was done"));
+            return;
+        }
+        let batch = open.next_bulk;
+        open.next_bulk = open.next_bulk.wrapping_add(1).max(1);
+        let mut pending = 0;
+        for (index, _, keys) in &group.boxes {
+            let Some(b) = open.boxes.get(*index) else {
+                continue;
+            };
+            let folder = keys[0].folder.clone();
+            let uid_validity = keys[0].uid_validity;
+            for on in [true, false] {
+                let uids: Vec<u32> = keys
+                    .iter()
+                    .filter_map(|key| {
+                        b.messages
+                            .iter()
+                            .find(|m| m.uid == key.uid)
+                            .filter(|m| !m.seen == on)
+                            .map(|m| m.uid)
+                    })
+                    .collect();
+                if !uids.is_empty()
+                    && b.worker.send(Request::SetFlag {
+                        batch: Some(batch),
+                        folder: folder.clone(),
+                        uid_validity,
+                        uids,
+                        flag: "\\Seen".into(),
+                        on,
+                    })
+                {
+                    pending += 1;
+                }
+            }
+        }
+        open.bulks.insert(
+            batch,
+            BulkResult {
+                pending,
+                ..BulkResult::default()
+            },
+        );
     }
 
     fn save_attachment(&mut self, reading: &mut Reading) {
@@ -1381,8 +1652,12 @@ impl MailPane {
     fn confirm_key(&mut self, confirm: Confirm, key: &KeyEvent) {
         let yes = key.code == KeyCode::Char('y');
         match confirm {
-            Confirm::DeleteMessage { folder, uid } if yes => {
-                self.delete_selected(folder, uid);
+            Confirm::DeleteMessage {
+                folder,
+                uid_validity,
+                uid,
+            } if yes => {
+                self.delete_selected(folder, uid_validity, uid);
                 if let Some(open) = self.open_mut() {
                     if matches!(open.view, View::Read(_)) {
                         open.view = View::List;
@@ -1390,6 +1665,8 @@ impl MailPane {
                 }
                 self.say(t!("deleting…"));
             }
+            Confirm::DeleteMessages(group) if yes => self.start_delete_group(group),
+            Confirm::MoveMessages { to, group } if yes => self.start_move_group(group, to),
             Confirm::RemoveAccount(i) if yes => {
                 let Some(open) = self.open_mut() else { return };
                 if i < open.boxes.len() {
@@ -1432,6 +1709,30 @@ impl MailPane {
         }
         let current = open.current;
         let count = open.boxes[current].messages.len();
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        if ctrl && key.code == KeyCode::Char('a') {
+            for b in &mut open.boxes {
+                b.marks.clear();
+            }
+            let b = &mut open.boxes[current];
+            let keys = b.shown_keys();
+            let anchor = b.selected().map(|m| b.key(m.uid));
+            b.marks.set(keys, anchor);
+            return Handled::Yes;
+        }
+        if shift && matches!(key.code, KeyCode::Up | KeyCode::Down) {
+            let b = &mut open.boxes[current];
+            let from = b.selected().map(|m| b.key(m.uid));
+            b.cursor.handle_key(key, count);
+            let to = b.selected().map(|m| b.key(m.uid));
+            if let Some(to) = to {
+                let from = from.unwrap_or_else(|| to.clone());
+                let ordered = b.shown_keys();
+                b.marks.anchored_range(&ordered, &from, &to);
+            }
+            return Handled::Yes;
+        }
         if open.boxes[current].cursor.handle_key(key, count) {
             return Handled::Yes;
         }
@@ -1447,16 +1748,48 @@ impl MailPane {
             KeyCode::Char('R') => self.open_selected(Then::ReplyAll),
             KeyCode::Char('f') => self.open_selected(Then::Forward),
             KeyCode::Char('c') => self.compose(current, Draft::default(), None),
+            KeyCode::Char(' ') => {
+                let b = &mut open.boxes[current];
+                if let Some(uid) = b.selected().map(|m| m.uid) {
+                    b.marks.toggle(b.key(uid));
+                }
+                b.cursor.selected = (b.cursor.selected + 1).min(count.saturating_sub(1));
+            }
             KeyCode::Char('d') => {
-                let b = &open.boxes[current];
-                if let Some(m) = b.selected() {
-                    open.confirm = Some(Confirm::DeleteMessage {
-                        folder: b.folder.clone(),
-                        uid: m.uid,
-                    });
+                let group = Self::message_group(open);
+                if let Some(group) = group.filter(|group| group.marked) {
+                    open.confirm = Some(Confirm::DeleteMessages(group));
+                } else {
+                    let b = &open.boxes[current];
+                    if let Some(m) = b.selected() {
+                        open.confirm = Some(Confirm::DeleteMessage {
+                            folder: b.folder.clone(),
+                            uid_validity: b.uid_validity,
+                            uid: m.uid,
+                        });
+                    }
                 }
             }
-            KeyCode::Char('u') => self.toggle_flag("\\Seen"),
+            KeyCode::Char('m') => {
+                if let Some(group) = Self::message_group(open) {
+                    let b = &open.boxes[current];
+                    let cursor = ListCursor {
+                        selected: b
+                            .folders
+                            .iter()
+                            .position(|f| f.name == b.folder)
+                            .unwrap_or(0),
+                        ..ListCursor::default()
+                    };
+                    open.view = View::MoveFolders(cursor, group);
+                }
+            }
+            KeyCode::Char('u') => self.toggle_marked_seen(),
+            KeyCode::Esc if open.boxes.iter().any(|b| !b.marks.is_empty()) => {
+                for b in &mut open.boxes {
+                    b.marks.clear();
+                }
+            }
             KeyCode::Char('s') => self.toggle_flag("\\Flagged"),
             KeyCode::Char('g') => {
                 let b = &mut open.boxes[current];
@@ -1554,6 +1887,7 @@ impl MailPane {
                 if let Some(open) = self.open_mut() {
                     open.confirm = Some(Confirm::DeleteMessage {
                         folder: reading.folder.clone(),
+                        uid_validity: reading.uid_validity,
                         uid: reading.uid,
                     });
                 }
@@ -1717,6 +2051,29 @@ impl MailPane {
                     }
                     KeyCode::Esc => {}
                     _ => open.view = View::Folders(cursor),
+                }
+                Handled::Yes
+            }
+            View::MoveFolders(mut cursor, group) => {
+                let current = open.current;
+                let Some(b) = open.boxes.get(current) else {
+                    return Handled::Yes;
+                };
+                if cursor.handle_key(key, b.folders.len()) && key.code != KeyCode::Enter {
+                    open.view = View::MoveFolders(cursor, group);
+                    return Handled::Yes;
+                }
+                match key.code {
+                    KeyCode::Enter => {
+                        if let Some(folder) = b.folders.get(cursor.selected) {
+                            open.confirm = Some(Confirm::MoveMessages {
+                                to: folder.name.clone(),
+                                group,
+                            });
+                        }
+                    }
+                    KeyCode::Esc => {}
+                    _ => open.view = View::MoveFolders(cursor, group),
                 }
                 Handled::Yes
             }
@@ -1952,7 +2309,101 @@ impl MailPane {
 
     // ---- replies from the accounts' threads ----
 
+    fn bulk_reply(&mut self, index: usize, request: &Request, error: Option<String>) -> bool {
+        let (batch, folder, uid_validity, uids, flag) = match request {
+            Request::Delete {
+                batch: Some(batch),
+                folder,
+                uid_validity,
+                uids,
+                ..
+            }
+            | Request::Move {
+                batch: Some(batch),
+                folder,
+                uid_validity,
+                uids,
+                ..
+            } => (*batch, folder, *uid_validity, uids, None),
+            Request::SetFlag {
+                batch: Some(batch),
+                folder,
+                uid_validity,
+                uids,
+                flag,
+                on,
+            } => (
+                *batch,
+                folder,
+                *uid_validity,
+                uids,
+                Some((flag.as_str(), *on)),
+            ),
+            _ => return false,
+        };
+        let Some(open) = self.open_mut() else {
+            return true;
+        };
+        let Some(bulk) = open.bulks.get_mut(&batch) else {
+            return true;
+        };
+        bulk.pending = bulk.pending.saturating_sub(1);
+        if let Some(error) = error {
+            bulk.failed += uids.len();
+            bulk.first_error.get_or_insert(error);
+        } else {
+            bulk.done += uids.len();
+            if let Some(b) = open.boxes.get_mut(index) {
+                if b.folder == *folder && b.uid_validity == uid_validity {
+                    if let Some((flag, on)) = flag {
+                        for message in &mut b.messages {
+                            if uids.contains(&message.uid) {
+                                match flag {
+                                    "\\Seen" => message.seen = on,
+                                    "\\Flagged" => message.flagged = on,
+                                    _ => {}
+                                }
+                            }
+                        }
+                    } else {
+                        b.messages.retain(|m| !uids.contains(&m.uid));
+                        b.total = b.total.saturating_sub(uids.len() as u32);
+                        b.cursor.clamp(b.messages.len());
+                    }
+                }
+                b.marks.retain(|key| {
+                    key.folder != *folder
+                        || key.uid_validity != uid_validity
+                        || !uids.contains(&key.uid)
+                });
+            }
+        }
+        if bulk.pending == 0 {
+            let bulk = open.bulks.remove(&batch).expect("the bulk action exists");
+            let mut text = t!(
+                "{done} done, {failed} not done",
+                done = bulk.done,
+                failed = bulk.failed
+            );
+            if let Some(error) = bulk.first_error {
+                text.push_str(": ");
+                text.push_str(&error);
+            }
+            self.message = Some((text, bulk.failed > 0));
+        }
+        true
+    }
+
     fn take_reply(&mut self, index: usize, reply: Reply) {
+        match &reply {
+            Reply::Done(request) if self.bulk_reply(index, request, None) => return,
+            Reply::Failed { request, error }
+                if self.bulk_reply(index, request, Some(mail_error_text(error))) =>
+            {
+                return
+            }
+            _ => {}
+        }
         let Some(open) = self.open_mut() else { return };
         let Some(b) = open.boxes.get_mut(index) else {
             return;
@@ -1971,16 +2422,22 @@ impl MailPane {
                 folder,
                 messages,
                 total,
+                uid_validity,
             } => {
                 if folder == b.folder {
                     b.messages = messages;
                     b.total = total;
+                    b.uid_validity = uid_validity;
                     b.loading = false;
                     b.cursor.clamp(b.messages.len());
+                    let existing: std::collections::HashSet<MailKey> =
+                        b.shown_keys().into_iter().collect();
+                    b.marks.retain(|key| existing.contains(key));
                 }
             }
             Reply::Read {
                 folder,
+                uid_validity,
                 uid,
                 raw,
                 message,
@@ -2009,6 +2466,7 @@ impl MailPane {
                     has_page: robotou_mail::page::html(&raw).is_some(),
                     account: index,
                     folder,
+                    uid_validity: uid_validity.unwrap_or(b.uid_validity),
                     uid,
                     raw,
                     message,
@@ -2034,18 +2492,41 @@ impl MailPane {
                     }
                 }
             }
-            Reply::Done(Request::Delete { uid, trash, folder }) => {
-                b.messages.retain(|m| m.uid != uid);
-                b.total = b.total.saturating_sub(1);
-                b.cursor.clamp(b.messages.len());
-                let moved = trash.is_some_and(|t| t != folder);
-                self.say(if moved {
-                    t!("moved to the trash")
-                } else {
-                    t!("deleted")
-                });
-            }
-            Reply::Done(_) => {}
+            Reply::Done(request) => match request {
+                Request::Delete {
+                    uids,
+                    trash,
+                    folder,
+                    uid_validity,
+                    ..
+                } => {
+                    if b.folder == folder && b.uid_validity == uid_validity {
+                        b.messages.retain(|m| !uids.contains(&m.uid));
+                        b.total = b.total.saturating_sub(uids.len() as u32);
+                        b.cursor.clamp(b.messages.len());
+                    }
+                    let moved = trash.is_some_and(|t| t != folder);
+                    self.say(if moved {
+                        t!("moved to the trash")
+                    } else {
+                        t!("deleted")
+                    });
+                }
+                Request::Move {
+                    folder,
+                    uid_validity,
+                    uids,
+                    ..
+                } => {
+                    if b.folder == folder && b.uid_validity == uid_validity {
+                        b.messages.retain(|m| !uids.contains(&m.uid));
+                        b.total = b.total.saturating_sub(uids.len() as u32);
+                        b.cursor.clamp(b.messages.len());
+                    }
+                    self.say(t!("moved"));
+                }
+                _ => {}
+            },
             Reply::Sent { not_kept } => {
                 if matches!(open.view, View::Compose(_)) {
                     if let View::Compose(c) = std::mem::replace(&mut open.view, View::List) {
@@ -2077,7 +2558,7 @@ impl MailPane {
                     self.warn(t!("not sent: {e}", e = error));
                     return;
                 }
-                let e = error.to_string();
+                let e = mail_error_text(&error);
                 if matches!(error, MailError::SignIn(_)) {
                     self.warn(t!("{e} (A adds the account again with a new password)", e));
                 } else {
@@ -2154,14 +2635,23 @@ impl MailPane {
         if let Some(confirm) = &open.confirm {
             let q = match confirm {
                 Confirm::DeleteMessage { .. } => {
-                    tr("Delete this message? y deletes it, other keys keep it")
+                    tr("Delete this message? y deletes it, other keys keep it").to_string()
                 }
+                Confirm::DeleteMessages(group) => t!(
+                    "Delete {count} marked messages? y deletes them, other keys keep them",
+                    count = group.len()
+                ),
+                Confirm::MoveMessages { group, .. } => t!(
+                    "Move {count} messages? y moves them, other keys keep them",
+                    count = group.len()
+                ),
                 Confirm::RemoveAccount(_) => {
                     tr("Remove this account and its password from the vault? y removes it")
+                        .to_string()
                 }
-                Confirm::Discard => tr("Discard this message? y discards it"),
+                Confirm::Discard => tr("Discard this message? y discards it").to_string(),
             };
-            lines.push(Line::styled(q.to_string(), warn));
+            lines.push(Line::styled(q, warn));
         }
         let b = open.boxes.get(open.current);
         match &open.view {
@@ -2269,6 +2759,15 @@ impl MailPane {
                 }
                 (!b.folders.is_empty()).then_some(first + cursor.selected)
             }
+            View::MoveFolders(cursor, _) => {
+                let b = b?;
+                lines.push(Line::styled(tr("Move to folder (Enter chooses one)"), bold));
+                let first = lines.len();
+                for f in &b.folders {
+                    lines.push(Line::raw(format!("  {}", f.shown)));
+                }
+                (!b.folders.is_empty()).then_some(first + cursor.selected)
+            }
             View::List if self.part == Part::Panel => self.panel_lines(open, lines),
             View::List => {
                 let Some(b) = b else {
@@ -2326,6 +2825,7 @@ impl MailPane {
                         now,
                         width,
                         b.opening.map(|o| o.0) == Some(m.uid),
+                        b.marks.contains(&b.key(m.uid)),
                     ));
                 }
                 (!b.messages.is_empty()).then_some(first + b.cursor.selected)
@@ -2349,7 +2849,10 @@ impl MailPane {
 /// Whether the view must keep the accounts as they are: a message read or written refers to its
 /// account by place in the list. They change once it is closed.
 fn holds_account(view: &View) -> bool {
-    !matches!(view, View::List | View::Folders(_))
+    !matches!(
+        view,
+        View::List | View::Folders(_) | View::MoveFolders(_, _)
+    )
 }
 
 /// Takes the accounts of `fresh` (the vault as saved), keeping the threads of those already
@@ -2415,7 +2918,7 @@ fn fit(text: &str, width: usize) -> String {
 }
 
 /// One message in the list: unread dot, star, date, sender, subject.
-fn summary_line(m: &Summary, now: i64, width: u16, opening: bool) -> Line<'static> {
+fn summary_line(m: &Summary, now: i64, width: u16, opening: bool, marked: bool) -> Line<'static> {
     let style = if m.seen {
         Style::default()
     } else {
@@ -2434,9 +2937,13 @@ fn summary_line(m: &Summary, now: i64, width: u16, opening: bool) -> Line<'stati
     };
     let date = message::short_date(m.date, now);
     let from_width = 22usize;
-    let used = 4 + 12 + from_width + 2;
+    let used = 6 + 12 + from_width + 2;
     let subject_width = (width as usize).saturating_sub(used).max(10);
     Line::from(vec![
+        Span::styled(
+            if marked { "✓ " } else { "  " },
+            Style::default().add_modifier(Modifier::BOLD),
+        ),
         mark,
         star,
         Span::styled(format!("{} ", pad(&date, 11)), dim),
@@ -2509,15 +3016,17 @@ impl Pane for MailPane {
         }
         match &self.state {
             State::Open(open) => {
+                let marked: usize = open.boxes.iter().map(|b| b.marks.len()).sum();
                 let unread: usize = open
                     .boxes
                     .iter()
                     .map(|b| b.messages.iter().filter(|m| !m.seen).count())
                     .sum();
-                if unread > 0 {
-                    t!("Mail ({n} unread)", n = unread)
-                } else {
-                    t!("Mail")
+                match (marked, unread) {
+                    (0, 0) => t!("Mail"),
+                    (0, n) => t!("Mail ({n} unread)", n),
+                    (count, 0) => t!("Mail ({count} marked)", count),
+                    (count, n) => t!("Mail ({count} marked, {n} unread)", count, n),
                 }
             }
             _ => t!("Mail (locked)"),
@@ -2536,7 +3045,7 @@ impl Pane for MailPane {
             return;
         };
         match &mut open.view {
-            View::Folders(cursor) => {
+            View::Folders(cursor) | View::MoveFolders(cursor, _) => {
                 let count = open.boxes.get(open.current).map_or(0, |b| b.folders.len());
                 let Some(line) = selected_line else { return };
                 let rows = rows_from(line.saturating_sub(cursor.selected), count);
@@ -2578,7 +3087,7 @@ impl Pane for MailPane {
         let panel = self.part == Part::Panel;
         let metrics = match &self.state {
             State::Open(open) => match &open.view {
-                View::Folders(cursor) => Some((
+                View::Folders(cursor) | View::MoveFolders(cursor, _) => Some((
                     robotou_core::ScrollbarPart::MailFolders,
                     lines.len(),
                     area.height as usize,
@@ -2610,7 +3119,7 @@ impl Pane for MailPane {
             State::Open(open) => {
                 let current = open.current;
                 match &mut open.view {
-                    View::Folders(c) => Some(c),
+                    View::Folders(c) | View::MoveFolders(c, _) => Some(c),
                     View::List if panel => Some(&mut self.tree),
                     View::List => open.boxes.get_mut(current).map(|b| &mut b.cursor),
                     _ => None,
@@ -2710,6 +3219,9 @@ impl Pane for MailPane {
     fn wants_esc(&self) -> bool {
         match &self.state {
             State::Open(open) if open.confirm.is_some() => true,
+            State::Open(open) if matches!(open.view, View::List) => {
+                open.boxes.iter().any(|b| !b.marks.is_empty())
+            }
             State::Open(open) => !matches!(open.view, View::List),
             State::Create { again, .. } => again.is_some(),
             _ => false,
@@ -2852,24 +3364,57 @@ impl MailPane {
                 }
                 return Handled::Yes;
             }
-            View::Folders(cursor) => {
+            View::Folders(cursor) | View::MoveFolders(cursor, _) => {
                 let count = open.boxes.get(current).map_or(0, |b| b.folders.len());
-                Some((cursor, count))
+                Some((cursor, count, false))
             }
             View::List => open.boxes.get_mut(current).map(|b| {
                 let count = b.messages.len();
-                (&mut b.cursor, count)
+                (&mut b.cursor, count, true)
             }),
             _ => None,
         };
-        let (Some((cursor, count)), Some(line)) = (list, selected_line) else {
+        let (Some((cursor, count, message_list)), Some(line)) = (list, selected_line) else {
             return Handled::No;
         };
-        // The items are drawn one per row, the selected one at `line`.
+        let old_selected = cursor.selected;
         let rows = rows_from(line - cursor.selected, count);
-        match cursor.mouse(&ev, ctx.double_click(), &rows) {
-            Some(ListMouse::Activate) => self.handle_key(enter(), ctx),
-            Some(ListMouse::Moved) => {
+        let action = cursor.mouse(&ev, ctx.double_click(), &rows);
+        if message_list
+            && matches!(
+                ev.kind,
+                MouseEventKind::Down(MouseButton::Left | MouseButton::Right)
+            )
+            && action.is_some()
+        {
+            let ctrl = ev.modifiers.contains(KeyModifiers::CONTROL);
+            let shift = ev.modifiers.contains(KeyModifiers::SHIFT);
+            if ev.kind == MouseEventKind::Down(MouseButton::Left) && !ctrl && !shift {
+                for b in &mut open.boxes {
+                    b.marks.clear();
+                }
+            } else {
+                let b = &mut open.boxes[current];
+                let old = b.messages.get(old_selected).map(|m| b.key(m.uid));
+                let key = b.selected().map(|m| b.key(m.uid));
+                if ev.kind == MouseEventKind::Down(MouseButton::Left) && ctrl {
+                    if let Some(key) = key {
+                        b.marks.toggle(key);
+                    }
+                } else if ev.kind == MouseEventKind::Down(MouseButton::Left) && shift {
+                    if let (Some(from), Some(to)) = (old, key) {
+                        b.marks.range(&b.shown_keys(), &from, &to);
+                    }
+                } else if key.as_ref().is_none_or(|key| !b.marks.contains(key)) {
+                    for b in &mut open.boxes {
+                        b.marks.clear();
+                    }
+                }
+            }
+        }
+        match action {
+            Some(ListMouse::Activate) if ev.modifiers.is_empty() => self.handle_key(enter(), ctx),
+            Some(_) => {
                 self.last_key = Instant::now();
                 self.keyring.touch();
                 Handled::Yes
@@ -2916,6 +3461,8 @@ impl MailPane {
                         current: 0,
                         view: View::List,
                         confirm: None,
+                        bulks: std::collections::HashMap::new(),
+                        next_bulk: 1,
                     }));
                     self.last_key = Instant::now();
                     self.saves_seen = VAULT_SAVES.load(std::sync::atomic::Ordering::SeqCst);
@@ -2997,12 +3544,14 @@ impl MailPane {
             State::Open(open) => match &open.view {
                 View::List if open.boxes.is_empty() => &[("A", "add account"), ("L", "lock")],
                 View::List => &[
+                    ("Space", "mark"),
                     ("Enter", "read"),
                     ("c", "write"),
                     ("r", "reply"),
                     ("R", "reply all"),
                     ("f", "forward"),
                     ("d", "delete"),
+                    ("m", "move"),
                     ("u", "read/unread"),
                     ("s", "star"),
                     ("g", "refresh"),
@@ -3038,6 +3587,7 @@ impl MailPane {
                     ("Esc", "back"),
                 ],
                 View::Folders(_) => &[("Enter", "open"), ("Esc", "back")],
+                View::MoveFolders(_, _) => &[("Enter", "choose"), ("Esc", "back")],
                 View::Compose(_) => &[("Tab", "next field"), ("Ctrl+S", "send"), ("Esc", "cancel")],
                 View::AddAccount(_) => {
                     &[("Tab", "next field"), ("Ctrl+S", "add"), ("Esc", "cancel")]

@@ -8,7 +8,9 @@ use ratatui::style::{Color, Modifier, Style};
 use crate::changes::{Row, RowKind};
 use crate::graph::GraphRow;
 use crate::repo::Commit;
+use crate::ChangeKey;
 use robotou_core::cells;
+use robotou_core::marking::Marking;
 use robotou_core::t;
 
 /// `3h ago`, `2d ago` and so on, for a commit time `time` seen at `now` (seconds since the
@@ -182,7 +184,14 @@ pub fn draw_log(
 
 /// The changes list: headings, folders with their fold marker, and files with their status
 /// letter.
-pub fn draw_changes(area: Rect, buf: &mut Buffer, rows: &[Row], sel: usize, top: usize) {
+pub fn draw_changes(
+    area: Rect,
+    buf: &mut Buffer,
+    rows: &[Row],
+    marks: &Marking<ChangeKey>,
+    sel: usize,
+    top: usize,
+) {
     for (offset, index) in (top..rows.len()).take(area.height as usize).enumerate() {
         let row = &rows[index];
         let y = area.y + offset as u16;
@@ -217,7 +226,10 @@ pub fn draw_changes(area: Rect, buf: &mut Buffer, rows: &[Row], sel: usize, top:
                 put(buf, area.x, y, limit, &text, base);
             }
             RowKind::File => {
-                let x = put(buf, area.x, y, limit, &indent, base);
+                let key = ChangeKey::of(row);
+                let checked = if marks.contains(&key) { "✓ " } else { "  " };
+                let x = put(buf, area.x, y, limit, checked, base);
+                let x = put(buf, x, y, limit, &indent, base);
                 let x = put(
                     buf,
                     x,

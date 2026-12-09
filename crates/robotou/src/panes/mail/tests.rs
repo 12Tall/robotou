@@ -53,6 +53,86 @@ fn no_browser(_: &str) -> bool {
     false
 }
 
+fn marked_mail_pane() -> (MailPane, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    marked_mail_pane_with(false)
+}
+
+fn marked_mail_pane_with(
+    fail_unread: bool,
+) -> (MailPane, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    marked_mail_pane_server(fail_unread, 9)
+}
+
+fn marked_mail_pane_server(
+    fail_unread: bool,
+    server_validity: u32,
+) -> (MailPane, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    let dir = tempfile::tempdir().unwrap();
+    let (imap, log) = fake_imap(move |command| {
+        if fail_unread && command.starts_with("UID STORE 1 -FLAGS") {
+            vec!["!NO refused unread".into()]
+        } else if command.starts_with("SELECT") {
+            vec![
+                "* 3 EXISTS".into(),
+                format!("* OK [UIDVALIDITY {server_validity}] ok"),
+            ]
+        } else if command.starts_with("CAPABILITY") {
+            vec!["* CAPABILITY IMAP4rev1 MOVE".into()]
+        } else {
+            Vec::new()
+        }
+    });
+    let (smtp, _) = fake_smtp("PLAIN", true);
+    let account = Account {
+        address: "me@example.com".into(),
+        display_name: String::new(),
+        login: "me@example.com".into(),
+        imap,
+        smtp,
+        auth: Auth::Password {
+            password: Zeroizing::new("pw".into()),
+        },
+    };
+    let mut pane = opened(dir.path());
+    let open = pane.open_mut().unwrap();
+    open.vault.accounts.push(account.clone());
+    let mut box_ = Mailbox::open_on(account, "INBOX", false, false);
+    box_.uid_validity = 9;
+    box_.total = 3;
+    box_.folders = vec![
+        Folder {
+            name: "INBOX".into(),
+            shown: "INBOX".into(),
+            role: Some(Role::Inbox),
+        },
+        Folder {
+            name: "Archive".into(),
+            shown: "Archive".into(),
+            role: Some(Role::Archive),
+        },
+        Folder {
+            name: "Trash".into(),
+            shown: "Trash".into(),
+            role: Some(Role::Trash),
+        },
+    ];
+    box_.messages = (1..=3)
+        .rev()
+        .map(|uid| Summary {
+            uid,
+            from: format!("sender {uid}"),
+            subject: format!("message {uid}"),
+            date: 0,
+            seen: uid == 1,
+            flagged: false,
+            answered: false,
+            size: 10,
+        })
+        .collect();
+    open.boxes.push(box_);
+    (pane, log)
+}
+
 /// A pane with a new, open vault in `dir`.
 fn opened(dir: &std::path::Path) -> MailPane {
     let mut p = MailPane::with(
@@ -72,112 +152,234 @@ fn opened(dir: &std::path::Path) -> MailPane {
 }
 
 #[test]
-fn compose_suggestions_keep_navigation_and_take_escape_first() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut p = opened(dir.path());
-    let reading = Reading {
-        account: 0,
-        folder: String::new(),
-        uid: 1,
-        raw: Vec::new(),
-        message: Box::new(Message {
-            from: ["alice", "amy", "ann"]
-                .into_iter()
-                .map(|name| message::Mailbox {
-                    name: String::new(),
-                    address: format!("{name}@example.com"),
-                })
-                .collect(),
-            ..Message::default()
-        }),
-        has_page: false,
-        scroll: 0,
-        save: None,
-    };
-    p.compose(0, Draft::default(), Some(Box::new(reading)));
-
-    typed(&mut p, "a");
-    press(&mut p, KeyCode::Down);
-    press(&mut p, KeyCode::Tab);
-    let View::Compose(compose) = &mut p.open_mut().unwrap().view else {
-        panic!("not composing");
-    };
-    assert_eq!(compose.form.get(TO), "amy@example.com");
-    compose.form.set(TO, "a");
-    compose.form.set_values(
-        TO,
-        [
-            "alice@example.com".to_string(),
-            "amy@example.com".to_string(),
-        ],
-        true,
+fn message_list_uses_the_files_marking_keys_and_mouse() {
+    let (mut pane, _) = marked_mail_pane();
+    press(&mut pane, KeyCode::Char(' '));
+    assert_eq!(pane.open_mut().unwrap().boxes[0].marks.len(), 1);
+    assert_eq!(pane.open_mut().unwrap().boxes[0].cursor.selected, 1);
+    pane.handle_key(
+        KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT),
+        &mut Ctx::new(),
     );
+    ctrl(&mut pane, 'a');
+    assert_eq!(pane.open_mut().unwrap().boxes[0].marks.len(), 3);
+    assert!(pane.title().contains("3 marked"));
 
-    press(&mut p, KeyCode::Esc);
-    let View::Compose(compose) = &mut p.open_mut().unwrap().view else {
-        panic!("Esc bypassed the suggestion list");
-    };
-    assert!(!compose.form.focused_suggestions_open());
+    let (_, selected) = pane.lines(100);
+    let first = selected.unwrap() - pane.open_mut().unwrap().boxes[0].cursor.selected;
+    let mut click =
+        crate::panes::list::mouse_at(MouseEventKind::Down(MouseButton::Left), first as u16);
+    click.modifiers = KeyModifiers::CONTROL;
+    pane.handle_mouse(click, &mut Ctx::new());
+    assert_eq!(pane.open_mut().unwrap().boxes[0].marks.len(), 2);
+    pane.handle_mouse(
+        crate::panes::list::click_at((first + 1) as u16),
+        &mut Ctx::new(),
+    );
+    assert!(pane.open_mut().unwrap().boxes[0].marks.is_empty());
 }
 
 #[test]
-fn compose_suggestion_click_accepts_the_visible_address() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut p = opened(dir.path());
-    let reading = Reading {
-        account: 0,
-        folder: String::new(),
-        uid: 1,
-        raw: Vec::new(),
-        message: Box::new(Message {
-            from: ["alice", "amy"]
-                .into_iter()
-                .map(|name| message::Mailbox {
-                    name: String::new(),
-                    address: format!("{name}@example.com"),
-                })
-                .collect(),
-            ..Message::default()
-        }),
-        has_page: false,
-        scroll: 0,
-        save: None,
-    };
-    p.compose(0, Draft::default(), Some(Box::new(reading)));
-    typed(&mut p, "a");
-    let area = Rect::new(0, 0, 80, 15);
-    let mut buf = Buffer::empty(area);
-    p.render(area, &mut buf, true, &mut Vec::new());
-    let needle: Vec<char> = "amy@example.com".chars().collect();
-    let (column, row) = (0..area.height)
-        .find_map(|row| {
-            let cells: Vec<char> = (0..area.width)
-                .map(|column| buf[(column, row)].symbol().chars().next().unwrap_or(' '))
-                .collect();
-            cells
-                .windows(needle.len())
-                .position(|window| window == needle)
-                .map(|column| (column as u16, row))
-        })
-        .expect("amy suggestion is visible");
+fn marked_mail_actions_use_one_uid_set_and_one_question() {
+    let (mut pane, log) = marked_mail_pane();
+    ctrl(&mut pane, 'a');
+    press(&mut pane, KeyCode::Char('d'));
+    assert!(text(&pane).contains("Delete 3 marked messages?"));
+    press(&mut pane, KeyCode::Char('y'));
+    wait(&mut pane, "the marked delete", |pane| {
+        text(pane).contains("3 done, 0 not done")
+    });
+    let log = log.lock().unwrap().clone();
+    let moves: Vec<&String> = log
+        .iter()
+        .filter(|command| command.starts_with("UID MOVE"))
+        .collect();
+    assert_eq!(moves.len(), 1, "{log:?}");
+    assert!(moves[0].contains("3,2,1"), "{moves:?}");
+    assert!(pane.open_mut().unwrap().boxes[0].marks.is_empty());
+}
 
-    p.handle_mouse(
-        MouseEvent {
-            kind: MouseEventKind::Down(ratatui::crossterm::event::MouseButton::Left),
-            column,
-            row,
-            modifiers: KeyModifiers::NONE,
-        },
-        &mut Ctx::new(),
+#[test]
+fn marked_read_and_move_are_batched_by_uid_set() {
+    let (mut pane, log) = marked_mail_pane();
+    ctrl(&mut pane, 'a');
+    press(&mut pane, KeyCode::Char('u'));
+    wait(&mut pane, "the marked flags", |pane| {
+        text(pane).contains("3 done, 0 not done")
+    });
+    let stores = log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|command| command.starts_with("UID STORE"))
+        .count();
+    assert_eq!(stores, 2, "read and unread messages need one UID set each");
+
+    ctrl(&mut pane, 'a');
+    press(&mut pane, KeyCode::Char('m'));
+    press(&mut pane, KeyCode::Down);
+    press(&mut pane, KeyCode::Enter);
+    assert!(text(&pane).contains("Move 3 messages?"));
+    press(&mut pane, KeyCode::Char('y'));
+    wait(&mut pane, "the marked move", |pane| {
+        text(pane).contains("3 done, 0 not done")
+    });
+    let moves = log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|command| command.starts_with("UID MOVE"))
+        .count();
+    assert_eq!(moves, 1);
+}
+
+#[test]
+fn a_failed_uid_set_stays_marked_and_the_result_counts_it() {
+    let (mut pane, _) = marked_mail_pane_with(true);
+    ctrl(&mut pane, 'a');
+    press(&mut pane, KeyCode::Char('u'));
+    wait(&mut pane, "the partial flag result", |pane| {
+        text(pane).contains("2 done, 1 not done")
+    });
+    let b = &pane.open_mut().unwrap().boxes[0];
+    assert_eq!(b.marks.len(), 1);
+    assert!(b.marks.contains(&b.key(1)));
+    assert!(text(&pane).contains("refused unread"));
+}
+
+#[test]
+fn an_older_single_reply_does_not_complete_a_new_batch() {
+    let (mut pane, _) = marked_mail_pane_with(true);
+    pane.open_mut().unwrap().boxes[0].cursor.selected = 2;
+
+    press(&mut pane, KeyCode::Char('s'));
+    press(&mut pane, KeyCode::Char(' '));
+    press(&mut pane, KeyCode::Char('u'));
+    wait(&mut pane, "the unread failure", |pane| {
+        text(pane).contains("0 done, 1 not done")
+    });
+
+    let b = &pane.open_mut().unwrap().boxes[0];
+    assert!(
+        b.messages
+            .iter()
+            .find(|message| message.uid == 1)
+            .unwrap()
+            .seen
+    );
+    assert!(b.marks.contains(&b.key(1)));
+    assert!(text(&pane).contains("refused unread"));
+}
+
+#[test]
+fn two_marked_mail_batches_keep_their_own_replies() {
+    let (mut pane, _) = marked_mail_pane();
+    {
+        let b = &mut pane.open_mut().unwrap().boxes[0];
+        b.marks.set([b.key(3)], None);
+    }
+    press(&mut pane, KeyCode::Char('u'));
+    {
+        let b = &mut pane.open_mut().unwrap().boxes[0];
+        b.marks.set([b.key(2)], None);
+    }
+    press(&mut pane, KeyCode::Char('u'));
+    wait(
+        &mut pane,
+        "both marked flag batches",
+        |pane| matches!(&pane.state, State::Open(open) if open.bulks.is_empty()),
     );
 
-    let State::Open(open) = &p.state else {
-        panic!("mail is not open");
-    };
-    let View::Compose(compose) = &open.view else {
-        panic!("not composing");
-    };
-    assert_eq!(compose.form.get(TO), "amy@example.com");
+    let b = &pane.open_mut().unwrap().boxes[0];
+    assert!(b
+        .messages
+        .iter()
+        .filter(|message| message.uid == 2 || message.uid == 3)
+        .all(|message| message.seen));
+    assert!(b.marks.is_empty());
+}
+
+#[test]
+fn a_changed_uidvalidity_refuses_the_whole_action() {
+    let (mut pane, log) = marked_mail_pane_server(false, 10);
+    press(&mut pane, KeyCode::Char(' '));
+    press(&mut pane, KeyCode::Char('d'));
+    press(&mut pane, KeyCode::Char('y'));
+    wait(&mut pane, "the stale mailbox refusal", |pane| {
+        text(pane).contains("the mailbox changed")
+    });
+
+    let b = &pane.open_mut().unwrap().boxes[0];
+    assert_eq!(b.marks.len(), 1);
+    assert!(log
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|command| !command.starts_with("UID MOVE")));
+}
+
+#[test]
+fn a_delete_question_keeps_the_uidvalidity_it_was_asked_under() {
+    let (mut pane, log) = marked_mail_pane_server(false, 10);
+    press(&mut pane, KeyCode::Char('d'));
+    // A refresh reports the reset folder while the question is open.
+    pane.open_mut().unwrap().boxes[0].uid_validity = 10;
+    press(&mut pane, KeyCode::Char('y'));
+    wait(&mut pane, "the stale mailbox refusal", |pane| {
+        text(pane).contains("the mailbox changed")
+    });
+    assert!(log.lock().unwrap().iter().all(|command| {
+        !command.starts_with("UID MOVE")
+            && !command.starts_with("UID STORE")
+            && !command.starts_with("EXPUNGE")
+    }));
+}
+
+#[test]
+fn opening_a_message_of_a_reset_mailbox_is_refused() {
+    let (mut pane, log) = marked_mail_pane_server(false, 10);
+    press(&mut pane, KeyCode::Enter);
+    wait(&mut pane, "the stale mailbox refusal", |pane| {
+        text(pane).contains("the mailbox changed")
+    });
+    assert!(log
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|command| !command.starts_with("UID FETCH") && !command.starts_with("UID STORE")));
+}
+
+#[test]
+fn changed_mail_marks_make_an_old_question_do_nothing() {
+    let (mut pane, log) = marked_mail_pane();
+    ctrl(&mut pane, 'a');
+    press(&mut pane, KeyCode::Char('d'));
+    let b = &mut pane.open_mut().unwrap().boxes[0];
+    b.marks.toggle(b.key(3));
+    press(&mut pane, KeyCode::Char('y'));
+    assert!(text(&pane).contains("marks changed"), "{}", text(&pane));
+    std::thread::sleep(Duration::from_millis(30));
+    assert!(log
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|command| !command.starts_with("UID MOVE")));
+}
+
+#[test]
+fn marks_follow_uidvalidity_and_drop_missing_messages() {
+    let (mut pane, _) = marked_mail_pane();
+    ctrl(&mut pane, 'a');
+    let open = pane.open_mut().unwrap();
+    let b = &mut open.boxes[0];
+    b.messages.pop();
+    let existing: std::collections::HashSet<MailKey> = b.shown_keys().into_iter().collect();
+    b.marks.retain(|key| existing.contains(key));
+    assert_eq!(b.marks.len(), 2);
+    b.uid_validity = 10;
+    let existing: std::collections::HashSet<MailKey> = b.shown_keys().into_iter().collect();
+    b.marks.retain(|key| existing.contains(key));
+    assert!(b.marks.is_empty());
 }
 
 #[test]
@@ -187,6 +389,7 @@ fn an_open_message_has_no_scrollbar() {
     p.open_mut().unwrap().view = View::Read(Box::new(Reading {
         account: 0,
         folder: String::new(),
+        uid_validity: 0,
         uid: 1,
         raw: Vec::new(),
         message: Box::new(Message {
@@ -814,4 +1017,115 @@ fn a_message_being_written_keeps_its_account() {
     };
     assert_eq!(left(&mut p), ["second@example.com"]);
     assert_eq!(left(&mut sibling(&p, None)), ["second@example.com"]);
+}
+
+#[test]
+fn compose_suggestions_keep_navigation_and_take_escape_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut p = opened(dir.path());
+    let reading = Reading {
+        account: 0,
+        folder: String::new(),
+        uid_validity: 0,
+        uid: 1,
+        raw: Vec::new(),
+        message: Box::new(Message {
+            from: ["alice", "amy", "ann"]
+                .into_iter()
+                .map(|name| message::Mailbox {
+                    name: String::new(),
+                    address: format!("{name}@example.com"),
+                })
+                .collect(),
+            ..Message::default()
+        }),
+        has_page: false,
+        scroll: 0,
+        save: None,
+    };
+    p.compose(0, Draft::default(), Some(Box::new(reading)));
+
+    typed(&mut p, "a");
+    press(&mut p, KeyCode::Down);
+    press(&mut p, KeyCode::Tab);
+    let View::Compose(compose) = &mut p.open_mut().unwrap().view else {
+        panic!("not composing");
+    };
+    assert_eq!(compose.form.get(TO), "amy@example.com");
+    compose.form.set(TO, "a");
+    compose.form.set_values(
+        TO,
+        [
+            "alice@example.com".to_string(),
+            "amy@example.com".to_string(),
+        ],
+        true,
+    );
+
+    press(&mut p, KeyCode::Esc);
+    let View::Compose(compose) = &mut p.open_mut().unwrap().view else {
+        panic!("Esc bypassed the suggestion list");
+    };
+    assert!(!compose.form.focused_suggestions_open());
+}
+
+#[test]
+fn compose_suggestion_click_accepts_the_visible_address() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut p = opened(dir.path());
+    let reading = Reading {
+        account: 0,
+        folder: String::new(),
+        uid_validity: 0,
+        uid: 1,
+        raw: Vec::new(),
+        message: Box::new(Message {
+            from: ["alice", "amy"]
+                .into_iter()
+                .map(|name| message::Mailbox {
+                    name: String::new(),
+                    address: format!("{name}@example.com"),
+                })
+                .collect(),
+            ..Message::default()
+        }),
+        has_page: false,
+        scroll: 0,
+        save: None,
+    };
+    p.compose(0, Draft::default(), Some(Box::new(reading)));
+    typed(&mut p, "a");
+    let area = Rect::new(0, 0, 80, 15);
+    let mut buf = Buffer::empty(area);
+    p.render(area, &mut buf, true, &mut Vec::new());
+    let needle: Vec<char> = "amy@example.com".chars().collect();
+    let (column, row) = (0..area.height)
+        .find_map(|row| {
+            let cells: Vec<char> = (0..area.width)
+                .map(|column| buf[(column, row)].symbol().chars().next().unwrap_or(' '))
+                .collect();
+            cells
+                .windows(needle.len())
+                .position(|window| window == needle)
+                .map(|column| (column as u16, row))
+        })
+        .expect("amy suggestion is visible");
+
+    p.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Down(ratatui::crossterm::event::MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut Ctx::new(),
+    );
+
+    let State::Open(open) = &p.state else {
+        panic!("mail is not open");
+    };
+    let View::Compose(compose) = &open.view else {
+        panic!("not composing");
+    };
+    assert_eq!(compose.form.get(TO), "amy@example.com");
 }

@@ -25,6 +25,7 @@ use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::{Constraint, Layout, Rect};
+use robotou_core::marking::Marking;
 use robotou_core::t;
 use robotou_core::{CommandId, Ctx, Handled, MenuItem, Pane, PaneEvent, PaneKind};
 use serde::{Deserialize, Serialize};
@@ -39,7 +40,7 @@ pub use repo::{
     use_marks_host, Change, Commit, GitHost, GitOutput, GitRepo, LineMark, MarkKind,
 };
 pub use view::relative_time;
-pub use worker::{GitJob, GitResult, GitWorker};
+pub use worker::{BatchWrite, GitJob, GitResult, GitWorker};
 
 /// How often the status is refreshed while the panel is on screen.
 pub const REFRESH_EVERY: Duration = Duration::from_secs(5);
@@ -66,6 +67,31 @@ struct SavedState {
 enum SubTab {
     Log,
     Changes,
+}
+
+/// A changed file in one side of the index.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct ChangeKey {
+    section: Section,
+    path: String,
+}
+
+impl ChangeKey {
+    fn of(row: &Row) -> Self {
+        Self {
+            section: row.section,
+            path: row.path.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct MarkedWrite {
+    remaining: usize,
+    done: usize,
+    failed: usize,
+    first_error: Option<String>,
+    parts: HashMap<u64, HashMap<PathBuf, ChangeKey>>,
 }
 
 /// Whether the repository is known yet.
@@ -115,8 +141,13 @@ pub struct GitPane {
     error: Option<String>,
     /// Rows of the body at the last render, for PgUp and PgDn.
     page: usize,
+    /// Files marked independently of the ordinary selection.
+    marks: Marking<ChangeKey>,
     /// The paths a first "discard" was asked for; a second one for the same paths does it.
-    discard_armed: Option<Vec<PathBuf>>,
+    discard_armed: Option<(u64, Vec<ChangeKey>)>,
+    /// Marked write batches still waiting for their own replies.
+    marked_writes: HashMap<u64, MarkedWrite>,
+    next_marked_write: u64,
 }
 
 impl GitPane {
@@ -153,7 +184,10 @@ impl GitPane {
             last_status: HashMap::new(),
             error: None,
             page: 10,
+            marks: Marking::default(),
             discard_armed: None,
+            marked_writes: HashMap::new(),
+            next_marked_write: 1,
         }
     }
 
@@ -236,6 +270,50 @@ impl GitPane {
         false
     }
 
+    fn start_marked_write(&mut self, failed: usize, first_error: Option<String>) -> u64 {
+        let id = self.next_marked_write;
+        self.next_marked_write = self.next_marked_write.wrapping_add(1).max(1);
+        self.marked_writes.insert(
+            id,
+            MarkedWrite {
+                failed,
+                first_error,
+                ..MarkedWrite::default()
+            },
+        );
+        id
+    }
+
+    fn submit_marked(
+        &mut self,
+        id: u64,
+        write: BatchWrite,
+        keys: Vec<ChangeKey>,
+        ctx: &mut Ctx,
+    ) -> bool {
+        let part = self
+            .marked_writes
+            .get(&id)
+            .map_or(0, |batch| batch.remaining as u64);
+        let job = GitJob::BatchWrite { id, part, write };
+        if let Some(worker) = &self.worker {
+            if worker.send(job) {
+                if let Some(batch) = self.marked_writes.get_mut(&id) {
+                    batch.remaining += 1;
+                    batch.parts.insert(
+                        part,
+                        keys.into_iter()
+                            .map(|key| (PathBuf::from(&key.path), key))
+                            .collect(),
+                    );
+                }
+                return true;
+            }
+        }
+        ctx.notify(self.unavailable_reason());
+        false
+    }
+
     fn unavailable_reason(&self) -> String {
         match &self.state {
             RepoState::Starting => t!("git is starting"),
@@ -272,6 +350,41 @@ impl GitPane {
         self.changes_sel = old_key
             .and_then(|key| self.rows.iter().position(|r| r.key == key))
             .unwrap_or_else(|| self.first_file_row());
+        let existing: HashSet<ChangeKey> = [Section::Staged, Section::Changes]
+            .into_iter()
+            .flat_map(|section| {
+                changes::entries(&self.changes, section)
+                    .into_iter()
+                    .map(move |entry| ChangeKey {
+                        section,
+                        path: entry.path,
+                    })
+            })
+            .collect();
+        self.marks.retain(|key| existing.contains(key));
+    }
+
+    fn visible_change_keys(&self) -> Vec<ChangeKey> {
+        self.rows
+            .iter()
+            .filter(|row| row.kind == RowKind::File)
+            .map(ChangeKey::of)
+            .collect()
+    }
+
+    fn marked_keys_in_order(&self) -> Vec<ChangeKey> {
+        [Section::Staged, Section::Changes]
+            .into_iter()
+            .flat_map(|section| {
+                changes::entries(&self.changes, section)
+                    .into_iter()
+                    .map(move |entry| ChangeKey {
+                        section,
+                        path: entry.path,
+                    })
+            })
+            .filter(|key| self.marks.contains(key))
+            .collect()
     }
 
     fn first_file_row(&self) -> usize {
@@ -343,6 +456,48 @@ impl GitPane {
                 self.refresh_pending = false;
                 self.refresh();
             }
+            GitResult::BatchWritten { id, part, results } => {
+                let mut finished = false;
+                if let Some(batch) = self.marked_writes.get_mut(&id) {
+                    batch.remaining = batch.remaining.saturating_sub(1);
+                    let keys_by_path = batch.parts.remove(&part).unwrap_or_default();
+                    for result in results {
+                        let keys: Vec<ChangeKey> = result
+                            .paths
+                            .iter()
+                            .filter_map(|path| keys_by_path.get(path).cloned())
+                            .collect();
+                        match result.result {
+                            Ok(()) => {
+                                batch.done += keys.len();
+                                for key in keys {
+                                    self.marks.remove(&key);
+                                }
+                            }
+                            Err(e) => {
+                                batch.failed += keys.len();
+                                batch.first_error.get_or_insert(e);
+                            }
+                        }
+                    }
+                    finished = batch.remaining == 0;
+                }
+                if finished {
+                    let batch = self.marked_writes.remove(&id).expect("the batch exists");
+                    let mut text = t!(
+                        "{done} done, {failed} not done",
+                        done = batch.done,
+                        failed = batch.failed
+                    );
+                    if let Some(error) = batch.first_error {
+                        text.push_str(": ");
+                        text.push_str(&error);
+                    }
+                    ctx.notify(text);
+                }
+                self.refresh_pending = false;
+                self.refresh();
+            }
             GitResult::Lines { .. } => {}
         }
     }
@@ -369,6 +524,17 @@ impl GitPane {
                 if !self.select_at(ev.row) {
                     return Handled::No;
                 }
+                if self.sub == SubTab::Changes {
+                    let marked = self
+                        .rows
+                        .get(self.changes_sel)
+                        .filter(|row| row.kind == RowKind::File)
+                        .map(ChangeKey::of)
+                        .is_some_and(|key| self.marks.contains(&key));
+                    if !marked {
+                        self.marks.clear();
+                    }
+                }
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 let offset = (ev.row - 1) as usize;
@@ -378,17 +544,37 @@ impl GitPane {
                         if index >= self.commits.len() {
                             return Handled::No;
                         }
+                        if ev.modifiers.is_empty() {
+                            self.marks.clear();
+                        }
                         self.log_sel = index;
                     }
                     SubTab::Changes => {
                         let index = self.changes_top + offset;
-                        if index >= self.rows.len() {
+                        let Some(row) = self.rows.get(index) else {
                             return Handled::No;
+                        };
+                        let old = self
+                            .rows
+                            .get(self.changes_sel)
+                            .filter(|row| row.kind == RowKind::File)
+                            .map(ChangeKey::of);
+                        let key = (row.kind == RowKind::File).then(|| ChangeKey::of(row));
+                        if ev.modifiers.contains(KeyModifiers::CONTROL) {
+                            if let Some(key) = key {
+                                self.marks.toggle(key);
+                            }
+                        } else if ev.modifiers.contains(KeyModifiers::SHIFT) {
+                            if let (Some(from), Some(to)) = (old, key) {
+                                self.marks.range(&self.visible_change_keys(), &from, &to);
+                            }
+                        } else {
+                            self.marks.clear();
                         }
                         self.changes_sel = index;
                     }
                 }
-                if double {
+                if double && ev.modifiers.is_empty() {
                     self.activate(ctx);
                 }
             }
@@ -519,10 +705,37 @@ impl GitPane {
         }
     }
 
-    /// Space: stages or unstages the selected file, or every file inside the selected folder or
-    /// section heading, depending on the section it is in.
+    /// Stages or unstages the marks, or the selected file, folder or section when none are marked.
     fn toggle_stage(&mut self, ctx: &mut Ctx) {
         if self.sub != SubTab::Changes {
+            return;
+        }
+        let marked = self.marked_keys_in_order();
+        if !marked.is_empty() {
+            let id = self.start_marked_write(0, None);
+            for section in [Section::Changes, Section::Staged] {
+                let keys: Vec<ChangeKey> = marked
+                    .iter()
+                    .filter(|key| key.section == section)
+                    .cloned()
+                    .collect();
+                if keys.is_empty() {
+                    continue;
+                }
+                let paths = keys.iter().map(|key| PathBuf::from(&key.path)).collect();
+                let write = match section {
+                    Section::Changes => BatchWrite::Stage(paths),
+                    Section::Staged => BatchWrite::Unstage(paths),
+                };
+                self.submit_marked(id, write, keys, ctx);
+            }
+            if self
+                .marked_writes
+                .get(&id)
+                .is_some_and(|batch| batch.remaining == 0)
+            {
+                self.marked_writes.remove(&id);
+            }
             return;
         }
         let Some(row) = self.rows.get(self.changes_sel).cloned() else {
@@ -568,17 +781,86 @@ impl GitPane {
     /// Delete: throws away the working tree's changes to the selection, after a second press
     /// (an untracked file is deleted). Staged changes stay.
     fn discard(&mut self, ctx: &mut Ctx) {
+        let marked = self.marked_keys_in_order();
+        if !marked.is_empty() {
+            let token = (self.marks.generation(), marked.clone());
+            if self.discard_armed.as_ref() != Some(&token) {
+                ctx.notify(t!(
+                    "Delete again throws away the changes to {files}; new files are deleted",
+                    files = worker::count_text(marked.len())
+                ));
+                self.discard_armed = Some(token);
+                return;
+            }
+            self.discard_armed = None;
+            let unstaged: Vec<ChangeKey> = marked
+                .iter()
+                .filter(|key| key.section == Section::Changes)
+                .cloned()
+                .collect();
+            let staged = marked.len() - unstaged.len();
+            let entries = changes::entries(&self.changes, Section::Changes);
+            let mut tracked = Vec::new();
+            let mut untracked = Vec::new();
+            for key in &unstaged {
+                let path = PathBuf::from(&key.path);
+                if entries
+                    .iter()
+                    .find(|entry| entry.path == key.path)
+                    .is_some_and(|entry| entry.letter == '?')
+                {
+                    untracked.push(path);
+                } else {
+                    tracked.push(path);
+                }
+            }
+            if unstaged.is_empty() {
+                ctx.notify(t!(
+                    "{done} done, {failed} not done: select a change that is not staged",
+                    done = 0,
+                    failed = staged
+                ));
+                return;
+            }
+            let id = self.start_marked_write(
+                staged,
+                (staged > 0).then(|| t!("select a change that is not staged")),
+            );
+            self.submit_marked(
+                id,
+                BatchWrite::Discard { tracked, untracked },
+                unstaged,
+                ctx,
+            );
+            if self
+                .marked_writes
+                .get(&id)
+                .is_some_and(|batch| batch.remaining == 0)
+            {
+                self.marked_writes.remove(&id);
+            }
+            return;
+        }
         let Some((tracked, untracked)) = self.discardable() else {
             ctx.notify(t!("select a change that is not staged"));
             return;
         };
         let all: Vec<PathBuf> = tracked.iter().chain(&untracked).cloned().collect();
-        if self.discard_armed.as_ref() != Some(&all) {
+        let token = (
+            u64::MAX,
+            all.iter()
+                .map(|path| ChangeKey {
+                    section: Section::Changes,
+                    path: slash(path),
+                })
+                .collect(),
+        );
+        if self.discard_armed.as_ref() != Some(&token) {
             ctx.notify(t!(
                 "Delete again throws away the changes to {files}; new files are deleted",
                 files = worker::count_text(all.len())
             ));
-            self.discard_armed = Some(all);
+            self.discard_armed = Some(token);
             return;
         }
         self.discard_armed = None;
@@ -654,7 +936,11 @@ impl Pane for GitPane {
     }
 
     fn title(&self) -> String {
-        "git".into()
+        if self.marks.is_empty() {
+            "git".into()
+        } else {
+            t!("git ({count} marked)", count = self.marks.len())
+        }
     }
 
     fn set_scrollbar(&mut self, part: robotou_core::ScrollbarPart, first: usize) {
@@ -745,7 +1031,7 @@ impl Pane for GitPane {
                             view::message(content, buf, &t!("no changes"));
                         } else {
                             let (rows, sel, top) = (&self.rows, self.changes_sel, self.changes_top);
-                            view::draw_changes(content, buf, rows, sel, top);
+                            view::draw_changes(content, buf, rows, &self.marks, sel, top);
                         }
                     }
                 }
@@ -795,11 +1081,41 @@ impl Pane for GitPane {
                 }
             }
         }
+        if self.sub == SubTab::Changes && ctrl && key.code == KeyCode::Char('a') {
+            let keys = self.visible_change_keys();
+            let anchor = self
+                .rows
+                .get(self.changes_sel)
+                .filter(|row| row.kind == RowKind::File)
+                .map(ChangeKey::of);
+            self.marks.set(keys, anchor);
+            return Handled::Yes;
+        }
         if ctrl || alt {
             return Handled::No;
         }
+        if self.sub == SubTab::Changes && shift && matches!(key.code, KeyCode::Up | KeyCode::Down) {
+            let from = self
+                .rows
+                .get(self.changes_sel)
+                .filter(|row| row.kind == RowKind::File)
+                .map(ChangeKey::of);
+            self.move_selection(if key.code == KeyCode::Up { -1 } else { 1 });
+            let to = self
+                .rows
+                .get(self.changes_sel)
+                .filter(|row| row.kind == RowKind::File)
+                .map(ChangeKey::of);
+            if let Some(to) = to {
+                let from = from.unwrap_or_else(|| to.clone());
+                self.marks
+                    .anchored_range(&self.visible_change_keys(), &from, &to);
+            }
+            return Handled::Yes;
+        }
         let page = self.page as isize;
         match key.code {
+            KeyCode::Esc if !self.marks.is_empty() => self.marks.clear(),
             KeyCode::Up => self.move_selection(-1),
             KeyCode::Down => self.move_selection(1),
             KeyCode::PageUp => self.move_selection(-page),
@@ -807,7 +1123,17 @@ impl Pane for GitPane {
             KeyCode::Home => self.jump(false),
             KeyCode::End => self.jump(true),
             KeyCode::Enter => self.activate(ctx),
-            KeyCode::Char(' ') => self.toggle_stage(ctx),
+            KeyCode::Char(' ') if self.sub == SubTab::Changes => {
+                if let Some(row) = self
+                    .rows
+                    .get(self.changes_sel)
+                    .filter(|row| row.kind == RowKind::File)
+                {
+                    self.marks.toggle(ChangeKey::of(row));
+                }
+                self.move_selection(1);
+            }
+            KeyCode::Char('i') if self.sub == SubTab::Changes => self.toggle_stage(ctx),
             KeyCode::Char('v') => self.toggle_flat(),
             KeyCode::Char('r') | KeyCode::F(5) => {
                 self.refresh_pending = false;
@@ -898,7 +1224,8 @@ impl Pane for GitPane {
 
     fn hints(&self) -> Vec<(String, String)> {
         [
-            ("Space", "stage"),
+            ("Space", "mark"),
+            ("i", "stage / unstage"),
             ("Enter", "diff"),
             ("Ctrl+K", "commit"),
             ("v", "tree"),
@@ -907,6 +1234,14 @@ impl Pane for GitPane {
         .into_iter()
         .map(|(key, label)| (key.to_string(), label.to_string()))
         .collect()
+    }
+
+    fn wants_esc(&self) -> bool {
+        !self.marks.is_empty()
+    }
+
+    fn esc_hint(&self) -> String {
+        t!("clear marks")
     }
 
     fn save_state(&self) -> Value {
