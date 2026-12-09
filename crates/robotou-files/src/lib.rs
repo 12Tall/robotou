@@ -6,7 +6,7 @@
 pub mod icons;
 pub mod tree;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::{Arc, RwLock};
@@ -24,7 +24,7 @@ use robotou_core::workspace_fs::{
     read_local, write_local, FileSystemBackend, LocalBackend, RelPath,
 };
 use robotou_core::{
-    CommandId, Ctx, Handled, MenuItem, Pane, PaneEvent, PaneKind, WorkspaceFileOperation,
+    CommandId, Ctx, Handled, Marking, MenuItem, Pane, PaneEvent, PaneKind, WorkspaceFileOperation,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -51,6 +51,61 @@ const MAX_TRANSFER: u64 = 256 << 20;
 /// What a finished copy says, and the row to select (an uploaded file).
 type Copied = Result<(String, Option<PathBuf>), String>;
 
+#[derive(Debug, Clone)]
+enum QueueAction {
+    Delete(PathBuf),
+    Move { from: PathBuf, into: PathBuf },
+    Download { source: PathBuf, target: PathBuf },
+}
+
+impl QueueAction {
+    fn path(&self) -> &Path {
+        match self {
+            QueueAction::Delete(path) => path,
+            QueueAction::Move { from, .. } => from,
+            QueueAction::Download { source, .. } => source,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct RunningQueueAction {
+    operation_id: u64,
+    path: PathBuf,
+}
+
+#[derive(Debug)]
+struct WorkQueue {
+    id: u64,
+    pending: VecDeque<QueueAction>,
+    running: Option<RunningQueueAction>,
+    next_operation_id: u64,
+    done: usize,
+    failed: Vec<(PathBuf, String)>,
+    stop: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingGroupKind {
+    Move,
+    Download,
+}
+
+#[derive(Debug)]
+struct PendingGroup {
+    id: u64,
+    paths: Vec<PathBuf>,
+    kind: PendingGroupKind,
+}
+
+#[derive(Debug)]
+struct Dragging {
+    sources: Vec<PathBuf>,
+    into: Option<PathBuf>,
+    moved: bool,
+    clear_on_release: bool,
+}
+
 /// The files pane: a lazily read directory tree with a selection.
 pub struct FilesPane {
     tree: Tree,
@@ -72,14 +127,26 @@ pub struct FilesPane {
     git_dirty_dirs: HashSet<PathBuf>,
     /// A saved selection to restore once its row has been read.
     restore_selection: Option<PathBuf>,
-    /// The entry being dragged, from the press on its row, and the folder it would go into.
-    dragging: Option<(PathBuf, Option<PathBuf>)>,
+    /// Entries being dragged and the folder they would go into.
+    dragging: Option<Dragging>,
+    /// Entries marked independently of the ordinary selection.
+    marks: Marking<PathBuf>,
+    /// Several one-entry operations, run strictly one after another.
+    queue: Option<WorkQueue>,
+    /// A marked delete waiting for the app's all-at-once safety check.
+    delete_check: Option<(u64, Vec<PathBuf>)>,
+    /// The exact marked group named by the command-line prompt that is open.
+    pending_group: Option<PendingGroup>,
+    /// More than twenty marked files need Enter again with unchanged marks.
+    open_armed: Option<(u64, Instant)>,
     /// A new file to open once the copy that makes it is done.
     open_when_made: Option<PathBuf>,
     /// A move to tell the app about once it is done, so editors follow it.
     moving: Option<(PathBuf, PathBuf)>,
     /// The entry Delete was pressed on once, and when it was pressed last.
     delete_armed: Option<(PathBuf, Instant)>,
+    /// The unchanged marked set Delete was pressed on once.
+    delete_group_armed: Option<(u64, Instant)>,
     /// An entry being deleted, to tell the app about once it is gone.
     deleting: Option<PathBuf>,
 }
@@ -162,9 +229,15 @@ impl FilesPane {
             git_dirty_dirs: HashSet::new(),
             restore_selection: None,
             dragging: None,
+            marks: Marking::default(),
+            queue: None,
+            delete_check: None,
+            pending_group: None,
+            open_armed: None,
             open_when_made: None,
             moving: None,
             delete_armed: None,
+            delete_group_armed: None,
             deleting: None,
         }
     }
@@ -299,6 +372,13 @@ impl FilesPane {
             if !rows.iter().any(|r| r.path == self.selected) {
                 self.selected = self.root().to_path_buf();
             }
+            let existing: HashSet<PathBuf> = self
+                .tree
+                .entries()
+                .into_iter()
+                .map(|row| row.path)
+                .collect();
+            self.marks.retain(|path| existing.contains(path));
         }
         true
     }
@@ -314,12 +394,69 @@ impl FilesPane {
         self.selected = rows[index].path.clone();
     }
 
+    fn visible_markable(&self) -> Vec<PathBuf> {
+        self.tree
+            .rows()
+            .into_iter()
+            .skip(1)
+            .map(|row| row.path)
+            .collect()
+    }
+
+    /// Marked paths in tree order, without children already taken along by a marked folder.
+    fn work_paths(&self) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        for row in self.tree.entries().into_iter().skip(1) {
+            if !self.marks.contains(&row.path) {
+                continue;
+            }
+            if paths
+                .iter()
+                .any(|parent: &PathBuf| row.path.starts_with(parent))
+            {
+                continue;
+            }
+            paths.push(row.path);
+        }
+        paths
+    }
+
+    fn row_for(&self, path: &Path) -> Option<Row> {
+        self.tree.entries().into_iter().find(|row| row.path == path)
+    }
+
+    fn set_pending_group(&mut self, kind: PendingGroupKind) {
+        self.pending_group = Some(PendingGroup {
+            id: self.marks.generation(),
+            paths: self.work_paths(),
+            kind,
+        });
+    }
+
+    fn take_pending_group(
+        &mut self,
+        kind: PendingGroupKind,
+        ctx: &mut Ctx,
+    ) -> Option<PendingGroup> {
+        let pending = self.pending_group.take();
+        let unchanged = pending.as_ref().is_some_and(|pending| {
+            pending.kind == kind
+                && pending.id == self.marks.generation()
+                && pending.paths == self.work_paths()
+                && !pending.paths.is_empty()
+        });
+        if !unchanged {
+            ctx.notify(t!("the marked entries changed; open the prompt again"));
+            return None;
+        }
+        pending
+    }
+
     /// Rows the wheel moves the view by.
     const WHEEL_ROWS: isize = 3;
 
-    /// Click: select the row; a second click on a selected folder opens or folds it; a double
-    /// click on a file opens it. Wheel: moves the view, and the selection follows only when it
-    /// leaves the view.
+    /// Click keeps one ordinary selection; Ctrl and Shift clicks change marks. A press on a
+    /// marked row may drag all marks, but a release without a drag clears them.
     fn mouse(&mut self, ev: MouseEvent, ctx: &mut Ctx) -> Handled {
         let rows = self.tree.rows();
         match ev.kind {
@@ -327,40 +464,93 @@ impl FilesPane {
                 let Some(row) = rows.get(self.top + ev.row as usize).cloned() else {
                     return Handled::No;
                 };
-                let was_selected = row.path == self.selected;
-                self.selected = row.path.clone();
-                self.dragging = Some((row.path.clone(), None));
-                if row.is_dir {
-                    if was_selected {
-                        self.tree.set_expanded(&row.path, !row.expanded);
+                let old_selected = self.selected.clone();
+                let was_selected = row.path == old_selected;
+                let ctrl = ev.modifiers.contains(KeyModifiers::CONTROL);
+                let shift = ev.modifiers.contains(KeyModifiers::SHIFT);
+                if ctrl {
+                    if row.path != self.root() {
+                        self.marks.toggle(row.path.clone());
                     }
-                } else if ctx.double_click() {
-                    ctx.open_file(row.path);
+                } else if shift {
+                    if row.path != self.root() {
+                        let ordered = self.visible_markable();
+                        self.marks.range(&ordered, &old_selected, &row.path);
+                    }
+                } else if !self.marks.contains(&row.path) {
+                    self.marks.clear();
+                }
+                self.selected = row.path.clone();
+                let sources = if self.marks.contains(&row.path) {
+                    self.work_paths()
+                } else {
+                    vec![row.path.clone()]
+                };
+                self.dragging = Some(Dragging {
+                    sources,
+                    into: None,
+                    moved: false,
+                    clear_on_release: !ctrl && !shift && self.marks.contains(&row.path),
+                });
+                if !ctrl && !shift {
+                    if row.is_dir {
+                        if was_selected {
+                            self.tree.set_expanded(&row.path, !row.expanded);
+                        }
+                    } else if ctx.double_click() {
+                        if self.marks.is_empty() {
+                            ctx.open_file(row.path);
+                        } else {
+                            self.open_marked(ctx);
+                        }
+                    }
                 }
             }
-            MouseEventKind::Drag(MouseButton::Left) => {
-                let Some((source, _)) = self.dragging.clone() else {
+            MouseEventKind::Down(MouseButton::Right) => {
+                let Some(row) = rows.get(self.top + ev.row as usize).cloned() else {
                     return Handled::No;
                 };
+                if !self.marks.contains(&row.path) {
+                    self.marks.clear();
+                }
+                self.selected = row.path;
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                let root = self.root().to_path_buf();
+                let Some(drag) = self.dragging.as_mut() else {
+                    return Handled::No;
+                };
+                drag.moved = true;
                 let under = rows.get(self.top + ev.row as usize);
-                let into = under
-                    .filter(|row| row.path != source)
+                drag.into = under
                     .map(|row| {
                         if row.is_dir {
                             row.path.clone()
                         } else {
-                            row.path.parent().unwrap_or(self.root()).to_path_buf()
+                            row.path.parent().unwrap_or(&root).to_path_buf()
                         }
                     })
-                    // Not into itself, below itself, or where it already is.
                     .filter(|dir| {
-                        !dir.starts_with(&source) && Some(dir.as_path()) != source.parent()
+                        drag.sources.iter().all(|source| !dir.starts_with(source))
+                            && drag
+                                .sources
+                                .iter()
+                                .any(|source| Some(dir.as_path()) != source.parent())
                     });
-                self.dragging = Some((source, into));
             }
             MouseEventKind::Up(MouseButton::Left) => {
-                if let Some((source, Some(into))) = self.dragging.take() {
-                    self.move_prompt_for(&source, &into, ctx);
+                if let Some(drag) = self.dragging.take() {
+                    if drag.moved {
+                        if let Some(into) = drag.into {
+                            if drag.sources.len() > 1 || !self.marks.is_empty() {
+                                self.move_prompt_for_group(&into, ctx);
+                            } else if let Some(source) = drag.sources.first() {
+                                self.move_prompt_for(source, &into, ctx);
+                            }
+                        }
+                    } else if drag.clear_on_release {
+                        self.marks.clear();
+                    }
                 }
             }
             MouseEventKind::ScrollUp => self.wheel(&rows, -Self::WHEEL_ROWS),
@@ -385,14 +575,16 @@ impl FilesPane {
     }
 
     fn key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
-        if key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        if key.modifiers.contains(KeyModifiers::ALT)
+            || (ctrl && !matches!(key.code, KeyCode::Char('a' | 'A')))
         {
             return Handled::No;
         }
         if key.code != KeyCode::Delete {
             self.delete_armed = None;
+            self.delete_group_armed = None;
         }
         let rows = self.tree.rows();
         let index = self.index_in(&rows);
@@ -400,6 +592,50 @@ impl FilesPane {
         let page = self.page_height.max(1) as isize;
         let here = index as isize;
         match key.code {
+            KeyCode::Esc if self.queue.is_some() => {
+                if let Some(queue) = &mut self.queue {
+                    queue.stop = true;
+                    if queue.running.is_none() {
+                        self.finish_queue(ctx);
+                    }
+                }
+            }
+            KeyCode::Esc if !self.marks.is_empty() => self.marks.clear(),
+            KeyCode::Char(' ') if !ctrl && !shift => {
+                if current.path != self.root() {
+                    self.marks.toggle(current.path.clone());
+                }
+                self.select(&rows, here + 1);
+            }
+            KeyCode::Char('a' | 'A') if ctrl => {
+                let root = self.root().to_path_buf();
+                let folder = if current.path == root {
+                    root.clone()
+                } else {
+                    current.path.parent().unwrap_or(&root).to_path_buf()
+                };
+                let keys: Vec<PathBuf> = rows
+                    .iter()
+                    .filter(|row| row.path != root && row.path.parent() == Some(&folder))
+                    .map(|row| row.path.clone())
+                    .collect();
+                self.marks.set(keys, Some(current.path.clone()));
+            }
+            KeyCode::Up | KeyCode::Down if shift => {
+                let next = if key.code == KeyCode::Up {
+                    here - 1
+                } else {
+                    here + 1
+                };
+                self.select(&rows, next);
+                let ordered = self.visible_markable();
+                let from = if current.path == self.root() {
+                    self.selected.clone()
+                } else {
+                    current.path.clone()
+                };
+                self.marks.anchored_range(&ordered, &from, &self.selected);
+            }
             KeyCode::Up => self.select(&rows, here - 1),
             KeyCode::Down => self.select(&rows, here + 1),
             KeyCode::PageUp => self.select(&rows, here - page),
@@ -423,6 +659,7 @@ impl FilesPane {
                     self.selected = rows[parent].path.clone();
                 }
             }
+            KeyCode::Enter if !self.marks.is_empty() => self.open_marked(ctx),
             KeyCode::Enter => {
                 if current.is_dir {
                     let expanded = current.expanded;
@@ -514,9 +751,90 @@ impl FilesPane {
         );
     }
 
-    /// Delete: asks, and a second one on the same entry deletes it. The app looks first whether
-    /// something unsaved would be lost, and comes back with `files.delete_now`.
+    fn open_marked(&mut self, ctx: &mut Ctx) {
+        let files: Vec<PathBuf> = self
+            .work_paths()
+            .into_iter()
+            .filter(|path| self.row_for(path).is_some_and(|row| !row.is_dir))
+            .collect();
+        if files.len() > 20 {
+            let generation = self.marks.generation();
+            let now = Instant::now();
+            let confirmed = self.open_armed.is_some_and(|(old, at)| {
+                old == generation && now.duration_since(at) < CONFIRM_WITHIN
+            });
+            if !confirmed {
+                self.open_armed = Some((generation, now));
+                ctx.notify(t!(
+                    "Enter again opens {count} marked files",
+                    count = files.len()
+                ));
+                return;
+            }
+        }
+        self.open_armed = None;
+        for path in files {
+            ctx.open_file(path);
+        }
+    }
+
+    fn marked_summary(&self, paths: &[PathBuf]) -> (usize, usize, String) {
+        let mut files = 0;
+        let mut folders = 0;
+        let mut names = Vec::new();
+        for path in paths {
+            if self.row_for(path).is_some_and(|row| row.is_dir) {
+                folders += 1;
+            } else {
+                files += 1;
+            }
+            if names.len() < 3 {
+                names.push(
+                    RelPath::from_local(self.root(), path)
+                        .map(|rel| rel.to_string())
+                        .unwrap_or_else(|_| path.display().to_string()),
+                );
+            }
+        }
+        let more = paths.len().saturating_sub(names.len());
+        let names = if more == 0 {
+            names.join(", ")
+        } else {
+            t!("{names}, and {more} more", names = names.join(", "), more)
+        };
+        (files, folders, names)
+    }
+
+    /// Delete: asks, and a second one on the same unchanged set deletes it. The app first checks
+    /// every entry together for unsaved or not-yet-on-host text.
     fn delete(&mut self, ctx: &mut Ctx) {
+        if !self.marks.is_empty() {
+            let paths = self.work_paths();
+            let generation = self.marks.generation();
+            let now = Instant::now();
+            if let Some((old, last)) = &mut self.delete_group_armed {
+                let since = now.duration_since(*last);
+                if *old == generation && since < CONFIRM_WITHIN {
+                    if since < HELD_DOWN {
+                        *last = now;
+                        return;
+                    }
+                    self.delete_group_armed = None;
+                    self.delete_check = Some((generation, paths.clone()));
+                    ctx.check_delete_group(generation, paths);
+                    return;
+                }
+            }
+            self.delete_group_armed = Some((generation, now));
+            let (files, folders, names) = self.marked_summary(&paths);
+            ctx.notify(t!(
+                "Delete again deletes {files} files and {folders} folders for good: {names}",
+                files,
+                folders,
+                names
+            ));
+            return;
+        }
         let Some(rel) = self.selected_rel() else {
             return ctx.notify(t!("select a file or a folder"));
         };
@@ -546,13 +864,21 @@ impl FilesPane {
     }
 
     /// Deletes the entry at `path`, as it is: no command line has split it into words.
-    fn delete_now(&mut self, path: &Path, ctx: &mut Ctx) {
+    fn delete_now(&mut self, path: &Path, queued: Option<(u64, u64)>, ctx: &mut Ctx) {
         let rel = match RelPath::from_local(self.root(), path) {
             Ok(rel) if !rel.as_str().is_empty() => rel,
             _ => return ctx.notify(t!("select a file or a folder")),
         };
         if self.app_file_operations {
-            ctx.workspace_file_operation(WorkspaceFileOperation::Delete(path.to_path_buf()));
+            let operation = WorkspaceFileOperation::Delete(path.to_path_buf());
+            ctx.workspace_file_operation(match queued {
+                Some((queue, operation_id)) => WorkspaceFileOperation::Queued {
+                    queue,
+                    operation_id,
+                    operation: Box::new(operation),
+                },
+                None => operation,
+            });
             return;
         }
         if self.transfer.is_none() {
@@ -570,12 +896,30 @@ impl FilesPane {
         );
     }
 
-    /// `files move <entry> --into ` on the command line, for the folder to type.
+    /// Opens the move prompt for the marked group, or for the selected entry when none are marked.
     fn move_prompt(&mut self, ctx: &mut Ctx) {
+        if !self.marks.is_empty() {
+            self.set_pending_group(PendingGroupKind::Move);
+            ctx.run("cmdline.prefill", vec!["files move_marked ".into()]);
+            return;
+        }
         let Some(rel) = self.selected_rel() else {
             return ctx.notify(t!("select a file or a folder"));
         };
         ctx.run("cmdline.prefill", vec![format!("files move {rel} --into ")]);
+    }
+
+    fn move_prompt_for_group(&mut self, into: &Path, ctx: &mut Ctx) {
+        let Ok(dir) = RelPath::from_local(self.root(), into) else {
+            return;
+        };
+        let dir = if dir.as_str().is_empty() {
+            ".".to_string()
+        } else {
+            dir.to_string()
+        };
+        self.set_pending_group(PendingGroupKind::Move);
+        ctx.run("cmdline.prefill", vec![format!("files move_marked {dir}")]);
     }
 
     /// A drop: the move on the command line, which Enter does and Esc leaves.
@@ -701,18 +1045,64 @@ impl FilesPane {
         if to.as_str().starts_with(&format!("{}/", from.as_str())) {
             return ctx.notify(t!("a folder cannot go into itself"));
         }
-        let source = from.to_local(self.root());
-        let target = to.to_local(self.root());
+        self.relocate_path(
+            from.to_local(self.root()),
+            to.to_local(self.root()),
+            None,
+            ctx,
+        );
+    }
+
+    fn move_marked(&mut self, args: &[String], ctx: &mut Ctx) {
+        let Some(pending) = self.take_pending_group(PendingGroupKind::Move, ctx) else {
+            return;
+        };
+        let into = match self.typed_rel(&args.join(" ")) {
+            Ok(rel) => rel.to_local(self.root()),
+            Err(error) => return ctx.notify(error),
+        };
+        let actions = pending
+            .paths
+            .into_iter()
+            .map(|from| QueueAction::Move {
+                from,
+                into: into.clone(),
+            })
+            .collect();
+        self.start_queue(pending.id, actions, Vec::new(), ctx);
+    }
+
+    fn relocate_path(
+        &mut self,
+        source: PathBuf,
+        target: PathBuf,
+        queued: Option<(u64, u64)>,
+        ctx: &mut Ctx,
+    ) {
         if self.app_file_operations {
-            ctx.workspace_file_operation(WorkspaceFileOperation::Move {
+            let operation = WorkspaceFileOperation::Move {
                 from: source,
                 to: target,
+            };
+            ctx.workspace_file_operation(match queued {
+                Some((queue, operation_id)) => WorkspaceFileOperation::Queued {
+                    queue,
+                    operation_id,
+                    operation: Box::new(operation),
+                },
+                None => operation,
             });
             return;
         }
         if self.transfer.is_some() {
             return ctx.notify(t!("a copy is still running"));
         }
+        let (Ok(from), Ok(to)) = (
+            RelPath::from_local(self.root(), &source),
+            RelPath::from_local(self.root(), &target),
+        ) else {
+            return ctx.notify(t!("the entry is outside the files root"));
+        };
         self.moving = Some((source.clone(), target.clone()));
         let backend = self.backend.clone();
         let (shown_from, shown_to) = (from.to_string(), to.to_string());
@@ -735,6 +1125,17 @@ impl FilesPane {
     }
 
     fn download_prompt(&mut self, ctx: &mut Ctx) {
+        if !self.marks.is_empty() {
+            self.set_pending_group(PendingGroupKind::Download);
+            ctx.run(
+                "cmdline.prefill",
+                vec![format!(
+                    "files download_marked {}",
+                    default_download_dir().display()
+                )],
+            );
+            return;
+        }
         let Some(file) = self.selected_file() else {
             ctx.notify(t!("select a file to download"));
             return;
@@ -802,10 +1203,6 @@ impl FilesPane {
             ctx.notify(t!("select a file to download"));
             return;
         };
-        let rel = match RelPath::from_local(self.root(), &file) {
-            Ok(rel) => rel,
-            Err(e) => return ctx.notify(e.to_string()),
-        };
         let name = file.file_name().unwrap_or_default().to_os_string();
         let (overwrite, text) = overwrite_and_path(args);
         let mut to = if text.is_empty() {
@@ -816,12 +1213,62 @@ impl FilesPane {
         if to.is_dir() {
             to.push(&name);
         }
-        let name = name.to_string_lossy().into_owned();
+        self.download_file(file, to, overwrite, None, ctx);
+    }
+
+    fn download_marked(&mut self, args: &[String], ctx: &mut Ctx) {
+        let Some(pending) = self.take_pending_group(PendingGroupKind::Download, ctx) else {
+            return;
+        };
+        let (_, text) = overwrite_and_path(args);
+        let dir = if text.is_empty() {
+            default_download_dir()
+        } else {
+            expand_home(&text)
+        };
+        let mut actions = VecDeque::new();
+        let mut failed = Vec::new();
+        for source in pending.paths {
+            if self.row_for(&source).is_some_and(|row| row.is_dir) {
+                failed.push((source, t!("folders are not downloaded")));
+                continue;
+            }
+            let target = dir.join(source.file_name().unwrap_or_default());
+            actions.push_back(QueueAction::Download { source, target });
+        }
+        self.start_queue(pending.id, actions, failed, ctx);
+    }
+
+    fn download_file(
+        &mut self,
+        file: PathBuf,
+        to: PathBuf,
+        overwrite: bool,
+        queued: Option<(u64, u64)>,
+        ctx: &mut Ctx,
+    ) {
+        let rel = match RelPath::from_local(self.root(), &file) {
+            Ok(rel) => rel,
+            Err(e) => return ctx.notify(e.to_string()),
+        };
+        let name = file
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
         if self.app_file_operations {
-            ctx.workspace_file_operation(WorkspaceFileOperation::Download {
+            let operation = WorkspaceFileOperation::Download {
                 source: file,
                 target: to,
                 overwrite,
+            };
+            ctx.workspace_file_operation(match queued {
+                Some((queue, operation_id)) => WorkspaceFileOperation::Queued {
+                    queue,
+                    operation_id,
+                    operation: Box::new(operation),
+                },
+                None => operation,
             });
             return;
         }
@@ -840,6 +1287,126 @@ impl FilesPane {
                 Err(e) => Err(t!("not downloaded: {e}", e)),
             }
         });
+    }
+
+    fn start_queue(
+        &mut self,
+        id: u64,
+        pending: VecDeque<QueueAction>,
+        failed: Vec<(PathBuf, String)>,
+        ctx: &mut Ctx,
+    ) {
+        if self.queue.is_some() || self.transfer.is_some() {
+            ctx.notify(t!("another file operation is still running"));
+            return;
+        }
+        self.queue = Some(WorkQueue {
+            id,
+            pending,
+            running: None,
+            next_operation_id: 1,
+            done: 0,
+            failed,
+            stop: false,
+        });
+        self.start_next(ctx);
+    }
+
+    fn start_next(&mut self, ctx: &mut Ctx) {
+        let (action, queue_id, operation_id) = {
+            let Some(queue) = &mut self.queue else { return };
+            if queue.stop || queue.pending.is_empty() {
+                return self.finish_queue(ctx);
+            }
+            let action = queue.pending.pop_front().expect("queue entry");
+            let operation_id = queue.next_operation_id;
+            queue.next_operation_id += 1;
+            queue.running = Some(RunningQueueAction {
+                operation_id,
+                path: action.path().to_path_buf(),
+            });
+            (action, queue.id, operation_id)
+        };
+        let queued = Some((queue_id, operation_id));
+        match action {
+            QueueAction::Delete(path) => ctx.check_delete_entry(queue_id, operation_id, path),
+            QueueAction::Move { from, into } => {
+                if from.parent() == Some(into.as_path()) {
+                    return self.complete_queue_entry(true, String::new(), ctx);
+                }
+                if into.starts_with(&from) {
+                    return self.complete_queue_entry(
+                        false,
+                        t!("a folder cannot go into itself"),
+                        ctx,
+                    );
+                }
+                let target = into.join(from.file_name().unwrap_or_default());
+                self.relocate_path(from, target, queued, ctx);
+            }
+            QueueAction::Download { source, target } => {
+                self.download_file(source, target, false, queued, ctx)
+            }
+        }
+    }
+
+    fn complete_queue_entry(&mut self, done: bool, error: String, ctx: &mut Ctx) {
+        let Some(queue) = &mut self.queue else { return };
+        let path = queue
+            .running
+            .take()
+            .map(|running| running.path)
+            .unwrap_or_default();
+        if done {
+            queue.done += 1;
+            self.marks.retain(|marked| !marked.starts_with(&path));
+        } else {
+            queue.failed.push((path, error));
+        }
+        if queue.stop || queue.pending.is_empty() {
+            self.finish_queue(ctx);
+        } else {
+            self.start_next(ctx);
+        }
+    }
+
+    fn finish_queue(&mut self, ctx: &mut Ctx) {
+        let Some(mut queue) = self.queue.take() else {
+            return;
+        };
+        for action in queue.pending.drain(..) {
+            queue
+                .failed
+                .push((action.path().to_path_buf(), t!("stopped before it started")));
+        }
+        let reasons = queue
+            .failed
+            .iter()
+            .take(3)
+            .map(|(path, why)| {
+                let path = RelPath::from_local(self.root(), path)
+                    .map(|rel| rel.to_string())
+                    .unwrap_or_else(|_| path.display().to_string());
+                format!("{path}: {why}")
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        let not_done = queue.failed.len();
+        let message = if reasons.is_empty() {
+            t!(
+                "file operation finished: {done} done, {not_done} not done",
+                done = queue.done,
+                not_done
+            )
+        } else {
+            t!(
+                "file operation finished: {done} done, {not_done} not done — {reasons}",
+                done = queue.done,
+                not_done,
+                reasons
+            )
+        };
+        ctx.notify(message);
     }
 
     /// Runs `copy` on a worker thread; one copy at a time.
@@ -874,15 +1441,20 @@ impl FilesPane {
             Err(TryRecvError::Disconnected) => Err(t!("the copy stopped unexpectedly")),
         };
         self.transfer = None;
+        let queued = self
+            .queue
+            .as_ref()
+            .is_some_and(|queue| queue.running.is_some());
         let open = self.open_when_made.take();
         let moved = self.moving.take();
         let deleted = self.deleting.take();
         let deleting = deleted.is_some();
-        match result {
+        let completion = match result {
             Ok((message, select)) => {
-                // First, so that what the app says about a move (a host's copies that stayed) is
-                // not overwritten by this.
-                ctx.notify(message);
+                if !queued {
+                    // First, so what the app says about a move is not overwritten by this.
+                    ctx.notify(message);
+                }
                 if let Some(path) = deleted {
                     ctx.removed(path);
                 }
@@ -894,20 +1466,27 @@ impl FilesPane {
                 }
                 if let Some(path) = select {
                     if let Some(dir) = path.parent().filter(|dir| dir.starts_with(self.root())) {
-                        let dir = dir.to_path_buf();
-                        self.tree.set_expanded(&dir, true);
+                        self.tree.set_expanded(dir, true);
                     }
                     self.restore_selection = Some(path);
                     self.refresh();
                 }
+                Some((true, String::new()))
             }
             Err(message) => {
                 // Part of a folder may be gone.
                 if deleting {
                     self.refresh();
                 }
-                ctx.notify(message);
+                if !queued {
+                    ctx.notify(message.clone());
+                }
+                Some((false, message))
             }
+        };
+        if queued {
+            let (done, error) = completion.expect("copy completion");
+            self.complete_queue_entry(done, error, ctx);
         }
         true
     }
@@ -983,7 +1562,11 @@ impl Pane for FilesPane {
     }
 
     fn title(&self) -> String {
-        "files".to_string()
+        if self.marks.is_empty() {
+            t!("files")
+        } else {
+            t!("files ({count} marked)", count = self.marks.len())
+        }
     }
 
     fn render(&mut self, area: Rect, screen: &mut Screen, focused: bool) {
@@ -1011,7 +1594,7 @@ impl Pane for FilesPane {
             let target = self
                 .dragging
                 .as_ref()
-                .and_then(|(_, into)| into.as_ref())
+                .and_then(|drag| drag.into.as_ref())
                 .is_some_and(|into| *into == row.path);
             let on = |style: Style| {
                 if selected {
@@ -1037,8 +1620,11 @@ impl Pane for FilesPane {
                 let used = usize::from(*x - area.x);
                 (*x, _) = screen.set_stringn(*x, y, text, width.saturating_sub(used), on(style));
             };
-            // Indent guides, one per level.
+            // Indent guides, one per level. A shape marks rows even without colour.
             put(&mut x, &"│ ".repeat(row.depth), guide);
+            if self.marks.contains(&row.path) {
+                put(&mut x, "✓ ", Style::default().add_modifier(Modifier::BOLD));
+            }
             let marker = match (row.is_dir, row.expanded) {
                 (true, true) => "▾ ",
                 (true, false) => "▸ ",
@@ -1074,7 +1660,7 @@ impl Pane for FilesPane {
         self.mouse(ev, ctx)
     }
 
-    fn handle_event(&mut self, ev: &PaneEvent, _ctx: &mut Ctx) {
+    fn handle_event(&mut self, ev: &PaneEvent, ctx: &mut Ctx) {
         match ev {
             PaneEvent::GitStatus(map) => self.set_git_status(map.as_ref().clone()),
             PaneEvent::FilesChanged(select) => {
@@ -1085,6 +1671,77 @@ impl Pane for FilesPane {
                     self.restore_selection = Some(path.clone());
                 }
                 self.refresh();
+            }
+            PaneEvent::DeleteGroupChecked { id, refused } => {
+                if self
+                    .delete_check
+                    .as_ref()
+                    .is_some_and(|(pending, _)| pending == id)
+                {
+                    let (_, paths) = self.delete_check.take().expect("delete check");
+                    if let Some(reason) = refused {
+                        ctx.notify(reason.clone());
+                    } else {
+                        let actions = paths.into_iter().map(QueueAction::Delete).collect();
+                        self.start_queue(*id, actions, Vec::new(), ctx);
+                    }
+                }
+            }
+            PaneEvent::DeleteEntryChecked {
+                queue,
+                operation_id,
+                path,
+                refused,
+            } => {
+                let belongs = self.queue.as_ref().is_some_and(|running| {
+                    running.id == *queue
+                        && running.running.as_ref().is_some_and(|entry| {
+                            entry.operation_id == *operation_id && entry.path == *path
+                        })
+                });
+                if belongs {
+                    if let Some(reason) = refused {
+                        self.complete_queue_entry(false, reason.clone(), ctx);
+                    } else {
+                        self.delete_now(path, Some((*queue, *operation_id)), ctx);
+                    }
+                }
+            }
+            PaneEvent::WorkspaceFileOperationInterrupted {
+                queue,
+                operation_id,
+            } => {
+                if self.queue.as_ref().is_some_and(|running| {
+                    running.id == *queue
+                        && running
+                            .running
+                            .as_ref()
+                            .is_some_and(|entry| entry.operation_id == *operation_id)
+                }) {
+                    if let Some(queue) = &mut self.queue {
+                        queue.stop = true;
+                    }
+                }
+            }
+            PaneEvent::WorkspaceFileOperationFinished {
+                queue,
+                operation_id,
+                path,
+                error,
+            } => {
+                let belongs = self.queue.as_ref().is_some_and(|running| {
+                    running.id == *queue
+                        && running.running.as_ref().is_some_and(|entry| {
+                            entry.operation_id == *operation_id && entry.path == *path
+                        })
+                });
+                if belongs {
+                    self.complete_queue_entry(
+                        error.is_none(),
+                        error.clone().unwrap_or_default(),
+                        ctx,
+                    );
+                }
             }
             _ => {}
         }
@@ -1150,6 +1807,7 @@ impl Pane for FilesPane {
             .is_none_or(|row| row.is_dir);
         let here: &[(&str, &str)] = if on_folder {
             &[
+                ("Space", "mark"),
                 ("Enter", "expand/collapse"),
                 ("u", "upload here"),
                 ("F5", "refresh"),
@@ -1157,6 +1815,7 @@ impl Pane for FilesPane {
             ]
         } else {
             &[
+                ("Space", "mark"),
                 ("Enter", "open"),
                 ("d", "download"),
                 ("u", "upload"),
@@ -1167,6 +1826,18 @@ impl Pane for FilesPane {
         here.iter()
             .map(|(key, label)| (key.to_string(), label.to_string()))
             .collect()
+    }
+
+    fn wants_esc(&self) -> bool {
+        !self.marks.is_empty() || self.queue.is_some()
+    }
+
+    fn esc_hint(&self) -> String {
+        if self.queue.is_some() {
+            t!("stop after this entry")
+        } else {
+            t!("clear marks")
+        }
     }
 
     fn save_state(&self) -> Value {
@@ -1201,6 +1872,7 @@ impl Pane for FilesPane {
             "files.connection_ready" => self.tree.connection_ready(),
             "files.upload" => self.upload(args, ctx),
             "files.download" => self.download(args, ctx),
+            "files.download_marked" => self.download_marked(args, ctx),
             "files.upload_prompt" => self.upload_prompt(ctx),
             "files.download_prompt" => self.download_prompt(ctx),
             "files.toggle_hidden" => self.toggle_hidden(ctx),
@@ -1209,11 +1881,12 @@ impl Pane for FilesPane {
             "files.new_file_prompt" => self.new_prompt("files new_file ", ctx),
             "files.new_folder_prompt" => self.new_prompt("files new_folder ", ctx),
             "files.rename" | "files.move" => self.relocate(args, ctx),
+            "files.move_marked" => self.move_marked(args, ctx),
             "files.rename_prompt" => self.rename_prompt(ctx),
             "files.move_prompt" => self.move_prompt(ctx),
             "files.delete" => self.delete(ctx),
             "files.delete_now" => match args {
-                [path] => self.delete_now(Path::new(path), ctx),
+                [path] => self.delete_now(Path::new(path), None, ctx),
                 _ => return false,
             },
             _ => return false,
@@ -1252,6 +1925,40 @@ mod tests {
         }
     }
 
+    struct RemoveBackend {
+        inner: LocalBackend,
+        fail: Option<String>,
+        gate: Option<std::sync::Mutex<Receiver<()>>>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl FileSystemBackend for RemoveBackend {
+        fn list_dir(
+            &self,
+            dir: &RelPath,
+        ) -> std::io::Result<Vec<robotou_core::workspace_fs::DirEntry>> {
+            self.inner.list_dir(dir)
+        }
+
+        fn list_files(&self, cap: usize) -> std::io::Result<Vec<RelPath>> {
+            self.inner.list_files(cap)
+        }
+
+        fn remove(&self, path: &RelPath) -> std::io::Result<()> {
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if call == 0 {
+                if let Some(gate) = &self.gate {
+                    let _ = gate.lock().unwrap().recv();
+                }
+            }
+            if self.fail.as_deref() == Some(path.as_str()) {
+                Err(std::io::Error::other("refused by the test"))
+            } else {
+                self.inner.remove(path)
+            }
+        }
+    }
+
     /// Waits until the directory listings asked for so far have been applied.
     fn settle(pane: &mut FilesPane) {
         assert!(
@@ -1266,11 +1973,15 @@ mod tests {
         pane
     }
 
-    fn press(pane: &mut FilesPane, code: KeyCode) -> Vec<Request> {
+    fn press_with(pane: &mut FilesPane, code: KeyCode, modifiers: KeyModifiers) -> Vec<Request> {
         let mut ctx = Ctx::new();
-        pane.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &mut ctx);
+        pane.handle_key(KeyEvent::new(code, modifiers), &mut ctx);
         settle(pane);
         ctx.take_requests()
+    }
+
+    fn press(pane: &mut FilesPane, code: KeyCode) -> Vec<Request> {
+        press_with(pane, code, KeyModifiers::NONE)
     }
 
     fn selected_name(pane: &FilesPane) -> String {
@@ -1280,13 +1991,47 @@ mod tests {
             .unwrap_or_default()
     }
 
-    fn mouse(kind: MouseEventKind, row: u16) -> MouseEvent {
+    #[cfg(unix)]
+    fn awkward_names() -> [(&'static str, &'static str); 9] {
+        [
+            (" leading.txt", "leading.txt"),
+            ("trailing.txt ", "trailing.txt"),
+            ("say'hi'.txt", "sayhi.txt"),
+            ("-dash.txt", "dash.txt"),
+            ("--into", "into"),
+            ("--marked=1", "marked=1"),
+            ("--queue=7", "queue=7"),
+            (r"back\slash.txt", "backslash.txt"),
+            ("宽字符.txt", "字符.txt"),
+        ]
+    }
+
+    #[cfg(unix)]
+    fn make_awkward_files(root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+        let mut marked = Vec::new();
+        let mut unmarked = Vec::new();
+        for (wanted, other) in awkward_names() {
+            let wanted = root.join(wanted);
+            let other = root.join(other);
+            std::fs::write(&wanted, format!("marked: {}", wanted.display())).unwrap();
+            std::fs::write(&other, format!("unmarked: {}", other.display())).unwrap();
+            marked.push(wanted);
+            unmarked.push(other);
+        }
+        (marked, unmarked)
+    }
+
+    fn mouse_with(kind: MouseEventKind, row: u16, modifiers: KeyModifiers) -> MouseEvent {
         MouseEvent {
             kind,
             column: 1,
             row,
-            modifiers: KeyModifiers::NONE,
+            modifiers,
         }
+    }
+
+    fn mouse(kind: MouseEventKind, row: u16) -> MouseEvent {
+        mouse_with(kind, row, KeyModifiers::NONE)
     }
 
     fn click(pane: &mut FilesPane, row: u16, double: bool) -> Vec<Request> {
@@ -1429,6 +2174,120 @@ mod tests {
         );
         press(&mut pane, KeyCode::Left);
         assert_eq!(pane.selected, project.0, "root stays selected");
+    }
+
+    #[test]
+    fn space_and_shift_arrows_mark_ranges_both_ways() {
+        let project = Project::new("marks-keys");
+        let mut pane = ready(FilesPane::new(&project.0));
+        press_with(&mut pane, KeyCode::Char('a'), KeyModifiers::CONTROL);
+        assert_eq!(pane.marks.len(), 3, "the root folder's shown entries");
+        press(&mut pane, KeyCode::Esc);
+        press(&mut pane, KeyCode::Char(' '));
+        assert!(pane.marks.is_empty(), "the root cannot be marked");
+        assert_eq!(selected_name(&pane), "src");
+        press(&mut pane, KeyCode::Char(' '));
+        assert!(pane.marks.contains(&project.0.join("src")));
+        assert_eq!(selected_name(&pane), ".gitignore");
+        press_with(&mut pane, KeyCode::Down, KeyModifiers::SHIFT);
+        assert!(pane.marks.contains(&project.0.join("README.md")));
+        press_with(&mut pane, KeyCode::Up, KeyModifiers::SHIFT);
+        assert!(pane.marks.contains(&project.0.join(".gitignore")));
+        press(&mut pane, KeyCode::Esc);
+        assert!(pane.marks.is_empty());
+    }
+
+    #[test]
+    fn ctrl_and_shift_click_mark_and_a_plain_click_clears() {
+        let project = Project::new("marks-mouse");
+        let mut pane = ready(FilesPane::new(&project.0));
+        pane.render(
+            Rect::new(0, 0, 40, 10),
+            &mut Screen::empty(Rect::new(0, 0, 40, 10)),
+            true,
+        );
+        let src = row_of(&pane, "src");
+        let readme = row_of(&pane, "README.md");
+        let mut ctx = Ctx::new();
+        pane.handle_mouse(
+            mouse_with(
+                MouseEventKind::Down(MouseButton::Left),
+                src,
+                KeyModifiers::CONTROL,
+            ),
+            &mut ctx,
+        );
+        assert!(pane.marks.contains(&project.0.join("src")));
+        pane.handle_mouse(
+            mouse_with(
+                MouseEventKind::Down(MouseButton::Left),
+                readme,
+                KeyModifiers::SHIFT,
+            ),
+            &mut ctx,
+        );
+        assert!(pane.marks.contains(&project.0.join(".gitignore")));
+        pane.handle_mouse(
+            mouse(MouseEventKind::Down(MouseButton::Right), src),
+            &mut ctx,
+        );
+        assert_eq!(pane.marks.len(), 3, "right-clicking a mark keeps the group");
+        assert_eq!(pane.selected, project.0.join("src"));
+        pane.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 0), &mut ctx);
+        assert!(pane.marks.is_empty(), "a plain click clears the marks");
+        pane.handle_mouse(
+            mouse_with(
+                MouseEventKind::Down(MouseButton::Left),
+                src,
+                KeyModifiers::CONTROL,
+            ),
+            &mut ctx,
+        );
+        pane.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Right), 0), &mut ctx);
+        assert!(pane.marks.is_empty());
+        assert_eq!(
+            pane.selected, project.0,
+            "the unmarked row becomes the target"
+        );
+    }
+
+    #[test]
+    fn folded_and_refreshed_entries_keep_marks_until_the_entry_is_gone() {
+        let project = Project::new("marks-refresh");
+        let mut pane = ready(FilesPane::new(&project.0));
+        press(&mut pane, KeyCode::Down);
+        press(&mut pane, KeyCode::Enter);
+        let main = project.0.join("src/main.rs");
+        pane.selected = main.clone();
+        press(&mut pane, KeyCode::Char(' '));
+        pane.selected = project.0.join("src");
+        press(&mut pane, KeyCode::Left);
+        assert!(pane.marks.contains(&main) && pane.title().contains("1 marked"));
+        pane.refresh();
+        settle(&mut pane);
+        assert!(pane.marks.contains(&main));
+        std::fs::remove_file(&main).unwrap();
+        pane.refresh();
+        settle(&mut pane);
+        assert!(pane.marks.is_empty());
+    }
+
+    #[test]
+    fn marked_enter_opens_files_only_and_a_marked_folder_takes_its_children() {
+        let project = Project::new("marks-open");
+        let mut pane = ready(FilesPane::new(&project.0));
+        press(&mut pane, KeyCode::Down);
+        press(&mut pane, KeyCode::Enter);
+        pane.marks.set(
+            [
+                project.0.join("src"),
+                project.0.join("src/main.rs"),
+                project.0.join("README.md"),
+            ],
+            None,
+        );
+        let requests = press(&mut pane, KeyCode::Enter);
+        assert_eq!(requests, [Request::OpenFile(project.0.join("README.md"))]);
     }
 
     #[test]
@@ -1582,6 +2441,43 @@ mod tests {
         notes(&ctx.take_requests())
     }
 
+    fn approve_delete_checks(pane: &mut FilesPane, ctx: &mut Ctx) {
+        for request in ctx.take_requests() {
+            match request {
+                Request::Run { command, args } => {
+                    assert!(pane.run_command(command.as_str(), &args, ctx));
+                }
+                Request::CheckDeleteEntry {
+                    queue,
+                    operation_id,
+                    path,
+                } => pane.handle_event(
+                    &PaneEvent::DeleteEntryChecked {
+                        queue,
+                        operation_id,
+                        path,
+                        refused: None,
+                    },
+                    ctx,
+                ),
+                _ => {}
+            }
+        }
+    }
+
+    fn drive_queue(pane: &mut FilesPane, ctx: &mut Ctx) {
+        for _ in 0..100 {
+            if pane.queue.is_none() {
+                return;
+            }
+            approve_delete_checks(pane, ctx);
+            if pane.transfer.is_some() {
+                pane.wait_transfer(ctx);
+            }
+        }
+        panic!("queue did not finish: {:?}", pane.queue);
+    }
+
     /// The text a request puts on the command line.
     fn prefilled(requests: &[Request]) -> String {
         requests
@@ -1689,7 +2585,7 @@ mod tests {
         let mut ctx = Ctx::new();
         pane.handle_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), to), &mut ctx);
         assert_eq!(
-            pane.dragging.as_ref().and_then(|(_, into)| into.clone()),
+            pane.dragging.as_ref().and_then(|drag| drag.into.clone()),
             Some(project.0.join("src"))
         );
         pane.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), to), &mut ctx);
@@ -1722,6 +2618,77 @@ mod tests {
         // A row's tooltip: its path and what to do with it.
         let tip = pane.tooltip(1, row_of(&pane, "main.rs")).unwrap();
         assert_eq!(tip[0], "src/main.rs");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn awkward_marked_names_are_the_only_local_delete_move_and_download_targets() {
+        let project = Project::new("awkward-local");
+        let download = Project::new("awkward-local-download");
+        let moved = project.0.join("moved");
+        std::fs::create_dir(&moved).unwrap();
+        let (mut marked, unmarked) = make_awkward_files(&project.0);
+        let mut pane = ready(FilesPane::new(&project.0));
+        pane.refresh();
+        settle(&mut pane);
+
+        pane.marks.set(marked.clone(), None);
+        let actions = marked.iter().cloned().map(QueueAction::Delete).collect();
+        let mut ctx = Ctx::new();
+        pane.start_queue(pane.marks.generation(), actions, Vec::new(), &mut ctx);
+        drive_queue(&mut pane, &mut ctx);
+        assert!(marked.iter().all(|path| !path.exists()));
+        assert!(unmarked.iter().all(|path| path.is_file()));
+
+        (marked, _) = make_awkward_files(&project.0);
+        pane.refresh();
+        settle(&mut pane);
+        pane.marks.set(marked.clone(), None);
+        pane.set_pending_group(PendingGroupKind::Move);
+        pane.move_marked(&["moved".into()], &mut ctx);
+        drive_queue(&mut pane, &mut ctx);
+        assert!(marked.iter().all(|path| !path.exists()));
+        assert!(marked
+            .iter()
+            .all(|path| moved.join(path.file_name().unwrap()).is_file()));
+        assert!(unmarked.iter().all(|path| path.is_file()));
+
+        let marked: Vec<PathBuf> = marked
+            .iter()
+            .map(|path| moved.join(path.file_name().unwrap()))
+            .collect();
+        pane.refresh();
+        settle(&mut pane);
+        pane.marks.set(marked.clone(), None);
+        pane.set_pending_group(PendingGroupKind::Download);
+        pane.download_marked(&[download.0.display().to_string()], &mut ctx);
+        drive_queue(&mut pane, &mut ctx);
+        assert!(marked.iter().all(|path| path.is_file()));
+        assert!(marked
+            .iter()
+            .all(|path| download.0.join(path.file_name().unwrap()).is_file()));
+        assert!(unmarked
+            .iter()
+            .all(|path| !download.0.join(path.file_name().unwrap()).exists()));
+    }
+
+    #[test]
+    fn marked_move_keeps_exact_names_and_runs_each_existing_move() {
+        let project = Project::new("move-marked");
+        let quoted = project.0.join("say 'hi'.txt");
+        std::fs::write(&quoted, "hello").unwrap();
+        let mut pane = ready(FilesPane::new(&project.0));
+        pane.refresh();
+        settle(&mut pane);
+        pane.marks
+            .set([project.0.join("README.md"), quoted.clone()], None);
+        pane.set_pending_group(PendingGroupKind::Move);
+        let mut ctx = Ctx::new();
+        assert!(pane.run_command("files.move_marked", &["src".into()], &mut ctx));
+        drive_queue(&mut pane, &mut ctx);
+        assert!(project.0.join("src/README.md").is_file());
+        assert!(project.0.join("src/say 'hi'.txt").is_file());
+        assert!(pane.marks.is_empty());
     }
 
     #[test]
@@ -1800,6 +2767,112 @@ mod tests {
     }
 
     #[test]
+    fn marked_delete_runs_one_entry_at_a_time_and_keeps_unmarked_entries() {
+        let project = Project::new("delete-marked");
+        let mut pane = ready(FilesPane::new(&project.0));
+        let readme = project.0.join("README.md");
+        let ignored = project.0.join(".gitignore");
+        pane.marks.set([readme.clone(), ignored.clone()], None);
+        assert_eq!(notes(&press(&mut pane, KeyCode::Delete)).len(), 1);
+        let (_, last) = pane.delete_group_armed.as_mut().unwrap();
+        *last = last.checked_sub(HELD_DOWN).unwrap();
+        let requests = press(&mut pane, KeyCode::Delete);
+        let Request::CheckDeleteGroup { id, paths } = &requests[0] else {
+            panic!("{requests:?}");
+        };
+        assert_eq!(paths.len(), 2);
+        let mut ctx = Ctx::new();
+        pane.handle_event(
+            &PaneEvent::DeleteGroupChecked {
+                id: *id,
+                refused: None,
+            },
+            &mut ctx,
+        );
+        drive_queue(&mut pane, &mut ctx);
+        assert!(!readme.exists() && !ignored.exists());
+        assert!(project.0.join("src/main.rs").exists(), "unmarked file kept");
+        assert!(notes(&ctx.take_requests())
+            .last()
+            .is_some_and(|message| message.contains("2 done, 0 not done")));
+    }
+
+    #[test]
+    fn a_failure_in_the_middle_does_not_stop_the_queue() {
+        let project = Project::new("queue-failure");
+        std::fs::write(project.0.join("z.txt"), "").unwrap();
+        let backend = Arc::new(RemoveBackend {
+            inner: LocalBackend::new(&project.0),
+            fail: Some("README.md".into()),
+            gate: None,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let mut pane = ready(FilesPane::with_backend(&project.0, backend));
+        let paths = [".gitignore", "README.md", "z.txt"].map(|name| project.0.join(name));
+        pane.marks.set(paths.clone(), None);
+        let actions = paths.iter().cloned().map(QueueAction::Delete).collect();
+        let mut ctx = Ctx::new();
+        pane.start_queue(pane.marks.generation(), actions, Vec::new(), &mut ctx);
+        drive_queue(&mut pane, &mut ctx);
+        assert!(!paths[0].exists() && paths[1].exists() && !paths[2].exists());
+        assert_eq!(
+            pane.marks.keys().cloned().collect::<Vec<_>>(),
+            [paths[1].clone()]
+        );
+        assert!(notes(&ctx.take_requests())
+            .last()
+            .is_some_and(|message| message.contains("2 done, 1 not done")));
+    }
+
+    #[test]
+    fn esc_stops_after_the_running_entry() {
+        let project = Project::new("queue-stop");
+        std::fs::write(project.0.join("z.txt"), "").unwrap();
+        let (release, gate) = channel();
+        let backend = Arc::new(RemoveBackend {
+            inner: LocalBackend::new(&project.0),
+            fail: None,
+            gate: Some(std::sync::Mutex::new(gate)),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let mut pane = ready(FilesPane::with_backend(&project.0, backend));
+        let first = project.0.join("README.md");
+        let second = project.0.join("z.txt");
+        pane.marks.set([first.clone(), second.clone()], None);
+        let actions = [first.clone(), second.clone()]
+            .into_iter()
+            .map(QueueAction::Delete)
+            .collect();
+        let mut ctx = Ctx::new();
+        pane.start_queue(pane.marks.generation(), actions, Vec::new(), &mut ctx);
+        approve_delete_checks(&mut pane, &mut ctx);
+        press(&mut pane, KeyCode::Esc);
+        release.send(()).unwrap();
+        pane.wait_transfer(&mut ctx);
+        assert!(!first.exists() && second.exists());
+        assert!(pane.marks.contains(&second));
+        assert!(notes(&ctx.take_requests())
+            .last()
+            .is_some_and(|message| message.contains("1 done, 1 not done")));
+    }
+
+    #[test]
+    fn a_second_delete_with_other_marks_only_arms_the_new_set() {
+        let project = Project::new("delete-new-marks");
+        let mut pane = ready(FilesPane::new(&project.0));
+        pane.marks.set([project.0.join("README.md")], None);
+        press(&mut pane, KeyCode::Delete);
+        let (_, last) = pane.delete_group_armed.as_mut().unwrap();
+        *last = last.checked_sub(HELD_DOWN).unwrap();
+        pane.marks.set([project.0.join(".gitignore")], None);
+        let requests = press(&mut pane, KeyCode::Delete);
+        assert!(requests
+            .iter()
+            .all(|request| !matches!(request, Request::CheckDeleteGroup { .. })));
+        assert!(project.0.join("README.md").exists());
+    }
+
+    #[test]
     fn upload_copies_a_local_file_into_the_selected_folder_and_selects_it() {
         let project = Project::new("upload");
         let outside = Project::new("upload-src");
@@ -1866,6 +2939,90 @@ mod tests {
         let (head, tail) = text.rsplit_once(' ').unwrap();
         copy(&mut pane, "files.download", &[head, tail]);
         assert_eq!(std::fs::read_to_string(&spaced).unwrap(), "newer");
+    }
+
+    #[test]
+    fn marked_download_skips_folders_and_does_not_replace_a_file() {
+        let project = Project::new("download-marked");
+        let outside = Project::new("download-marked-dst");
+        let target = outside.0.join("README.md");
+        std::fs::write(&target, "keep").unwrap();
+        std::fs::write(project.0.join("README.md"), "new").unwrap();
+        let mut pane = ready(FilesPane::new(&project.0));
+        pane.marks
+            .set([project.0.join("src"), project.0.join("README.md")], None);
+        pane.set_pending_group(PendingGroupKind::Download);
+        let mut ctx = Ctx::new();
+        assert!(pane.run_command(
+            "files.download_marked",
+            &[outside.0.display().to_string()],
+            &mut ctx,
+        ));
+        pane.wait_transfer(&mut ctx);
+        assert_eq!(std::fs::read_to_string(target).unwrap(), "keep");
+        assert_eq!(pane.marks.len(), 2, "both skipped entries stay marked");
+        let said = notes(&ctx.take_requests());
+        assert!(
+            said.last().is_some_and(|message| {
+                message.contains("0 done, 2 not done")
+                    && message.contains("folders are not downloaded")
+                    && message.contains("exists")
+            }),
+            "{said:?}"
+        );
+    }
+
+    #[test]
+    fn menu_move_and_download_prompts_use_the_marked_group() {
+        let project = Project::new("marked-menu-prompts");
+        let mut pane = ready(FilesPane::new(&project.0));
+        pane.marks.set([project.0.join("README.md")], None);
+        let mut ctx = Ctx::new();
+
+        pane.run_command("files.move_prompt", &[], &mut ctx);
+        assert_eq!(prefilled(&ctx.take_requests()), "files move_marked ");
+        assert!(pane
+            .pending_group
+            .as_ref()
+            .is_some_and(|group| group.kind == PendingGroupKind::Move));
+
+        pane.run_command("files.download_prompt", &[], &mut ctx);
+        assert!(prefilled(&ctx.take_requests()).starts_with("files download_marked "));
+        assert!(pane
+            .pending_group
+            .as_ref()
+            .is_some_and(|group| group.kind == PendingGroupKind::Download));
+    }
+
+    #[test]
+    fn an_unmarked_option_shaped_name_is_still_a_path() {
+        let project = Project::new("option-name");
+        std::fs::write(project.0.join("--queue=7"), "keep the name").unwrap();
+        let mut pane = ready(FilesPane::new(&project.0));
+        let mut ctx = Ctx::new();
+        pane.relocate(
+            &["--queue=7".into(), "--into".into(), "src".into()],
+            &mut ctx,
+        );
+        pane.wait_transfer(&mut ctx);
+        assert_eq!(
+            std::fs::read_to_string(project.0.join("src/--queue=7")).unwrap(),
+            "keep the name"
+        );
+    }
+
+    #[test]
+    fn a_marked_prompt_does_nothing_after_the_marks_change() {
+        let project = Project::new("marked-token");
+        let mut pane = ready(FilesPane::new(&project.0));
+        pane.marks.set([project.0.join("README.md")], None);
+        pane.set_pending_group(PendingGroupKind::Move);
+        pane.marks.toggle(project.0.join(".gitignore"));
+        let mut ctx = Ctx::new();
+        pane.run_command("files.move_marked", &["src".into()], &mut ctx);
+        assert!(pane.queue.is_none());
+        assert!(notes(&ctx.take_requests())[0].contains("changed"));
+        assert!(project.0.join("README.md").is_file());
     }
 
     #[test]

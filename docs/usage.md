@@ -234,7 +234,25 @@ workspace; `robotou --session <name>` with a named session. The recent list is k
 ### Files panel
 
 ↑↓ choose, ←/→ fold and unfold, Enter opens a file (or folds a folder), `r` or F5 reads the tree
-again. The tree follows what changes on disk by itself: a file made, removed or renamed in a
+again. Space marks or unmarks the chosen entry and moves down; Shift+↑/↓ extends the marks in
+either direction, Ctrl+A marks the shown entries in its folder, and Esc clears marks. Ctrl+click
+toggles a mark and Shift+click marks from the selected entry. A plain click clears marks; pressing
+a marked entry can instead drag all marked entries, and releasing without dragging clears them.
+Marked rows have a `✓`, and the panel title counts marks even inside folded folders. Marks follow
+their paths through refreshes and are not saved in the session. Enter opens all marked files
+(folders are skipped, and more than 20 files asks again).
+
+With marks, Delete, `m`, `d`, dragging and the right-click menu act only on the marked entries;
+right-clicking an unmarked entry clears the marks and acts on that entry. A marked folder takes
+everything below it, so marked children are not operated on twice. Delete is still pressed twice,
+but asks once for the whole set and checks every entry for unsaved or unsent text before deleting
+any. Move asks for one destination folder. Download asks for one folder on this machine, skips
+folders and does not replace files already there. These operations run one entry at a time;
+ordinary failures do not stop later entries, while a lost connection or Esc stops after the entry
+in progress. The final message counts successes and failures, and failed or unstarted entries stay
+marked.
+
+The tree follows what changes on disk by itself: a file made, removed or renamed in a
 folder it has read shows within a second or so, here and in a remote workspace (where the host's
 robotou server watches); a build writing thousands of files reads the open folders again at most
 once a second. Open files follow too: one changed on disk (or on the host) is read again in
