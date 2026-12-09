@@ -160,6 +160,9 @@ impl EditorPane {
             .active_buffer()
             .map(selection_and_caret)
             .unwrap_or((None, 0, 0));
+        self.with_buf(|buffer| {
+            buffer.clear_extra_cursors();
+        });
         self.find.open = true;
         self.find.replace_mode |= replace;
         self.find.field = Field::Find;

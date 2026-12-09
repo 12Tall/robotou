@@ -574,6 +574,11 @@ impl Pane for SettingsPane {
                     | "editor.undo"
                     | "editor.redo"
                     | "editor.duplicate_line"
+                    | "editor.cursor_next_match"
+                    | "editor.cursor_remove_last"
+                    | "editor.cursor_all_matches"
+                    | "editor.cursor_above"
+                    | "editor.cursor_below"
             ) && self.pending.is_none()
                 && self.error.is_none()
                 && self.document.is_some()

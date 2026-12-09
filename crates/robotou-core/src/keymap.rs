@@ -267,6 +267,11 @@ impl Keymap {
         add(&mut km, "f2", "problems.next");
         add(&mut km, "shift+f2", "problems.prev");
         for (key, cmd) in [
+            ("alt+j", "editor.cursor_next_match"),
+            ("alt+shift+j", "editor.cursor_remove_last"),
+            ("ctrl+alt+shift+j", "editor.cursor_all_matches"),
+            ("ctrl+shift+up", "editor.cursor_above"),
+            ("ctrl+shift+down", "editor.cursor_below"),
             ("ctrl+f", "editor.find"),
             ("ctrl+r", "editor.replace"),
             ("ctrl+g", "editor.goto_line"),
@@ -291,6 +296,11 @@ impl Keymap {
                 .expect("built-in key table must parse");
         }
         for (key, command) in [
+            ("alt+j", "editor.cursor_next_match"),
+            ("alt+shift+j", "editor.cursor_remove_last"),
+            ("ctrl+alt+shift+j", "editor.cursor_all_matches"),
+            ("ctrl+shift+up", "editor.cursor_above"),
+            ("ctrl+shift+down", "editor.cursor_below"),
             ("ctrl+enter", "sql.execute"),
             ("f6", "sql.focus"),
             ("ctrl+f", "editor.find"),
@@ -303,6 +313,11 @@ impl Keymap {
                 .expect("SQL key table must parse");
         }
         for (key, command) in [
+            ("alt+j", "editor.cursor_next_match"),
+            ("alt+shift+j", "editor.cursor_remove_last"),
+            ("ctrl+alt+shift+j", "editor.cursor_all_matches"),
+            ("ctrl+shift+up", "editor.cursor_above"),
+            ("ctrl+shift+down", "editor.cursor_below"),
             ("ctrl+f", "editor.find"),
             ("ctrl+r", "editor.replace"),
             ("ctrl+g", "editor.goto_line"),
@@ -390,6 +405,7 @@ impl Keymap {
             add(key, cmd, None);
         }
         for (key, cmd) in [
+            ("ctrl+shift+l", "editor.cursor_all_matches"),
             ("f12", "lsp.goto_definition"),
             ("shift+f12", "lsp.references"),
             ("f2", "lsp.rename"),
@@ -405,6 +421,7 @@ impl Keymap {
         }
         for scope in ["sql", "settings"] {
             add("ctrl+h", "editor.replace", Some(scope));
+            add("ctrl+shift+l", "editor.cursor_all_matches", Some(scope));
         }
         for scope in ["sql", "mail", "problems", "usages", "sessions", "debug"] {
             add("ctrl+w", "pane.close", Some(scope));
@@ -828,6 +845,56 @@ mod tests {
         assert!(km
             .lookup(&ev(KeyCode::Char(' '), KeyModifiers::CONTROL), None)
             .is_none());
+    }
+
+    #[test]
+    fn multi_cursor_keys_are_scoped_and_vscode_adds_select_all() {
+        let command = |map: &Keymap, key: &str, context: Option<&str>| {
+            let chord = Chord::parse(key).unwrap();
+            map.lookup(&ev(chord.code, chord.mods), context)
+                .map(|binding| binding.command.0.clone())
+        };
+        let defaults = Keymap::defaults();
+        for context in ["editor", "sql", "settings"] {
+            assert_eq!(
+                command(&defaults, "alt+j", Some(context)).as_deref(),
+                Some("editor.cursor_next_match")
+            );
+            assert_eq!(
+                command(&defaults, "alt+shift+j", Some(context)).as_deref(),
+                Some("editor.cursor_remove_last")
+            );
+            assert_eq!(
+                command(&defaults, "ctrl+alt+shift+j", Some(context)).as_deref(),
+                Some("editor.cursor_all_matches")
+            );
+            assert_eq!(
+                command(&defaults, "ctrl+shift+up", Some(context)).as_deref(),
+                Some("editor.cursor_above")
+            );
+            assert_eq!(
+                command(&defaults, "ctrl+shift+down", Some(context)).as_deref(),
+                Some("editor.cursor_below")
+            );
+        }
+        assert_eq!(command(&defaults, "alt+j", None), None);
+        let vscode = Keymap::vscode();
+        for context in ["editor", "sql", "settings"] {
+            assert_eq!(
+                command(&vscode, "ctrl+shift+l", Some(context)).as_deref(),
+                Some("editor.cursor_all_matches")
+            );
+        }
+        let uppercase = ev(
+            KeyCode::Char('J'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT,
+        );
+        assert_eq!(
+            defaults
+                .lookup(&uppercase, Some("editor"))
+                .map(|binding| binding.command.as_str()),
+            Some("editor.cursor_all_matches")
+        );
     }
 
     #[test]
