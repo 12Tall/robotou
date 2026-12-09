@@ -6,6 +6,7 @@
 pub mod icons;
 pub mod tree;
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
@@ -30,6 +31,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use tree::{Row, Tree};
+
+/// The tree's rows, and what the panel shows for them.
+type ParentRows = (Arc<Vec<Row>>, Arc<Vec<Row>>);
 
 /// Session form of the tree: root, expanded directories and selection, relative to the root.
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -111,6 +115,8 @@ pub struct FilesPane {
     tree: Tree,
     /// Whether the workspace has a known parent folder, shown as `..`.
     has_parent: bool,
+    /// The tree's rows and the same with `..` before them.
+    rows_with_parent: RefCell<Option<ParentRows>>,
     /// Where the tree's files are, for copying files in and out.
     backend: Arc<dyn FileSystemBackend>,
     /// Remote changes are run by the app, which keeps their results if this pane goes away.
@@ -234,6 +240,7 @@ impl FilesPane {
             selected: root.to_path_buf(),
             tree: Tree::with_backend(root, backend.clone()),
             has_parent,
+            rows_with_parent: RefCell::new(None),
             backend,
             app_file_operations,
             transfer: None,
@@ -361,20 +368,28 @@ impl FilesPane {
     }
 
     /// The visible rows, including the workspace's parent when it is known.
-    fn rows(&self) -> Vec<Row> {
-        let mut rows = self.tree.rows();
-        if self.has_parent {
-            rows.insert(
-                0,
-                Row {
-                    path: self.parent_path(),
-                    name: "..".into(),
-                    depth: 0,
-                    is_dir: true,
-                    expanded: false,
-                },
-            );
+    fn rows(&self) -> Arc<Vec<Row>> {
+        let tree = self.tree.rows();
+        if !self.has_parent {
+            return tree;
         }
+        // Kept as long as the tree keeps its rows: one drawing asks for them several times.
+        if let Some((of, rows)) = self.rows_with_parent.borrow().as_ref() {
+            if Arc::ptr_eq(of, &tree) {
+                return Arc::clone(rows);
+            }
+        }
+        let mut rows = Vec::with_capacity(tree.len() + 1);
+        rows.push(Row {
+            path: self.parent_path(),
+            name: "..".into(),
+            depth: 0,
+            is_dir: true,
+            expanded: false,
+        });
+        rows.extend(tree.iter().cloned());
+        let rows = Arc::new(rows);
+        *self.rows_with_parent.borrow_mut() = Some((tree, Arc::clone(&rows)));
         rows
     }
 
@@ -441,7 +456,7 @@ impl FilesPane {
                 .tree
                 .entries()
                 .into_iter()
-                .map(|row| row.path)
+                .map(|row| row.path.clone())
                 .collect();
             self.marks.retain(|path| existing.contains(path));
         }
@@ -461,9 +476,9 @@ impl FilesPane {
 
     fn visible_markable(&self) -> Vec<PathBuf> {
         self.rows()
-            .into_iter()
+            .iter()
             .filter(|row| !self.is_parent_row(row) && row.path != self.root())
-            .map(|row| row.path)
+            .map(|row| row.path.clone())
             .collect()
     }
 
@@ -798,12 +813,7 @@ impl FilesPane {
             return None;
         }
         Some(
-            match self
-                .tree
-                .rows()
-                .into_iter()
-                .find(|r| r.path == self.selected)
-            {
+            match self.tree.rows().iter().find(|r| r.path == self.selected) {
                 Some(row) if !row.is_dir => row
                     .path
                     .parent()
@@ -817,9 +827,9 @@ impl FilesPane {
     fn selected_file(&self) -> Option<PathBuf> {
         self.tree
             .rows()
-            .into_iter()
+            .iter()
             .find(|r| r.path == self.selected && !r.is_dir)
-            .map(|r| r.path)
+            .map(|r| r.path.clone())
     }
 
     /// The selected entry as a path from the root; `None` for the root itself.
@@ -1692,11 +1702,35 @@ impl Pane for FilesPane {
         }
     }
 
-    fn render(&mut self, area: Rect, screen: &mut Screen, focused: bool) {
+    fn set_scrollbar(&mut self, part: robotou_core::ScrollbarPart, first: usize) {
+        if part == robotou_core::ScrollbarPart::Files {
+            let rows = self.rows();
+            let height = self.page_height.max(1);
+            self.top = first.min(rows.len().saturating_sub(height));
+            let index = self.index_in(&rows);
+            if index < self.top {
+                self.selected = rows[self.top].path.clone();
+            } else if index >= self.top + height {
+                self.selected = rows[(self.top + height - 1).min(rows.len() - 1)]
+                    .path
+                    .clone();
+            }
+        }
+    }
+
+    fn render(
+        &mut self,
+        area: Rect,
+        screen: &mut Screen,
+        focused: bool,
+        scrollbars: &mut Vec<robotou_core::ScrollbarRegion>,
+    ) {
         let height = area.height.max(1) as usize;
         self.page_height = height;
         let rows = self.rows();
         let index = self.index_in(&rows);
+        let position = robotou_core::ScrollPosition::new(rows.len(), height, self.top);
+        let content = robotou_core::scrollbar::content_area(area, position.total > position.shown);
         if index < self.top {
             self.top = index;
         } else if index >= self.top + height {
@@ -1710,7 +1744,7 @@ impl Pane for FilesPane {
         };
         let guide = Style::default().fg(Color::Indexed(238));
         let fold = Style::default().fg(Color::Indexed(244));
-        let width = area.width as usize;
+        let width = content.width as usize;
         for (offset, row) in rows.iter().skip(self.top).take(height).enumerate() {
             let y = area.y + offset as u16;
             let selected = self.top + offset == index;
@@ -1731,16 +1765,16 @@ impl Pane for FilesPane {
             };
             screen.set_style(
                 Rect {
-                    x: area.x,
+                    x: content.x,
                     y,
-                    width: area.width,
+                    width: content.width,
                     height: 1,
                 },
                 on(Style::default()),
             );
-            let mut x = area.x;
+            let mut x = content.x;
             let mut put = |x: &mut u16, text: &str, style: Style| {
-                let used = usize::from(*x - area.x);
+                let used = usize::from(*x - content.x);
                 (*x, _) = screen.set_stringn(*x, y, text, width.saturating_sub(used), on(style));
             };
             // Indent guides, one per level. A shape marks rows even without colour.
@@ -1765,7 +1799,7 @@ impl Pane for FilesPane {
             put(&mut x, &row.name, self.row_style(row));
             // The git badge, at the right edge when there is room after the name.
             if let Some((badge, colour)) = self.badge(row) {
-                let right = area.x + area.width.saturating_sub(2);
+                let right = content.x + content.width.saturating_sub(2);
                 if right > x {
                     screen.set_stringn(
                         right,
@@ -1776,6 +1810,16 @@ impl Pane for FilesPane {
                     );
                 }
             }
+        }
+        if let Some(region) = robotou_core::scrollbar::draw(
+            area,
+            robotou_core::ScrollPosition::new(rows.len(), height, self.top),
+            robotou_core::ScrollbarPart::Files,
+            self.tree.content_id(),
+            focused,
+            screen,
+        ) {
+            scrollbars.push(region);
         }
     }
 
@@ -1940,7 +1984,7 @@ impl Pane for FilesPane {
         let on_folder = self
             .tree
             .rows()
-            .into_iter()
+            .iter()
             .find(|row| row.path == self.selected)
             .is_none_or(|row| row.is_dir);
         let here: &[(&str, &str)] = if on_folder {
@@ -2333,7 +2377,7 @@ mod tests {
         settle(&mut pane);
 
         assert_eq!(pane.selected, project.0.join("target"));
-        let names: Vec<String> = pane.rows().into_iter().map(|row| row.name).collect();
+        let names: Vec<String> = pane.rows().iter().map(|row| row.name.clone()).collect();
         assert!(names.iter().any(|name| name == "target"), "{names:?}");
         assert!(
             names.iter().all(|name| name != "another-ignored"),
@@ -2392,6 +2436,7 @@ mod tests {
             Rect::new(0, 0, 30, 10),
             &mut Screen::empty(Rect::new(0, 0, 30, 10)),
             true,
+            &mut Vec::new(),
         );
         let src = row_of(&pane, "src");
         click(&mut pane, src, false);
@@ -2415,6 +2460,7 @@ mod tests {
             Rect::new(0, 0, 30, 10),
             &mut Screen::empty(Rect::new(0, 0, 30, 10)),
             true,
+            &mut Vec::new(),
         );
         press(&mut pane, KeyCode::Down);
         press(&mut pane, KeyCode::Enter);
@@ -2441,6 +2487,7 @@ mod tests {
             Rect::new(0, 0, 30, 2),
             &mut Screen::empty(Rect::new(0, 0, 30, 2)),
             true,
+            &mut Vec::new(),
         );
         let before = selected_name(&pane);
         let mut ctx = Ctx::new();
@@ -2537,6 +2584,7 @@ mod tests {
             Rect::new(0, 0, 40, 10),
             &mut Screen::empty(Rect::new(0, 0, 40, 10)),
             true,
+            &mut Vec::new(),
         );
         let src = row_of(&pane, "src");
         let readme = row_of(&pane, "README.md");
@@ -2637,7 +2685,7 @@ mod tests {
         let project = Project::new("ignore");
         std::fs::create_dir(project.0.join(".git")).unwrap();
         let pane = ready(FilesPane::new(&project.0));
-        let names: Vec<String> = pane.tree.rows().into_iter().map(|r| r.name).collect();
+        let names: Vec<String> = pane.tree.rows().iter().map(|r| r.name.clone()).collect();
         assert!(!names.contains(&"target".to_string()));
         assert!(!names.contains(&".git".to_string()));
         assert!(names.contains(&".gitignore".to_string()));
@@ -2690,7 +2738,7 @@ mod tests {
         let mut pane = ready(FilesPane::new(&project.0));
         let area = Rect::new(0, 0, 40, 6);
         let mut screen = Screen::empty(area);
-        pane.render(area, &mut screen, false);
+        pane.render(area, &mut screen, false, &mut Vec::new());
         let text: String = (0..area.height)
             .map(|y| {
                 (0..area.width)
@@ -2720,7 +2768,7 @@ mod tests {
         );
         let area = Rect::new(0, 0, 60, 8);
         let mut screen = Screen::empty(area);
-        pane.render(area, &mut screen, false);
+        pane.render(area, &mut screen, false, &mut Vec::new());
         // The colour of `name` where it is drawn (its first letter).
         let fg_of = |name: &str| {
             (0..area.height)
@@ -3404,7 +3452,7 @@ mod tests {
     fn h_shows_what_gitignore_leaves_out_and_the_session_keeps_it() {
         let project = Project::new("hidden");
         let names = |pane: &FilesPane| -> Vec<String> {
-            pane.tree.rows().into_iter().map(|r| r.name).collect()
+            pane.tree.rows().iter().map(|r| r.name.clone()).collect()
         };
         let mut pane = ready(FilesPane::new(&project.0));
         assert!(!names(&pane).contains(&"target".to_string()));

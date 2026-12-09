@@ -71,6 +71,32 @@ fn opened(dir: &std::path::Path) -> MailPane {
     p
 }
 
+#[test]
+fn an_open_message_has_no_scrollbar() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut p = opened(dir.path());
+    p.open_mut().unwrap().view = View::Read(Box::new(Reading {
+        account: 0,
+        folder: String::new(),
+        uid: 1,
+        raw: Vec::new(),
+        message: Box::new(Message {
+            text: "body\n".repeat(30),
+            ..Message::default()
+        }),
+        has_page: false,
+        scroll: 0,
+        save: None,
+    }));
+    let area = Rect::new(0, 0, 80, 10);
+    let mut buf = Buffer::empty(area);
+    let mut scrollbars = Vec::new();
+
+    p.render(area, &mut buf, true, &mut scrollbars);
+
+    assert!(scrollbars.is_empty());
+}
+
 fn form(p: &mut MailPane) -> &mut Form {
     match &mut p.open_mut().unwrap().view {
         View::AddAccount(f) => f,

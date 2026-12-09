@@ -236,7 +236,7 @@ diff --git a/f b/f
 fn a_pane_without_git_says_so_and_refuses_empty_commits() {
     let mut pane = GitPane::new_detached();
     let mut buf = Buffer::empty(Rect::new(0, 0, 40, 4));
-    pane.render(Rect::new(0, 0, 40, 4), &mut buf, true);
+    pane.render(Rect::new(0, 0, 40, 4), &mut buf, true, &mut Vec::new());
     let text: String = (0..40).map(|x| buf[(x, 0)].symbol().to_string()).collect();
     assert!(text.starts_with("git: not started"), "{text}");
 
@@ -412,7 +412,7 @@ fn log_and_changes_draw_from_known_data() {
     let mut pane = GitPane::preloaded(Path::new("/repo"), sample_commits(), sample_changes());
     let area = Rect::new(0, 0, 60, 6);
     let mut buf = Buffer::empty(area);
-    pane.render(area, &mut buf, true);
+    pane.render(area, &mut buf, true, &mut Vec::new());
     let line = |buf: &Buffer, y: u16| -> String {
         (0..60).map(|x| buf[(x, y)].symbol().to_string()).collect()
     };
@@ -431,7 +431,7 @@ fn log_and_changes_draw_from_known_data() {
     pane.handle_event(&PaneEvent::SubTab(1), &mut Ctx::new());
     let tall = Rect::new(0, 0, 60, 12);
     let mut buf = Buffer::empty(tall);
-    pane.render(tall, &mut buf, true);
+    pane.render(tall, &mut buf, true, &mut Vec::new());
     let line = |buf: &Buffer, y: u16| -> String {
         (0..60).map(|x| buf[(x, y)].symbol().to_string()).collect()
     };

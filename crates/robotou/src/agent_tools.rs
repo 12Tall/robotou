@@ -915,7 +915,14 @@ mod tests {
             "snapshot".into()
         }
 
-        fn render(&mut self, _area: Rect, _buf: &mut ratatui::buffer::Buffer, _focused: bool) {}
+        fn render(
+            &mut self,
+            _area: Rect,
+            _buf: &mut ratatui::buffer::Buffer,
+            _focused: bool,
+            _scrollbars: &mut Vec<robotou_core::ScrollbarRegion>,
+        ) {
+        }
 
         fn open_file_text(&self, path: &Path) -> Option<String> {
             if !robotou_core::same_file(path, &self.path) {

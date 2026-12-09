@@ -614,6 +614,7 @@ robotou's own text can be shown in English, Simplified Chinese (简体中文) or
 language = "auto"   # auto (default): the system's; or "en", "zh-CN", "ja"
 hints = "smart"     # the key hints row: smart (default, learns), always or off
 tooltips = true     # tooltips when the pointer rests on a button, tab or status item
+scrollbars = "auto" # vertical bars when content does not fit; "off" hides them
 ```
 
 `auto` takes the language from `LC_ALL`, `LC_MESSAGES` or `LANG` (the first that is set), else

@@ -15,11 +15,23 @@ use super::page::{Load, PageTab};
 use super::BrowserPane;
 use crate::layout::{DocLine, SpanRef};
 
-pub(super) fn render(p: &mut BrowserPane, area: Rect, buf: &mut Buffer, _focused: bool) {
+pub(super) fn render(
+    p: &mut BrowserPane,
+    area: Rect,
+    buf: &mut Buffer,
+    focused: bool,
+    scrollbars: &mut Vec<robotou_core::ScrollbarRegion>,
+) {
     if area.width == 0 || area.height == 0 {
         return;
     }
-    p.page_width = area.width;
+    let tab = p.active_tab();
+    let content_id = tab.content.get();
+    let reserved = p
+        .scrollbar_layout
+        .filter(|(id, width, _)| *id == content_id && *width == area.width)
+        .is_some_and(|(_, _, needed)| needed);
+    p.page_width = robotou_core::scrollbar::content_area(area, reserved).width;
     p.strip_width = usize::from(area.width.saturating_sub(PLUS_CELLS));
     if p.active_tab().stale {
         let i = p.active;
@@ -53,11 +65,29 @@ pub(super) fn render(p: &mut BrowserPane, area: Rect, buf: &mut Buffer, _focused
 
     p.page_height = usize::from(area.height - 2);
     let page = Rect::new(area.x, area.y + 2, area.width, area.height - 2);
+    let total = p.active_tab().doc.as_ref().map_or(0, |doc| doc.lines.len());
+    let position = robotou_core::ScrollPosition::new(total, p.page_height, p.active_tab().scroll);
+    let overflow = robotou_core::Scrollbar::new(page, position).is_some();
+    let needed = reserved || overflow;
+    p.scrollbar_layout = Some((content_id, area.width, needed));
+    let content = robotou_core::scrollbar::content_area(page, needed);
     let scroll = p.active_tab().scroll;
     p.set_scroll(scroll);
     let hscroll = p.active_tab().hscroll.min(p.max_hscroll());
     p.active_tab_mut().hscroll = hscroll;
-    draw_page(p, page, buf);
+    draw_page(p, content, buf);
+    let tab = p.active_tab();
+    let total = tab.doc.as_ref().map_or(0, |doc| doc.lines.len());
+    if let Some(region) = robotou_core::scrollbar::draw(
+        page,
+        robotou_core::ScrollPosition::new(total, p.page_height, tab.scroll),
+        robotou_core::ScrollbarPart::Browser,
+        content_id,
+        focused,
+        buf,
+    ) {
+        scrollbars.push(region);
+    }
 }
 
 /// The tab strip of the pane: one tab per page tab, titled with its page title.

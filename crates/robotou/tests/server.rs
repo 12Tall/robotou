@@ -481,7 +481,12 @@ fn kept_pane(state: Option<&serde_json::Value>, root: &Path) -> robotou_term::Te
     let mut ctx = robotou_core::Ctx::new();
     pane.run_command("term.keep_running", &["on".into()], &mut ctx);
     let area = ratatui::layout::Rect::new(0, 0, 100, 24);
-    pane.render(area, &mut ratatui::buffer::Buffer::empty(area), true);
+    pane.render(
+        area,
+        &mut ratatui::buffer::Buffer::empty(area),
+        true,
+        &mut Vec::new(),
+    );
     pane
 }
 

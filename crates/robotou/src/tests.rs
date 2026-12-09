@@ -121,9 +121,20 @@ fn open_actions(app: &mut App) {
 
 /// Renders the app into a 100x30 test buffer and returns its text.
 pub(crate) fn screen(app: &mut App) -> String {
-    let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("test backend");
+    screen_sized(app, 100, 30)
+}
+
+fn screen_sized(app: &mut App, width: u16, height: u16) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test backend");
     terminal.draw(|frame| ui::render(frame, app)).expect("draw");
     format!("{}", terminal.backend())
+}
+
+fn app_with_center(pane: Box<dyn robotou_core::Pane>) -> (App, robotou_core::PaneId) {
+    let mut app = App::new_default();
+    let id = app.focused_id();
+    app.panes.insert(id, pane);
+    (app, id)
 }
 
 /// Renders the app into a `width`x30 test buffer and returns its text.
@@ -1580,6 +1591,617 @@ fn presses_further_apart_than_400_ms_are_not_a_double_click() {
     press_at(&mut app, edge.x, 5, t);
     press_at(&mut app, edge.x, 5, t + Duration::from_millis(401));
     assert_eq!(app.ws.docks.left_width, 40);
+}
+
+#[test]
+fn real_pane_scrollbar_matrix_keeps_mouse_scroll_after_redraw() {
+    let files_fixture = Fixture::new();
+    for n in 0..100 {
+        std::fs::write(files_fixture.root().join(format!("file-{n:03}.txt")), "x\n").unwrap();
+    }
+    let mut files_app = App::new_default();
+    let mut files = robotou_files::FilesPane::new(&files_fixture.root());
+    assert!(files.wait_idle(Duration::from_secs(10)));
+    files_app
+        .panes
+        .insert(files_app.docks.files, Box::new(files));
+    let files_id = files_app.docks.files;
+
+    let sql_fixture = Fixture::new();
+    let database = sql_fixture.root().join("scrollbars.sqlite");
+    robotou_sql::Database::create(&database).unwrap();
+    let db = robotou_sql::Database::open(&database, robotou_sql::OpenMode::ReadWrite).unwrap();
+    let cancelled = || std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    for n in 0..40 {
+        db.execute(
+            &format!("CREATE TABLE table_{n:02}(value INTEGER)"),
+            cancelled(),
+        )
+        .unwrap();
+    }
+    drop(db);
+    let draft = format!(
+        "{}WITH RECURSIVE n(value) AS (VALUES(1) UNION ALL SELECT value + 1 FROM n WHERE value < 100) SELECT value FROM n",
+        "-- draft line\n".repeat(100)
+    );
+    let mut sql_app = App::new_default();
+    let sql_id = sql_app.focused_id();
+    sql_app.panes.insert(
+        sql_id,
+        Box::new(crate::panes::sql::SqlPane::from_state(&serde_json::json!({
+            "path": database,
+            "draft": draft,
+        }))),
+    );
+    sql_app.execute("sql.connect", Vec::new()).unwrap();
+    sql_app.execute("sql.focus", Vec::new()).unwrap();
+    sql_app.execute("sql.focus", Vec::new()).unwrap();
+    press(&mut sql_app, KeyCode::Right, KeyModifiers::NONE);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !sql_app.scrollbars_drawn.iter().any(|(pane, region)| {
+        *pane == sql_id && region.part == robotou_core::ScrollbarPart::SqlTree
+    }) {
+        assert!(Instant::now() < deadline, "SQL tree did not load");
+        sql_app.tick();
+        screen(&mut sql_app);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    sql_app.execute("sql.execute", Vec::new()).unwrap();
+    while !sql_app.scrollbars_drawn.iter().any(|(pane, region)| {
+        *pane == sql_id && region.part == robotou_core::ScrollbarPart::SqlResult
+    }) {
+        assert!(Instant::now() < deadline, "SQL result did not load");
+        sql_app.tick();
+        screen(&mut sql_app);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    let editor_file = TempFile::new("matrix-editor.txt", &"editor line\n".repeat(100));
+    let mut editor_app = App::new_default();
+    editor_app
+        .execute(
+            "editor.open",
+            vec![editor_file.path.to_string_lossy().into_owned()],
+        )
+        .unwrap();
+    let editor_id = editor_app.focused_id();
+
+    let mut settings = crate::panes::settings::SettingsPane::with_dir(Some(files_fixture.root()));
+    robotou_core::Pane::handle_key(
+        &mut settings,
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        &mut robotou_core::Ctx::new(),
+    );
+    let (settings_app, settings_id) = app_with_center(Box::new(settings));
+
+    let mut usages = crate::panes::UsagesPane::from_state(&serde_json::Value::Null);
+    let locations = (0..100)
+        .map(|line| {
+            (
+                robotou_core::Location {
+                    path: PathBuf::from("src/main.rs"),
+                    range: robotou_core::LspRange::new(
+                        robotou_core::LspPos::new(line, 0),
+                        robotou_core::LspPos::new(line, 1),
+                    ),
+                },
+                format!("usage {line}"),
+            )
+        })
+        .collect();
+    robotou_core::Pane::handle_event(
+        &mut usages,
+        &robotou_core::PaneEvent::Locations {
+            title: "Usages".into(),
+            items: locations,
+        },
+        &mut robotou_core::Ctx::new(),
+    );
+    let (usages_app, usages_id) = app_with_center(Box::new(usages));
+
+    let mut problems = crate::panes::ProblemsPane::from_state(&serde_json::Value::Null);
+    let diagnostics = (0..100)
+        .map(|line| robotou_core::Diagnostic {
+            range: robotou_core::LspRange::new(
+                robotou_core::LspPos::new(line, 0),
+                robotou_core::LspPos::new(line, 1),
+            ),
+            severity: robotou_core::Severity::Error,
+            message: format!("problem {line}"),
+            source: None,
+            code: None,
+        })
+        .collect();
+    robotou_core::Pane::handle_event(
+        &mut problems,
+        &robotou_core::PaneEvent::Lsp(std::sync::Arc::new(robotou_core::LspReply::Diagnostics {
+            path: PathBuf::from("src/main.rs"),
+            version: None,
+            items: diagnostics,
+        })),
+        &mut robotou_core::Ctx::new(),
+    );
+    let (problems_app, problems_id) = app_with_center(Box::new(problems));
+
+    let mut debug = crate::panes::debug::DebugPane::from_state(&serde_json::Value::Null);
+    robotou_core::Pane::handle_event(
+        &mut debug,
+        &robotou_core::PaneEvent::Debug(std::sync::Arc::new(robotou_core::DebugView {
+            breakpoints: (0..100)
+                .map(|line| (PathBuf::from("src/main.rs"), line, true))
+                .collect(),
+            ..robotou_core::DebugView::default()
+        })),
+        &mut robotou_core::Ctx::new(),
+    );
+    let (debug_app, debug_id) = app_with_center(Box::new(debug));
+
+    let replace_files = (0..50)
+        .map(|n| crate::panes::ReplaceFileView {
+            path: PathBuf::from(format!("src/file-{n}.rs")),
+            name: format!("src/file-{n}.rs"),
+            lines: vec![crate::panes::ReplaceLineView {
+                line: 1,
+                col: 0,
+                old: "old".into(),
+                new: "new".into(),
+            }],
+            issue: None,
+        })
+        .collect();
+    let (replace_app, replace_id) = app_with_center(Box::new(crate::panes::ReplacePane::new(
+        replace_files,
+        Vec::new(),
+    )));
+
+    let sessions = robotou_core::sessions::SessionsView {
+        local_heading: "This machine".into(),
+        rows: (0..100)
+            .map(|n| robotou_core::sessions::SessionRow {
+                place: robotou_core::sessions::SessionPlace::Local,
+                session: robotou_core::sessions::KeptSession {
+                    name: format!("session-{n}"),
+                    command: "shell".into(),
+                    dir: "/tmp".into(),
+                    ..robotou_core::sessions::KeptSession::default()
+                },
+                shown_here: None,
+                idle: 0,
+                old: false,
+            })
+            .collect(),
+        ..robotou_core::sessions::SessionsView::default()
+    };
+    let mut sessions_pane = crate::panes::sessions::SessionsPane::new();
+    robotou_core::Pane::handle_event(
+        &mut sessions_pane,
+        &robotou_core::PaneEvent::Sessions(std::sync::Arc::new(sessions)),
+        &mut robotou_core::Ctx::new(),
+    );
+    let (sessions_app, sessions_id) = app_with_center(Box::new(sessions_pane));
+
+    let commits = (0..100)
+        .map(|n| robotou_git::Commit {
+            hash: format!("{n:040}"),
+            parents: Vec::new(),
+            refs: Vec::new(),
+            author: "A".into(),
+            time: n,
+            subject: format!("commit {n}"),
+        })
+        .collect();
+    let (git_log_app, git_log_id) = app_with_center(Box::new(robotou_git::GitPane::preloaded(
+        &files_fixture.root(),
+        commits,
+        Vec::new(),
+    )));
+    let changes = (0..100)
+        .map(|n| robotou_git::Change {
+            path: PathBuf::from(format!("src/file-{n}.rs")),
+            staged: None,
+            unstaged: Some('M'),
+            orig_path: None,
+        })
+        .collect();
+    let mut git_changes =
+        robotou_git::GitPane::preloaded(&files_fixture.root(), Vec::new(), changes);
+    robotou_core::Pane::handle_event(
+        &mut git_changes,
+        &robotou_core::PaneEvent::SubTab(1),
+        &mut robotou_core::Ctx::new(),
+    );
+    let (git_changes_app, git_changes_id) = app_with_center(Box::new(git_changes));
+
+    let mut apps = vec![
+        files_app,
+        sql_app,
+        editor_app,
+        settings_app,
+        usages_app,
+        problems_app,
+        debug_app,
+        replace_app,
+        sessions_app,
+        git_log_app,
+        git_changes_app,
+    ];
+    let cases = [
+        ("files", 0, files_id, robotou_core::ScrollbarPart::Files),
+        ("SQL tree", 1, sql_id, robotou_core::ScrollbarPart::SqlTree),
+        (
+            "SQL results",
+            1,
+            sql_id,
+            robotou_core::ScrollbarPart::SqlResult,
+        ),
+        (
+            "SQL draft",
+            1,
+            sql_id,
+            robotou_core::ScrollbarPart::SqlDraft,
+        ),
+        ("editor", 2, editor_id, robotou_core::ScrollbarPart::Editor),
+        (
+            "settings form",
+            3,
+            settings_id,
+            robotou_core::ScrollbarPart::SettingsForm,
+        ),
+        ("usages", 4, usages_id, robotou_core::ScrollbarPart::Usages),
+        (
+            "problems",
+            5,
+            problems_id,
+            robotou_core::ScrollbarPart::Problems,
+        ),
+        ("debug", 6, debug_id, robotou_core::ScrollbarPart::Debug),
+        (
+            "replace",
+            7,
+            replace_id,
+            robotou_core::ScrollbarPart::Replace,
+        ),
+        (
+            "sessions",
+            8,
+            sessions_id,
+            robotou_core::ScrollbarPart::Sessions,
+        ),
+        (
+            "git log",
+            9,
+            git_log_id,
+            robotou_core::ScrollbarPart::GitLog,
+        ),
+        (
+            "git changes",
+            10,
+            git_changes_id,
+            robotou_core::ScrollbarPart::GitChanges,
+        ),
+    ];
+    for &(name, app_index, id, part) in &cases {
+        let app = &mut apps[app_index];
+        screen_sized(app, 100, 15);
+        let region = app
+            .scrollbars_drawn
+            .iter()
+            .find(|(pane, region)| *pane == id && region.part == part)
+            .map(|(_, region)| *region)
+            .unwrap_or_else(|| panic!("{name} bar"));
+        assert_eq!(region.bar.position.first, 0, "{name} starts at the top");
+        let requested = region.bar.page_at(region.bar.track.bottom() - 1);
+        app.handle_mouse_at(
+            mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                region.bar.track.x,
+                region.bar.track.bottom() - 1,
+            ),
+            Instant::now(),
+        );
+        screen_sized(app, 100, 15);
+        let first = app
+            .scrollbars_drawn
+            .iter()
+            .find(|(pane, region)| *pane == id && region.part == part)
+            .map(|(_, region)| region.bar.position.first)
+            .unwrap_or_else(|| panic!("{name} bar after page down"));
+        assert_eq!(first, requested, "{name} page down survives redraw");
+
+        let paged = app
+            .scrollbars_drawn
+            .iter()
+            .find(|(pane, region)| *pane == id && region.part == part)
+            .map(|(_, region)| *region)
+            .unwrap();
+        app.handle_mouse_at(
+            mouse(
+                MouseEventKind::Down(MouseButton::Right),
+                paged.bar.track.x,
+                paged.bar.track.y,
+            ),
+            Instant::now(),
+        );
+        assert!(
+            matches!(app.mode, Mode::Normal),
+            "{name} right click stops at the bar"
+        );
+
+        app.handle_mouse_at(
+            mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                paged.bar.thumb.x,
+                paged.bar.thumb.y,
+            ),
+            Instant::now(),
+        );
+        app.handle_mouse_at(
+            mouse(
+                MouseEventKind::Drag(MouseButton::Left),
+                0,
+                paged.bar.track.bottom() + 10,
+            ),
+            Instant::now(),
+        );
+        screen_sized(app, 100, 15);
+        let at_bottom = app
+            .scrollbars_drawn
+            .iter()
+            .find(|(pane, region)| *pane == id && region.part == part)
+            .map(|(_, region)| *region)
+            .unwrap();
+        assert_eq!(
+            at_bottom.bar.position.first,
+            at_bottom.bar.position.last(),
+            "{name} drags to the bottom"
+        );
+        app.handle_mouse_at(
+            mouse(MouseEventKind::Up(MouseButton::Left), 0, 0),
+            Instant::now(),
+        );
+        app.handle_mouse_at(
+            mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                at_bottom.bar.thumb.x,
+                at_bottom.bar.thumb.y,
+            ),
+            Instant::now(),
+        );
+        app.handle_mouse_at(
+            mouse(MouseEventKind::Drag(MouseButton::Left), 0, 0),
+            Instant::now(),
+        );
+        screen_sized(app, 100, 15);
+        let at_top = app
+            .scrollbars_drawn
+            .iter()
+            .find(|(pane, region)| *pane == id && region.part == part)
+            .map(|(_, region)| region.bar.position.first)
+            .unwrap();
+        assert_eq!(at_top, 0, "{name} drags to the top");
+        app.handle_mouse_at(
+            mouse(MouseEventKind::Up(MouseButton::Left), 0, 0),
+            Instant::now(),
+        );
+
+        app.scrollbars = false;
+        screen_sized(app, 100, 15);
+        assert!(
+            app.scrollbars_drawn
+                .iter()
+                .all(|(pane, region)| *pane != id || region.part != part),
+            "{name} obeys off"
+        );
+        app.scrollbars = true;
+    }
+
+    let excluded = [
+        robotou_core::ScrollbarPart::MailFolders,
+        robotou_core::ScrollbarPart::MailList,
+        robotou_core::ScrollbarPart::Otp,
+        robotou_core::ScrollbarPart::SettingsEditor,
+        robotou_core::ScrollbarPart::Browser,
+        robotou_core::ScrollbarPart::AgentChat,
+        robotou_core::ScrollbarPart::Preview,
+        robotou_core::ScrollbarPart::Terminal,
+        robotou_core::ScrollbarPart::Completion,
+        robotou_core::ScrollbarPart::CodeActions,
+        robotou_core::ScrollbarPart::Signature,
+        robotou_core::ScrollbarPart::Hover,
+        robotou_core::ScrollbarPart::FieldSuggestions,
+        robotou_core::ScrollbarPart::Palette,
+        robotou_core::ScrollbarPart::WorkspacePicker,
+        robotou_core::ScrollbarPart::HostPicker,
+        robotou_core::ScrollbarPart::PortPicker,
+    ];
+    let covered: std::collections::HashSet<_> = cases
+        .iter()
+        .map(|(_, _, _, part)| *part)
+        .chain(excluded)
+        .collect();
+    assert_eq!(
+        covered,
+        robotou_core::ScrollbarPart::ALL.into_iter().collect(),
+        "every part is exercised here or named in scrollbars.md"
+    );
+
+    let app = &mut apps[0];
+    screen(app);
+    let region = app
+        .scrollbars_drawn
+        .iter()
+        .find(|(pane, region)| {
+            *pane == files_id && region.part == robotou_core::ScrollbarPart::Files
+        })
+        .map(|(_, region)| *region)
+        .unwrap();
+    app.handle_mouse_at(
+        mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            region.bar.thumb.x,
+            region.bar.thumb.y,
+        ),
+        Instant::now(),
+    );
+    assert!(app.scrollbar_drag.is_some());
+    app.panes.get_mut(&files_id).unwrap().handle_event(
+        &robotou_core::PaneEvent::FilesChanged(None),
+        &mut robotou_core::Ctx::new(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        app.tick();
+        screen(app);
+        let changed = app.scrollbars_drawn.iter().any(|(pane, drawn)| {
+            *pane == files_id
+                && drawn.part == robotou_core::ScrollbarPart::Files
+                && drawn.content != region.content
+        });
+        if changed {
+            break;
+        }
+        assert!(Instant::now() < deadline, "files did not refresh");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    app.handle_mouse_at(
+        mouse(
+            MouseEventKind::Drag(MouseButton::Left),
+            region.bar.thumb.x,
+            region.bar.track.bottom(),
+        ),
+        Instant::now(),
+    );
+    assert!(app.scrollbar_drag.is_none(), "changed files end the drag");
+}
+
+#[test]
+fn a_scrollbar_pages_and_drags_without_reaching_the_text() {
+    let text: String = (0..200).map(|n| format!("line {n}\n")).collect();
+    let file = TempFile::new("scrollbar.txt", &text);
+    let mut app = App::new_default();
+    app.execute(
+        "editor.open",
+        vec![file.path.to_string_lossy().into_owned()],
+    )
+    .unwrap();
+    screen(&mut app);
+    let id = app.focused_id();
+    let bar = app
+        .scrollbars_drawn
+        .iter()
+        .find(|(pane, region)| *pane == id && region.part == robotou_core::ScrollbarPart::Editor)
+        .map(|(_, region)| region.bar)
+        .unwrap();
+    assert_eq!(bar.track.x + 1, app.pane_inner(id).unwrap().right());
+
+    app.handle_mouse_at(
+        mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            bar.track.x,
+            bar.track.bottom() - 1,
+        ),
+        Instant::now(),
+    );
+    assert!(app.press_target.is_none());
+    screen(&mut app);
+    let paged = app
+        .scrollbars_drawn
+        .iter()
+        .find(|(pane, region)| *pane == id && region.part == robotou_core::ScrollbarPart::Editor)
+        .map(|(_, region)| region.bar)
+        .unwrap();
+    assert!(paged.position.first > 0);
+
+    let grip = paged.thumb.y;
+    app.handle_mouse_at(
+        mouse(MouseEventKind::Down(MouseButton::Left), paged.thumb.x, grip),
+        Instant::now() + Duration::from_millis(10),
+    );
+    app.handle_mouse_at(
+        mouse(
+            MouseEventKind::Drag(MouseButton::Left),
+            0,
+            paged.track.bottom() + 10,
+        ),
+        Instant::now() + Duration::from_millis(20),
+    );
+    screen(&mut app);
+    let dragged = app
+        .scrollbars_drawn
+        .iter()
+        .find(|(pane, region)| *pane == id && region.part == robotou_core::ScrollbarPart::Editor)
+        .map(|(_, region)| region.bar)
+        .unwrap();
+    assert_eq!(dragged.position.first, dragged.position.last());
+    app.handle_mouse_at(
+        mouse(MouseEventKind::Up(MouseButton::Left), 0, 0),
+        Instant::now() + Duration::from_millis(30),
+    );
+    assert!(app.scrollbar_drag.is_none());
+}
+
+#[test]
+fn right_press_on_a_scrollbar_does_not_reach_the_editor() {
+    let text: String = (0..200).map(|n| format!("line {n}\n")).collect();
+    let file = TempFile::new("scrollbar-right.txt", &text);
+    let mut app = App::new_default();
+    app.execute(
+        "editor.open",
+        vec![file.path.to_string_lossy().into_owned()],
+    )
+    .unwrap();
+    screen(&mut app);
+    let id = app.focused_id();
+    let before = app.panes[&id].status();
+    let bar = app
+        .scrollbars_drawn
+        .iter()
+        .find(|(pane, region)| *pane == id && region.part == robotou_core::ScrollbarPart::Editor)
+        .map(|(_, region)| region.bar)
+        .unwrap();
+    app.handle_mouse_at(
+        mouse(
+            MouseEventKind::Down(MouseButton::Right),
+            bar.track.x,
+            bar.track.y + 5,
+        ),
+        Instant::now(),
+    );
+    assert_eq!(app.panes[&id].status(), before);
+    assert!(matches!(app.mode, Mode::Normal));
+}
+
+#[test]
+fn editor_thumb_uses_the_viewport_finalized_by_ctrl_end() {
+    let text: String = (0..200).map(|n| format!("line {n}\n")).collect();
+    let file = TempFile::new("scrollbar-end.txt", &text);
+    let mut app = App::new_default();
+    app.execute(
+        "editor.open",
+        vec![file.path.to_string_lossy().into_owned()],
+    )
+    .unwrap();
+    screen(&mut app);
+    press(&mut app, KeyCode::End, KeyModifiers::CONTROL);
+    screen(&mut app);
+    let id = app.focused_id();
+    let bar = app
+        .scrollbars_drawn
+        .iter()
+        .find(|(pane, region)| *pane == id && region.part == robotou_core::ScrollbarPart::Editor)
+        .map(|(_, region)| region.bar)
+        .unwrap();
+    assert_eq!(bar.position.first, bar.position.last());
+    assert_eq!(app.panes[&id].status().as_deref(), Some("Ln 201, Col 1"));
+}
+
+#[test]
+fn off_hides_the_palette_scrollbar() {
+    let mut app = App::new_default();
+    app.scrollbars = false;
+    open_actions(&mut app);
+    screen(&mut app);
+    assert!(app.palette_scrollbar.is_none());
 }
 
 #[test]
@@ -3136,6 +3758,16 @@ fn hints_show_the_bound_key_and_known_ones_give_their_place() {
     // "always" keeps every hint and learns nothing.
     app.hint_learning.mode = crate::hintbar::HintsMode::Always;
     assert!(find(&app, "undo").is_some() && find(&app, "search").is_some());
+}
+
+#[test]
+fn scrollbars_are_auto_by_default_and_can_be_turned_off() {
+    use crate::persist::ui_scrollbars;
+    assert_eq!(ui_scrollbars(""), Ok(true));
+    assert_eq!(ui_scrollbars("[ui]\nscrollbars = \"auto\"\n"), Ok(true));
+    assert_eq!(ui_scrollbars("[ui]\nscrollbars = \"off\"\n"), Ok(false));
+    assert!(ui_scrollbars("[ui]\nscrollbars = true\n").is_err());
+    assert!(ui_scrollbars("[ui]\nscrollbars = \"always\"\n").is_err());
 }
 
 #[test]

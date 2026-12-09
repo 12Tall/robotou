@@ -147,6 +147,8 @@ pub struct AgentPane {
     view_height: usize,
     /// Most lines the active view can scroll up, at the last render.
     max_scroll: usize,
+    /// Whether this chat and width need the column reserved for its bar.
+    scrollbar_layout: Option<(u64, u16, bool)>,
     /// The last chat id handed out.
     next_chat_id: u64,
     /// Tool rounds one user message may take (`[agent] max_tool_rounds`).
@@ -229,6 +231,7 @@ impl AgentPane {
             strip_shown: None,
             view_height: 1,
             max_scroll: 0,
+            scrollbar_layout: None,
             next_chat_id: 0,
             max_tool_rounds: DEFAULT_MAX_TOOL_ROUNDS,
             hits: Vec::new(),
@@ -1065,8 +1068,21 @@ impl Pane for AgentPane {
         "agent".into()
     }
 
-    fn render(&mut self, area: Rect, buf: &mut Buffer, focused: bool) {
-        draw::render(self, area, buf, focused);
+    fn set_scrollbar(&mut self, part: robotou_core::ScrollbarPart, first: usize) {
+        if part == robotou_core::ScrollbarPart::AgentChat {
+            let scroll = self.max_scroll.saturating_sub(first.min(self.max_scroll));
+            self.active_chat_mut().scroll = scroll;
+        }
+    }
+
+    fn render(
+        &mut self,
+        area: Rect,
+        buf: &mut Buffer,
+        focused: bool,
+        scrollbars: &mut Vec<robotou_core::ScrollbarRegion>,
+    ) {
+        draw::render(self, area, buf, focused, scrollbars);
     }
 
     fn handle_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {

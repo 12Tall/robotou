@@ -149,6 +149,8 @@ pub struct BrowserPane {
     page_height: usize,
     /// Columns of the pane at the last render.
     page_width: u16,
+    /// Whether this page and full width reserve a column for the bar.
+    scrollbar_layout: Option<(u64, u16, bool)>,
 }
 
 fn about_url(name: &str) -> Url {
@@ -192,6 +194,7 @@ impl BrowserPane {
             strip_shown: None,
             page_height: 0,
             page_width: DEFAULT_WIDTH,
+            scrollbar_layout: None,
         }
     }
 
@@ -344,6 +347,7 @@ impl BrowserPane {
                     let tab = &mut self.tabs[i];
                     tab.raw = None;
                     tab.doc = None;
+                    tab.content.changed();
                     tab.load = Load::Error(t!("there is no about:{name} page", name));
                 }
             }
@@ -362,6 +366,7 @@ impl BrowserPane {
         let tab = &mut self.tabs[i];
         tab.raw = None;
         tab.doc = None;
+        tab.content.changed();
         tab.stale = false;
         tab.load = Load::Loading {
             rx,
@@ -390,6 +395,7 @@ impl BrowserPane {
         tab.doc_width = width;
         tab.doc = Some(doc);
         tab.raw = Some(raw);
+        tab.content.changed();
         if record && url.scheme() != "about" {
             self.remember(url, title);
         }
@@ -609,6 +615,7 @@ impl BrowserPane {
                     let tab = &mut self.tabs[i];
                     tab.raw = None;
                     tab.doc = None;
+                    tab.content.changed();
                     tab.load = Load::Error(message);
                 }
             }
@@ -796,8 +803,20 @@ impl Pane for BrowserPane {
         "browser".into()
     }
 
-    fn render(&mut self, area: Rect, buf: &mut Buffer, focused: bool) {
-        draw::render(self, area, buf, focused);
+    fn set_scrollbar(&mut self, part: robotou_core::ScrollbarPart, first: usize) {
+        if part == robotou_core::ScrollbarPart::Browser {
+            self.set_scroll(first);
+        }
+    }
+
+    fn render(
+        &mut self,
+        area: Rect,
+        buf: &mut Buffer,
+        focused: bool,
+        scrollbars: &mut Vec<robotou_core::ScrollbarRegion>,
+    ) {
+        draw::render(self, area, buf, focused, scrollbars);
     }
 
     fn handle_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {

@@ -124,6 +124,8 @@ pub struct SuggestionList {
     worker: Option<Worker>,
     /// Candidate rows in pane-local coordinates.
     targets: Vec<(Rect, usize)>,
+    bar: Option<Box<crate::Scrollbar>>,
+    drag: Option<Box<crate::scrollbar::ScrollDrag>>,
 }
 
 impl Clone for SuggestionList {
@@ -138,6 +140,8 @@ impl Clone for SuggestionList {
             generation: self.generation,
             worker: None,
             targets: Vec::new(),
+            bar: None,
+            drag: None,
         }
     }
 }
@@ -165,6 +169,8 @@ impl SuggestionList {
         self.whole = false;
         self.moved = false;
         self.targets.clear();
+        self.bar = None;
+        self.drag = None;
     }
 
     /// Offers fixed values. This is also the entry point Step 2 can use for non-path fields.
@@ -336,7 +342,44 @@ impl SuggestionList {
         if !self.is_open() {
             return Action::Ignored;
         }
+        if let (Some(drag), Some(bar), MouseEventKind::Drag(MouseButton::Left)) = (
+            self.drag.as_deref().copied(),
+            self.bar.as_deref().copied(),
+            ev.kind,
+        ) {
+            let region = crate::ScrollbarRegion::new(
+                crate::ScrollbarPart::FieldSuggestions,
+                self.generation,
+                bar,
+            );
+            match drag.first_at(region, ev.row) {
+                Some(first) => self.set_first(first, bar.position.shown),
+                None => self.drag = None,
+            }
+            return Action::Consumed;
+        }
+        if ev.kind == MouseEventKind::Up(MouseButton::Left) && self.drag.take().is_some() {
+            return Action::Consumed;
+        }
         match ev.kind {
+            MouseEventKind::Down(button)
+                if self.bar.as_deref().is_some_and(|bar| {
+                    ev.column == bar.track.x && bar.track.contains((ev.column, ev.row).into())
+                }) =>
+            {
+                let bar = *self.bar.as_deref().expect("checked above");
+                if button == MouseButton::Left && bar.on_thumb(ev.column, ev.row) {
+                    let region = crate::ScrollbarRegion::new(
+                        crate::ScrollbarPart::FieldSuggestions,
+                        self.generation,
+                        bar,
+                    );
+                    self.drag = crate::scrollbar::ScrollDrag::start(region, ev.row).map(Box::new);
+                } else if button == MouseButton::Left {
+                    self.set_first(bar.page_at(ev.row), bar.position.shown);
+                }
+                Action::Consumed
+            }
             MouseEventKind::Down(MouseButton::Left) => {
                 let Some((_, index)) = self
                     .targets
@@ -369,10 +412,25 @@ impl SuggestionList {
         }
     }
 
+    fn set_first(&mut self, first: usize, shown: usize) {
+        self.scroll = first.min(self.candidates.len().saturating_sub(shown));
+        if let Some(selected) = self.selected {
+            if selected < self.scroll {
+                self.selected = Some(self.scroll);
+            } else if selected >= self.scroll + shown.max(1) {
+                self.selected = Some(
+                    (self.scroll + shown.max(1) - 1).min(self.candidates.len().saturating_sub(1)),
+                );
+            }
+        }
+        self.moved = true;
+    }
+
     /// Draws over `screen`, below `field` when possible and above it otherwise. Both rectangles
     /// use buffer coordinates; mouse targets are stored relative to `screen`.
     pub fn render(&mut self, screen: Rect, field: Rect, origin: (u16, u16), buf: &mut Buffer) {
         self.targets.clear();
+        self.bar = None;
         if !self.is_open() || screen.width == 0 || screen.height < 2 {
             return;
         }
@@ -421,6 +479,28 @@ impl SuggestionList {
         self.scroll = self
             .scroll
             .min(self.candidates.len().saturating_sub(rows.max(1)));
+        let absolute_bar = crate::Scrollbar::new(
+            inner,
+            crate::ScrollPosition::new(self.candidates.len(), rows, self.scroll),
+        );
+        let content = crate::scrollbar::content_area(inner, self.candidates.len() > rows);
+        self.bar = absolute_bar.map(|bar| {
+            Box::new(crate::Scrollbar {
+                track: Rect::new(
+                    bar.track.x.saturating_sub(origin.0),
+                    bar.track.y.saturating_sub(origin.1),
+                    bar.track.width,
+                    bar.track.height,
+                ),
+                thumb: Rect::new(
+                    bar.thumb.x.saturating_sub(origin.0),
+                    bar.thumb.y.saturating_sub(origin.1),
+                    bar.thumb.width,
+                    bar.thumb.height,
+                ),
+                position: bar.position,
+            })
+        });
         let mut lines = Vec::new();
         for (n, (index, candidate)) in self
             .candidates
@@ -443,21 +523,25 @@ impl SuggestionList {
             lines.push(Line::styled(
                 format!(
                     " {}",
-                    cells::cut(&candidate.label, inner.width.saturating_sub(2) as usize)
+                    cells::cut(&candidate.label, content.width.saturating_sub(2) as usize)
                 ),
                 style,
             ));
             self.targets.push((
                 Rect::new(
-                    inner.x.saturating_sub(origin.0),
-                    inner.y.saturating_add(n as u16).saturating_sub(origin.1),
-                    inner.width,
+                    content.x.saturating_sub(origin.0),
+                    content.y.saturating_add(n as u16).saturating_sub(origin.1),
+                    content.width,
                     1,
                 ),
                 index,
             ));
         }
-        Paragraph::new(lines).render(inner, buf);
+        Paragraph::new(lines).render(content, buf);
+        if let Some(bar) = absolute_bar {
+            let (track, thumb) = crate::theme::scrollbar_styles(true);
+            bar.draw(buf, track, thumb);
+        }
     }
 
     /// Text for a form's hint row while the list is visible.

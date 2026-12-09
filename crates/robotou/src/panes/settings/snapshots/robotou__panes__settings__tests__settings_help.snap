@@ -4,25 +4,25 @@ expression: screen(&mut p)
 ---
 Settings   changes apply after restarting robotou
 
- Appearance and language
- language               ‹ auto › (default)            Language of robotou's text: auto, en, zh-CN, ja
- hints                  ‹ smart › (default)           Key hints row: smart (learns), always or off
- tooltips               [x] on (default)              Tooltips when the pointer rests on a button, tab or status item
- Keys
- preset                 ‹ jetbrains › (default)       Key preset: jetbrains (default) or vscode
- Agent
- provider               ‹ claude › (default)          The agent's provider: claude, ollama, …
- effort                 ‹ medium › (default)          How hard the agent thinks: low to max
- max_tool_rounds        25 (default)                  Most tool rounds the agent takes for one reply
- show_pages             [x] on (default)              Show web pages the agent reads
-   Set up an agent provider…
- Files
- icons                  [x] on (default)              Icons before names in the files tree
- watch                  [x] on (default)              The files tree follows changes on disk and on the host
- Terminal
- keep_running           [x] on (default)              Keep shells running after robotou quits
- Updates
- check                  [x] on (default)              Look for a newer build once a day
- auto                   [ ] off (default)             Install a newer build by itself
- Web
+ Appearance and language                                                                                                                   █
+ language               ‹ auto › (default)            Language of robotou's text: auto, en, zh-CN, ja                                      █
+ hints                  ‹ smart › (default)           Key hints row: smart (learns), always or off                                         █
+ scrollbars             ‹ auto › (default)            Vertical scrollbars when content does not fit: auto or off                           █
+ tooltips               [x] on (default)              Tooltips when the pointer rests on a button, tab or status item                      █
+ Keys                                                                                                                                      █
+ preset                 ‹ jetbrains › (default)       Key preset: jetbrains (default) or vscode                                            █
+ Agent                                                                                                                                     █
+ provider               ‹ claude › (default)          The agent's provider: claude, ollama, …                                              │
+ effort                 ‹ medium › (default)          How hard the agent thinks: low to max                                                │
+ max_tool_rounds        25 (default)                  Most tool rounds the agent takes for one reply                                       │
+ show_pages             [x] on (default)              Show web pages the agent reads                                                       │
+   Set up an agent provider…                                                                                                               │
+ Files                                                                                                                                     │
+ icons                  [x] on (default)              Icons before names in the files tree                                                 │
+ watch                  [x] on (default)              The files tree follows changes on disk and on the host                               │
+ Terminal                                                                                                                                  │
+ keep_running           [x] on (default)              Keep shells running after robotou quits                                              │
+ Updates                                                                                                                                   │
+ check                  [x] on (default)              Look for a newer build once a day                                                    │
+ auto                   [ ] off (default)             Install a newer build by itself                                                      │
 Changes are saved to config.toml as you make them.  ·  ↑↓ choose · Enter/Space change · ←→ pick · Del default · c config.toml · k keymap.tom

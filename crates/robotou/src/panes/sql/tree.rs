@@ -49,6 +49,15 @@ pub(super) struct Tree {
 }
 
 impl Tree {
+    pub(super) fn set_first_row(&mut self, first: usize, total: usize, shown: usize) {
+        self.top = first.min(total.saturating_sub(shown));
+        if self.selected < self.top {
+            self.selected = self.top;
+        } else if shown > 0 && self.selected >= self.top + shown {
+            self.selected = self.top + shown - 1;
+        }
+    }
+
     pub(super) fn new() -> Self {
         Self {
             open: true,
@@ -221,9 +230,22 @@ fn row_text(
 }
 
 impl SqlPane {
-    pub(super) fn draw_tree(&mut self, area: Rect, buf: &mut Buffer, focused: bool) {
+    pub(super) fn draw_tree(
+        &mut self,
+        area: Rect,
+        buf: &mut Buffer,
+        focused: bool,
+        scrollbars: &mut Vec<robotou_core::ScrollbarRegion>,
+    ) {
         let nodes = self.tree.nodes(&self.conns, &self.saved);
         let height = usize::from(area.height);
+        let scroll_area = Rect {
+            width: area.width.saturating_sub(u16::from(!self.panel)),
+            ..area
+        };
+        let position = robotou_core::ScrollPosition::new(nodes.len(), height, self.tree.top);
+        let content =
+            robotou_core::scrollbar::content_area(scroll_area, position.total > position.shown);
         self.tree.selected = self.tree.selected.min(nodes.len().saturating_sub(1));
         if self.tree.selected < self.tree.top {
             self.tree.top = self.tree.selected;
@@ -231,7 +253,7 @@ impl SqlPane {
             self.tree.top = self.tree.selected + 1 - height;
         }
         // The panel has no draft beside its tree, so no line between them.
-        let text_width = area.width.saturating_sub(u16::from(!self.panel));
+        let text_width = content.width;
         for (row, node) in nodes.iter().enumerate().skip(self.tree.top).take(height) {
             let (text, mut style) =
                 row_text(&self.conns, &self.saved, &self.tree, node, self.active);
@@ -241,13 +263,23 @@ impl SqlPane {
             let y = area.y + (row - self.tree.top) as u16;
             Paragraph::new(text)
                 .style(style)
-                .render(Rect::new(area.x, y, text_width, 1), buf);
+                .render(Rect::new(content.x, y, text_width, 1), buf);
         }
         // A line between the tree and the draft.
         for y in (area.y..area.bottom()).filter(|_| !self.panel) {
             buf[(area.right().saturating_sub(1), y)]
                 .set_symbol("│")
                 .set_style(Style::default().fg(Color::DarkGray));
+        }
+        if let Some(region) = robotou_core::scrollbar::draw(
+            scroll_area,
+            robotou_core::ScrollPosition::new(nodes.len(), height, self.tree.top),
+            robotou_core::ScrollbarPart::SqlTree,
+            self.tree_content.get(),
+            focused && self.tree.focus,
+            buf,
+        ) {
+            scrollbars.push(region);
         }
     }
 

@@ -245,6 +245,7 @@ pub struct Buffer {
     /// A local copy of a remote host's file: it is not reopened from a session, since the copy
     /// means nothing without its host. (Its language server runs on the host.)
     pub remote_copy: bool,
+    pub(crate) scroll_content: robotou_core::scrollbar::ScrollContent,
     /// Identifies the current text. Every edit gives a new value, and undo or redo gives back the
     /// value of the state it restores, so equal values always mean equal text.
     version: u64,
@@ -363,6 +364,7 @@ impl Buffer {
             extra_cursors: Vec::new(),
             cursor_serial: 0,
             scroll: (0, 0),
+            scroll_content: robotou_core::scrollbar::ScrollContent::new(),
             version: 0,
             saved_version: 0,
             on_disk: None,
@@ -479,6 +481,7 @@ impl Buffer {
     fn touch(&mut self) {
         self.next_version += 1;
         self.version = self.next_version;
+        self.scroll_content.changed();
     }
 
     /// The next message for the language servers, or `None` when there is nothing new to say.
@@ -986,6 +989,7 @@ impl Buffer {
         self.cursor_serial = edit.cursor_serial;
         self.add_col = edit.add_col;
         self.version = edit.version;
+        self.scroll_content.changed();
         self.goal_col = None;
         self.last_group = None;
         self.match_word = None;

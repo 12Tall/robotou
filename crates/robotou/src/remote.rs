@@ -798,6 +798,7 @@ impl App {
     pub(crate) fn open_host_picker(&mut self, open_workspace: bool) {
         let mut picker = HostPickerState::new(self.remote.choices());
         picker.open_workspace = open_workspace;
+        self.overlay_scrollbar_content.changed();
         self.mode = Mode::HostPicker(picker);
     }
 
