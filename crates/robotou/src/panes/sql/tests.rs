@@ -328,6 +328,42 @@ fn results_keep_their_scrollbar_while_the_draft_has_focus() {
 }
 
 #[test]
+fn a_result_replaced_by_tick_ends_a_same_sized_scrollbar_drag() {
+    let f = Fixture::new();
+    Database::create(&f.path()).unwrap();
+    let mut p = SqlPane::from_state(&Value::Null);
+    p.connect(f.path(), OpenMode::ReadOnly, false).unwrap();
+    wait(&mut p);
+    let query = |last| {
+        format!(
+            "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<{last}) SELECT x FROM n"
+        )
+    };
+    p.execute_sql(query(100), ResultKind::Query).unwrap();
+    wait(&mut p);
+    let area = Rect::new(0, 0, 80, 20);
+    let mut bars = Vec::new();
+    p.render(area, &mut Buffer::empty(area), true, &mut bars);
+    let first = *bars
+        .iter()
+        .find(|region| region.part == robotou_core::ScrollbarPart::SqlResult)
+        .expect("first results bar");
+    let drag = robotou_core::scrollbar::ScrollDrag::start(first, first.bar.thumb.y).unwrap();
+
+    p.execute_sql(query(100), ResultKind::Query).unwrap();
+    wait(&mut p);
+    let mut bars = Vec::new();
+    p.render(area, &mut Buffer::empty(area), true, &mut bars);
+    let second = *bars
+        .iter()
+        .find(|region| region.part == robotou_core::ScrollbarPart::SqlResult)
+        .expect("replacement results bar");
+    assert_ne!(second.content, first.content);
+    assert_eq!(drag.first_at(second, second.bar.thumb.y), None);
+    close(&mut p);
+}
+
+#[test]
 fn table_selection_inspects_columns_and_refresh_sees_schema_changes() {
     let f = Fixture::new();
     Database::create(&f.path()).unwrap();

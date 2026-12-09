@@ -432,8 +432,23 @@ struct Reading {
     /// It has an HTML version, for the browser.
     has_page: bool,
     scroll: usize,
+    layout: ReadingLayout,
     /// Saving an attachment: its number and the path being typed.
     save: Option<(usize, Field)>,
+}
+
+#[derive(Default)]
+struct ReadingLayout {
+    /// The content width these rows were wrapped for.
+    width: u16,
+    headers: Vec<Line<'static>>,
+    body: Vec<Line<'static>>,
+    /// Body rows visible at the last render.
+    shown: usize,
+    /// Whether the last frame needed the bar.
+    bar: bool,
+    #[cfg(test)]
+    rebuilds: usize,
 }
 
 /// A message being written.
@@ -2471,6 +2486,7 @@ impl MailPane {
                     raw,
                     message,
                     scroll: 0,
+                    layout: ReadingLayout::default(),
                     save: None,
                 });
                 self.message = None;
@@ -2629,30 +2645,7 @@ impl MailPane {
     fn open_lines(&self, open: &Open, width: u16, lines: &mut Vec<Line<'static>>) -> Option<usize> {
         let dim = Style::default().fg(Color::DarkGray);
         let bold = Style::default().add_modifier(Modifier::BOLD);
-        let warn = Style::default()
-            .fg(Color::Yellow)
-            .add_modifier(Modifier::BOLD);
-        if let Some(confirm) = &open.confirm {
-            let q = match confirm {
-                Confirm::DeleteMessage { .. } => {
-                    tr("Delete this message? y deletes it, other keys keep it").to_string()
-                }
-                Confirm::DeleteMessages(group) => t!(
-                    "Delete {count} marked messages? y deletes them, other keys keep them",
-                    count = group.len()
-                ),
-                Confirm::MoveMessages { group, .. } => t!(
-                    "Move {count} messages? y moves them, other keys keep them",
-                    count = group.len()
-                ),
-                Confirm::RemoveAccount(_) => {
-                    tr("Remove this account and its password from the vault? y removes it")
-                        .to_string()
-                }
-                Confirm::Discard => tr("Discard this message? y discards it").to_string(),
-            };
-            lines.push(Line::styled(q, warn));
-        }
+        lines.extend(open.confirm.as_ref().map(confirm_line));
         let b = open.boxes.get(open.current);
         match &open.view {
             View::AddAccount(form) => {
@@ -2703,50 +2696,16 @@ impl MailPane {
                 None
             }
             View::Read(r) => {
-                let m = &r.message;
-                let head = |label: &str, value: String| {
-                    Line::from(vec![
-                        Span::styled(format!("{} ", pad(tr(label), 8)), dim),
-                        Span::raw(value),
-                    ])
-                };
-                let list = |l: &[message::Mailbox]| {
-                    l.iter().map(|m| m.shown()).collect::<Vec<_>>().join(", ")
-                };
-                lines.push(Line::styled(m.subject.clone(), bold));
-                lines.push(head("From", list(&m.from)));
-                lines.push(head("To", list(&m.to)));
-                if !m.cc.is_empty() {
-                    lines.push(head("Cc", list(&m.cc)));
-                }
-                lines.push(head("Date", m.date.clone()));
-                for (i, a) in m.attachments.iter().enumerate() {
-                    lines.push(Line::styled(
-                        format!(
-                            "  [{}] {} ({}, {})",
-                            i + 1,
-                            a.name,
-                            a.mime,
-                            size_text(a.size)
-                        ),
-                        Style::default().fg(Color::Cyan),
-                    ));
-                }
-                if let Some((n, f)) = &r.save {
-                    let mut spans = vec![Span::styled(
-                        format!("{} ", t!("Save attachment {n} to:", n = n + 1)),
-                        bold,
-                    )];
-                    spans.extend(f.draw(true).remove(0).spans);
-                    lines.push(Line::from(spans));
+                lines.extend(
+                    reading_headers(r)
+                        .iter()
+                        .flat_map(|line| wrap_styled_line(line, width)),
+                );
+                if let Some(line) = save_attachment_line(r) {
+                    lines.extend(wrap_styled_line(&line, width));
                 }
                 lines.push(Line::raw(""));
-                lines.extend(
-                    m.text
-                        .lines()
-                        .skip(r.scroll)
-                        .map(|l| Line::raw(l.to_string())),
-                );
+                lines.extend(wrap_body(&r.message.text, width).into_iter().skip(r.scroll));
                 None
             }
             View::Folders(cursor) => {
@@ -2834,6 +2793,38 @@ impl MailPane {
     }
 
     #[cfg(test)]
+    pub(crate) fn reading_for_test(text: String) -> Self {
+        let dir = tempfile::tempdir().expect("mail test directory");
+        let path = dir.path().join("accounts.json");
+        let vault = Vault::create(&path, "test passphrase", Cost::MIN).expect("mail test vault");
+        let mut pane = Self::with(None, Cost::MIN, Clipboard::internal_only());
+        pane.state = State::Open(Box::new(Open {
+            vault,
+            boxes: Vec::new(),
+            current: 0,
+            view: View::Read(Box::new(Reading {
+                account: 0,
+                folder: String::new(),
+                uid_validity: 0,
+                uid: 1,
+                raw: Vec::new(),
+                message: Box::new(Message {
+                    text,
+                    ..Message::default()
+                }),
+                has_page: false,
+                scroll: 0,
+                layout: ReadingLayout::default(),
+                save: None,
+            })),
+            confirm: None,
+            bulks: std::collections::HashMap::new(),
+            next_bulk: 1,
+        }));
+        pane
+    }
+
+    #[cfg(test)]
     fn settle(&mut self) {
         for _ in 0..500 {
             self.tick();
@@ -2901,6 +2892,206 @@ fn size_text(bytes: usize) -> String {
     }
 }
 
+/// The question a confirmation asks, shown above the view it is about.
+fn confirm_line(confirm: &Confirm) -> Line<'static> {
+    let warn = Style::default()
+        .fg(Color::Yellow)
+        .add_modifier(Modifier::BOLD);
+    let q = match confirm {
+        Confirm::DeleteMessage { .. } => {
+            tr("Delete this message? y deletes it, other keys keep it").to_string()
+        }
+        Confirm::DeleteMessages(group) => t!(
+            "Delete {count} marked messages? y deletes them, other keys keep them",
+            count = group.len()
+        ),
+        Confirm::MoveMessages { group, .. } => t!(
+            "Move {count} messages? y moves them, other keys keep them",
+            count = group.len()
+        ),
+        Confirm::RemoveAccount(_) => {
+            tr("Remove this account and its password from the vault? y removes it").to_string()
+        }
+        Confirm::Discard => tr("Discard this message? y discards it").to_string(),
+    };
+    Line::styled(q, warn)
+}
+
+fn reading_headers(reading: &Reading) -> Vec<Line<'static>> {
+    let dim = Style::default().fg(Color::DarkGray);
+    let bold = Style::default().add_modifier(Modifier::BOLD);
+    let message = &reading.message;
+    let head = |label: &str, value: String| {
+        Line::from(vec![
+            Span::styled(format!("{} ", pad(tr(label), 8)), dim),
+            Span::raw(value),
+        ])
+    };
+    let list = |mailboxes: &[message::Mailbox]| {
+        mailboxes
+            .iter()
+            .map(message::Mailbox::shown)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut lines = vec![
+        Line::styled(message.subject.clone(), bold),
+        head("From", list(&message.from)),
+        head("To", list(&message.to)),
+    ];
+    if !message.cc.is_empty() {
+        lines.push(head("Cc", list(&message.cc)));
+    }
+    lines.push(head("Date", message.date.clone()));
+    for (i, attachment) in message.attachments.iter().enumerate() {
+        lines.push(Line::styled(
+            format!(
+                "  [{}] {} ({}, {})",
+                i + 1,
+                attachment.name,
+                attachment.mime,
+                size_text(attachment.size)
+            ),
+            Style::default().fg(Color::Cyan),
+        ));
+    }
+    lines
+}
+
+fn save_attachment_line(reading: &Reading) -> Option<Line<'static>> {
+    let bold = Style::default().add_modifier(Modifier::BOLD);
+    let (n, field) = reading.save.as_ref()?;
+    let mut spans = vec![Span::styled(
+        format!("{} ", t!("Save attachment {n} to:", n = n + 1)),
+        bold,
+    )];
+    spans.extend(field.draw(true).remove(0).spans);
+    Some(Line::from(spans))
+}
+
+fn push_grapheme(line: &mut Line<'static>, symbol: &str, style: Style) {
+    if let Some(span) = line.spans.last_mut().filter(|span| span.style == style) {
+        span.content.to_mut().push_str(symbol);
+    } else {
+        line.spans.push(Span::styled(symbol.to_string(), style));
+    }
+}
+
+/// Wraps styled text at word breaks, as the other views do, without dividing a grapheme
+/// cluster; a word longer than the row is cut.
+fn wrap_styled_line(line: &Line<'_>, width: u16) -> Vec<Line<'static>> {
+    let width = usize::from(width.max(1));
+    let mut rows = Vec::new();
+    // The current row's graphemes, their style and width.
+    let mut row: Vec<(&str, Style, usize)> = Vec::new();
+    let mut used = 0;
+    // Where the last word of the row starts: its index and the width before it.
+    let mut break_at: Option<(usize, usize)> = None;
+    let mut previous_whitespace = false;
+    let to_line = |graphemes: &[(&str, Style, usize)]| {
+        let mut line = Line::default();
+        for (symbol, style, _) in graphemes {
+            push_grapheme(&mut line, symbol, *style);
+        }
+        line
+    };
+    for span in &line.spans {
+        for grapheme in span.styled_graphemes(line.style) {
+            let grapheme_width = grapheme.symbol.width();
+            if grapheme_width > width {
+                continue;
+            }
+            while used > 0 && used + grapheme_width > width {
+                match break_at.filter(|(at, _)| *at < row.len()) {
+                    Some((at, before)) => {
+                        let rest = row.split_off(at);
+                        rows.push(to_line(&row));
+                        row = rest;
+                        used -= before;
+                    }
+                    None => {
+                        rows.push(to_line(&row));
+                        row.clear();
+                        used = 0;
+                    }
+                }
+                break_at = None;
+                previous_whitespace = false;
+            }
+            let whitespace = grapheme.is_whitespace();
+            if !whitespace && previous_whitespace {
+                break_at = Some((row.len(), used));
+            }
+            row.push((grapheme.symbol, grapheme.style, grapheme_width));
+            used += grapheme_width;
+            previous_whitespace = whitespace;
+        }
+    }
+    rows.push(to_line(&row));
+    rows
+}
+
+/// The message body is plain text, so it can keep Ratatui's word breaks without allocating one
+/// owned value per grapheme.
+fn wrap_body(text: &str, width: u16) -> Vec<Line<'static>> {
+    let width = usize::from(width.max(1));
+    let mut rows = Vec::new();
+    for source in text.lines() {
+        if source.len() <= width || source.width() <= width {
+            rows.push(Line::raw(source.to_string()));
+            continue;
+        }
+        let span = Span::raw(source);
+        let mut row = String::new();
+        let mut used = 0;
+        let mut break_at = None;
+        let mut previous_whitespace = false;
+        for grapheme in span.styled_graphemes(Style::default()) {
+            let grapheme_width = grapheme.symbol.width();
+            if grapheme_width > width {
+                continue;
+            }
+            while used > 0 && used + grapheme_width > width {
+                if let Some((at, before)) = break_at.filter(|(at, _)| *at < row.len()) {
+                    let rest = row.split_off(at);
+                    rows.push(Line::raw(std::mem::replace(&mut row, rest)));
+                    used -= before;
+                } else {
+                    rows.push(Line::raw(std::mem::take(&mut row)));
+                    used = 0;
+                }
+                break_at = None;
+                previous_whitespace = false;
+            }
+            let whitespace = grapheme.is_whitespace();
+            if !whitespace && previous_whitespace {
+                break_at = Some((row.len(), used));
+            }
+            row.push_str(grapheme.symbol);
+            used += grapheme_width;
+            previous_whitespace = whitespace;
+        }
+        rows.push(Line::raw(row));
+    }
+    rows
+}
+
+fn rebuild_reading_layout(reading: &mut Reading, width: u16) {
+    if reading.layout.width == width {
+        return;
+    }
+    reading.layout.width = width;
+    #[cfg(test)]
+    {
+        reading.layout.rebuilds += 1;
+    }
+    reading.layout.headers = reading_headers(reading)
+        .iter()
+        .flat_map(|line| wrap_styled_line(line, width))
+        .collect();
+    reading.layout.body = wrap_body(&reading.message.text, width);
+}
+
 /// `text` cut to `width` cells, with … when cut.
 fn fit(text: &str, width: usize) -> String {
     if text.width() <= width {
@@ -2951,6 +3142,88 @@ fn summary_line(m: &Summary, now: i64, width: u16, opening: bool, marked: bool) 
         Span::raw("  "),
         Span::styled(fit(&m.subject, subject_width), style),
     ])
+}
+
+fn render_reading(
+    reading: &mut Reading,
+    top: &[Line<'static>],
+    area: Rect,
+    buf: &mut Buffer,
+    focused: bool,
+    content_id: u64,
+    scrollbars: &mut Vec<robotou_core::ScrollbarRegion>,
+) {
+    let bars_on = robotou_core::scrollbar::content_area(area, true).width < area.width;
+    // Start from what the last frame needed, also at another width, and correct it once in this
+    // frame: the bar is never drawn over text laid out for the full width, and a resize mostly
+    // wraps the message once.
+    let mut reserved = bars_on && reading.layout.bar;
+    let mut corrected = false;
+    let (content, top_rows, save_rows, shown) = loop {
+        let content = robotou_core::scrollbar::content_area(area, reserved);
+        rebuild_reading_layout(reading, content.width);
+        let top_rows: Vec<Line<'static>> = top
+            .iter()
+            .flat_map(|line| wrap_styled_line(line, content.width))
+            .collect();
+        let save_rows = save_attachment_line(reading)
+            .map(|line| wrap_styled_line(&line, content.width))
+            .unwrap_or_default();
+        let header_rows = top_rows.len() + reading.layout.headers.len() + save_rows.len() + 1;
+        let shown = usize::from(content.height).saturating_sub(header_rows);
+        let needed = reading.layout.body.len() > shown;
+        // Narrower rows only add rows, so one correction settles it either way.
+        if bars_on && needed != reserved && !corrected {
+            reserved = needed;
+            corrected = true;
+            continue;
+        }
+        break (content, top_rows, save_rows, shown);
+    };
+    let header_rows = top_rows.len() + reading.layout.headers.len() + save_rows.len() + 1;
+    reading.scroll = reading
+        .scroll
+        .min(reading.layout.body.len().saturating_sub(shown));
+    let needed = reading.layout.body.len() > shown;
+    reading.layout.shown = shown;
+    reading.layout.bar = needed;
+
+    let mut lines = Vec::with_capacity(header_rows + shown);
+    lines.extend(top_rows);
+    lines.extend(reading.layout.headers.iter().cloned());
+    lines.extend(save_rows);
+    lines.push(Line::raw(""));
+    lines.extend(
+        reading
+            .layout
+            .body
+            .iter()
+            .skip(reading.scroll)
+            .take(shown)
+            .cloned(),
+    );
+    render_text(content, buf, lines);
+
+    if let Some(caret) = robotou_core::caret::position(buf, content) {
+        if let Some((_, field)) = &mut reading.save {
+            field.suggestions.render(
+                content,
+                Rect::new(content.x, caret.y, content.width, 1),
+                (content.x, content.y),
+                buf,
+            );
+        }
+    }
+    if let Some(region) = robotou_core::scrollbar::draw(
+        area,
+        robotou_core::ScrollPosition::new(reading.layout.body.len(), shown, reading.scroll),
+        robotou_core::ScrollbarPart::MailRead,
+        content_id,
+        focused,
+        buf,
+    ) {
+        scrollbars.push(region);
+    }
 }
 
 impl Pane for MailPane {
@@ -3034,6 +3307,20 @@ impl Pane for MailPane {
     }
 
     fn set_scrollbar(&mut self, part: robotou_core::ScrollbarPart, first: usize) {
+        if part == robotou_core::ScrollbarPart::MailRead {
+            if let State::Open(open) = &mut self.state {
+                if let View::Read(reading) = &mut open.view {
+                    reading.scroll = first.min(
+                        reading
+                            .layout
+                            .body
+                            .len()
+                            .saturating_sub(reading.layout.shown),
+                    );
+                }
+            }
+            return;
+        }
         if !matches!(
             part,
             robotou_core::ScrollbarPart::MailFolders | robotou_core::ScrollbarPart::MailList
@@ -3082,6 +3369,24 @@ impl Pane for MailPane {
         // Shown locked: open with the remembered passphrase, if there is one.
         if matches!(self.state, State::Locked(_)) {
             self.keyring.recall(self.vaults());
+        }
+        let content_id = self.content.get();
+        if let State::Open(open) = &mut self.state {
+            if let View::Read(reading) = &mut open.view {
+                // The same rows the other views have above them: the last message, then a
+                // question being asked.
+                let top: Vec<Line<'static>> = self
+                    .message
+                    .iter()
+                    .map(|(text, problem)| {
+                        let color = if *problem { Color::Red } else { Color::Green };
+                        Line::styled(text.clone(), Style::default().fg(color))
+                    })
+                    .chain(open.confirm.as_ref().map(confirm_line))
+                    .collect();
+                render_reading(reading, &top, area, buf, focused, content_id, scrollbars);
+                return;
+            }
         }
         let (lines, selected) = self.lines(area.width);
         let panel = self.part == Part::Panel;
@@ -3187,8 +3492,10 @@ impl Pane for MailPane {
                 return Handled::Yes;
             }
         }
-        // Each folder or message is one row whatever the width.
-        let (_, selected_line) = self.lines(80);
+        // Each folder or message is one row whatever the width. An open message has no selected
+        // row, and wrapping a long one on every wheel step would be slow.
+        let reading = matches!(&self.state, State::Open(o) if matches!(o.view, View::Read(_)));
+        let selected_line = if reading { None } else { self.lines(80).1 };
         if self.part == Part::Panel {
             let listing = matches!(&self.state, State::Open(o) if o.confirm.is_none() && matches!(o.view, View::List));
             let Some(line) = selected_line.filter(|_| listing) else {

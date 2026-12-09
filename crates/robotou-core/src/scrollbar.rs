@@ -70,6 +70,7 @@ pub enum ScrollbarPart {
     Replace,
     MailFolders,
     MailList,
+    MailRead,
     Otp,
     SqlTree,
     SqlResult,
@@ -93,7 +94,7 @@ pub enum ScrollbarPart {
 }
 
 impl ScrollbarPart {
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 31] = [
         Self::Files,
         Self::GitLog,
         Self::GitChanges,
@@ -104,6 +105,7 @@ impl ScrollbarPart {
         Self::Replace,
         Self::MailFolders,
         Self::MailList,
+        Self::MailRead,
         Self::Otp,
         Self::SqlTree,
         Self::SqlResult,
@@ -450,7 +452,7 @@ mod tests {
     #[test]
     fn every_scrolling_part_obeys_the_same_fit_input_and_off_rules() {
         set_enabled(true);
-        assert_eq!(ScrollbarPart::ALL.len(), 30);
+        assert_eq!(ScrollbarPart::ALL.len(), 31);
         for part in ScrollbarPart::ALL {
             let area = Rect::new(2, 3, 12, 5);
             assert!(

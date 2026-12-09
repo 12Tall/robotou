@@ -1810,6 +1810,10 @@ fn real_pane_scrollbar_matrix_keeps_mouse_scroll_after_redraw() {
         &robotou_core::PaneEvent::SubTab(1),
         &mut robotou_core::Ctx::new(),
     );
+    let (mail_read_app, mail_read_id) = app_with_center(Box::new(
+        crate::panes::mail::MailPane::reading_for_test("mail body\n".repeat(100)),
+    ));
+
     let (git_changes_app, git_changes_id) = app_with_center(Box::new(git_changes));
 
     let mut apps = vec![
@@ -1824,6 +1828,7 @@ fn real_pane_scrollbar_matrix_keeps_mouse_scroll_after_redraw() {
         sessions_app,
         git_log_app,
         git_changes_app,
+        mail_read_app,
     ];
     let cases = [
         ("files", 0, files_id, robotou_core::ScrollbarPart::Files),
@@ -1879,9 +1884,44 @@ fn real_pane_scrollbar_matrix_keeps_mouse_scroll_after_redraw() {
             git_changes_id,
             robotou_core::ScrollbarPart::GitChanges,
         ),
+        (
+            "open mail message",
+            11,
+            mail_read_id,
+            robotou_core::ScrollbarPart::MailRead,
+        ),
     ];
     for &(name, app_index, id, part) in &cases {
         let app = &mut apps[app_index];
+        let mut exact_transition = None;
+        for height in 6..=500 {
+            screen_sized(app, 100, height);
+            screen_sized(app, 100, height);
+            let one_more = app.scrollbars_drawn.iter().any(|(pane, region)| {
+                *pane == id
+                    && region.part == part
+                    && region.bar.position.total == region.bar.position.shown + 1
+            });
+            if !one_more {
+                continue;
+            }
+            screen_sized(app, 100, height + 1);
+            screen_sized(app, 100, height + 1);
+            let fits = app
+                .scrollbars_drawn
+                .iter()
+                .all(|(pane, region)| *pane != id || region.part != part);
+            if fits {
+                exact_transition = Some(height);
+                break;
+            }
+        }
+        assert!(
+            exact_transition.is_some(),
+            "{name} has no bar at an exact fit and a bar for one row more"
+        );
+
+        app.panes.get_mut(&id).unwrap().set_scrollbar(part, 0);
         screen_sized(app, 100, 15);
         let region = app
             .scrollbars_drawn
@@ -1890,6 +1930,7 @@ fn real_pane_scrollbar_matrix_keeps_mouse_scroll_after_redraw() {
             .map(|(_, region)| *region)
             .unwrap_or_else(|| panic!("{name} bar"));
         assert_eq!(region.bar.position.first, 0, "{name} starts at the top");
+        let selection = (app.panes[&id].title(), app.panes[&id].status());
         let requested = region.bar.page_at(region.bar.track.bottom() - 1);
         app.handle_mouse_at(
             mouse(
@@ -1983,6 +2024,31 @@ fn real_pane_scrollbar_matrix_keeps_mouse_scroll_after_redraw() {
             mouse(MouseEventKind::Up(MouseButton::Left), 0, 0),
             Instant::now(),
         );
+        assert_eq!(
+            (app.panes[&id].title(), app.panes[&id].status()),
+            selection,
+            "{name} bar leaves the selection alone"
+        );
+
+        for _ in 0..20 {
+            app.handle_mouse_at(
+                mouse(
+                    MouseEventKind::ScrollDown,
+                    region.bar.track.x.saturating_sub(1),
+                    region.bar.track.y + region.bar.track.height / 2,
+                ),
+                Instant::now(),
+            );
+        }
+        screen_sized(app, 100, 15);
+        let wheeled = app
+            .scrollbars_drawn
+            .iter()
+            .find(|(pane, region)| *pane == id && region.part == part)
+            .map(|(_, region)| region.bar.position.first)
+            .unwrap_or_else(|| panic!("{name} bar after the wheel"));
+        assert!(wheeled > 0, "{name} wheel scrolls its real pane");
+        app.panes.get_mut(&id).unwrap().set_scrollbar(part, 0);
 
         app.scrollbars = false;
         screen_sized(app, 100, 15);
@@ -1996,28 +2062,80 @@ fn real_pane_scrollbar_matrix_keeps_mouse_scroll_after_redraw() {
     }
 
     let excluded = [
-        robotou_core::ScrollbarPart::MailFolders,
-        robotou_core::ScrollbarPart::MailList,
-        robotou_core::ScrollbarPart::Otp,
-        robotou_core::ScrollbarPart::SettingsEditor,
-        robotou_core::ScrollbarPart::Browser,
-        robotou_core::ScrollbarPart::AgentChat,
-        robotou_core::ScrollbarPart::Preview,
-        robotou_core::ScrollbarPart::Terminal,
-        robotou_core::ScrollbarPart::Completion,
-        robotou_core::ScrollbarPart::CodeActions,
-        robotou_core::ScrollbarPart::Signature,
-        robotou_core::ScrollbarPart::Hover,
-        robotou_core::ScrollbarPart::FieldSuggestions,
-        robotou_core::ScrollbarPart::Palette,
-        robotou_core::ScrollbarPart::WorkspacePicker,
-        robotou_core::ScrollbarPart::HostPicker,
-        robotou_core::ScrollbarPart::PortPicker,
+        (
+            robotou_core::ScrollbarPart::MailFolders,
+            "mail folders need a live account vault",
+        ),
+        (
+            robotou_core::ScrollbarPart::MailList,
+            "mail lists need a live account worker",
+        ),
+        (
+            robotou_core::ScrollbarPart::Otp,
+            "OTP rows need an unlocked encrypted vault",
+        ),
+        (
+            robotou_core::ScrollbarPart::SettingsEditor,
+            "the embedded editor is covered by the editor case",
+        ),
+        (
+            robotou_core::ScrollbarPart::Browser,
+            "browser layout is asynchronous and tested in its crate",
+        ),
+        (
+            robotou_core::ScrollbarPart::AgentChat,
+            "agent rows need a running provider exchange",
+        ),
+        (
+            robotou_core::ScrollbarPart::Preview,
+            "preview layout is asynchronous and tested in its module",
+        ),
+        (
+            robotou_core::ScrollbarPart::Terminal,
+            "a real terminal needs a PTY",
+        ),
+        (
+            robotou_core::ScrollbarPart::Completion,
+            "editor overlays are not pane parts",
+        ),
+        (
+            robotou_core::ScrollbarPart::CodeActions,
+            "editor overlays are not pane parts",
+        ),
+        (
+            robotou_core::ScrollbarPart::Signature,
+            "editor overlays are not pane parts",
+        ),
+        (
+            robotou_core::ScrollbarPart::Hover,
+            "editor overlays are not pane parts",
+        ),
+        (
+            robotou_core::ScrollbarPart::FieldSuggestions,
+            "field suggestions are overlays, not pane parts",
+        ),
+        (
+            robotou_core::ScrollbarPart::Palette,
+            "the palette is an app overlay",
+        ),
+        (
+            robotou_core::ScrollbarPart::WorkspacePicker,
+            "the workspace picker is an app overlay",
+        ),
+        (
+            robotou_core::ScrollbarPart::HostPicker,
+            "the host picker is an app overlay",
+        ),
+        (
+            robotou_core::ScrollbarPart::PortPicker,
+            "the port picker is an app overlay",
+        ),
     ];
+    assert!(excluded.iter().all(|(_, reason)| !reason.is_empty()));
     let covered: std::collections::HashSet<_> = cases
         .iter()
         .map(|(_, _, _, part)| *part)
-        .chain(excluded)
+        .chain(excluded.iter().map(|(part, _)| *part))
         .collect();
     assert_eq!(
         covered,

@@ -740,7 +740,7 @@ impl SqlPane {
         self.statement_worker()?
             .execute_read_only(sql.clone(), robotou_sql::MAX_ROWS)?;
         self.sent(log::Source::Schema, &sql);
-        self.result = None;
+        self.replace_result(None);
         self.result_kind = ResultKind::DataKey(DataView::new(table));
         self.message = t!("Loading... Esc cancels.");
         Ok(())
@@ -913,6 +913,11 @@ impl SqlPane {
         self.col = 0;
         self.data_message();
         Ok(())
+    }
+
+    fn replace_result(&mut self, result: Option<QueryResult>) {
+        self.result = result;
+        self.result_content.changed();
     }
 
     /// Rows the results show: the result's, and in the data view the new rows after them.
@@ -1119,7 +1124,7 @@ impl SqlPane {
         self.cell_edit = None;
         self.sent(log::Source::View, &sql);
         self.data = Some(view);
-        self.result = None;
+        self.replace_result(None);
         self.result_kind = ResultKind::Data;
         self.selected = 0;
         self.top = 0;
@@ -1349,13 +1354,13 @@ impl SqlPane {
             )
         };
         self.history_rows = statements;
-        self.result = Some(QueryResult {
+        self.replace_result(Some(QueryResult {
             columns: vec!["#".into(), "statement".into()],
             rows,
             truncated: false,
             affected_rows: 0,
             elapsed: std::time::Duration::ZERO,
-        });
+        }));
         self.result_kind = ResultKind::History;
         self.focus_results();
         self.selected = 0;
@@ -1657,7 +1662,7 @@ impl SqlPane {
         self.conns[self.active].connected = false;
         self.conns[self.active].opening = true;
         self.confirm_write = false;
-        self.result = None;
+        self.replace_result(None);
         self.message = t!("Opening database...");
         Ok(())
     }
@@ -1756,7 +1761,7 @@ impl SqlPane {
         self.edits = None;
         self.not_editable = None;
         self.cell_edit = None;
-        self.result = None;
+        self.replace_result(None);
         self.result_kind = ResultKind::Query;
         self.clear_error_mark();
         *self.schema.borrow_mut() = self.conns[i].schema.clone();
@@ -1841,7 +1846,7 @@ impl SqlPane {
             self.edits = None;
             self.not_editable = None;
             self.cell_edit = None;
-            self.result = None;
+            self.replace_result(None);
             self.result_kind = ResultKind::Query;
             self.clear_error_mark();
             *self.schema.borrow_mut() = self.conns[next].schema.clone();
@@ -1868,7 +1873,7 @@ impl SqlPane {
         self.conns[self.active].opening = false;
         self.conns[self.active].mode = OpenMode::ReadOnly;
         self.confirm_write = false;
-        self.result = None;
+        self.replace_result(None);
         self.message = t!("Disconnected; draft preserved. sql connect to reconnect read-only.");
     }
 
@@ -1903,7 +1908,7 @@ impl SqlPane {
         } else {
             self.sent(log::Source::Schema, &sql);
         }
-        self.result = None;
+        self.replace_result(None);
         self.result_kind = kind;
         self.selected = 0;
         self.top = 0;
@@ -3416,7 +3421,7 @@ impl SqlPane {
                     result.rows.truncate(keep);
                     result.truncated = false;
                 }
-                self.result = Some(result);
+                self.replace_result(Some(result));
                 self.focus_results();
                 self.selected = self.selected.min(
                     self.result
@@ -3428,7 +3433,7 @@ impl SqlPane {
             Ok(result) if matches!(self.result_kind, ResultKind::Structure(_)) => {
                 self.message =
                     t!("Structure. Enter on a references / referenced by row opens that table.");
-                self.result = Some(result);
+                self.replace_result(Some(result));
                 self.focus_results();
                 self.selected = 0;
                 self.top = 0;
@@ -3448,7 +3453,7 @@ impl SqlPane {
                     changes = result.affected_rows,
                     ms = format!("{:.1}", result.elapsed.as_secs_f64() * 1000.0)
                 );
-                self.result = Some(result);
+                self.replace_result(Some(result));
                 self.focus_results();
                 self.selected = 0;
                 self.top = 0;

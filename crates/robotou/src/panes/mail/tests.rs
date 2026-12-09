@@ -382,31 +382,168 @@ fn marks_follow_uidvalidity_and_drop_missing_messages() {
     assert!(b.marks.is_empty());
 }
 
-#[test]
-fn an_open_message_has_no_scrollbar() {
+fn reading_pane(text: &str) -> (tempfile::TempDir, MailPane) {
     let dir = tempfile::tempdir().unwrap();
-    let mut p = opened(dir.path());
-    p.open_mut().unwrap().view = View::Read(Box::new(Reading {
+    let mut pane = opened(dir.path());
+    pane.open_mut().unwrap().view = View::Read(Box::new(Reading {
         account: 0,
         folder: String::new(),
         uid_validity: 0,
         uid: 1,
         raw: Vec::new(),
         message: Box::new(Message {
-            text: "body\n".repeat(30),
+            text: text.to_string(),
             ..Message::default()
         }),
         has_page: false,
         scroll: 0,
+        layout: ReadingLayout::default(),
         save: None,
     }));
-    let area = Rect::new(0, 0, 80, 10);
+    // The vault's "unlocked" line would take a row above the message.
+    pane.message = None;
+    (dir, pane)
+}
+
+fn draw_reading(pane: &mut MailPane, area: Rect) -> (String, Vec<robotou_core::ScrollbarRegion>) {
     let mut buf = Buffer::empty(area);
     let mut scrollbars = Vec::new();
+    pane.render(area, &mut buf, true, &mut scrollbars);
+    let text = (0..area.height)
+        .map(|row| {
+            (0..area.width)
+                .map(|column| buf[(column, row)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    (text, scrollbars)
+}
 
-    p.render(area, &mut buf, true, &mut scrollbars);
+#[test]
+fn an_open_message_has_a_scrollbar_only_past_an_exact_fit() {
+    let area = Rect::new(0, 0, 80, 10);
+    let (_dir, mut fitting) = reading_pane("1\n2\n3\n4\n5");
+    let (_, bars) = draw_reading(&mut fitting, area);
+    assert!(bars.is_empty());
 
-    assert!(scrollbars.is_empty());
+    let (_dir, mut overflowing) = reading_pane("1\n2\n3\n4\n5\n6");
+    let (_, bars) = draw_reading(&mut overflowing, area);
+    assert_eq!(bars.len(), 1);
+    assert_eq!(bars[0].part, robotou_core::ScrollbarPart::MailRead);
+}
+
+#[test]
+fn widening_a_message_at_the_end_clamps_its_first_body_row() {
+    let body = "0123456789 ".repeat(20);
+    let (_dir, mut pane) = reading_pane(&body);
+    let narrow = Rect::new(0, 0, 20, 10);
+    let (_, bars) = draw_reading(&mut pane, narrow);
+    let bar = bars[0].bar;
+    pane.set_scrollbar(robotou_core::ScrollbarPart::MailRead, bar.position.last());
+    let (at_end, _) = draw_reading(&mut pane, narrow);
+    assert!(at_end.contains("0123456789"), "{at_end}");
+
+    let (wide, _) = draw_reading(&mut pane, Rect::new(0, 0, 240, 10));
+    assert!(wide.contains("0123456789"), "{wide}");
+    let View::Read(reading) = &pane.open_mut().unwrap().view else {
+        panic!("not reading");
+    };
+    assert_eq!(reading.scroll, 0);
+}
+
+#[test]
+fn message_wrapping_keeps_emoji_wide_and_combining_graphemes_whole() {
+    let rows = |text, width| {
+        wrap_body(text, width)
+            .into_iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(rows("👩‍👩‍👧‍👦x", 2), ["👩‍👩‍👧‍👦", "x"]);
+    assert_eq!(rows("界x", 2), ["界", "x"]);
+    assert_eq!(rows("e\u{301}x", 1), ["e\u{301}", "x"]);
+}
+
+#[test]
+fn a_message_is_rewrapped_only_when_its_content_width_changes() {
+    let text = "body\n".repeat(10_000);
+    let (_dir, mut pane) = reading_pane(&text);
+    let area = Rect::new(0, 0, 80, 10);
+    draw_reading(&mut pane, area);
+    draw_reading(&mut pane, area);
+    let first = match &pane.open_mut().unwrap().view {
+        View::Read(reading) => reading.layout.rebuilds,
+        _ => unreachable!(),
+    };
+    draw_reading(&mut pane, area);
+    let same = match &pane.open_mut().unwrap().view {
+        View::Read(reading) => reading.layout.rebuilds,
+        _ => unreachable!(),
+    };
+    assert_eq!(same, first);
+    draw_reading(&mut pane, Rect::new(0, 0, 100, 10));
+    let wider = match &pane.open_mut().unwrap().view {
+        View::Read(reading) => reading.layout.rebuilds,
+        _ => unreachable!(),
+    };
+    assert_eq!(wider, same + 1);
+}
+
+#[test]
+fn turning_scrollbars_off_leaves_the_message_full_width() {
+    let (_dir, mut pane) = reading_pane("1234567890\n1234567890\n1234567890");
+    let area = Rect::new(0, 0, 10, 7);
+    robotou_core::scrollbar::set_enabled(false);
+    let (screen, bars) = draw_reading(&mut pane, area);
+    robotou_core::scrollbar::set_enabled(true);
+    assert!(bars.is_empty());
+    assert!(screen.contains("1234567890"), "{screen}");
+}
+
+#[test]
+fn an_open_message_shows_the_delete_question_and_the_last_message_above_it() {
+    let area = Rect::new(0, 0, 80, 15);
+    let (_dir, mut pane) = reading_pane("body");
+    pane.handle_key(key(KeyCode::Char('S')), &mut Ctx::new());
+    let (screen, _) = draw_reading(&mut pane, area);
+    assert!(
+        screen.contains("this message has no attachments"),
+        "{screen}"
+    );
+
+    pane.handle_key(key(KeyCode::Char('d')), &mut Ctx::new());
+    let (screen, _) = draw_reading(&mut pane, area);
+    assert!(pane.open_mut().unwrap().confirm.is_some());
+    assert!(screen.contains("Delete this message?"), "{screen}");
+}
+
+#[test]
+fn the_first_frame_of_a_long_message_leaves_the_bar_its_own_column() {
+    let (_dir, mut pane) = reading_pane(&"abcdefghijklmnopqrst\n".repeat(20));
+    let (screen, bars) = draw_reading(&mut pane, Rect::new(0, 0, 20, 12));
+    assert_eq!(bars.len(), 1);
+    let rows: Vec<&str> = screen.lines().collect();
+    assert!(
+        rows.iter()
+            .any(|row| row.starts_with("abcdefghijklmnopqrs")),
+        "{screen}"
+    );
+    assert!(rows.iter().any(|row| row.starts_with("t ")), "{screen}");
+}
+
+#[test]
+fn message_headers_wrap_at_word_breaks() {
+    let rows: Vec<String> = wrap_styled_line(&Line::raw("hello world"), 10)
+        .into_iter()
+        .map(|line| line.to_string())
+        .collect();
+    assert_eq!(rows, ["hello ", "world"]);
+    let rows: Vec<String> = wrap_styled_line(&Line::raw("abcdefghijkl"), 5)
+        .into_iter()
+        .map(|line| line.to_string())
+        .collect();
+    assert_eq!(rows, ["abcde", "fghij", "kl"]);
 }
 
 fn form(p: &mut MailPane) -> &mut Form {
@@ -1041,6 +1178,7 @@ fn compose_suggestions_keep_navigation_and_take_escape_first() {
         }),
         has_page: false,
         scroll: 0,
+        layout: ReadingLayout::default(),
         save: None,
     };
     p.compose(0, Draft::default(), Some(Box::new(reading)));
@@ -1091,6 +1229,7 @@ fn compose_suggestion_click_accepts_the_visible_address() {
         }),
         has_page: false,
         scroll: 0,
+        layout: ReadingLayout::default(),
         save: None,
     };
     p.compose(0, Draft::default(), Some(Box::new(reading)));
