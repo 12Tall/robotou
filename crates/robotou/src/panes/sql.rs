@@ -23,7 +23,9 @@ use ratatui::{
 use robotou_core::clipboard::{copied_note, Copied};
 use robotou_core::i18n::tr;
 use robotou_core::t;
-use robotou_core::{CommandSpec, Ctx, Handled, MenuItem, Pane, PaneEvent, PaneKind, SqlSnapshot};
+use robotou_core::{
+    is_text_field_key, CommandSpec, Ctx, Handled, MenuItem, Pane, PaneEvent, PaneKind, SqlSnapshot,
+};
 use robotou_editor::EditorPane;
 use robotou_sql::complete::{self, Schema};
 use robotou_sql::connections::{Connections, Entry};
@@ -2669,16 +2671,7 @@ impl Pane for SqlPane {
         false
     }
 
-    fn handle_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
-        // The db panel has only its tree.
-        if self.panel {
-            self.tree.focus = true;
-            return if self.tree_key(key, ctx) {
-                Handled::Yes
-            } else {
-                Handled::No
-            };
-        }
+    fn popup_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
         if self.confirm_write {
             match key.code {
                 KeyCode::Enter => {
@@ -2696,7 +2689,8 @@ impl Pane for SqlPane {
                     self.confirm_write = false;
                     self.message = t!("Writable mode rejected.");
                 }
-                _ => {}
+                _ if is_text_field_key(&key) => {}
+                _ => return Handled::No,
             }
             return Handled::Yes;
         }
@@ -2712,6 +2706,8 @@ impl Pane for SqlPane {
                     let result = self.run_with_params();
                     self.report(result, ctx);
                 }
+                params::Action::Ignored if is_text_field_key(&key) => {}
+                params::Action::Ignored => return Handled::No,
             }
             return Handled::Yes;
         }
@@ -2728,6 +2724,8 @@ impl Pane for SqlPane {
                         }
                     }
                 }
+                wizard::Action::Ignored if is_text_field_key(&key) => {}
+                wizard::Action::Ignored => return Handled::No,
             }
             return Handled::Yes;
         }
@@ -2741,7 +2739,8 @@ impl Pane for SqlPane {
                     self.confirm_save = None;
                     self.data_message();
                 }
-                _ => {}
+                _ if is_text_field_key(&key) => {}
+                _ => return Handled::No,
             }
             return Handled::Yes;
         }
@@ -2758,12 +2757,58 @@ impl Pane for SqlPane {
                 KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     edit.text.clear();
                 }
-                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                KeyCode::Char(c)
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
                     edit.text.push(c);
                 }
-                _ => {}
+                _ if is_text_field_key(&key) => {}
+                _ => return Handled::No,
             }
             return Handled::Yes;
+        }
+        if !self.results_focus {
+            return self.editor.popup_key(key, ctx);
+        }
+        Handled::No
+    }
+
+    fn popup_paste(&mut self, text: &str, ctx: &mut Ctx) -> Handled {
+        if self.confirm_write || self.confirm_save.is_some() {
+            return Handled::Yes;
+        }
+        if let Some(form) = self.params.as_mut() {
+            form.paste(text);
+            return Handled::Yes;
+        }
+        if let Some(form) = self.wizard.as_mut() {
+            form.paste(text);
+            return Handled::Yes;
+        }
+        if let Some(edit) = self.cell_edit.as_mut() {
+            edit.text.extend(text.chars().filter(|c| !c.is_control()));
+            return Handled::Yes;
+        }
+        if !self.results_focus {
+            return self.editor.popup_paste(text, ctx);
+        }
+        Handled::No
+    }
+
+    fn handle_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
+        if self.popup_key(key, ctx) == Handled::Yes {
+            return Handled::Yes;
+        }
+        // The db panel has only its tree.
+        if self.panel {
+            self.tree.focus = true;
+            return if self.tree_key(key, ctx) {
+                Handled::Yes
+            } else {
+                Handled::No
+            };
         }
         if key.code == KeyCode::Esc && self.busy() {
             let result = self.command("sql.cancel", &[]);

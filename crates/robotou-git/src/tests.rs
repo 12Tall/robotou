@@ -329,7 +329,7 @@ fn changes_keys_navigate_fold_and_switch_views() {
 }
 
 #[test]
-fn ctrl_k_prefills_the_command_line_and_ctrl_shift_k_pushes() {
+fn ctrl_k_prefills_the_command_line_and_ctrl_shift_k_or_alt_k_pushes() {
     let mut pane = GitPane::preloaded(Path::new("/repo"), sample_commits(), sample_changes());
     let mut ctx = Ctx::new();
     let handled = pane.handle_key(key(KeyCode::Char('k'), KeyModifiers::CONTROL), &mut ctx);
@@ -341,19 +341,43 @@ fn ctrl_k_prefills_the_command_line_and_ctrl_shift_k_pushes() {
             args: vec!["git commit ".into()],
         }]
     );
-    let mut ctx = Ctx::new();
-    pane.handle_key(
-        key(
+    for (code, modifiers) in [
+        (
             KeyCode::Char('K'),
             KeyModifiers::CONTROL | KeyModifiers::SHIFT,
         ),
-        &mut ctx,
-    );
-    assert_eq!(
-        ctx.take_requests(),
-        vec![Request::Notify("git is not running in this pane".into())],
-        "push reaches the worker path"
-    );
+        (KeyCode::Char('k'), KeyModifiers::ALT),
+    ] {
+        let mut ctx = Ctx::new();
+        assert_eq!(
+            pane.handle_key(key(code, modifiers), &mut ctx),
+            Handled::Yes
+        );
+        assert_eq!(
+            ctx.take_requests(),
+            vec![Request::Notify("git is not running in this pane".into())],
+            "push reaches the worker path"
+        );
+    }
+}
+
+#[test]
+fn shortcut_commands_open_the_palette_before_commit_or_push() {
+    let mut pane = GitPane::preloaded(Path::new("/repo"), sample_commits(), sample_changes());
+    for (command, arg, typed) in [
+        ("git.commit", "--prompt", "git commit "),
+        ("git.push", "--confirm", "git push"),
+    ] {
+        let mut ctx = Ctx::new();
+        assert!(pane.run_command(command, &[arg.into()], &mut ctx));
+        assert_eq!(
+            ctx.take_requests(),
+            vec![Request::Run {
+                command: "cmdline.prefill".into(),
+                args: vec![typed.into()],
+            }]
+        );
+    }
 }
 
 #[test]

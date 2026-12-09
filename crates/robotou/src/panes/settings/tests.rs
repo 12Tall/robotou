@@ -285,6 +285,68 @@ fn settings_screen_states() {
 }
 
 #[test]
+fn an_open_settings_field_dispatches_bindings_before_form_keys() {
+    let dir = TempDir::new().unwrap();
+    let mut pane = SettingsPane::with_dir(Some(dir.path().into()));
+    pane.form.selected = pane
+        .form
+        .rows
+        .iter()
+        .position(|row| matches!(row, form::Row::Field(field) if field.label == "max_tool_rounds"))
+        .unwrap();
+    pane.form
+        .handle_key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let mut ctx = Ctx::new();
+    assert_eq!(
+        pane.popup_key(
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
+            &mut ctx
+        ),
+        Handled::No
+    );
+    assert!(pane.form.editing.as_ref().unwrap().text.is_empty());
+    assert_eq!(
+        pane.popup_key(
+            KeyEvent::new(KeyCode::Char('7'), KeyModifiers::NONE),
+            &mut ctx
+        ),
+        Handled::Yes
+    );
+    assert_eq!(pane.form.editing.as_ref().unwrap().text, ['7']);
+
+    let mut app = crate::app::App::new_default();
+    app.execute("tab.goto", vec!["settings".into()]).unwrap();
+    let id = app.focused_id();
+    let mut pane = SettingsPane::with_dir(Some(dir.path().into()));
+    pane.form.selected = pane
+        .form
+        .rows
+        .iter()
+        .position(|row| matches!(row, form::Row::Field(field) if field.label == "max_tool_rounds"))
+        .unwrap();
+    pane.form
+        .handle_key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    app.panes.insert(id, Box::new(pane));
+    app.keymap
+        .merge_toml("[[bind]]\nkey='ctrl+y'\ncommand='palette.open'")
+        .unwrap();
+
+    app.handle_key(KeyEvent::new(
+        KeyCode::Char('a'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    ));
+    assert!(matches!(app.mode, crate::modes::Mode::Palette(_)));
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL));
+    assert!(matches!(app.mode, crate::modes::Mode::Palette(_)));
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    let before = app_screen(&mut app);
+    assert!(!before.contains("max_tool_rounds        7"));
+    app.handle_key(KeyEvent::new(KeyCode::Char('7'), KeyModifiers::NONE));
+    assert!(app_screen(&mut app).contains("max_tool_rounds        7"));
+}
+
+#[test]
 fn closing_a_settings_pane_in_a_split_requires_resolving_the_draft() {
     let dir = TempDir::new().unwrap();
     let mut app = crate::app::App::new_default();

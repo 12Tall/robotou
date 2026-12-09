@@ -20,7 +20,7 @@ use robotou_core::{
 use robotou_dap::{DapClient, Session, SessionState};
 use robotou_lsp::UriMap;
 
-use crate::app::App;
+use crate::app::{App, Focus};
 
 /// Starts a debug adapter on this machine, through its server: the link, the adapter's command,
 /// the directory.
@@ -303,7 +303,7 @@ impl App {
                 let (scope, row) = (n(0), n(1));
                 self.with_session(|s| s.toggle(scope, row));
             }
-            "debug.open" => self.open_debug_pane(),
+            "debug.open" => self.open_debug_pane(true),
             _ => self.notify(t!("unknown debug command {id}", id)),
         }
     }
@@ -387,7 +387,7 @@ impl App {
                 launch,
             });
             self.debug.was_paused = false;
-            self.open_debug_pane();
+            self.open_debug_pane(false);
             self.debug_changed();
             return;
         }
@@ -412,7 +412,7 @@ impl App {
         self.debug.last = Some(words);
         self.debug.on_host = false;
         self.debug.was_paused = false;
-        self.open_debug_pane();
+        self.open_debug_pane(false);
         self.debug_changed();
     }
 
@@ -463,8 +463,14 @@ impl App {
     }
 
     /// `debug show`: shows the debug pane, opening it when it is not there.
-    fn open_debug_pane(&mut self) {
+    fn open_debug_pane(&mut self, toggle: bool) {
         let id = match self.find_center_pane(&PaneKind::Debug) {
+            Some(id)
+                if toggle && self.focus == Focus::Center && self.ws.active_tab().focus == id =>
+            {
+                self.run_command("pane.close", Vec::new());
+                return;
+            }
             Some(id) => id,
             None => {
                 let id = self.open_center_pane(PaneKind::Debug);

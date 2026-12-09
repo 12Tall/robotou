@@ -17,7 +17,7 @@ expression: screen(&mut app)
 "          │ Split down  split                                                Ctrl+Alt+- ││          "
 "          │ Close pane  pane close                                              Ctrl+F4 ││          "
 "          │ Resize pane                                             Ctrl+Alt+Shift+Left ││          "
-"          │ Zoom pane  zoom                                                             ││          "
+"          │ Zoom pane  zoom                                                       Alt+Z ││          "
 "          │ Toggle files panel  files                                             Alt+1 ││          "
 "          └ Enter run · Tab fill in · ? help · Esc close ────────────────────────────────┘          "
 "                           │                                                                        "

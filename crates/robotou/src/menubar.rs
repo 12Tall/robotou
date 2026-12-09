@@ -157,29 +157,42 @@ pub fn chrome(app: &App) -> Vec<&'static str> {
 }
 
 impl App {
-    /// The key bound to `command` (with its arguments), as shown: one without a pane condition
-    /// first, else the one for the focused pane.
+    /// The first key that really runs `command` in the focused pane. A shortcut that opens the
+    /// command's prompt or confirmation counts as the same action.
     pub(crate) fn chord_of(&self, command: &str) -> String {
         let mut words = command.split_whitespace();
         let id = words.next().unwrap_or_default();
         let args: Vec<&str> = words.collect();
         let context = self.focused_kind().context().to_string();
-        let mine = |b: &&robotou_core::keymap::Binding| {
-            b.command.as_str() == id && b.args.iter().map(String::as_str).eq(args.iter().copied())
+        let is_action = |binding: &robotou_core::keymap::Binding| {
+            let bound_args: Vec<&str> = binding.args.iter().map(String::as_str).collect();
+            (binding.command.as_str() == id && (args.is_empty() || bound_args == args))
+                || (matches!(id, "git.commit" | "git.commit_prompt")
+                    && matches!(binding.command.as_str(), "git.commit" | "git.commit_prompt")
+                    && (bound_args.is_empty() || bound_args == ["--prompt"]))
+                || (id == "git.push"
+                    && binding.command.as_str() == "git.push"
+                    && (bound_args.is_empty() || bound_args == ["--confirm"]))
         };
-        let bindings = &self.keymap.bindings;
-        bindings
+        self.keymap
+            .bindings
             .iter()
-            .filter(mine)
-            .find(|b| b.when.is_none())
-            .or_else(|| {
-                bindings
-                    .iter()
-                    .filter(mine)
-                    .find(|b| b.when.as_ref().is_some_and(|w| w.0 == context))
+            .filter(|binding| is_action(binding))
+            .find(|binding| {
+                let key = ratatui::crossterm::event::KeyEvent::new(
+                    binding.chord.code,
+                    binding.chord.mods,
+                );
+                self.keymap
+                    .lookup(&key, Some(&context))
+                    .is_some_and(|effective| {
+                        is_action(effective)
+                            || (id == "pane.close"
+                                && effective.command.as_str() == "editor.close_tab"
+                                && self.focused_sub_tab_count() <= 1)
+                    })
             })
-            .or_else(|| bindings.iter().find(mine))
-            .map(|b| b.chord.to_string())
+            .map(|binding| binding.chord.to_string())
             .unwrap_or_default()
     }
 

@@ -109,8 +109,14 @@ fn now_here() -> u64 {
 
 impl App {
     /// `sessions`: shows the Sessions tab, opening it when it is not there, and lists now.
-    pub(crate) fn open_sessions(&mut self) {
+    pub(crate) fn open_sessions(&mut self, toggle: bool) {
         let id = match self.find_center_pane(&PaneKind::Sessions) {
+            Some(id)
+                if toggle && self.focus == Focus::Center && self.ws.active_tab().focus == id =>
+            {
+                self.run_command("pane.close", Vec::new());
+                return;
+            }
             Some(id) => id,
             None => self.open_center_pane(PaneKind::Sessions),
         };
@@ -130,7 +136,7 @@ impl App {
             Ok((place, name.clone()))
         };
         match id {
-            "sessions.open" => self.open_sessions(),
+            "sessions.open" => self.open_sessions(true),
             "sessions.refresh" => self.refresh_sessions(),
             "sessions.show" => {
                 let (place, name) = target()?;

@@ -244,8 +244,7 @@ impl EditorPane {
         }
     }
 
-    /// Hover popup keys: PgUp and PgDn scroll it, Esc closes it, and any other key closes it and
-    /// is handled as usual. Returns true when the key was used up.
+    /// Hover popup keys: PgUp and PgDn scroll it, and Esc closes it.
     pub(crate) fn hover_key(&mut self, key: KeyEvent) -> bool {
         let page = self.page_height.max(1);
         let Some(hover) = self.hover.as_mut() else {
@@ -264,10 +263,7 @@ impl EditorPane {
                 self.hover = None;
                 true
             }
-            _ => {
-                self.hover = None;
-                false
-            }
+            _ => false,
         }
     }
 

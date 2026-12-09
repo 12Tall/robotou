@@ -21,6 +21,7 @@ pub(super) enum Action {
     None,
     Cancel,
     Submit,
+    Ignored,
 }
 
 #[derive(Debug, Clone)]
@@ -77,14 +78,24 @@ impl ParamsForm {
                     value.clear();
                 }
             }
-            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
                 if let Some(value) = self.values.get_mut(self.field) {
                     value.push(c);
                 }
             }
-            _ => {}
+            _ => return Action::Ignored,
         }
         Action::None
+    }
+
+    pub(super) fn paste(&mut self, text: &str) {
+        if let Some(value) = self.values.get_mut(self.field) {
+            value.extend(text.chars().filter(|c| !c.is_control()));
+        }
     }
 
     pub(super) fn draw(&self, area: Rect, buf: &mut Buffer) {

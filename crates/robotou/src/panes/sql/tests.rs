@@ -58,6 +58,53 @@ fn insert(p: &mut SqlPane, text: &str) {
 }
 
 #[test]
+fn an_open_sql_form_dispatches_bindings_before_draft_keys() {
+    let mut pane = SqlPane::console_with_wizard();
+    let mut ctx = Ctx::new();
+    assert_eq!(
+        pane.popup_key(
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
+            &mut ctx
+        ),
+        Handled::No
+    );
+    assert_eq!(pane.wizard.as_ref().unwrap().name, "");
+    assert_eq!(
+        pane.popup_key(
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+            &mut ctx
+        ),
+        Handled::Yes
+    );
+    assert_eq!(pane.wizard.as_ref().unwrap().name, "x");
+    pane.popup_key(
+        KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+        &mut ctx,
+    );
+    assert_eq!(pane.wizard.as_ref().unwrap().name, "");
+
+    let mut app = crate::app::App::new_default();
+    app.execute("sql.open_console", vec!["--new".into()])
+        .unwrap();
+    app.keymap
+        .merge_toml("[[bind]]\nkey='ctrl+y'\ncommand='palette.open'")
+        .unwrap();
+    app.handle_key(KeyEvent::new(
+        KeyCode::Char('a'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    ));
+    assert!(matches!(app.mode, crate::modes::Mode::Palette(_)));
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL));
+    assert!(matches!(app.mode, crate::modes::Mode::Palette(_)));
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    for c in "unique-sql-name".chars() {
+        app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    assert!(crate::tests::screen(&mut app).contains("unique-sql-name"));
+}
+
+#[test]
 fn empty_screen() {
     insta::assert_snapshot!(screen(&mut SqlPane::from_state(&Value::Null)));
 }

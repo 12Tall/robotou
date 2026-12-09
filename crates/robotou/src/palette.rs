@@ -312,7 +312,7 @@ impl App {
             group,
             label: tr(title).to_string(),
             detail,
-            key: self.keymap.chord_for(&spec.id.0).unwrap_or_default(),
+            key: self.chord_of(&spec.id.0),
             path_folder: false,
             action: Action::Command {
                 id: spec.id.0.clone(),
