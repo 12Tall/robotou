@@ -1072,6 +1072,7 @@ mod tests {
     fn an_operation_run_once_is_not_repeated_after_a_connection_breaks() {
         let (reader, mut server) = std::io::pipe().unwrap();
         let welcome = robotou_server::proto::Welcome {
+            commit: None,
             version: robotou_server::proto::VERSION,
             server: String::new(),
             error: None,
@@ -1103,6 +1104,7 @@ mod tests {
     fn a_failed_reconnect_keeps_the_lost_request_error() {
         let (reader, mut server) = std::io::pipe().unwrap();
         let welcome = robotou_server::proto::Welcome {
+            commit: None,
             version: robotou_server::proto::VERSION,
             server: String::new(),
             error: None,
@@ -1136,6 +1138,7 @@ mod tests {
     fn a_connection_managed_link_does_not_make_replacement_logins_for_requests() {
         let (reader, mut server) = std::io::pipe().unwrap();
         let welcome = robotou_server::proto::Welcome {
+            commit: None,
             version: robotou_server::proto::VERSION,
             server: String::new(),
             error: None,
@@ -1180,6 +1183,7 @@ mod tests {
     fn a_store_is_not_retried_after_its_connection_breaks() {
         let (reader, mut server) = std::io::pipe().unwrap();
         let welcome = robotou_server::proto::Welcome {
+            commit: None,
             version: robotou_server::proto::VERSION,
             server: String::new(),
             error: None,

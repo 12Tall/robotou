@@ -1183,6 +1183,7 @@ fn fixed() -> Vec<(&'static str, Vec<Fixed>)> {
             vec![
                 ("update", "check", Control::Toggle, "true"),
                 ("update", "auto", Control::Toggle, "false"),
+                ("update", "server", Control::Toggle, "true"),
             ],
         ),
         ("Web", vec![("browser", "search_url", Control::Text, "")]),
@@ -1209,6 +1210,9 @@ pub fn help_of(section: &str, key: &str) -> &'static str {
         ("browser", "search_url") => "Address the browser searches with",
         ("update", "check") => "Look for a newer build once a day",
         ("update", "auto") => "Install a newer build by itself",
+        ("update", "server") => {
+            "Update robotou's server on a host after connecting, when it runs no terminals"
+        }
         ("files", "icons") => "Icons before names in the files tree",
         ("files", "watch") => "The files tree follows changes on disk and on the host",
         ("terminal", "keep_running") => "Keep shells running after robotou quits",

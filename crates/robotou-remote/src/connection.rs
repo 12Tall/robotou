@@ -792,6 +792,7 @@ mod tests {
         let make_client = || {
             let (reader, mut server) = std::io::pipe().unwrap();
             let welcome = robotou_server::proto::Welcome {
+                commit: None,
                 version: robotou_server::proto::VERSION,
                 server: String::new(),
                 error: None,

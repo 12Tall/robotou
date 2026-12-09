@@ -156,6 +156,7 @@ pub fn start(
     };
     let update_notice = match crate::update::settings_from_toml(&config_text) {
         Ok(settings) => {
+            app.remote.deploy.auto = settings.server;
             app.update_check = crate::update::check_in_background(settings);
             None
         }

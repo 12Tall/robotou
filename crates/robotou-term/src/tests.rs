@@ -917,6 +917,7 @@ fn protocol_client(
             &Frame::json(
                 Kind::Welcome,
                 &Welcome {
+                    commit: None,
                     version: VERSION,
                     server: String::new(),
                     error: None,
@@ -1168,6 +1169,7 @@ fn ending_stops_waiting_for_credit_in_time_to_try_the_kill() {
             &Frame::json(
                 Kind::Welcome,
                 &Welcome {
+                    commit: None,
                     version: VERSION,
                     server: String::new(),
                     error: None,

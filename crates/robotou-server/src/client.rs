@@ -1447,6 +1447,7 @@ mod tests {
             Box::new(reader),
             Box::new(Gone),
             Welcome {
+                commit: None,
                 can: Vec::new(),
                 version: VERSION,
                 server: String::new(),
@@ -1482,6 +1483,7 @@ mod tests {
             &Frame::json(
                 Kind::Welcome,
                 &Welcome {
+                    commit: None,
                     can: Vec::new(),
                     version: VERSION,
                     server: String::new(),
