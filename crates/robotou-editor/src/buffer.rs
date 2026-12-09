@@ -43,6 +43,8 @@ pub const MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;
 pub const TAB_WIDTH: usize = 4;
 /// Undo steps kept per buffer.
 const UNDO_LIMIT: usize = 1000;
+/// Further cursors accepted in one buffer.
+pub const MAX_CURSORS: usize = 10_000;
 /// How long the lines changed by the agent stay highlighted.
 pub const FLASH_FOR: Duration = Duration::from_secs(2);
 
@@ -194,12 +196,26 @@ enum Group {
     Deleting,
 }
 
+/// One cursor after the main cursor. Its position and selection are public for drawing and tests;
+/// the other fields keep vertical movement and "remove last cursor" independent per cursor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExtraCursor {
+    pub cursor: Pos,
+    pub anchor: Option<Pos>,
+    goal_col: Option<usize>,
+    add_col: Option<usize>,
+    added: u64,
+}
+
 /// The state before an edit, kept on the undo or redo stack.
 #[derive(Debug, Clone)]
 pub struct Edit {
     text: Rope,
     cursor: Pos,
     anchor: Option<Pos>,
+    extra_cursors: Vec<ExtraCursor>,
+    cursor_serial: u64,
+    add_col: Option<usize>,
     version: u64,
 }
 
@@ -214,6 +230,10 @@ pub struct Buffer {
     pub cursor: Pos,
     /// Other end of the selection, if any.
     pub anchor: Option<Pos>,
+    /// Further cursors, sorted by their position in the text.
+    pub extra_cursors: Vec<ExtraCursor>,
+    /// Sequence used to remove the most recently added cursor.
+    cursor_serial: u64,
     /// Top line and left display cell of the view.
     pub scroll: (usize, usize),
     /// Language used for highlighting; `None` means plain text.
@@ -247,8 +267,12 @@ pub struct Buffer {
     pub redo: Vec<Edit>,
     /// Column Up and Down try to keep.
     goal_col: Option<usize>,
+    /// Display column repeated cursor-add commands try to keep.
+    add_col: Option<usize>,
     /// Group of the last edit, so that consecutive edits can merge.
     last_group: Option<Group>,
+    /// A word selected by the matching command still uses whole-word matches on later presses.
+    match_word: Option<String>,
     /// Lines (zero based) highlighted after a change by the agent, until the instant passes.
     flash: Option<(Instant, Vec<usize>)>,
 }
@@ -267,13 +291,6 @@ fn indent_len(text: &str) -> usize {
     text.chars().take_while(|c| *c == ' ' || *c == '\t').count()
 }
 
-/// Moves a position on `line` at column `at` by `delta` columns, for edits on that line.
-fn shift(pos: &mut Pos, line: usize, at: usize, delta: isize) {
-    if pos.0 == line && pos.1 >= at {
-        pos.1 = (pos.1 as isize + delta).max(at as isize) as usize;
-    }
-}
-
 /// Char class used by word moves: 1 for word chars, 2 for punctuation, 0 for whitespace.
 fn word_class(c: char) -> u8 {
     if c.is_whitespace() {
@@ -282,6 +299,47 @@ fn word_class(c: char) -> u8 {
         1
     } else {
         2
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CursorState {
+    cursor: Pos,
+    anchor: Option<Pos>,
+    goal_col: Option<usize>,
+    add_col: Option<usize>,
+    added: u64,
+    main: bool,
+}
+
+#[derive(Clone, Copy)]
+enum AnchorEdit {
+    Transform,
+    Clear,
+    Result(isize),
+}
+
+#[derive(Clone, Copy)]
+struct EditOwner {
+    id: u64,
+    cursor: isize,
+    anchor: AnchorEdit,
+}
+
+struct CursorEdit {
+    owners: Vec<EditOwner>,
+    range: Range<usize>,
+    text: String,
+}
+
+fn state_selection(state: CursorState) -> Option<(Pos, Pos)> {
+    let anchor = state.anchor?;
+    if anchor == state.cursor {
+        None
+    } else if anchor < state.cursor {
+        Some((anchor, state.cursor))
+    } else {
+        Some((state.cursor, anchor))
     }
 }
 
@@ -302,6 +360,8 @@ impl Buffer {
             rope: Rope::from_str(text),
             cursor: (0, 0),
             anchor: None,
+            extra_cursors: Vec::new(),
+            cursor_serial: 0,
             scroll: (0, 0),
             version: 0,
             saved_version: 0,
@@ -313,7 +373,9 @@ impl Buffer {
             undo: Vec::new(),
             redo: Vec::new(),
             goal_col: None,
+            add_col: None,
             last_group: None,
+            match_word: None,
             flash: None,
         }
     }
@@ -595,6 +657,171 @@ impl Buffer {
         (line, index - self.rope.line_to_char(line))
     }
 
+    fn cursor_states(&self) -> Vec<CursorState> {
+        let mut states = Vec::with_capacity(self.extra_cursors.len() + 1);
+        states.push(CursorState {
+            cursor: self.cursor,
+            anchor: self.anchor,
+            goal_col: self.goal_col,
+            add_col: self.add_col,
+            added: 0,
+            main: true,
+        });
+        states.extend(self.extra_cursors.iter().map(|cursor| CursorState {
+            cursor: cursor.cursor,
+            anchor: cursor.anchor,
+            goal_col: cursor.goal_col,
+            add_col: cursor.add_col,
+            added: cursor.added,
+            main: false,
+        }));
+        states
+    }
+
+    fn set_cursor_states(&mut self, states: Vec<CursorState>) {
+        self.extra_cursors.clear();
+        for state in states {
+            if state.main {
+                self.cursor = state.cursor;
+                self.anchor = state.anchor;
+                self.goal_col = state.goal_col;
+                self.add_col = state.add_col;
+            } else {
+                self.extra_cursors.push(ExtraCursor {
+                    cursor: state.cursor,
+                    anchor: state.anchor,
+                    goal_col: state.goal_col,
+                    add_col: state.add_col,
+                    added: state.added,
+                });
+            }
+        }
+        self.extra_cursors.sort_by_key(|cursor| {
+            let selection = state_selection(CursorState {
+                cursor: cursor.cursor,
+                anchor: cursor.anchor,
+                goal_col: cursor.goal_col,
+                add_col: cursor.add_col,
+                added: cursor.added,
+                main: false,
+            });
+            selection.unwrap_or((cursor.cursor, cursor.cursor))
+        });
+    }
+
+    fn normalize_cursors(&mut self) {
+        let mut states = self.cursor_states();
+        for state in &mut states {
+            state.cursor = self.clamp(state.cursor);
+            state.anchor = state.anchor.map(|anchor| self.clamp(anchor));
+        }
+        states.sort_by_key(|state| {
+            let range = state_selection(*state).unwrap_or((state.cursor, state.cursor));
+            (range.0, range.1, !state.main)
+        });
+        let mut merged: Vec<CursorState> = Vec::with_capacity(states.len());
+        for mut state in states {
+            loop {
+                let Some(last) = merged.last().copied() else {
+                    merged.push(state);
+                    break;
+                };
+                let a = state_selection(last);
+                let b = state_selection(state);
+                let overlaps = match (a, b) {
+                    (Some((a0, a1)), Some((b0, b1))) => a0 < b1 && b0 < a1,
+                    (Some((a0, a1)), None) => a0 < state.cursor && state.cursor < a1,
+                    (None, Some((b0, b1))) => b0 < last.cursor && last.cursor < b1,
+                    (None, None) => last.cursor == state.cursor,
+                } || last.cursor == state.cursor;
+                if !overlaps {
+                    merged.push(state);
+                    break;
+                }
+                merged.pop();
+                let winner = if state.main { state } else { last };
+                let first = a
+                    .map(|range| range.0)
+                    .unwrap_or(last.cursor)
+                    .min(b.map(|range| range.0).unwrap_or(state.cursor));
+                let end = a
+                    .map(|range| range.1)
+                    .unwrap_or(last.cursor)
+                    .max(b.map(|range| range.1).unwrap_or(state.cursor));
+                let forward = winner.anchor.is_none_or(|anchor| anchor <= winner.cursor);
+                state = CursorState {
+                    cursor: if forward { end } else { first },
+                    anchor: (first != end).then_some(if forward { first } else { end }),
+                    main: last.main || state.main,
+                    ..winner
+                };
+            }
+        }
+        self.set_cursor_states(merged);
+    }
+
+    /// Number of cursors, including the main cursor.
+    pub fn cursor_count(&self) -> usize {
+        self.extra_cursors.len() + 1
+    }
+
+    /// True when editing happens at more than the main cursor.
+    pub fn has_multiple_cursors(&self) -> bool {
+        !self.extra_cursors.is_empty()
+    }
+
+    /// Goes back to the main cursor. Returns whether further cursors were removed.
+    pub fn clear_extra_cursors(&mut self) -> bool {
+        let had = !self.extra_cursors.is_empty();
+        self.extra_cursors.clear();
+        self.add_col = None;
+        had
+    }
+
+    /// Adds a cursor at `pos`, or removes the further cursor already there. The main cursor is
+    /// never removed. Returns false only at the cursor limit.
+    pub fn toggle_extra_cursor(&mut self, pos: Pos) -> bool {
+        let pos = self.clamp(pos);
+        if let Some(index) = self
+            .extra_cursors
+            .iter()
+            .position(|cursor| cursor.cursor == pos)
+        {
+            self.extra_cursors.remove(index);
+            self.last_group = None;
+            return true;
+        }
+        if self.cursor_count() >= MAX_CURSORS {
+            return false;
+        }
+        self.cursor_serial += 1;
+        self.extra_cursors.push(ExtraCursor {
+            cursor: pos,
+            anchor: None,
+            goal_col: None,
+            add_col: None,
+            added: self.cursor_serial,
+        });
+        self.last_group = None;
+        self.normalize_cursors();
+        true
+    }
+
+    /// Removes the most recently added further cursor.
+    pub fn remove_last_cursor(&mut self) -> bool {
+        let Some((index, _)) = self
+            .extra_cursors
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, cursor)| cursor.added)
+        else {
+            return false;
+        };
+        self.extra_cursors.remove(index);
+        self.last_group = None;
+        true
+    }
+
     /// The selection as an ordered pair of positions, if there is one.
     pub fn selection(&self) -> Option<(Pos, Pos)> {
         let anchor = self.anchor?;
@@ -607,9 +834,13 @@ impl Buffer {
         }
     }
 
-    /// True when some text is selected.
+    /// True when some cursor selects text.
     pub fn has_selection(&self) -> bool {
         self.selection().is_some()
+            || self
+                .extra_cursors
+                .iter()
+                .any(|cursor| cursor.anchor.is_some_and(|anchor| anchor != cursor.cursor))
     }
 
     /// The selected text, if there is a selection.
@@ -657,6 +888,46 @@ impl Buffer {
         self.line_len(line)
     }
 
+    fn display_cols_many(&self, line: usize, queries: &mut [(usize, usize)], out: &mut [usize]) {
+        queries.sort_unstable();
+        let mut chars = self.line_chars(line);
+        let mut col = 0;
+        let mut display = 0;
+        for &(wanted, index) in queries.iter() {
+            while col < wanted {
+                let Some(c) = chars.next() else {
+                    break;
+                };
+                display += char_width(c);
+                col += 1;
+            }
+            out[index] = display;
+        }
+    }
+
+    fn cols_at_displays_many(
+        &self,
+        line: usize,
+        queries: &mut [(usize, usize)],
+        out: &mut [usize],
+    ) {
+        queries.sort_unstable();
+        let mut chars = self.line_chars(line).peekable();
+        let mut col = 0;
+        let mut display = 0;
+        for &(wanted, index) in queries.iter() {
+            while let Some(c) = chars.peek().copied() {
+                if display + char_width(c) > wanted {
+                    break;
+                }
+                chars.next();
+                display += char_width(c);
+                col += 1;
+            }
+            out[index] = col;
+        }
+    }
+
     /// Adjusts the scroll so the cursor is inside a view of `height` lines and `width` cells.
     pub fn ensure_visible(&mut self, height: usize, width: usize) {
         let height = height.max(1);
@@ -680,6 +951,9 @@ impl Buffer {
             text: self.rope.clone(),
             cursor: self.cursor,
             anchor: self.anchor,
+            extra_cursors: self.extra_cursors.clone(),
+            cursor_serial: self.cursor_serial,
+            add_col: self.add_col,
             version: self.version,
         }
     }
@@ -698,6 +972,8 @@ impl Buffer {
         }
         self.last_group = group;
         self.goal_col = None;
+        self.add_col = None;
+        self.match_word = None;
     }
 
     fn restore(&mut self, edit: Edit) {
@@ -706,9 +982,14 @@ impl Buffer {
         self.rope = edit.text;
         self.cursor = edit.cursor;
         self.anchor = edit.anchor;
+        self.extra_cursors = edit.extra_cursors;
+        self.cursor_serial = edit.cursor_serial;
+        self.add_col = edit.add_col;
         self.version = edit.version;
         self.goal_col = None;
         self.last_group = None;
+        self.match_word = None;
+        self.normalize_cursors();
     }
 
     /// Undoes the last step. Returns false when there is nothing to undo.
@@ -754,45 +1035,210 @@ impl Buffer {
         }
     }
 
-    /// Removes the selected text and puts the cursor where it started. Does not record undo.
-    fn remove_selection_raw(&mut self) -> bool {
-        let Some((start, end)) = self.selection() else {
-            self.anchor = None;
-            return false;
+    fn cursor_range(&self, state: CursorState) -> Range<usize> {
+        match state_selection(state) {
+            Some((start, end)) => self.char_index(start)..self.char_index(end),
+            None => {
+                let at = self.char_index(state.cursor);
+                at..at
+            }
+        }
+    }
+
+    /// Applies replacements computed against the unchanged text. Overlapping deletions are one
+    /// edit, and every cursor is moved by the same transform.
+    fn apply_cursor_edits(&mut self, mut edits: Vec<CursorEdit>, group: Option<Group>) {
+        edits.retain(|edit| {
+            !edit.range.is_empty() || !edit.text.is_empty() || !edit.owners.is_empty()
+        });
+        if edits.is_empty() {
+            self.last_group = None;
+            self.normalize_cursors();
+            return;
+        }
+        edits.sort_by_key(|edit| (edit.range.start, edit.range.end));
+        let mut joined: Vec<CursorEdit> = Vec::with_capacity(edits.len());
+        for edit in edits {
+            if let Some(previous) = joined.last_mut() {
+                if edit.range.start < previous.range.end
+                    && edit.text.is_empty()
+                    && previous.text.is_empty()
+                {
+                    previous.range.end = previous.range.end.max(edit.range.end);
+                    previous.owners.extend(edit.owners);
+                    continue;
+                }
+            }
+            joined.push(edit);
+        }
+        let edits = joined;
+        let old_states: Vec<_> = self
+            .cursor_states()
+            .into_iter()
+            .map(|state| {
+                (
+                    state,
+                    self.char_index(state.cursor),
+                    state.anchor.map(|anchor| self.char_index(anchor)),
+                )
+            })
+            .collect();
+        self.checkpoint(group);
+        for edit in edits.iter().rev() {
+            self.splice(edit.range.clone(), &edit.text);
+        }
+
+        let mut prefix = Vec::with_capacity(edits.len() + 1);
+        prefix.push(0isize);
+        let mut owners = std::collections::HashMap::new();
+        for (index, edit) in edits.iter().enumerate() {
+            for owner in &edit.owners {
+                owners.insert(owner.id, (index, *owner));
+            }
+            let grown = edit.text.chars().count() as isize - edit.range.len() as isize;
+            prefix.push(prefix[index] + grown);
+        }
+        let transform = |index: usize| {
+            let before = edits.partition_point(|edit| edit.range.end <= index);
+            if let Some(edit) = edits.get(before).filter(|edit| edit.range.start < index) {
+                (edit.range.start as isize + prefix[before] + edit.text.chars().count() as isize)
+                    .max(0) as usize
+            } else {
+                (index as isize + prefix[before]).max(0) as usize
+            }
         };
-        let from = self.char_index(start);
-        let to = self.char_index(end);
-        self.splice(from..to, "");
-        self.cursor = start;
-        self.anchor = None;
+        let result_at = |edit: usize, result: isize| {
+            (edits[edit].range.start as isize + prefix[edit] + result).max(0) as usize
+        };
+        let mut next = Vec::with_capacity(old_states.len());
+        for (mut state, old_cursor, old_anchor) in old_states {
+            let id = if state.main { 0 } else { state.added };
+            let owned = owners.get(&id).copied();
+            let cursor = owned.map_or_else(
+                || transform(old_cursor),
+                |(edit, owner)| result_at(edit, owner.cursor),
+            );
+            state.cursor = self.pos_at(cursor.min(self.rope.len_chars()));
+            state.anchor = match owned.map(|(_, owner)| owner.anchor) {
+                Some(AnchorEdit::Clear) => None,
+                Some(AnchorEdit::Result(result)) => {
+                    let (edit, _) = owned.unwrap();
+                    Some(self.pos_at(result_at(edit, result).min(self.rope.len_chars())))
+                }
+                Some(AnchorEdit::Transform) | None => old_anchor
+                    .map(transform)
+                    .map(|anchor| self.pos_at(anchor.min(self.rope.len_chars()))),
+            };
+            state.goal_col = None;
+            state.add_col = None;
+            next.push(state);
+        }
         self.touch();
+        self.set_cursor_states(next);
+        self.normalize_cursors();
+    }
+
+    fn insert_texts_grouped(&mut self, texts: &[String], group: Option<Group>) -> bool {
+        self.normalize_cursors();
+        let states = self.cursor_states();
+        if states.len() != texts.len() {
+            return false;
+        }
+        let edits = states
+            .into_iter()
+            .zip(texts)
+            .map(|(state, text)| CursorEdit {
+                owners: vec![EditOwner {
+                    id: if state.main { 0 } else { state.added },
+                    cursor: text.chars().count() as isize,
+                    anchor: AnchorEdit::Clear,
+                }],
+                range: self.cursor_range(state),
+                text: text.clone(),
+            })
+            .collect();
+        self.apply_cursor_edits(edits, group);
         true
     }
 
-    /// Inserts text at the cursor and moves the cursor after it. Does not record undo.
-    fn insert_raw(&mut self, text: &str) {
-        let index = self.char_index(self.cursor);
-        self.splice(index..index, text);
-        self.cursor = self.pos_at(index + text.chars().count());
-        self.touch();
-    }
-
     fn insert_grouped(&mut self, text: &str, group: Option<Group>) {
-        self.checkpoint(group);
-        self.remove_selection_raw();
-        self.insert_raw(text);
+        self.normalize_cursors();
+        let texts = vec![text.to_string(); self.cursor_count()];
+        self.insert_texts_grouped(&texts, group);
     }
 
-    /// Types one char. Replaces the selection, if any.
+    /// Types one char. Replaces every selection, if any.
     pub fn insert_char(&mut self, c: char) {
         let mut buf = [0u8; 4];
         self.insert_grouped(c.encode_utf8(&mut buf), Some(Group::Typing));
     }
 
-    /// Inserts text (for example a paste). Line endings are normalised to `\n`.
+    /// Inserts text (for example a paste) at every cursor. Line endings are normalised to `\n`.
     pub fn insert_text(&mut self, text: &str) {
         let normal = text.replace("\r\n", "\n").replace('\r', "\n");
         self.insert_grouped(&normal, None);
+    }
+
+    /// Inserts one text at each cursor, in text order. False when normalization changed the count.
+    pub fn insert_texts(&mut self, texts: &[String]) -> bool {
+        self.normalize_cursors();
+        let normal: Vec<String> = texts
+            .iter()
+            .map(|text| text.replace("\r\n", "\n").replace('\r', "\n"))
+            .collect();
+        let ordered = self.states_in_text_order();
+        if ordered.len() != normal.len() {
+            return false;
+        }
+        let by_id: std::collections::HashMap<u64, String> = ordered
+            .into_iter()
+            .zip(normal)
+            .map(|(state, text)| (if state.main { 0 } else { state.added }, text))
+            .collect();
+        let texts: Vec<String> = self
+            .cursor_states()
+            .iter()
+            .map(|state| by_id[&if state.main { 0 } else { state.added }].clone())
+            .collect();
+        self.insert_texts_grouped(&texts, None)
+    }
+
+    /// Inserts whole-line pieces at line starts. Pieces sharing a start keep cursor order.
+    pub fn insert_texts_at_line_starts(&mut self, texts: &[String]) -> bool {
+        self.normalize_cursors();
+        let states = self.states_in_text_order();
+        if states.len() != texts.len() {
+            return false;
+        }
+        let mut edits: Vec<CursorEdit> = Vec::new();
+        let mut result_chars = 0;
+        for (state, text) in states.into_iter().zip(texts) {
+            let at = self.rope.line_to_char(state.cursor.0);
+            let text = text.replace("\r\n", "\n").replace('\r', "\n");
+            let text_chars = text.chars().count();
+            if let Some(edit) = edits.last_mut().filter(|edit| edit.range.start == at) {
+                result_chars += text_chars;
+                edit.text.push_str(&text);
+                edit.owners.push(EditOwner {
+                    id: if state.main { 0 } else { state.added },
+                    cursor: result_chars as isize,
+                    anchor: AnchorEdit::Clear,
+                });
+            } else {
+                result_chars = text_chars;
+                edits.push(CursorEdit {
+                    owners: vec![EditOwner {
+                        id: if state.main { 0 } else { state.added },
+                        cursor: result_chars as isize,
+                        anchor: AnchorEdit::Clear,
+                    }],
+                    range: at..at,
+                    text,
+                });
+            }
+        }
+        self.apply_cursor_edits(edits, None);
+        true
     }
 
     /// The Tab key: four spaces.
@@ -800,179 +1246,516 @@ impl Buffer {
         self.insert_grouped(&" ".repeat(TAB_WIDTH), Some(Group::Typing));
     }
 
-    /// Enter: a line break followed by the indentation of the current line, up to the cursor.
+    /// Enter: a line break followed by each cursor's current indentation.
     pub fn newline(&mut self) {
-        self.checkpoint(None);
-        self.remove_selection_raw();
-        let (line, col) = self.cursor;
-        let indent: String = self
-            .line_chars(line)
-            .take(col)
-            .take_while(|c| *c == ' ' || *c == '\t')
+        self.normalize_cursors();
+        let states = self.cursor_states();
+        let mut indents: std::collections::HashMap<usize, Vec<char>> =
+            std::collections::HashMap::new();
+        for state in &states {
+            let line = state_selection(*state)
+                .map_or(state.cursor, |range| range.0)
+                .0;
+            indents.entry(line).or_insert_with(|| {
+                self.line_chars(line)
+                    .take_while(|c| *c == ' ' || *c == '\t')
+                    .collect()
+            });
+        }
+        let texts: Vec<String> = states
+            .iter()
+            .map(|state| {
+                let (line, col) = state_selection(*state).map_or(state.cursor, |range| range.0);
+                let indent: String = indents[&line].iter().take(col).collect();
+                format!("\n{indent}")
+            })
             .collect();
-        self.insert_raw(&format!("\n{indent}"));
+        self.insert_texts_grouped(&texts, None);
     }
 
-    /// Backspace: deletes the selection, or the char before the cursor.
+    /// Backspace: deletes every selection, or the char before each cursor.
     pub fn backspace(&mut self) {
-        if self.has_selection() {
-            self.checkpoint(None);
-            self.remove_selection_raw();
-            return;
-        }
-        let index = self.char_index(self.cursor);
-        if index == 0 {
-            return;
-        }
-        self.checkpoint(Some(Group::Deleting));
-        self.splice(index - 1..index, "");
-        self.cursor = self.pos_at(index - 1);
-        self.touch();
+        self.normalize_cursors();
+        let mut selected = false;
+        let edits: Vec<CursorEdit> = self
+            .cursor_states()
+            .into_iter()
+            .filter_map(|state| {
+                let mut range = self.cursor_range(state);
+                selected |= !range.is_empty();
+                if range.is_empty() {
+                    if range.start == 0 {
+                        return None;
+                    }
+                    range.start -= 1;
+                }
+                Some(CursorEdit {
+                    owners: vec![EditOwner {
+                        id: if state.main { 0 } else { state.added },
+                        cursor: 0,
+                        anchor: if state_selection(state).is_some() {
+                            AnchorEdit::Clear
+                        } else {
+                            AnchorEdit::Transform
+                        },
+                    }],
+                    range,
+                    text: String::new(),
+                })
+            })
+            .collect();
+        self.apply_cursor_edits(edits, (!selected).then_some(Group::Deleting));
     }
 
-    /// Delete: deletes the selection, or the char under the cursor.
+    /// Delete: deletes every selection, or the char under each cursor.
     pub fn delete(&mut self) {
-        if self.has_selection() {
-            self.checkpoint(None);
-            self.remove_selection_raw();
-            return;
-        }
-        let index = self.char_index(self.cursor);
-        if index >= self.rope.len_chars() {
-            return;
-        }
-        self.checkpoint(Some(Group::Deleting));
-        self.splice(index..index + 1, "");
-        self.touch();
+        self.normalize_cursors();
+        let mut selected = false;
+        let len = self.rope.len_chars();
+        let edits: Vec<CursorEdit> = self
+            .cursor_states()
+            .into_iter()
+            .filter_map(|state| {
+                let mut range = self.cursor_range(state);
+                selected |= !range.is_empty();
+                if range.is_empty() {
+                    if range.end >= len {
+                        return None;
+                    }
+                    range.end += 1;
+                }
+                Some(CursorEdit {
+                    owners: vec![EditOwner {
+                        id: if state.main { 0 } else { state.added },
+                        cursor: 0,
+                        anchor: if state_selection(state).is_some() {
+                            AnchorEdit::Clear
+                        } else {
+                            AnchorEdit::Transform
+                        },
+                    }],
+                    range,
+                    text: String::new(),
+                })
+            })
+            .collect();
+        self.apply_cursor_edits(edits, (!selected).then_some(Group::Deleting));
     }
 
-    /// Sets the cursor. With `extend` the selection grows from the anchor, otherwise it is
-    /// dropped.
-    fn go(&mut self, target: Pos, extend: bool) {
-        self.last_group = None;
-        self.goal_col = None;
+    fn moved_state(&self, mut state: CursorState, target: Pos, extend: bool) -> CursorState {
         if extend {
-            if self.anchor.is_none() {
-                self.anchor = Some(self.cursor);
+            if state.anchor.is_none() {
+                state.anchor = Some(state.cursor);
             }
         } else {
-            self.anchor = None;
+            state.anchor = None;
         }
-        self.cursor = self.clamp(target);
+        state.cursor = self.clamp(target);
+        state.goal_col = None;
+        state.add_col = None;
+        state
     }
 
-    /// Moves the cursor to `pos`, extending the selection when `extend` is set.
+    fn move_cursors(&mut self, f: impl Fn(&Buffer, CursorState) -> CursorState) {
+        let states = self
+            .cursor_states()
+            .into_iter()
+            .map(|state| f(self, state))
+            .collect();
+        self.last_group = None;
+        self.match_word = None;
+        self.set_cursor_states(states);
+        self.normalize_cursors();
+    }
+
+    /// Moves only the main cursor to `pos`. Direct jumps and clicks use this and leave multi-cursor
+    /// mode; movement commands below move every cursor.
     pub fn move_to(&mut self, pos: Pos, extend: bool) {
-        self.go(pos, extend);
+        self.clear_extra_cursors();
+        let state = self.moved_state(self.cursor_states()[0], pos, extend);
+        self.set_cursor_states(vec![state]);
+        self.last_group = None;
+        self.match_word = None;
     }
 
-    /// Left arrow. Without `extend` a selection collapses to its start.
+    /// Moves every cursor to the same absolute position.
+    pub fn move_all_to(&mut self, pos: Pos, extend: bool) {
+        self.move_cursors(|buffer, state| buffer.moved_state(state, pos, extend));
+    }
+
+    /// Left arrow. Without `extend` each selection collapses to its start.
     pub fn move_left(&mut self, extend: bool) {
-        if !extend {
-            if let Some((start, _)) = self.selection() {
-                self.go(start, false);
-                return;
+        self.move_cursors(|buffer, state| {
+            let target = if !extend {
+                state_selection(state).map(|range| range.0)
+            } else {
+                None
             }
-        }
-        let index = self.char_index(self.cursor);
-        let target = if index == 0 {
-            self.cursor
-        } else {
-            self.pos_at(index - 1)
-        };
-        self.go(target, extend);
+            .unwrap_or_else(|| {
+                let index = buffer.char_index(state.cursor);
+                if index == 0 {
+                    state.cursor
+                } else {
+                    buffer.pos_at(index - 1)
+                }
+            });
+            buffer.moved_state(state, target, extend)
+        });
     }
 
-    /// Right arrow. Without `extend` a selection collapses to its end.
+    /// Right arrow. Without `extend` each selection collapses to its end.
     pub fn move_right(&mut self, extend: bool) {
-        if !extend {
-            if let Some((_, end)) = self.selection() {
-                self.go(end, false);
-                return;
+        self.move_cursors(|buffer, state| {
+            let target = if !extend {
+                state_selection(state).map(|range| range.1)
+            } else {
+                None
             }
-        }
-        let index = self.char_index(self.cursor);
-        let target = if index >= self.rope.len_chars() {
-            self.cursor
-        } else {
-            self.pos_at(index + 1)
-        };
-        self.go(target, extend);
+            .unwrap_or_else(|| {
+                let index = buffer.char_index(state.cursor);
+                if index >= buffer.rope.len_chars() {
+                    state.cursor
+                } else {
+                    buffer.pos_at(index + 1)
+                }
+            });
+            buffer.moved_state(state, target, extend)
+        });
     }
 
-    /// Up (`delta` -1) or Down (`delta` 1) by any number of lines, keeping the goal column.
+    /// Up (`delta` -1) or Down (`delta` 1) by any number of lines, keeping each goal column.
     pub fn move_vertical(&mut self, delta: isize, extend: bool) {
-        let goal = self.goal_col.unwrap_or(self.cursor.1);
-        let last = (self.line_count() - 1) as isize;
-        let line = (self.cursor.0 as isize + delta).clamp(0, last) as usize;
-        let col = goal.min(self.line_len(line));
-        self.go((line, col), extend);
-        self.goal_col = Some(goal);
+        self.move_cursors(|buffer, state| {
+            let goal = state.goal_col.unwrap_or(state.cursor.1);
+            let last = (buffer.line_count() - 1) as isize;
+            let line = (state.cursor.0 as isize + delta).clamp(0, last) as usize;
+            let col = goal.min(buffer.line_len(line));
+            let mut state = buffer.moved_state(state, (line, col), extend);
+            state.goal_col = Some(goal);
+            state
+        });
     }
 
-    /// Home: first non-blank char of the line, or column 0 when already there.
+    /// Home: first non-blank char of each line, or column 0 when already there.
     pub fn home(&mut self, extend: bool) {
-        let (line, col) = self.cursor;
-        let first = indent_len(&self.line_text(line));
-        let target = if col == first { 0 } else { first };
-        self.go((line, target), extend);
+        let states = self.cursor_states();
+        let mut firsts = std::collections::HashMap::new();
+        let states = states
+            .into_iter()
+            .map(|state| {
+                let (line, col) = state.cursor;
+                let first = *firsts.entry(line).or_insert_with(|| {
+                    self.line_chars(line)
+                        .take_while(|c| *c == ' ' || *c == '\t')
+                        .count()
+                });
+                let target = if col == first { 0 } else { first };
+                self.moved_state(state, (line, target), extend)
+            })
+            .collect();
+        self.last_group = None;
+        self.match_word = None;
+        self.set_cursor_states(states);
+        self.normalize_cursors();
     }
 
-    /// End: the end of the line.
+    /// End: the end of each line.
     pub fn end(&mut self, extend: bool) {
-        let line = self.cursor.0;
-        let len = self.line_len(line);
-        self.go((line, len), extend);
+        self.move_cursors(|buffer, state| {
+            let line = state.cursor.0;
+            buffer.moved_state(state, (line, buffer.line_len(line)), extend)
+        });
     }
 
-    /// Ctrl+Left: start of the previous word.
+    /// Ctrl+Left: start of the previous word at every cursor.
     pub fn word_left(&mut self, extend: bool) {
-        let mut index = self.char_index(self.cursor);
-        while index > 0 && word_class(self.rope.char(index - 1)) == 0 {
-            index -= 1;
-        }
-        if index > 0 {
-            let class = word_class(self.rope.char(index - 1));
-            while index > 0 && word_class(self.rope.char(index - 1)) == class {
+        self.move_cursors(|buffer, state| {
+            let mut index = buffer.char_index(state.cursor);
+            while index > 0 && word_class(buffer.rope.char(index - 1)) == 0 {
                 index -= 1;
             }
-        }
-        self.go(self.pos_at(index), extend);
+            if index > 0 {
+                let class = word_class(buffer.rope.char(index - 1));
+                while index > 0 && word_class(buffer.rope.char(index - 1)) == class {
+                    index -= 1;
+                }
+            }
+            buffer.moved_state(state, buffer.pos_at(index), extend)
+        });
     }
 
-    /// Ctrl+Right: end of the next word.
+    /// Ctrl+Right: end of the next word at every cursor.
     pub fn word_right(&mut self, extend: bool) {
-        let len = self.rope.len_chars();
-        let mut index = self.char_index(self.cursor);
-        while index < len && word_class(self.rope.char(index)) == 0 {
-            index += 1;
-        }
-        if index < len {
-            let class = word_class(self.rope.char(index));
-            while index < len && word_class(self.rope.char(index)) == class {
+        self.move_cursors(|buffer, state| {
+            let len = buffer.rope.len_chars();
+            let mut index = buffer.char_index(state.cursor);
+            while index < len && word_class(buffer.rope.char(index)) == 0 {
                 index += 1;
             }
-        }
-        self.go(self.pos_at(index), extend);
+            if index < len {
+                let class = word_class(buffer.rope.char(index));
+                while index < len && word_class(buffer.rope.char(index)) == class {
+                    index += 1;
+                }
+            }
+            buffer.moved_state(state, buffer.pos_at(index), extend)
+        });
     }
 
-    /// Ctrl+A: selects the whole text.
-    pub fn select_all(&mut self) {
+    fn states_in_text_order(&self) -> Vec<CursorState> {
+        let mut states = self.cursor_states();
+        states.sort_by_key(|state| {
+            state_selection(*state)
+                .map(|range| range.0)
+                .unwrap_or(state.cursor)
+        });
+        states
+    }
+
+    /// Adds cursors one display row above or below every existing cursor. Duplicate positions at
+    /// the ends collapse, so repeated commands grow the column by one line.
+    pub fn add_cursors_vertical(&mut self, delta: isize) -> bool {
+        self.normalize_cursors();
+        let mut states = self.cursor_states();
+        let mut goals = vec![0; states.len()];
+        let mut sources: std::collections::BTreeMap<usize, Vec<(usize, usize)>> =
+            std::collections::BTreeMap::new();
+        let mut target_lines = vec![None; states.len()];
+        for (index, state) in states.iter().enumerate() {
+            let line = state.cursor.0 as isize + delta;
+            if !(0..self.line_count() as isize).contains(&line) {
+                continue;
+            }
+            target_lines[index] = Some(line as usize);
+            if let Some(goal) = state.add_col {
+                goals[index] = goal;
+            } else {
+                sources
+                    .entry(state.cursor.0)
+                    .or_default()
+                    .push((state.cursor.1, index));
+            }
+        }
+        for (line, queries) in &mut sources {
+            self.display_cols_many(*line, queries, &mut goals);
+        }
+        let mut targets: std::collections::BTreeMap<usize, Vec<(usize, usize)>> =
+            std::collections::BTreeMap::new();
+        for (index, line) in target_lines.iter().enumerate() {
+            if let Some(line) = line {
+                targets
+                    .entry(*line)
+                    .or_default()
+                    .push((goals[index], index));
+            }
+        }
+        let mut cols = vec![0; states.len()];
+        for (line, queries) in &mut targets {
+            self.cols_at_displays_many(*line, queries, &mut cols);
+        }
+        let mut additions = Vec::new();
+        for (index, state) in states.iter_mut().enumerate() {
+            if let Some(line) = target_lines[index] {
+                state.add_col = Some(goals[index]);
+                additions.push((line, cols[index], goals[index]));
+            }
+        }
+        self.set_cursor_states(states);
+        additions.sort_unstable();
+        additions.dedup_by_key(|addition| (addition.0, addition.1));
+        let existing: std::collections::HashSet<Pos> = self
+            .cursor_states()
+            .into_iter()
+            .filter(|state| state.anchor.is_none())
+            .map(|state| state.cursor)
+            .collect();
+        let needed = additions
+            .iter()
+            .filter(|(line, col, _)| !existing.contains(&(*line, *col)))
+            .count();
+        if self.cursor_count() + needed > MAX_CURSORS {
+            return false;
+        }
+        for (line, col, display) in additions {
+            if existing.contains(&(line, col)) {
+                continue;
+            }
+            self.cursor_serial += 1;
+            self.extra_cursors.push(ExtraCursor {
+                cursor: (line, col),
+                anchor: None,
+                goal_col: None,
+                add_col: Some(display),
+                added: self.cursor_serial,
+            });
+        }
         self.last_group = None;
+        self.normalize_cursors();
+        true
+    }
+
+    fn word_range_at_cursor(&self) -> Option<Range<usize>> {
+        let len = self.rope.len_chars();
+        if len == 0 {
+            return None;
+        }
+        let mut at = self.char_index(self.cursor);
+        if at == len || word_class(self.rope.char(at)) != 1 {
+            if at == 0 || word_class(self.rope.char(at - 1)) != 1 {
+                return None;
+            }
+            at -= 1;
+        }
+        let mut start = at;
+        while start > 0 && word_class(self.rope.char(start - 1)) == 1 {
+            start -= 1;
+        }
+        let mut end = at + 1;
+        while end < len && word_class(self.rope.char(end)) == 1 {
+            end += 1;
+        }
+        Some(start..end)
+    }
+
+    fn match_ranges(&self, needle: &str, whole_word: bool) -> Vec<Range<usize>> {
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        let text = self.rope.to_string();
+        text.match_indices(needle)
+            .filter_map(|(byte, found)| {
+                let start = self.rope.byte_to_char(byte);
+                let end = start + found.chars().count();
+                let boundary = !whole_word
+                    || (start == 0 || word_class(self.rope.char(start - 1)) != 1)
+                        && (end == self.rope.len_chars() || word_class(self.rope.char(end)) != 1);
+                boundary.then_some(start..end)
+            })
+            .collect()
+    }
+
+    fn selected_char_ranges(&self) -> Vec<Range<usize>> {
+        self.cursor_states()
+            .into_iter()
+            .filter_map(state_selection)
+            .map(|(start, end)| self.char_index(start)..self.char_index(end))
+            .collect()
+    }
+
+    fn match_needle(&mut self) -> Option<(String, bool)> {
+        if let Some(text) = self.selected_text() {
+            let whole_word = self.match_word.as_deref() == Some(text.as_str());
+            if !whole_word {
+                self.match_word = None;
+            }
+            return Some((text, whole_word));
+        }
+        let range = self.word_range_at_cursor()?;
+        let text = self.rope.slice(range.clone()).to_string();
+        self.match_word = Some(text.clone());
+        self.anchor = Some(self.pos_at(range.start));
+        self.cursor = self.pos_at(range.end);
+        self.last_group = None;
+        Some((text, true))
+    }
+
+    /// Selects the next exact match, wrapping once. A word taken from the cursor uses word
+    /// boundaries. Returns false at the cursor limit or when there is no match to add.
+    pub fn select_next_match(&mut self) -> bool {
+        self.normalize_cursors();
+        let Some((needle, whole_word)) = self.match_needle() else {
+            self.normalize_cursors();
+            return true;
+        };
+        let matches = self.match_ranges(&needle, whole_word);
+        let selected = self.selected_char_ranges();
+        let after = selected.iter().map(|range| range.end).max().unwrap_or(0);
+        let next = matches
+            .iter()
+            .find(|range| range.start >= after && !selected.iter().any(|taken| taken == *range))
+            .or_else(|| {
+                matches
+                    .iter()
+                    .find(|range| !selected.iter().any(|taken| taken == *range))
+            })
+            .cloned();
+        let Some(range) = next else {
+            self.normalize_cursors();
+            return true;
+        };
+        if self.cursor_count() >= MAX_CURSORS {
+            self.normalize_cursors();
+            return false;
+        }
+        self.cursor_serial += 1;
+        self.extra_cursors.push(ExtraCursor {
+            cursor: self.pos_at(range.end),
+            anchor: Some(self.pos_at(range.start)),
+            goal_col: None,
+            add_col: None,
+            added: self.cursor_serial,
+        });
+        self.normalize_cursors();
+        true
+    }
+
+    /// Selects every exact match of the main selection or word at the cursor.
+    pub fn select_all_matches(&mut self) -> bool {
+        self.normalize_cursors();
+        let Some((needle, whole_word)) = self.match_needle() else {
+            self.normalize_cursors();
+            return true;
+        };
+        let matches = self.match_ranges(&needle, whole_word);
+        if matches.len() > MAX_CURSORS {
+            self.normalize_cursors();
+            return false;
+        }
+        let main = self
+            .selection()
+            .map(|(start, end)| self.char_index(start)..self.char_index(end));
+        self.extra_cursors.clear();
+        for range in matches {
+            if main.as_ref() == Some(&range) {
+                continue;
+            }
+            self.cursor_serial += 1;
+            self.extra_cursors.push(ExtraCursor {
+                cursor: self.pos_at(range.end),
+                anchor: Some(self.pos_at(range.start)),
+                goal_col: None,
+                add_col: None,
+                added: self.cursor_serial,
+            });
+        }
+        self.normalize_cursors();
+        true
+    }
+
+    /// Ctrl+A: selects the whole text and goes back to the main cursor.
+    pub fn select_all(&mut self) {
+        self.clear_extra_cursors();
+        self.last_group = None;
+        self.match_word = None;
         self.goal_col = None;
+        self.add_col = None;
         self.anchor = Some((0, 0));
         self.cursor = self.end_of_text();
     }
 
-    /// Drops the selection, keeping the cursor.
+    /// Drops the main selection, keeping the cursor.
     pub fn clear_selection(&mut self) {
         self.anchor = None;
+        self.match_word = None;
     }
 
     /// Selects the chars `range` (char indices) and puts the cursor at its end.
     pub fn select_chars(&mut self, range: Range<usize>) {
+        self.clear_extra_cursors();
         self.last_group = None;
+        self.match_word = None;
         self.goal_col = None;
+        self.add_col = None;
         self.anchor = Some(self.pos_at(range.start));
         self.cursor = self.pos_at(range.end);
     }
@@ -984,6 +1767,7 @@ impl Buffer {
             return;
         };
         self.checkpoint(None);
+        self.clear_extra_cursors();
         for (range, text) in edits.iter().rev() {
             self.splice(range.clone(), text);
         }
@@ -1039,6 +1823,7 @@ impl Buffer {
         let new_cursor = inside.unwrap_or(cursor + delta).max(0) as usize;
 
         self.checkpoint(None);
+        self.clear_extra_cursors();
         for (range, text) in kept.iter().rev() {
             self.splice(range.clone(), text);
         }
@@ -1048,136 +1833,268 @@ impl Buffer {
         self.goal_col = None;
     }
 
-    /// Ctrl+D: copies the selected lines (or the cursor line) below themselves. The cursor
-    /// moves with the text it was on.
-    pub fn duplicate_line(&mut self) {
-        self.checkpoint(None);
-        let (first, last) = self.line_range();
-        let count = self.line_count();
-        let start = self.rope.line_to_char(first);
-        let end = if last + 1 < count {
-            self.rope.line_to_char(last + 1)
-        } else {
-            self.rope.len_chars()
-        };
-        let block = self.rope.slice(start..end).to_string();
-        let copy = if block.ends_with('\n') {
-            block
-        } else {
-            format!("\n{block}")
-        };
-        self.splice(end..end, &copy);
-        let n = last - first + 1;
-        self.cursor = (self.cursor.0 + n, self.cursor.1);
-        if let Some(anchor) = self.anchor {
-            self.anchor = Some((anchor.0 + n, anchor.1));
+    fn state_line_range(state: CursorState) -> (usize, usize) {
+        match state_selection(state) {
+            Some(((first, _), (last, last_col))) => {
+                let last = if last_col == 0 && last > first {
+                    last - 1
+                } else {
+                    last
+                };
+                (first, last)
+            }
+            None => (state.cursor.0, state.cursor.0),
         }
-        self.touch();
     }
 
-    /// Ctrl+Y: deletes the selected lines (or the cursor line), with their line break.
-    pub fn delete_lines(&mut self) {
-        self.checkpoint(None);
-        let (first, last) = self.line_range();
-        let count = self.line_count();
-        let mut start = self.rope.line_to_char(first);
-        let end = if last + 1 < count {
-            self.rope.line_to_char(last + 1)
-        } else {
-            self.rope.len_chars()
-        };
-        if last + 1 >= count && first > 0 {
-            // No line break follows the last line, so the break before it goes instead.
-            start -= 1;
-            if start > 0 && self.rope.char(start - 1) == '\r' {
-                start -= 1;
+    fn command_line_ranges(&self) -> Vec<(usize, usize)> {
+        let mut ranges: Vec<_> = self
+            .cursor_states()
+            .into_iter()
+            .map(Self::state_line_range)
+            .collect();
+        ranges.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::new();
+        for (first, last) in ranges {
+            if let Some(previous) = merged.last_mut() {
+                if first <= previous.1 + 1 {
+                    previous.1 = previous.1.max(last);
+                    continue;
+                }
+            }
+            merged.push((first, last));
+        }
+        merged
+    }
+
+    /// Ctrl+D: copies each selected line range (or cursor line) below itself, once per line.
+    pub fn duplicate_line(&mut self) {
+        self.normalize_cursors();
+        let ranges = self.command_line_ranges();
+        let mut owners: Vec<Vec<CursorState>> = vec![Vec::new(); ranges.len()];
+        for state in self.cursor_states() {
+            let (state_first, state_last) = Self::state_line_range(state);
+            let index = ranges.partition_point(|(_, last)| *last < state_first);
+            if let Some((first, last)) = ranges.get(index) {
+                if *first <= state_first && state_last <= *last {
+                    owners[index].push(state);
+                }
             }
         }
-        self.splice(start..end, "");
-        self.anchor = None;
-        self.touch();
-        let line = first.min(self.line_count() - 1);
-        self.cursor = (line, self.cursor.1.min(self.line_len(line)));
+        let count = self.line_count();
+        let edits = ranges
+            .into_iter()
+            .zip(owners)
+            .map(|((first, last), states)| {
+                let start = self.rope.line_to_char(first);
+                let end = if last + 1 < count {
+                    self.rope.line_to_char(last + 1)
+                } else {
+                    self.rope.len_chars()
+                };
+                let block = self.rope.slice(start..end).to_string();
+                let prefix = usize::from(!block.ends_with('\n'));
+                let text = if prefix == 0 {
+                    block
+                } else {
+                    format!("\n{block}")
+                };
+                let owners = states
+                    .into_iter()
+                    .map(|state| EditOwner {
+                        id: if state.main { 0 } else { state.added },
+                        cursor: (prefix + self.char_index(state.cursor) - start) as isize,
+                        anchor: state.anchor.map_or(AnchorEdit::Transform, |anchor| {
+                            AnchorEdit::Result((prefix + self.char_index(anchor) - start) as isize)
+                        }),
+                    })
+                    .collect();
+                CursorEdit {
+                    owners,
+                    range: end..end,
+                    text,
+                }
+            })
+            .collect();
+        self.apply_cursor_edits(edits, None);
     }
 
-    /// The text Ctrl+C copies: the selection, or the cursor line with its line break.
+    /// Ctrl+Y: deletes selected lines (or cursor lines), once each, with their line breaks.
+    pub fn delete_lines(&mut self) {
+        self.normalize_cursors();
+        let ranges = self.command_line_ranges();
+        let mut owners: Vec<Vec<CursorState>> = vec![Vec::new(); ranges.len()];
+        for state in self.cursor_states() {
+            let (state_first, state_last) = Self::state_line_range(state);
+            let index = ranges.partition_point(|(_, last)| *last < state_first);
+            if let Some((first, last)) = ranges.get(index) {
+                if *first <= state_first && state_last <= *last {
+                    owners[index].push(state);
+                }
+            }
+        }
+        let count = self.line_count();
+        let edits = ranges
+            .into_iter()
+            .zip(owners)
+            .map(|((first, last), states)| {
+                let mut start = self.rope.line_to_char(first);
+                let end = if last + 1 < count {
+                    self.rope.line_to_char(last + 1)
+                } else {
+                    self.rope.len_chars()
+                };
+                let (target, target_len) = if last + 1 < count {
+                    (0, self.line_len(last + 1))
+                } else if first > 0 {
+                    let target = self.rope.line_to_char(first - 1);
+                    start -= 1;
+                    if start > 0 && self.rope.char(start - 1) == '\r' {
+                        start -= 1;
+                    }
+                    (target as isize - start as isize, self.line_len(first - 1))
+                } else {
+                    (0, 0)
+                };
+                let owners = states
+                    .into_iter()
+                    .map(|state| EditOwner {
+                        id: if state.main { 0 } else { state.added },
+                        cursor: target + state.cursor.1.min(target_len) as isize,
+                        anchor: AnchorEdit::Clear,
+                    })
+                    .collect();
+                CursorEdit {
+                    owners,
+                    range: start..end,
+                    text: String::new(),
+                }
+            })
+            .collect();
+        self.apply_cursor_edits(edits, None);
+    }
+
+    /// The pieces Ctrl+C copies, in text order. With selections there is one per cursor; without
+    /// them, each whole line appears once.
+    pub fn copy_parts(&self) -> Vec<String> {
+        if self.has_selection() {
+            return self
+                .states_in_text_order()
+                .into_iter()
+                .map(|state| {
+                    state_selection(state).map_or_else(String::new, |(start, end)| {
+                        self.rope
+                            .slice(self.char_index(start)..self.char_index(end))
+                            .to_string()
+                    })
+                })
+                .collect();
+        }
+        let mut lines: Vec<usize> = self
+            .cursor_states()
+            .iter()
+            .map(|state| state.cursor.0)
+            .collect();
+        lines.sort_unstable();
+        lines.dedup();
+        lines
+            .into_iter()
+            .map(|line| {
+                let mut text = self.rope.line(line).to_string();
+                if !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                text
+            })
+            .collect()
+    }
+
+    /// The text Ctrl+C copies.
     pub fn copy_text(&self) -> String {
-        if let Some(text) = self.selected_text() {
-            return text;
+        let parts = self.copy_parts();
+        if self.has_selection() {
+            parts.join("\n")
+        } else {
+            parts.concat()
         }
-        let mut text: String = self.rope.line(self.cursor.0).to_string();
-        if !text.ends_with('\n') {
-            text.push('\n');
-        }
-        text
     }
 
     /// Ctrl+X: removes what [`Buffer::copy_text`] returns and gives it back.
     pub fn cut_text(&mut self) -> String {
         let text = self.copy_text();
         if self.has_selection() {
-            self.checkpoint(None);
-            self.remove_selection_raw();
+            let edits = self
+                .cursor_states()
+                .into_iter()
+                .filter_map(|state| {
+                    let range = self.cursor_range(state);
+                    (!range.is_empty()).then_some(CursorEdit {
+                        owners: vec![EditOwner {
+                            id: if state.main { 0 } else { state.added },
+                            cursor: 0,
+                            anchor: AnchorEdit::Clear,
+                        }],
+                        range,
+                        text: String::new(),
+                    })
+                })
+                .collect();
+            self.apply_cursor_edits(edits, None);
         } else {
             self.delete_lines();
         }
         text
     }
 
-    /// Moves the cursor to column 0 of its line.
+    /// Moves every cursor to column 0 of its line.
     pub fn move_to_line_start(&mut self) {
-        self.go((self.cursor.0, 0), false);
+        self.move_cursors(|buffer, state| buffer.moved_state(state, (state.cursor.0, 0), false));
     }
 
     /// Ctrl+/: adds `// ` to every non-blank line of the selection (or cursor line), or removes
     /// it when all of them already have it. The `//` goes at the smallest indentation.
     pub fn toggle_comment(&mut self) {
-        let (first, last) = self.line_range();
-        let lines: Vec<String> = (first..=last).map(|l| self.line_text(l)).collect();
-        let code: Vec<&String> = lines.iter().filter(|l| !l.trim().is_empty()).collect();
+        let ranges = self.command_line_ranges();
+        let selected: Vec<usize> = ranges
+            .into_iter()
+            .flat_map(|(first, last)| first..=last)
+            .collect();
+        let lines: Vec<(usize, String)> = selected
+            .into_iter()
+            .map(|line| (line, self.line_text(line)))
+            .collect();
+        let code: Vec<&String> = lines
+            .iter()
+            .map(|(_, text)| text)
+            .filter(|text| !text.trim().is_empty())
+            .collect();
         if code.is_empty() {
             return;
         }
         let uncomment = code
             .iter()
-            .all(|l| l.trim_start_matches([' ', '\t']).starts_with("//"));
-        let min_indent = code.iter().map(|l| indent_len(l)).min().unwrap_or(0);
-        self.checkpoint(None);
-        for (offset, text) in lines.iter().enumerate() {
-            if text.trim().is_empty() {
-                continue;
-            }
-            let line = first + offset;
-            if uncomment {
-                let indent = indent_len(text);
-                let rest: String = text.chars().skip(indent).collect();
-                let remove = if rest.starts_with("// ") { 3 } else { 2 };
-                self.edit_chars(line, indent, remove, None);
-            } else {
-                self.edit_chars(line, min_indent, 0, Some("// "));
-            }
-        }
-    }
-
-    /// Removes `remove` chars at column `at` of `line`, or inserts `insert` there, and keeps
-    /// the cursor and anchor on their text. Does not record undo.
-    fn edit_chars(&mut self, line: usize, at: usize, remove: usize, insert: Option<&str>) {
-        let start = self.rope.line_to_char(line) + at;
-        let delta = match insert {
-            Some(text) => {
-                self.splice(start..start, text);
-                text.chars().count() as isize
-            }
-            None => {
-                self.splice(start..start + remove, "");
-                -(remove as isize)
-            }
-        };
-        shift(&mut self.cursor, line, at, delta);
-        if let Some(anchor) = self.anchor.as_mut() {
-            shift(anchor, line, at, delta);
-        }
-        self.touch();
+            .all(|line| line.trim_start_matches([' ', '\t']).starts_with("//"));
+        let min_indent = code.iter().map(|line| indent_len(line)).min().unwrap_or(0);
+        let edits = lines
+            .into_iter()
+            .filter(|(_, text)| !text.trim().is_empty())
+            .map(|(line, text)| {
+                let (at, remove, insert) = if uncomment {
+                    let indent = indent_len(&text);
+                    let rest: String = text.chars().skip(indent).collect();
+                    (indent, if rest.starts_with("// ") { 3 } else { 2 }, "")
+                } else {
+                    (min_indent, 0, "// ")
+                };
+                let start = self.rope.line_to_char(line) + at;
+                CursorEdit {
+                    owners: Vec::new(),
+                    range: start..start + remove,
+                    text: insert.to_string(),
+                }
+            })
+            .collect();
+        self.apply_cursor_edits(edits, None);
     }
 }
 
@@ -1303,6 +2220,20 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_moves_a_selection_ending_at_column_zero_to_the_copy() {
+        let mut b = buf("abc\ndef");
+        b.move_to((0, 0), false);
+        b.move_to((1, 0), true);
+        b.duplicate_line();
+        assert_eq!(b.rope.to_string(), "abc\nabc\ndef");
+        assert_eq!(b.cursor, (2, 0));
+        assert_eq!(b.anchor, Some((1, 0)));
+
+        b.insert_char('x');
+        assert_eq!(b.rope.to_string(), "abc\nxdef");
+    }
+
+    #[test]
     fn delete_line_in_middle_and_last() {
         let mut b = buf("a\nb\nc");
         b.move_to((1, 0), false);
@@ -1319,6 +2250,35 @@ mod tests {
         let mut b = buf("only");
         b.delete_lines();
         assert_eq!(b.rope.to_string(), "");
+    }
+
+    #[test]
+    fn deleting_or_cutting_a_line_keeps_the_cursor_column() {
+        let mut b = buf("abc\ndef");
+        b.move_to((0, 2), false);
+        b.delete_lines();
+        assert_eq!(b.cursor, (0, 2));
+        b.insert_char('x');
+        assert_eq!(b.rope.to_string(), "dexf");
+
+        let mut b = buf("abc\ndef");
+        b.move_to((0, 2), false);
+        assert_eq!(b.cut_text(), "abc\n");
+        assert_eq!(b.cursor, (0, 2));
+        b.insert_char('x');
+        assert_eq!(b.rope.to_string(), "dexf");
+    }
+
+    #[test]
+    fn cutting_an_empty_line_clears_an_empty_anchor() {
+        let mut b = buf("");
+        b.anchor = Some((0, 0));
+        assert_eq!(b.cut_text(), "\n");
+        assert_eq!(b.rope.to_string(), "");
+        assert_eq!(b.cursor, (0, 0));
+        assert_eq!(b.anchor, None);
+        assert!(b.undo());
+        assert_eq!(b.anchor, Some((0, 0)));
     }
 
     #[test]
@@ -1617,6 +2577,766 @@ end
         b.apply_edits(&[edit((0, 0), (0, 1), "")]);
         assert_eq!(b.rope.to_string(), "abc");
         assert!(b.undo.is_empty());
+    }
+
+    fn add_cursor(buffer: &mut Buffer, pos: Pos) {
+        assert!(buffer.toggle_extra_cursor(pos));
+    }
+
+    #[test]
+    fn overlapping_multi_cursor_deletions_are_united() {
+        let mut b = buf("abc");
+        b.move_to((0, 1), false);
+        b.move_to((0, 3), true);
+        add_cursor(&mut b, (0, 1));
+        b.delete();
+        assert_eq!(b.rope.to_string(), "a");
+        assert_eq!(b.cursor_count(), 1);
+
+        let mut b = buf("abc");
+        b.move_to((0, 3), false);
+        b.move_to((0, 1), true);
+        add_cursor(&mut b, (0, 3));
+        b.backspace();
+        assert_eq!(b.rope.to_string(), "a");
+        assert_eq!(b.cursor_count(), 1);
+    }
+
+    #[test]
+    fn deletion_keeps_an_empty_single_cursor_anchor() {
+        let mut b = buf("abc");
+        b.move_to((0, 2), false);
+        b.anchor = Some(b.cursor);
+        b.backspace();
+        assert_eq!(b.cursor, (0, 1));
+        assert_eq!(b.anchor, Some((0, 1)));
+
+        b.delete();
+        assert_eq!(b.cursor, (0, 1));
+        assert_eq!(b.anchor, Some((0, 1)));
+    }
+
+    #[test]
+    fn typing_newline_tab_and_deletes_edit_every_cursor_once() {
+        let mut b = buf("  a\n  b\n  c");
+        b.move_to((0, 3), false);
+        add_cursor(&mut b, (1, 3));
+        add_cursor(&mut b, (2, 3));
+        b.insert_char('!');
+        assert_eq!(b.rope.to_string(), "  a!\n  b!\n  c!");
+        assert_eq!(b.undo.len(), 1);
+        b.newline();
+        assert_eq!(b.rope.to_string(), "  a!\n  \n  b!\n  \n  c!\n  ");
+        b.tab();
+        assert!(b.line_text(1).ends_with("      "));
+        b.backspace();
+        b.delete();
+        assert_eq!(b.cursor_count(), 3);
+        assert!(b.undo());
+        assert!(b.undo());
+        assert!(b.undo());
+        assert_eq!(b.rope.to_string(), "  a!\n  b!\n  c!");
+    }
+
+    #[test]
+    fn movements_extend_each_selection_and_merge_cursors_that_meet() {
+        let mut b = buf("abcd\nefgh");
+        b.move_to((0, 1), false);
+        add_cursor(&mut b, (0, 3));
+        add_cursor(&mut b, (1, 2));
+        b.move_right(true);
+        assert_eq!(b.cursor_count(), 3);
+        assert!(b.extra_cursors.iter().all(|cursor| cursor.anchor.is_some()));
+        b.move_left(false);
+        b.home(false);
+        b.end(true);
+        b.word_left(false);
+        b.word_right(true);
+        b.move_vertical(-1, false);
+        assert!(b.cursor_count() < 3, "cursors on the same place combine");
+        for cursor in &b.extra_cursors {
+            assert!(cursor.cursor.0 < b.line_count());
+            assert!(cursor.cursor.1 <= b.line_len(cursor.cursor.0));
+        }
+    }
+
+    #[test]
+    fn selections_of_different_lengths_are_replaced_and_undo_restores_all_cursors() {
+        let mut b = buf("one two three");
+        b.move_to((0, 0), false);
+        b.move_to((0, 3), true);
+        add_cursor(&mut b, (0, 7));
+        b.extra_cursors[0].anchor = Some((0, 4));
+        let before = b.snapshot();
+        b.insert_text("X");
+        assert_eq!(b.rope.to_string(), "X X three");
+        assert_eq!(b.cursor_count(), 2);
+        assert!(b.undo());
+        assert_eq!(b.rope, before.text);
+        assert_eq!(b.cursor, before.cursor);
+        assert_eq!(b.anchor, before.anchor);
+        assert_eq!(b.extra_cursors, before.extra_cursors);
+        assert!(b.redo());
+        assert_eq!(b.rope.to_string(), "X X three");
+    }
+
+    #[test]
+    fn multi_cursor_copy_and_cut_follow_text_order_and_unique_lines() {
+        let mut b = buf("aa bb\ncc");
+        b.move_to((0, 0), false);
+        b.move_to((0, 2), true);
+        add_cursor(&mut b, (0, 5));
+        b.extra_cursors[0].anchor = Some((0, 3));
+        assert_eq!(b.copy_text(), "aa\nbb");
+        assert_eq!(b.cut_text(), "aa\nbb");
+        assert_eq!(b.rope.to_string(), " \ncc");
+        assert!(b.undo());
+        assert_eq!(b.rope.to_string(), "aa bb\ncc");
+
+        b.move_to((0, 0), false);
+        add_cursor(&mut b, (0, 4));
+        add_cursor(&mut b, (1, 1));
+        assert_eq!(b.copy_text(), "aa bb\ncc\n", "line zero is copied once");
+    }
+
+    #[test]
+    fn line_commands_act_once_per_line_with_several_cursors() {
+        let mut b = buf("a\n  b\nc");
+        b.move_to((1, 0), false);
+        add_cursor(&mut b, (1, 2));
+        add_cursor(&mut b, (2, 0));
+        b.toggle_comment();
+        assert_eq!(b.rope.to_string(), "a\n//   b\n// c");
+        b.duplicate_line();
+        assert_eq!(b.rope.to_string(), "a\n//   b\n// c\n//   b\n// c");
+        b.delete_lines();
+        assert_eq!(b.rope.to_string(), "a\n//   b\n// c");
+    }
+
+    #[test]
+    fn matching_normalizes_colliding_cursors_before_typing() {
+        let mut b = buf("abc");
+        add_cursor(&mut b, (0, 1));
+        assert!(b.select_next_match());
+        b.insert_char('x');
+        assert_eq!(b.rope.to_string(), "x");
+
+        let mut b = buf("    ");
+        b.move_to((0, 4), false);
+        b.move_to((0, 3), true);
+        assert!(b.select_all_matches());
+        assert_eq!(b.cursor_count(), 1);
+        b.insert_char('x');
+        assert_eq!(b.rope.to_string(), "x");
+    }
+
+    #[test]
+    fn matching_wraps_and_words_use_boundaries() {
+        let mut b = buf("cat scatter cat\ncat");
+        b.move_to((0, 1), false);
+        assert!(b.select_next_match());
+        assert_eq!(b.selected_text().as_deref(), Some("cat"));
+        assert!(b.select_next_match());
+        assert!(b.select_next_match());
+        assert_eq!(b.cursor_count(), 3, "scatter is not a whole-word match");
+        assert!(b.select_next_match());
+        assert_eq!(b.cursor_count(), 3, "all matches are already taken");
+        assert!(b.remove_last_cursor());
+        assert_eq!(b.cursor_count(), 2);
+        assert!(b.select_all_matches());
+        assert_eq!(b.cursor_count(), 3);
+    }
+
+    #[test]
+    fn duplicate_of_a_trailing_empty_line_keeps_every_cursor_valid() {
+        let mut b = buf("a\n");
+        add_cursor(&mut b, (1, 0));
+        b.duplicate_line();
+        assert_eq!(b.rope.to_string(), "a\na\n");
+        for state in b.cursor_states() {
+            assert_eq!(b.clamp(state.cursor), state.cursor);
+        }
+        b.newline();
+        for state in b.cursor_states() {
+            assert_eq!(b.clamp(state.cursor), state.cursor);
+        }
+    }
+
+    #[test]
+    fn adding_cursors_keeps_the_wanted_column_through_short_lines() {
+        let mut b = buf("abcd\nx\nabcd");
+        b.move_to((0, 4), false);
+        assert!(b.add_cursors_vertical(1));
+        assert!(b.add_cursors_vertical(1));
+        let positions: Vec<Pos> = b
+            .states_in_text_order()
+            .iter()
+            .map(|state| state.cursor)
+            .collect();
+        assert_eq!(positions, [(0, 4), (1, 1), (2, 4)]);
+    }
+
+    #[test]
+    fn vertical_cursors_keep_display_columns_through_wide_chars_and_tabs() {
+        let mut b = buf("日本x\na\tb\n");
+        b.move_to((0, 2), false);
+        assert!(b.add_cursors_vertical(1));
+        assert!(b.add_cursors_vertical(1));
+        let positions: Vec<Pos> = b
+            .states_in_text_order()
+            .iter()
+            .map(|state| state.cursor)
+            .collect();
+        assert_eq!(positions, [(0, 2), (1, 1), (2, 0)]);
+    }
+
+    #[test]
+    fn multi_cursor_lsp_changes_recreate_the_buffer_text() {
+        let mut b = Buffer::from_text(Some(PathBuf::from("/x/a.rs")), "ab\ncd\nef");
+        let original = b.rope.to_string();
+        let _ = b.lsp_next();
+        b.move_to((0, 1), false);
+        add_cursor(&mut b, (1, 1));
+        add_cursor(&mut b, (2, 1));
+        b.insert_char('X');
+        let final_text = b.rope.to_string();
+        let Some(LspNext::Change { changes, .. }) = b.lsp_next() else {
+            panic!("expected changes");
+        };
+        let mut sent = Buffer::from_text(None, &original);
+        for (range, text) in changes {
+            let range = range.expect("incremental range");
+            sent.apply_edits(&[TextEditC { range, text }]);
+        }
+        assert_eq!(sent.rope.to_string(), final_text);
+    }
+
+    fn reference_apply(text: &str, mut edits: Vec<(Range<usize>, String)>) -> String {
+        edits.retain(|(range, insert)| !range.is_empty() || !insert.is_empty());
+        edits.sort_by_key(|(range, _)| (range.start, range.end));
+        let mut joined: Vec<(Range<usize>, String)> = Vec::new();
+        for (range, insert) in edits {
+            if let Some((previous, previous_insert)) = joined.last_mut() {
+                if range.start < previous.end && insert.is_empty() && previous_insert.is_empty() {
+                    previous.end = previous.end.max(range.end);
+                    continue;
+                }
+            }
+            joined.push((range, insert));
+        }
+        let mut chars: Vec<char> = text.chars().collect();
+        for (range, insert) in joined.into_iter().rev() {
+            chars.splice(range, insert.chars());
+        }
+        chars.into_iter().collect()
+    }
+
+    fn reference_cursor_insert(buffer: &Buffer, texts: &[String]) -> String {
+        let edits = buffer
+            .cursor_states()
+            .into_iter()
+            .zip(texts)
+            .map(|(state, text)| (buffer.cursor_range(state), text.clone()))
+            .collect();
+        reference_apply(&buffer.rope.to_string(), edits)
+    }
+
+    fn reference_delete(buffer: &Buffer, backspace: bool) -> String {
+        let len = buffer.rope.len_chars();
+        let edits = buffer
+            .cursor_states()
+            .into_iter()
+            .filter_map(|state| {
+                let mut range = buffer.cursor_range(state);
+                if range.is_empty() {
+                    if backspace {
+                        if range.start == 0 {
+                            return None;
+                        }
+                        range.start -= 1;
+                    } else {
+                        if range.end == len {
+                            return None;
+                        }
+                        range.end += 1;
+                    }
+                }
+                Some((range, String::new()))
+            })
+            .collect();
+        reference_apply(&buffer.rope.to_string(), edits)
+    }
+
+    fn reference_duplicate(buffer: &Buffer) -> String {
+        let count = buffer.line_count();
+        let edits = buffer
+            .command_line_ranges()
+            .into_iter()
+            .map(|(first, last)| {
+                let start = buffer.rope.line_to_char(first);
+                let end = if last + 1 < count {
+                    buffer.rope.line_to_char(last + 1)
+                } else {
+                    buffer.rope.len_chars()
+                };
+                let block = buffer.rope.slice(start..end).to_string();
+                let copy = if block.ends_with('\n') {
+                    block
+                } else {
+                    format!("\n{block}")
+                };
+                (end..end, copy)
+            })
+            .collect();
+        reference_apply(&buffer.rope.to_string(), edits)
+    }
+
+    fn reference_delete_lines(buffer: &Buffer) -> String {
+        let count = buffer.line_count();
+        let edits = buffer
+            .command_line_ranges()
+            .into_iter()
+            .map(|(first, last)| {
+                let mut start = buffer.rope.line_to_char(first);
+                let end = if last + 1 < count {
+                    buffer.rope.line_to_char(last + 1)
+                } else {
+                    buffer.rope.len_chars()
+                };
+                if last + 1 >= count && first > 0 {
+                    start -= 1;
+                    if start > 0 && buffer.rope.char(start - 1) == '\r' {
+                        start -= 1;
+                    }
+                }
+                (start..end, String::new())
+            })
+            .collect();
+        reference_apply(&buffer.rope.to_string(), edits)
+    }
+
+    fn reference_comment(buffer: &Buffer) -> String {
+        let selected: Vec<usize> = buffer
+            .command_line_ranges()
+            .into_iter()
+            .flat_map(|(first, last)| first..=last)
+            .collect();
+        let lines: Vec<(usize, String)> = selected
+            .into_iter()
+            .map(|line| (line, buffer.line_text(line)))
+            .collect();
+        let code: Vec<&String> = lines
+            .iter()
+            .map(|(_, text)| text)
+            .filter(|text| !text.trim().is_empty())
+            .collect();
+        if code.is_empty() {
+            return buffer.rope.to_string();
+        }
+        let uncomment = code
+            .iter()
+            .all(|line| line.trim_start_matches([' ', '\t']).starts_with("//"));
+        let min_indent = code.iter().map(|line| indent_len(line)).min().unwrap_or(0);
+        let edits = lines
+            .into_iter()
+            .filter(|(_, text)| !text.trim().is_empty())
+            .map(|(line, text)| {
+                let (at, remove, insert) = if uncomment {
+                    let indent = indent_len(&text);
+                    let rest: String = text.chars().skip(indent).collect();
+                    (indent, if rest.starts_with("// ") { 3 } else { 2 }, "")
+                } else {
+                    (min_indent, 0, "// ")
+                };
+                let start = buffer.rope.line_to_char(line) + at;
+                (start..start + remove, insert.to_string())
+            })
+            .collect();
+        reference_apply(&buffer.rope.to_string(), edits)
+    }
+
+    fn string_index(text: &str, pos: LspPos) -> usize {
+        let mut line = 0;
+        let mut col = 0;
+        for (index, c) in text.chars().enumerate() {
+            if line == pos.line as usize && col == pos.col as usize {
+                return index;
+            }
+            if c == '\n' {
+                line += 1;
+                col = 0;
+            } else {
+                col += 1;
+            }
+        }
+        text.chars().count()
+    }
+
+    fn apply_lsp_message(server: &mut String, message: Option<LspNext>) {
+        let Some(message) = message else {
+            return;
+        };
+        match message {
+            LspNext::Open { text, .. } => *server = text,
+            LspNext::Change { changes, .. } => {
+                for (range, insert) in changes {
+                    if let Some(range) = range {
+                        let start = string_index(server, range.start);
+                        let end = string_index(server, range.end);
+                        *server = reference_apply(server, vec![(start..end, insert)]);
+                    } else {
+                        *server = insert;
+                    }
+                }
+            }
+        }
+    }
+
+    fn assert_normalized(buffer: &Buffer) {
+        let states = buffer.cursor_states();
+        for state in &states {
+            assert_eq!(buffer.clamp(state.cursor), state.cursor);
+            if let Some(anchor) = state.anchor {
+                assert_eq!(buffer.clamp(anchor), anchor);
+            }
+        }
+        for (index, left) in states.iter().enumerate() {
+            for right in &states[index + 1..] {
+                let a = state_selection(*left);
+                let b = state_selection(*right);
+                let overlaps = match (a, b) {
+                    (Some((a0, a1)), Some((b0, b1))) => a0 < b1 && b0 < a1,
+                    (Some((a0, a1)), None) => a0 < right.cursor && right.cursor < a1,
+                    (None, Some((b0, b1))) => b0 < left.cursor && left.cursor < b1,
+                    (None, None) => left.cursor == right.cursor,
+                } || left.cursor == right.cursor;
+                assert!(!overlaps, "cursors were not merged");
+            }
+        }
+        let mut extras = buffer.extra_cursors.clone();
+        extras.sort_by_key(|cursor| {
+            let state = CursorState {
+                cursor: cursor.cursor,
+                anchor: cursor.anchor,
+                goal_col: cursor.goal_col,
+                add_col: cursor.add_col,
+                added: cursor.added,
+                main: false,
+            };
+            state_selection(state).unwrap_or((state.cursor, state.cursor))
+        });
+        assert_eq!(extras, buffer.extra_cursors);
+    }
+
+    #[test]
+    fn seeded_operations_match_a_reference_model_and_lsp() {
+        let seeds = std::env::var("ROBOTOU_MULTI_CURSOR_SEEDS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(256u64);
+        for seed0 in 0..seeds {
+            let mut seed = seed0.wrapping_add(1);
+            let mut next = || {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                seed
+            };
+            let initial = format!("a{} b\n  c{}\nend", seed0 % 10, (seed0 / 10) % 10);
+            let mut buffer = Buffer::from_text(Some(PathBuf::from("/x/random.rs")), &initial);
+            let mut expected = initial.clone();
+            let mut undo = Vec::new();
+            let mut redo = Vec::new();
+            let mut server = String::new();
+            apply_lsp_message(&mut server, buffer.lsp_next());
+            for _ in 0..3 {
+                let at = next() as usize % (buffer.rope.len_chars() + 1);
+                let pos = buffer.pos_at(at);
+                buffer.toggle_extra_cursor(pos);
+            }
+            for step in 0..40 {
+                if buffer.cursor_count() == 1 && step % 5 == 0 {
+                    let at = next() as usize % (buffer.rope.len_chars() + 1);
+                    buffer.toggle_extra_cursor(buffer.pos_at(at));
+                }
+                let before = expected.clone();
+                let undo_len_before = buffer.undo.len();
+                let operation = step % 20;
+                match operation {
+                    0 => {
+                        buffer.last_group = None;
+                        let texts = vec!["x".to_string(); buffer.cursor_count()];
+                        expected = reference_cursor_insert(&buffer, &texts);
+                        buffer.insert_char('x');
+                    }
+                    1 => {
+                        buffer.last_group = None;
+                        let texts: Vec<String> = buffer
+                            .cursor_states()
+                            .iter()
+                            .map(|state| {
+                                let (line, col) =
+                                    state_selection(*state).map_or(state.cursor, |range| range.0);
+                                let indent: String = buffer
+                                    .line_chars(line)
+                                    .take(col)
+                                    .take_while(|c| *c == ' ' || *c == '\t')
+                                    .collect();
+                                format!("\n{indent}")
+                            })
+                            .collect();
+                        expected = reference_cursor_insert(&buffer, &texts);
+                        buffer.newline();
+                    }
+                    2 => {
+                        buffer.last_group = None;
+                        let texts = vec![" ".repeat(TAB_WIDTH); buffer.cursor_count()];
+                        expected = reference_cursor_insert(&buffer, &texts);
+                        buffer.tab();
+                    }
+                    3 => {
+                        buffer.last_group = None;
+                        expected = reference_delete(&buffer, true);
+                        buffer.backspace();
+                    }
+                    4 => {
+                        buffer.last_group = None;
+                        expected = reference_delete(&buffer, false);
+                        buffer.delete();
+                    }
+                    5 => buffer.move_left(next() & 1 == 0),
+                    6 => buffer.move_right(next() & 1 == 0),
+                    7 => {
+                        buffer.move_vertical(if next() & 1 == 0 { -1 } else { 1 }, next() & 2 == 0)
+                    }
+                    8 => {
+                        if next() & 1 == 0 {
+                            buffer.home(next() & 2 == 0);
+                        } else {
+                            buffer.end(next() & 2 == 0);
+                        }
+                    }
+                    9 => {
+                        if next() & 1 == 0 {
+                            buffer.word_left(next() & 2 == 0);
+                        } else {
+                            buffer.word_right(next() & 2 == 0);
+                        }
+                    }
+                    10 => {
+                        let _ = buffer.copy_text();
+                    }
+                    11 => {
+                        buffer.last_group = None;
+                        expected = if buffer.has_selection() {
+                            let edits = buffer
+                                .cursor_states()
+                                .into_iter()
+                                .filter_map(|state| {
+                                    let range = buffer.cursor_range(state);
+                                    (!range.is_empty()).then_some((range, String::new()))
+                                })
+                                .collect();
+                            reference_apply(&buffer.rope.to_string(), edits)
+                        } else {
+                            reference_delete_lines(&buffer)
+                        };
+                        let _ = buffer.cut_text();
+                    }
+                    12 => {
+                        buffer.last_group = None;
+                        let paste = "P\n".to_string();
+                        let texts = vec![paste.clone(); buffer.cursor_count()];
+                        expected = reference_cursor_insert(&buffer, &texts);
+                        buffer.insert_text(&paste);
+                    }
+                    13 => {
+                        buffer.last_group = None;
+                        let ordered = buffer.states_in_text_order();
+                        let parts: Vec<String> =
+                            (0..ordered.len()).map(|index| index.to_string()).collect();
+                        let by_id: std::collections::HashMap<u64, String> = ordered
+                            .into_iter()
+                            .zip(parts.iter().cloned())
+                            .map(|(state, text)| (if state.main { 0 } else { state.added }, text))
+                            .collect();
+                        let texts: Vec<String> = buffer
+                            .cursor_states()
+                            .iter()
+                            .map(|state| by_id[&if state.main { 0 } else { state.added }].clone())
+                            .collect();
+                        expected = reference_cursor_insert(&buffer, &texts);
+                        assert!(buffer.insert_texts(&parts));
+                    }
+                    14 => {
+                        buffer.last_group = None;
+                        expected = reference_duplicate(&buffer);
+                        buffer.duplicate_line();
+                    }
+                    15 => {
+                        buffer.last_group = None;
+                        expected = reference_delete_lines(&buffer);
+                        buffer.delete_lines();
+                    }
+                    16 => {
+                        buffer.last_group = None;
+                        expected = reference_comment(&buffer);
+                        buffer.toggle_comment();
+                    }
+                    17 => {
+                        buffer.last_group = None;
+                        let len = buffer.rope.len_chars();
+                        let start = next() as usize % (len + 1);
+                        let end = (start + next() as usize % 3).min(len);
+                        let insert = if next() & 1 == 0 { "OUT" } else { "" };
+                        expected = reference_apply(
+                            &buffer.rope.to_string(),
+                            vec![(start..end, insert.to_string())],
+                        );
+                        if next() & 1 == 0 {
+                            buffer.replace_char_ranges(&[(start..end, insert.to_string())]);
+                        } else {
+                            let start_pos = buffer.pos_at(start);
+                            let end_pos = buffer.pos_at(end);
+                            buffer.apply_edits(&[edit(
+                                (start_pos.0 as u32, start_pos.1 as u32),
+                                (end_pos.0 as u32, end_pos.1 as u32),
+                                insert,
+                            )]);
+                        }
+                    }
+                    18 => {
+                        let changed = buffer.undo();
+                        let model = undo.pop();
+                        assert_eq!(changed, model.is_some());
+                        if let Some(text) = model {
+                            redo.push(expected);
+                            expected = text;
+                        }
+                    }
+                    _ => {
+                        let changed = buffer.redo();
+                        let model = redo.pop();
+                        assert_eq!(changed, model.is_some());
+                        if let Some(text) = model {
+                            undo.push(expected);
+                            expected = text;
+                        }
+                    }
+                }
+                if operation < 18 && buffer.undo.len() > undo_len_before {
+                    undo.push(before);
+                    redo.clear();
+                }
+                assert_eq!(
+                    buffer.rope.to_string(),
+                    expected,
+                    "seed {seed0}, step {step}"
+                );
+                assert_normalized(&buffer);
+                apply_lsp_message(&mut server, buffer.lsp_next());
+                assert_eq!(server, expected, "LSP seed {seed0}, step {step}");
+            }
+        }
+    }
+
+    #[test]
+    fn many_cursor_edits_match_edits_applied_from_the_end() {
+        let text: String = (0..400)
+            .map(|i| char::from(b'a' + (i % 26) as u8))
+            .collect();
+        let mut positions = Vec::new();
+        let mut seed = 7u64;
+        while positions.len() < 80 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let at = (seed as usize) % (text.len() + 1);
+            if !positions.contains(&at) {
+                positions.push(at);
+            }
+        }
+        positions.sort_unstable();
+        let mut b = buf(&text);
+        b.move_to(b.pos_at(positions[0]), false);
+        for &at in &positions[1..] {
+            let pos = b.pos_at(at);
+            add_cursor(&mut b, pos);
+        }
+        b.insert_char('!');
+        let mut expected = text;
+        for &at in positions.iter().rev() {
+            expected.insert(at, '!');
+        }
+        assert_eq!(b.rope.to_string(), expected);
+        let mut sorted: Vec<Pos> = b
+            .states_in_text_order()
+            .iter()
+            .map(|state| state.cursor)
+            .collect();
+        let original = sorted.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted, original);
+        assert!(b.undo());
+        assert_eq!(
+            b.rope.to_string(),
+            (0..400)
+                .map(|i| char::from(b'a' + (i % 26) as u8))
+                .collect::<String>()
+        );
+    }
+
+    #[test]
+    fn home_scans_a_long_shared_line_once() {
+        let text = format!("{}x", " ".repeat(10 * 1024 * 1024));
+        let mut b = buf(&text);
+        b.move_to((0, text.len()), false);
+        for col in 1..10 {
+            add_cursor(&mut b, (0, col));
+        }
+        let started = Instant::now();
+        b.home(false);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(b.cursor_count(), 1, "all indentation cursors meet");
+    }
+
+    #[test]
+    fn same_line_distributed_paste_scales_with_the_inserted_text() {
+        let text = "x ".repeat(MAX_CURSORS);
+        let mut b = buf(&text);
+        assert!(b.select_all_matches());
+        let pieces = vec!["p".repeat(1024); MAX_CURSORS];
+        let inserted: usize = pieces.iter().map(String::len).sum();
+        let started = Instant::now();
+        assert!(b.insert_texts_at_line_starts(&pieces));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(b.rope.len_chars(), text.len() + inserted);
+    }
+
+    #[test]
+    fn ten_thousand_cursors_edit_a_ten_megabyte_file() {
+        let mut text = "x ".repeat(MAX_CURSORS);
+        text.push_str(&" ".repeat(10 * 1024 * 1024 - text.len()));
+        let mut b = buf(&text);
+        assert!(b.select_all_matches());
+        assert_eq!(b.cursor_count(), MAX_CURSORS);
+        let started = Instant::now();
+        b.insert_char('!');
+        assert_eq!(b.cursor_count(), MAX_CURSORS);
+        assert!(started.elapsed() < Duration::from_secs(20));
+        assert!(b.undo());
+        assert_eq!(b.rope.len_chars(), text.len());
+    }
+
+    #[test]
+    fn outside_edits_and_direct_moves_return_to_one_cursor() {
+        let mut b = buf("abc\ndef");
+        add_cursor(&mut b, (1, 1));
+        b.move_to((0, 2), false);
+        assert_eq!(b.cursor_count(), 1);
+        add_cursor(&mut b, (1, 1));
+        b.apply_edits(&[edit((0, 0), (0, 1), "A")]);
+        assert_eq!(b.cursor_count(), 1);
+        add_cursor(&mut b, (1, 1));
+        b.replace_char_ranges(&[(0..1, "z".into())]);
+        assert_eq!(b.cursor_count(), 1);
     }
 
     #[test]

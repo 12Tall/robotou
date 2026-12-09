@@ -344,6 +344,29 @@ index has, and a new file is deleted. In the log, Enter (or a double click) show
 A right click selects the row under the pointer and opens the panel's menu for it. Resting the
 pointer on a change says what kind it is; on a commit, its hash, author, age and branches.
 
+### Editor
+
+The editor can keep several cursors. Typing, Enter, Tab, Backspace, Delete, movement (also with
+Shift), copy, cut, paste, duplicate/delete line and comment run at all of them as one undo step.
+Selections and cursors that meet are combined. The status bar shows the cursor count. Esc first
+returns to the main cursor, then clears its selection as usual.
+
+| Action | Key |
+| --- | --- |
+| Add the next exact match of the selection; without one, select the word at the cursor first | Alt+J |
+| Remove the most recently added cursor | Alt+Shift+J |
+| Add every exact match in the file | Ctrl+Alt+Shift+J (VS Code preset: also Ctrl+Shift+L) |
+| Add a cursor on the line above / below, at the same display column | Ctrl+Shift+Up / Ctrl+Shift+Down |
+| Add or remove a cursor at a cell | Alt+click |
+
+A word started at the cursor matches whole words; an explicit selection matches exact text anywhere.
+Matching wraps at the end of the file. Copy puts selections in text order, one per clipboard line;
+without selections it copies each touched whole line once. A paste made from the same number of
+robotou cursors distributes those copied lines; other pasted text is inserted in full at every
+cursor. Plain clicks and jumps return to one cursor. Completion and parameter help use only the main
+cursor and stay closed while several cursors are active. Read-only editors still allow adding and
+moving cursors and copying. The SQL draft and Settings text editor use the same cursor keys.
+
 ### Lists and the mouse
 
 In the list panes (Problems, Usages, Debug, Sessions, the 2FA tab's list and the mail panel and

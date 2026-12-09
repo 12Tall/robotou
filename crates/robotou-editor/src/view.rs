@@ -152,8 +152,9 @@ struct Body<'a> {
     x: u16,
     width: usize,
     left: usize,
-    selection: Option<(Pos, Pos)>,
-    cursor: Pos,
+    selections: Vec<(Pos, Pos)>,
+    main_cursor: Pos,
+    cursors: Vec<Pos>,
     focused: bool,
     spans: &'a [Span],
     marks: Marks<'a>,
@@ -220,13 +221,19 @@ impl Body<'_> {
             Some(_) => {
                 style = style.bg(Color::Yellow).fg(Color::Black);
             }
-            None if self.selection.is_some_and(|(a, b)| a <= at && at < b) => {
+            None if self
+                .selections
+                .iter()
+                .any(|(start, end)| *start <= at && at < *end) =>
+            {
                 style = style.bg(Color::Blue).fg(Color::White);
             }
             None => {}
         }
-        if self.focused && at == self.cursor {
+        if self.focused && at == self.main_cursor {
             style = robotou_core::caret::on(style);
+        } else if self.focused && self.cursors.contains(&at) {
+            style = style.add_modifier(Modifier::REVERSED);
         }
         screen.set_stringn(x, y, sym, w, style);
     }
@@ -268,12 +275,28 @@ pub fn draw(
             })
             .or_insert(*severity);
     }
+    let mut selections = Vec::new();
+    if let Some(selection) = text.selection() {
+        selections.push(selection);
+    }
+    selections.extend(text.extra_cursors.iter().filter_map(|cursor| {
+        let anchor = cursor.anchor?;
+        (anchor != cursor.cursor).then_some(if anchor < cursor.cursor {
+            (anchor, cursor.cursor)
+        } else {
+            (cursor.cursor, anchor)
+        })
+    }));
+    let mut cursors = Vec::with_capacity(text.cursor_count());
+    cursors.push(text.cursor);
+    cursors.extend(text.extra_cursors.iter().map(|cursor| cursor.cursor));
     let body = Body {
         x: area.x + gutter,
         width: area.width.saturating_sub(gutter) as usize,
         left: text.scroll.1,
-        selection: text.selection(),
-        cursor: text.cursor,
+        selections,
+        main_cursor: text.cursor,
+        cursors,
         focused,
         spans,
         marks,
@@ -332,17 +355,13 @@ pub fn draw(
             byte += c.len_utf8();
             x += w;
         }
-        if text.cursor.0 == line && text.cursor.1 == text.line_len(line) {
-            body.put(
-                screen,
-                y,
-                x,
-                1,
-                " ",
-                (line, text.cursor.1),
-                first_char + text.cursor.1,
-                byte,
-            );
+        let end = (line, text.line_len(line));
+        let selected = body
+            .selections
+            .iter()
+            .any(|(start, finish)| *start <= end && end < *finish);
+        if selected || body.cursors.contains(&end) {
+            body.put(screen, y, x, 1, " ", end, first_char + end.1, byte);
         }
     }
 }
@@ -505,6 +524,69 @@ mod tests {
     use super::*;
 
     /// A popup with Chinese text is as wide as the text is drawn, its right border in one column.
+    #[test]
+    fn all_cursors_are_drawn_on_wide_tabs_and_empty_lines() {
+        let mut text = Buffer::from_text(None, "日\tx\n\n");
+        assert!(text.toggle_extra_cursor((0, 1)));
+        assert!(text.toggle_extra_cursor((1, 0)));
+        let area = Rect::new(0, 0, 20, 4);
+        let mut screen = Screen::empty(area);
+        draw(
+            area,
+            &mut screen,
+            &text,
+            &[],
+            Marks {
+                matches: &[],
+                current: None,
+            },
+            Decor {
+                git: &[],
+                diagnostics: &[],
+                flash: &[],
+                breakpoints: &[],
+                stopped: None,
+            },
+            true,
+        );
+        let gutter = gutter_width(text.line_count());
+        let main = &screen[(gutter, 0)];
+        assert!(main.modifier.contains(robotou_core::caret::mark()));
+        let tab = &screen[(gutter + 2, 0)];
+        assert!(tab.modifier.contains(Modifier::REVERSED));
+        assert!(!tab.modifier.contains(robotou_core::caret::mark()));
+        assert!(screen[(gutter, 1)].modifier.contains(Modifier::REVERSED));
+    }
+
+    #[test]
+    fn a_selection_paints_an_empty_intermediate_line() {
+        let mut text = Buffer::from_text(None, "a\n\nb");
+        text.move_to((0, 0), false);
+        text.move_to((2, 1), true);
+        let area = Rect::new(0, 0, 12, 3);
+        let mut screen = Screen::empty(area);
+        draw(
+            area,
+            &mut screen,
+            &text,
+            &[],
+            Marks {
+                matches: &[],
+                current: None,
+            },
+            Decor {
+                git: &[],
+                diagnostics: &[],
+                flash: &[],
+                breakpoints: &[],
+                stopped: None,
+            },
+            true,
+        );
+        let gutter = gutter_width(text.line_count());
+        assert_eq!(screen[(gutter, 1)].bg, Color::Blue);
+    }
+
     #[test]
     fn popups_fit_wide_characters() {
         let area = Rect::new(0, 0, 40, 10);

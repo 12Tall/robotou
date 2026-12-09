@@ -293,6 +293,12 @@ impl EditorPane {
         trigger: Option<char>,
         explicit: bool,
     ) {
+        if self
+            .active_buffer()
+            .is_some_and(crate::buffer::Buffer::has_multiple_cursors)
+        {
+            return;
+        }
         if self.complete_locally(explicit, ctx) {
             return;
         }
@@ -344,12 +350,21 @@ impl EditorPane {
 
     /// Asks for parameter help at the cursor.
     pub(crate) fn request_signature(&mut self, ctx: &mut Ctx) {
+        if self
+            .active_buffer()
+            .is_some_and(crate::buffer::Buffer::has_multiple_cursors)
+        {
+            return;
+        }
         self.lsp_at_cursor(ctx, |pos| LspCallKind::SignatureHelp { pos });
     }
 
     /// `editor signature` and the palette: parameter help for the call around the cursor.
     pub(crate) fn signature_help_command(&mut self, ctx: &mut Ctx) {
-        let Some(buf) = self.active_buffer() else {
+        let Some(buf) = self
+            .active_buffer()
+            .filter(|buffer| !buffer.has_multiple_cursors())
+        else {
             return;
         };
         let line = buf.cursor.0;
@@ -376,7 +391,7 @@ impl EditorPane {
         if self
             .buffers
             .get(self.active)
-            .is_none_or(|buf| version < buf.lsp_version())
+            .is_none_or(|buf| buf.has_multiple_cursors() || version < buf.lsp_version())
         {
             return;
         }
@@ -386,7 +401,11 @@ impl EditorPane {
     /// Opens the popup on `items`, ranked against the word before the cursor; says so when
     /// nothing matches and the user asked.
     fn open_completion(&mut self, items: Vec<CompletionItem>, explicit: bool, ctx: &mut Ctx) {
-        let Some(buf) = self.buffers.get(self.active) else {
+        let Some(buf) = self
+            .buffers
+            .get(self.active)
+            .filter(|buf| !buf.has_multiple_cursors())
+        else {
             return;
         };
         let (line, col) = buf.cursor;
@@ -427,7 +446,7 @@ impl EditorPane {
         if self
             .buffers
             .get(self.active)
-            .is_none_or(|b| version < b.lsp_version())
+            .is_none_or(|b| b.has_multiple_cursors() || version < b.lsp_version())
         {
             return;
         }
@@ -509,6 +528,11 @@ impl EditorPane {
         let Some(buf) = self.buffers.get(self.active) else {
             return;
         };
+        if buf.has_multiple_cursors() {
+            self.completion = None;
+            self.signature = None;
+            return;
+        }
         let changed = buf.version() != before;
         let (line, col) = buf.cursor;
         let plain = !key
@@ -1152,6 +1176,32 @@ mod tests {
             pane.wants_esc(),
             "the answer for the current text opens the list"
         );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn several_cursors_never_create_signature_state_that_consumes_escape() {
+        let mut pane = EditorPane::draft("draft.rs", "x");
+        pane.buffers[pane.active].move_to((0, 1), false);
+        assert!(pane.buffers[pane.active].toggle_extra_cursor((0, 0)));
+        press(&mut pane, KeyCode::Char('('), KeyModifiers::NONE);
+        assert!(pane.signature.is_none());
+        press(&mut pane, KeyCode::Esc, KeyModifiers::NONE);
+        assert_eq!(pane.active_buffer().unwrap().cursor_count(), 1);
+    }
+
+    #[test]
+    fn a_late_completion_answer_is_dropped_after_adding_a_cursor() {
+        let path = scratch("late.rs", "ma\n");
+        let mut pane = pane_with(&path);
+        pane.tick_ctx(&mut Ctx::new());
+        press(&mut pane, KeyCode::End, KeyModifiers::NONE);
+        assert!(pane.buffers[pane.active].toggle_extra_cursor((0, 0)));
+        let version = pane.active_buffer().unwrap().lsp_version();
+        pane.lsp_completion(&path, version, &[make_value()], &mut Ctx::new());
+        assert!(pane.completion.is_none());
+        press(&mut pane, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(pane.active_buffer().unwrap().rope.to_string(), "\nma\n\n");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
