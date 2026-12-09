@@ -18,6 +18,22 @@ pub(super) const ADDRESS_TEXT_COLUMN: u16 = 7;
 const WHEEL_LINES: isize = 3;
 
 pub(super) fn handle(p: &mut BrowserPane, ev: MouseEvent, ctx: &mut Ctx) -> Handled {
+    if p.address.is_some() {
+        match p.address_suggestions.mouse(&ev) {
+            robotou_core::suggest::Action::Accept(candidate) => {
+                p.address = Some(super::page::LineEdit::with_text(&candidate.value));
+                p.address_suggestions.close();
+                return Handled::Yes;
+            }
+            robotou_core::suggest::Action::Consumed => return Handled::Yes,
+            robotou_core::suggest::Action::Ignored => {}
+        }
+        if matches!(ev.kind, MouseEventKind::Down(_))
+            && !(ev.row == 1 && ev.column >= ADDRESS_TEXT_COLUMN)
+        {
+            p.close_address();
+        }
+    }
     match ev.row {
         0 => strip_mouse(p, ev),
         1 => address_mouse(p, ev, ctx),

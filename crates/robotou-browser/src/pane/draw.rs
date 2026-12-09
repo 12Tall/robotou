@@ -61,7 +61,8 @@ pub(super) fn render(
         p.page_height = 0;
         return;
     }
-    draw_address(p, Rect::new(area.x, area.y + 1, area.width, 1), buf);
+    let address_area = Rect::new(area.x, area.y + 1, area.width, 1);
+    draw_address(p, address_area, buf);
 
     p.page_height = usize::from(area.height - 2);
     let page = Rect::new(area.x, area.y + 2, area.width, area.height - 2);
@@ -87,6 +88,10 @@ pub(super) fn render(
         buf,
     ) {
         scrollbars.push(region);
+    }
+    if p.address.is_some() {
+        p.address_suggestions
+            .render(area, address_area, (area.x, area.y), buf);
     }
 }
 

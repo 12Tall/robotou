@@ -1068,6 +1068,26 @@ impl Pane for AgentPane {
         "agent".into()
     }
 
+    fn palette_values(&self, id: &str) -> Vec<String> {
+        match id {
+            "agent.new_chat" | "agent.provider" => self
+                .providers
+                .iter()
+                .map(|provider| provider.name.clone())
+                .collect(),
+            "agent.model" => {
+                let provider = &self.active_chat().provider;
+                self.providers
+                    .iter()
+                    .filter(|config| &config.name == provider)
+                    .map(|config| config.model.clone())
+                    .filter(|model| !model.is_empty())
+                    .collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
     fn set_scrollbar(&mut self, part: robotou_core::ScrollbarPart, first: usize) {
         if part == robotou_core::ScrollbarPart::AgentChat {
             let scroll = self.max_scroll.saturating_sub(first.min(self.max_scroll));

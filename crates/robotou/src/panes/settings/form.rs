@@ -165,6 +165,12 @@ impl Input {
             self.cursor += 1;
         }
     }
+
+    fn replace(&mut self, range: std::ops::Range<usize>, text: &str) {
+        let count = text.chars().count();
+        self.text.splice(range.clone(), text.chars());
+        self.cursor = range.start + count;
+    }
 }
 
 pub struct Form {
@@ -184,10 +190,112 @@ pub struct Form {
     /// Why the file could not be read as settings, shown instead of the rows' values.
     pub problem: Option<String>,
     suggestions: SuggestionList,
+    host_values: fn() -> Vec<String>,
 }
 
 const LABEL_WIDTH: usize = 24;
 const VALUE_WIDTH: usize = 30;
+
+#[cfg(windows)]
+fn executable_extensions() -> Vec<String> {
+    std::env::var("PATHEXT")
+        .unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into())
+        .split(';')
+        .filter(|extension| !extension.is_empty())
+        .map(|extension| extension.to_ascii_lowercase())
+        .collect()
+}
+
+#[cfg(not(windows))]
+fn executable_extensions() -> Vec<String> {
+    Vec::new()
+}
+
+fn executable_file(
+    path: &std::path::Path,
+    _metadata: &std::fs::Metadata,
+    extensions: &[String],
+) -> bool {
+    if !extensions.is_empty() {
+        let Some(extension) = path.extension().and_then(|extension| extension.to_str()) else {
+            return false;
+        };
+        let extension = format!(".{extension}");
+        return extensions
+            .iter()
+            .any(|candidate| candidate.eq_ignore_ascii_case(&extension));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        _metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn executables_in_path(
+    path: &std::ffi::OsStr,
+    extensions: &[String],
+) -> Vec<robotou_core::suggest::Candidate> {
+    let mut values = Vec::new();
+    for folder in std::env::split_paths(path) {
+        let Ok(entries) = std::fs::read_dir(folder) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(metadata) = std::fs::metadata(entry.path()) else {
+                continue;
+            };
+            if !metadata.is_file() || !executable_file(&entry.path(), &metadata, extensions) {
+                continue;
+            }
+            let Some(value) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            values.push(robotou_core::suggest::Candidate {
+                label: value.clone(),
+                value,
+                folder: false,
+            });
+        }
+    }
+    values.sort_by(|a, b| a.value.cmp(&b.value));
+    values.dedup_by(|a, b| a.value == b.value);
+    values
+}
+
+fn executables_on_path() -> Vec<robotou_core::suggest::Candidate> {
+    let Some(path) = std::env::var_os("PATH") else {
+        return Vec::new();
+    };
+    executables_in_path(&path, &executable_extensions())
+}
+
+fn add_host_destination(input: &Input) -> Option<std::ops::Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut start = None;
+    for (at, c) in input.text.iter().copied().chain([' ']).enumerate() {
+        if c.is_whitespace() {
+            if let Some(from) = start.take() {
+                ranges.push(from..at);
+            }
+        } else if start.is_none() {
+            start = Some(at);
+        }
+    }
+    if let Some(range) = ranges.get(1) {
+        return (input.cursor >= range.start && input.cursor <= range.end).then(|| range.clone());
+    }
+    let first = ranges.first()?;
+    (input.cursor > first.end
+        && input.text[first.end..input.cursor]
+            .iter()
+            .all(|c| c.is_whitespace()))
+    .then_some(input.cursor..input.cursor)
+}
 
 impl Form {
     /// The form for a `config.toml` text.
@@ -202,6 +310,7 @@ impl Form {
             value_x: 0,
             problem: None,
             suggestions: SuggestionList::default(),
+            host_values: robotou_remote::hosts::user_ssh_config_hosts,
         };
         form.reload(text);
         form
@@ -236,6 +345,7 @@ impl Form {
 
     /// Moves the selection by `by` selectable rows, stopping at the ends.
     fn step(&mut self, by: isize) {
+        let before = self.selected;
         let mut at = self.selected;
         let mut left = by.unsigned_abs();
         while left > 0 {
@@ -256,6 +366,9 @@ impl Form {
                 .unwrap_or(0);
         }
         self.selected = at;
+        if self.selected != before {
+            self.suggestions.close();
+        }
     }
 
     /// Selects the setting at `section.key` (or the first row of `[section]`).
@@ -304,24 +417,32 @@ impl Form {
         }
     }
 
-    pub fn handle_key(&mut self, key: &KeyEvent) -> Outcome {
-        if self.editing.is_some() && self.selected_takes_path() {
-            if key.code == KeyCode::Char(' ') && key.modifiers.contains(KeyModifiers::CONTROL) {
-                self.refresh_path(false);
-                return Outcome::None;
+    pub fn paste(&mut self, text: &str) {
+        if let Some(input) = &mut self.editing {
+            input.insert(text);
+            if self.selected_offers_suggestions() {
+                self.refresh_suggestions(false);
             }
+        }
+    }
+
+    pub fn handle_key(&mut self, key: &KeyEvent) -> Outcome {
+        let offers = self.selected_offers_suggestions();
+        if offers && key.code == KeyCode::Char(' ') && key.modifiers.contains(KeyModifiers::CONTROL)
+        {
+            self.refresh_suggestions(false);
+            return Outcome::None;
+        }
+        if offers {
             match self.suggestions.key(key) {
-                SuggestAction::Accept(candidate) => {
-                    self.editing = Some(Input::new(&candidate.value));
-                    self.refresh_path(candidate.folder);
-                    return Outcome::None;
-                }
+                SuggestAction::Accept(candidate) => return self.accept_suggestion(candidate),
                 SuggestAction::Consumed => return Outcome::None,
                 SuggestAction::Ignored => {}
             }
         }
         if let Some(input) = &mut self.editing {
             let mut edited = false;
+            let old_cursor = input.cursor;
             match key.code {
                 KeyCode::Esc => {
                     self.editing = None;
@@ -351,8 +472,14 @@ impl Form {
                 }
                 _ => return Outcome::Ignored,
             }
-            if edited && self.selected_takes_path() {
-                self.refresh_path(false);
+            if offers
+                && (edited
+                    || self
+                        .editing
+                        .as_ref()
+                        .is_some_and(|i| i.cursor != old_cursor))
+            {
+                self.refresh_suggestions(false);
             }
             return Outcome::None;
         }
@@ -371,6 +498,19 @@ impl Form {
             }
             KeyCode::End => self.step(isize::MAX),
             KeyCode::Enter | KeyCode::Char(' ') => return self.activate(1),
+            KeyCode::Tab if self.selected_is_choice() => {
+                self.refresh_suggestions(false);
+                return match self.suggestions.key(key) {
+                    SuggestAction::Accept(candidate) => {
+                        let field = self.selected_field().cloned().expect("choice field");
+                        Outcome::Change(
+                            Change::Set(field.path, Value::from(candidate.value)),
+                            field.label,
+                        )
+                    }
+                    _ => Outcome::None,
+                };
+            }
             KeyCode::Right => return self.cycle(1),
             KeyCode::Left => return self.cycle(-1),
             KeyCode::Delete | KeyCode::Backspace => return self.reset(),
@@ -379,11 +519,162 @@ impl Form {
         Outcome::None
     }
 
+    fn accept_suggestion(&mut self, candidate: robotou_core::suggest::Candidate) -> Outcome {
+        if matches!(
+            self.rows.get(self.selected),
+            Some(Row::Button(_, _, Button::AddHost))
+        ) {
+            if let Some(input) = &mut self.editing {
+                if let Some(range) = add_host_destination(input) {
+                    input.replace(range, &candidate.value);
+                }
+            }
+            self.suggestions.close();
+            return Outcome::None;
+        }
+        if let Some(field) = self.selected_field().cloned() {
+            if matches!(field.control, Control::Choice(_)) && self.editing.is_none() {
+                return Outcome::Change(
+                    Change::Set(field.path, Value::from(candidate.value)),
+                    field.label,
+                );
+            }
+        }
+        self.editing = Some(Input::new(&candidate.value));
+        self.refresh_suggestions(candidate.folder);
+        Outcome::None
+    }
+
+    fn selected_is_choice(&self) -> bool {
+        matches!(
+            self.selected_field().map(|field| &field.control),
+            Some(Control::Choice(_))
+        )
+    }
+
     fn selected_takes_path(&self) -> bool {
         matches!(
             self.selected_field().map(|field| field.path.as_slice()),
             Some([.., Seg::Key(key)]) if key == "api_key_file"
         )
+    }
+
+    fn selected_offers_suggestions(&self) -> bool {
+        if matches!(
+            self.rows.get(self.selected),
+            Some(Row::Button(_, _, Button::AddHost))
+        ) {
+            return self.editing.is_some();
+        }
+        let Some(field) = self.selected_field() else {
+            return false;
+        };
+        self.selected_takes_path()
+            || matches!(
+                field.control,
+                Control::Choice(_) | Control::Number(..) | Control::Words
+            )
+            || matches!(field.path.as_slice(), [.., Seg::Key(key)] if key == "api_key_env" || key == "destination")
+    }
+
+    fn refresh_suggestions(&mut self, after_folder: bool) {
+        if self.selected_takes_path() {
+            self.refresh_path(after_folder);
+            return;
+        }
+        let typed = self.editing.as_ref().map(Input::string).unwrap_or_default();
+        if matches!(
+            self.rows.get(self.selected),
+            Some(Row::Button(_, _, Button::AddHost))
+        ) {
+            let Some((range, input)) = self
+                .editing
+                .as_ref()
+                .and_then(|input| add_host_destination(input).map(|range| (range, input)))
+            else {
+                self.suggestions.close();
+                return;
+            };
+            let current: String = input.text[range].iter().collect();
+            let host_values = self.host_values;
+            self.suggestions.request_values(&current, move || {
+                host_values()
+                    .into_iter()
+                    .map(|value| robotou_core::suggest::Candidate {
+                        label: value.clone(),
+                        value,
+                        folder: false,
+                    })
+                    .collect()
+            });
+            return;
+        }
+        let Some(field) = self.selected_field().cloned() else {
+            return;
+        };
+        let values: Vec<String> = match field.control {
+            Control::Choice(options) => options,
+            Control::Words if !typed.contains(char::is_whitespace) => {
+                let current = typed.clone();
+                self.suggestions
+                    .request_values(&current, executables_on_path);
+                return;
+            }
+            Control::Words => {
+                self.suggestions.close();
+                return;
+            }
+            Control::Number(min, max) => {
+                let mut values = vec![min.to_string(), max.to_string()];
+                values.extend(field.value);
+                values.extend(
+                    (max - min <= 100)
+                        .then(|| (min..=max).map(|n| n.to_string()))
+                        .into_iter()
+                        .flatten(),
+                );
+                values
+            }
+            _ if matches!(field.path.as_slice(), [.., Seg::Key(key)] if key == "api_key_env") => {
+                std::env::vars().map(|(name, _)| name).collect()
+            }
+            _ if matches!(field.path.as_slice(), [.., Seg::Key(key)] if key == "destination") => {
+                let configured: Vec<String> = self
+                    .rows
+                    .iter()
+                    .filter_map(|row| match row {
+                        Row::Field(other)
+                            if matches!(other.path.as_slice(), [.., Seg::Key(key)] if key == "destination") => other.value.clone(),
+                        _ => None,
+                    })
+                    .collect();
+                let current = typed.clone();
+                let host_values = self.host_values;
+                self.suggestions.request_values(&current, move || {
+                    configured
+                        .into_iter()
+                        .chain(host_values())
+                        .map(|value| robotou_core::suggest::Candidate {
+                            label: value.clone(),
+                            value,
+                            folder: false,
+                        })
+                        .collect()
+                });
+                return;
+            }
+            _ => Vec::new(),
+        };
+        self.suggestions.values(
+            &typed,
+            values
+                .into_iter()
+                .map(|value| robotou_core::suggest::Candidate {
+                    label: value.clone(),
+                    value,
+                    folder: false,
+                }),
+        );
     }
 
     fn refresh_path(&mut self, after_folder: bool) {
@@ -535,13 +826,9 @@ impl Form {
     }
 
     pub fn handle_mouse(&mut self, ev: &MouseEvent) -> Outcome {
-        if self.editing.is_some() && self.selected_takes_path() {
+        if self.selected_offers_suggestions() {
             match self.suggestions.mouse(ev) {
-                SuggestAction::Accept(candidate) => {
-                    self.editing = Some(Input::new(&candidate.value));
-                    self.refresh_path(candidate.folder);
-                    return Outcome::None;
-                }
+                SuggestAction::Accept(candidate) => return self.accept_suggestion(candidate),
                 SuggestAction::Consumed => return Outcome::None,
                 SuggestAction::Ignored => {}
             }
@@ -625,7 +912,7 @@ impl Form {
                 ),
                 Row::Field(field) => {
                     self.targets.push((y.saturating_sub(origin.1), i));
-                    if selected && self.editing.is_some() && self.selected_takes_path() {
+                    if selected && self.suggestions.is_open() {
                         suggestion_field = Some(Rect::new(
                             area.x + LABEL_WIDTH as u16,
                             y,
@@ -651,6 +938,14 @@ impl Form {
                         spans.push(Span::raw("  "));
                         spans.extend(input_spans(input));
                         spans.push(Span::styled(format!("  {}", tr(asks)), dim));
+                    }
+                    if selected && self.suggestions.is_open() {
+                        suggestion_field = Some(Rect::new(
+                            area.x + LABEL_WIDTH as u16,
+                            y,
+                            area.width.saturating_sub(LABEL_WIDTH as u16),
+                            1,
+                        ));
                     }
                     if selected && self.armed {
                         spans.push(Span::styled(
@@ -1501,6 +1796,92 @@ mod tests {
             assert!(!form.suggestions.is_open());
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
+    }
+
+    fn review_alias() -> Vec<String> {
+        vec!["reviewalias".into()]
+    }
+
+    #[test]
+    fn add_host_suggests_only_and_replaces_the_destination_argument() {
+        let mut form = Form::new("");
+        form.host_values = review_alias;
+        form.selected = form
+            .rows
+            .iter()
+            .position(|row| matches!(row, Row::Button(_, _, Button::AddHost)))
+            .unwrap();
+        form.handle_key(&KeyEvent::from(KeyCode::Enter));
+        for c in "new reviewalias /srv".chars() {
+            form.handle_key(&KeyEvent::from(KeyCode::Char(c)));
+        }
+        for _ in 0..20 {
+            form.poll();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        form.handle_key(&KeyEvent::from(KeyCode::Down));
+        form.handle_key(&KeyEvent::from(KeyCode::Tab));
+        assert_eq!(
+            form.editing.as_ref().map(Input::string).as_deref(),
+            Some("new reviewalias /srv")
+        );
+
+        let mut input = Input::new("new rev /srv");
+        input.cursor = "new rev".chars().count();
+        form.editing = Some(input);
+        form.refresh_suggestions(false);
+        let start = std::time::Instant::now();
+        while !form.poll() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(5));
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        form.handle_key(&KeyEvent::from(KeyCode::Tab));
+        assert_eq!(
+            form.editing.as_ref().map(Input::string).as_deref(),
+            Some("new reviewalias /srv")
+        );
+    }
+
+    #[test]
+    fn executable_values_follow_symlinks_and_exclude_non_executables() {
+        let dir = tempfile::tempdir().unwrap();
+        let executable = dir.path().join("tool");
+        let text = dir.path().join("notes");
+        std::fs::write(&executable, "").unwrap();
+        std::fs::write(&text, "").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt as _};
+            std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(&text, std::fs::Permissions::from_mode(0o644)).unwrap();
+            symlink(&executable, dir.path().join("tool-link")).unwrap();
+        }
+        let path = std::env::join_paths([dir.path()]).unwrap();
+        let values: Vec<String> = executables_in_path(&path, &executable_extensions())
+            .into_iter()
+            .map(|candidate| candidate.value)
+            .collect();
+        #[cfg(unix)]
+        assert_eq!(values, ["tool", "tool-link"]);
+        #[cfg(windows)]
+        assert!(values.is_empty());
+
+        std::fs::write(dir.path().join("run.EXE"), "").unwrap();
+        let windows: Vec<String> = executables_in_path(&path, &[".exe".into()])
+            .into_iter()
+            .map(|candidate| candidate.value)
+            .collect();
+        assert_eq!(windows, ["run.EXE"]);
+    }
+
+    #[test]
+    fn pathext_matching_does_not_depend_on_file_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let executable = dir.path().join("run.EXE");
+        std::fs::write(&executable, "").unwrap();
+        let metadata = std::fs::metadata(&executable).unwrap();
+
+        assert!(executable_file(&executable, &metadata, &[".exe".into()]));
     }
 
     #[test]

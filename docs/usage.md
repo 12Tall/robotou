@@ -172,8 +172,14 @@ a second Tab still moves to the next field. Local-only fields (uploads, download
 exports, OTP imports, saved attachments and key files) never show host paths; remote workspace
 paths never show files from this machine. Secret fields never show suggestions.
 
-This applies to palette path arguments (open, create, move, upload/download, SQL and debug paths),
-the SQL database form, OTP import, mail attachment saving and the settings key-file field. The
+The same list also offers values robotou already knows: providers, models and effort, tabs and
+sessions, hosts, plugins and MCP servers, ports and forwards, SQL connections/schema/history,
+browser history, settings choices and environment names, and mail accounts and addresses from
+loaded mail. In To, Cc and Bcc it completes only the address at the cursor. No request is made only
+to discover agent models, and secret, free-text and terminal-input fields never use this list.
+
+This applies to palette arguments, settings and provider forms, the SQL database form, browser
+address, host and ports inputs, OTP import, mail account/compose fields and attachment saving. The
 palette keeps its own row style.
 
 After `>` you can also type a whole command line, which runs as typed on Enter. Commands are named

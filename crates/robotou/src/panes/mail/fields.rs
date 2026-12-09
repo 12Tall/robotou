@@ -2,14 +2,14 @@
 //! field is one line, or several (the body), with a cursor; a secret field is drawn as dots and
 //! wiped when dropped.
 
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 use zeroize::Zeroizing;
 
 use robotou_core::i18n::{pad, tr};
-use robotou_core::suggest::{Action as SuggestAction, SuggestionList};
+use robotou_core::suggest::{Action as SuggestAction, Candidate, SuggestionList};
 
 /// Text being typed, with a cursor (a char index).
 #[derive(Default)]
@@ -19,7 +19,9 @@ pub struct Field {
     pub multiline: bool,
     pub secret: bool,
     path: bool,
-    pub suggestions: SuggestionList,
+    address: bool,
+    values: Vec<Candidate>,
+    pub suggestions: Box<SuggestionList>,
 }
 
 impl Field {
@@ -44,6 +46,30 @@ impl Field {
         field
     }
 
+    pub fn set_values(&mut self, values: impl IntoIterator<Item = String>, address: bool) {
+        if self.secret {
+            self.values.clear();
+            self.suggestions.close();
+            return;
+        }
+        let values: Vec<Candidate> = values
+            .into_iter()
+            .map(|value| Candidate {
+                label: value.clone(),
+                value,
+                folder: false,
+            })
+            .collect();
+        if self.address == address && self.values == values {
+            return;
+        }
+        self.address = address;
+        self.values = values;
+        if self.suggestions.is_open() || !self.typed_value().is_empty() {
+            self.refresh_values();
+        }
+    }
+
     pub fn lines(text: &str) -> Self {
         Self {
             multiline: true,
@@ -54,6 +80,9 @@ impl Field {
     pub fn set(&mut self, text: &str) {
         self.text = Zeroizing::new(text.to_string());
         self.cursor = text.chars().count();
+        if !self.values.is_empty() {
+            self.refresh_values();
+        }
     }
 
     /// Puts the cursor at the start (a reply's body is written above the quote).
@@ -108,11 +137,79 @@ impl Field {
             let line = text.trim_end_matches('\n').replace('\n', " ");
             self.insert(&line);
         }
+        if self.path {
+            self.refresh_path(false);
+        } else if !self.values.is_empty() {
+            self.refresh_values();
+        }
+    }
+
+    fn value_range(&self) -> (usize, usize) {
+        if !self.address {
+            return (0, self.len());
+        }
+        let chars: Vec<char> = self.text.chars().collect();
+        let start = chars[..self.cursor]
+            .iter()
+            .rposition(|c| matches!(c, ',' | ';'))
+            .map_or(0, |at| at + 1);
+        let end = chars[self.cursor..]
+            .iter()
+            .position(|c| matches!(c, ',' | ';'))
+            .map_or(chars.len(), |at| self.cursor + at);
+        let start = start
+            + chars[start..end]
+                .iter()
+                .take_while(|c| c.is_whitespace())
+                .count();
+        let end = end
+            - chars[start..end]
+                .iter()
+                .rev()
+                .take_while(|c| c.is_whitespace())
+                .count();
+        (start.min(end), end)
+    }
+
+    fn typed_value(&self) -> String {
+        let (start, end) = self.value_range();
+        self.text.chars().skip(start).take(end - start).collect()
+    }
+
+    fn accept_value(&mut self, value: &str) {
+        let (start, end) = self.value_range();
+        let (a, b) = (self.byte(start), self.byte(end));
+        self.text.replace_range(a..b, value);
+        self.cursor = start + value.chars().count();
+    }
+
+    fn refresh_values(&mut self) {
+        if self.secret || self.values.is_empty() {
+            self.suggestions.close();
+            return;
+        }
+        self.suggestions
+            .values(&self.typed_value(), self.values.clone());
     }
 
     /// Edits for a key; false for keys it does not take (Enter in a one-line field, Tab, …).
     pub fn key(&mut self, key: &KeyEvent) -> bool {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let old_value = (!self.values.is_empty()).then(|| self.typed_value());
+        if !self.secret && !self.values.is_empty() {
+            if key.code == KeyCode::Char(' ') && ctrl {
+                self.refresh_values();
+                return true;
+            }
+            match self.suggestions.key(key) {
+                SuggestAction::Accept(candidate) => {
+                    self.accept_value(&candidate.value);
+                    return true;
+                }
+                SuggestAction::Consumed => return true,
+                SuggestAction::Ignored => {}
+            }
+        }
         if self.path {
             if key.code == KeyCode::Char(' ') && ctrl {
                 self.refresh_path(false);
@@ -190,8 +287,11 @@ impl Field {
             }
             _ => return false,
         }
+        let value_changed = old_value.is_some_and(|value| value != self.typed_value());
         if edited && self.path {
             self.refresh_path(false);
+        } else if !self.values.is_empty() && (edited || value_changed) {
+            self.refresh_values();
         }
         true
     }
@@ -210,6 +310,26 @@ impl Field {
 
     pub fn poll_suggestions(&mut self) -> bool {
         self.path && !self.secret && self.suggestions.poll(&self.text)
+    }
+
+    pub fn suggestion_mouse(&mut self, ev: &MouseEvent) -> bool {
+        match self.suggestions.mouse(ev) {
+            SuggestAction::Accept(candidate) if self.path => {
+                self.set(&candidate.value);
+                if candidate.folder {
+                    self.refresh_path(true);
+                } else {
+                    self.suggestions.close();
+                }
+                true
+            }
+            SuggestAction::Accept(candidate) => {
+                self.accept_value(&candidate.value);
+                true
+            }
+            SuggestAction::Consumed => true,
+            SuggestAction::Ignored => false,
+        }
     }
 
     /// The text as shown: dots for a secret.
@@ -320,6 +440,21 @@ impl Form {
         }
     }
 
+    pub fn set_values(
+        &mut self,
+        label: &str,
+        values: impl IntoIterator<Item = String>,
+        addresses: bool,
+    ) {
+        if let Some(FormField {
+            value: Value::Text(field),
+            ..
+        }) = self.field_mut(label)
+        {
+            field.set_values(values, addresses);
+        }
+    }
+
     pub fn choose(&mut self, label: &str, option: &str) {
         if let Some(FormField {
             value: Value::Choice { options, at },
@@ -332,11 +467,28 @@ impl Form {
         }
     }
 
+    pub fn focused_text_mut(&mut self) -> Option<&mut Field> {
+        match &mut self.fields.get_mut(self.focus)?.value {
+            Value::Text(field) => Some(field),
+            Value::Choice { .. } => None,
+        }
+    }
+
     pub fn focused_label(&self) -> &'static str {
         self.fields.get(self.focus).map_or("", |f| f.label)
     }
 
+    pub fn focused_suggestions_open(&self) -> bool {
+        matches!(
+            self.fields.get(self.focus).map(|field| &field.value),
+            Some(Value::Text(field)) if field.suggestions.is_open()
+        )
+    }
+
     fn step(&mut self, forward: bool) {
+        if let Some(Value::Text(field)) = self.fields.get_mut(self.focus).map(|f| &mut f.value) {
+            field.suggestions.close();
+        }
         let n = self.fields.len();
         for _ in 0..n {
             self.focus = if forward {
@@ -366,12 +518,13 @@ impl Form {
             return false;
         };
         match key.code {
-            KeyCode::Tab => {
-                self.step(true);
-                return true;
-            }
-            KeyCode::BackTab => {
-                self.step(false);
+            KeyCode::Tab | KeyCode::BackTab => {
+                if let Value::Text(text) = &mut field.value {
+                    if text.key(key) {
+                        return true;
+                    }
+                }
+                self.step(key.code == KeyCode::Tab);
                 return true;
             }
             _ => {}
@@ -512,9 +665,45 @@ mod tests {
     #[test]
     fn secret_fields_never_open_the_shared_suggestion_list() {
         let mut field = Field::secret();
+        field.set_values(["must-not-be-kept".to_string()], false);
         field.key(&KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL));
+        assert!(field.values.is_empty());
         assert!(!field.suggestions.is_open());
         assert!(!field.poll_suggestions());
+    }
+
+    #[test]
+    fn an_address_field_completes_only_the_address_at_the_cursor() {
+        let mut field = Field::line("first@example.com, bo, last@example.com");
+        field.set_values(["Bob <bob@example.com>".to_string()], true);
+        field.cursor = "first@example.com, bo".chars().count();
+        field.refresh_values();
+        press(&mut field, KeyCode::Tab);
+        assert_eq!(
+            field.text.as_str(),
+            "first@example.com, Bob <bob@example.com>, last@example.com"
+        );
+    }
+
+    #[test]
+    fn pasted_text_and_cursor_moves_refresh_address_suggestions() {
+        let mut field = Field::line("a");
+        field.set_values(["alice@example.com".to_string()], true);
+        assert!(field.suggestions.is_open());
+        field.paste("zz");
+        assert!(!field.suggestions.is_open());
+
+        field.set("al, bo");
+        field.set_values(
+            [
+                "alice@example.com".to_string(),
+                "bob@example.com".to_string(),
+            ],
+            true,
+        );
+        assert_eq!(field.suggestions.candidates()[0].value, "bob@example.com");
+        press(&mut field, KeyCode::Home);
+        assert_eq!(field.suggestions.candidates()[0].value, "alice@example.com");
     }
 
     #[test]

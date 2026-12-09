@@ -147,6 +147,13 @@ pub fn rows(state: &PortsState, forwards: &[(ForwardRule, String)]) -> Vec<(Stri
         .into_iter()
         .filter(|(label, _)| label.to_lowercase().contains(&query))
         .collect();
+    rows.sort_by_key(|(label, _)| {
+        !label
+            .trim_start_matches(['⇄', ' '])
+            .to_lowercase()
+            .starts_with(&query)
+    });
+    rows.truncate(robotou_core::suggest::CANDIDATE_LIMIT);
     let typed = state.query.trim();
     if let Ok(rule) = ForwardRule::parse(typed) {
         let taken = forwards.iter().any(|(r, _)| r.local == rule.local);
@@ -166,7 +173,7 @@ pub fn rows(state: &PortsState, forwards: &[(ForwardRule, String)]) -> Vec<(Stri
 
 /// The first ports from `port` up that nothing here listens on (127.0.0.1). A port below 1024 needs
 /// root here, so its search starts at `port + 10000` (22 → 10022).
-fn free_here(port: u16) -> Vec<u16> {
+pub(crate) fn free_here(port: u16) -> Vec<u16> {
     let start = if port < 1024 { port + 10000 } else { port };
     (start..=start.saturating_add(100))
         .filter(|p| robotou_remote::forward::local_port_free(*p))
@@ -418,6 +425,7 @@ impl App {
             KeyCode::Enter => return self.forward_chosen(st, choosing),
             KeyCode::Up => choosing.step(-1),
             KeyCode::Down => choosing.step(1),
+            KeyCode::Tab => choosing.set_selected(choosing.selected()),
             KeyCode::Backspace => {
                 choosing.text.pop();
                 choosing.untouched = false;
@@ -474,6 +482,15 @@ impl App {
         let list = rows(&st, &self.forward_rows());
         match key.code {
             KeyCode::Esc => return,
+            KeyCode::Tab => {
+                if let Some((_, action)) = list.get(st.selected) {
+                    st.query = match action {
+                        PortAction::Forward(rule) => rule.clone(),
+                        PortAction::ForwardPort(port) | PortAction::Stop(port) => port.to_string(),
+                    };
+                    st.selected = 0;
+                }
+            }
             KeyCode::Enter => {
                 if let Some((_, action)) = list.get(st.selected).cloned() {
                     match action {

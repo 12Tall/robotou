@@ -790,7 +790,10 @@ impl App {
         }
         if let Mode::Ports(state) = &mut self.mode {
             // The forwards' states change too (starting, up, retrying): redraw now and then.
-            dirty |= state.poll();
+            if state.poll() {
+                self.remote.known_ports = state.listening.clone();
+                dirty = true;
+            }
         }
         dirty |= self.tell_on_a_thread(robotou_server::local::why_on_a_thread());
         dirty |= self.poll_palette();
