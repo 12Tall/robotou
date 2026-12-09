@@ -155,7 +155,7 @@ pub fn render(frame: &mut Frame, screen: Rect, state: &PaletteState) -> (Rect, V
 /// Row `i` as a line `width` cells wide: label, detail dimmed, key at the right.
 fn row_line(state: &PaletteState, i: usize, width: usize) -> Line<'static> {
     let row = &state.rows[i];
-    let selected = i == state.selected;
+    let selected = i == state.selected && !state.path_unhighlighted;
     let base = if selected {
         Style::default().fg(Color::Black).bg(Color::Cyan)
     } else {

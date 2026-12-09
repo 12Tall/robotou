@@ -169,6 +169,7 @@ pub fn expand(text: &str) -> PathBuf {
 
 /// Folders to complete `typed` with on the command line: the folders in its parent whose name
 /// starts with what follows the last slash, written as typed (`~/pro` → `~/projects/`).
+#[cfg(test)]
 pub fn folder_completions(typed: &str, limit: usize) -> Vec<String> {
     let typed = typed.trim_matches('"');
     let (dir_text, prefix) = match typed.rfind(['/', '\\']) {
@@ -492,6 +493,10 @@ impl App {
         }
         if let Err(err) = self.save_now() {
             self.notify(t!("session not saved: {err}", err));
+        }
+        if let Some(pane) = self.panes.get_mut(&self.docks.terminal) {
+            pane.detach_host_terminals(deadline);
+            pane.wait_host_terminals(deadline);
         }
         self.lsp.shutdown_all();
         self.workspace_changed();

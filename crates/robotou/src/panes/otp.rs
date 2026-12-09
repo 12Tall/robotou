@@ -22,7 +22,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use robotou_core::clipboard::Clipboard;
 use robotou_core::i18n::tr;
-use robotou_core::path_complete::{self, Completion};
+use robotou_core::suggest::{Action as SuggestAction, SuggestionList};
 use robotou_core::t;
 use robotou_core::{Ctx, Handled, Pane, PaneKind};
 use robotou_otp::{
@@ -100,8 +100,8 @@ impl Input {
 enum Prompt {
     Filter,
     Add(Input),
-    /// The path of the file to import, and the matches the last Tab listed.
-    ImportPath(Input, Option<Completion>),
+    /// The local file to import and its shared suggestion list.
+    ImportPath(Input, SuggestionList),
     ImportPassword(ImportFile, Input),
     /// Delete the entry at this vault index? `y` deletes.
     Delete(usize),
@@ -506,25 +506,38 @@ impl OtpPane {
                     open.prompt = Some(Prompt::Add(input));
                 }
             }
-            Prompt::ImportPath(mut input, mut listed) => {
-                if key.code == KeyCode::Tab {
-                    listed = complete_import_path(&mut input, listed);
-                    open.prompt = Some(Prompt::ImportPath(input, listed));
-                } else if enter {
-                    let path = expand_home(input.text.trim());
-                    match ImportFile::read(&path) {
-                        Ok(file @ ImportFile::Encrypted(_)) => {
-                            open.prompt = Some(Prompt::ImportPassword(file, Input::secret()));
+            Prompt::ImportPath(mut input, mut suggestions) => {
+                if key.code == KeyCode::Char(' ') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                    refresh_import_path(&input, &mut suggestions, false);
+                    open.prompt = Some(Prompt::ImportPath(input, suggestions));
+                } else {
+                    match suggestions.key(key) {
+                        SuggestAction::Accept(candidate) => {
+                            input.text = Zeroizing::new(candidate.value);
+                            refresh_import_path(&input, &mut suggestions, candidate.folder);
+                            open.prompt = Some(Prompt::ImportPath(input, suggestions));
                         }
-                        Ok(file) => self.start_import(file, Zeroizing::new(String::new())),
-                        Err(e) => self.warn(format!("{e}")),
-                    }
-                } else if !esc {
-                    // An edit makes the listed matches stale.
-                    if !input.key(key) {
-                        open.prompt = Some(Prompt::ImportPath(input, listed));
-                    } else {
-                        open.prompt = Some(Prompt::ImportPath(input, None));
+                        SuggestAction::Consumed => {
+                            open.prompt = Some(Prompt::ImportPath(input, suggestions));
+                        }
+                        SuggestAction::Ignored if enter => {
+                            let path = expand_home(input.text.trim());
+                            match ImportFile::read(&path) {
+                                Ok(file @ ImportFile::Encrypted(_)) => {
+                                    open.prompt =
+                                        Some(Prompt::ImportPassword(file, Input::secret()));
+                                }
+                                Ok(file) => self.start_import(file, Zeroizing::new(String::new())),
+                                Err(e) => self.warn(format!("{e}")),
+                            }
+                        }
+                        SuggestAction::Ignored if !esc => {
+                            if input.key(key) {
+                                refresh_import_path(&input, &mut suggestions, false);
+                            }
+                            open.prompt = Some(Prompt::ImportPath(input, suggestions));
+                        }
+                        SuggestAction::Ignored => {}
                     }
                 }
             }
@@ -572,7 +585,12 @@ impl OtpPane {
             KeyCode::Enter | KeyCode::Char('c') => self.copy_selected(),
             KeyCode::Char('/') => open.prompt = Some(Prompt::Filter),
             KeyCode::Char('a') => open.prompt = Some(Prompt::Add(Input::default())),
-            KeyCode::Char('i') => open.prompt = Some(Prompt::ImportPath(Input::default(), None)),
+            KeyCode::Char('i') => {
+                open.prompt = Some(Prompt::ImportPath(
+                    Input::default(),
+                    SuggestionList::default(),
+                ))
+            }
             KeyCode::Char('d') => {
                 if let Some(i) = Self::selected(open) {
                     open.prompt = Some(Prompt::Delete(i));
@@ -658,25 +676,12 @@ impl OtpPane {
                     Some(Prompt::Add(input)) => {
                         ask(&mut lines, tr("Add (otpauth:// URI or setup key):"), input);
                     }
-                    Some(Prompt::ImportPath(input, listed)) => {
+                    Some(Prompt::ImportPath(input, _)) => {
                         ask(
                             &mut lines,
                             tr("Import file (Ente export, plain or encrypted; otpauth:// list):"),
                             input,
                         );
-                        if let Some(listed) = listed {
-                            const SHOWN: usize = 8;
-                            for name in listed.candidates.iter().take(SHOWN) {
-                                lines.push(Line::styled(format!("  {name}"), dim));
-                            }
-                            if listed.candidates.len() > SHOWN {
-                                let more = listed.candidates.len() - SHOWN;
-                                lines.push(Line::styled(
-                                    format!("  {}", t!("+{more} more", more)),
-                                    dim,
-                                ));
-                            }
-                        }
                     }
                     Some(Prompt::ImportPassword(_, input)) => {
                         ask(&mut lines, tr("Password of the encrypted export:"), input);
@@ -766,22 +771,13 @@ impl Default for OtpPane {
     }
 }
 
-/// Tab in the import path: completes it, or, pressed again on the same matches, puts in the next
-/// one. Returns the matches to list.
-fn complete_import_path(input: &mut Input, listed: Option<Completion>) -> Option<Completion> {
-    if let Some(listed) = listed.filter(|l| !l.candidates.is_empty()) {
-        let current = input.text.strip_prefix(listed.dir.as_str());
-        let at = current.and_then(|name| listed.candidates.iter().position(|c| c == name));
-        if current.is_some() {
-            let next = at.map_or(0, |at| (at + 1) % listed.candidates.len());
-            *input.text = format!("{}{}", listed.dir, listed.candidates[next]);
-            return Some(listed);
-        }
-    }
+fn refresh_import_path(input: &Input, suggestions: &mut SuggestionList, after_folder: bool) {
     let cwd = std::env::current_dir().unwrap_or_default();
-    let completion = path_complete::complete(&input.text, &cwd);
-    *input.text = completion.text.clone();
-    (!completion.candidates.is_empty()).then_some(completion)
+    if after_folder {
+        suggestions.path_after_folder(&input.text, &cwd, false);
+    } else {
+        suggestions.path(&input.text, &cwd, false);
+    }
 }
 
 /// `~/x` is the home folder's `x`.
@@ -850,6 +846,17 @@ impl Pane for OtpPane {
             (Some(row), Some(open)) => render_rows(area, buf, lines, row, &mut open.cursor),
             _ => render_text(area, buf, lines),
         }
+        let cursor = robotou_core::caret::position(buf, area);
+        if let (Some(cursor), Some(open)) = (cursor, self.open_mut()) {
+            if let Some(Prompt::ImportPath(_, suggestions)) = &mut open.prompt {
+                suggestions.render(
+                    area,
+                    Rect::new(area.x, cursor.y, area.width, 1),
+                    (area.x, area.y),
+                    buf,
+                );
+            }
+        }
     }
 
     fn handle_key(&mut self, key: KeyEvent, _ctx: &mut Ctx) -> Handled {
@@ -916,6 +923,19 @@ impl Pane for OtpPane {
 
     /// The codes take clicks and the wheel while no prompt is open; a double click copies.
     fn handle_mouse(&mut self, ev: MouseEvent, ctx: &mut Ctx) -> Handled {
+        if let Some(open) = self.open_mut() {
+            if let Some(Prompt::ImportPath(input, suggestions)) = &mut open.prompt {
+                match suggestions.mouse(&ev) {
+                    SuggestAction::Accept(candidate) => {
+                        input.text = Zeroizing::new(candidate.value);
+                        refresh_import_path(input, suggestions, candidate.folder);
+                        return Handled::Yes;
+                    }
+                    SuggestAction::Consumed => return Handled::Yes,
+                    SuggestAction::Ignored => {}
+                }
+            }
+        }
         let (_, selected_line) = self.lines();
         let Some(open) = self.open_mut() else {
             return Handled::No;
@@ -938,6 +958,11 @@ impl Pane for OtpPane {
 
     fn tick(&mut self) -> bool {
         let mut dirty = self.follow_keyring();
+        if let Some(open) = self.open_mut() {
+            if let Some(Prompt::ImportPath(input, suggestions)) = &mut open.prompt {
+                dirty |= suggestions.poll(&input.text);
+            }
+        }
         if let State::Unlocking(rx, typed) = &self.state {
             match rx.try_recv() {
                 Ok(Ok((mut vault, errors))) => {
@@ -1026,9 +1051,17 @@ impl Pane for OtpPane {
         let pairs: &[(&str, &str)] = match &self.state {
             State::Open(open) => match open.prompt {
                 Some(Prompt::Delete(_)) => &[("y", "delete"), ("other", "keep")],
-                Some(Prompt::ImportPath(..)) => {
-                    &[("Tab", "complete"), ("Enter", "ok"), ("Esc", "cancel")]
-                }
+                Some(Prompt::ImportPath(_, ref suggestions)) if suggestions.is_open() => &[
+                    ("↑↓", "choose"),
+                    ("Tab", "fill in"),
+                    ("Enter", "choose"),
+                    ("Esc", "close"),
+                ],
+                Some(Prompt::ImportPath(..)) => &[
+                    ("Ctrl+Space", "complete"),
+                    ("Enter", "ok"),
+                    ("Esc", "cancel"),
+                ],
                 Some(_) => &[("Enter", "ok"), ("Esc", "cancel")],
                 None => &[
                     ("Enter", "copy"),
@@ -1404,7 +1437,7 @@ mod tests {
     }
 
     #[test]
-    fn tab_completes_the_import_path_lists_matches_and_cycles_through_them() {
+    fn shared_import_suggestions_take_a_row_and_a_second_tab_does_not_enter_a_folder() {
         let dir = tempfile::tempdir().unwrap();
         let mut p = unlocked(dir.path());
         let exports = dir.path().join("exports");
@@ -1420,10 +1453,6 @@ mod tests {
         )
         .unwrap();
         let tab = || key(KeyCode::Tab);
-        typed(&mut p, "i");
-        typed(&mut p, &format!("{}/exp", dir.path().display()));
-        p.handle_key(tab(), &mut Ctx::new());
-        let base = format!("{}/exports/", dir.path().display());
         let field = |p: &OtpPane| match &p.state {
             State::Open(open) => match &open.prompt {
                 Some(Prompt::ImportPath(input, _)) => input.text.to_string(),
@@ -1431,24 +1460,40 @@ mod tests {
             },
             _ => panic!("not open"),
         };
-        assert_eq!(field(&p), base, "one match: the folder, with a slash");
-        typed(&mut p, "e");
+        let list_open = |p: &OtpPane| {
+            matches!(
+                &p.state,
+                State::Open(open)
+                    if matches!(&open.prompt, Some(Prompt::ImportPath(_, list)) if list.is_open())
+            )
+        };
+        let wait_list = |p: &mut OtpPane| {
+            for _ in 0..500 {
+                p.tick();
+                if list_open(p) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            panic!("no path suggestions: {}", text(p));
+        };
+
+        typed(&mut p, "i");
+        typed(&mut p, &format!("{}/exp", dir.path().display()));
+        wait_list(&mut p);
         p.handle_key(tab(), &mut Ctx::new());
-        assert_eq!(field(&p), format!("{base}ente-"), "their common start");
-        let shown = text(&p);
-        assert!(
-            shown.contains("ente-a.txt") && shown.contains("ente-b.txt"),
-            "{shown}"
-        );
+        let base = format!("{}/exports/", dir.path().display());
+        assert_eq!(field(&p), base, "Tab takes the highlighted folder");
+        wait_list(&mut p);
+        p.handle_key(tab(), &mut Ctx::new());
+        assert_eq!(field(&p), base, "the folder's children start unhighlighted");
+
+        typed(&mut p, "ente-a");
+        wait_list(&mut p);
         p.handle_key(tab(), &mut Ctx::new());
         assert_eq!(field(&p), format!("{base}ente-a.txt"));
-        p.handle_key(tab(), &mut Ctx::new());
-        assert_eq!(field(&p), format!("{base}ente-b.txt"), "the next one");
-        typed(&mut p, "x");
-        assert!(!text(&p).contains("ente-a.txt"), "an edit drops the list");
-        p.handle_key(key(KeyCode::Backspace), &mut Ctx::new());
         enter(&mut p);
         p.settle();
-        assert!(text(&p).contains("Bee"), "{}", text(&p));
+        assert!(text(&p).contains("A (a)"), "{}", text(&p));
     }
 }

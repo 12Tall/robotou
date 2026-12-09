@@ -33,6 +33,13 @@ pub fn is_in(span: &Span) -> bool {
     span.style.add_modifier.contains(MARK)
 }
 
+/// The first marked cell in `area`, without changing the buffer.
+pub fn position(buf: &Buffer, area: Rect) -> Option<Position> {
+    area.intersection(buf.area)
+        .positions()
+        .find(|at| buf[*at].modifier.contains(MARK))
+}
+
 /// The first marked cell in `area`. The marks are gone afterwards, and the cells drawn as without a
 /// cursor.
 pub fn take(buf: &mut Buffer, area: Rect) -> Option<Position> {

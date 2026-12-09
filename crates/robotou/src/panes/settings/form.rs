@@ -13,6 +13,7 @@ use ratatui::{
     widgets::{Paragraph, Widget},
 };
 use robotou_core::i18n::{pad, tr};
+use robotou_core::suggest::{Action as SuggestAction, SuggestionList};
 use robotou_core::t;
 use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, Table, Value};
 use unicode_width::UnicodeWidthStr;
@@ -182,6 +183,7 @@ pub struct Form {
     value_x: u16,
     /// Why the file could not be read as settings, shown instead of the rows' values.
     pub problem: Option<String>,
+    suggestions: SuggestionList,
 }
 
 const LABEL_WIDTH: usize = 24;
@@ -199,6 +201,7 @@ impl Form {
             targets: Vec::new(),
             value_x: 0,
             problem: None,
+            suggestions: SuggestionList::default(),
         };
         form.reload(text);
         form
@@ -219,6 +222,7 @@ impl Form {
         self.problem = problem;
         self.rows = rows(&table, text);
         self.editing = None;
+        self.suggestions.close();
         self.armed = false;
         self.selected = self.selected.min(self.rows.len().saturating_sub(1));
         if !self.selectable(self.selected) {
@@ -273,6 +277,7 @@ impl Form {
         if let Some(i) = found {
             self.selected = i;
             self.editing = None;
+            self.suggestions.close();
         }
         found.is_some()
     }
@@ -285,16 +290,37 @@ impl Form {
     }
 
     pub fn handle_key(&mut self, key: &KeyEvent) -> Outcome {
+        if self.editing.is_some() && self.selected_takes_path() {
+            if key.code == KeyCode::Char(' ') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                self.refresh_path(false);
+                return Outcome::None;
+            }
+            match self.suggestions.key(key) {
+                SuggestAction::Accept(candidate) => {
+                    self.editing = Some(Input::new(&candidate.value));
+                    self.refresh_path(candidate.folder);
+                    return Outcome::None;
+                }
+                SuggestAction::Consumed => return Outcome::None,
+                SuggestAction::Ignored => {}
+            }
+        }
         if let Some(input) = &mut self.editing {
+            let mut edited = false;
             match key.code {
-                KeyCode::Esc => self.editing = None,
+                KeyCode::Esc => {
+                    self.editing = None;
+                    self.suggestions.close();
+                }
                 KeyCode::Enter => return self.commit(),
                 KeyCode::Backspace if input.cursor > 0 => {
                     input.cursor -= 1;
                     input.text.remove(input.cursor);
+                    edited = true;
                 }
                 KeyCode::Delete if input.cursor < input.text.len() => {
                     input.text.remove(input.cursor);
+                    edited = true;
                 }
                 KeyCode::Left => input.cursor = input.cursor.saturating_sub(1),
                 KeyCode::Right => input.cursor = (input.cursor + 1).min(input.text.len()),
@@ -302,8 +328,12 @@ impl Form {
                 KeyCode::End => input.cursor = input.text.len(),
                 KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                     input.insert(&c.to_string());
+                    edited = true;
                 }
                 _ => {}
+            }
+            if edited && self.selected_takes_path() {
+                self.refresh_path(false);
             }
             return Outcome::None;
         }
@@ -328,6 +358,31 @@ impl Form {
             _ => return Outcome::Ignored,
         }
         Outcome::None
+    }
+
+    fn selected_takes_path(&self) -> bool {
+        matches!(
+            self.selected_field().map(|field| field.path.as_slice()),
+            Some([.., Seg::Key(key)]) if key == "api_key_file"
+        )
+    }
+
+    fn refresh_path(&mut self, after_folder: bool) {
+        let Some(input) = &self.editing else {
+            return;
+        };
+        let text = input.string();
+        let cwd = std::env::current_dir().unwrap_or_default();
+        if after_folder {
+            self.suggestions.path_after_folder(&text, &cwd, false);
+        } else {
+            self.suggestions.path(&text, &cwd, false);
+        }
+    }
+
+    pub fn poll(&mut self) -> bool {
+        let text = self.editing.as_ref().map(Input::string).unwrap_or_default();
+        self.suggestions.poll(&text)
     }
 
     /// Enter, Space or a click on the selected row.
@@ -399,6 +454,7 @@ impl Form {
 
     /// Enter after typing: the typed value, checked against the row's control.
     fn commit(&mut self) -> Outcome {
+        self.suggestions.close();
         let Some(input) = self.editing.take() else {
             return Outcome::None;
         };
@@ -460,6 +516,17 @@ impl Form {
     }
 
     pub fn handle_mouse(&mut self, ev: &MouseEvent) -> Outcome {
+        if self.editing.is_some() && self.selected_takes_path() {
+            match self.suggestions.mouse(ev) {
+                SuggestAction::Accept(candidate) => {
+                    self.editing = Some(Input::new(&candidate.value));
+                    self.refresh_path(candidate.folder);
+                    return Outcome::None;
+                }
+                SuggestAction::Consumed => return Outcome::None,
+                SuggestAction::Ignored => {}
+            }
+        }
         match ev.kind {
             MouseEventKind::ScrollDown => {
                 self.step(3);
@@ -476,6 +543,7 @@ impl Form {
                 let again = row == self.selected;
                 if !again {
                     self.editing = None;
+                    self.suggestions.close();
                     self.armed = false;
                 }
                 self.selected = row;
@@ -525,6 +593,7 @@ impl Form {
             self.scroll = self.selected + 1 - visible;
         }
         self.value_x = (area.x + LABEL_WIDTH as u16).saturating_sub(origin.0);
+        let mut suggestion_field = None;
         for (n, i) in (self.scroll..self.rows.len()).take(visible).enumerate() {
             let y = area.y + (top + n) as u16;
             let selected = i == self.selected;
@@ -537,6 +606,14 @@ impl Form {
                 ),
                 Row::Field(field) => {
                     self.targets.push((y.saturating_sub(origin.1), i));
+                    if selected && self.editing.is_some() && self.selected_takes_path() {
+                        suggestion_field = Some(Rect::new(
+                            area.x + LABEL_WIDTH as u16,
+                            y,
+                            area.width.saturating_sub(LABEL_WIDTH as u16),
+                            1,
+                        ));
+                    }
                     field_line(field, selected, focused, self.editing.as_ref(), area.width)
                 }
                 Row::Button(text, _, button) => {
@@ -568,10 +645,22 @@ impl Form {
             lines.push(line);
         }
         Paragraph::new(lines).render(area, buf);
+        if let Some(field) = suggestion_field {
+            let screen = Rect::new(
+                origin.0,
+                origin.1,
+                area.right().saturating_sub(origin.0),
+                area.bottom().saturating_sub(origin.1),
+            );
+            self.suggestions.render(screen, field, origin, buf);
+        }
     }
 
     /// The keys, for the pane's hint line.
     pub fn keys(&self) -> String {
+        if let Some(hints) = self.suggestions.hints() {
+            return hints;
+        }
         if self.editing.is_some() {
             return t!("Enter saves · Esc cancels");
         }
@@ -1320,6 +1409,70 @@ mod tests {
         assert!(out.contains("root = \"/srv/q\""), "{out}");
         let out = apply(&out, &Change::RemoveHost(0)).unwrap();
         assert!(!out.contains("hosts"), "{out}");
+    }
+
+    #[test]
+    fn the_key_file_setting_uses_path_suggestions_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_file = dir.path().join("provider.key");
+        std::fs::write(&key_file, "secret").unwrap();
+        let mut form = Form::new("[mcp.web]\nurl = 'https://example.test'\n");
+        assert!(form.select("mcp.web.api_key_file"));
+        form.handle_key(&KeyEvent::from(KeyCode::Enter));
+        for c in dir.path().join("prov").display().to_string().chars() {
+            form.handle_key(&KeyEvent::from(KeyCode::Char(c)));
+        }
+        let start = std::time::Instant::now();
+        while !form.poll() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(5));
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(form.suggestions.is_open());
+        form.handle_key(&KeyEvent::from(KeyCode::Tab));
+        let expected = key_file.display().to_string();
+        assert_eq!(
+            form.editing.as_ref().map(Input::string).as_deref(),
+            Some(expected.as_str())
+        );
+    }
+
+    #[test]
+    fn clicking_another_setting_invalidates_pending_path_suggestions() {
+        let mut form = Form::new("[mcp.web]\nurl = 'https://example.test'\n");
+        assert!(form.select("mcp.web.api_key_file"));
+        form.handle_key(&KeyEvent::from(KeyCode::Enter));
+
+        let gate = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let worker = gate.clone();
+        form.suggestions.request(true, move || {
+            worker.wait();
+            vec![robotou_core::suggest::Candidate {
+                value: "late".into(),
+                label: "late".into(),
+                folder: false,
+            }]
+        });
+        let other = form
+            .rows
+            .iter()
+            .position(|row| matches!(row, Row::Field(field) if field.label == "language"))
+            .unwrap();
+        form.targets = vec![(3, other)];
+        form.handle_mouse(&MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 0,
+            row: 3,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(form.selected, other);
+        assert!(form.editing.is_none());
+
+        gate.wait();
+        for _ in 0..20 {
+            assert!(!form.poll());
+            assert!(!form.suggestions.is_open());
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
     }
 
     #[test]

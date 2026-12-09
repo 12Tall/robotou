@@ -682,7 +682,7 @@ impl Pane for SettingsPane {
         self.editor.handle_key(key, ctx)
     }
     fn tick(&mut self) -> bool {
-        self.wizard.as_mut().is_some_and(|w| w.poll())
+        self.wizard.as_mut().is_some_and(|w| w.poll()) | self.form.poll()
     }
     fn handle_event(&mut self, ev: &PaneEvent, ctx: &mut Ctx) {
         let result = match ev {

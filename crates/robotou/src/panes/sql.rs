@@ -486,7 +486,7 @@ impl SqlPane {
         if self.busy() || self.confirm_write {
             bail!(t!("wait for the operation to finish first"));
         }
-        self.wizard = Some(wizard::Wizard::new());
+        self.wizard = Some(wizard::Wizard::new(!self.remote));
         Ok(())
     }
 
@@ -500,6 +500,7 @@ impl SqlPane {
             &path,
             entry.is_some_and(|e| e.read_only),
             entry.and_then(|e| e.color.as_deref()),
+            !self.remote,
         ));
         Ok(())
     }
@@ -511,7 +512,11 @@ impl SqlPane {
         if typed.is_empty() {
             bail!(t!("enter the database file"));
         }
-        let path = PathBuf::from(typed);
+        let path = if self.remote {
+            PathBuf::from(typed)
+        } else {
+            robotou_core::cmdline::expand_home(typed)
+        };
         // Not a file here: the app opens it, from the remote workspace's host when it is one
         // there (or says it is not found).
         let local = if path.is_absolute() {
@@ -1488,7 +1493,7 @@ impl SqlPane {
         if path.is_empty() {
             bail!(usage);
         }
-        let path = PathBuf::from(path);
+        let path = robotou_core::cmdline::expand_home(&path);
         let path = if path.is_absolute() {
             path
         } else {
@@ -1641,6 +1646,11 @@ impl SqlPane {
     /// one is reopened (dropping writable mode); a new one is added beside the others, which
     /// stay open.
     fn open_database(&mut self, path: PathBuf, create: bool) -> Result<()> {
+        let path = if self.remote {
+            path
+        } else {
+            robotou_core::cmdline::expand_home(&path.to_string_lossy())
+        };
         let path = if path.is_absolute() {
             path
         } else {
@@ -2859,8 +2869,13 @@ impl Pane for SqlPane {
     }
 
     fn handle_mouse(&mut self, mut ev: MouseEvent, ctx: &mut Ctx) -> Handled {
+        if let Some(form) = self.wizard.as_mut() {
+            if form.mouse(&ev) {
+                return Handled::Yes;
+            }
+            return Handled::Yes;
+        }
         if self.confirm_write
-            || self.wizard.is_some()
             || self.params.is_some()
             || self.confirm_save.is_some()
             || self.cell_edit.is_some()
@@ -3025,6 +3040,7 @@ impl Pane for SqlPane {
 
     fn tick_ctx(&mut self, ctx: &mut Ctx) -> bool {
         let mut changed = self.editor.tick();
+        changed |= self.wizard.as_mut().is_some_and(wizard::Wizard::poll);
         if let Some((command, arg)) = self.handoff.take() {
             ctx.run(command, vec![arg]);
             changed = true;

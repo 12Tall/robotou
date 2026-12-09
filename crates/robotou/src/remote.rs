@@ -1426,6 +1426,7 @@ impl App {
             terminals: ws
                 .terminals
                 .iter()
+                .filter(|name| self.terminal_has(name))
                 .filter_map(|name| terminal_extra(&ws.key, name))
                 .collect(),
         })
@@ -1434,38 +1435,63 @@ impl App {
     /// `quit` in a remote workspace: its terminals on the host end too (best effort, through
     /// the host's server), and are not reopened at the next start.
     pub(crate) fn end_remote_terminals(&mut self, deadline: std::time::Instant) {
-        let Some(ws) = self.remote.workspace.as_mut() else {
-            return;
+        let (mut names, link) = self.remote.workspace.as_mut().map_or_else(
+            || (Vec::new(), None),
+            |ws| {
+                let names = ws
+                    .terminals
+                    .drain(..)
+                    .filter_map(|name| terminal_extra(&ws.key, &name))
+                    .map(|extra| {
+                        host_session_name(
+                            &ws.key,
+                            &ws.root,
+                            (!extra.is_empty()).then_some(extra.as_str()),
+                        )
+                    })
+                    .collect();
+                (names, ws.file_ops.host_link())
+            },
+        );
+        let worker_names = if let Some(pane) = self.panes.get_mut(&self.docks.terminal) {
+            names.extend(pane.host_terminal_sessions());
+            pane.end_host_terminals(deadline)
+        } else {
+            Vec::new()
         };
-        let names: Vec<String> = ws
-            .terminals
-            .drain(..)
-            .filter_map(|name| terminal_extra(&ws.key, &name))
-            .map(|extra| {
-                host_session_name(
-                    &ws.key,
-                    &ws.root,
-                    (!extra.is_empty()).then_some(extra.as_str()),
-                )
-            })
+        let worker_names: std::collections::HashSet<String> = worker_names.into_iter().collect();
+        let names: std::collections::HashSet<String> = names
+            .into_iter()
+            .filter(|name| !worker_names.contains(name))
             .collect();
-        let Some(link) = ws.file_ops.host_link() else {
-            return;
-        };
-        // Waited for, since robotou exits next, but not for long: a host that does not answer
-        // keeps the sessions.
-        let (done, ended) = std::sync::mpsc::channel::<()>();
-        std::thread::spawn(move || {
-            let _done = done;
+
+        // Hidden sessions are all asked before anything is waited for. Live tabs own their names
+        // until their queued input has gone; every other name gets its own kill worker.
+        let ended = link.filter(|_| !names.is_empty()).map(|link| {
+            let count = names.len();
+            let (done, ended) = std::sync::mpsc::channel::<()>();
             for name in names {
-                if let Err(e) = link.try_with_once(|c| c.kill(&name)) {
-                    tracing::warn!("ending {name} on the host: {e}");
+                let (link, done) = (link.clone(), done.clone());
+                std::thread::spawn(move || {
+                    if let Err(e) = link.try_with_once(|c| c.kill(&name)) {
+                        tracing::warn!("ending {name} on the host: {e}");
+                    }
+                    let _ = done.send(());
+                });
+            }
+            (ended, count)
+        });
+
+        if let Some(pane) = self.panes.get(&self.docks.terminal) {
+            pane.wait_host_terminals(deadline);
+        }
+        if let Some((ended, count)) = ended {
+            for _ in 0..count {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() || ended.recv_timeout(left).is_err() {
+                    break;
                 }
             }
-        });
-        let left = deadline.saturating_duration_since(std::time::Instant::now());
-        if !left.is_zero() {
-            let _ = ended.recv_timeout(left);
         }
     }
 

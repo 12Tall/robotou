@@ -136,7 +136,7 @@ impl SqlPane {
             self.tree.area = Rect::default();
             return;
         }
-        if let Some(form) = &self.wizard {
+        if let Some(form) = &mut self.wizard {
             form.draw(
                 Rect::new(
                     area.x,
