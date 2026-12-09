@@ -39,8 +39,8 @@ tool window from section 5.7, and the mouse support from section 4.3. LSP stays 
   labels), subject, relative date. Loads the first 500 commits. Enter shows that commit's diff.
 - Changes: grouped by folder like JetBrains, single-child folder chains joined (`crates/robotou-core/src/`).
   Staged and unstaged sections. Keys: Space stage/unstage, Enter diff, F4 open file, Left/Right fold,
-  `v` flat/tree toggle, Ctrl+K commit (opens the command line prefilled `/commit `), Ctrl+Shift+K push
-  (fallback Alt+K). `/commit <message>` and `/push` work anywhere.
+  `v` flat/tree toggle, Ctrl+K commit (opens the command line prefilled `/commit `), Ctrl+Shift+K push.
+  `/commit <message>` and `/push` work anywhere.
 - Diffs open as read-only buffers in the editor (`diff` highlighting: added green, removed red, hunk headers
   cyan), titled `diff: <path>` or `<hash>`.
 - Refreshes on focus, after any git command, and every 5 s while visible.

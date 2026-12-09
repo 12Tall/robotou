@@ -705,8 +705,9 @@ impl EditorPane {
         }
     }
 
-    /// Editing keys. Returns `No` for keys the editor does not use, such as Alt+arrows.
-    fn key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
+    /// Keys taken by an open bar or popup before bindings. Esc with several cursors goes first:
+    /// it closes the popups and keeps only the main cursor, as before bars took their keys.
+    fn priority_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
         if key.code == KeyCode::Esc
             && self
                 .active_buffer()
@@ -721,19 +722,38 @@ impl EditorPane {
         if self.hover.is_some() && self.hover_key(key) {
             return Handled::Yes;
         }
-        if let Some(handled) = self.popup_key(key, ctx) {
-            return handled;
-        }
-        if let Some(handled) = self.snippet_key(&key) {
+        if let Some(handled) = self.language_popup_key(key, ctx) {
             return handled;
         }
         if self.goto.is_some() {
-            return self.goto_key(key, ctx);
+            return self.goto_key(key, ctx).unwrap_or(Handled::No);
         }
         if self.find.open {
-            if let Some(handled) = self.find_key(key, ctx) {
-                return handled;
-            }
+            return self.find_key(key, ctx).unwrap_or(Handled::No);
+        }
+        Handled::No
+    }
+
+    fn priority_paste(&mut self, text: &str) -> Handled {
+        if let Some(rename) = self.rename.as_mut() {
+            rename.extend(text.chars().filter(|c| !c.is_control()));
+            return Handled::Yes;
+        }
+        if let Some(goto) = self.goto.as_mut() {
+            goto.extend(text.chars().filter(|c| c.is_ascii_digit() || *c == ':'));
+            return Handled::Yes;
+        }
+        if self.find.open {
+            self.edit_field(|field| field.extend(text.chars().filter(|c| !c.is_control())));
+            return Handled::Yes;
+        }
+        Handled::No
+    }
+
+    /// Editing keys. Returns `No` for keys the editor does not use, such as Alt+arrows.
+    fn key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
+        if let Some(handled) = self.snippet_key(&key) {
+            return handled;
         }
         let before = self.active_buffer().map_or(0, Buffer::version);
         let snippet = self.snippet_before();
@@ -1235,7 +1255,32 @@ impl Pane for EditorPane {
         if self.buffers.is_empty() {
             return Handled::No;
         }
+        self.hover = None;
         self.key(key, ctx)
+    }
+
+    fn popup_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
+        if self.buffers.is_empty() {
+            return Handled::No;
+        }
+        let handled = self.priority_key(key, ctx);
+        // A key the open bar or popup took is input like any other: a second Ctrl+F4 after it
+        // asks again before throwing changes away.
+        if handled == Handled::Yes {
+            self.close_armed = None;
+        }
+        handled
+    }
+
+    fn popup_paste(&mut self, text: &str, _ctx: &mut Ctx) -> Handled {
+        if self.buffers.is_empty() {
+            return Handled::No;
+        }
+        let handled = self.priority_paste(text);
+        if handled == Handled::Yes {
+            self.close_armed = None;
+        }
+        handled
     }
 
     fn handle_event(&mut self, ev: &PaneEvent, ctx: &mut Ctx) {
@@ -1657,7 +1702,10 @@ mod tests {
 
     fn press(pane: &mut EditorPane, code: KeyCode, mods: KeyModifiers) -> Ctx {
         let mut ctx = Ctx::new();
-        pane.handle_key(KeyEvent::new(code, mods), &mut ctx);
+        let key = KeyEvent::new(code, mods);
+        if pane.popup_key(key, &mut ctx) == Handled::No {
+            pane.handle_key(key, &mut ctx);
+        }
         ctx
     }
 
@@ -2635,7 +2683,10 @@ mod find_tests {
 
     fn press(pane: &mut EditorPane, code: KeyCode, mods: KeyModifiers) -> Ctx {
         let mut ctx = Ctx::new();
-        pane.handle_key(KeyEvent::new(code, mods), &mut ctx);
+        let key = KeyEvent::new(code, mods);
+        if pane.popup_key(key, &mut ctx) == Handled::No {
+            pane.handle_key(key, &mut ctx);
+        }
         ctx
     }
 

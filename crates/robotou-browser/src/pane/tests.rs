@@ -11,7 +11,7 @@ use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::Rect;
-use robotou_core::{Ctx, Pane, PaneEvent, Request};
+use robotou_core::{Ctx, Handled, Pane, PaneEvent, Request};
 
 use super::*;
 use crate::testing::{install_test_agent, serve, Reply, Req};
@@ -89,7 +89,10 @@ fn route(req: &Req) -> Reply {
 
 fn key(pane: &mut BrowserPane, code: KeyCode, mods: KeyModifiers) -> Ctx {
     let mut ctx = Ctx::new();
-    pane.handle_key(KeyEvent::new(code, mods), &mut ctx);
+    let key = KeyEvent::new(code, mods);
+    if pane.popup_key(key, &mut ctx) == Handled::No {
+        pane.handle_key(key, &mut ctx);
+    }
     ctx
 }
 

@@ -4,7 +4,7 @@
 
 A new workspace shows the files tree and the editor. Git, the terminal and the agent are
 hidden until you open them: click `git`, `term` or `agent` at the right of the tab bar, or use
-Alt+F12 for the terminal. Panes are separated by a line; the focused pane's title is highlighted.
+Alt+4 (or Alt+F12) for the terminal. Panes are separated by a line; the focused pane's title is highlighted.
 
 | Action | Key / command |
 | --- | --- |
@@ -16,23 +16,26 @@ Alt+F12 for the terminal. Panes are separated by a line; the focused pane's titl
 | Pane sub-tabs | Alt+Left / Alt+Right |
 | Open file | Ctrl+Shift+N, or `open <path>` |
 | Find / replace | Ctrl+F / Ctrl+R |
-| Find a text in the project's files, here or on a host; Enter on a line opens it | Ctrl+Shift+F, or `project find <text>` (`project find --regex <pattern>`) |
-| Preview and replace a text across project files, here or on a host | Edit → Replace in files, or `project replace [--regex] <text> --with <new text>` |
+| Find a text in the project's files, here or on a host; Enter on a line opens it | Ctrl+Shift+F; Alt+3 returns to the open results, or starts a search |
+| Preview and replace a text across project files, here or on a host | Ctrl+Shift+R (fallback Alt+Shift+R), Edit → Replace in files, or `project replace [--regex] <text> --with <new text>` |
 | Save file | Ctrl+S |
 | It changed on disk since you opened it, so it was not saved: save yours over it | `editor overwrite` |
 | The same: take the file on disk instead (undo brings yours back) | `editor revert` |
-| Toggle terminal | Alt+F12 |
-| Files / git / agent panel: show and focus; again hides it | Alt+1 / Alt+9 / Alt+0 |
+| Toggle terminal | Alt+4 or Alt+F12 |
+| Files / Sessions / git / agent: show and focus; again hides it where it can | Alt+1 / Alt+2 / Alt+9 / Alt+0 |
 | Problems / Debug | Alt+6 / Alt+5 |
+| New terminal / connect to a host / new agent chat | Alt+Shift+T / Alt+Shift+C / Alt+Shift+A |
 | Hide every panel (editor only); again brings them back | Ctrl+Shift+F12 (`panels`) |
 | Recent files (in the editor) | Ctrl+E |
 | Open a folder, a host, a recent workspace or a session | Alt+O (`workspaces`), or the File menu |
 | Open a folder / its parent | `workspace open <folder>` / `workspace parent` (folders are offered as you type) |
 | What you changed: this file (unsaved edits, then since the last commit), or everything | Alt+D (`changes`); again on the diff for every file |
+| Commit / push (the palette asks or waits for Enter before doing it) | Ctrl+K / Ctrl+Shift+K; both stay in the shell in a terminal. If Shift is not reported, open the palette, type `git push`, then press Enter |
+| Zoom the focused pane / show the last messages | Alt+Z / Alt+M |
 | Save session | `session save [session]` |
-| Quit, ending its terminals | `quit` (editor: Ctrl+Shift+Q or Alt+Q) |
+| Quit, ending its terminals | Alt+Q (also Ctrl+Shift+Q); Ctrl+Q shows documentation in the editor and goes to the pane elsewhere |
 | Quit, leaving its terminals running (`robotou` resumes) | `detach` (Ctrl+Alt+D) |
-| Show bindings | `keys` |
+| Show bindings | Alt+K (`keys`) |
 
 `project find <text>` lists the project's lines with that text, up to 1000. Capitals matter only when the text
 has one. It reads the files as they are saved, and leaves out what `.gitignore` does, files over 1 MiB
@@ -64,10 +67,16 @@ preset = "vscode"   # default: "jetbrains"
 | Replace / close file / back, forward | Ctrl+H / Ctrl+W / Alt+Left, Alt+Right |
 | Terminal / files / git panel / Problems | Ctrl+` (or Alt+F12) / Ctrl+B or Ctrl+Shift+E / Ctrl+Shift+G / Ctrl+Shift+M |
 | Next / previous problem | F8 / Shift+F8 |
+| New terminal / connect to a host | Alt+Shift+T / Alt+Shift+C |
+| Replace in files | Alt+Shift+R (Ctrl+Shift+R is kept for VS Code's refactor key) |
+| Commit | Ctrl+K outside the editor and terminal; the editor keeps hover |
+| Last messages / all shortcuts | Alt+M / Alt+K |
+| Quit | Ctrl+Q or Alt+Q, including in the terminal |
+| No built-in key outside the git panel because the VS Code key clashes | Push (Ctrl+Shift+K), new agent chat (Shift+Alt+A), zoom (Alt+Z) |
 
-Find (Ctrl+F), go to line (Ctrl+G), the debug keys and robotou's own keys are the same in both.
-In the terminal, Ctrl+B, Ctrl+P and Ctrl+W stay the shell's. `keymap.toml` applies over either
-preset.
+Find (Ctrl+F), go to line (Ctrl+G), the debug keys and the remaining robotou keys are the same in both.
+The VS Code preset leaves every Alt+number key unbound. In the terminal, Ctrl+B, Ctrl+P,
+Ctrl+W and the git keys stay in the shell. `keymap.toml` applies over either preset.
 
 The top row starts with the menus **File, Edit, View, Go, Run, Help**: click a word, or press
 Alt+F, Alt+E, Alt+V, Alt+G, Alt+U (Run) or Alt+H (in the terminal Alt+F stays the shell's). In a
@@ -206,7 +215,7 @@ in that pane, and a dimmed one does not apply now:
 | Agent | `+` new chat, `■` stop the reply |
 
 Some terminals cannot tell Ctrl+Shift+letter from Ctrl+letter; Alt+N and Alt+A open the palette
-there.
+there. For push, open the palette, type `git push`, then press Enter.
 
 ### Workspaces
 
@@ -343,7 +352,8 @@ it points to preview and download instead. HTML, unknown kinds, executables and 
 Alt+9 (or `git` in the top row) shows it: the log and the changes, a click on `log` or `changes`
 in its first row (or Alt+←/→) switches between them. In the changes, Space stages or unstages the
 selected file, folder or section, Enter (or a double click) shows the diff, F4 opens the file,
-`v` switches between folders and a flat list, Ctrl+K commits and Ctrl+Shift+K pushes. Delete
+`v` switches between folders and a flat list. In the JetBrains preset Ctrl+K commits and
+Ctrl+Shift+K pushes; while this panel is focused Alt+K pushes in either preset. Delete
 throws away a change that is not staged, after a second Delete: the file goes back to what the
 index has, and a new file is deleted. In the log, Enter (or a double click) shows the commit.
 A right click selects the row under the pointer and opens the panel's menu for it. Resting the
