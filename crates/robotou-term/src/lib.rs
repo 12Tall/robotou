@@ -789,10 +789,15 @@ impl TerminalPane {
             return;
         };
         let text = session.screen_with(|screen| selection.text(screen));
+        self.copy_text(&text, ctx);
+    }
+
+    /// Puts `text` on the clipboard and says so.
+    fn copy_text(&mut self, text: &str, ctx: &mut Ctx) {
         if text.is_empty() {
             return;
         }
-        let copied = self.clipboard.set(&text);
+        let copied = self.clipboard.set(text);
         let count = text.chars().count();
         let what = if count == 1 {
             t!("copied 1 character")
@@ -1427,13 +1432,20 @@ impl Pane for TerminalPane {
             ctx.run("panel.hide_terminal", Vec::new());
             changed = true;
         }
+        let mut copies = Vec::new();
         for (index, session) in self.sessions.iter_mut().enumerate() {
             if session.take_dirty() {
                 changed = true;
                 if index != self.active {
                     session.unread = true;
                 }
+                copies.extend(session.take_copies());
             }
+        }
+        // A program that copies with OSC 52 (Claude Code, vim, tmux) selected with the mouse
+        // itself: its copy goes where robotou's own copies go.
+        if let Some(text) = copies.pop() {
+            self.copy_text(&text, ctx);
         }
         changed
     }

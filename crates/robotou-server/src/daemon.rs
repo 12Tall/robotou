@@ -250,7 +250,10 @@ const CURSOR_QUERY: &[u8] = b"\x1b[6n";
 /// Feeds `bytes` to the screen; the bytes to pass on to clients (without the queries the server
 /// answers) and the answers to type into the session. A query cut in two by the reads is passed
 /// on, for the client's terminal to answer.
-pub fn take_queries(parser: &mut vt100::Parser, bytes: &[u8]) -> (Vec<u8>, Vec<u8>) {
+pub fn take_queries<C: vt100::Callbacks>(
+    parser: &mut vt100::Parser<C>,
+    bytes: &[u8],
+) -> (Vec<u8>, Vec<u8>) {
     let mut shown = Vec::with_capacity(bytes.len());
     let mut answers = Vec::new();
     let mut rest = bytes;
