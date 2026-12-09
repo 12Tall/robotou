@@ -3,7 +3,7 @@
 //! machine (M10-4).
 
 use std::io::{self, Read, Write};
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;

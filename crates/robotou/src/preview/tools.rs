@@ -281,7 +281,16 @@ fn builtin_commands(kind: Kind, ext: &str, file: &str) -> Vec<(String, Vec<Strin
 
 const HOST_OFFICE_SCRIPT: &str = r#"set -eu
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/robotou-office.XXXXXX")
-trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+cleanup() {
+    status=$?
+    trap - EXIT HUP INT TERM
+    rm -rf "$tmp" || :
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 mkdir "$tmp/out" "$tmp/profile"
 input=$1
 name=${input##*/}
@@ -292,10 +301,18 @@ for office in soffice libreoffice; do
         "-env:UserInstallation=file://$tmp/profile" --convert-to pdf --outdir "$tmp/out" "$input" >/dev/null 2>&1 || continue
     [ -f "$pdf" ] || continue
     if command -v pdftotext >/dev/null 2>&1; then
-        exec pdftotext -layout -- "$pdf" -
+        if pdftotext -layout -- "$pdf" -; then
+            exit 0
+        else
+            exit $?
+        fi
     fi
     if command -v mutool >/dev/null 2>&1; then
-        exec mutool draw -F txt -- "$pdf"
+        if mutool draw -F txt -- "$pdf"; then
+            exit 0
+        else
+            exit $?
+        fi
     fi
     exit 69
 done
@@ -860,6 +877,45 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn host_office_command(tools: &Path, temp: &Path, input: &Path) -> Command {
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", HOST_OFFICE_SCRIPT, "robotou-office"])
+            .arg(input)
+            .env("PATH", path_with_system_tools(tools))
+            .env("TMPDIR", temp);
+        command
+    }
+
+    #[cfg(unix)]
+    fn assert_host_office_temp_removed(temp: &Path) {
+        let left = fs::read_dir(temp)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect::<Vec<_>>();
+        assert!(
+            left.is_empty(),
+            "host office temporary files remain: {left:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    fn host_office_fixture(pdf_converter: &str) -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let temp = dir.path().join("temp");
+        fs::create_dir(&temp).unwrap();
+        tool(
+            dir.path(),
+            "soffice",
+            "while [ \"$1\" != --outdir ]; do shift; done; out=$2; shift 2; file=$1; name=${file##*/}; touch \"$out/${name%.*}.pdf\"",
+        );
+        tool(dir.path(), "pdftotext", pdf_converter);
+        let input = dir.path().join("report.odt");
+        fs::write(&input, b"PK\x03\x04").unwrap();
+        (dir, temp, input)
+    }
+
+    #[cfg(unix)]
     #[test]
     fn fake_pdf_tool_is_chosen_and_strange_names_are_one_argument() {
         let dir = tempfile::tempdir().unwrap();
@@ -971,6 +1027,65 @@ mod tests {
         let preview = convert(&source, &Settings::default(), &AtomicBool::new(false)).unwrap();
         assert_eq!(preview.text, "host-office");
         assert!(!preview.converted_here);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn host_office_script_removes_its_folder_after_success() {
+        let (dir, temp, input) = host_office_fixture("printf office-text");
+
+        let output = host_office_command(dir.path(), &temp, &input)
+            .output()
+            .unwrap();
+
+        assert!(output.status.success(), "{:?}", output.status);
+        assert_eq!(output.stdout, b"office-text");
+        assert_host_office_temp_removed(&temp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn host_office_script_removes_its_folder_after_converter_failure() {
+        let (dir, temp, input) = host_office_fixture("exit 23");
+
+        let status = host_office_command(dir.path(), &temp, &input)
+            .status()
+            .unwrap();
+
+        assert_eq!(status.code(), Some(23));
+        assert_host_office_temp_removed(&temp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn host_office_script_removes_its_folder_after_a_signal() {
+        use std::os::unix::process::CommandExt;
+
+        let (dir, temp, input) = host_office_fixture(
+            "printf started > \"$ROBOTOU_TEST_STARTED\"; while :; do sleep 1; done",
+        );
+        let started = dir.path().join("started");
+        let mut command = host_office_command(dir.path(), &temp, &input);
+        command
+            .env("ROBOTOU_TEST_STARTED", &started)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0);
+        let mut child = command.spawn().unwrap();
+        let until = Instant::now() + Duration::from_secs(20);
+        while !started.exists() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(started.exists());
+        assert!(fs::read_dir(&temp).unwrap().next().is_some());
+
+        let status = Command::new("/bin/kill")
+            .args(["-TERM", "--", &format!("-{}", child.id())])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(!child.wait().unwrap().success());
+        assert_host_office_temp_removed(&temp);
     }
 
     #[cfg(unix)]

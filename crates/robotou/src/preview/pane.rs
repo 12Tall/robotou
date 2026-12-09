@@ -443,7 +443,7 @@ impl Pane for PreviewPane {
 
     fn handle_event(&mut self, ev: &PaneEvent, _ctx: &mut Ctx) {
         if let PaneEvent::FilesChanged(path) = ev {
-            self.changed = path.as_ref().is_none_or(|path| {
+            self.changed |= path.as_ref().is_none_or(|path| {
                 path == &self.source.path || robotou_core::same_file(path, &self.source.path)
             });
         }
@@ -591,12 +591,14 @@ impl Pane for PreviewPane {
     fn prepare_close(&mut self) {
         if let Some(job) = self.job.take() {
             job.stop();
+            self.result = Some(Err(t!("preview stopped")));
         }
     }
 
     fn prepare_close_before(&mut self, deadline: Instant) {
         if let Some(job) = self.job.take() {
             job.stop_before(deadline);
+            self.result = Some(Err(t!("preview stopped")));
         }
     }
 }
@@ -662,6 +664,38 @@ mod tests {
             &mut Ctx::new(),
         );
         assert!(pane.changed);
+    }
+
+    #[test]
+    fn an_unrelated_change_does_not_clear_a_remote_preview_warning() {
+        let mut pane = finished_pane("one\n", false);
+        pane.source.remote = true;
+        pane.handle_event(
+            &PaneEvent::FilesChanged(Some(pane.source.path.clone())),
+            &mut Ctx::new(),
+        );
+        pane.handle_event(
+            &PaneEvent::FilesChanged(Some(PathBuf::from("another-file.txt"))),
+            &mut Ctx::new(),
+        );
+        assert!(pane.changed);
+    }
+
+    #[test]
+    fn an_abandoned_close_shows_that_the_preview_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.txt");
+        fs::write(&path, "text\n").unwrap();
+        let mut pane = PreviewPane::new(
+            Source::local(path, direct_spawner(None)),
+            Settings::default(),
+        );
+
+        pane.prepare_close();
+
+        assert!(pane.job.is_none());
+        assert_eq!(pane.result, Some(Err(t!("preview stopped"))));
+        assert!(!pane.wants_esc());
     }
 
     #[test]
