@@ -128,11 +128,20 @@ impl Client {
             stderr,
             process,
         } = started;
-        if let Some(stderr) = stderr {
+        // What the server writes to stderr goes to the log, and its last lines to the status
+        // when it stops: a missing runtime or a crash says so.
+        let tail = stderr.map(|stderr| {
+            let tail = StderrTail::default();
+            let (done, ended) = channel();
             let program = program.to_string();
-            thread::spawn(move || forward_stderr(&program, stderr));
-        }
-        let mut client = Client::from_io_mapped(id, stdout, stdin, events, map);
+            let kept = tail.clone();
+            thread::spawn(move || {
+                forward_stderr(&program, stderr, &kept);
+                let _ = done.send(());
+            });
+            (tail, ended)
+        });
+        let mut client = Client::from_io_inner(id, stdout, stdin, events, map, tail);
         client.child = Some(process);
         client
     }
@@ -156,11 +165,22 @@ impl Client {
         events: Sender<(ClientId, Incoming)>,
         map: Option<std::sync::Arc<crate::remote::UriMap>>,
     ) -> Client {
+        Client::from_io_inner(id, reader, writer, events, map, None)
+    }
+
+    fn from_io_inner(
+        id: ClientId,
+        reader: Box<dyn Read + Send>,
+        writer: Box<dyn Write + Send>,
+        events: Sender<(ClientId, Incoming)>,
+        map: Option<std::sync::Arc<crate::remote::UriMap>>,
+        tail: Option<(StderrTail, Receiver<()>)>,
+    ) -> Client {
         let (outgoing, outgoing_rx) = channel::<Value>();
         let out_map = map.clone();
         thread::spawn(move || write_loop(outgoing_rx, writer, out_map));
         let replies = outgoing.clone();
-        thread::spawn(move || read_loop(id, reader, &replies, &events, map));
+        thread::spawn(move || read_loop(id, reader, &replies, &events, map, tail));
         Client {
             id,
             outgoing: Some(outgoing),
@@ -291,11 +311,50 @@ fn write_loop(
     }
 }
 
-fn forward_stderr(program: &str, stderr: impl Read) {
-    for line in BufReader::new(stderr).lines() {
-        match line {
-            Ok(line) => tracing::debug!(server = program, "{line}"),
-            Err(_) => break,
+/// The last lines a server wrote to stderr, for the status when it stops.
+#[derive(Clone, Default)]
+struct StderrTail(std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<String>>>);
+
+impl StderrTail {
+    /// Lines kept, and characters kept of each.
+    const LINES: usize = 6;
+    const WIDTH: usize = 200;
+
+    fn push(&self, line: &str) {
+        let line = line.trim();
+        if line.is_empty() {
+            return;
+        }
+        let mut kept: String = line.chars().take(Self::WIDTH).collect();
+        if kept.len() < line.len() {
+            kept.push('…');
+        }
+        let mut lines = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if lines.len() == Self::LINES {
+            lines.pop_front();
+        }
+        lines.push_back(kept);
+    }
+
+    fn text(&self) -> String {
+        let lines = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        lines.iter().cloned().collect::<Vec<_>>().join(" │ ")
+    }
+}
+
+fn forward_stderr(program: &str, stderr: impl Read, tail: &StderrTail) {
+    // Lossy: a server's message in another encoding still shows.
+    let mut reader = BufReader::new(stderr);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                let text = String::from_utf8_lossy(&line);
+                tracing::debug!(server = program, "{}", text.trim_end());
+                tail.push(&text);
+            }
         }
     }
 }
@@ -306,6 +365,7 @@ fn read_loop(
     replies: &Sender<Value>,
     events: &Sender<(ClientId, Incoming)>,
     map: Option<std::sync::Arc<crate::remote::UriMap>>,
+    tail: Option<(StderrTail, Receiver<()>)>,
 ) {
     let mut reader = BufReader::new(reader);
     let reason = loop {
@@ -322,6 +382,17 @@ fn read_loop(
             Ok(None) => break t!("the server closed its output"),
             Err(err) => break t!("could not read from the server: {err}", err),
         }
+    };
+    // Its last words, once its stderr has ended too (a host's may come a moment later).
+    let reason = match tail {
+        Some((tail, ended)) => {
+            let _ = ended.recv_timeout(std::time::Duration::from_millis(500));
+            match tail.text() {
+                said if said.is_empty() => reason,
+                said => format!("{reason}: {said}"),
+            }
+        }
+        None => reason,
     };
     let _ = events.send((id, Incoming::Closed { reason }));
 }
@@ -539,6 +610,33 @@ mod tests {
         let reply = framing::read_message(&mut server_in).unwrap().unwrap();
         assert_eq!(reply["error"]["code"], -32601);
         assert!(matches!(next(&events), Incoming::Request { .. }));
+    }
+
+    /// A server that cannot start (here: its runtime is missing) and exits says why in the
+    /// reason, from the last lines of its stderr; long lines are cut.
+    #[cfg(unix)]
+    #[test]
+    fn a_server_that_exits_reports_the_end_of_its_stderr() {
+        let (events_tx, events) = channel();
+        let script = format!(
+            "echo starting >&2; echo '{long}' >&2; \
+             echo '/usr/bin/env: node: No such file or directory' >&2; exit 127",
+            long = "x".repeat(500)
+        );
+        let argv = ["sh".to_string(), "-c".to_string(), script];
+        let _client = Client::spawn(4, &argv, Path::new("."), events_tx).unwrap();
+        match next(&events) {
+            Incoming::Closed { reason } => {
+                assert!(reason.contains("closed"), "{reason}");
+                assert!(
+                    reason.ends_with("/usr/bin/env: node: No such file or directory"),
+                    "{reason}"
+                );
+                assert!(reason.contains("starting"), "{reason}");
+                assert!(reason.len() < 600, "long lines are cut: {reason}");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
     }
 
     #[test]
