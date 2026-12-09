@@ -668,6 +668,42 @@ fn workspace_edits_from_apply_edit_and_rename() {
 }
 
 #[test]
+fn remote_install_status_binds_the_language_in_every_locale() {
+    use robotou_core::i18n::{with_lang, Lang};
+
+    for (lang, expected) in [
+        (Lang::En, "installing the python server…"),
+        (Lang::ZhCn, "正在安装 python 服务器…"),
+        (Lang::Ja, "python サーバーをインストール中…"),
+    ] {
+        with_lang(lang, || {
+            let root = project(&format!("remote-install-status-{}", lang.code()));
+            let remote = crate::RemoteInstaller {
+                platform: crate::install::Platform::new("linux", "x86_64"),
+                install: Arc::new(|_, _| Ok("/host/data/lsp/pyright/1.1.396".into())),
+                resolve: Arc::new(|_, _, _| Ok(None)),
+                uninstall: Arc::new(|_| Ok(())),
+            };
+            let mut manager = LspManager::with_spawner(
+                LspConfig::defaults(),
+                root.clone(),
+                Box::new(|_, _, _, _| panic!("no local server")),
+            );
+            manager.set_remote_with_installer(
+                root,
+                Box::new(|_, _, _, _| panic!("installation does not launch a server")),
+                Some(remote),
+            );
+
+            manager.install("python");
+            assert!(manager.poll().iter().any(
+                |reply| matches!(reply, LspReply::Status { message } if message.as_str() == expected)
+            ));
+        });
+    }
+}
+
+#[test]
 fn remote_missing_default_server_is_offered_and_installs_on_the_host() {
     let root = project("remote-install-question");
     let installs = Arc::new(AtomicUsize::new(0));

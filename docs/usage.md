@@ -926,11 +926,31 @@ the LSP `languageId`.
 
 A server already on PATH always wins. If a default server is missing, robotou asks once for that
 language: **Install** installs this one, **Always** also installs later missing servers without
-asking, and **Never** stops asking for this language. npm and Go are used only when already
-installed, into robotou's own data folder; runtimes, global packages and sudo are never used.
-Nothing is downloaded or installed before an affirmative answer. Set `[lsp] install = "ask"`,
-`"always"` or `"never"`, and `[lsp.<language>] install = false`, in Settings or `config.toml`.
-A custom `[lsp.<language>] command = [...]` is never replaced; `enabled = false` disables it.
+asking, and **Never** stops asking for this language. Nothing is downloaded or installed before an
+affirmative answer. Set `[lsp] install = "ask"`, `"always"` or `"never"`, and
+`[lsp.<language>] install = false`, in Settings or `config.toml`. A custom
+`[lsp.<language>] command = [...]` is never replaced; `enabled = false` disables it.
+
+Package installation runs on the machine where the language server will run and publishes only
+inside robotou's data folder. Go must already be on that installer's PATH. For npm on Unix,
+robotou first uses a usable `node` and `npm` pair from the installer's PATH. Otherwise it supports
+an already-installed fnm **default** selected by `FNM_DIR`, or by fnm's conventional user data
+location; it follows only the `aliases/default` runtime and does not scan other installed versions.
+The selected Node path is kept with private, runtime-aware launchers, so the installed server can
+start later with a minimal PATH and without fnm shell initialization. This npm discovery and
+launcher setup changes only child process environments; it does not source shell startup files,
+edit shell dotfiles, install a Node runtime or fnm, use sudo, or install global npm packages. Other Node version managers and
+platform-specific layouts are not implied by this support. If discovery fails, the error means the
+installer's environment could not find usable tools; install them yourself or arrange that
+environment, rather than assuming npm is absent from the whole machine.
+
+In a remote workspace, npm and Go installation requires a host robotou server with package-install
+support. An older server reports that missing capability separately from an npm/Go discovery
+failure and suggests either installing the language server manually or upgrading with
+`remote server install`. Upgrading is not required for pinned release servers, whose verified
+copy/download fallback remains available. Do not upgrade unconditionally just to retry discovery:
+an upgrade stops the hosted robotou server and terminates terminals it is hosting (kept jobs
+continue), so first distinguish an old-server capability error from a missing-tool error.
 
 `lsp` lists every default and its state. `lsp install <language>`, `lsp uninstall <language>`,
 `lsp cancel <language>` and `lsp restart` are available from the palette. Installation runs in the
