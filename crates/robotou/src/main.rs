@@ -207,15 +207,18 @@ fn main() -> Result<()> {
             workspaces::Switch {
                 session: workspaces::session_for_folder(&folder),
                 folder: Some(folder),
+                select: None,
             }
         }
         (None, Some(session)) => workspaces::Switch {
             session: session.clone(),
             folder: None,
+            select: None,
         },
         (None, None) => workspaces::Switch {
             session: workspaces::last_session(),
             folder: None,
+            select: None,
         },
     };
     if session_path(&next.session).is_none() {
@@ -250,6 +253,9 @@ fn main() -> Result<()> {
             }
         }
         let mut app = persist::start(&next.session, fresh, local_link.clone());
+        if let Some(path) = next.select.take() {
+            app.broadcast(&robotou_core::PaneEvent::FilesChanged(Some(path)));
+        }
         fresh = false;
         workspaces::set_last_session(&next.session);
         workspaces::remember(workspaces::Place::Local(app.files_root()));

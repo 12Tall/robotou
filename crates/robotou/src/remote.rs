@@ -45,6 +45,8 @@ pub(crate) struct PendingOpen {
     key: String,
     /// The root on the host; the home directory when `None`.
     root: Option<String>,
+    /// A direct child to select after the workspace opens.
+    select: Option<String>,
     /// Host terminals restored with a resumed session, consumed only by this opening.
     terminals: Vec<String>,
 }
@@ -840,6 +842,7 @@ impl App {
                 PendingOpen {
                     key: profile.id.clone(),
                     root: Some(profile.root.clone()),
+                    select: None,
                     terminals,
                 },
             ),
@@ -848,6 +851,7 @@ impl App {
                 PendingOpen {
                     key: target.to_string(),
                     root: None,
+                    select: None,
                     terminals,
                 },
             ),
@@ -867,6 +871,17 @@ impl App {
         }
         self.remote.pending_open = Some(pending);
         self.open_pending_workspace();
+    }
+
+    /// Opens a parent on the same host, through [`App::remote_open_at`], and selects its child.
+    pub(crate) fn remote_open_parent_at(&mut self, target: &str, root: String, child: String) {
+        self.remote_open_at(target, Some(root));
+        if let Some(pending) = &mut self.remote.pending_open {
+            pending.select = Some(child.clone());
+        }
+        if let Some(opening) = &mut self.remote.opening {
+            opening.pending.select = Some(child);
+        }
     }
 
     /// Connects to `destination`, replacing (and cancelling) any earlier connection. A remote
@@ -1009,7 +1024,12 @@ impl App {
             files,
             ..
         } = opening;
-        let PendingOpen { key, terminals, .. } = pending;
+        let PendingOpen {
+            key,
+            select,
+            terminals,
+            ..
+        } = pending;
         if self.replace_is_applying() {
             return Err(t!("replacements are still being applied"));
         }
@@ -1073,8 +1093,16 @@ impl App {
                 .collect(),
         };
         let file_ops = RemoteFileOps::new(files, cache_root.clone());
-        let tree =
-            robotou_files::FilesPane::with_remote_backend(&cache_root, file_ops.read_files());
+        let has_parent = crate::workspaces::remote_parent_root(&root, windows)
+            .is_ok_and(|parent| parent.is_some());
+        let mut tree = robotou_files::FilesPane::with_remote_backend(
+            &cache_root,
+            file_ops.read_files(),
+            has_parent,
+        );
+        if let Some(child) = select {
+            tree.reveal(cache_root.join(child));
+        }
         // Git through the host's server, on the files' connection.
         let git = match file_ops.host_link() {
             Some(link) => {

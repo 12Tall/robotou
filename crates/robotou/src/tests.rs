@@ -2004,6 +2004,61 @@ fn workspace_open_switches_to_the_folders_own_session() {
 }
 
 #[test]
+fn workspace_parent_asks_for_unsaved_text_then_selects_the_folder_left() {
+    let parent = tempfile::tempdir().unwrap();
+    let child = parent.path().join("child");
+    std::fs::create_dir(&child).unwrap();
+    let file = child.join("note.txt");
+    std::fs::write(&file, "saved\n").unwrap();
+    let mut app = App::new_with_root(&child);
+    app.open_file(file);
+    app.execute("editor.insert_text", vec!["unsaved ".into()])
+        .unwrap();
+
+    app.execute("workspace.parent", Vec::new()).unwrap();
+    assert!(app.switch_to.is_none());
+    assert!(
+        status_text(&app)
+            .unwrap_or_default()
+            .starts_with("unsaved files:"),
+        "the ordinary workspace warning is used"
+    );
+
+    app.execute("workspace.parent", Vec::new()).unwrap();
+    let switched = app.switch_to.expect("the second command switches");
+    assert_eq!(switched.folder.as_deref(), Some(parent.path()));
+    assert_eq!(switched.select.as_deref(), Some(child.as_path()));
+}
+
+#[test]
+fn workspace_parent_reports_a_top_or_an_unknown_root() {
+    let fixture = Fixture::new();
+    let backend = std::sync::Arc::new(robotou_core::workspace_fs::LocalBackend::new(
+        &fixture.root(),
+    ));
+    let mut app = App::new_default();
+    app.panes.insert(
+        app.docks.files,
+        Box::new(robotou_files::FilesPane::with_backend(
+            std::path::Path::new("/"),
+            backend.clone(),
+        )),
+    );
+    app.execute("workspace.parent", Vec::new()).unwrap();
+    assert_eq!(status_text(&app), Some("there is no parent folder"));
+
+    app.panes.insert(
+        app.docks.files,
+        Box::new(robotou_files::FilesPane::with_backend(
+            std::path::Path::new("relative"),
+            backend,
+        )),
+    );
+    app.execute("workspace.parent", Vec::new()).unwrap();
+    assert_eq!(status_text(&app), Some("the parent folder is not known"));
+}
+
+#[test]
 fn the_file_menu_of_the_top_row_has_the_workspace_entries() {
     let mut app = App::new_default();
     screen(&mut app);
@@ -2781,8 +2836,10 @@ fn a_pane_gives_the_tooltip_for_the_cell_under_the_pointer() {
     draw(&mut app);
     let files = app.docks.files;
     let inner = app.pane_inner(files).unwrap();
-    // The first row is the root: its full path.
+    // The first row is the parent, then the root with its full path.
     let tip = app.tooltip_at((inner.x + 2, inner.y)).unwrap();
+    assert_eq!(tip[0], "..");
+    let tip = app.tooltip_at((inner.x + 2, inner.y + 1)).unwrap();
     assert_eq!(tip[0], app.files_root().display().to_string());
     // On the border, nothing.
     assert_eq!(app.tooltip_at((inner.x + 2, inner.y - 1)), None);

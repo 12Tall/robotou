@@ -1749,6 +1749,7 @@ impl App {
             "workspace.pick" => self.open_workspace_picker(),
             "changes.show" => self.show_changes(),
             "workspace.open_prompt" => self.prompt_open_folder(),
+            "workspace.parent" => self.workspace_parent(),
             "workspace.open" => {
                 let text = args.join(" ");
                 if text.trim().is_empty() {
@@ -2569,6 +2570,8 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("workspace.open", "Workspaces: open a local folder")
             .slash("workspace open")
             .args("<folder>"),
+        CommandSpec::new("workspace.parent", "Workspaces: open the parent folder")
+            .slash("workspace parent"),
         CommandSpec::new(
             "remote.terminal",
             "Remote: a terminal on the host (kept by its server)",
