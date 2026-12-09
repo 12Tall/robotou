@@ -29,6 +29,8 @@ pub(crate) const START_TIMEOUT: Duration = Duration::from_secs(10);
 const START_AGAIN: Duration = Duration::from_secs(1);
 /// How long complete frames may drain after a write fails.
 const FAILED_WRITE_DRAIN: Duration = Duration::from_millis(500);
+/// How often an interruptible channel send checks whether it should stop waiting for credit.
+const SEND_POLL: Duration = Duration::from_millis(10);
 
 fn other(message: impl Into<String>) -> io::Error {
     io::Error::other(message.into())
@@ -163,6 +165,14 @@ impl Shared {
             lock(&self.replies).remove(&id);
         }
         sent
+    }
+
+    /// Stops delivering one channel locally. The server need not answer its close.
+    fn forget_channel(&self, id: u32) {
+        if let Some(end) = lock(&self.channels).remove(&id) {
+            end.window.close();
+        }
+        lock(&self.opened).remove(&id);
     }
 
     /// The reader reached the connection's end: every waiter hears it.
@@ -317,6 +327,12 @@ impl Client {
     /// Whether the connection has ended: every request on it fails.
     pub fn is_closed(&self) -> bool {
         self.shared.ended.load(Ordering::Relaxed)
+    }
+
+    /// Identifies this shared connection within the process.
+    #[doc(hidden)]
+    pub fn connection_id(&self) -> usize {
+        Arc::as_ptr(&self.shared) as usize
     }
 
     /// This client, starting programs and jobs in `environment` instead of the server's, which is
@@ -864,14 +880,18 @@ impl Client {
         rows: u16,
         cols: u16,
     ) -> io::Result<Attached> {
-        let (channel, _) = self.open(Op::Attach {
+        let (channel, reply) = self.open(Op::Attach {
             name: name.to_string(),
             cwd: cwd.to_string(),
             shell: shell.to_string(),
             rows,
             cols,
         })?;
-        Ok(Attached { channel })
+        let created = reply
+            .get("created")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        Ok(Attached { channel, created })
     }
 }
 
@@ -1023,13 +1043,34 @@ impl Channel {
 
     /// Sends `bytes`, waiting while the other end is behind. An error once the channel ended.
     pub fn send(&self, bytes: &[u8]) -> io::Result<()> {
-        for chunk in bytes.chunks(CHUNK) {
-            match self.window.take(chunk.len(), None) {
-                Taken::Yes => self.client.shared.send(&Frame::data(self.id, chunk))?,
-                Taken::Closed | Taken::TimedOut => return Err(other("the channel ended")),
-            }
+        if self.send_interruptibly(bytes, || true, |_| {})? {
+            Ok(())
+        } else {
+            unreachable!("an unconditional send cannot be interrupted")
         }
-        Ok(())
+    }
+
+    fn send_interruptibly(
+        &self,
+        bytes: &[u8],
+        mut keep_waiting: impl FnMut() -> bool,
+        mut sent: impl FnMut(usize),
+    ) -> io::Result<bool> {
+        for chunk in bytes.chunks(CHUNK) {
+            loop {
+                if !keep_waiting() {
+                    return Ok(false);
+                }
+                match self.window.take(chunk.len(), Some(SEND_POLL)) {
+                    Taken::Yes => break,
+                    Taken::TimedOut => continue,
+                    Taken::Closed => return Err(other("the channel ended")),
+                }
+            }
+            self.client.shared.send(&Frame::data(self.id, chunk))?;
+            sent(chunk.len());
+        }
+        Ok(true)
     }
 
     /// The next data or the end. `None` when the connection ended. Data received is handed back
@@ -1101,6 +1142,12 @@ impl Channel {
         self.client
             .shared
             .send(&Frame::close(self.id, &Closed::default()))
+    }
+
+    /// Ends the local reader too; this kind of channel gets no close answer from the server.
+    fn close_locally(&self) -> io::Result<()> {
+        self.client.shared.forget_channel(self.id);
+        self.close()
     }
 }
 
@@ -1228,12 +1275,30 @@ pub enum Incoming {
 #[derive(Clone)]
 pub struct Attached {
     channel: Channel,
+    created: bool,
 }
 
 impl Attached {
+    /// Whether this attachment made the session rather than finding it already running.
+    pub fn created(&self) -> bool {
+        self.created
+    }
+
     /// Types `bytes` into the session.
     pub fn input(&self, bytes: &[u8]) -> io::Result<()> {
         self.channel.send(bytes)
+    }
+
+    /// Types while `keep_waiting` permits waiting for flow-control credit. Returns false when
+    /// the wait was stopped before all bytes were sent.
+    #[doc(hidden)]
+    pub fn input_interruptibly(
+        &self,
+        bytes: &[u8],
+        keep_waiting: impl FnMut() -> bool,
+        sent: impl FnMut(usize),
+    ) -> io::Result<bool> {
+        self.channel.send_interruptibly(bytes, keep_waiting, sent)
     }
 
     /// Tells the session its new size.
@@ -1247,7 +1312,7 @@ impl Attached {
 
     /// Stops showing the session; it keeps running.
     pub fn detach(&self) {
-        let _ = self.channel.close();
+        let _ = self.channel.close_locally();
     }
 
     /// The next output or the session's end. `None` when the server went away or stopped

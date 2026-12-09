@@ -1896,7 +1896,15 @@ impl App {
                     self.run_on_terminal("term.end_kept", &[]);
                     self.end_remote_terminals(deadline);
                 } else {
-                    self.cancel_debug_start_before(deadline);
+                    // Both are told first, then share the wait.
+                    self.cancel_debug_start();
+                    if let Some(pane) = self.panes.get_mut(&self.docks.terminal) {
+                        pane.detach_host_terminals(deadline);
+                    }
+                    self.wait_for_cancelled_debug_starts_before(deadline);
+                    if let Some(pane) = self.panes.get_mut(&self.docks.terminal) {
+                        pane.wait_host_terminals(deadline);
+                    }
                     self.detached = true;
                 }
                 if let Some(connection) = self.remote.connection.as_mut() {
