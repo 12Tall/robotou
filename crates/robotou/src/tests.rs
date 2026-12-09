@@ -2197,6 +2197,28 @@ fn a_complete_palette_path_is_not_replaced_by_tab() {
 }
 
 #[test]
+fn a_complete_palette_folder_is_not_replaced_by_tab() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("parent");
+    std::fs::create_dir_all(folder.join("child")).unwrap();
+    let separator = std::path::MAIN_SEPARATOR;
+    let line = format!("workspace open {}{separator}", folder.display());
+    let mut app = App::new_default();
+    app.execute("cmdline.prefill", vec![line.clone()]).unwrap();
+    let start = Instant::now();
+    while !palette(&app).path_unhighlighted {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        app.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(palette_labels(&app)
+        .iter()
+        .any(|label| label.ends_with(&format!("child{separator}"))));
+    press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+    assert_eq!(palette(&app).text(), format!(">{line}"));
+}
+
+#[test]
 fn enter_runs_an_empty_path_argument_instead_of_filling_a_row() {
     let project = tempfile::tempdir().unwrap();
     std::fs::create_dir(project.path().join("alpha")).unwrap();

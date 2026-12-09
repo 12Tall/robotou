@@ -516,14 +516,16 @@ impl Form {
     }
 
     pub fn handle_mouse(&mut self, ev: &MouseEvent) -> Outcome {
-        match self.suggestions.mouse(ev) {
-            SuggestAction::Accept(candidate) => {
-                self.editing = Some(Input::new(&candidate.value));
-                self.refresh_path(candidate.folder);
-                return Outcome::None;
+        if self.editing.is_some() && self.selected_takes_path() {
+            match self.suggestions.mouse(ev) {
+                SuggestAction::Accept(candidate) => {
+                    self.editing = Some(Input::new(&candidate.value));
+                    self.refresh_path(candidate.folder);
+                    return Outcome::None;
+                }
+                SuggestAction::Consumed => return Outcome::None,
+                SuggestAction::Ignored => {}
             }
-            SuggestAction::Consumed => return Outcome::None,
-            SuggestAction::Ignored => {}
         }
         match ev.kind {
             MouseEventKind::ScrollDown => {
@@ -541,6 +543,7 @@ impl Form {
                 let again = row == self.selected;
                 if !again {
                     self.editing = None;
+                    self.suggestions.close();
                     self.armed = false;
                 }
                 self.selected = row;
@@ -1431,6 +1434,45 @@ mod tests {
             form.editing.as_ref().map(Input::string).as_deref(),
             Some(expected.as_str())
         );
+    }
+
+    #[test]
+    fn clicking_another_setting_invalidates_pending_path_suggestions() {
+        let mut form = Form::new("[mcp.web]\nurl = 'https://example.test'\n");
+        assert!(form.select("mcp.web.api_key_file"));
+        form.handle_key(&KeyEvent::from(KeyCode::Enter));
+
+        let gate = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let worker = gate.clone();
+        form.suggestions.request(true, move || {
+            worker.wait();
+            vec![robotou_core::suggest::Candidate {
+                value: "late".into(),
+                label: "late".into(),
+                folder: false,
+            }]
+        });
+        let other = form
+            .rows
+            .iter()
+            .position(|row| matches!(row, Row::Field(field) if field.label == "language"))
+            .unwrap();
+        form.targets = vec![(3, other)];
+        form.handle_mouse(&MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 0,
+            row: 3,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(form.selected, other);
+        assert!(form.editing.is_none());
+
+        gate.wait();
+        for _ in 0..20 {
+            assert!(!form.poll());
+            assert!(!form.suggestions.is_open());
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
     }
 
     #[test]

@@ -618,18 +618,10 @@ impl App {
                 .iter()
                 .any(|h| h.destination == rest.trim() || h.profile.as_deref() == Some(rest.trim()));
             st.typed_wins = host_typed || known;
-            let typed_folder = fragment_words(rest).get(1).map(|word| word.value.clone());
-            let values = self.remote_open_completions(choices, &head, rest, spaced);
-            st.path_unhighlighted |= typed_folder.as_deref().is_some_and(|typed| {
-                values
-                    .iter()
-                    .any(|(_, value, folder)| *folder && value == typed)
-            });
+            let (values, whole_folder) = self.remote_open_completions(choices, &head, rest, spaced);
+            st.path_unhighlighted |= whole_folder;
             st.rows = values
                 .into_iter()
-                .filter(|(_, value, folder)| {
-                    !*folder || typed_folder.as_deref().is_none_or(|typed| value != typed)
-                })
                 .map(|(line, label, folder)| Row {
                     group: Group::Values,
                     label,
@@ -710,8 +702,8 @@ impl App {
         before: &str,
         typed: &str,
         candidates: Vec<Candidate>,
+        whole: bool,
     ) {
-        let whole = candidates.iter().any(|candidate| candidate.value == typed);
         st.path_unhighlighted |= whole;
         st.rows = candidates
             .into_iter()
@@ -968,13 +960,17 @@ impl App {
         }
         let path_answer = match &mut self.mode {
             Mode::Palette(st) => st.path_context.clone().and_then(|context| {
-                st.path_suggestions
-                    .poll(&context.typed)
-                    .then(|| (context, st.path_suggestions.candidates().to_vec()))
+                st.path_suggestions.poll(&context.typed).then(|| {
+                    (
+                        context,
+                        st.path_suggestions.candidates().to_vec(),
+                        st.path_suggestions.is_whole_value(),
+                    )
+                })
             }),
             _ => None,
         };
-        if let Some((context, candidates)) = path_answer {
+        if let Some((context, candidates, whole)) = path_answer {
             if let Mode::Palette(mut st) = std::mem::take(&mut self.mode) {
                 self.set_palette_path_rows(
                     &mut st,
@@ -982,6 +978,7 @@ impl App {
                     &context.before,
                     &context.typed,
                     candidates,
+                    whole,
                 );
                 self.mode = Mode::Palette(st);
             }
@@ -1005,7 +1002,7 @@ impl App {
                     st.selected = selected;
                     st.arrowed = true;
                 }
-                st.path_unhighlighted = path_unhighlighted;
+                st.path_unhighlighted |= path_unhighlighted;
                 self.mode = Mode::Palette(st);
             }
         }
@@ -1164,7 +1161,11 @@ fn path_argument(id: &str, rest: &str) -> Option<PathArgument> {
         "files.upload" | "files.download" => {
             let (before, path) = match parsed.first().filter(|word| word.value == "--overwrite") {
                 Some(flag) => {
-                    let at = rest[flag.range.end..]
+                    let tail = &rest[flag.range.end..];
+                    if !tail.starts_with(char::is_whitespace) {
+                        return None;
+                    }
+                    let at = tail
                         .find(|c: char| !c.is_whitespace())
                         .map_or(rest.len(), |n| flag.range.end + n);
                     (rest[..at].to_string(), &rest[at..])
@@ -1177,7 +1178,11 @@ fn path_argument(id: &str, rest: &str) -> Option<PathArgument> {
             .then(|| make(String::new(), rest, false, PathSource::Workspace)),
         "files.move" => match parsed.iter().find(|word| word.value == "--into") {
             Some(flag) => {
-                let at = rest[flag.range.end..]
+                let tail = &rest[flag.range.end..];
+                if !tail.starts_with(char::is_whitespace) {
+                    return None;
+                }
+                let at = tail
                     .find(|c: char| !c.is_whitespace())
                     .map_or(rest.len(), |n| flag.range.end + n);
                 Some(make(
@@ -1191,7 +1196,11 @@ fn path_argument(id: &str, rest: &str) -> Option<PathArgument> {
         },
         "sql.export" => {
             let format = parsed.first()?;
-            let at = rest[format.range.end..]
+            let tail = &rest[format.range.end..];
+            if !tail.starts_with(char::is_whitespace) {
+                return None;
+            }
+            let at = tail
                 .find(|c: char| !c.is_whitespace())
                 .map_or(rest.len(), |n| format.range.end + n);
             Some(make(
@@ -1326,5 +1335,16 @@ mod path_tests {
         assert_eq!(exported.before, "csv ");
         assert_eq!(exported.typed, "");
         assert_eq!(exported.source, PathSource::LocalCwd);
+    }
+
+    #[test]
+    fn a_next_path_argument_needs_its_separator() {
+        assert!(path_argument("sql.export", "csv").is_none());
+        assert!(path_argument("files.move", "data --into").is_none());
+        assert!(path_argument("files.upload", "--overwrite").is_none());
+
+        assert!(path_argument("sql.export", "csv ").is_some());
+        assert!(path_argument("files.move", "data --into ").is_some());
+        assert!(path_argument("files.upload", "--overwrite ").is_some());
     }
 }

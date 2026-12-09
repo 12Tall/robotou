@@ -46,7 +46,13 @@ pub enum Action {
 struct Request {
     generation: u64,
     highlight: bool,
-    work: Box<dyn FnOnce() -> Vec<Candidate> + Send>,
+    work: Box<dyn FnOnce() -> Listing + Send>,
+}
+
+#[derive(Debug, Default)]
+struct Listing {
+    candidates: Vec<Candidate>,
+    whole: bool,
 }
 
 #[derive(Debug)]
@@ -54,6 +60,7 @@ struct Answer {
     generation: u64,
     candidates: Vec<Candidate>,
     highlight: bool,
+    whole: bool,
 }
 
 struct Worker {
@@ -79,10 +86,12 @@ impl Worker {
                 let Some(request) = work.lock().unwrap().take() else {
                     continue;
                 };
+                let listing = (request.work)();
                 let answer = Answer {
                     generation: request.generation,
-                    candidates: (request.work)(),
+                    candidates: listing.candidates,
                     highlight: request.highlight,
+                    whole: listing.whole,
                 };
                 if done.send(answer).is_err() {
                     break;
@@ -109,6 +118,7 @@ pub struct SuggestionList {
     selected: Option<usize>,
     moved: bool,
     open: bool,
+    whole: bool,
     scroll: usize,
     generation: u64,
     worker: Option<Worker>,
@@ -123,6 +133,7 @@ impl Clone for SuggestionList {
             selected: self.selected,
             moved: self.moved,
             open: self.open,
+            whole: self.whole,
             scroll: self.scroll,
             generation: self.generation,
             worker: None,
@@ -142,10 +153,16 @@ impl SuggestionList {
         &self.candidates
     }
 
+    /// Whether the typed text is already one whole value.
+    pub fn is_whole_value(&self) -> bool {
+        self.whole
+    }
+
     /// Closes only this list.
     pub fn close(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.open = false;
+        self.whole = false;
         self.moved = false;
         self.targets.clear();
     }
@@ -163,7 +180,7 @@ impl SuggestionList {
             .collect();
         candidates.sort_by(|a, b| value_order(a, b, &typed_lower));
         candidates.truncate(CANDIDATE_LIMIT);
-        self.install(candidates, true, typed);
+        self.install(candidates, true, typed, false);
     }
 
     /// Lists a local path on a worker. Relative paths use `cwd`; `~` uses HOME/USERPROFILE.
@@ -185,7 +202,7 @@ impl SuggestionList {
         after_folder: bool,
     ) {
         let typed = typed.to_string();
-        self.request(!after_folder, move || {
+        self.request_listing(!after_folder, move || {
             list_workspace_path(&typed, &*backend, folders_only)
         });
     }
@@ -199,7 +216,7 @@ impl SuggestionList {
     ) {
         let typed = typed.to_string();
         let cwd = cwd.to_path_buf();
-        self.request(highlight, move || list_path(&typed, &cwd, folders_only));
+        self.request_listing(highlight, move || list_path(&typed, &cwd, folders_only));
     }
 
     /// Starts arbitrary candidate work. One worker per field keeps only its newest queued job.
@@ -207,6 +224,17 @@ impl SuggestionList {
         &mut self,
         highlight: bool,
         work: impl FnOnce() -> Vec<Candidate> + Send + 'static,
+    ) {
+        self.request_listing(highlight, move || Listing {
+            candidates: work(),
+            whole: false,
+        });
+    }
+
+    fn request_listing(
+        &mut self,
+        highlight: bool,
+        work: impl FnOnce() -> Listing + Send + 'static,
     ) {
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
@@ -219,6 +247,7 @@ impl SuggestionList {
         self.candidates.clear();
         self.selected = None;
         self.open = false;
+        self.whole = false;
         self.moved = false;
         self.scroll = 0;
     }
@@ -234,17 +263,17 @@ impl SuggestionList {
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => return false,
             };
             if answer.generation == self.generation {
-                self.install(answer.candidates, answer.highlight, typed);
+                self.install(answer.candidates, answer.highlight, typed, answer.whole);
                 return true;
             }
         }
     }
 
-    fn install(&mut self, candidates: Vec<Candidate>, highlight: bool, typed: &str) {
-        let whole = candidates.iter().any(|c| c.value == typed);
+    fn install(&mut self, candidates: Vec<Candidate>, highlight: bool, typed: &str, whole: bool) {
+        self.whole = whole || candidates.iter().any(|c| c.value == typed);
         self.candidates = candidates;
         self.open = !self.candidates.is_empty();
-        self.selected = (self.open && highlight && !whole).then_some(0);
+        self.selected = (self.open && highlight && !self.whole).then_some(0);
         self.moved = false;
         self.scroll = 0;
     }
@@ -464,7 +493,7 @@ pub fn split_path<'a>(text: &'a str, separators: &[char]) -> (&'a str, &'a str, 
     (dir, name, separator)
 }
 
-fn list_path(text: &str, cwd: &Path, folders_only: bool) -> Vec<Candidate> {
+fn list_path(text: &str, cwd: &Path, folders_only: bool) -> Listing {
     let separators: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
     let (dir, typed, separator) = if text == "~" {
         ("~/", "", '/')
@@ -472,10 +501,15 @@ fn list_path(text: &str, cwd: &Path, folders_only: bool) -> Vec<Candidate> {
         split_path(text, separators)
     };
     let Some(folder) = folder_of(dir, cwd, separators) else {
-        return Vec::new();
+        return Listing::default();
     };
+    let whole = text.chars().last().is_some_and(|c| separators.contains(&c))
+        && std::fs::metadata(&folder).is_ok_and(|metadata| metadata.is_dir());
     let Ok(entries) = std::fs::read_dir(folder) else {
-        return Vec::new();
+        return Listing {
+            candidates: Vec::new(),
+            whole,
+        };
     };
     let smart_insensitive = cfg!(windows) || typed.chars().all(|c| !c.is_uppercase());
     let needle = if smart_insensitive {
@@ -523,22 +557,22 @@ fn list_path(text: &str, cwd: &Path, folders_only: bool) -> Vec<Candidate> {
     }
     found.sort_by(|a, b| value_order(a, b, &needle));
     found.truncate(CANDIDATE_LIMIT);
-    found
+    Listing {
+        candidates: found,
+        whole,
+    }
 }
 
-fn list_workspace_path(
-    text: &str,
-    backend: &dyn FileSystemBackend,
-    folders_only: bool,
-) -> Vec<Candidate> {
+fn list_workspace_path(text: &str, backend: &dyn FileSystemBackend, folders_only: bool) -> Listing {
     let (dir, typed, _) = split_path(text, &['/']);
     let normalized = dir.trim_start_matches("./").trim_end_matches('/');
     let Ok(folder) = RelPath::parse(normalized) else {
-        return Vec::new();
+        return Listing::default();
     };
     let Ok(entries) = backend.list_dir_all(&folder) else {
-        return Vec::new();
+        return Listing::default();
     };
+    let whole = text.ends_with('/');
     let smart_insensitive = typed.chars().all(|c| !c.is_uppercase());
     let needle = if smart_insensitive {
         typed.to_lowercase()
@@ -570,7 +604,10 @@ fn list_workspace_path(
     }
     found.sort_by(|a, b| value_order(a, b, &needle));
     found.truncate(CANDIDATE_LIMIT);
-    found
+    Listing {
+        candidates: found,
+        whole,
+    }
 }
 
 fn folder_of(dir: &str, cwd: &Path, separators: &[char]) -> Option<PathBuf> {
@@ -741,6 +778,18 @@ mod tests {
         list.path_after_folder(&folder.value, dir.path(), false);
         wait(&mut list, &folder.value);
         assert!(list.is_open());
+        assert_eq!(list.key(&KeyEvent::from(KeyCode::Tab)), Action::Ignored);
+    }
+
+    #[test]
+    fn an_existing_folder_typed_with_its_separator_is_a_whole_value() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("folder/child")).unwrap();
+        let typed = format!("folder{}", std::path::MAIN_SEPARATOR);
+        let mut list = SuggestionList::default();
+        list.path(&typed, dir.path(), true);
+        wait(&mut list, &typed);
+        assert!(list.is_whole_value());
         assert_eq!(list.key(&KeyEvent::from(KeyCode::Tab)), Action::Ignored);
     }
 

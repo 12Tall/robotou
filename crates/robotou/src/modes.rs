@@ -365,7 +365,7 @@ impl App {
         head: &str,
         rest: &str,
         spaced: bool,
-    ) -> Vec<(String, String, bool)> {
+    ) -> (Vec<(String, String, bool)>, bool) {
         let split = match rest.split_once(char::is_whitespace) {
             None if spaced => Some((rest, "")),
             other => other,
@@ -377,11 +377,14 @@ impl App {
                 .filter(|name| name.starts_with(rest) && name != rest)
                 .collect();
             names.dedup();
-            return names
-                .into_iter()
-                .take(crate::palette::MAX_ROWS)
-                .map(|name| (format!("{head}{name} "), name, false))
-                .collect();
+            return (
+                names
+                    .into_iter()
+                    .take(crate::palette::MAX_ROWS)
+                    .map(|name| (format!("{head}{name} "), name, false))
+                    .collect(),
+                false,
+            );
         };
         let typed = typed.trim_start();
         let destination = self
@@ -391,7 +394,7 @@ impl App {
             .find(|h| h.id == target)
             .map_or_else(|| target.to_string(), |h| h.destination.clone());
         if robotou_remote::ssh::check_destination(&destination).is_err() {
-            return Vec::new();
+            return (Vec::new(), false);
         }
         if self
             .palette_remote_dirs
@@ -403,14 +406,17 @@ impl App {
                 Some(crate::remote_dirs::RemoteDirs::start(&destination, lister));
         }
         let dirs = self.palette_remote_dirs.as_mut().expect("just set");
-        let folders =
+        let (folders, whole) =
             crate::remote_dirs::complete(dirs, typed, crate::palette::MAX_ROWS).unwrap_or_default();
-        folders
-            .into_iter()
-            .map(|folder| {
-                let quoted = robotou_core::cmdline::quote_arg(&folder);
-                (format!("{head}{target} {quoted}"), folder, true)
-            })
-            .collect()
+        (
+            folders
+                .into_iter()
+                .map(|folder| {
+                    let quoted = robotou_core::cmdline::quote_arg(&folder);
+                    (format!("{head}{target} {quoted}"), folder, true)
+                })
+                .collect(),
+            whole,
+        )
     }
 }
