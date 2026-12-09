@@ -612,11 +612,14 @@ fn alt_digits_are_jetbrains_tool_windows_and_ctrl_shift_f12_hides_them_all() {
     press(&mut app, KeyCode::Char('9'), KeyModifiers::ALT);
     assert_eq!(app.focus, Focus::Center);
     assert!(!app.ws.active_tab().docks.git);
-    // Alt+0 is the agent; Alt+2 is no longer bound.
+    // Alt+0 is the agent; Alt+2 opens and then closes the Sessions pane.
     press(&mut app, KeyCode::Char('0'), KeyModifiers::ALT);
     assert_eq!(app.focus, Focus::Dock(DockKind::Agent));
     press(&mut app, KeyCode::Char('2'), KeyModifiers::ALT);
-    assert_eq!(app.focus, Focus::Dock(DockKind::Agent));
+    assert_eq!(app.focus, Focus::Center);
+    assert_eq!(app.focused_kind(), PaneKind::Sessions);
+    press(&mut app, KeyCode::Char('2'), KeyModifiers::ALT);
+    assert!(app.find_center_pane(&PaneKind::Sessions).is_none());
     // Ctrl+Shift+F12 hides every panel, and brings back the same ones.
     let shown: Vec<DockKind> = DockKind::ALL
         .into_iter()
@@ -687,6 +690,26 @@ fn the_palette_lists_every_action_with_its_key_and_one_enter_runs_it() {
     open_actions(&mut app);
     assert_eq!(palette(&app).rows[0].label, "Split right");
     assert_eq!(palette(&app).rows[0].group, crate::palette::Group::Recent);
+}
+
+#[test]
+fn usage_explains_how_to_push_when_shift_is_not_reported() {
+    let usage = include_str!("../../../docs/usage.md");
+    assert!(usage
+        .contains("If Shift is not reported, open the palette, type `git push`, then press Enter"));
+}
+
+#[test]
+fn the_vscode_palette_does_not_show_ctrl_k_for_commit_in_the_editor() {
+    let mut app = App::new_default();
+    app.keymap = Keymap::vscode();
+    open_actions(&mut app);
+    let commit = palette(&app)
+        .rows
+        .iter()
+        .find(|row| row.label == "Git commit")
+        .expect("git commit is listed");
+    assert!(commit.key.is_empty(), "the editor uses Ctrl+K for hover");
 }
 
 #[test]
@@ -823,12 +846,12 @@ fn terminal_commands_reach_the_dock_while_it_is_hidden() {
     type_text(&mut app, "term new build");
     press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     assert!(
-        !app.ws.active_tab().docks.terminal,
-        "term new leaves the dock hidden"
+        app.ws.active_tab().docks.terminal,
+        "term new shows the dock"
     );
+    assert_eq!(app.focus, Focus::Dock(DockKind::Terminal));
     assert!(status_text(&app).is_none(), "no unknown-command message");
 
-    press(&mut app, KeyCode::F(12), KeyModifiers::ALT);
     assert!(
         screen(&mut app).contains(" 1 build"),
         "the new session is there"
@@ -896,7 +919,6 @@ fn the_palette_runs_the_focused_editor_s_save() {
 fn terminal_menu_r_prefills_the_rename_command_line() {
     let mut app = App::new_default();
     app.execute("term.new", vec!["first".into()]).unwrap();
-    press(&mut app, KeyCode::F(12), KeyModifiers::ALT);
     draw(&mut app);
     press(&mut app, KeyCode::F(10), KeyModifiers::SHIFT);
     press(&mut app, KeyCode::Char('r'), KeyModifiers::NONE);
@@ -952,6 +974,31 @@ fn editor_find_goto_and_replace_keys_reach_the_pane() {
         screen(&mut app).contains("Replace:"),
         "Ctrl+R shows the replace row"
     );
+}
+
+#[test]
+fn an_open_find_bar_keeps_alt_shift_r_for_regex() {
+    for (code, modifiers) in [
+        (KeyCode::Char('r'), KeyModifiers::ALT | KeyModifiers::SHIFT),
+        (KeyCode::Char('R'), KeyModifiers::ALT),
+    ] {
+        let file = TempFile::new("find-regex.txt", "a. ab\n");
+        let mut app = App::new_default();
+        app.execute(
+            "editor.open",
+            vec![file.path.to_string_lossy().into_owned()],
+        )
+        .unwrap();
+        app.keymap
+            .merge_toml("[[bind]]\nkey='alt+shift+r'\ncommand='messages.show'")
+            .unwrap();
+        press(&mut app, KeyCode::Char('f'), KeyModifiers::CONTROL);
+        type_text(&mut app, "a.");
+        assert!(screen(&mut app).contains("1/1"));
+        press(&mut app, code, modifiers);
+        let shown = screen(&mut app);
+        assert!(shown.contains("Find:") && shown.contains("1/2"), "{shown}");
+    }
 }
 
 #[test]
@@ -1043,11 +1090,17 @@ fn git_commit_without_a_message_says_so() {
 }
 
 #[test]
-fn ctrl_k_prefills_the_commit_command_line() {
+fn git_shortcuts_wait_in_the_palette_for_confirmation() {
     let mut app = App::new_default();
-    app.execute("panel.toggle_git", Vec::new()).unwrap();
     press(&mut app, KeyCode::Char('k'), KeyModifiers::CONTROL);
-    assert_eq!(palette(&app).text(), ">commit ");
+    assert_eq!(palette(&app).text(), ">git commit ");
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    press(
+        &mut app,
+        KeyCode::Char('k'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    );
+    assert_eq!(palette(&app).text(), ">git push");
 }
 
 #[test]
@@ -2586,6 +2639,19 @@ fn a_toolbar_button_runs_its_command_in_its_pane() {
         tools.iter().all(|t| !t.enabled),
         "no database, nothing running"
     );
+}
+
+#[test]
+fn git_toolbar_tooltips_show_the_effective_safe_shortcuts() {
+    let mut app = App::new_default();
+    app.execute("panel.toggle_git", Vec::new()).unwrap();
+    draw(&mut app);
+    let git = app.docks.git;
+    for (index, key) in [(1, "Ctrl+K"), (2, "Ctrl+Shift+K")] {
+        let button = rect_of(&app, &Hit::Tool(git, index));
+        let tip = app.tooltip_at((button.x, button.y)).unwrap().join(" ");
+        assert!(tip.contains(key), "{tip}");
+    }
 }
 
 #[test]

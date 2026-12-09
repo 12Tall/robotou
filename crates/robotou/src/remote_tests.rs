@@ -4930,7 +4930,7 @@ fn with_a_full_screen_program_the_hint_line_says_esc_goes_to_it() {
     app.execute("term.run", vec!["\x1b[?1049h".into()]).unwrap();
     let (_, line, _) = bottom_rows(&mut app);
     assert!(line.contains("Esc goes to the program"), "{line}");
-    assert!(line.contains("Alt+F12 terminal panel"), "{line}");
+    assert!(line.contains("Alt+4 terminal panel"), "{line}");
 }
 
 #[test]

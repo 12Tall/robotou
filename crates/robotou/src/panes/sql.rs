@@ -2621,6 +2621,15 @@ impl Pane for SqlPane {
         false
     }
 
+    fn key_before_keymap(&self) -> bool {
+        self.confirm_write
+            || self.wizard.is_some()
+            || self.params.is_some()
+            || self.confirm_save.is_some()
+            || self.cell_edit.is_some()
+            || (!self.results_focus && self.editor.key_before_keymap())
+    }
+
     fn handle_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
         // The db panel has only its tree.
         if self.panel {

@@ -15,8 +15,7 @@ Roadmap item M4 ("Smart editor via LSP"). Builds on milestones 1 and 2.
   Ctrl+Space. Up/Down select, Enter/Tab accept (text edits applied properly, including `textEdit`
   ranges), Esc closes. Items show kind and detail.
 - Hover: Ctrl+Q shows documentation in a popup (JetBrains "Quick documentation"); Esc closes.
-  Note: Ctrl+Q is currently "quit". Move quit to Ctrl+Shift+Q with fallback Alt+Q and `/quit`, and
-  keep Ctrl+Q as quit when the focused pane is not an editor.
+  Quit is Alt+Q, with Ctrl+Shift+Q and `/quit` as alternatives; elsewhere Ctrl+Q goes to the pane.
 - Go to definition: Ctrl+B (and Ctrl+click). Jumps across files, pushing the old position on a jump
   list; Ctrl+Alt+Left goes back, Ctrl+Alt+Right forward.
 - Find usages: Alt+F7 opens a **Usages** list (center pane, same list widget as Problems); Enter jumps.

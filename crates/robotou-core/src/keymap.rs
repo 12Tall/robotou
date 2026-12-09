@@ -145,6 +145,7 @@ pub struct Binding {
     pub args: Vec<String>,
     /// Pane-kind condition; `None` applies everywhere.
     pub when: Option<When>,
+    user: bool,
 }
 
 /// The full set of bindings. Later bindings override earlier ones for the same chord.
@@ -197,20 +198,41 @@ impl Keymap {
         }
         // JetBrains' tool windows: again hides the one that is focused.
         add(&mut km, "alt+1", "panel.toggle_files");
-        add(&mut km, "alt+9", "panel.toggle_git");
-        add(&mut km, "alt+8", "panel.toggle_db");
-        add(&mut km, "alt+7", "panel.toggle_mail");
-        add(&mut km, "alt+6", "problems.open");
+        add(&mut km, "alt+2", "sessions.open");
+        add(&mut km, "alt+3", "project.find --focus-last");
+        add(&mut km, "alt+4", "panel.toggle_terminal");
         add(&mut km, "alt+5", "debug.open");
+        add(&mut km, "alt+6", "problems.open");
+        add(&mut km, "alt+7", "panel.toggle_mail");
+        add(&mut km, "alt+8", "panel.toggle_db");
+        add(&mut km, "alt+9", "panel.toggle_git");
         add(&mut km, "alt+0", "panel.toggle_agent");
         add(&mut km, "ctrl+shift+f12", "panel.hide_all");
         // The menus of the top row: File, Edit, View, Go, Run (Alt+R is the find bar's), Help.
         for (n, letter) in ['f', 'e', 'v', 'g', 'u', 'h'].into_iter().enumerate() {
             add(&mut km, &format!("alt+{letter}"), &format!("menu.bar {n}"));
         }
-        // The shell's forward-word.
-        km.push_parsed("alt+f", "pane.key", Some("terminal"))
-            .expect("built-in key table must parse");
+        // Keys the shell owns even though they are shortcuts in other panes.
+        for key in [
+            "alt+f",
+            "alt+d",
+            "alt+u",
+            "ctrl+q",
+            "ctrl+k",
+            "ctrl+shift+k",
+        ] {
+            km.push_parsed(key, "pane.key", Some("terminal"))
+                .expect("built-in key table must parse");
+        }
+        // The git panel keeps the shortcuts it handled before the global additions.
+        for (key, command) in [
+            ("ctrl+k", "git.commit --prompt"),
+            ("ctrl+shift+k", "git.push"),
+            ("alt+k", "git.push"),
+        ] {
+            km.push_parsed(key, command, Some("git"))
+                .expect("built-in key table must parse");
+        }
         add(&mut km, "alt+left", "subtab.prev");
         add(&mut km, "alt+right", "subtab.next");
         add(&mut km, "alt+t", "subtab.new");
@@ -239,6 +261,7 @@ impl Keymap {
         add(&mut km, "ctrl+alt+\\", "pane.split_right");
         add(&mut km, "ctrl+alt+-", "pane.split_down");
         add(&mut km, "ctrl+f4", "pane.close");
+        add(&mut km, "alt+z", "pane.zoom");
         add(&mut km, "alt+f12", "panel.toggle_terminal");
         add(&mut km, "shift+f10", "context.open");
         add(&mut km, "ctrl+shift+a", "palette.open");
@@ -246,14 +269,22 @@ impl Keymap {
         add(&mut km, "ctrl+shift+n", "goto.file");
         add(&mut km, "alt+n", "goto.file");
         add(&mut km, "ctrl+shift+f", "project.find");
+        add(&mut km, "ctrl+shift+r", "project.replace");
+        add(&mut km, "alt+shift+r", "project.replace");
         add(&mut km, "ctrl+alt+shift+n", "palette.open @");
         add(&mut km, "alt+shift+n", "palette.open @");
         add(&mut km, "alt+o", "workspace.pick");
         add(&mut km, "alt+d", "changes.show");
+        add(&mut km, "alt+shift+t", "term.new");
+        add(&mut km, "alt+shift+c", "ssh.connect");
+        add(&mut km, "alt+shift+a", "agent.new_chat");
+        add(&mut km, "ctrl+k", "git.commit --prompt");
+        add(&mut km, "ctrl+shift+k", "git.push --confirm");
+        add(&mut km, "alt+m", "messages.show");
+        add(&mut km, "alt+k", "keys.show");
         add(&mut km, "ctrl+alt+s", "session.save");
-        add(&mut km, "ctrl+q", "app.quit");
-        add(&mut km, "ctrl+shift+q", "app.quit");
         add(&mut km, "alt+q", "app.quit");
+        add(&mut km, "ctrl+shift+q", "app.quit");
         add(&mut km, "ctrl+alt+d", "app.detach");
         add(&mut km, "ctrl+alt+p", "remote.ports");
         add(&mut km, "ctrl+alt+left", "nav.back");
@@ -337,12 +368,19 @@ impl Keymap {
             "ctrl+alt+shift+n",
             "alt+shift+n",
             "alt+1",
-            "alt+9",
-            "alt+8",
-            "alt+7",
-            "alt+6",
+            "alt+2",
+            "alt+3",
+            "alt+4",
             "alt+5",
+            "alt+6",
+            "alt+7",
+            "alt+8",
+            "alt+9",
             "alt+0",
+            "alt+shift+a",
+            "ctrl+shift+r",
+            "ctrl+shift+k",
+            "alt+z",
             "ctrl+shift+f12",
             "f2",
             "shift+f2",
@@ -362,6 +400,7 @@ impl Keymap {
         ] {
             km.unbind(key, Some("editor"));
         }
+        km.unbind("ctrl+q", Some("terminal"));
         for scope in ["sql", "settings"] {
             km.unbind("ctrl+r", Some(scope));
         }
@@ -384,6 +423,7 @@ impl Keymap {
             ("ctrl+shift+e", "panel.toggle_files"),
             ("ctrl+shift+g", "panel.toggle_git"),
             ("ctrl+shift+m", "problems.open"),
+            ("ctrl+q", "app.quit"),
             ("f8", "problems.next"),
             ("shift+f8", "problems.prev"),
         ] {
@@ -440,7 +480,21 @@ impl Keymap {
             command: CommandId::from(id),
             args: words.map(str::to_string).collect(),
             when: when.map(|w| When(w.to_string())),
+            user: false,
         });
+        Ok(())
+    }
+
+    fn push_user_parsed(
+        &mut self,
+        key: &str,
+        command: &str,
+        when: Option<&str>,
+    ) -> Result<(), KeymapError> {
+        self.push_parsed(key, command, when)?;
+        if let Some(binding) = self.bindings.last_mut() {
+            binding.user = true;
+        }
         Ok(())
     }
 
@@ -465,7 +519,7 @@ impl Keymap {
                 next.bindings
                     .retain(|b| !(b.chord == chord && b.when == when));
             } else {
-                next.push_parsed(&entry.key, &entry.command, entry.when.as_deref())?;
+                next.push_user_parsed(&entry.key, &entry.command, entry.when.as_deref())?;
             }
         }
         *self = next;
@@ -473,20 +527,62 @@ impl Keymap {
     }
 
     /// Finds the binding for a key press in the pane context `context` (the focused pane's
-    /// `PaneKind::context`, or `None`). A binding whose `when` matches the context beats a
-    /// global one; among equal candidates the last defined wins.
+    /// `PaneKind::context`, or `None`). User pane bindings beat user global bindings, which beat
+    /// built-in pane and global bindings; among equal candidates the last defined wins.
     pub fn lookup(&self, key: &KeyEvent, context: Option<&str>) -> Option<&Binding> {
         let chord = Chord::from_event(key);
-        let scoped = context.and_then(|ctx| {
-            self.bindings
+        self.bindings
+            .iter()
+            .enumerate()
+            .filter(|(_, binding)| {
+                binding.chord == chord
+                    && match (&binding.when, context) {
+                        (None, _) => true,
+                        (Some(when), Some(context)) => when.0 == context,
+                        (Some(_), None) => false,
+                    }
+            })
+            .max_by_key(|(at, binding)| {
+                let scoped = binding.when.is_some();
+                (u8::from(binding.user) * 2 + u8::from(scoped), *at)
+            })
+            .map(|(_, binding)| binding)
+    }
+
+    /// Active bindings grouped for `keys.show`. An overridden binding is left out, and every
+    /// user binding follows the topic of its command.
+    pub fn grouped_bindings(&self) -> Vec<(&'static str, Vec<&Binding>)> {
+        const TOPICS: [&str; 9] = [
+            "Panels",
+            "Search",
+            "Files and editing",
+            "Code",
+            "Git",
+            "Debugging",
+            "Terminal and hosts",
+            "Panes and tabs",
+            "Robotou",
+        ];
+        let mut active = Vec::new();
+        for (at, binding) in self.bindings.iter().enumerate() {
+            let overridden = self.bindings[at + 1..]
                 .iter()
-                .rfind(|b| b.chord == chord && b.when.as_ref().is_some_and(|w| w.0 == ctx))
-        });
-        scoped.or_else(|| {
-            self.bindings
-                .iter()
-                .rfind(|b| b.chord == chord && b.when.is_none())
-        })
+                .any(|later| later.chord == binding.chord && later.when == binding.when);
+            if !overridden {
+                active.push(binding);
+            }
+        }
+        TOPICS
+            .into_iter()
+            .map(|topic| {
+                let bindings = active
+                    .iter()
+                    .copied()
+                    .filter(|binding| binding_topic(binding) == topic)
+                    .collect();
+                (topic, bindings)
+            })
+            .collect()
     }
 
     /// The chord shown for a command in hints and menus (first binding that has no `when`,
@@ -500,6 +596,63 @@ impl Keymap {
             .find(|b| b.when.is_none())
             .or_else(|| mine.clone().next())
             .map(|b| b.chord.to_string())
+    }
+}
+
+fn binding_topic(binding: &Binding) -> &'static str {
+    let command = binding.command.as_str();
+    if binding
+        .when
+        .as_ref()
+        .is_some_and(|when| when.0 == "terminal")
+        && command == "pane.key"
+    {
+        "Terminal and hosts"
+    } else if command.starts_with("panel.") {
+        "Panels"
+    } else if matches!(
+        command,
+        "goto.file"
+            | "palette.open"
+            | "project.find"
+            | "project.replace"
+            | "editor.find"
+            | "editor.replace"
+            | "editor.find_next"
+            | "editor.find_prev"
+    ) {
+        "Search"
+    } else if command.starts_with("git.") {
+        "Git"
+    } else if command.starts_with("debug.") || command.starts_with("problems.") {
+        "Debugging"
+    } else if command.starts_with("lsp.")
+        || matches!(
+            command,
+            "editor.complete" | "editor.hover" | "editor.goto_line"
+        )
+    {
+        "Code"
+    } else if command.starts_with("term.")
+        || command.starts_with("remote.")
+        || command.starts_with("ssh.")
+        || command.starts_with("sessions.")
+    {
+        "Terminal and hosts"
+    } else if command.starts_with("pane.")
+        || command.starts_with("focus.")
+        || command.starts_with("tab.")
+        || command.starts_with("subtab.")
+        || command.starts_with("stack.")
+    {
+        "Panes and tabs"
+    } else if command.starts_with("editor.")
+        || command.starts_with("files.")
+        || command == "changes.show"
+    {
+        "Files and editing"
+    } else {
+        "Robotou"
     }
 }
 
@@ -697,20 +850,25 @@ mod tests {
     }
 
     #[test]
-    fn quit_moves_out_of_the_editor_and_jump_keys_are_ctrl_alt_arrows() {
+    fn ctrl_q_stays_in_the_pane_and_jump_keys_are_ctrl_alt_arrows() {
         let km = Keymap::defaults();
         let cmd = |code, mods, context| {
             km.lookup(&ev(code, mods), context)
                 .map(|b| b.command.0.clone())
         };
         let ctrl_alt = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        assert_eq!(cmd(KeyCode::Char('q'), KeyModifiers::CONTROL, None), None);
         assert_eq!(
-            cmd(KeyCode::Char('q'), KeyModifiers::CONTROL, None).as_deref(),
-            Some("app.quit")
+            cmd(KeyCode::Char('q'), KeyModifiers::CONTROL, Some("files")),
+            None
         );
         assert_eq!(
             cmd(KeyCode::Char('q'), KeyModifiers::CONTROL, Some("editor")).as_deref(),
             Some("editor.hover")
+        );
+        assert_eq!(
+            cmd(KeyCode::Char('q'), KeyModifiers::CONTROL, Some("terminal")).as_deref(),
+            Some("pane.key")
         );
         assert_eq!(
             cmd(
@@ -861,7 +1019,29 @@ mod tests {
             .as_deref(),
             Some("pane.split_right")
         );
-        assert_eq!(km.chord_for("app.quit").as_deref(), Some("Ctrl+Q"));
+        assert_eq!(km.chord_for("app.quit").as_deref(), Some("Alt+Q"));
+    }
+
+    #[test]
+    fn hints_choose_the_new_primary_shortcuts() {
+        let km = Keymap::defaults();
+        for (command, key) in [
+            ("sessions.open", "Alt+2"),
+            ("project.find", "Alt+3"),
+            ("panel.toggle_terminal", "Alt+4"),
+            ("term.new", "Alt+Shift+T"),
+            ("ssh.connect", "Alt+Shift+C"),
+            ("agent.new_chat", "Alt+Shift+A"),
+            ("project.replace", "Ctrl+Shift+R"),
+            ("git.commit", "Ctrl+K"),
+            ("git.push", "Ctrl+Shift+K"),
+            ("pane.zoom", "Alt+Z"),
+            ("messages.show", "Alt+M"),
+            ("keys.show", "Alt+K"),
+            ("app.quit", "Alt+Q"),
+        ] {
+            assert_eq!(km.chord_for(command).as_deref(), Some(key), "{command}");
+        }
     }
 
     #[test]
@@ -916,6 +1096,331 @@ mod tests {
             .is_err());
         assert!(km.merge_toml("this is not toml = = =").is_err());
         assert!(km.merge_toml("").is_ok());
+    }
+
+    fn command(km: &Keymap, key: &str, context: &str) -> Option<String> {
+        let chord = Chord::parse(key).unwrap();
+        km.lookup(&ev(chord.code, chord.mods), Some(context))
+            .map(|binding| {
+                std::iter::once(binding.command.as_str())
+                    .chain(binding.args.iter().map(String::as_str))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+    }
+
+    #[test]
+    fn new_jetbrains_shortcuts_apply_in_editor_terminal_and_panels() {
+        let km = Keymap::defaults();
+        let cases = [
+            ("alt+2", "sessions.open"),
+            ("alt+3", "project.find --focus-last"),
+            ("alt+4", "panel.toggle_terminal"),
+            ("alt+shift+t", "term.new"),
+            ("alt+shift+c", "ssh.connect"),
+            ("alt+shift+a", "agent.new_chat"),
+            ("ctrl+shift+r", "project.replace"),
+            ("alt+shift+r", "project.replace"),
+            ("ctrl+k", "git.commit --prompt"),
+            ("ctrl+shift+k", "git.push --confirm"),
+            ("alt+z", "pane.zoom"),
+            ("alt+m", "messages.show"),
+            ("alt+k", "keys.show"),
+        ];
+        for context in ["editor", "files"] {
+            for (key, wanted) in cases {
+                assert_eq!(
+                    command(&km, key, context).as_deref(),
+                    Some(wanted),
+                    "{key} in {context}"
+                );
+            }
+        }
+        for key in ["ctrl+k", "ctrl+shift+k"] {
+            assert_eq!(
+                command(&km, key, "terminal").as_deref(),
+                Some("pane.key"),
+                "{key}"
+            );
+        }
+        for (key, wanted) in cases
+            .into_iter()
+            .filter(|(key, _)| !key.starts_with("ctrl+k") && *key != "ctrl+shift+k")
+        {
+            assert_eq!(
+                command(&km, key, "terminal").as_deref(),
+                Some(wanted),
+                "{key} in terminal"
+            );
+        }
+        for (key, elsewhere) in [("alt+d", "changes.show"), ("alt+u", "menu.bar 4")] {
+            assert_eq!(
+                command(&km, key, "terminal").as_deref(),
+                Some("pane.key"),
+                "{key}"
+            );
+            assert_eq!(
+                command(&km, key, "files").as_deref(),
+                Some(elsewhere),
+                "{key} outside terminal"
+            );
+        }
+    }
+
+    #[test]
+    fn shifted_alt_letters_match_both_terminal_event_forms() {
+        for (preset, km) in [
+            ("jetbrains", Keymap::defaults()),
+            ("vscode", Keymap::vscode()),
+        ] {
+            for (letter, wanted) in [
+                ('T', Some("term.new")),
+                ('C', Some("ssh.connect")),
+                ('A', (preset == "jetbrains").then_some("agent.new_chat")),
+                ('R', Some("project.replace")),
+            ] {
+                let enhanced = ev(
+                    KeyCode::Char(letter.to_ascii_lowercase()),
+                    KeyModifiers::ALT | KeyModifiers::SHIFT,
+                );
+                let legacy = ev(KeyCode::Char(letter), KeyModifiers::ALT);
+                for context in ["editor", "terminal", "files"] {
+                    for event in [enhanced, legacy] {
+                        assert_eq!(
+                            km.lookup(&event, Some(context))
+                                .map(|binding| binding.command.as_str()),
+                            wanted,
+                            "{preset} Alt+Shift+{letter} in {context}"
+                        );
+                    }
+                }
+            }
+            assert_eq!(
+                command(&km, "alt+t", "editor").as_deref(),
+                Some("subtab.new")
+            );
+        }
+    }
+
+    #[test]
+    fn unenhanced_ctrl_shift_letters_keep_the_safe_ctrl_action() {
+        let km = Keymap::defaults();
+        assert_eq!(
+            command(&km, "ctrl+k", "editor").as_deref(),
+            Some("git.commit --prompt")
+        );
+        assert_eq!(
+            command(&km, "ctrl+r", "editor").as_deref(),
+            Some("editor.replace")
+        );
+        assert_eq!(
+            command(&km, "ctrl+k", "terminal").as_deref(),
+            Some("pane.key")
+        );
+        assert_eq!(command(&km, "ctrl+r", "terminal"), None);
+    }
+
+    #[test]
+    fn vscode_keeps_its_clashes_and_gets_the_other_new_shortcuts() {
+        let km = Keymap::vscode();
+        for context in ["editor", "terminal", "files"] {
+            for key in ["alt+2", "alt+3", "alt+4"] {
+                assert_eq!(command(&km, key, context), None, "{key} in {context}");
+            }
+        }
+        assert_eq!(
+            command(&km, "ctrl+q", "editor").as_deref(),
+            Some("app.quit")
+        );
+        assert_eq!(command(&km, "ctrl+q", "files").as_deref(), Some("app.quit"));
+        assert_eq!(
+            command(&km, "ctrl+q", "terminal").as_deref(),
+            Some("app.quit")
+        );
+        assert_eq!(
+            command(&km, "ctrl+k", "editor").as_deref(),
+            Some("editor.hover")
+        );
+        assert_eq!(
+            command(&km, "ctrl+k", "files").as_deref(),
+            Some("git.commit --prompt")
+        );
+        assert_eq!(
+            command(&km, "ctrl+k", "terminal").as_deref(),
+            Some("pane.key")
+        );
+        for key in ["alt+shift+a", "ctrl+shift+r", "ctrl+shift+k", "alt+z"] {
+            assert_eq!(command(&km, key, "files"), None, "{key}");
+        }
+        for (key, wanted) in [
+            ("alt+shift+t", "term.new"),
+            ("alt+shift+c", "ssh.connect"),
+            ("alt+shift+r", "project.replace"),
+            ("alt+m", "messages.show"),
+            ("alt+k", "keys.show"),
+        ] {
+            for context in ["editor", "terminal", "files"] {
+                assert_eq!(
+                    command(&km, key, context).as_deref(),
+                    Some(wanted),
+                    "{key} in {context}"
+                );
+            }
+        }
+        assert_eq!(command(&km, "alt+k", "git").as_deref(), Some("git.push"));
+        assert_eq!(
+            command(&km, "ctrl+shift+k", "git").as_deref(),
+            Some("git.push")
+        );
+    }
+
+    #[test]
+    fn no_preset_binds_a_chord_twice_in_one_scope() {
+        for (name, km) in [
+            ("jetbrains", Keymap::defaults()),
+            ("vscode", Keymap::vscode()),
+        ] {
+            let mut seen = std::collections::HashSet::new();
+            for binding in km.bindings {
+                assert!(
+                    seen.insert((binding.chord, binding.when.clone())),
+                    "{name}: {} is bound twice in {:?}",
+                    binding.chord,
+                    binding.when
+                );
+            }
+        }
+    }
+
+    fn config_key(chord: Chord) -> String {
+        let mut parts = Vec::new();
+        if chord.mods.contains(KeyModifiers::CONTROL) {
+            parts.push("ctrl".to_string());
+        }
+        if chord.mods.contains(KeyModifiers::ALT) {
+            parts.push("alt".to_string());
+        }
+        if chord.mods.contains(KeyModifiers::SHIFT) {
+            parts.push("shift".to_string());
+        }
+        parts.push(match chord.code {
+            KeyCode::Char(' ') => "space".into(),
+            KeyCode::Char('+') => "plus".into(),
+            KeyCode::Char('-') => "minus".into(),
+            KeyCode::Char('\\') => "backslash".into(),
+            KeyCode::Char(c) => c.to_string(),
+            KeyCode::Left => "left".into(),
+            KeyCode::Right => "right".into(),
+            KeyCode::Up => "up".into(),
+            KeyCode::Down => "down".into(),
+            KeyCode::Home => "home".into(),
+            KeyCode::End => "end".into(),
+            KeyCode::PageUp => "pageup".into(),
+            KeyCode::PageDown => "pagedown".into(),
+            KeyCode::Enter => "enter".into(),
+            KeyCode::Esc => "esc".into(),
+            KeyCode::Tab | KeyCode::BackTab => "tab".into(),
+            KeyCode::Backspace => "backspace".into(),
+            KeyCode::Delete => "delete".into(),
+            KeyCode::Insert => "insert".into(),
+            KeyCode::F(n) => format!("f{n}"),
+            other => panic!("no config spelling for {other:?}"),
+        });
+        parts.join("+")
+    }
+
+    #[test]
+    fn a_user_global_binding_beats_every_builtin_key_in_every_pane() {
+        let contexts = [
+            "editor",
+            "files",
+            "git",
+            "terminal",
+            "agent",
+            "problems",
+            "usages",
+            "replace",
+            "browser",
+            "sql",
+            "db",
+            "settings",
+            "debug",
+            "sessions",
+            "otp",
+            "mail",
+            "mailpanel",
+        ];
+        for (preset, original) in [
+            ("jetbrains", Keymap::defaults()),
+            ("vscode", Keymap::vscode()),
+        ] {
+            let chords: std::collections::HashSet<Chord> = original
+                .bindings
+                .iter()
+                .map(|binding| binding.chord)
+                .collect();
+            for chord in chords {
+                let key = config_key(chord);
+                let mut keymap = original.clone();
+                keymap
+                    .merge_toml(&format!(
+                        "[[bind]]\nkey={key:?}\ncommand='plugin.user.command'"
+                    ))
+                    .unwrap();
+                let event = ev(chord.code, chord.mods);
+                for context in contexts {
+                    assert_eq!(
+                        keymap
+                            .lookup(&event, Some(context))
+                            .map(|binding| binding.command.as_str()),
+                        Some("plugin.user.command"),
+                        "{preset} {key} in {context}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn grouped_bindings_list_each_active_binding_once() {
+        let mut km = Keymap::defaults();
+        km.merge_toml(
+            "[[bind]]\nkey='alt+m'\ncommand='plugin.demo.messages'\n\
+             [[bind]]\nkey='ctrl+x'\ncommand='plugin.demo.editor'\nwhen='editor'",
+        )
+        .unwrap();
+        let grouped = km.grouped_bindings();
+        assert_eq!(
+            grouped
+                .iter()
+                .map(|(_, bindings)| bindings.len())
+                .sum::<usize>(),
+            km.bindings.len() - 1,
+            "the overridden Alt+M binding is omitted",
+        );
+        let listed: std::collections::HashSet<*const Binding> = grouped
+            .iter()
+            .flat_map(|(_, bindings)| bindings.iter().map(|binding| *binding as *const Binding))
+            .collect();
+        assert_eq!(listed.len(), km.bindings.len() - 1);
+        let robotou = &grouped
+            .iter()
+            .find(|(topic, _)| *topic == "Robotou")
+            .unwrap()
+            .1;
+        let own = robotou
+            .iter()
+            .find(|binding| binding.command.as_str() == "plugin.demo.messages")
+            .unwrap();
+        assert!(own.when.is_none());
+        let editor = robotou
+            .iter()
+            .find(|binding| binding.command.as_str() == "plugin.demo.editor")
+            .unwrap();
+        assert_eq!(
+            editor.when.as_ref().map(|when| when.0.as_str()),
+            Some("editor")
+        );
     }
 
     #[test]

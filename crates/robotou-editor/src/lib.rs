@@ -1175,6 +1175,16 @@ impl Pane for EditorPane {
         self.key(key, ctx)
     }
 
+    fn key_before_keymap(&self) -> bool {
+        self.find.open
+            || self.goto.is_some()
+            || self.hover.is_some()
+            || self.completion.is_some()
+            || self.signature.is_some()
+            || self.actions.is_some()
+            || self.rename.is_some()
+    }
+
     fn handle_event(&mut self, ev: &PaneEvent, ctx: &mut Ctx) {
         match ev {
             PaneEvent::SubTab(step) => self.step_tab(i64::from(*step)),

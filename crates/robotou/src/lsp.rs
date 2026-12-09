@@ -342,8 +342,14 @@ impl App {
     }
 
     /// `problems`: shows the Problems pane, opening it when it is not there.
-    pub(crate) fn open_problems(&mut self) {
+    pub(crate) fn open_problems(&mut self, toggle: bool) {
         let id = match self.find_center_pane(&PaneKind::Problems) {
+            Some(id)
+                if toggle && self.focus == Focus::Center && self.ws.active_tab().focus == id =>
+            {
+                self.run_command("pane.close", Vec::new());
+                return;
+            }
             Some(id) => id,
             None => {
                 let id = self.open_center_pane(PaneKind::Problems);

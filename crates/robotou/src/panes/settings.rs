@@ -595,6 +595,14 @@ impl Pane for SettingsPane {
             || self.pending.is_some()
             || (self.document.is_some() && (self.help || self.editor.wants_esc()))
     }
+    fn key_before_keymap(&self) -> bool {
+        self.error.is_some()
+            || self.pending.is_some()
+            || self.wizard.is_some()
+            || (self.showing_form() && self.form.editing.is_some())
+            || (self.document.is_some() && self.editor.key_before_keymap())
+    }
+
     fn handle_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
         if self.error.is_some() {
             match key.code {

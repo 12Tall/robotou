@@ -563,6 +563,10 @@ pub trait Pane {
     fn handle_key(&mut self, _key: KeyEvent, _ctx: &mut Ctx) -> Handled {
         Handled::No
     }
+    /// True while an open bar, form or popup gets the keys it handles before keymap bindings.
+    fn key_before_keymap(&self) -> bool {
+        false
+    }
     /// Handles a mouse event. `ev` is relative to the pane's inner area (the rectangle inside
     /// its border), so `(0, 0)` is the top-left cell of the content. Scroll events arrive
     /// whether or not the pane has focus.

@@ -540,6 +540,10 @@ impl Pane for SessionsPane {
         );
     }
 
+    fn key_before_keymap(&self) -> bool {
+        self.confirm.is_some() || self.filtering
+    }
+
     fn handle_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
         if let Some(confirm) = self.confirm.take() {
             self.answer(confirm, &key, ctx);

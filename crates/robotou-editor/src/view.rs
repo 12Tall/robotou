@@ -96,8 +96,8 @@ const WELCOME_KEYS: [(&str, &str); 8] = [
     ("Alt+PgUp/PgDn", "tabs"),
     ("Alt+F12", "terminal"),
     ("top right", "show files, git, term, agent"),
-    ("Ctrl+Q", "quit"),
-    ("", "(Ctrl+Shift+Q / Alt+Q in the editor)"),
+    ("Alt+Q", "quit"),
+    ("", "(Ctrl+Shift+Q also quits)"),
 ];
 
 /// The command of the welcome page's row `row`, when it is one to click.

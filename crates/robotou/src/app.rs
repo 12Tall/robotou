@@ -12,8 +12,8 @@ use robotou_core::layout::split_rect;
 use robotou_core::t;
 use robotou_core::{
     neighbor_in, CommandRegistry, CommandSpec, Ctx, Diagnostic, Direction, DividerId,
-    DockVisibility, HitMap, LspPos, Pane, PaneEvent, PaneId, PaneKind, Request, SplitDir, Tab,
-    Workspace,
+    DockVisibility, Handled, HitMap, LspPos, Pane, PaneEvent, PaneId, PaneKind, Request, SplitDir,
+    Tab, Workspace,
 };
 use robotou_lsp::LspManager;
 use serde_json::Value;
@@ -207,7 +207,7 @@ pub struct App {
     pub last_sql: Option<PaneId>,
     /// A console whose draft is not empty, after a first close: the next close discards it.
     close_armed: Option<PaneId>,
-    /// The first Ctrl+Q with unsaved files was shown; a second one quits.
+    /// The first quit with unsaved files was shown; a second one quits.
     pub quit_armed: bool,
     /// The project files the palette searches, listed the first time they are needed and
     /// dropped when it closes.
@@ -858,6 +858,14 @@ impl App {
 
     pub fn handle_normal_key(&mut self, key: KeyEvent) {
         crate::hintbar::learn(self, &key);
+        if self
+            .panes
+            .get(&self.focused_id())
+            .is_some_and(|pane| pane.key_before_keymap())
+            && self.dispatch_to_pane(key) == Handled::Yes
+        {
+            return;
+        }
         let context = self.focused_kind().context().to_string();
         let hit = self
             .keymap
@@ -882,20 +890,22 @@ impl App {
     }
 
     /// Sub-tabs (open files) of the focused pane; 0 for a pane without any.
-    fn focused_sub_tab_count(&self) -> usize {
+    pub(crate) fn focused_sub_tab_count(&self) -> usize {
         self.panes
             .get(&self.focused_id())
             .map_or(0, |pane| pane.sub_tab_count())
     }
 
-    fn dispatch_to_pane(&mut self, key: KeyEvent) {
+    fn dispatch_to_pane(&mut self, key: KeyEvent) -> Handled {
         let id = self.focused_id();
         let mut ctx = Ctx::new();
-        if let Some(pane) = self.panes.get_mut(&id) {
-            pane.handle_key(key, &mut ctx);
-        }
+        let handled = self
+            .panes
+            .get_mut(&id)
+            .map_or(Handled::No, |pane| pane.handle_key(key, &mut ctx));
         self.process_requests(ctx.take_requests());
         self.refresh_replace_open_epochs();
+        handled
     }
 
     /// Alt+←/→: the focused pane's next or previous sub-tab; past its last or first one, the
@@ -1474,8 +1484,8 @@ impl App {
         Ok(())
     }
 
-    /// Runs a `term.*` command on the terminal dock, whether or not it has focus. `term run` also
-    /// shows and focuses the dock so the output can be seen.
+    /// Runs a `term.*` command on the terminal dock, whether or not it has focus. Starting a
+    /// terminal or a command also shows and focuses the dock so the output can be seen.
     fn run_terminal_command(&mut self, id: &str, args: Vec<String>) -> anyhow::Result<()> {
         if id == "term.run" {
             if args.is_empty() {
@@ -1484,6 +1494,8 @@ impl App {
             if self.remote.workspace.is_some() {
                 return self.remote_run(&args.join(" "));
             }
+        }
+        if matches!(id, "term.run" | "term.new") {
             DockKind::Terminal.set_visible(self.ws.active_tab_mut(), true);
             self.focus = Focus::Dock(DockKind::Terminal);
         }
@@ -1670,7 +1682,7 @@ impl App {
             "subtab.new" => self.send_subtab(PaneEvent::NewSubTab),
             "subtab.close" => self.close_subtab()?,
             "pane.send_esc" => {
-                self.dispatch_to_pane(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+                self.dispatch_to_pane(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
             }
             "editor.open" => {
                 if args.is_empty() {
@@ -1916,7 +1928,7 @@ impl App {
                 self.jump_to(PathBuf::from(path), pos);
             }
             "lsp.status" => self.lsp_command(&args)?,
-            "problems.open" => self.open_problems(),
+            "problems.open" => self.open_problems(true),
             "messages.show" => self.show_messages(),
             "menu.bar" => {
                 let index = args.first().and_then(|a| a.parse().ok()).unwrap_or(0);
@@ -2296,11 +2308,16 @@ impl App {
     }
 
     fn show_keys(&mut self) {
-        let mut lines: Vec<String> = self
-            .keymap
-            .bindings
-            .iter()
-            .map(|b| {
+        let mut lines = Vec::new();
+        for (topic, bindings) in self.keymap.grouped_bindings() {
+            if bindings.is_empty() {
+                continue;
+            }
+            if !lines.is_empty() {
+                lines.push(String::new());
+            }
+            lines.push(robotou_core::i18n::tr(topic).to_string());
+            for b in bindings {
                 let mut command = b.command.0.clone();
                 for arg in &b.args {
                     command.push(' ');
@@ -2311,9 +2328,9 @@ impl App {
                     .as_ref()
                     .map(|w| format!("  [{}]", w.0))
                     .unwrap_or_default();
-                format!("{:<22} {command}{when}", b.chord.to_string())
-            })
-            .collect();
+                lines.push(format!("{:<22} {command}{when}", b.chord.to_string()));
+            }
+        }
         lines.push(String::new());
         lines.push(t!(
             "Mouse: click, wheel and drag work. Shift+drag selects text in most terminals."
