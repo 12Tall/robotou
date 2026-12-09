@@ -465,7 +465,7 @@ fn files_through_the_server(transport: &OpenSsh, server: &str) {
         let args = ["m8-5-term".to_string(), root.to_string()];
         let here = std::env::temp_dir();
         let mut term = TermSession::spawn_argv("t", &here, (24, 80), HOST_PROGRAM, &args).unwrap();
-        term.write(b"echo robotou-m8-5-ok\r");
+        term.write(b"echo robotou-m8-5-ok\r").unwrap();
         let since = std::time::Instant::now();
         while term
             .screen_with(|s| s.contents())

@@ -675,9 +675,12 @@ While a remote workspace is open:
 - `remote terminal` opens a sub-tab `<profile> (remote)` in the terminal panel: the workspace's
   own session, `robotou-<profile>-<folder>-<hash of the root>` (two folders on one host never
   share one), kept by robotou's server on the host and shown on the workspace's connection (no
-  extra `ssh`). What runs in it keeps running if the connection drops. Its sub-tab makes up to 3
-  quick reattach tries (1 s doubling) and may show `(ended)` while the host is still away; the
-  workspace connection alone keeps trying about once a minute. When that connection comes back,
+  extra `ssh`). What runs in it keeps running if the connection drops. Its sub-tab says
+  `(connecting…)` while an attachment is on its way. Input is queued up to 4 MiB without holding
+  up the screen, including input typed before the first attachment; a write that would cross the
+  limit is refused whole and reported. Its sub-tab makes up to 3 quick reattach tries (1 s
+  doubling) and may show `(ended)` while the host is still away; the workspace connection alone
+  keeps trying about once a minute. When that connection comes back,
   the sub-tab reattaches once to the same session by itself. `remote terminal` later, even after
   `detach`, also reattaches to it; `quit` ends it. Typing `exit` in it ends it for good. Sessions an
   older robotou left in tmux on the host are not shown any more: attach to them there by hand

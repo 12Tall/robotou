@@ -1886,15 +1886,25 @@ impl App {
                 }
                 let deadline = Instant::now() + crate::remote::QUIT_WAIT;
                 self.remote.cancel_opening();
-                self.cancel_debug_start_before(deadline);
                 if id == "app.quit" {
-                    // Quit ends debuggers and the terminals kept here and on the host.
+                    // Start both debugger stops before either one gets the shared wait.
+                    self.cancel_debug_start();
                     if let Some(session) = self.debug.session.as_mut().filter(|s| !s.ended()) {
-                        session.stop_now();
+                        session.stop_now(deadline);
                     }
+                    self.wait_for_cancelled_debug_starts_before(deadline);
                     self.run_on_terminal("term.end_kept", &[]);
                     self.end_remote_terminals(deadline);
                 } else {
+                    // Both are told first, then share the wait.
+                    self.cancel_debug_start();
+                    if let Some(pane) = self.panes.get_mut(&self.docks.terminal) {
+                        pane.detach_host_terminals(deadline);
+                    }
+                    self.wait_for_cancelled_debug_starts_before(deadline);
+                    if let Some(pane) = self.panes.get_mut(&self.docks.terminal) {
+                        pane.wait_host_terminals(deadline);
+                    }
                     self.detached = true;
                 }
                 if let Some(connection) = self.remote.connection.as_mut() {

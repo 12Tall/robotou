@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::io::{self, BufRead, Read};
+use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
@@ -372,6 +372,75 @@ fn breakpoints_changed_in_an_outage_at_startup_arrive_before_the_program_runs() 
     assert_eq!(lines, [2, 5], "the latest lines");
 }
 
+struct EndsOnDisconnect {
+    written: Vec<u8>,
+    ended: Arc<AtomicBool>,
+    disconnected: Arc<AtomicBool>,
+}
+
+impl Write for EndsOnDisconnect {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.written.extend_from_slice(data);
+        if self
+            .written
+            .windows(b"\"command\":\"disconnect\"".len())
+            .any(|part| part == b"\"command\":\"disconnect\"")
+        {
+            self.disconnected.store(true, Ordering::SeqCst);
+            self.ended.store(true, Ordering::SeqCst);
+        }
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct Healthy {
+    ended: Arc<AtomicBool>,
+    killed: Arc<AtomicBool>,
+}
+
+impl robotou_lsp::process::Process for Healthy {
+    fn ended(&mut self) -> io::Result<bool> {
+        Ok(self.ended.load(Ordering::SeqCst))
+    }
+
+    fn kill(&mut self) {
+        self.killed.store(true, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn a_healthy_adapter_ends_normally_before_the_deadline() {
+    let ended = Arc::new(AtomicBool::new(false));
+    let disconnected = Arc::new(AtomicBool::new(false));
+    let killed = Arc::new(AtomicBool::new(false));
+    let client = crate::DapClient::over(
+        robotou_lsp::process::Started {
+            stdout: Box::new(io::empty()),
+            stdin: Box::new(EndsOnDisconnect {
+                written: Vec::new(),
+                ended: Arc::clone(&ended),
+                disconnected: Arc::clone(&disconnected),
+            }),
+            stderr: None,
+            process: Box::new(Healthy {
+                ended,
+                killed: Arc::clone(&killed),
+            }),
+        },
+        None,
+    );
+    let mut session = Session::start(client, json!({}), BTreeMap::new());
+    session.stop_now(Instant::now() + Duration::from_millis(300));
+
+    assert!(disconnected.load(Ordering::SeqCst));
+    assert!(!killed.load(Ordering::SeqCst));
+    assert!(session.ended());
+}
+
 /// A process on a host that does not answer: ending it waits until the test is over.
 struct Frozen(Receiver<()>);
 
@@ -399,14 +468,14 @@ fn quitting_waits_only_shortly_for_a_debugger_that_does_not_answer() {
         None,
     );
     let mut session = Session::start(client, json!({}), BTreeMap::new());
-    let start = Instant::now();
     let rescue = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(10));
         drop(over);
     });
-    session.stop_now();
+    let start = Instant::now();
+    session.stop_now(start + Duration::from_millis(50));
     let took = start.elapsed();
-    assert!(took < Duration::from_secs(8), "quitting waited {took:?}");
+    assert!(took < Duration::from_secs(1), "quitting waited {took:?}");
     assert!(session.ended());
     drop((end, rescue));
 }
