@@ -279,6 +279,8 @@ pub struct App {
     pub clicks: u8,
     /// The language servers of this session.
     pub lsp: LspManager,
+    /// Missing-server questions waiting for the notification-area menu.
+    pub(crate) lsp_install_questions: std::collections::VecDeque<(String, String)>,
     /// The debug session and the breakpoints.
     pub debug: crate::debug::DebugState,
     /// The Sessions tab's listing.
@@ -418,6 +420,7 @@ impl App {
             last_click: None,
             clicks: 0,
             lsp: LspManager::none(),
+            lsp_install_questions: std::collections::VecDeque::new(),
             problems: BTreeMap::new(),
             jumps_back: Vec::new(),
             lsp_origin: None,
@@ -805,6 +808,7 @@ impl App {
         dirty |= self.poll_finding();
         dirty |= self.poll_replacing();
         dirty |= self.poll_lsp();
+        dirty |= self.show_next_lsp_install_question();
         dirty |= self.poll_debug();
         dirty |= self.poll_sessions();
         dirty |= self.poll_agent_jobs();
@@ -2105,6 +2109,7 @@ impl App {
                 self.jump_to(PathBuf::from(path), pos);
             }
             "lsp.status" => self.lsp_command(&args)?,
+            "lsp.install_answer" => self.answer_lsp_install(&args)?,
             "problems.open" => self.open_problems(true),
             "messages.show" => self.show_messages(),
             "menu.bar" => {

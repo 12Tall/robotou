@@ -10,7 +10,8 @@ use anyhow::{bail, Context};
 use robotou_core::i18n::tr;
 use robotou_core::t;
 use robotou_core::{
-    Ctx, Location, LocationKind, LspCallKind, LspPos, LspReply, PaneEvent, PaneId, PaneKind,
+    Ctx, Location, LocationKind, LspCallKind, LspPos, LspReply, MenuItem, PaneEvent, PaneId,
+    PaneKind,
 };
 use robotou_lsp::ServerState;
 
@@ -35,7 +36,7 @@ impl App {
         any
     }
 
-    fn route_lsp(&mut self, reply: LspReply) {
+    pub(crate) fn route_lsp(&mut self, reply: LspReply) {
         match reply {
             LspReply::Diagnostics {
                 path,
@@ -71,8 +72,43 @@ impl App {
             LspReply::WorkspaceEdit { edits } => self.apply_workspace_edit(edits),
             LspReply::Locations { kind, items, .. } => self.on_locations(kind, items),
             LspReply::Symbols { path, items } => self.palette_symbols_arrived(path, items),
+            LspReply::InstallQuestion { language, server } => {
+                self.lsp_install_questions.push_back((language, server));
+                self.show_next_lsp_install_question();
+            }
             LspReply::Status { message } | LspReply::Error { message } => self.notify(message),
         }
+    }
+
+    pub(crate) fn show_next_lsp_install_question(&mut self) -> bool {
+        if !matches!(self.mode, crate::modes::Mode::Normal) {
+            return false;
+        }
+        let Some((language, server)) = self.lsp_install_questions.pop_front() else {
+            return false;
+        };
+        let item = |label: String, answer: &str| MenuItem {
+            key: String::new(),
+            label,
+            command: format!("lsp.install_answer {answer} {language}").into(),
+        };
+        self.notify(t!(
+            "{server} is missing; install a private copy for {language}?",
+            server,
+            language
+        ));
+        self.mode = crate::modes::Mode::Context(crate::context_menu::ContextMenu {
+            at: (2, self.screen.height.saturating_sub(5)),
+            items: vec![
+                item(t!("Install"), "install"),
+                item(t!("Always"), "always"),
+                item(t!("Never"), "never"),
+            ],
+            selected: 0,
+            question: Some(t!("Install {server}?", server)),
+            ..Default::default()
+        });
+        true
     }
 
     /// The editor that asked the servers last, if it still exists; else the code tab's editor.
@@ -429,9 +465,69 @@ impl App {
             .find_map(|pane| pane.open_text_line(path, line))
     }
 
-    /// `lsp`: a read-only list of the language servers, or `lsp restart` for the file in the
-    /// focused editor.
+    pub(crate) fn answer_lsp_install(&mut self, args: &[String]) -> anyhow::Result<()> {
+        let answer = args.first().context(t!("missing install answer"))?;
+        let language = args.get(1).context(t!("missing language"))?;
+        let answer = match answer.as_str() {
+            "install" => robotou_lsp::InstallAnswer::Install,
+            "always" => {
+                self.keep_lsp_install_choice(None, toml_edit::Value::from("always"))?;
+                robotou_lsp::InstallAnswer::Always
+            }
+            "never" => {
+                self.keep_lsp_install_choice(Some(language), toml_edit::Value::from(false))?;
+                robotou_lsp::InstallAnswer::Never
+            }
+            _ => bail!("{}", t!("unknown install answer")),
+        };
+        self.mode = crate::modes::Mode::Normal;
+        self.lsp.answer_install(language, answer);
+        self.show_next_lsp_install_question();
+        Ok(())
+    }
+
+    fn keep_lsp_install_choice(
+        &self,
+        language: Option<&str>,
+        value: toml_edit::Value,
+    ) -> anyhow::Result<()> {
+        use crate::panes::settings::form::{Change, Seg};
+        let path = match language {
+            Some(language) => vec![
+                Seg::Key("lsp".into()),
+                Seg::Key(language.into()),
+                Seg::Key("install".into()),
+            ],
+            None => vec![Seg::Key("lsp".into()), Seg::Key("install".into())],
+        };
+        let text = crate::persist::user_config_text();
+        let text = crate::panes::settings::form::apply(&text, &Change::Set(path, value))?;
+        let path = robotou_core::config::config_path().context(t!("no configuration folder"))?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, text)?;
+        Ok(())
+    }
+
+    /// `lsp`: a read-only list, `lsp restart`, or install/uninstall for one language.
     pub(crate) fn lsp_command(&mut self, args: &[String]) -> anyhow::Result<()> {
+        if args.first().map(String::as_str) == Some("install") {
+            let language = args.get(1).context(t!("usage: lsp install <language>"))?;
+            self.lsp.install(language);
+            return Ok(());
+        }
+        if args.first().map(String::as_str) == Some("uninstall") {
+            let language = args.get(1).context(t!("usage: lsp uninstall <language>"))?;
+            self.lsp.uninstall(language)?;
+            self.notify(t!("uninstalled the {language} server", language));
+            return Ok(());
+        }
+        if args.first().map(String::as_str) == Some("cancel") {
+            let language = args.get(1).context(t!("usage: lsp cancel <language>"))?;
+            self.lsp.cancel_install(language);
+            return Ok(());
+        }
         if args.first().map(String::as_str) == Some("restart") {
             let (path, _) = self
                 .current_place()
@@ -452,24 +548,26 @@ impl App {
     }
 
     fn lsp_status_text(&self) -> String {
-        let servers = self.lsp.status();
-        if servers.is_empty() {
-            return t!("No language server has been started in this session.\n\
-                    A server starts when a file of its language is opened, if it is installed.\n");
-        }
-        let mut out = format!("{}\n", t!("language  root  state"));
-        for server in servers {
-            let state = match &server.state {
-                ServerState::Starting => t!("starting"),
-                ServerState::Running => t!("running"),
-                ServerState::Failed(reason) => t!("failed: {reason}", reason),
-                ServerState::Stopped => t!("stopped"),
+        let mut out = format!("{}\n", t!("language  command  state"));
+        for (language, command, state) in self.lsp.catalog() {
+            let state = match state {
+                robotou_lsp::CatalogState::Running => t!("running"),
+                robotou_lsp::CatalogState::Found => t!("found on PATH"),
+                robotou_lsp::CatalogState::Missing => t!("missing"),
+                robotou_lsp::CatalogState::Installing => t!("installing"),
+                robotou_lsp::CatalogState::Installed => t!("installed by robotou"),
             };
-            out.push_str(&format!(
-                "{}  {}  {state}\n",
-                server.language,
-                server.root.display()
-            ));
+            out.push_str(&format!("{language}  {}  {state}\n", command.join(" ")));
+        }
+        for server in self.lsp.status() {
+            if let ServerState::Failed(reason) = &server.state {
+                out.push_str(&format!(
+                    "  {} · {}: {}\n",
+                    server.language,
+                    server.root.display(),
+                    t!("failed: {reason}", reason)
+                ));
+            }
             if let Some(error) = &server.last_error {
                 out.push_str(&format!("  {}\n", t!("last error: {error}", error)));
             }

@@ -65,7 +65,7 @@ pub fn start_kept_on_host(
     }
 }
 
-fn host_command(argv: &[String], windows: bool) -> Vec<String> {
+pub(crate) fn host_command(argv: &[String], windows: bool) -> Vec<String> {
     if windows {
         return argv.to_vec();
     }

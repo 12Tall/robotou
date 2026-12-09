@@ -32,6 +32,9 @@ pub const CAN_REMOVE: &str = "remove";
 /// [`Welcome::can`]: a process can stay in the server and be reattached after a connection ends.
 pub const CAN_KEEP_PROCESS: &str = "keep-process";
 
+/// [`Welcome::can`]: the host can install a pinned language server in its data folder.
+pub const CAN_LSP_INSTALL: &str = "lsp-install";
+
 /// What is between the paths of [`Op::FsWalk`]'s joined answer. No path holds it: they are relative
 /// and have no empty part.
 pub const BETWEEN_PATHS: &str = "//";
@@ -43,6 +46,7 @@ pub const CAN: &[&str] = &[
     CAN_WRITE_IN_PLACE,
     CAN_REMOVE,
     CAN_KEEP_PROCESS,
+    CAN_LSP_INSTALL,
 ];
 
 /// A whole environment, for a program to run as if the client had started it. It can hold keys:
@@ -315,6 +319,9 @@ pub struct HostInfo {
     /// The host's clock, in seconds since the epoch; 0 from a server that does not say.
     #[serde(default)]
     pub now: u64,
+    /// Robotou's data folder on this machine.
+    #[serde(default)]
+    pub data_dir: String,
 }
 
 /// What a client asks for.
@@ -490,6 +497,16 @@ pub enum Op {
     JobRename { job: String, name: String },
     /// Stops the program on `channel` (opened by `Spawn`).
     Signal { channel: u32, signal: Signal },
+    /// Installs a pinned language server in robotou's data folder. `source` is a release asset
+    /// already copied to the host after a download failed there.
+    LspInstall {
+        language: String,
+        token: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
+    },
+    /// Cancels the language-server installation named by `token`.
+    LspCancel { token: String },
     /// Lines matching the regular expression `pattern` in the files of `dir` (under `root`), as
     /// the agent's `search_text` shows them: a string.
     FsSearch {

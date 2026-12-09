@@ -20,6 +20,7 @@ use crate::proto::{
     Welcome, CHUNK, MAX_BODY, MAX_REPLY, VERSION,
 };
 use crate::window::{Taken, Window};
+use robotou_core::t;
 use robotou_core::workspace_fs::{FileSystemBackend as _, LocalBackend, RelPath};
 
 /// Rows of scrollback each session keeps.
@@ -321,6 +322,7 @@ pub struct Server {
     token: String,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     kept_processes: Mutex<HashMap<String, Arc<KeptProcess>>>,
+    lsp_installs: Mutex<HashMap<String, Arc<AtomicBool>>>,
     kept_process_idle: Duration,
     clients: AtomicUsize,
     /// The connections of the clients, to hang up on when the server stops.
@@ -420,6 +422,7 @@ pub(crate) fn serve_with_kept_idle(
         token,
         sessions: Mutex::new(HashMap::new()),
         kept_processes: Mutex::new(HashMap::new()),
+        lsp_installs: Mutex::new(HashMap::new()),
         kept_process_idle,
         clients: AtomicUsize::new(0),
         conns: Mutex::new(HashMap::new()),
@@ -1058,6 +1061,54 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
         Op::FsRemove { root, path } => {
             in_background(conn, rid, move || crate::files::remove(&root, &path));
             Ok(())
+        }
+        Op::LspInstall {
+            language,
+            token,
+            source,
+        } => {
+            let cancel = Arc::new(AtomicBool::new(false));
+            lock(&server.lsp_installs).insert(token.clone(), Arc::clone(&cancel));
+            let server = Arc::clone(server);
+            let conn = Arc::clone(conn);
+            std::thread::spawn(move || {
+                let result = (|| -> io::Result<String> {
+                    let spec = robotou_lsp::install::spec(&language).ok_or_else(|| {
+                        io::Error::other(t!("no installer is known for {language}", language))
+                    })?;
+                    let data = robotou_core::config::data_dir().ok_or_else(|| {
+                        io::Error::other(t!("no data folder for language servers"))
+                    })?;
+                    let platform = robotou_lsp::install::Platform::current();
+                    let root = match source {
+                        Some(source) => {
+                            let bytes = std::fs::read(&source)?;
+                            let result = robotou_lsp::install::install_release_bytes(
+                                &data, spec, &platform, &bytes,
+                            )
+                            .map_err(io::Error::other);
+                            let _ = std::fs::remove_file(source);
+                            result?
+                        }
+                        None => robotou_lsp::install::install(&data, spec, &platform, &cancel)
+                            .map_err(io::Error::other)?,
+                    };
+                    Ok(root.to_string_lossy().into_owned())
+                })();
+                lock(&server.lsp_installs).remove(&token);
+                let reply = match result {
+                    Ok(root) => Reply::ok(rid, root),
+                    Err(error) => io_error(rid, &error),
+                };
+                let _ = conn.reply(&reply);
+            });
+            Ok(())
+        }
+        Op::LspCancel { token } => {
+            if let Some(cancel) = lock(&server.lsp_installs).get(&token) {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            conn.reply(&Reply::ok(rid, ()))
         }
         Op::FsSearch {
             root,

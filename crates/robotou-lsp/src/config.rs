@@ -1,5 +1,5 @@
-//! Server table (defaults and `[lsp.<language>]` overrides), language detection by extension,
-//! and project-root detection by marker files.
+//! Server table (defaults and `[lsp.<language>]` overrides), language detection, and project-root
+//! detection by marker files.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -14,12 +14,25 @@ pub struct ServerConfig {
     pub command: Vec<String>,
     /// When false the language gets no server.
     pub enabled: bool,
+    /// When false robotou never offers to install this language's missing default server.
+    pub install: bool,
+    /// A user command is authoritative and is never replaced by an installed default.
+    pub command_overridden: bool,
+}
+
+/// What to do when a default language server is missing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallPolicy {
+    Ask,
+    Always,
+    Never,
 }
 
 /// The server table, keyed by language name (`rust`, `python`, ...).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LspConfig {
     servers: BTreeMap<String, ServerConfig>,
+    install: InstallPolicy,
 }
 
 fn words(list: &[&str]) -> Vec<String> {
@@ -31,12 +44,13 @@ impl LspConfig {
     pub fn none() -> LspConfig {
         LspConfig {
             servers: BTreeMap::new(),
+            install: InstallPolicy::Never,
         }
     }
 
-    /// The default servers from the milestone spec.
+    /// The default servers from the language-server table.
     pub fn defaults() -> LspConfig {
-        let table: [(&str, &[&str]); 8] = [
+        let table: [(&str, &[&str]); 20] = [
             ("rust", &["rust-analyzer"]),
             ("python", &["pyright-langserver", "--stdio"]),
             ("typescript", &["typescript-language-server", "--stdio"]),
@@ -45,6 +59,18 @@ impl LspConfig {
             ("cpp", &["clangd"]),
             ("go", &["gopls"]),
             ("toml", &["taplo", "lsp", "stdio"]),
+            ("json", &["vscode-json-language-server", "--stdio"]),
+            ("yaml", &["yaml-language-server", "--stdio"]),
+            ("bash", &["bash-language-server", "start"]),
+            ("markdown", &["marksman", "server"]),
+            ("html", &["vscode-html-language-server", "--stdio"]),
+            ("css", &["vscode-css-language-server", "--stdio"]),
+            ("lua", &["lua-language-server"]),
+            ("java", &["jdtls"]),
+            ("csharp", &["omnisharp", "--languageserver"]),
+            ("dockerfile", &["docker-langserver", "--stdio"]),
+            ("sql", &["sqls"]),
+            ("zig", &["zls"]),
         ];
         let servers = table
             .iter()
@@ -54,11 +80,16 @@ impl LspConfig {
                     ServerConfig {
                         command: words(command),
                         enabled: true,
+                        install: true,
+                        command_overridden: false,
                     },
                 )
             })
             .collect();
-        LspConfig { servers }
+        LspConfig {
+            servers,
+            install: InstallPolicy::Ask,
+        }
     }
 
     /// Defaults with the `[lsp.<language>]` tables of a `config.toml` applied. Other tables are
@@ -73,7 +104,18 @@ impl LspConfig {
         let lsp = lsp
             .as_table()
             .ok_or_else(|| anyhow!("{}", t!("[lsp] must be a table")))?;
+        if let Some(install) = lsp.get("install") {
+            config.install = match install.as_str() {
+                Some("ask") => InstallPolicy::Ask,
+                Some("always") => InstallPolicy::Always,
+                Some("never") => InstallPolicy::Never,
+                _ => bail!("{}", t!("[lsp] install must be ask, always or never")),
+            };
+        }
         for (language, value) in lsp {
+            if language == "install" {
+                continue;
+            }
             let table = value
                 .as_table()
                 .ok_or_else(|| anyhow!("{}", t!("[lsp.{language}] must be a table", language)))?;
@@ -83,6 +125,8 @@ impl LspConfig {
                 .or_insert_with(|| ServerConfig {
                     command: Vec::new(),
                     enabled: true,
+                    install: true,
+                    command_overridden: false,
                 });
             if let Some(command) = table.get("command") {
                 let items = command.as_array().ok_or_else(|| {
@@ -105,12 +149,21 @@ impl LspConfig {
                     bail!("{}", t!("[lsp.{language}] command is empty", language));
                 }
                 entry.command = argv;
+                entry.command_overridden = true;
             }
             if let Some(enabled) = table.get("enabled") {
                 entry.enabled = enabled.as_bool().ok_or_else(|| {
                     anyhow!(
                         "{}",
                         t!("[lsp.{language}] enabled must be true or false", language)
+                    )
+                })?;
+            }
+            if let Some(install) = table.get("install") {
+                entry.install = install.as_bool().ok_or_else(|| {
+                    anyhow!(
+                        "{}",
+                        t!("[lsp.{language}] install must be true or false", language)
                     )
                 })?;
             }
@@ -125,6 +178,21 @@ impl LspConfig {
             .map(|(language, server)| (language.as_str(), server.command.as_slice()))
     }
 
+    /// The missing-server install policy.
+    pub fn install_policy(&self) -> InstallPolicy {
+        self.install
+    }
+
+    pub(crate) fn set_install_policy(&mut self, policy: InstallPolicy) {
+        self.install = policy;
+    }
+
+    pub(crate) fn disable_install(&mut self, language: &str) {
+        if let Some(server) = self.servers.get_mut(language) {
+            server.install = false;
+        }
+    }
+
     /// The server for a language, when one is configured and enabled.
     pub fn server(&self, language: &str) -> Option<&ServerConfig> {
         self.servers
@@ -133,16 +201,25 @@ impl LspConfig {
     }
 }
 
-pub use robotou_core::lsp::language_for_path;
+pub use robotou_core::lsp::{language_for_document, language_for_path};
 
-/// The `languageId` sent in `textDocument/didOpen` for a file (`typescriptreact` for `.tsx`, ...).
+/// The `languageId` sent in `textDocument/didOpen` for a detected language.
+pub fn language_id(language: &'static str, path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("tsx") => "typescriptreact",
+        Some("jsx") => "javascriptreact",
+        _ => language,
+    }
+}
+
+/// The `languageId` sent for a language detected from the path alone.
 pub fn language_id_for_path(path: &Path) -> Option<&'static str> {
-    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    Some(match ext.as_str() {
-        "tsx" => "typescriptreact",
-        "jsx" => "javascriptreact",
-        _ => language_for_path(path)?,
-    })
+    Some(language_id(language_for_path(path)?, path))
 }
 
 /// Files whose presence marks the root of a project in this language, nearest one wins.
@@ -153,6 +230,15 @@ pub fn root_markers(language: &str) -> &'static [&'static str] {
         "typescript" | "javascript" => &["package.json", "tsconfig.json"],
         "c" | "cpp" => &["compile_commands.json", "CMakeLists.txt"],
         "go" => &["go.mod"],
+        "java" => &["pom.xml", "build.gradle", "build.gradle.kts"],
+        "csharp" => &["global.json"],
+        "zig" => &["build.zig"],
+        "dockerfile" => &[
+            "compose.yaml",
+            "compose.yml",
+            "docker-compose.yaml",
+            "docker-compose.yml",
+        ],
         _ => &[],
     }
 }
@@ -207,6 +293,15 @@ mod tests {
             config.server("toml").unwrap().command,
             ["taplo", "lsp", "stdio"]
         );
+        assert_eq!(
+            config.server("json").unwrap().command,
+            ["vscode-json-language-server", "--stdio"]
+        );
+        assert_eq!(
+            config.server("bash").unwrap().command,
+            ["bash-language-server", "start"]
+        );
+        assert_eq!(config.server("zig").unwrap().command, ["zls"]);
         assert!(config.server("cobol").is_none());
     }
 
@@ -216,10 +311,13 @@ mod tests {
             theme = "dark"
             [lsp.rust]
             command = ["ra-multiplex", "client"]
+            [lsp]
+            install = "always"
             [lsp.python]
             enabled = false
+            install = false
             [lsp.zig]
-            command = ["zls"]
+            command = ["zls-custom"]
         "#;
         let config = LspConfig::from_toml(text).unwrap();
         assert_eq!(
@@ -227,7 +325,10 @@ mod tests {
             ["ra-multiplex", "client"]
         );
         assert!(config.server("python").is_none());
-        assert_eq!(config.server("zig").unwrap().command, ["zls"]);
+        assert_eq!(config.server("zig").unwrap().command, ["zls-custom"]);
+        assert!(config.server("zig").unwrap().command_overridden);
+        assert_eq!(config.install_policy(), InstallPolicy::Always);
+        assert!(!config.servers["python"].install);
         // Untouched entries keep their defaults.
         assert_eq!(config.server("go").unwrap().command, ["gopls"]);
     }
@@ -237,6 +338,8 @@ mod tests {
         assert!(LspConfig::from_toml("[lsp.rust]\ncommand = \"rust-analyzer\"").is_err());
         assert!(LspConfig::from_toml("[lsp.rust]\ncommand = []").is_err());
         assert!(LspConfig::from_toml("[lsp.rust]\nenabled = \"yes\"").is_err());
+        assert!(LspConfig::from_toml("[lsp.rust]\ninstall = \"yes\"").is_err());
+        assert!(LspConfig::from_toml("[lsp]\ninstall = \"sometimes\"").is_err());
         assert!(LspConfig::from_toml("lsp = 3").is_err());
         assert!(LspConfig::from_toml("not = [valid").is_err());
         assert!(LspConfig::from_toml("").is_ok());
@@ -252,8 +355,12 @@ mod tests {
         assert_eq!(language_for_path(Path::new("x.hpp")), Some("cpp"));
         assert_eq!(language_for_path(Path::new("x.go")), Some("go"));
         assert_eq!(language_for_path(Path::new("Cargo.toml")), Some("toml"));
-        assert_eq!(language_for_path(Path::new("README.md")), None);
-        assert_eq!(language_for_path(Path::new("Makefile")), None);
+        assert_eq!(language_for_path(Path::new("README.md")), Some("markdown"));
+        assert_eq!(language_for_path(Path::new("Makefile")), Some("make"));
+        assert_eq!(
+            language_for_path(Path::new("Dockerfile.dev")),
+            Some("dockerfile")
+        );
         assert_eq!(
             language_id_for_path(Path::new("x.tsx")),
             Some("typescriptreact")

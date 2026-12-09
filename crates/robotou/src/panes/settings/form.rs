@@ -1275,10 +1275,20 @@ fn rows(table: &toml::Table, text: &str) -> Vec<Row> {
     }
 
     out.push(Row::Heading("Language servers"));
+    let install_path = path(&["lsp", "install"]);
+    out.push(Row::Field(Field {
+        value: lookup(table, &install_path).map(shown),
+        path: install_path,
+        label: tr("Install missing servers").to_string(),
+        help: "Whether to ask before installing a missing language server",
+        control: Control::Choice(vec!["ask".into(), "always".into(), "never".into()]),
+        default: "ask".into(),
+        on: false,
+    }));
     let defaults = robotou_lsp::LspConfig::defaults();
     let mut languages: Vec<String> = defaults.languages().map(|(l, _)| l.to_string()).collect();
     if let Some(toml::Value::Table(lsp)) = table.get("lsp") {
-        for name in lsp.keys() {
+        for name in lsp.keys().filter(|name| name.as_str() != "install") {
             if !languages.contains(name) {
                 languages.push(name.clone());
             }
@@ -1300,6 +1310,17 @@ fn rows(table: &toml::Table, text: &str) -> Vec<Row> {
             default: "true".into(),
             value: enabled.map(shown),
             on: enabled.and_then(toml::Value::as_bool).unwrap_or(true),
+        }));
+        let install_path = path(&["lsp", &language, "install"]);
+        let install = lookup(table, &install_path);
+        out.push(Row::Field(Field {
+            path: install_path,
+            label: format!("  {}", tr("Install automatically")),
+            help: "Allow robotou to offer or install this default server",
+            control: Control::Toggle,
+            default: "true".into(),
+            value: install.map(shown),
+            on: install.and_then(toml::Value::as_bool).unwrap_or(true),
         }));
         let command_path = path(&["lsp", &language, "command"]);
         out.push(Row::Field(Field {
