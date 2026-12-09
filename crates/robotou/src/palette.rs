@@ -87,6 +87,12 @@ struct PathArgument {
     source: PathSource,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ValueArgument {
+    before: String,
+    typed: String,
+}
+
 impl PaletteState {
     /// A palette holding `text`, with the cursor at its end.
     pub fn with_text(text: &str) -> PaletteState {
@@ -639,46 +645,103 @@ impl App {
                 .collect();
             return;
         }
-        let values: Vec<(String, String)> = {
-            let typed = rest.trim_matches('"');
-            let values: Vec<String> = match id {
-                "editor.open" => match self.palette_file_list() {
-                    Some(files) => goto_matches(files, typed)
-                        .into_iter()
-                        .take(MAX_ROWS)
-                        .map(|i| files[i].to_string_lossy().replace('\\', "/"))
-                        .collect(),
-                    None => Vec::new(),
-                },
-                "workspace.open" => unreachable!("paths handled above"),
-                "plugins.picked" => match &self.plugins.picking {
-                    Some(picking) => {
-                        st.signature = Some(picking.title.clone());
-                        let typed = typed.to_lowercase();
-                        picking
-                            .items
-                            .iter()
-                            .filter(|i| i.to_lowercase().contains(&typed))
-                            .take(MAX_ROWS)
-                            .cloned()
-                            .collect()
-                    }
-                    None => Vec::new(),
-                },
-                "tab.goto" => self
-                    .ws
-                    .tabs
-                    .iter()
-                    .map(|tab| tab.name.clone())
-                    .filter(|name| name.starts_with(typed) && name != typed)
+        let Some(argument) = value_argument(id, rest) else {
+            return;
+        };
+        let slow = self
+            .panes
+            .values()
+            .find_map(|pane| pane.palette_value_work(id))
+            .or_else(|| self.palette_argument_work(id))
+            .or_else(|| {
+                matches!(id, "session.save" | "session.load").then(|| {
+                    Box::new(crate::workspaces::named_session_names)
+                        as Box<dyn FnOnce() -> Vec<String> + Send>
+                })
+            });
+        if let Some(work) = slow {
+            let typed = argument.typed.clone();
+            st.path_context = Some(PathContext {
+                head,
+                before: argument.before,
+                typed: typed.clone(),
+            });
+            st.path_suggestions.request_values(&typed, move || {
+                work()
+                    .into_iter()
+                    .map(|value| Candidate {
+                        label: value.clone(),
+                        value,
+                        folder: false,
+                    })
+                    .collect()
+            });
+            return;
+        }
+        let typed = argument.typed.as_str();
+        let values: Vec<String> = match id {
+            "editor.open" => match self.palette_file_list() {
+                Some(files) => goto_matches(files, typed)
+                    .into_iter()
+                    .take(MAX_ROWS)
+                    .map(|i| files[i].to_string_lossy().replace('\\', "/"))
                     .collect(),
-                _ => Vec::new(),
-            };
+                None => Vec::new(),
+            },
+            "workspace.open" => unreachable!("paths handled above"),
+            "plugins.picked" => match &self.plugins.picking {
+                Some(picking) => {
+                    st.signature = Some(picking.title.clone());
+                    picking.items.clone()
+                }
+                None => Vec::new(),
+            },
+            _ => self.palette_argument_values(id, &argument.before),
+        };
+        let candidates: Vec<Candidate> = if matches!(id, "editor.open" | "plugins.picked") {
+            let needle = typed.to_lowercase();
             values
                 .into_iter()
-                .map(|value| (format!("{head}{}", quote_arg(&value)), value))
+                .filter(|value| value.to_lowercase().contains(&needle))
+                .map(|value| Candidate {
+                    label: value.clone(),
+                    value,
+                    folder: false,
+                })
                 .collect()
+        } else if id == "tab.goto" {
+            values
+                .into_iter()
+                .filter(|value| value.starts_with(typed))
+                .map(|value| Candidate {
+                    label: value.clone(),
+                    value,
+                    folder: false,
+                })
+                .collect()
+        } else {
+            let mut suggestions = SuggestionList::default();
+            suggestions.values(
+                typed,
+                values.into_iter().map(|value| Candidate {
+                    label: value.clone(),
+                    value,
+                    folder: false,
+                }),
+            );
+            suggestions.candidates().to_vec()
         };
+        let values: Vec<(String, String)> = candidates
+            .iter()
+            .filter(|candidate| candidate.value != typed)
+            .take(MAX_ROWS)
+            .map(|candidate| {
+                (
+                    format!("{head}{}{}", argument.before, quote_arg(&candidate.value)),
+                    candidate.label.clone(),
+                )
+            })
+            .collect();
         st.rows = values
             .into_iter()
             .map(|(line, label)| Row {
@@ -695,6 +758,105 @@ impl App {
                 },
             })
             .collect();
+    }
+
+    fn palette_argument_values(&self, id: &str, before: &str) -> Vec<String> {
+        let mut values: Vec<String> = self
+            .panes
+            .values()
+            .flat_map(|pane| pane.palette_values(id))
+            .collect();
+        if id == "sql.sort" && !before.is_empty() || id == "sql.copy" && before.is_empty() {
+            values.clear();
+        }
+        match id {
+            "tab.goto" => values.extend(self.ws.tabs.iter().map(|tab| tab.name.clone())),
+            "agent.effort" => {
+                values.extend(["low", "medium", "high", "xhigh", "max"].map(str::to_string))
+            }
+            "editor.find" => values.extend(self.palette_recent.iter().flatten().filter_map(
+                |recent| match recent {
+                    Recent::Command { id, line } if id == "editor.find" => {
+                        parse_cmdline(line).and_then(|(_, args)| args.first().cloned())
+                    }
+                    _ => None,
+                },
+            )),
+            "remote.unforward" => values.extend(
+                self.remote
+                    .forwards
+                    .iter()
+                    .map(|forward| forward.rule.local.to_string()),
+            ),
+            "plugins.enable" | "plugins.disable" | "plugins.reload" | "plugins.test_mcp" => {
+                values.extend(self.plugins.palette_values(id))
+            }
+            "sessions.job_rename" => values.extend(
+                self.sessions
+                    .jobs
+                    .iter()
+                    .flat_map(|job| [job.id.clone(), job.name.clone()]),
+            ),
+            "menu.bar" => values.extend((0..=5).map(|number| number.to_string())),
+            "sql.sort" if !before.is_empty() => values.extend(["asc", "desc"].map(str::to_string)),
+            "sql.copy" | "sql.export" if before.is_empty() => {
+                values.extend(["csv", "json", "md", "sql"].map(str::to_string))
+            }
+            _ => {}
+        }
+        values.sort();
+        values.dedup();
+        values
+    }
+
+    fn palette_argument_work(&self, id: &str) -> Option<Box<dyn FnOnce() -> Vec<String> + Send>> {
+        match id {
+            "remote.forward" => {
+                let mut values: Vec<String> = self
+                    .remote
+                    .forwards
+                    .iter()
+                    .map(|forward| forward.rule.label())
+                    .collect();
+                let ports = self.remote.known_ports.clone();
+                Some(Box::new(move || {
+                    for listening in ports {
+                        values.push(listening.port.to_string());
+                        values.extend(crate::ports::free_here(listening.port).into_iter().map(
+                            |local| {
+                                if local == listening.port {
+                                    listening.port.to_string()
+                                } else {
+                                    format!("{local}:{}", listening.port)
+                                }
+                            },
+                        ));
+                    }
+                    values.sort();
+                    values.dedup();
+                    values
+                }))
+            }
+            "ssh.connect" => {
+                let hosts = self.remote.hosts.clone();
+                let aliases = self.remote.ssh_aliases;
+                Some(Box::new(move || {
+                    let mut values: Vec<String> = hosts
+                        .iter()
+                        .flat_map(|host| [host.id.clone(), host.destination.clone()])
+                        .collect();
+                    values.extend(
+                        aliases()
+                            .into_iter()
+                            .filter(|alias| !hosts.iter().any(|host| host.destination == *alias)),
+                    );
+                    values.sort();
+                    values.dedup();
+                    values
+                }))
+            }
+            _ => None,
+        }
     }
 
     fn set_palette_path_rows(
@@ -1130,6 +1292,48 @@ fn help_rows() -> Vec<Row> {
     .collect()
 }
 
+/// The known-value argument currently being typed.
+fn value_argument(id: &str, rest: &str) -> Option<ValueArgument> {
+    let parsed = fragment_words(rest);
+    let decoded = |text: &str| {
+        fragment_words(text)
+            .into_iter()
+            .map(|word| word.value)
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let one = || ValueArgument {
+        before: String::new(),
+        typed: decoded(rest),
+    };
+    match id {
+        "tab.goto" | "agent.new_chat" | "agent.provider" | "agent.model" | "agent.effort"
+        | "browser.open" | "term.rename" | "editor.open" | "editor.find" | "remote.forward"
+        | "remote.unforward" | "ssh.connect" | "plugins.enable" | "plugins.disable"
+        | "plugins.reload" | "plugins.test_mcp" | "plugins.picked" | "session.save"
+        | "session.load" | "menu.bar" | "sql.forget" | "sql.use" | "sql.go" | "sql.data"
+        | "sql.columns" | "sql.structure" | "sql.history" => Some(one()),
+        "sessions.job_rename" => {
+            (parsed.len() <= 1 && !rest.ends_with(char::is_whitespace)).then(one)
+        }
+        "sql.sort" | "sql.copy" => match parsed.first() {
+            Some(first) if rest[first.range.end..].starts_with(char::is_whitespace) => {
+                let tail = &rest[first.range.end..];
+                let at = tail
+                    .find(|c: char| !c.is_whitespace())
+                    .map_or(rest.len(), |offset| first.range.end + offset);
+                (parsed.len() <= 2).then(|| ValueArgument {
+                    before: rest[..at].to_string(),
+                    typed: decoded(&rest[at..]),
+                })
+            }
+            _ => Some(one()),
+        },
+        "sql.export" => (parsed.len() <= 1 && !rest.ends_with(char::is_whitespace)).then(one),
+        _ => None,
+    }
+}
+
 /// The path argument currently being typed and the same resolution policy its command uses.
 fn path_argument(id: &str, rest: &str) -> Option<PathArgument> {
     let parsed = fragment_words(rest);
@@ -1311,6 +1515,95 @@ impl App {
 #[cfg(test)]
 mod path_tests {
     use super::*;
+
+    type AliasGate = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
+    static ALIAS_GATE: std::sync::Mutex<Option<AliasGate>> = std::sync::Mutex::new(None);
+
+    fn gated_aliases() -> Vec<String> {
+        let (started, release) = ALIAS_GATE.lock().unwrap().take().unwrap();
+        started.send(()).unwrap();
+        release.recv().unwrap();
+        vec!["alpha".into()]
+    }
+
+    #[test]
+    fn palette_host_values_do_not_block_refresh() {
+        let mut app = App::new_default();
+        app.remote.hosts.clear();
+        app.remote.ssh_aliases = gated_aliases;
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *ALIAS_GATE.lock().unwrap() = Some((started_tx, release_rx));
+        let watchdog = release_tx.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let _ = watchdog.send(());
+        });
+
+        let mut state = PaletteState::with_text(">ssh connect a");
+        let start = std::time::Instant::now();
+        app.refresh_palette(&mut state);
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(250),
+            "palette refresh waited for SSH config"
+        );
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        let _ = release_tx.send(());
+        app.mode = Mode::Palette(state);
+        let start = std::time::Instant::now();
+        while !app.poll_palette() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(5));
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let Mode::Palette(state) = &app.mode else {
+            panic!("palette closed");
+        };
+        assert_eq!(state.rows[0].label, "alpha");
+    }
+
+    #[test]
+    fn every_known_value_palette_argument_has_a_value_parser() {
+        let single = [
+            "tab.goto",
+            "agent.new_chat",
+            "agent.provider",
+            "agent.model",
+            "agent.effort",
+            "browser.open",
+            "term.rename",
+            "editor.find",
+            "remote.forward",
+            "remote.unforward",
+            "ssh.connect",
+            "plugins.enable",
+            "plugins.disable",
+            "plugins.reload",
+            "plugins.test_mcp",
+            "session.save",
+            "session.load",
+            "sessions.job_rename",
+            "menu.bar",
+            "sql.forget",
+            "sql.use",
+            "sql.go",
+            "sql.data",
+            "sql.columns",
+            "sql.structure",
+            "sql.history",
+        ];
+        for id in single {
+            assert!(value_argument(id, "a").is_some(), "{id}");
+        }
+        for (id, rest, before) in [
+            ("sql.sort", "column ", "column "),
+            ("sql.copy", "csv ", "csv "),
+            ("sql.export", "js", ""),
+        ] {
+            assert_eq!(value_argument(id, rest).unwrap().before, before, "{id}");
+        }
+    }
 
     #[test]
     fn path_policies_keep_local_and_host_commands_separate() {

@@ -74,6 +74,7 @@ pub(super) struct Wizard {
     pub(super) error: Option<String>,
     /// Local database paths. A remote form deliberately never lists this machine's files.
     local_paths: bool,
+    known_names: Vec<String>,
     suggestions: SuggestionList,
 }
 
@@ -97,6 +98,7 @@ impl Wizard {
             editing: None,
             error: None,
             local_paths,
+            known_names: Vec::new(),
             suggestions: SuggestionList::default(),
         }
     }
@@ -119,6 +121,11 @@ impl Wizard {
         }
     }
 
+    pub(super) fn with_names(mut self, names: Vec<String>) -> Self {
+        self.known_names = names;
+        self
+    }
+
     pub(super) fn color_name(&self) -> Option<String> {
         Some(COLORS[self.color].to_string()).filter(|c| !c.is_empty())
     }
@@ -130,15 +137,20 @@ impl Wizard {
     }
 
     pub(super) fn key(&mut self, key: KeyEvent) -> Action {
-        if self.field == Field::Path && self.local_paths {
+        let offers = self.field == Field::Name || self.field == Field::Path && self.local_paths;
+        if offers {
             if key.code == KeyCode::Char(' ') && key.modifiers.contains(KeyModifiers::CONTROL) {
-                self.refresh_path(false);
+                self.refresh_suggestions(false);
                 return Action::None;
             }
             match self.suggestions.key(&key) {
                 SuggestAction::Accept(candidate) => {
-                    self.path = candidate.value;
-                    self.refresh_path(candidate.folder);
+                    match self.field {
+                        Field::Name => self.name = candidate.value,
+                        Field::Path => self.path = candidate.value,
+                        _ => {}
+                    }
+                    self.refresh_suggestions(candidate.folder);
                     return Action::None;
                 }
                 SuggestAction::Consumed => return Action::None,
@@ -150,7 +162,7 @@ impl Wizard {
             Field::Path => Some(&mut self.path),
             _ => None,
         };
-        let mut path_changed = false;
+        let mut suggestions_changed = false;
         match key.code {
             KeyCode::Esc => return Action::Cancel,
             KeyCode::Enter => return Action::Submit,
@@ -165,13 +177,13 @@ impl Wizard {
             KeyCode::Backspace => {
                 if let Some(text) = text {
                     text.pop();
-                    path_changed = self.field == Field::Path;
+                    suggestions_changed = matches!(self.field, Field::Name | Field::Path);
                 }
             }
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 if let Some(text) = text {
                     text.clear();
-                    path_changed = self.field == Field::Path;
+                    suggestions_changed = matches!(self.field, Field::Name | Field::Path);
                 }
             }
             KeyCode::Char(c)
@@ -182,7 +194,7 @@ impl Wizard {
                 match text {
                     Some(text) => {
                         text.push(c);
-                        path_changed = self.field == Field::Path;
+                        suggestions_changed = matches!(self.field, Field::Name | Field::Path);
                     }
                     None if c == ' ' => match self.field {
                         Field::Create => self.create = !self.create,
@@ -203,8 +215,8 @@ impl Wizard {
             }
             _ => return Action::Ignored,
         }
-        if path_changed {
-            self.refresh_path(false);
+        if suggestions_changed {
+            self.refresh_suggestions(false);
         }
         self.error = None;
         Action::None
@@ -218,11 +230,29 @@ impl Wizard {
         };
         if let Some(text) = text {
             text.extend(pasted.chars().filter(|c| !c.is_control()));
-            if self.field == Field::Path {
-                self.refresh_path(false);
+            if matches!(self.field, Field::Name | Field::Path) {
+                self.refresh_suggestions(false);
             }
             self.error = None;
         }
+    }
+
+    fn refresh_suggestions(&mut self, after_folder: bool) {
+        if self.field == Field::Name {
+            self.suggestions.values(
+                &self.name,
+                self.known_names
+                    .iter()
+                    .cloned()
+                    .map(|value| robotou_core::suggest::Candidate {
+                        label: value.clone(),
+                        value,
+                        folder: false,
+                    }),
+            );
+            return;
+        }
+        self.refresh_path(after_folder);
     }
 
     fn refresh_path(&mut self, after_folder: bool) {
@@ -239,14 +269,23 @@ impl Wizard {
     }
 
     pub(super) fn poll(&mut self) -> bool {
-        self.suggestions.poll(&self.path)
+        let typed = if self.field == Field::Name {
+            &self.name
+        } else {
+            &self.path
+        };
+        self.suggestions.poll(typed)
     }
 
     pub(super) fn mouse(&mut self, ev: &ratatui::crossterm::event::MouseEvent) -> bool {
         match self.suggestions.mouse(ev) {
             SuggestAction::Accept(candidate) => {
-                self.path = candidate.value;
-                self.refresh_path(candidate.folder);
+                match self.field {
+                    Field::Name => self.name = candidate.value,
+                    Field::Path => self.path = candidate.value,
+                    _ => {}
+                }
+                self.refresh_suggestions(candidate.folder);
                 true
             }
             SuggestAction::Consumed => true,
@@ -334,11 +373,12 @@ impl Wizard {
             lines.push(Line::styled(error.clone(), Style::default().fg(Color::Red)));
         }
         Paragraph::new(lines).render(area, buf);
-        if self.field == Field::Path && self.local_paths {
+        if self.field == Field::Name || self.field == Field::Path && self.local_paths {
             let value_x = area.x + 4 + width as u16;
+            let row = if self.field == Field::Name { 2 } else { 3 };
             let field = Rect::new(
                 value_x,
-                area.y.saturating_add(3),
+                area.y.saturating_add(row),
                 area.width.saturating_sub(value_x - area.x),
                 1,
             );

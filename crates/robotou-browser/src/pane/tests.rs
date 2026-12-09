@@ -553,6 +553,11 @@ fn address_bar_takes_a_typed_url_and_escape_cancels() {
     let mut pane = BrowserPane::new();
     open(&mut pane, &format!("{base}/"));
     key(&mut pane, KeyCode::Char('l'), KeyModifiers::CONTROL);
+    assert!(pane.address_suggestions.is_open());
+    press(&mut pane, KeyCode::Esc);
+    assert!(!pane.address_suggestions.is_open());
+
+    key(&mut pane, KeyCode::Char('l'), KeyModifiers::CONTROL);
     assert!(pane.wants_esc());
     key(&mut pane, KeyCode::Char('u'), KeyModifiers::CONTROL);
     type_text(&mut pane, "zzz");
@@ -568,6 +573,88 @@ fn address_bar_takes_a_typed_url_and_escape_cancels() {
     press(&mut pane, KeyCode::Enter);
     settle(&mut pane);
     assert!(url_of(&pane).ends_with("/two"), "{}", url_of(&pane));
+}
+
+#[test]
+fn submitting_the_address_closes_its_suggestions_before_rendering() {
+    let (base, _) = site();
+    let mut pane = BrowserPane::new();
+    open(&mut pane, &format!("{base}/"));
+
+    key(&mut pane, KeyCode::Char('l'), KeyModifiers::CONTROL);
+    assert!(pane.address_suggestions.is_open());
+    press(&mut pane, KeyCode::Enter);
+    settle(&mut pane);
+
+    assert!(pane.address.is_none());
+    assert!(!pane.address_suggestions.is_open());
+    assert!(draw(&mut pane, W, H).iter().all(|row| !row.contains('┌')));
+}
+
+#[test]
+fn switching_tabs_closes_address_suggestions() {
+    let (base, _) = site();
+    let mut pane = BrowserPane::new();
+    open(&mut pane, &format!("{base}/"));
+    press(&mut pane, KeyCode::Char('t'));
+    key(&mut pane, KeyCode::Char('l'), KeyModifiers::CONTROL);
+    assert!(pane.address_suggestions.is_open());
+
+    pane.handle_event(&PaneEvent::SubTab(-1), &mut Ctx::new());
+
+    assert!(pane.address.is_none());
+    assert!(!pane.address_suggestions.is_open());
+}
+
+#[test]
+fn clicking_the_page_ends_address_editing_and_closes_suggestions() {
+    let (base, _) = site();
+    let mut pane = BrowserPane::new();
+    open(&mut pane, &format!("{base}/"));
+    key(&mut pane, KeyCode::Char('l'), KeyModifiers::CONTROL);
+    draw(&mut pane, W, H);
+    assert!(pane.address_suggestions.is_open());
+
+    pane.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: W - 1,
+            row: H - 1,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut Ctx::new(),
+    );
+
+    assert!(pane.address.is_none());
+    assert!(!pane.address_suggestions.is_open());
+}
+
+#[test]
+fn address_suggestions_are_drawn_last_and_take_mouse_first() {
+    let (base, _) = site();
+    let mut pane = BrowserPane::new();
+    open(&mut pane, &format!("{base}/"));
+    open(&mut pane, &format!("{base}/two"));
+    key(&mut pane, KeyCode::Char('l'), KeyModifiers::CONTROL);
+    key(&mut pane, KeyCode::Char('u'), KeyModifiers::CONTROL);
+    type_text(&mut pane, "http");
+
+    let rows = draw(&mut pane, W, H);
+    assert!(rows[2].contains('┌'), "suggestion border: {}", rows[2]);
+    pane.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 1,
+            row: 3,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut Ctx::new(),
+    );
+    let typed = pane.address.as_ref().map(|edit| edit.text.as_str());
+    assert!(
+        typed.is_some_and(|text| text.starts_with(&base)),
+        "{typed:?}"
+    );
 }
 
 #[test]

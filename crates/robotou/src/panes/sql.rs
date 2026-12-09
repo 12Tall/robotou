@@ -492,7 +492,13 @@ impl SqlPane {
         if self.busy() || self.confirm_write {
             bail!(t!("wait for the operation to finish first"));
         }
-        self.wizard = Some(wizard::Wizard::new(!self.remote));
+        let names = self
+            .saved
+            .databases
+            .iter()
+            .map(|entry| entry.name.clone())
+            .collect();
+        self.wizard = Some(wizard::Wizard::new(!self.remote).with_names(names));
         Ok(())
     }
 
@@ -501,13 +507,22 @@ impl SqlPane {
         let conn = &self.conns[self.active];
         let path = conn.path.clone().context(t!("open a database first"))?;
         let entry = self.saved.for_path(&path);
-        self.wizard = Some(wizard::Wizard::edit(
-            &conn.name(),
-            &path,
-            entry.is_some_and(|e| e.read_only),
-            entry.and_then(|e| e.color.as_deref()),
-            !self.remote,
-        ));
+        let names = self
+            .saved
+            .databases
+            .iter()
+            .map(|entry| entry.name.clone())
+            .collect();
+        self.wizard = Some(
+            wizard::Wizard::edit(
+                &conn.name(),
+                &path,
+                entry.is_some_and(|e| e.read_only),
+                entry.and_then(|e| e.color.as_deref()),
+                !self.remote,
+            )
+            .with_names(names),
+        );
         Ok(())
     }
 
@@ -2384,6 +2399,54 @@ impl Pane for SqlPane {
             return "db".into();
         }
         self.console.clone().unwrap_or_else(|| "sql".into())
+    }
+    fn palette_values(&self, id: &str) -> Vec<String> {
+        match id {
+            "sql.forget" => self
+                .saved
+                .databases
+                .iter()
+                .map(|entry| entry.name.clone())
+                .collect(),
+            "sql.use" => self
+                .conns
+                .iter()
+                .enumerate()
+                .flat_map(|(index, conn)| [(index + 1).to_string(), conn.name()])
+                .collect(),
+            "sql.go" | "sql.data" | "sql.columns" | "sql.structure" => self
+                .conns
+                .get(self.active)
+                .into_iter()
+                .flat_map(|conn| conn.schema.tables.iter().map(|table| table.name.clone()))
+                .collect(),
+            "sql.sort" => self
+                .result
+                .as_ref()
+                .into_iter()
+                .flat_map(|result| result.columns.iter().cloned())
+                .collect(),
+            "sql.copy" => self
+                .conns
+                .get(self.active)
+                .into_iter()
+                .flat_map(|conn| conn.schema.tables.iter().map(|table| table.name.clone()))
+                .collect(),
+            "sql.history" => self.history_rows.clone(),
+            _ => Vec::new(),
+        }
+    }
+    fn palette_value_work(&self, id: &str) -> Option<Box<dyn FnOnce() -> Vec<String> + Send>> {
+        if id != "sql.history" {
+            return None;
+        }
+        let file = self.history_file.clone()?;
+        let database = self.conns.get(self.active)?.path.clone()?;
+        Some(Box::new(move || {
+            History::load(&file)
+                .map(|history| history.matches(&database, ""))
+                .unwrap_or_default()
+        }))
     }
     fn set_scrollbar(&mut self, part: robotou_core::ScrollbarPart, first: usize) {
         match part {

@@ -225,6 +225,32 @@ impl SuggestionList {
         self.request_listing(highlight, move || list_path(&typed, &cwd, folders_only));
     }
 
+    /// Fetches values on the worker, then applies the same matching and order as fixed values.
+    pub fn request_values(
+        &mut self,
+        typed: &str,
+        work: impl FnOnce() -> Vec<Candidate> + Send + 'static,
+    ) {
+        let typed = typed.to_string();
+        self.request_listing(true, move || {
+            let typed_lower = typed.to_lowercase();
+            let mut candidates: Vec<Candidate> = work()
+                .into_iter()
+                .filter(|candidate| {
+                    typed.is_empty()
+                        || candidate.label.to_lowercase().contains(&typed_lower)
+                        || candidate.value.to_lowercase().contains(&typed_lower)
+                })
+                .collect();
+            candidates.sort_by(|a, b| value_order(a, b, &typed_lower));
+            candidates.truncate(CANDIDATE_LIMIT);
+            Listing {
+                candidates,
+                whole: false,
+            }
+        });
+    }
+
     /// Starts arbitrary candidate work. One worker per field keeps only its newest queued job.
     pub fn request(
         &mut self,
@@ -875,6 +901,28 @@ mod tests {
         wait(&mut list, &typed);
         assert!(list.is_whole_value());
         assert_eq!(list.key(&KeyEvent::from(KeyCode::Tab)), Action::Ignored);
+    }
+
+    #[test]
+    fn worker_values_use_the_same_prefix_then_contains_order() {
+        let mut list = SuggestionList::default();
+        list.request_values("am", || {
+            ["gamma", "amber", "beta"]
+                .into_iter()
+                .map(|value| Candidate {
+                    value: value.into(),
+                    label: value.into(),
+                    folder: false,
+                })
+                .collect()
+        });
+        wait(&mut list, "am");
+        let values: Vec<&str> = list
+            .candidates()
+            .iter()
+            .map(|item| item.value.as_str())
+            .collect();
+        assert_eq!(values, ["amber", "gamma"]);
     }
 
     #[test]

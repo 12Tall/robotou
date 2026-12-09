@@ -242,6 +242,9 @@ impl App {
                 state.unclear = true;
                 state.text.clear();
             }
+            KeyCode::Tab if "yes".starts_with(&state.text.to_ascii_lowercase()) => {
+                state.text = "yes".into();
+            }
             KeyCode::Backspace => {
                 state.text.pop();
             }

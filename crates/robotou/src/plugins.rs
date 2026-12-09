@@ -146,6 +146,37 @@ pub(crate) struct Picking {
 }
 
 impl Plugins {
+    pub(crate) fn palette_values(&self, id: &str) -> Vec<String> {
+        match id {
+            "plugins.enable" => self
+                .found
+                .iter()
+                .filter_map(|found| found.manifest.as_ref().ok())
+                .filter(|manifest| self.standing(manifest) != Standing::Enabled)
+                .map(|manifest| manifest.name.clone())
+                .collect(),
+            "plugins.disable" => self
+                .found
+                .iter()
+                .filter_map(|found| found.manifest.as_ref().ok())
+                .filter(|manifest| self.standing(manifest) == Standing::Enabled)
+                .map(|manifest| manifest.name.clone())
+                .collect(),
+            "plugins.reload" => self
+                .found
+                .iter()
+                .filter_map(|found| found.manifest.as_ref().ok())
+                .map(|manifest| manifest.name.clone())
+                .collect(),
+            "plugins.test_mcp" => self
+                .mcp
+                .iter()
+                .map(|manifest| manifest.name.clone())
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
     /// The plugins under `config` (its `plugins` folder), with grants and logs under `data`.
     pub fn at(config: &Path, data: &Path, config_text: &str) -> Plugins {
         let mut plugins = Plugins {

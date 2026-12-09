@@ -11,11 +11,14 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 
 use anyhow::{bail, Context, Result};
+use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use robotou_agent::credential::{self, Secret};
 use robotou_agent::{ProviderConfig, ProviderKind};
+use robotou_core::suggest::{Action as SuggestAction, Candidate, SuggestionList};
 use robotou_core::t;
 use toml_edit::{value, Array, DocumentMut, Item, Table};
 
@@ -155,6 +158,7 @@ pub struct Wizard {
     testing: Option<Receiver<Tested>>,
     tested: Option<Tested>,
     problem: Option<String>,
+    suggestions: SuggestionList,
 }
 
 /// Provider names that are presets and so cannot be a custom provider's name.
@@ -186,6 +190,7 @@ impl Wizard {
             testing: None,
             tested: None,
             problem: None,
+            suggestions: SuggestionList::default(),
         }
     }
 
@@ -322,6 +327,7 @@ impl Wizard {
             }
             Step::Review => Step::Review,
         };
+        self.suggestions.close();
         if self.step == Step::Review {
             self.tested = None;
         }
@@ -345,6 +351,7 @@ impl Wizard {
                 Source::NoKey => Step::Source,
             },
         };
+        self.suggestions.close();
         true
     }
 
@@ -399,7 +406,54 @@ impl Wizard {
         let text = text.trim_end_matches(['\r', '\n']);
         if let Some(input) = self.input() {
             input.text.push_str(text);
+            self.refresh_suggestions();
         }
+    }
+
+    fn suggestion_values(&self) -> Vec<String> {
+        match self.step {
+            Step::Name => robotou_agent::presets()
+                .into_iter()
+                .map(|provider| provider.name)
+                .collect(),
+            Step::Url => self
+                .providers
+                .iter()
+                .map(|provider| provider.base_url.clone())
+                .collect(),
+            Step::Model => self
+                .chosen()
+                .into_iter()
+                .map(|provider| provider.model.clone())
+                .collect(),
+            Step::Env => std::env::vars().map(|(name, _)| name).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn refresh_suggestions(&mut self) {
+        let values = self.suggestion_values();
+        let typed = match self.step {
+            Step::Name => self.name.text.clone(),
+            Step::Url => self.url.text.clone(),
+            Step::Model => self.model.text.clone(),
+            Step::Env => self.env.text.clone(),
+            _ => {
+                self.suggestions.close();
+                return;
+            }
+        };
+        self.suggestions.values(
+            &typed,
+            values
+                .into_iter()
+                .filter(|value| !value.is_empty())
+                .map(|value| Candidate {
+                    label: value.clone(),
+                    value,
+                    folder: false,
+                }),
+        );
     }
 
     fn input(&mut self) -> Option<&mut Input> {
@@ -430,6 +484,23 @@ impl Wizard {
     }
 
     pub fn handle_key(&mut self, key: &KeyEvent) -> Outcome {
+        if matches!(self.step, Step::Name | Step::Url | Step::Model | Step::Env) {
+            if key.code == KeyCode::Char(' ') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                self.refresh_suggestions();
+                return Outcome::Stay;
+            }
+            match self.suggestions.key(key) {
+                SuggestAction::Accept(candidate) => {
+                    if let Some(input) = self.input() {
+                        input.text = candidate.value;
+                    }
+                    self.suggestions.close();
+                    return Outcome::Stay;
+                }
+                SuggestAction::Consumed => return Outcome::Stay,
+                SuggestAction::Ignored => {}
+            }
+        }
         if key.code == KeyCode::Esc {
             return if self.back() {
                 Outcome::Stay
@@ -477,6 +548,7 @@ impl Wizard {
             if !input.key(key) {
                 return Outcome::Ignored;
             }
+            self.refresh_suggestions();
         } else {
             return Outcome::Ignored;
         }
@@ -518,6 +590,13 @@ impl Wizard {
             vars.extend(p.api_key_env.clone());
         }
         vars.into_iter().find(|v| set(v))
+    }
+
+    pub fn render_suggestions(&mut self, area: Rect, buf: &mut Buffer) {
+        if matches!(self.step, Step::Name | Step::Url | Step::Model | Step::Env) {
+            let field = Rect::new(area.x, area.y.saturating_add(2), area.width, 1);
+            self.suggestions.render(area, field, (area.x, area.y), buf);
+        }
     }
 
     pub fn lines(&self, keys_dir: &Path) -> Vec<Line<'static>> {
@@ -901,6 +980,20 @@ mod tests {
             press(&mut w, KeyCode::Esc);
         }
         assert!(matches!(press(&mut w, KeyCode::Esc), Outcome::Cancel));
+    }
+
+    #[test]
+    fn moving_to_the_next_provider_field_closes_old_suggestions() {
+        let mut w = Wizard::new("");
+        w.cursor = w.providers.len();
+        press(&mut w, KeyCode::Enter);
+        typed(&mut w, "open");
+        assert!(w.suggestions.is_open());
+        press(&mut w, KeyCode::Enter);
+        assert_eq!(w.step, Step::Url);
+        assert!(!w.suggestions.is_open());
+        press(&mut w, KeyCode::Tab);
+        assert_eq!(w.url.text, "http://localhost:8080/v1");
     }
 
     #[test]

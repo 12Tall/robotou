@@ -1058,6 +1058,24 @@ impl Pane for TerminalPane {
         "terminal".into()
     }
 
+    fn palette_values(&self, id: &str) -> Vec<String> {
+        if id == "term.rename" {
+            self.sessions
+                .iter()
+                .filter(|session| session.kept.is_some())
+                .map(|session| session.name.clone())
+                .chain(
+                    self.pending
+                        .iter()
+                        .filter(|session| session.kept.is_some())
+                        .map(|session| session.name.clone()),
+                )
+                .collect()
+        } else {
+            Vec::new()
+        }
+    }
+
     fn set_scrollbar(&mut self, part: robotou_core::ScrollbarPart, first: usize) {
         if part != robotou_core::ScrollbarPart::Terminal {
             return;

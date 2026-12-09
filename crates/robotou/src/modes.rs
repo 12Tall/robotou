@@ -130,12 +130,32 @@ impl HostPickerState {
         }
     }
 
-    /// Indexes into `hosts` whose label contains the query, ignoring case, in order.
+    /// Indexes into `hosts` whose label contains the query, starts first as in form suggestions.
     pub fn matches(&self) -> Vec<usize> {
         let query = self.query.trim().to_lowercase();
-        (0..self.hosts.len())
-            .filter(|&i| self.hosts[i].label.to_lowercase().contains(&query))
-            .collect()
+        let mut matches: Vec<usize> = (0..self.hosts.len())
+            .filter(|&i| {
+                let host = &self.hosts[i];
+                host.label.to_lowercase().contains(&query)
+                    || host.destination.to_lowercase().contains(&query)
+                    || host
+                        .profile
+                        .as_deref()
+                        .is_some_and(|profile| profile.to_lowercase().contains(&query))
+            })
+            .collect();
+        matches.sort_by_key(|&i| {
+            let host = &self.hosts[i];
+            let starts = host.label.to_lowercase().starts_with(&query)
+                || host.destination.to_lowercase().starts_with(&query)
+                || host
+                    .profile
+                    .as_deref()
+                    .is_some_and(|profile| profile.to_lowercase().starts_with(&query));
+            (!starts, i)
+        });
+        matches.truncate(robotou_core::suggest::CANDIDATE_LIMIT);
+        matches
     }
 
     /// The rows shown: the hosts that match, then what was typed as a destination of its own
@@ -286,6 +306,12 @@ impl App {
                     self.pick_host(&host, st.open_workspace);
                 }
                 return;
+            }
+            KeyCode::Tab => {
+                if let Some(host) = st.rows().get(st.selected).cloned() {
+                    st.query = host.profile.unwrap_or(host.destination);
+                    st.selected = 0;
+                }
             }
             KeyCode::Up => st.selected = st.selected.saturating_sub(1),
             KeyCode::Down => st.selected = (st.selected + 1).min(count.saturating_sub(1)),

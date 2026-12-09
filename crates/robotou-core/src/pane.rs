@@ -718,6 +718,14 @@ pub trait Pane {
     fn run_command(&mut self, _id: &str, _args: &[String], _ctx: &mut Ctx) -> bool {
         false
     }
+    /// Values this pane already knows for a palette command argument.
+    fn palette_values(&self, _id: &str) -> Vec<String> {
+        Vec::new()
+    }
+    /// Slow values for a palette argument, fetched by the shared suggestion worker.
+    fn palette_value_work(&self, _id: &str) -> Option<Box<dyn FnOnce() -> Vec<String> + Send>> {
+        None
+    }
     /// The file and cursor position of an editor pane; `None` for other panes.
     fn location(&self) -> Option<(PathBuf, LspPos)> {
         None
