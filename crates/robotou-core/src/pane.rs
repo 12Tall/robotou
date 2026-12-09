@@ -752,6 +752,19 @@ pub trait Pane {
     fn recent_output_in(&self, _name: &str, _lines: usize) -> Option<String> {
         None
     }
+    /// Whether the host terminal sub-tab `name` currently has an attachment.
+    fn host_terminal_shown(&self, _name: &str) -> bool {
+        false
+    }
+    /// The server session names owned by this terminal pane's host sub-tabs.
+    fn host_terminal_sessions(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// Ends the host session `session` and removes its sub-tab. Returns the sub-tab and whether
+    /// its worker owns the kill; otherwise the caller must kill the name separately.
+    fn end_host_terminal(&mut self, _session: &str) -> Option<(String, bool)> {
+        None
+    }
     /// The terminal's sub-tabs kept here: `(sub-tab name, session)`.
     fn kept_sessions(&self) -> Vec<(String, String)> {
         Vec::new()
@@ -760,6 +773,15 @@ pub trait Pane {
     fn kept_prefix(&self) -> Option<String> {
         None
     }
+    /// Ends host terminals after their queued input. Returns the server names whose workers own
+    /// their kills; the caller handles the other names.
+    fn end_host_terminals(&mut self, _deadline: std::time::Instant) -> Vec<String> {
+        Vec::new()
+    }
+    /// Detaches host terminals while robotou leaves their sessions running.
+    fn detach_host_terminals(&mut self, _deadline: std::time::Instant) {}
+    /// Waits for queued host-terminal work, no later than `deadline`.
+    fn wait_host_terminals(&self, _deadline: std::time::Instant) {}
 }
 
 #[cfg(test)]

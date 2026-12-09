@@ -1895,6 +1895,10 @@ impl App {
                     self.run_on_terminal("term.end_kept", &[]);
                     self.end_remote_terminals(deadline);
                 } else {
+                    if let Some(pane) = self.panes.get_mut(&self.docks.terminal) {
+                        pane.detach_host_terminals(deadline);
+                        pane.wait_host_terminals(deadline);
+                    }
                     self.detached = true;
                 }
                 if let Some(connection) = self.remote.connection.as_mut() {
