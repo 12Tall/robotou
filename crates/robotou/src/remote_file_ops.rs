@@ -21,6 +21,11 @@ use crate::replace_files::{process_remote_replace_fetch, ReplaceFetchPlan, Repla
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum FetchPurpose {
     Open,
+    /// One fetch started by a marked palette open.
+    OpenBatch {
+        batch: u64,
+        index: usize,
+    },
     /// Open, then put the cursor here (a language server's jump).
     OpenAt {
         line: u32,
@@ -170,8 +175,10 @@ pub(crate) enum Finished {
         result: Result<(), OpError>,
     },
     TreeUpload {
+        source: PathBuf,
         target: PathBuf,
         rel: RelPath,
+        queued: Option<(u64, u64)>,
         result: Result<Version, StoreError>,
     },
     Download {
@@ -814,7 +821,10 @@ impl RemoteFileOps {
     }
 
     pub(crate) fn start_fetch(&mut self, rel: RelPath, purpose: FetchPurpose) -> Result<(), Busy> {
-        let limit = if purpose == FetchPurpose::Database {
+        let limit = if matches!(
+            purpose,
+            FetchPurpose::Database | FetchPurpose::OpenBatch { .. }
+        ) {
             DATABASE_FETCH_LIMIT
         } else {
             FETCH_LIMIT
@@ -1008,18 +1018,26 @@ impl RemoteFileOps {
         target: PathBuf,
         rel: RelPath,
         source_copy: Option<RelPath>,
-        overwrite: bool,
+        options: TreeUploadOptions,
     ) -> Result<(), Busy> {
+        let TreeUploadOptions { overwrite, queued } = options;
         let target = crate::remote_files::normalize_local_path(&target);
         let mut holds = vec![HeldPath::file(rel.clone())];
         if let Some(source) = source_copy {
             holds.push(HeldPath::file(source));
         }
         let permit = self.reserve(holds, Some(held), RunningKind::Write)?;
+        self.running
+            .get_mut(&permit.id)
+            .expect("reserved upload")
+            .queued = queued;
         let files = Arc::clone(&self.files);
+        let result_source = source.clone();
         spawn_finished(permit, move || Finished::TreeUpload {
+            source: result_source,
             target,
             rel: rel.clone(),
+            queued,
             result: robotou_core::workspace_fs::read_local(&source, 256 << 20)
                 .map_err(StoreError::Failed)
                 .and_then(|data| {
@@ -1277,6 +1295,12 @@ fn exists(files: &dyn RemoteFiles, path: &RelPath) -> Result<bool, OpError> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error.into()),
     }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct TreeUploadOptions {
+    pub overwrite: bool,
+    pub queued: Option<(u64, u64)>,
 }
 
 fn store_as_io(error: StoreError) -> OpError {

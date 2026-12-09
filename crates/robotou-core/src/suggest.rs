@@ -111,6 +111,13 @@ impl Worker {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+struct FileMarks {
+    marked: Vec<String>,
+    anchor: Option<String>,
+    accepted: Vec<Candidate>,
+}
+
 /// Filtering, selection and drawing shared by every text field that offers values.
 #[derive(Debug, Default)]
 pub struct SuggestionList {
@@ -122,6 +129,7 @@ pub struct SuggestionList {
     scroll: usize,
     generation: u64,
     worker: Option<Worker>,
+    file_marks: Option<Box<FileMarks>>,
     /// Candidate rows in pane-local coordinates.
     targets: Vec<(Rect, usize)>,
     bar: Option<Box<crate::Scrollbar>>,
@@ -139,6 +147,13 @@ impl Clone for SuggestionList {
             scroll: self.scroll,
             generation: self.generation,
             worker: None,
+            file_marks: self.file_marks.as_ref().map(|marks| {
+                Box::new(FileMarks {
+                    marked: marks.marked.clone(),
+                    anchor: marks.anchor.clone(),
+                    accepted: Vec::new(),
+                })
+            }),
             targets: Vec::new(),
             bar: None,
             drag: None,
@@ -147,9 +162,28 @@ impl Clone for SuggestionList {
 }
 
 impl SuggestionList {
-    /// Whether candidates are visible.
+    /// Allows file candidates to be marked. Other fields keep the ordinary one-value behavior.
+    pub fn allow_file_marks(&mut self) {
+        self.file_marks.get_or_insert_default();
+    }
+
+    /// How many files are marked, including files hidden by the current filter.
+    pub fn marked_len(&self) -> usize {
+        self.file_marks
+            .as_ref()
+            .map_or(0, |marks| marks.marked.len())
+    }
+
+    /// Takes the files accepted together by Enter. Empty for ordinary one-value fields.
+    pub fn take_accepted_files(&mut self) -> Vec<Candidate> {
+        self.file_marks
+            .as_mut()
+            .map_or_else(Vec::new, |marks| std::mem::take(&mut marks.accepted))
+    }
+
+    /// Whether the list is open, including an empty filtered list with hidden marks.
     pub fn is_open(&self) -> bool {
-        self.open && !self.candidates.is_empty()
+        self.open
     }
 
     /// The visible values, mainly for forms and tests.
@@ -168,6 +202,10 @@ impl SuggestionList {
         self.open = false;
         self.whole = false;
         self.moved = false;
+        if let Some(marks) = &mut self.file_marks {
+            marks.marked.clear();
+            marks.anchor = None;
+        }
         self.targets.clear();
         self.bar = None;
         self.drag = None;
@@ -278,7 +316,7 @@ impl SuggestionList {
         });
         self.candidates.clear();
         self.selected = None;
-        self.open = false;
+        self.open = self.marked_len() > 0;
         self.whole = false;
         self.moved = false;
         self.scroll = 0;
@@ -304,8 +342,8 @@ impl SuggestionList {
     fn install(&mut self, candidates: Vec<Candidate>, highlight: bool, typed: &str, whole: bool) {
         self.whole = whole || candidates.iter().any(|c| c.value == typed);
         self.candidates = candidates;
-        self.open = !self.candidates.is_empty();
-        self.selected = (self.open && highlight && !self.whole).then_some(0);
+        self.open = !self.candidates.is_empty() || self.marked_len() > 0;
+        self.selected = (!self.candidates.is_empty() && highlight && !self.whole).then_some(0);
         self.moved = false;
         self.scroll = 0;
     }
@@ -318,41 +356,154 @@ impl SuggestionList {
 
     /// Handles only list keys. When it returns `Ignored`, the field keeps its old key behavior.
     pub fn key(&mut self, key: &KeyEvent) -> Action {
+        if let Some(marks) = &mut self.file_marks {
+            marks.accepted.clear();
+        }
         let ctrl_space =
             key.code == KeyCode::Char(' ') && key.modifiers.contains(KeyModifiers::CONTROL);
-        if ctrl_space {
+        if ctrl_space && (self.file_marks.is_none() || !self.is_open()) {
             self.open();
             return Action::Consumed;
         }
         if !self.is_open() {
             return Action::Ignored;
         }
-        let count = self.candidates.len();
         match key.code {
+            KeyCode::Esc if self.marked_len() > 0 => {
+                let marks = self.file_marks.as_mut().expect("marking enabled");
+                marks.marked.clear();
+                marks.anchor = None;
+                return Action::Consumed;
+            }
+            KeyCode::Enter if self.marked_len() > 0 => return self.accept_marked(),
             KeyCode::Esc => {
                 self.close();
+                return Action::Consumed;
+            }
+            _ if self.candidates.is_empty() => return Action::Ignored,
+            _ => {}
+        }
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        match key.code {
+            KeyCode::Insert | KeyCode::Char(' ')
+                if self.file_marks.is_some() && (key.code == KeyCode::Insert || ctrl_space) =>
+            {
+                self.toggle_selected();
+                self.move_selection(1);
                 Action::Consumed
             }
             KeyCode::Up => {
-                self.selected = Some(match self.selected {
-                    Some(at) => (at + count - 1) % count,
-                    None => count - 1,
-                });
-                self.moved = true;
+                let from = self.selected;
+                self.move_selection(-1);
+                if self.file_marks.is_some() && shift {
+                    self.extend_marks(from);
+                }
                 Action::Consumed
             }
             KeyCode::Down => {
-                self.selected = Some(match self.selected {
-                    Some(at) => (at + 1) % count,
-                    None => 0,
-                });
-                self.moved = true;
+                let from = self.selected;
+                self.move_selection(1);
+                if self.file_marks.is_some() && shift {
+                    self.extend_marks(from);
+                }
                 Action::Consumed
             }
             KeyCode::Tab => self.accept_selected(),
             KeyCode::Enter if self.moved => self.accept_selected(),
             _ => Action::Ignored,
         }
+    }
+
+    fn move_selection(&mut self, delta: isize) {
+        let count = self.candidates.len();
+        self.selected = Some(match (self.selected, delta.is_negative()) {
+            (Some(at), true) => (at + count - 1) % count,
+            (Some(at), false) => (at + 1) % count,
+            (None, true) => count - 1,
+            (None, false) => 0,
+        });
+        self.moved = true;
+    }
+
+    fn selected_file(&self) -> Option<&Candidate> {
+        self.selected
+            .and_then(|i| self.candidates.get(i))
+            .filter(|candidate| !candidate.folder)
+    }
+
+    fn toggle_selected(&mut self) {
+        let Some(value) = self
+            .selected_file()
+            .map(|candidate| candidate.value.clone())
+        else {
+            return;
+        };
+        let marks = self.file_marks.as_mut().expect("marking enabled");
+        if let Some(at) = marks.marked.iter().position(|marked| *marked == value) {
+            marks.marked.remove(at);
+        } else {
+            marks.marked.push(value.clone());
+        }
+        marks.anchor = Some(value);
+    }
+
+    fn extend_marks(&mut self, from: Option<usize>) {
+        let Some(to) = self.selected else { return };
+        let anchor = self
+            .file_marks
+            .as_ref()
+            .and_then(|marks| marks.anchor.clone());
+        let from = anchor
+            .as_ref()
+            .and_then(|anchor| self.candidates.iter().position(|c| &c.value == anchor))
+            .or(from)
+            .unwrap_or(to);
+        let marks = self.file_marks.as_mut().expect("marking enabled");
+        if marks.anchor.is_none() {
+            marks.anchor = self
+                .candidates
+                .get(from)
+                .filter(|candidate| !candidate.folder)
+                .map(|candidate| candidate.value.clone());
+        }
+        let (start, end) = if from <= to { (from, to) } else { (to, from) };
+        for candidate in &self.candidates[start..=end] {
+            if !candidate.folder && !marks.marked.contains(&candidate.value) {
+                marks.marked.push(candidate.value.clone());
+            }
+        }
+    }
+
+    fn accept_marked(&mut self) -> Action {
+        let mut values = self
+            .file_marks
+            .as_ref()
+            .expect("marking enabled")
+            .marked
+            .clone();
+        if let Some(selected) = self.selected_file() {
+            if let Some(at) = values.iter().position(|value| value == &selected.value) {
+                values.remove(at);
+                values.push(selected.value.clone());
+            }
+        }
+        let candidates = values
+            .into_iter()
+            .map(|value| {
+                self.candidates
+                    .iter()
+                    .find(|candidate| candidate.value == value)
+                    .cloned()
+                    .unwrap_or(Candidate {
+                        label: value.clone(),
+                        value,
+                        folder: false,
+                    })
+            })
+            .collect();
+        self.close();
+        self.file_marks.as_mut().expect("marking enabled").accepted = candidates;
+        Action::Consumed
     }
 
     fn accept_selected(&mut self) -> Action {
@@ -365,7 +516,7 @@ impl SuggestionList {
 
     /// Clicks take a row; the wheel scrolls its highlight. Coordinates are pane-local.
     pub fn mouse(&mut self, ev: &MouseEvent) -> Action {
-        if !self.is_open() {
+        if !self.is_open() || self.candidates.is_empty() {
             return Action::Ignored;
         }
         if let (Some(drag), Some(bar), MouseEventKind::Drag(MouseButton::Left)) = (
@@ -469,9 +620,6 @@ impl SuggestionList {
         }
         let height = (wanted_rows + 2).min(available).max(2);
         let rows = height.saturating_sub(2) as usize;
-        if rows == 0 {
-            return;
-        }
         let widest = self
             .candidates
             .iter()
@@ -490,10 +638,19 @@ impl SuggestionList {
             field.y.saturating_sub(height).max(screen.y)
         };
         let area = Rect::new(x, y, width, height);
-        let block = Block::bordered().border_style(Style::default().fg(Color::Cyan));
+        let mut block = Block::bordered().border_style(Style::default().fg(Color::Cyan));
+        if self.marked_len() > 0 {
+            block = block.title(format!(
+                " {} ",
+                tr("{n} marked").replace("{n}", &self.marked_len().to_string())
+            ));
+        }
         let inner = block.inner(area);
         Clear.render(area, buf);
         block.render(area, buf);
+        if self.candidates.is_empty() {
+            return;
+        }
 
         if let Some(selected) = self.selected {
             if selected < self.scroll {
@@ -546,9 +703,14 @@ impl SuggestionList {
             } else {
                 Style::default()
             };
+            let marked = self
+                .file_marks
+                .as_ref()
+                .is_some_and(|marks| marks.marked.contains(&candidate.value));
+            let mark = if marked { "✓ " } else { "  " };
             lines.push(Line::styled(
                 format!(
-                    " {}",
+                    "{mark}{}",
                     cells::cut(&candidate.label, content.width.saturating_sub(2) as usize)
                 ),
                 style,
@@ -572,8 +734,13 @@ impl SuggestionList {
 
     /// Text for a form's hint row while the list is visible.
     pub fn hints(&self) -> Option<String> {
-        self.is_open()
-            .then(|| tr("↑↓ choose · Tab fill in · Enter choose · Esc close").to_string())
+        self.is_open().then(|| {
+            if self.file_marks.is_some() {
+                tr("↑↓ choose · Insert mark · Enter take · Esc clear/close").to_string()
+            } else {
+                tr("↑↓ choose · Tab fill in · Enter choose · Esc close").to_string()
+            }
+        })
     }
 }
 
@@ -826,6 +993,12 @@ mod tests {
             }],
         );
         assert_eq!(list.key(&KeyEvent::from(KeyCode::Enter)), Action::Ignored);
+        assert_eq!(
+            list.key(&KeyEvent::from(KeyCode::Insert)),
+            Action::Ignored,
+            "a field that did not ask for marks is unchanged"
+        );
+        assert_eq!(list.marked_len(), 0);
         assert_eq!(list.key(&KeyEvent::from(KeyCode::Down)), Action::Consumed);
         assert!(matches!(
             list.key(&KeyEvent::from(KeyCode::Enter)),
@@ -841,6 +1014,120 @@ mod tests {
             }],
         );
         assert_eq!(list.key(&KeyEvent::from(KeyCode::Tab)), Action::Ignored);
+    }
+
+    #[test]
+    fn enter_takes_only_marked_files_when_the_selected_file_is_unmarked() {
+        let candidates = |typed: &str| {
+            [
+                Candidate {
+                    value: "folder/".into(),
+                    label: "folder/".into(),
+                    folder: true,
+                },
+                Candidate {
+                    value: "alpha.txt".into(),
+                    label: "alpha.txt".into(),
+                    folder: false,
+                },
+                Candidate {
+                    value: "beta.txt".into(),
+                    label: "beta.txt".into(),
+                    folder: false,
+                },
+            ]
+            .into_iter()
+            .filter(|candidate| typed.is_empty() || candidate.label.contains(typed))
+            .collect::<Vec<_>>()
+        };
+        let mut list = SuggestionList::default();
+        list.allow_file_marks();
+        list.values("", candidates(""));
+        assert_eq!(list.key(&KeyEvent::from(KeyCode::Insert)), Action::Consumed);
+        assert_eq!(list.marked_len(), 0, "a folder is refused");
+        assert_eq!(list.key(&KeyEvent::from(KeyCode::Insert)), Action::Consumed);
+        assert_eq!(list.marked_len(), 1);
+        list.values("beta", candidates("beta"));
+        assert_eq!(list.marked_len(), 1, "a hidden path stays marked");
+        assert_eq!(list.key(&KeyEvent::from(KeyCode::Enter)), Action::Consumed);
+        let taken = list.take_accepted_files();
+        assert_eq!(
+            taken
+                .iter()
+                .map(|candidate| candidate.value.as_str())
+                .collect::<Vec<_>>(),
+            ["alpha.txt"]
+        );
+    }
+
+    #[test]
+    fn hidden_marks_are_counted_and_enter_still_takes_them_with_no_rows() {
+        let mut list = SuggestionList::default();
+        list.allow_file_marks();
+        list.values(
+            "",
+            [Candidate {
+                value: "alpha.txt".into(),
+                label: "alpha.txt".into(),
+                folder: false,
+            }],
+        );
+        list.key(&KeyEvent::from(KeyCode::Insert));
+        list.values("missing", std::iter::empty());
+        assert!(list.is_open());
+        let screen = Rect::new(0, 0, 24, 4);
+        let mut buf = Buffer::empty(screen);
+        list.render(screen, Rect::new(0, 0, 24, 1), (0, 0), &mut buf);
+        let mut shown = String::new();
+        for y in 0..screen.height {
+            for x in 0..screen.width {
+                shown.push_str(buf[(x, y)].symbol());
+            }
+        }
+        assert!(shown.contains("1 marked"), "{shown}");
+        assert_eq!(list.key(&KeyEvent::from(KeyCode::Enter)), Action::Consumed);
+        assert_eq!(list.take_accepted_files()[0].value, "alpha.txt");
+    }
+
+    #[test]
+    fn esc_clears_hidden_file_marks_before_it_closes_the_empty_list() {
+        let mut list = SuggestionList::default();
+        list.allow_file_marks();
+        list.values(
+            "",
+            [Candidate {
+                value: "alpha.txt".into(),
+                label: "alpha.txt".into(),
+                folder: false,
+            }],
+        );
+        list.key(&KeyEvent::from(KeyCode::Insert));
+        list.values("missing", std::iter::empty());
+        assert_eq!(list.key(&KeyEvent::from(KeyCode::Esc)), Action::Consumed);
+        assert!(list.is_open());
+        assert_eq!(list.marked_len(), 0);
+        assert_eq!(list.key(&KeyEvent::from(KeyCode::Esc)), Action::Consumed);
+        assert!(!list.is_open());
+    }
+
+    #[test]
+    fn esc_clears_file_marks_before_it_closes_the_list() {
+        let mut list = SuggestionList::default();
+        list.allow_file_marks();
+        list.values(
+            "",
+            [Candidate {
+                value: "alpha.txt".into(),
+                label: "alpha.txt".into(),
+                folder: false,
+            }],
+        );
+        list.key(&KeyEvent::from(KeyCode::Insert));
+        assert_eq!(list.key(&KeyEvent::from(KeyCode::Esc)), Action::Consumed);
+        assert!(list.is_open());
+        assert_eq!(list.marked_len(), 0);
+        assert_eq!(list.key(&KeyEvent::from(KeyCode::Esc)), Action::Consumed);
+        assert!(!list.is_open());
     }
 
     #[test]

@@ -4942,6 +4942,321 @@ fn go_to_file_lists_the_remote_project() {
     );
 }
 
+fn open_marked_remote_palette_files(app: &mut App, marked: &[&str], active: &str) {
+    app.execute("goto.file", Vec::new()).unwrap();
+    wait_until(app, "the goto list never loaded", |app| {
+        app.palette_files.as_ref().is_some_and(|f| !f.is_loading())
+    });
+    for label in marked {
+        let row = match &app.mode {
+            Mode::Palette(state) => state
+                .rows
+                .iter()
+                .position(|row| row.label == *label)
+                .unwrap(),
+            _ => panic!(),
+        };
+        if let Mode::Palette(state) = &mut app.mode {
+            state.selected = row;
+        }
+        press(app, KeyCode::Insert);
+    }
+    let row = match &app.mode {
+        Mode::Palette(state) => state
+            .rows
+            .iter()
+            .position(|row| row.label == active)
+            .unwrap(),
+        _ => panic!(),
+    };
+    if let Mode::Palette(state) = &mut app.mode {
+        state.selected = row;
+    }
+    press(app, KeyCode::Enter);
+}
+
+#[test]
+fn a_remote_palette_batch_restores_the_selected_marked_file_after_fetches_finish() {
+    let (host, mut app) = test_workspace("palette-batch-active");
+    let main = open_main(&mut app);
+    let readme = app.files_root().join("README.md");
+    host.hold_fetches.store(true, Ordering::SeqCst);
+    host.fetch_started.store(false, Ordering::SeqCst);
+
+    open_marked_remote_palette_files(&mut app, &["README.md", "main.rs"], "main.rs");
+    wait_until(&mut app, "the README fetch did not start", |_| {
+        host.fetch_started.load(Ordering::SeqCst)
+    });
+    assert_eq!(app.panes[&app.focused_id()].location().unwrap().0, main);
+
+    host.hold_fetches.store(false, Ordering::SeqCst);
+    wait_until(&mut app, "the palette batch did not finish", |app| {
+        files_idle(app)
+            && app
+                .panes
+                .values()
+                .any(|pane| pane.open_file_text(&readme).is_some())
+    });
+    assert_eq!(
+        app.panes[&app.focused_id()].location().unwrap().0,
+        main,
+        "a later fetch must not replace the marked active file"
+    );
+}
+
+#[test]
+fn a_remote_palette_batch_ignores_a_save_hold_when_waiting_to_restore_its_active_file() {
+    let (host, mut app) = test_workspace("palette-batch-save");
+    let main = open_main(&mut app);
+    let readme = app.files_root().join("README.md");
+    host.hold_save_replies.store(true, Ordering::SeqCst);
+    host.store_started.store(false, Ordering::SeqCst);
+    insert_and_save(&mut app, "// saved before marked open\n");
+    wait_until(&mut app, "the save did not reach the host", |_| {
+        host.store_started.load(Ordering::SeqCst)
+    });
+    host.hold_fetches.store(true, Ordering::SeqCst);
+    host.fetch_started.store(false, Ordering::SeqCst);
+
+    open_marked_remote_palette_files(&mut app, &["README.md", "main.rs"], "main.rs");
+    wait_until(&mut app, "the README fetch did not start", |_| {
+        host.fetch_started.load(Ordering::SeqCst)
+    });
+    assert_eq!(app.panes[&app.focused_id()].location().unwrap().0, main);
+
+    host.hold_save_replies.store(false, Ordering::SeqCst);
+    host.hold_fetches.store(false, Ordering::SeqCst);
+    wait_until(&mut app, "the save and marked open did not finish", |app| {
+        files_idle(app)
+            && app
+                .panes
+                .values()
+                .any(|pane| pane.open_file_text(&readme).is_some())
+    });
+    assert_eq!(app.panes[&app.focused_id()].location().unwrap().0, main);
+}
+
+#[test]
+fn a_remote_palette_batch_orders_tabs_by_marks_when_fetches_finish_out_of_order() {
+    let (host, mut app) = test_workspace("palette-batch-order");
+    let root = app.files_root();
+    let readme = root.join("README.md");
+    let main = root.join("src/main.rs");
+    *host.hold_fetch_before_read.lock().unwrap() = Some("README.md".into());
+
+    open_marked_remote_palette_files(&mut app, &["README.md", "main.rs"], "main.rs");
+    wait_until(&mut app, "main.rs did not arrive first", |_| main.is_file());
+    host.hold_fetch_before_read.lock().unwrap().take();
+    wait_until(&mut app, "the marked opens did not finish", |app| {
+        files_idle(app)
+            && app
+                .panes
+                .values()
+                .any(|pane| pane.open_file_text(&readme).is_some())
+    });
+
+    let marked: Vec<PathBuf> = open_paths(&app)
+        .into_iter()
+        .filter(|path| path == &readme || path == &main)
+        .collect();
+    assert_eq!(marked, vec![readme, main.clone()]);
+    assert_eq!(app.panes[&app.focused_id()].location().unwrap().0, main);
+}
+
+#[test]
+fn a_database_in_a_remote_palette_batch_keeps_text_order_and_final_activation() {
+    let (host, mut app) = test_workspace("palette-batch-database");
+    make_database(&host.root.join("shop.db"));
+    let root = app.files_root();
+    let readme = root.join("README.md");
+    let database = root.join("shop.db");
+    let main = root.join("src/main.rs");
+    *host.hold_fetch_before_read.lock().unwrap() = Some("README.md".into());
+
+    open_marked_remote_palette_files(&mut app, &["README.md", "shop.db", "main.rs"], "main.rs");
+    wait_until(&mut app, "main.rs did not arrive before README", |_| {
+        main.is_file() && !readme.is_file()
+    });
+    host.hold_fetch_before_read.lock().unwrap().take();
+    wait_until(&mut app, "the mixed marked opens did not finish", |app| {
+        files_idle(app)
+            && sql_status(app).starts_with("Connected")
+            && app
+                .panes
+                .values()
+                .any(|pane| pane.open_file_text(&readme).is_some())
+    });
+
+    let marked: Vec<PathBuf> = open_paths(&app)
+        .into_iter()
+        .filter(|path| path == &readme || path == &main)
+        .collect();
+    assert_eq!(marked, vec![readme, main.clone()]);
+    assert!(app
+        .panes
+        .values()
+        .all(|pane| pane.open_file_text(&database).is_none()));
+    assert!(app.panes.values().any(|pane| {
+        pane.kind() == robotou_core::PaneKind::Sql
+            && pane
+                .open_copy_paths()
+                .iter()
+                .any(|path| robotou_core::same_file(path, &database))
+    }));
+    assert_eq!(app.panes[&app.focused_id()].location().unwrap().0, main);
+}
+
+#[test]
+fn an_uncached_marked_pdf_uses_the_preview_after_its_remote_fetch() {
+    let (host, mut app) = test_workspace("palette-batch-pdf");
+    std::fs::write(
+        host.root.join("paper.pdf"),
+        b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n",
+    )
+    .unwrap();
+    let pdf = app.files_root().join("paper.pdf");
+    assert!(!pdf.exists());
+
+    open_marked_remote_palette_files(&mut app, &["paper.pdf"], "paper.pdf");
+    wait_until(&mut app, "the marked PDF fetch did not finish", |app| {
+        files_idle(app) && pdf.is_file()
+    });
+
+    assert_eq!(
+        app.focused_kind(),
+        robotou_core::PaneKind::Preview,
+        "pane kinds: {:?}; status: {}",
+        app.panes
+            .values()
+            .map(|pane| pane.kind())
+            .collect::<Vec<_>>(),
+        status_line(&mut app)
+    );
+    assert!(pdf.is_file());
+    assert!(app
+        .panes
+        .values()
+        .all(|pane| pane.open_file_text(&pdf).is_none()));
+    assert!(app.panes[&app.focused_id()]
+        .open_copy_paths()
+        .iter()
+        .any(|path| robotou_core::same_file(path, &pdf)));
+}
+
+#[test]
+fn a_remote_palette_batch_routes_text_database_and_preview_in_mark_order() {
+    let (host, mut app) = test_workspace("palette-batch-mixed-kinds");
+    make_database(&host.root.join("shop.db"));
+    std::fs::write(host.root.join("paper.pdf"), b"%PDF-1.4\n%%EOF\n").unwrap();
+    let root = app.files_root();
+    let readme = root.join("README.md");
+    let database = root.join("shop.db");
+    let pdf = root.join("paper.pdf");
+
+    open_marked_remote_palette_files(
+        &mut app,
+        &["README.md", "shop.db", "paper.pdf"],
+        "paper.pdf",
+    );
+    wait_until(&mut app, "the mixed marked batch did not finish", |app| {
+        files_idle(app)
+            && sql_status(app).starts_with("Connected")
+            && app.focused_kind() == robotou_core::PaneKind::Preview
+    });
+
+    let stack = app
+        .ws
+        .active_tab()
+        .layout
+        .stack_of(app.focused_id())
+        .into_iter()
+        .map(|id| app.panes[&id].kind())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        stack,
+        vec![
+            robotou_core::PaneKind::Editor,
+            robotou_core::PaneKind::Sql,
+            robotou_core::PaneKind::Preview,
+        ]
+    );
+    assert!(app
+        .panes
+        .values()
+        .any(|pane| pane.open_file_text(&readme).is_some()));
+    assert!(app.panes.values().any(|pane| {
+        pane.kind() == robotou_core::PaneKind::Sql
+            && pane
+                .open_copy_paths()
+                .iter()
+                .any(|path| robotou_core::same_file(path, &database))
+    }));
+    assert!(app.panes[&app.focused_id()]
+        .open_copy_paths()
+        .iter()
+        .any(|path| robotou_core::same_file(path, &pdf)));
+    assert!(app.panes.values().all(
+        |pane| pane.open_file_text(&database).is_none() && pane.open_file_text(&pdf).is_none()
+    ));
+}
+
+#[test]
+fn marked_remote_previews_keep_mark_order_with_the_selected_one_in_front() {
+    let (host, mut app) = test_workspace("palette-batch-preview-order");
+    std::fs::write(host.root.join("first.pdf"), b"%PDF-1.4\n%%EOF\n").unwrap();
+    std::fs::write(host.root.join("second.pdf"), b"%PDF-1.4\n%%EOF\n").unwrap();
+    let root = app.files_root();
+
+    open_marked_remote_palette_files(&mut app, &["first.pdf", "second.pdf"], "first.pdf");
+    wait_until(&mut app, "the marked previews did not open", |app| {
+        files_idle(app)
+            && app
+                .panes
+                .values()
+                .filter(|pane| pane.kind() == robotou_core::PaneKind::Preview)
+                .count()
+                == 2
+    });
+
+    let shown: Vec<PathBuf> = app
+        .ws
+        .active_tab()
+        .layout
+        .stack_of(app.focused_id())
+        .into_iter()
+        .flat_map(|id| app.panes[&id].open_copy_paths())
+        .collect();
+    assert_eq!(shown, [root.join("first.pdf"), root.join("second.pdf")]);
+    assert!(app.panes[&app.focused_id()]
+        .open_copy_paths()
+        .iter()
+        .any(|path| robotou_core::same_file(path, &root.join("first.pdf"))));
+}
+
+#[test]
+fn a_marked_file_the_editor_refuses_leaves_the_last_opened_one_in_front() {
+    let (host, mut app) = test_workspace("palette-batch-refused-text");
+    std::fs::write(host.root.join("paper.pdf"), b"%PDF-1.4\n%%EOF\n").unwrap();
+    std::fs::write(host.root.join("large.log"), vec![b'x'; 21 * 1024 * 1024]).unwrap();
+    let root = app.files_root();
+
+    open_marked_remote_palette_files(&mut app, &["paper.pdf", "large.log"], "large.log");
+    wait_until(&mut app, "the marked batch did not finish", |app| {
+        files_idle(app)
+            && app
+                .panes
+                .values()
+                .any(|pane| pane.kind() == robotou_core::PaneKind::Preview)
+            && message(app).contains("large.log")
+    });
+
+    assert_eq!(app.focused_kind(), robotou_core::PaneKind::Preview);
+    assert!(app.panes[&app.focused_id()]
+        .open_copy_paths()
+        .iter()
+        .any(|path| robotou_core::same_file(path, &root.join("paper.pdf"))));
+}
+
 /// Runs one agent tool call and ticks until its answer arrives.
 fn agent_call(app: &mut App, tool: &str, input: serde_json::Value) -> (bool, String) {
     let seen = Arc::new(Mutex::new(Vec::new()));

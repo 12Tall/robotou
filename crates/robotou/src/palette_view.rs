@@ -73,8 +73,17 @@ pub fn render(
         tr("help"),
         tr("close")
     );
+    let title = if state.marked_len() == 0 {
+        tr(state.scope().title()).to_string()
+    } else {
+        format!(
+            "{} · {}",
+            tr(state.scope().title()),
+            tr("{n} marked").replace("{n}", &state.marked_len().to_string())
+        )
+    };
     let block = Block::bordered()
-        .title(format!(" {} ", tr(state.scope().title())))
+        .title(format!(" {title} "))
         .title_bottom(Line::styled(keys, Style::default().fg(Color::DarkGray)))
         .border_style(Style::default().fg(Color::Cyan));
     let inner = block.inner(area);
@@ -219,7 +228,8 @@ fn row_line(state: &PaletteState, i: usize, width: usize) -> Line<'static> {
         format!(" {} ", row.key)
     };
     let room = width.saturating_sub(key.width());
-    let label = cut(&format!(" {}", row.label), room);
+    let mark = if state.row_is_marked(i) { "✓ " } else { " " };
+    let label = cut(&format!("{mark}{}", row.label), room);
     let mut used = label.width();
     let mut spans = vec![Span::styled(label, base.add_modifier(Modifier::BOLD))];
     if !row.detail.is_empty() && used + 3 < room {

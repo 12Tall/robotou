@@ -277,6 +277,143 @@ fn goto_file_filters_and_opens_the_match() {
 }
 
 #[test]
+fn palette_file_marks_survive_filtering_open_in_order_and_clear_before_close() {
+    let fixture = Fixture::new();
+    let mut app = App::new_with_root(&fixture.root());
+    app.execute("goto.file", Vec::new()).unwrap();
+    wait_for_goto_files(&mut app);
+    type_text(&mut app, "m");
+    let files: Vec<usize> = palette(&app)
+        .rows
+        .iter()
+        .enumerate()
+        .filter_map(|(index, row)| {
+            matches!(row.action, crate::palette::Action::File(_)).then_some(index)
+        })
+        .collect();
+    assert!(files.len() >= 2, "{:?}", palette_labels(&app));
+    if let Mode::Palette(state) = &mut app.mode {
+        state.selected = files[0];
+    }
+    press(&mut app, KeyCode::Char(' '), KeyModifiers::CONTROL);
+    assert_eq!(palette(&app).marked_len(), 1);
+    press(&mut app, KeyCode::Down, KeyModifiers::SHIFT);
+    assert!(
+        palette(&app).marked_len() >= 2,
+        "Shift+Down extends over files"
+    );
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(matches!(app.mode, Mode::Palette(_)), "marks clear first");
+    assert_eq!(palette(&app).marked_len(), 0);
+
+    let readme = palette(&app)
+        .rows
+        .iter()
+        .position(|row| row.label == "README.md")
+        .expect("README row");
+    if let Mode::Palette(state) = &mut app.mode {
+        state.selected = readme;
+    }
+    press(&mut app, KeyCode::Insert, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+    type_text(&mut app, "main");
+    assert_eq!(
+        palette(&app).marked_len(),
+        1,
+        "the hidden path stays marked"
+    );
+    press(&mut app, KeyCode::Insert, KeyModifiers::NONE);
+    assert_eq!(palette(&app).marked_len(), 2);
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(matches!(app.mode, Mode::Normal));
+    let pane = &app.panes[&app.focused_id()];
+    assert_eq!(pane.sub_tab_count(), 2);
+    assert_eq!(
+        pane.location().unwrap().0,
+        fixture.root().join("src/main.rs"),
+        "the selected row is opened last and active"
+    );
+}
+
+#[test]
+fn palette_enter_with_marks_does_not_open_the_unmarked_selected_file() {
+    let fixture = Fixture::new();
+    let mut app = App::new_with_root(&fixture.root());
+    app.execute("goto.file", Vec::new()).unwrap();
+    wait_for_goto_files(&mut app);
+    let readme = palette(&app)
+        .rows
+        .iter()
+        .position(|row| row.label == "README.md")
+        .expect("README row");
+    if let Mode::Palette(state) = &mut app.mode {
+        state.selected = readme;
+    }
+    press(&mut app, KeyCode::Insert, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+    type_text(&mut app, "main");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+
+    let pane = &app.panes[&app.focused_id()];
+    assert_eq!(pane.sub_tab_count(), 1);
+    assert_eq!(pane.location().unwrap().0, fixture.root().join("README.md"));
+}
+
+#[test]
+fn upload_palette_marks_several_files_and_still_takes_one_typed_path() {
+    let fixture = Fixture::new();
+    let sources = tempfile::tempdir().unwrap();
+    for (name, text) in [
+        ("one.txt", "one"),
+        ("two.txt", "two"),
+        ("three.txt", "three"),
+    ] {
+        std::fs::write(sources.path().join(name), text).unwrap();
+    }
+    let mut app = App::new_with_root(&fixture.root());
+    let prefix = format!(
+        ">files upload {}{}",
+        sources.path().display(),
+        std::path::MAIN_SEPARATOR
+    );
+    app.open_palette(&prefix);
+    let start = Instant::now();
+    loop {
+        app.tick();
+        if palette(&app).rows.len() == 3 {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    press(&mut app, KeyCode::Insert, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char(' '), KeyModifiers::CONTROL);
+    assert_eq!(palette(&app).marked_len(), 2);
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    let start = Instant::now();
+    while !(fixture.root().join("one.txt").exists() && fixture.root().join("three.txt").exists()) {
+        app.tick();
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        !fixture.root().join("two.txt").exists(),
+        "the selected unmarked file was not uploaded"
+    );
+
+    let single = sources.path().join("two.txt");
+    let mut single_app = App::new_with_root(&fixture.root());
+    single_app.open_palette(&format!(">files upload {}", single.display()));
+    press(&mut single_app, KeyCode::Enter, KeyModifiers::NONE);
+    let start = Instant::now();
+    while !fixture.root().join("two.txt").exists() {
+        single_app.tick();
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
 fn goto_file_popup_renders_matches() {
     let fixture = Fixture::new();
     let mut app = App::new_with_root(&fixture.root());

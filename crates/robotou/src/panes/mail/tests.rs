@@ -780,6 +780,120 @@ fn microsoft_sign_in_goes_through_the_browser_and_keeps_the_refresh_token() {
 }
 
 #[test]
+fn compose_attachments_add_several_files_once_and_still_take_one_typed_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let one = dir.path().join("one.txt");
+    let two = dir.path().join("two.txt");
+    std::fs::write(&one, "one").unwrap();
+    std::fs::write(&two, "two").unwrap();
+    let mut compose = Compose {
+        account: 0,
+        form: Form {
+            fields: vec![FormField::text(ATTACHMENTS, Field::paths(""))],
+            focus: 0,
+        },
+        attachments: Vec::new(),
+        sending: false,
+        in_reply_to: None,
+        references: Vec::new(),
+        back: None,
+    };
+    assert!(add_compose_attachments(
+        &mut compose,
+        vec![
+            one.to_string_lossy().into_owned(),
+            two.to_string_lossy().into_owned(),
+            one.to_string_lossy().into_owned(),
+        ],
+    )
+    .is_none());
+    let one = std::fs::canonicalize(one).unwrap();
+    let two = std::fs::canonicalize(two).unwrap();
+    assert_eq!(compose.attachments, [one.clone(), two.clone()]);
+    assert_eq!(compose.form.fields[0].note, "one.txt, two.txt");
+
+    compose.form.set(ATTACHMENTS, &one.to_string_lossy());
+    let typed = compose.form.get(ATTACHMENTS).to_string();
+    assert!(add_compose_attachments(&mut compose, vec![typed]).is_none());
+    assert_eq!(compose.attachments, [one, two]);
+    assert!(add_compose_attachments(
+        &mut compose,
+        vec![dir.path().to_string_lossy().into_owned()]
+    )
+    .is_some());
+}
+
+#[test]
+fn enter_on_an_attachment_folder_navigates_without_clearing_the_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("folder");
+    std::fs::create_dir(&folder).unwrap();
+    let mut field = Field::paths("");
+    field.suggestions.values(
+        "",
+        [robotou_core::suggest::Candidate {
+            value: folder.to_string_lossy().into_owned(),
+            label: "folder/".into(),
+            folder: true,
+        }],
+    );
+    let compose = Compose {
+        account: 0,
+        form: Form {
+            fields: vec![FormField::text(ATTACHMENTS, field)],
+            focus: 0,
+        },
+        attachments: Vec::new(),
+        sending: false,
+        in_reply_to: None,
+        references: Vec::new(),
+        back: None,
+    };
+    let vault = Vault::create(&dir.path().join("vault"), "long passphrase", Cost::MIN).unwrap();
+    let mut pane = MailPane::new();
+    pane.state = State::Open(Box::new(Open {
+        vault,
+        boxes: Vec::new(),
+        current: 0,
+        view: View::Compose(Box::new(compose)),
+        confirm: None,
+        bulks: std::collections::HashMap::new(),
+        next_bulk: 1,
+    }));
+
+    press(&mut pane, KeyCode::Down);
+    press(&mut pane, KeyCode::Enter);
+    let State::Open(open) = &pane.state else {
+        panic!()
+    };
+    let View::Compose(compose) = &open.view else {
+        panic!()
+    };
+    assert_eq!(compose.form.get(ATTACHMENTS), folder.to_string_lossy());
+    assert!(compose.attachments.is_empty());
+}
+
+#[test]
+fn an_attachment_read_error_is_translated_at_the_ui_boundary() {
+    use robotou_core::i18n::{with_lang, Lang};
+
+    let missing = PathBuf::from("missing-attachment.txt");
+    let draft = Draft {
+        to: "a@example.com".into(),
+        attachments: vec![missing.clone()],
+        ..Draft::default()
+    };
+    let error = MailError::Compose(draft.build("", "me@example.com").unwrap_err());
+    let shown = with_lang(Lang::Ja, || send_error(&error));
+    assert!(
+        shown.contains(&missing.to_string_lossy().into_owned()),
+        "{shown}"
+    );
+    assert!(shown.contains("添付できません"), "{shown}");
+    assert!(!shown.contains("cannot attach"), "{shown}");
+}
+
+#[test]
 fn an_attachment_collision_keeps_a_path_completion_field() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("replacement.txt");

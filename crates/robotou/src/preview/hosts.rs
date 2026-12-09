@@ -59,6 +59,15 @@ fn read_limited(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
 }
 
 impl crate::app::App {
+    fn local_preview_spawn(&self) -> Spawn {
+        match self.local_link.clone() {
+            Some(link) => Arc::new(move |argv, cwd| {
+                robotou_remote::server_process::start_here(&link, argv, cwd)
+            }),
+            None => direct_spawner(None),
+        }
+    }
+
     fn preview_path(&self, args: &[String]) -> Result<PathBuf, String> {
         if !args.is_empty() {
             let path = PathBuf::from(args.join(" "));
@@ -75,12 +84,7 @@ impl crate::app::App {
     }
 
     fn preview_source(&self, path: PathBuf) -> Result<Source, String> {
-        let local_spawn: Spawn = match self.local_link.clone() {
-            Some(link) => Arc::new(move |argv, cwd| {
-                robotou_remote::server_process::start_here(&link, argv, cwd)
-            }),
-            None => direct_spawner(None),
-        };
+        let local_spawn = self.local_preview_spawn();
         if let Some(workspace) = &self.remote.workspace {
             if let Some((local, rel)) = workspace.copies.target(&path) {
                 let link = workspace
@@ -121,9 +125,7 @@ impl crate::app::App {
         Ok(Source::local(path, local_spawn))
     }
 
-    pub(crate) fn preview_file_command(&mut self, args: &[String]) -> Result<(), String> {
-        let path = self.preview_path(args)?;
-        let mut source = self.preview_source(path)?;
+    fn open_preview_source(&mut self, mut source: Source) {
         source.unsaved = self
             .panes
             .values()
@@ -133,6 +135,21 @@ impl crate::app::App {
             source,
             self.preview_settings.clone(),
         )));
+    }
+
+    pub(crate) fn preview_file_command(&mut self, args: &[String]) -> Result<(), String> {
+        let path = self.preview_path(args)?;
+        let source = self.preview_source(path)?;
+        self.open_preview_source(source);
+        Ok(())
+    }
+
+    pub(crate) fn preview_cached_file(&mut self, path: &Path) -> Result<(), String> {
+        if !path.is_file() {
+            return Err(t!("no such file: {path}", path = path.display()));
+        }
+        let source = Source::local(path.to_path_buf(), self.local_preview_spawn());
+        self.open_preview_source(source);
         Ok(())
     }
 

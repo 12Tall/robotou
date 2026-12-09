@@ -35,7 +35,7 @@ use robotou_mail::imap::{Folder, Role};
 use robotou_mail::message::{self, Message, Summary};
 use robotou_mail::net::{Security, Server};
 use robotou_mail::oauth::{self, OAuthError, Provider, SignIn, Tokens};
-use robotou_mail::{Draft, MailError, Reply, Request, Vault, VaultError, Worker};
+use robotou_mail::{ComposeError, Draft, MailError, Reply, Request, Vault, VaultError, Worker};
 use robotou_otp::{Cost, Keyring, Recall, Unlocked};
 use unicode_width::UnicodeWidthStr;
 use zeroize::Zeroizing;
@@ -100,6 +100,7 @@ const TO: &str = "To";
 const CC: &str = "Cc";
 const BCC: &str = "Bcc";
 const SUBJECT: &str = "Subject";
+const ATTACHMENTS: &str = "Attachments";
 const BODY: &str = "Message";
 const BY_PASSWORD: &str = "password";
 const MICROSOFT: &str = "Microsoft";
@@ -129,6 +130,7 @@ pub fn texts() -> Vec<&'static str> {
         CC,
         BCC,
         SUBJECT,
+        ATTACHMENTS,
         BODY,
         BY_PASSWORD,
         PLAIN,
@@ -455,6 +457,7 @@ struct ReadingLayout {
 struct Compose {
     account: usize,
     form: Form,
+    attachments: Vec<PathBuf>,
     sending: bool,
     /// The message answered: In-Reply-To and References.
     in_reply_to: Option<String>,
@@ -596,6 +599,39 @@ fn attachment_path_field(path: &str) -> Field {
     Field::path(path)
 }
 
+fn add_compose_attachments(compose: &mut Compose, paths: Vec<String>) -> Option<String> {
+    for text in paths {
+        let path = expand_home(text.trim());
+        if !path.is_file() {
+            return Some(t!("not a file: {path}", path = path.display()));
+        }
+        let path = std::fs::canonicalize(&path).unwrap_or(path);
+        if !compose.attachments.contains(&path) {
+            compose.attachments.push(path);
+        }
+    }
+    let note = compose
+        .attachments
+        .iter()
+        .filter_map(|path| path.file_name())
+        .map(|name| name.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if let Some(field) = compose.form.field_mut(ATTACHMENTS) {
+        field.note = note;
+    }
+    None
+}
+
+fn send_error(error: &MailError) -> String {
+    match error {
+        MailError::Compose(ComposeError::Attachment(path, error)) => {
+            t!("cannot attach {path}: {e}", path, e = error)
+        }
+        _ => error.to_string(),
+    }
+}
+
 /// A file name that is safe to write: no folders, no leading dot.
 fn safe_file_name(name: &str) -> String {
     let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
@@ -704,7 +740,9 @@ impl MailPane {
             return false;
         };
         match &open.view {
-            View::Compose(c) => c.sending || !c.form.get(BODY).trim().is_empty(),
+            View::Compose(c) => {
+                c.sending || !c.form.get(BODY).trim().is_empty() || !c.attachments.is_empty()
+            }
             View::AddAccount(form) => !form.get(ADDRESS).trim().is_empty(),
             View::SigningIn(_) => true,
             _ => false,
@@ -1352,13 +1390,14 @@ impl MailPane {
                 FormField::text(CC, Field::line(&draft.cc)),
                 FormField::text(BCC, Field::line(&draft.bcc)),
                 FormField::text(SUBJECT, Field::line(&draft.subject)),
+                FormField::text(ATTACHMENTS, Field::paths("")),
                 FormField::text(BODY, Field::lines(&draft.body)),
             ],
             focus: 0,
         };
         // A reply starts in the body, above the quote; a forward in To.
         if reply {
-            form.focus = 4;
+            form.focus = 5;
             if let Some(fields::FormField {
                 value: fields::Value::Text(f),
                 ..
@@ -1371,6 +1410,7 @@ impl MailPane {
             open.view = View::Compose(Box::new(Compose {
                 account,
                 form,
+                attachments: draft.attachments,
                 sending: false,
                 in_reply_to: draft.in_reply_to,
                 references: draft.references,
@@ -1393,6 +1433,7 @@ impl MailPane {
             bcc: c.form.get(BCC).to_string(),
             subject: c.form.get(SUBJECT).to_string(),
             body: c.form.get(BODY).to_string(),
+            attachments: c.attachments.clone(),
             in_reply_to: c.in_reply_to.clone(),
             references: c.references.clone(),
         };
@@ -2097,18 +2138,26 @@ impl MailPane {
                 for label in [TO, CC, BCC] {
                     c.form.set_values(label, contacts.clone(), true);
                 }
-                if c.form.focused_suggestions_open() && c.form.key(key) {
+                // With marked files, Enter and Esc go to the attachment handling below.
+                let marking = c
+                    .form
+                    .focused_text_mut()
+                    .is_some_and(|field| field.suggestions.marked_len() > 0);
+                if !marking && c.form.focused_suggestions_open() && c.form.key(key) {
                     open.view = View::Compose(c);
                     return Handled::Yes;
                 }
-                if submit {
+                if key.code == KeyCode::Esc && marking {
+                    c.form.key(key);
+                    open.view = View::Compose(c);
+                } else if submit {
                     open.view = View::Compose(c);
                     self.send();
                 } else if key.code == KeyCode::Esc && c.sending {
                     // Stay until the server answers: a failed message is kept to try again.
                     open.view = View::Compose(c);
                 } else if key.code == KeyCode::Esc {
-                    let empty = c.form.get(BODY).trim().is_empty();
+                    let empty = c.form.get(BODY).trim().is_empty() && c.attachments.is_empty();
                     open.view = View::Compose(c);
                     if empty {
                         open.confirm = None;
@@ -2122,7 +2171,44 @@ impl MailPane {
                     }
                 } else {
                     if !c.sending {
+                        let attachment_field = c.form.focused_label() == ATTACHMENTS;
                         c.form.key(key);
+                        let (mut paths, accepted_folder): (Vec<String>, bool) = c
+                            .form
+                            .focused_text_mut()
+                            .map(|field| {
+                                (
+                                    field
+                                        .suggestions
+                                        .take_accepted_files()
+                                        .into_iter()
+                                        .map(|candidate| candidate.value)
+                                        .collect(),
+                                    field.take_accepted_folder(),
+                                )
+                            })
+                            .unwrap_or_default();
+                        if attachment_field
+                            && key.code == KeyCode::Enter
+                            && paths.is_empty()
+                            && !accepted_folder
+                        {
+                            let typed = c.form.get(ATTACHMENTS).trim().to_string();
+                            if !typed.is_empty() {
+                                paths.push(typed);
+                            }
+                        }
+                        if !paths.is_empty() {
+                            if let Some(field) = c.form.focused_text_mut() {
+                                field.set("");
+                            }
+                            let problem = add_compose_attachments(&mut c, paths);
+                            open.view = View::Compose(c);
+                            if let Some(problem) = problem {
+                                self.warn(problem);
+                            }
+                            return Handled::Yes;
+                        }
                     }
                     open.view = View::Compose(c);
                 }
@@ -2571,7 +2657,7 @@ impl MailPane {
                     if let View::Compose(c) = &mut open.view {
                         c.sending = false;
                     }
-                    self.warn(t!("not sent: {e}", e = error));
+                    self.warn(t!("not sent: {e}", e = send_error(&error)));
                     return;
                 }
                 let e = mail_error_text(&error);
@@ -3265,7 +3351,11 @@ impl Pane for MailPane {
     fn unsaved_files(&self) -> Vec<String> {
         match &self.state {
             State::Open(open) => match &open.view {
-                View::Compose(c) if c.sending || !c.form.get(BODY).trim().is_empty() => {
+                View::Compose(c)
+                    if c.sending
+                        || !c.form.get(BODY).trim().is_empty()
+                        || !c.attachments.is_empty() =>
+                {
                     vec![t!("new message")]
                 }
                 _ => Vec::new(),
@@ -3733,10 +3823,18 @@ impl MailPane {
     fn tick_mail(&mut self) -> bool {
         let mut followed = self.follow_keyring() | self.follow_saves();
         if let State::Open(open) = &mut self.state {
-            if let View::Read(reading) = &mut open.view {
-                if let Some((_, field)) = &mut reading.save {
-                    followed |= field.poll_suggestions();
+            match &mut open.view {
+                View::Read(reading) => {
+                    if let Some((_, field)) = &mut reading.save {
+                        followed |= field.poll_suggestions();
+                    }
                 }
+                View::Compose(compose) => {
+                    if let Some(field) = compose.form.focused_text_mut() {
+                        followed |= field.poll_suggestions();
+                    }
+                }
+                _ => {}
             }
         }
         if let State::Unlocking(rx, typed) = &self.state {

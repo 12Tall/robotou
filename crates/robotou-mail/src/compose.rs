@@ -1,6 +1,8 @@
 //! Writing messages: a draft (new, reply, reply to all, forward) and the RFC 5322 bytes it is
 //! sent as.
 
+use std::path::PathBuf;
+
 use mail_builder::headers::address::Address as BuildAddress;
 use mail_builder::headers::message_id::MessageId;
 use mail_builder::MessageBuilder;
@@ -15,17 +17,20 @@ pub struct Draft {
     pub bcc: String,
     pub subject: String,
     pub body: String,
+    pub attachments: Vec<PathBuf>,
     /// The Message-ID answered, for replies.
     pub in_reply_to: Option<String>,
     pub references: Vec<String>,
 }
 
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
 pub enum ComposeError {
     #[error("no recipient: fill in To")]
     NoRecipient,
     #[error("not an address: {0}")]
     BadAddress(String),
+    #[error("cannot attach {0}: {1}")]
+    Attachment(String, String),
 }
 
 /// The addresses of a typed list (`,` or `;` between them), each `addr` or `Name <addr>`.
@@ -142,6 +147,7 @@ impl Draft {
             bcc: String::new(),
             subject: with_prefix("Re:", &original.subject),
             body: quoted(original),
+            attachments: Vec::new(),
             in_reply_to: original.message_id.clone(),
             references,
         }
@@ -225,6 +231,17 @@ impl Draft {
         if !self.references.is_empty() {
             builder = builder.references(MessageId::from(self.references.clone()));
         }
+        for path in &self.attachments {
+            let data = std::fs::read(path).map_err(|error| {
+                ComposeError::Attachment(path.display().to_string(), error.to_string())
+            })?;
+            let name = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            builder = builder.attachment("application/octet-stream", name, data);
+        }
         Ok(builder
             .write_to_vec()
             .expect("writing to a Vec does not fail"))
@@ -283,6 +300,30 @@ mod tests {
         assert_eq!(f.subject, "Fwd: Lunch");
         assert!(
             f.to.is_empty() && f.body.contains("Forwarded message") && f.body.contains("Noon?")
+        );
+    }
+
+    #[test]
+    fn a_draft_builds_each_attachment() {
+        let dir = tempfile::tempdir().unwrap();
+        let one = dir.path().join("one.txt");
+        let two = dir.path().join("two.bin");
+        std::fs::write(&one, "one").unwrap();
+        std::fs::write(&two, [0, 1, 2]).unwrap();
+        let draft = Draft {
+            to: "a@example.com".into(),
+            attachments: vec![one, two],
+            ..Draft::default()
+        };
+        let raw = draft.build("", "me@example.com").unwrap();
+        let message = parse(&raw);
+        assert_eq!(
+            message
+                .attachments
+                .iter()
+                .map(|attachment| attachment.name.as_str())
+                .collect::<Vec<_>>(),
+            ["one.txt", "two.bin"]
         );
     }
 

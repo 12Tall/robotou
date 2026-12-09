@@ -19,6 +19,8 @@ pub struct Field {
     pub multiline: bool,
     pub secret: bool,
     path: bool,
+    many_paths: bool,
+    accepted_folder: bool,
     address: bool,
     values: Vec<Candidate>,
     pub suggestions: Box<SuggestionList>,
@@ -43,6 +45,13 @@ impl Field {
     pub fn path(text: &str) -> Self {
         let mut field = Self::line(text);
         field.path = true;
+        field
+    }
+
+    pub fn paths(text: &str) -> Self {
+        let mut field = Self::path(text);
+        field.many_paths = true;
+        field.suggestions.allow_file_marks();
         field
     }
 
@@ -83,6 +92,10 @@ impl Field {
         if !self.values.is_empty() {
             self.refresh_values();
         }
+    }
+
+    pub fn take_accepted_folder(&mut self) -> bool {
+        std::mem::take(&mut self.accepted_folder)
     }
 
     /// Puts the cursor at the start (a reply's body is written above the quote).
@@ -194,6 +207,7 @@ impl Field {
 
     /// Edits for a key; false for keys it does not take (Enter in a one-line field, Tab, …).
     pub fn key(&mut self, key: &KeyEvent) -> bool {
+        self.accepted_folder = false;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let old_value = (!self.values.is_empty()).then(|| self.typed_value());
         if !self.secret && !self.values.is_empty() {
@@ -211,13 +225,17 @@ impl Field {
             }
         }
         if self.path {
-            if key.code == KeyCode::Char(' ') && ctrl {
+            if key.code == KeyCode::Char(' ')
+                && ctrl
+                && (!self.many_paths || !self.suggestions.is_open())
+            {
                 self.refresh_path(false);
                 return true;
             }
             match self.suggestions.key(key) {
                 SuggestAction::Accept(candidate) => {
                     self.set(&candidate.value);
+                    self.accepted_folder = candidate.folder;
                     self.refresh_path(candidate.folder);
                     return true;
                 }
@@ -728,5 +746,43 @@ mod tests {
         form.key(&KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE));
         form.paste("me@example.com");
         assert_eq!(form.get("Address"), "me@example.com");
+    }
+
+    #[test]
+    fn a_many_path_field_takes_marked_files_and_refuses_folders() {
+        let mut field = Field::paths("");
+        field.suggestions.values(
+            "",
+            [
+                robotou_core::suggest::Candidate {
+                    value: "folder/".into(),
+                    label: "folder/".into(),
+                    folder: true,
+                },
+                robotou_core::suggest::Candidate {
+                    value: "one.txt".into(),
+                    label: "one.txt".into(),
+                    folder: false,
+                },
+                robotou_core::suggest::Candidate {
+                    value: "two.txt".into(),
+                    label: "two.txt".into(),
+                    folder: false,
+                },
+            ],
+        );
+        press(&mut field, KeyCode::Insert);
+        assert_eq!(field.suggestions.marked_len(), 0);
+        press(&mut field, KeyCode::Insert);
+        press(&mut field, KeyCode::Enter);
+        assert_eq!(
+            field
+                .suggestions
+                .take_accepted_files()
+                .into_iter()
+                .map(|candidate| candidate.value)
+                .collect::<Vec<_>>(),
+            ["one.txt"]
+        );
     }
 }

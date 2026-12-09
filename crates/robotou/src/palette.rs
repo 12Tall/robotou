@@ -60,6 +60,14 @@ pub struct PaletteState {
     /// Local path work for command arguments. The palette keeps its own rows and drawing.
     path_suggestions: SuggestionList,
     path_context: Option<PathContext>,
+    marking: Box<PaletteMarking>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct PaletteMarking {
+    kind: Option<MarkKind>,
+    files: Vec<String>,
+    anchor: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -67,6 +75,13 @@ struct PathContext {
     head: String,
     before: String,
     typed: String,
+    mark_files: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MarkKind {
+    PaletteFiles,
+    Uploads,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,6 +147,89 @@ impl PaletteState {
             Scope::Everything => text,
             _ => text.chars().skip(1).collect(),
         }
+    }
+
+    pub fn marked_len(&self) -> usize {
+        self.marking.files.len()
+    }
+
+    pub fn row_is_marked(&self, index: usize) -> bool {
+        self.mark_value(index)
+            .is_some_and(|value| self.marking.files.contains(&value))
+    }
+
+    fn mark_value(&self, index: usize) -> Option<String> {
+        let row = self.rows.get(index)?;
+        if row.path_folder {
+            return None;
+        }
+        match (self.marking.kind, &row.action) {
+            (Some(MarkKind::PaletteFiles), Action::File(path)) => {
+                Some(path.to_string_lossy().into_owned())
+            }
+            (Some(MarkKind::Uploads), _) if row.group == Group::Values => Some(row.label.clone()),
+            _ => None,
+        }
+    }
+
+    fn clear_marks(&mut self) {
+        self.marking.files.clear();
+        self.marking.anchor = None;
+    }
+
+    fn toggle_selected_mark(&mut self) {
+        let Some(value) = self.mark_value(self.selected) else {
+            return;
+        };
+        if let Some(at) = self
+            .marking
+            .files
+            .iter()
+            .position(|marked| *marked == value)
+        {
+            self.marking.files.remove(at);
+        } else {
+            self.marking.files.push(value.clone());
+        }
+        self.marking.anchor = Some(value);
+    }
+
+    fn extend_marks(&mut self, from: usize) {
+        let to = self.selected;
+        let from = self
+            .marking
+            .anchor
+            .as_ref()
+            .and_then(|anchor| {
+                self.rows
+                    .iter()
+                    .enumerate()
+                    .find(|(index, _)| self.mark_value(*index).as_ref() == Some(anchor))
+                    .map(|(index, _)| index)
+            })
+            .unwrap_or(from);
+        if self.marking.anchor.is_none() {
+            self.marking.anchor = self.mark_value(from);
+        }
+        let (start, end) = if from <= to { (from, to) } else { (to, from) };
+        for index in start..=end {
+            if let Some(value) = self.mark_value(index) {
+                if !self.marking.files.contains(&value) {
+                    self.marking.files.push(value);
+                }
+            }
+        }
+    }
+
+    fn marked_with_active_last(&self) -> Vec<String> {
+        let mut marked = self.marking.files.clone();
+        if let Some(selected) = self.mark_value(self.selected) {
+            if let Some(at) = marked.iter().position(|value| value == &selected) {
+                marked.remove(at);
+                marked.push(selected);
+            }
+        }
+        marked
     }
 }
 
@@ -297,6 +395,21 @@ impl App {
             Scope::Commands => self.command_rows(st, &query),
             Scope::Symbols => self.symbol_rows(st, &query),
             Scope::Everything => self.everything_rows(st, &query),
+        }
+        let mark_kind = if st.scope() == Scope::Everything {
+            Some(MarkKind::PaletteFiles)
+        } else if st
+            .path_context
+            .as_ref()
+            .is_some_and(|context| context.mark_files)
+        {
+            Some(MarkKind::Uploads)
+        } else {
+            None
+        };
+        if st.marking.kind != mark_kind {
+            st.clear_marks();
+            st.marking.kind = mark_kind;
         }
     }
 
@@ -597,6 +710,7 @@ impl App {
                 head,
                 before: path.before,
                 typed: path.typed.clone(),
+                mark_files: id == "files.upload",
             });
             let on_host = self.remote.workspace.is_some()
                 && matches!(path.source, PathSource::Workspace | PathSource::Sql);
@@ -665,6 +779,8 @@ impl App {
                 head,
                 before: argument.before,
                 typed: typed.clone(),
+                // Known values (sessions, hosts, ...) are never files to mark.
+                mark_files: false,
             });
             st.path_suggestions.request_values(&typed, move || {
                 work()
@@ -894,6 +1010,47 @@ impl App {
 
     /// Runs row `index`, or with no rows, what is typed.
     pub(crate) fn run_palette_row(&mut self, mut st: PaletteState, index: usize) {
+        if !st.marking.files.is_empty() {
+            let marked = st.marked_with_active_last();
+            match st.marking.kind {
+                Some(MarkKind::PaletteFiles) => {
+                    self.mode = Mode::Normal;
+                    let paths: Vec<PathBuf> = marked.into_iter().map(PathBuf::from).collect();
+                    for path in &paths {
+                        self.remember_recent(Recent::File(path.clone()));
+                    }
+                    // On a host the tabs keep the order of marking and the selected file is
+                    // activated after all have arrived; here it is simply opened last.
+                    let in_mark_order: Vec<PathBuf> =
+                        st.marking.files.iter().map(PathBuf::from).collect();
+                    let active = st
+                        .mark_value(st.selected)
+                        .map(PathBuf::from)
+                        .filter(|selected| in_mark_order.contains(selected));
+                    if !self.open_remote_file_batch(&in_mark_order, active.as_deref()) {
+                        for path in paths {
+                            self.open_file(path);
+                        }
+                    }
+                    return;
+                }
+                Some(MarkKind::Uploads) => {
+                    let overwrite = st
+                        .path_context
+                        .as_ref()
+                        .is_some_and(|context| context.before.contains("--overwrite"));
+                    let mut args = Vec::with_capacity(marked.len() + usize::from(overwrite));
+                    if overwrite {
+                        args.push("--overwrite".to_string());
+                    }
+                    args.extend(marked);
+                    self.mode = Mode::Normal;
+                    self.run_command("files.upload_many", args);
+                    return;
+                }
+                None => {}
+            }
+        }
         let row = st.rows.get(index).cloned();
         let typed_line = (st.scope() == Scope::Commands)
             .then(|| st.query())
@@ -1011,11 +1168,23 @@ impl App {
         };
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         let len = st.text.len();
         let count = st.rows.len();
         let mut edited = false;
         match key.code {
+            KeyCode::Esc if !st.marking.files.is_empty() => st.clear_marks(),
             KeyCode::Esc => return,
+            KeyCode::Insert | KeyCode::Char(' ')
+                if st.marking.kind.is_some()
+                    && (key.code == KeyCode::Insert || ctrl)
+                    && count > 0 =>
+            {
+                st.toggle_selected_mark();
+                st.selected = (st.selected + 1) % count;
+                st.path_unhighlighted = false;
+                st.arrowed = true;
+            }
             KeyCode::Char(' ') if ctrl => {
                 self.palette_files = None;
                 self.palette_remote_dirs = None;
@@ -1028,6 +1197,7 @@ impl App {
             }
             KeyCode::Tab => self.fill_palette_row(&mut st),
             KeyCode::Up | KeyCode::BackTab if count > 0 => {
+                let from = st.selected;
                 st.selected = if st.path_unhighlighted {
                     count - 1
                 } else {
@@ -1035,8 +1205,12 @@ impl App {
                 };
                 st.path_unhighlighted = false;
                 st.arrowed = true;
+                if shift && key.code == KeyCode::Up && st.marking.kind.is_some() {
+                    st.extend_marks(from);
+                }
             }
             KeyCode::Down if count > 0 => {
+                let from = st.selected;
                 st.selected = if st.path_unhighlighted {
                     0
                 } else {
@@ -1044,6 +1218,9 @@ impl App {
                 };
                 st.path_unhighlighted = false;
                 st.arrowed = true;
+                if shift && st.marking.kind.is_some() {
+                    st.extend_marks(from);
+                }
             }
             KeyCode::PageUp if count > 0 => {
                 st.selected = st.selected.saturating_sub(PAGE);

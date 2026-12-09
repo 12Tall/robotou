@@ -323,6 +323,8 @@ pub struct App {
     pub(crate) show_pages: bool,
     /// Remote host profiles and the SSH connection.
     pub(crate) remote: crate::remote::RemoteState,
+    /// Marked palette opens waiting for their own remote fetches.
+    pub(crate) remote_file_batches: crate::remote_files::RemoteFileBatches,
 }
 
 /// Where the parts of the body are drawn for one screen and tab.
@@ -435,6 +437,7 @@ impl App {
             outside_copies: Vec::new(),
             show_pages: true,
             remote: crate::remote::RemoteState::new(),
+            remote_file_batches: crate::remote_files::RemoteFileBatches::default(),
             debug: crate::debug::DebugState::new(),
             sessions: crate::term_sessions::SessionsState::default(),
         }
@@ -2911,7 +2914,7 @@ fn build_registry() -> CommandRegistry {
 
 /// Whether `path` is a SQLite database, opened in a SQL console rather than the editor: by its
 /// first bytes when it is here, else (a remote file not fetched yet) by its extension.
-fn is_sqlite(path: &std::path::Path) -> bool {
+pub(crate) fn is_sqlite(path: &std::path::Path) -> bool {
     use std::io::Read;
     let named = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
         ["db", "sqlite", "sqlite3", "db3"]

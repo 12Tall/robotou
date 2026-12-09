@@ -267,7 +267,8 @@ impl App {
                 tool: name.to_string(),
                 input: input.clone(),
             };
-            return self.start_fetch(&local, rel, purpose);
+            self.start_fetch(&local, rel, purpose);
+            return;
         }
         let root = self
             .remote

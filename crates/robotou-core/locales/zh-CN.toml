@@ -1984,6 +1984,10 @@
 "stop after this entry" = "在当前条目完成后停止"
 "clear marks" = "清除标记"
 "mark" = "标记"
+"{n} marked" = "已标记 {n} 个"
+"↑↓ choose · Insert mark · Enter take · Esc clear/close" = "↑↓ 选择 · Insert 标记 · Enter 采用 · Esc 清除/关闭"
+"Attachments" = "附件"
+"cannot attach {path}: {e}" = "无法附加 {path}：{e}"
 
 # File preview
 "Converted on this machine from a fetched copy." = "已从获取的副本在本机转换。"
