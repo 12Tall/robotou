@@ -2254,7 +2254,7 @@ fn ctrl_space_relists_palette_paths() {
     let start = Instant::now();
     while !palette_labels(&app)
         .iter()
-        .any(|label| label.ends_with("new-folder/"))
+        .any(|label| label.ends_with(&format!("new-folder{}", std::path::MAIN_SEPARATOR)))
     {
         assert!(start.elapsed() < Duration::from_secs(5));
         app.tick();
