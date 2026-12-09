@@ -15,6 +15,19 @@ pub struct Clipboard {
     handle: Handle,
 }
 
+/// Extra information kept with text copied by robotou's editor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditorCopy {
+    /// The exact clipboard text.
+    pub text: String,
+    /// One piece per source cursor, in text order.
+    pub parts: Vec<String>,
+    /// Number of cursors that made the copy.
+    pub cursor_count: usize,
+    /// Whether the pieces are complete lines.
+    pub whole_line: bool,
+}
+
 enum Handle {
     Shared,
     Own(Inner),
@@ -26,6 +39,7 @@ struct Inner {
     internal: String,
     /// Whether to send copies to the outer terminal when the system clipboard is not available.
     osc52: bool,
+    editor_copy: Option<EditorCopy>,
 }
 
 enum System {
@@ -55,6 +69,7 @@ fn shared() -> &'static Mutex<Inner> {
             system: System::Untried,
             internal: String::new(),
             osc52: true,
+            editor_copy: None,
         })
     })
 }
@@ -81,6 +96,7 @@ impl Clipboard {
                 system: System::Unavailable,
                 internal: String::new(),
                 osc52: false,
+                editor_copy: None,
             }),
         }
     }
@@ -98,7 +114,32 @@ impl Clipboard {
     /// Puts `text` on the clipboard and says where it went. The in-memory copy is always updated;
     /// a failing system clipboard is dropped for good.
     pub fn set(&mut self, text: &str) -> Copied {
-        self.with(|inner| inner.set(text))
+        self.with(|inner| {
+            inner.editor_copy = None;
+            inner.set(text)
+        })
+    }
+
+    /// Puts editor text and its pieces on the clipboard as one shared value.
+    pub fn set_editor(&mut self, copy: EditorCopy) -> Copied {
+        self.with(|inner| {
+            let result = inner.set(&copy.text);
+            inner.editor_copy = Some(copy);
+            result
+        })
+    }
+
+    /// The clipboard text and matching editor information, when robotou copied that exact text.
+    pub fn get_editor(&mut self) -> Option<(String, Option<EditorCopy>)> {
+        self.with(|inner| {
+            let text = inner.get()?;
+            let copy = inner
+                .editor_copy
+                .as_ref()
+                .filter(|copy| copy.text == text)
+                .cloned();
+            Some((text, copy))
+        })
     }
 
     /// The clipboard text: the system clipboard when it holds text, else the in-memory copy.
@@ -206,6 +247,24 @@ mod tests {
         assert_eq!(clipboard.get().as_deref(), Some("one\ntwo\n"));
         clipboard.set("next");
         assert_eq!(clipboard.get().as_deref(), Some("next"));
+    }
+
+    #[test]
+    fn editor_copy_pieces_follow_only_the_copy_that_created_them() {
+        let mut clipboard = Clipboard::internal_only();
+        let copy = EditorCopy {
+            text: "aa\nbb".into(),
+            parts: vec!["aa".into(), "bb".into()],
+            cursor_count: 2,
+            whole_line: false,
+        };
+        clipboard.set_editor(copy.clone());
+        assert_eq!(
+            clipboard.get_editor(),
+            Some((copy.text.clone(), Some(copy)))
+        );
+        clipboard.set("aa\nbb");
+        assert_eq!(clipboard.get_editor(), Some(("aa\nbb".into(), None)));
     }
 
     #[test]

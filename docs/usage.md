@@ -306,6 +306,38 @@ has unsent text of an earlier file with the new name, it keeps it as `<name>.rob
 computer.
 Resting the pointer on an entry shows its path from the top and its git state.
 
+### File preview and opening outside
+
+`file preview [path]` opens a read-only text tab. In the files panel, use `p` or the right-click
+menu; without a path, the command previews the file shown by the editor. The tab scrolls, `/`
+finds, `n`/`N` move between matches, `y` copies, `r` converts again, and Esc stops a conversion.
+Preview tabs are left out of saved sessions.
+
+HTML is laid out by robotou without loading scripts, network resources or other local files. PDF
+uses `pdftotext -layout`, then `mutool`; Office files use LibreOffice with a private temporary
+profile, then `pandoc` or the `catdoc` family; archives
+are listed with `unzip`, `tar` or `bsdtar`; image headers show the kind, pixel size and byte size.
+Other binary files show what `file` says and a short hex dump. Output is cleaned of terminal control
+characters and limited to 8 MiB and 60 seconds for the whole conversion. Conversion runs on a
+remote workspace's host first; a configured converter is retried here before the built-ins. When
+the host has no suitable tool, robotou fetches the file (up to the normal 16 MiB open limit), tries
+this machine and says that it used a copy. Office files on Windows hosts are fetched for LibreOffice
+conversion here. Missing-tool messages name the useful packages and robotou never installs one.
+
+User-only `config.toml` can put a converter before the built-ins. The key is the extension, the
+command is a list of words (not a shell line), and `{file}` is replaced inside each word:
+
+```toml
+[preview.foo]
+command = ["foo-to-text", "--", "{file}"]
+html = false # true means that the command prints HTML for robotou to lay out
+```
+
+`file open_outside [path]` asks the reachable desktop to open an allowed local file: PDF, Office
+and OpenDocument files without macros, images except SVG, audio, video, plain text, Markdown or CSV.
+A remote file is fetched first and opened as a read-only copy. Over SSH without a reachable desktop
+it points to preview and download instead. HTML, unknown kinds, executables and scripts are refused.
+
 ### Git panel
 
 Alt+9 (or `git` in the top row) shows it: the log and the changes, a click on `log` or `changes`
@@ -316,6 +348,29 @@ throws away a change that is not staged, after a second Delete: the file goes ba
 index has, and a new file is deleted. In the log, Enter (or a double click) shows the commit.
 A right click selects the row under the pointer and opens the panel's menu for it. Resting the
 pointer on a change says what kind it is; on a commit, its hash, author, age and branches.
+
+### Editor
+
+The editor can keep several cursors. Typing, Enter, Tab, Backspace, Delete, movement (also with
+Shift), copy, cut, paste, duplicate/delete line and comment run at all of them as one undo step.
+Selections and cursors that meet are combined. The status bar shows the cursor count. Esc first
+returns to the main cursor, then clears its selection as usual.
+
+| Action | Key |
+| --- | --- |
+| Add the next exact match of the selection; without one, select the word at the cursor first | Alt+J |
+| Remove the most recently added cursor | Alt+Shift+J |
+| Add every exact match in the file | Ctrl+Alt+Shift+J (VS Code preset: also Ctrl+Shift+L) |
+| Add a cursor on the line above / below, at the same display column | Ctrl+Shift+Up / Ctrl+Shift+Down |
+| Add or remove a cursor at a cell | Alt+click |
+
+A word started at the cursor matches whole words; an explicit selection matches exact text anywhere.
+Matching wraps at the end of the file. Copy puts selections in text order, one per clipboard line;
+without selections it copies each touched whole line once. A paste made from the same number of
+robotou cursors distributes those copied lines; other pasted text is inserted in full at every
+cursor. Plain clicks and jumps return to one cursor. Completion and parameter help use only the main
+cursor and stay closed while several cursors are active. Read-only editors still allow adding and
+moving cursors and copying. The SQL draft and Settings text editor use the same cursor keys.
 
 ### Lists and the mouse
 
@@ -447,7 +502,7 @@ Set `ROBOTOU_HOME` to a folder to keep everything elsewhere: configuration in `$
 and sessions, logs and other data in `$ROBOTOU_HOME/data`. The tests use this to stay out of your
 real folders.
 
-`config.toml` holds LSP, Agent/provider and browser settings; `keymap.toml` holds key overrides.
+`config.toml` holds LSP, Agent/provider, browser and file-preview settings; `keymap.toml` holds key overrides.
 Keep API keys in environment variables, not in configuration or sessions.
 
 The **settings** tab is a form of every setting, grouped by section (appearance and language,

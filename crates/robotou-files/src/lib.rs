@@ -761,6 +761,14 @@ impl FilesPane {
                     ctx.open_file(current.path.clone());
                 }
             }
+            KeyCode::Char('p') => {
+                if !current.is_dir {
+                    ctx.run(
+                        "file.preview",
+                        vec![current.path.to_string_lossy().into_owned()],
+                    );
+                }
+            }
             KeyCode::F(5) | KeyCode::Char('r') => self.refresh(),
             KeyCode::Char('u') => self.upload_prompt(ctx),
             KeyCode::Char('d') => self.download_prompt(ctx),
@@ -1897,6 +1905,7 @@ impl Pane for FilesPane {
             ("r", "refresh", "files.refresh"),
             ("u", "upload a file here", "files.upload_prompt"),
             ("d", "download the file", "files.download_prompt"),
+            ("p", "preview as text", "files.preview"),
             (
                 "h",
                 if self.tree.show_ignored() {
@@ -1939,6 +1948,7 @@ impl Pane for FilesPane {
             &[
                 ("Space", "mark"),
                 ("Enter", "open"),
+                ("p", "preview"),
                 ("d", "download"),
                 ("u", "upload"),
                 ("F5", "refresh"),
@@ -1997,6 +2007,13 @@ impl Pane for FilesPane {
             "files.download_marked" => self.download_marked(args, ctx),
             "files.upload_prompt" => self.upload_prompt(ctx),
             "files.download_prompt" => self.download_prompt(ctx),
+            "files.preview" => {
+                if let Some(path) = self.selected_file() {
+                    ctx.run("file.preview", vec![path.to_string_lossy().into_owned()]);
+                } else {
+                    ctx.notify(t!("select a file"));
+                }
+            }
             "files.toggle_hidden" => self.toggle_hidden(ctx),
             "files.new_file" => self.create(false, args, ctx),
             "files.new_folder" => self.create(true, args, ctx),

@@ -35,7 +35,7 @@ use buffer::Buffer;
 use complete::{Actions, Completion, Signature};
 use find::{FindState, GotoPrompt};
 use highlight::Language;
-use robotou_core::clipboard::{Clipboard, Copied};
+use robotou_core::clipboard::{Clipboard, Copied, EditorCopy};
 
 /// Saved form of the open files: their paths with cursor and scroll, and the active index.
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -62,7 +62,12 @@ struct SavedFile {
 /// `Ln 3, Col 7` for the cursor of a buffer, counted from 1.
 fn cursor_position(buf: &Buffer) -> String {
     let (line, col) = buf.cursor;
-    t!("Ln {line}, Col {col}", line = line + 1, col = col + 1)
+    let mut text = t!("Ln {line}, Col {col}", line = line + 1, col = col + 1);
+    if buf.has_multiple_cursors() {
+        text.push_str(" · ");
+        text.push_str(&t!("{count} cursors", count = buf.cursor_count()));
+    }
+    text
 }
 
 /// The editor pane: a list of open buffers, one of them active.
@@ -72,9 +77,6 @@ pub struct EditorPane {
     buffers: Vec<Buffer>,
     active: usize,
     clipboard: Clipboard,
-    /// Text copied from a whole line (no selection). Paste of exactly this text inserts it above
-    /// the cursor line.
-    line_copy: Option<String>,
     /// The find and replace bar and its matches.
     find: FindState,
     /// The go-to-line prompt, when open, with the text typed so far.
@@ -157,7 +159,6 @@ impl EditorPane {
             buffers: Vec::new(),
             active: 0,
             clipboard,
-            line_copy: None,
             find: FindState::default(),
             goto: None,
             close_armed: None,
@@ -492,7 +493,6 @@ impl EditorPane {
 
     /// Puts `text` on the clipboard, which every pane shares, and says where it went.
     pub fn copy_to_clipboard(&mut self, text: &str) -> Copied {
-        self.line_copy = None;
         self.clipboard.set(text)
     }
 
@@ -606,33 +606,66 @@ impl EditorPane {
 
     fn copy(&mut self) {
         if let Some(buf) = self.buffers.get(self.active) {
-            let whole_line = !buf.has_selection();
-            let text = buf.copy_text();
-            self.line_copy = whole_line.then(|| text.clone());
-            self.clipboard.set(&text);
+            let copy = EditorCopy {
+                text: buf.copy_text(),
+                parts: buf.copy_parts(),
+                cursor_count: buf.cursor_count(),
+                whole_line: !buf.has_selection(),
+            };
+            self.clipboard.set_editor(copy);
         }
     }
 
     fn cut(&mut self) {
         if let Some(buf) = self.buffers.get_mut(self.active) {
             let whole_line = !buf.has_selection();
+            let parts = buf.copy_parts();
+            let cursor_count = buf.cursor_count();
             let text = buf.cut_text();
-            self.line_copy = whole_line.then(|| text.clone());
-            self.clipboard.set(&text);
+            self.clipboard.set_editor(EditorCopy {
+                text,
+                parts,
+                cursor_count,
+                whole_line,
+            });
         }
     }
 
     fn paste(&mut self) {
-        let Some(text) = self.clipboard.get() else {
+        let Some((text, copied)) = self.clipboard.get_editor() else {
             return;
         };
-        let whole_line = self.line_copy.as_deref() == Some(text.as_str());
-        self.with_buf(|b| {
-            if whole_line && !b.has_selection() {
-                b.move_to_line_start();
+        self.with_buf(|buffer| {
+            let split = copied.as_ref().filter(|copy| {
+                copy.cursor_count == buffer.cursor_count()
+                    && copy.parts.len() == buffer.cursor_count()
+                    && copy.text.split_terminator('\n').count() == buffer.cursor_count()
+            });
+            if let Some(copy) = split {
+                let inserted = if copy.whole_line && !buffer.has_selection() {
+                    buffer.insert_texts_at_line_starts(&copy.parts)
+                } else {
+                    buffer.insert_texts(&copy.parts)
+                };
+                if inserted {
+                    return;
+                }
             }
-            b.insert_text(&text);
+            if copied.as_ref().is_some_and(|copy| copy.whole_line) && !buffer.has_selection() {
+                buffer.move_to_line_start();
+            }
+            buffer.insert_text(&text);
         });
+    }
+
+    fn cursor_command(&mut self, action: impl FnOnce(&mut Buffer) -> bool, ctx: &mut Ctx) {
+        self.close_popups();
+        self.snippet = None;
+        let mut accepted = true;
+        self.with_buf(|buffer| accepted = action(buffer));
+        if !accepted {
+            ctx.notify(t!("at most {count} cursors", count = buffer::MAX_CURSORS));
+        }
     }
 
     fn undo(&mut self) {
@@ -674,6 +707,17 @@ impl EditorPane {
 
     /// Editing keys. Returns `No` for keys the editor does not use, such as Alt+arrows.
     fn key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
+        if key.code == KeyCode::Esc
+            && self
+                .active_buffer()
+                .is_some_and(Buffer::has_multiple_cursors)
+        {
+            self.close_popups();
+            self.with_buf(|buffer| {
+                buffer.clear_extra_cursors();
+            });
+            return Handled::Yes;
+        }
         if self.hover.is_some() && self.hover_key(key) {
             return Handled::Yes;
         }
@@ -743,10 +787,18 @@ impl EditorPane {
             KeyCode::Backspace => self.with_buf(Buffer::backspace),
             KeyCode::Delete => self.with_buf(Buffer::delete),
             KeyCode::Esc => {
-                if !self.active_buffer().is_some_and(Buffer::has_selection) {
+                if self
+                    .active_buffer()
+                    .is_some_and(Buffer::has_multiple_cursors)
+                {
+                    self.with_buf(|buffer| {
+                        buffer.clear_extra_cursors();
+                    });
+                } else if self.active_buffer().is_some_and(Buffer::has_selection) {
+                    self.with_buf(Buffer::clear_selection);
+                } else {
                     return Handled::No;
                 }
-                self.with_buf(Buffer::clear_selection);
             }
             KeyCode::Left if ctrl => self.with_buf(|b| b.word_left(extend)),
             KeyCode::Right if ctrl => self.with_buf(|b| b.word_right(extend)),
@@ -756,10 +808,10 @@ impl EditorPane {
             KeyCode::Down => self.with_buf(|b| b.move_vertical(1, extend)),
             KeyCode::PageUp => self.with_buf(|b| b.move_vertical(-page, extend)),
             KeyCode::PageDown => self.with_buf(|b| b.move_vertical(page, extend)),
-            KeyCode::Home if ctrl => self.with_buf(|b| b.move_to((0, 0), extend)),
+            KeyCode::Home if ctrl => self.with_buf(|b| b.move_all_to((0, 0), extend)),
             KeyCode::End if ctrl => self.with_buf(|b| {
                 let end = b.end_of_text();
-                b.move_to(end, extend);
+                b.move_all_to(end, extend);
             }),
             KeyCode::Home => self.with_buf(|b| b.home(extend)),
             KeyCode::End => self.with_buf(|b| b.end(extend)),
@@ -1087,6 +1139,17 @@ impl Pane for EditorPane {
                 let Some(pos) = self.text_pos_at(ev.column, ev.row) else {
                     return Handled::No;
                 };
+                if ev.modifiers.contains(KeyModifiers::ALT) {
+                    let mut accepted = true;
+                    if let Some(buffer) = self.buffers.get_mut(self.active) {
+                        accepted = buffer.toggle_extra_cursor(pos);
+                    }
+                    self.snippet = None;
+                    if !accepted {
+                        ctx.notify(t!("at most {count} cursors", count = buffer::MAX_CURSORS));
+                    }
+                    return Handled::Yes;
+                }
                 if ev.modifiers.contains(KeyModifiers::CONTROL) {
                     if let Some(url) = self.url_at(pos) {
                         open_in_browser(&url, ctx);
@@ -1231,6 +1294,9 @@ impl Pane for EditorPane {
             ("b", "save", "editor.save"),
             ("d", "duplicate line", "editor.duplicate_line"),
             ("c", "toggle comment", "editor.toggle_comment"),
+            ("n", "next matching cursor", "editor.cursor_next_match"),
+            ("o", "remove last cursor", "editor.cursor_remove_last"),
+            ("p", "all matching cursors", "editor.cursor_all_matches"),
             ("u", "undo", "editor.undo"),
             ("r", "redo", "editor.redo"),
             ("i", "find", "editor.find"),
@@ -1426,7 +1492,9 @@ impl Pane for EditorPane {
             || self.signature.is_some()
             || self.actions.is_some()
             || self.rename.is_some()
-            || self.active_buffer().is_some_and(Buffer::has_selection)
+            || self
+                .active_buffer()
+                .is_some_and(|buffer| buffer.has_multiple_cursors() || buffer.has_selection())
     }
 
     fn status(&self) -> Option<String> {
@@ -1483,10 +1551,26 @@ impl Pane for EditorPane {
                 self.close_popups();
                 self.close_at(self.active, ctx);
             }
+            "editor.cut" | "editor.paste" if self.refuse_edit(ctx) => {}
             "editor.cut" => self.cut(),
             "editor.copy" => self.copy(),
             "editor.paste" => self.paste(),
             "editor.select_all" => self.with_buf(Buffer::select_all),
+            "editor.cursor_next_match" => self.cursor_command(Buffer::select_next_match, ctx),
+            "editor.cursor_remove_last" => {
+                self.close_popups();
+                self.snippet = None;
+                self.with_buf(|buffer| {
+                    buffer.remove_last_cursor();
+                });
+            }
+            "editor.cursor_all_matches" => self.cursor_command(Buffer::select_all_matches, ctx),
+            "editor.cursor_above" => {
+                self.cursor_command(|buffer| buffer.add_cursors_vertical(-1), ctx)
+            }
+            "editor.cursor_below" => {
+                self.cursor_command(|buffer| buffer.add_cursors_vertical(1), ctx)
+            }
             "editor.undo" => self.undo(),
             "editor.redo" => self.redo(),
             "editor.duplicate_line" | "editor.toggle_comment" if self.refuse_edit(ctx) => {}
@@ -1585,7 +1669,7 @@ mod tests {
 
     #[test]
     fn typing_undo_and_selection_escape_through_keys() {
-        let mut pane = EditorPane::new();
+        let mut pane = EditorPane::with_clipboard(Clipboard::internal_only());
         pane.handle_event(&PaneEvent::NewSubTab, &mut Ctx::new());
         for c in "hey".chars() {
             press(&mut pane, KeyCode::Char(c), KeyModifiers::NONE);
@@ -1610,6 +1694,100 @@ mod tests {
             KeyModifiers::CONTROL | KeyModifiers::SHIFT,
         );
         assert_eq!(text_of(&pane), "hey");
+    }
+
+    #[test]
+    fn escape_returns_to_the_main_cursor_before_clearing_its_selection() {
+        let mut pane = EditorPane::draft("draft.txt", "abc\ndef");
+        let buffer = pane.buffers.get_mut(pane.active).unwrap();
+        buffer.move_to((0, 0), false);
+        buffer.move_to((0, 2), true);
+        assert!(buffer.toggle_extra_cursor((1, 1)));
+        press(&mut pane, KeyCode::Esc, KeyModifiers::NONE);
+        let buffer = pane.active_buffer().unwrap();
+        assert_eq!(buffer.cursor_count(), 1);
+        assert!(buffer.has_selection());
+        press(&mut pane, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(!pane.active_buffer().unwrap().has_selection());
+    }
+
+    #[test]
+    fn a_robotou_multi_copy_distributes_only_to_the_same_cursor_count() {
+        let mut pane = EditorPane::with_clipboard(Clipboard::internal_only());
+        pane.embedded = true;
+        let mut buffer = Buffer::from_text(None, "aa bb");
+        buffer.title = Some("draft.txt".into());
+        pane.insert_after_active(buffer);
+        let buffer = pane.buffers.get_mut(pane.active).unwrap();
+        buffer.move_to((0, 0), false);
+        buffer.move_to((0, 2), true);
+        assert!(buffer.toggle_extra_cursor((0, 5)));
+        buffer.extra_cursors[0].anchor = Some((0, 3));
+        pane.copy();
+
+        pane.buffers[pane.active] = Buffer::from_text(None, "X\nY");
+        let buffer = pane.buffers.get_mut(pane.active).unwrap();
+        assert!(buffer.toggle_extra_cursor((1, 0)));
+        pane.paste();
+        assert_eq!(text_of(&pane), "aaX\nbbY");
+
+        pane.buffers[pane.active] = Buffer::from_text(None, "1\n2\n3");
+        let buffer = pane.buffers.get_mut(pane.active).unwrap();
+        assert!(buffer.toggle_extra_cursor((1, 0)));
+        assert!(buffer.toggle_extra_cursor((2, 0)));
+        pane.paste();
+        assert_eq!(text_of(&pane), "aa\nbb1\naa\nbb2\naa\nbb3");
+    }
+
+    #[test]
+    fn distributed_whole_lines_paste_at_one_line_start_in_cursor_order() {
+        let mut pane = EditorPane::with_clipboard(Clipboard::internal_only());
+        pane.embedded = true;
+        pane.insert_after_active(Buffer::from_text(None, "aa\nbb"));
+        assert!(pane.buffers[pane.active].toggle_extra_cursor((1, 0)));
+        pane.copy();
+
+        pane.buffers[pane.active] = Buffer::from_text(None, "TARGET");
+        pane.buffers[pane.active].move_to((0, 1), false);
+        assert!(pane.buffers[pane.active].toggle_extra_cursor((0, 5)));
+        pane.paste();
+        assert_eq!(text_of(&pane), "aa\nbb\nTARGET");
+        assert_eq!(pane.active_buffer().unwrap().cursor_count(), 2);
+    }
+
+    #[test]
+    fn distributed_copy_metadata_follows_the_shared_clipboard() {
+        let mut first = EditorPane::with_clipboard(Clipboard::internal_only());
+        first.embedded = true;
+        first.insert_after_active(Buffer::from_text(None, "aa bb"));
+        let buffer = &mut first.buffers[first.active];
+        buffer.move_to((0, 2), true);
+        assert!(buffer.toggle_extra_cursor((0, 5)));
+        buffer.extra_cursors[0].anchor = Some((0, 3));
+        first.copy();
+        let clipboard = std::mem::replace(&mut first.clipboard, Clipboard::internal_only());
+
+        let mut second = EditorPane::with_clipboard(clipboard);
+        second.embedded = true;
+        second.insert_after_active(Buffer::from_text(None, "X\nY"));
+        assert!(second.buffers[second.active].toggle_extra_cursor((1, 0)));
+        second.paste();
+        assert_eq!(text_of(&second), "aaX\nbbY");
+    }
+
+    #[test]
+    fn read_only_buffers_allow_extra_cursors_and_copy_but_not_edits() {
+        let mut pane = EditorPane::with_clipboard(Clipboard::internal_only());
+        pane.open_scratch("diff", "one\ntwo", Some("diff"));
+        let mut ctx = Ctx::new();
+        assert!(pane.run_command("editor.cursor_below", &[], &mut ctx));
+        assert_eq!(pane.active_buffer().unwrap().cursor_count(), 2);
+        assert!(pane.run_command("editor.copy", &[], &mut ctx));
+        press(&mut pane, KeyCode::Char('x'), KeyModifiers::NONE);
+        assert_eq!(text_of(&pane), "one\ntwo");
+        assert!(pane.status().unwrap().contains("2 cursors"));
+        assert!(pane.run_command("editor.complete", &[], &mut ctx));
+        assert!(ctx.take_requests().is_empty());
     }
 
     #[test]
@@ -1917,6 +2095,28 @@ mod find_tests {
         pane.handle_mouse(ev, &mut ctx);
         assert_eq!(pane.active_buffer().map(|b| b.cursor), Some((1, 9)));
         assert_eq!(positions(&mut ctx), [("definition".to_string(), 1, 9)]);
+    }
+
+    #[test]
+    fn alt_click_adds_and_removes_a_cursor_and_plain_click_returns_to_one() {
+        let file = Scratch::file("multi_mouse.txt", "abcdef\nsecond\n");
+        let mut pane = pane_on(&file.0);
+        render(&mut pane, 40, 6);
+        let gutter = view::gutter_width(pane.active_buffer().unwrap().line_count());
+        let mut alt = mouse(MouseEventKind::Down(MouseButton::Left), gutter + 3, 1);
+        alt.modifiers = KeyModifiers::ALT;
+        mouse_ctx(&mut pane, alt, false);
+        assert_eq!(pane.active_buffer().unwrap().cursor_count(), 2);
+        mouse_ctx(&mut pane, alt, false);
+        assert_eq!(pane.active_buffer().unwrap().cursor_count(), 1);
+        mouse_ctx(&mut pane, alt, false);
+        mouse_ctx(
+            &mut pane,
+            mouse(MouseEventKind::Down(MouseButton::Left), gutter + 1, 1),
+            false,
+        );
+        assert_eq!(pane.active_buffer().unwrap().cursor_count(), 1);
+        assert_eq!(pane.active_buffer().unwrap().cursor, (0, 1));
     }
 
     #[test]

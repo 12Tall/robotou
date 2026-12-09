@@ -181,7 +181,7 @@ fn open_same_file_again_switches_to_its_sub_tab() {
 }
 
 #[test]
-fn bad_files_are_refused_with_a_message() {
+fn a_binary_file_opens_as_a_text_preview() {
     let file = TempFile::new("bin.dat", "");
     std::fs::write(&file.path, [0xffu8, 0xfe, 0x00]).unwrap();
     let mut app = App::new_default();
@@ -190,14 +190,8 @@ fn bad_files_are_refused_with_a_message() {
         vec![file.path.to_string_lossy().into_owned()],
     )
     .unwrap();
-    assert_eq!(
-        status_text(&app),
-        Some("cannot open bin.dat: not UTF-8 text")
-    );
-    assert!(
-        screen(&mut app).contains("Welcome to robotou"),
-        "nothing was opened"
-    );
+    assert_eq!(app.focused_kind(), PaneKind::Preview);
+    wait_for(&mut app, |app| screen(app).contains("00000000"));
 }
 
 /// An open file changed on disk (the tree's watch said so, M8-3b) is read again when nothing is

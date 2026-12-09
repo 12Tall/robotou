@@ -35,6 +35,7 @@ impl FileKind {
                 robotou_browser::pane::Settings::default()
                     .with_config(text)
                     .map_err(anyhow::Error::msg)?;
+                crate::preview::Settings::from_toml(text).map_err(anyhow::Error::msg)?;
                 robotou_remote::hosts::profiles_from_toml(text).map_err(anyhow::Error::msg)?;
                 crate::persist::files_icons(text).map_err(anyhow::Error::msg)?;
                 crate::persist::ui_hints(text).map_err(anyhow::Error::msg)?;
