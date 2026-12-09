@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use robotou_core::t;
 use serde_json::{json, Value};
@@ -300,11 +300,11 @@ impl Session {
         self.mark_stopped();
     }
 
-    /// Ends it and waits for that, since robotou exits next.
-    pub fn stop_now(&mut self) {
+    /// Ends it by `deadline` and waits for the process to be stopped, since robotou exits next.
+    pub fn stop_now(&mut self, deadline: Instant) {
         self.stopping = true;
         if let Some(client) = self.client.take() {
-            stop_and_wait(client, Duration::from_secs(1));
+            stop_before(client, deadline);
         }
         self.mark_stopped();
     }
@@ -697,6 +697,18 @@ impl Session {
 /// Ends `client` off the UI thread: an adapter slow to leave must not freeze the app.
 fn stop_in_background(client: DapClient, grace: Duration) {
     std::thread::spawn(move || client.stop(grace));
+}
+
+/// Ends `client` by `deadline`. The small margin lets a local process finish being killed after
+/// using all of its grace; a host whose stop call is stuck is still left to its worker.
+fn stop_before(client: DapClient, deadline: Instant) {
+    let (done, stopped) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        client.stop(deadline.saturating_duration_since(Instant::now()));
+        drop(done);
+    });
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let _ = stopped.recv_timeout(remaining + Duration::from_millis(100));
 }
 
 /// Ends `client` and waits for it, but not for long: a host that does not answer ends the
