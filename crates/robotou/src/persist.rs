@@ -405,16 +405,17 @@ impl App {
         records.sort_by_key(|r| r.id);
         file.panes = records;
         file.reopen = self.remote_reopen();
-        // The DB box keeps its consoles, with their drafts and connections.
-        file.boxes = self
-            .boxes
-            .get(&Launcher::Db)
-            .map(|area| BoxRecord {
-                name: Launcher::Db.label().to_string(),
-                layout: area.layout.clone(),
-                focus: area.focus,
-            })
+        // The DB box keeps its consoles, with their drafts and connections, and the Mail box its
+        // folder, message or draft.
+        file.boxes = [Launcher::Db, Launcher::Mail]
             .into_iter()
+            .filter_map(|launcher| {
+                self.boxes.get(&launcher).map(|area| BoxRecord {
+                    name: launcher.label().to_string(),
+                    layout: area.layout.clone(),
+                    focus: area.focus,
+                })
+            })
             .collect();
         file
     }
@@ -480,18 +481,8 @@ fn restore_parts(mut file: SessionFile) -> Restored {
     let saved_boxes = std::mem::take(&mut file.boxes);
     let (mut ws, records) = file.into_parts();
     // Tabs robotou no longer has (office, mail); their panes go with the unused ones below.
-    // The mail tab became the mail panel: the code tab shows it instead.
-    let had_mail = ws.tabs.iter().any(|t| t.name.eq_ignore_ascii_case("mail"));
+    // The mail panel is in the Mail box now.
     ws.drop_retired_tabs();
-    if had_mail {
-        if let Some(code) = ws
-            .tabs
-            .iter_mut()
-            .find(|t| t.name.eq_ignore_ascii_case("code"))
-        {
-            code.docks.mail = true;
-        }
-    }
     // The SQL tab became consoles (now in the DB box), drafts and connections kept.
     ws.fold_tab_into("sql", "code");
     // Mail had a tab for each folder, message and draft; now it has one.
@@ -519,7 +510,7 @@ fn restore_parts(mut file: SessionFile) -> Restored {
         files: dock_id(&records, DockKind::Files.pane_kind(), &mut ws, &mut panes),
         git: dock_id(&records, DockKind::Git.pane_kind(), &mut ws, &mut panes),
         db: dock_id(&records, PaneKind::SqlPanel, &mut ws, &mut panes),
-        mail: dock_id(&records, DockKind::Mail.pane_kind(), &mut ws, &mut panes),
+        mail: dock_id(&records, PaneKind::MailPanel, &mut ws, &mut panes),
         terminal: dock_id(
             &records,
             DockKind::Terminal.pane_kind(),
@@ -529,38 +520,19 @@ fn restore_parts(mut file: SessionFile) -> Restored {
         agent: dock_id(&records, DockKind::Agent.pane_kind(), &mut ws, &mut panes),
     };
 
-    // The SQL consoles go to the DB box: its own, then those a tab of an older session has.
-    let is_console = |panes: &HashMap<PaneId, Box<dyn Pane>>, id: &PaneId| {
-        panes.get(id).is_some_and(|p| p.kind() == PaneKind::Sql)
-    };
-    let saved_db = saved_boxes.iter().find(|b| b.name == Launcher::Db.label());
-    let mut consoles: Vec<PaneId> = saved_db
-        .map(|b| b.layout.pane_ids())
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|id| is_console(&panes, id))
-        .collect();
-    for index in 0..ws.tabs.len() {
-        for id in ws.tabs[index].layout.pane_ids() {
-            if !is_console(&panes, &id) || consoles.contains(&id) {
-                continue;
-            }
-            if ws.tabs[index].layout.pane_ids().len() == 1 {
-                let editor = ws.alloc_pane_id();
-                panes.insert(
-                    editor,
-                    make_pane(&PaneKind::Editor, &serde_json::Value::Null),
-                );
-                ws.tabs[index].layout.stack_onto(id, editor);
-            }
-            ws.tabs[index].layout.remove(id);
-            consoles.push(id);
-        }
-    }
+    // The SQL consoles go to the DB box and the mail pane to the Mail box: their own, then
+    // those a tab of an older session has.
     let mut boxes = HashMap::new();
-    if !consoles.is_empty() {
-        let focus = saved_db.map_or(consoles[0], |b| b.focus);
-        boxes.insert(Launcher::Db, BoxArea::db(docks.db, &consoles, focus));
+    for (launcher, kind, panel, most) in [
+        (Launcher::Db, PaneKind::Sql, docks.db, usize::MAX),
+        (Launcher::Mail, PaneKind::Mail, docks.mail, 1),
+    ] {
+        let saved = saved_boxes.iter().find(|b| b.name == launcher.label());
+        let moved = take_box_panes(&mut ws, &mut panes, &kind, saved, most);
+        if !moved.is_empty() {
+            let focus = saved.map_or(moved[0], |b| b.focus);
+            boxes.insert(launcher, BoxArea::beside(panel, &moved, focus));
+        }
     }
 
     for tab in &mut ws.tabs {
@@ -587,11 +559,53 @@ fn restore_parts(mut file: SessionFile) -> Restored {
         .pane_ids()
         .into_iter()
         .chain(DockKind::ALL.map(|k| docks.get(k)))
-        .chain([docks.db])
+        // The db and mail panels live in their boxes, not among the docks.
+        .chain([docks.db, docks.mail])
         .chain(boxes.values().flat_map(BoxArea::pane_ids))
         .collect();
     panes.retain(|id, _| live.contains(id));
     (ws, panes, docks, boxes)
+}
+
+/// The panes of `kind` (at most `most`) for a launcher's box: those its saved box had, then those
+/// in the tabs, taken out of them. A tab left empty keeps an empty editor.
+fn take_box_panes(
+    ws: &mut Workspace,
+    panes: &mut HashMap<PaneId, Box<dyn Pane>>,
+    kind: &PaneKind,
+    saved: Option<&BoxRecord>,
+    most: usize,
+) -> Vec<PaneId> {
+    let is_kind = |panes: &HashMap<PaneId, Box<dyn Pane>>, id: &PaneId| {
+        panes.get(id).is_some_and(|p| p.kind() == *kind)
+    };
+    let mut found: Vec<PaneId> = saved
+        .map(|b| b.layout.pane_ids())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|id| is_kind(panes, id))
+        .take(most)
+        .collect();
+    for index in 0..ws.tabs.len() {
+        for id in ws.tabs[index].layout.pane_ids() {
+            if !is_kind(panes, &id) || found.contains(&id) {
+                continue;
+            }
+            if ws.tabs[index].layout.pane_ids().len() == 1 {
+                let editor = ws.alloc_pane_id();
+                panes.insert(
+                    editor,
+                    make_pane(&PaneKind::Editor, &serde_json::Value::Null),
+                );
+                ws.tabs[index].layout.stack_onto(id, editor);
+            }
+            ws.tabs[index].layout.remove(id);
+            if found.len() < most {
+                found.push(id);
+            }
+        }
+    }
+    found
 }
 
 fn dock_id(

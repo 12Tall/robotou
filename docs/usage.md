@@ -89,7 +89,7 @@ After the menus come the launchers **⚷ OTP, ⛁ DB, ✉ Mail and ⚙ Settings*
 open in a large box over the screen; Esc, a click around the box, `pane close` or the launcher
 again closes it, and what it showed is kept for the next time (`launcher toggle <name>` and
 `modal close` do the same from the palette). While a settings draft is unsaved the box asks
-first. DB opens its box the same way (see [SQL](#sql-sqlite)); Mail shows its panel for now. When the row is narrow, the launchers keep only
+first. DB and Mail open their boxes the same way (see [SQL](#sql-sqlite) and [Mail](#mail)). When the row is narrow, the launchers keep only
 their symbols, from the right; then the panel words at the right shrink to their first letter.
 
 robotou starts with one tab, the code tab, and shows no tab strip then. A session that has more
@@ -214,8 +214,8 @@ them (`untitled │ untitled`), a click shows one, its `×` or a middle click cl
 Alt+W and Ctrl+F4; unsaved text is asked about first), a right click opens its menu, and dragging one onto
 another puts it in that place. `stack new` opens an empty editor as a new tab of the focused
 pane; `stack next` and `stack prev` go through them, and Alt+←/→ go on to the next or previous
-one past the last or first file of the pane shown. The tabs are kept in the session. SQL
-consoles, the mail tab and the browser open here. The numbered tabs of the top row, when there
+one past the last or first file of the pane shown. The tabs are kept in the session. The
+browser opens here (SQL consoles and mail have their boxes). The numbered tabs of the top row, when there
 are several, are dragged the same way (their numbers follow their places).
 
 **Tooltips.** Resting the pointer for a moment on a toolbar button, a tab, a launcher or a panel
@@ -1349,13 +1349,15 @@ secret unencrypted.
 
 ## Mail
 
-The **mail panel** reads and sends mail over IMAP and SMTP: `mail` in the top row, Alt+7 in the
-JetBrains keys, View → Mail panel, or `mail` / `tab mail` in the palette. It shows your accounts
-and their folders in the left column, under files, git and db. Enter on a folder shows it in the
-**mail tab**, one tab in the code tab's main area next to the open files. Everything happens in
-that tab: the list, the message read, the one being written, and adding an account. Esc goes
-back, and what you choose in the panel takes its place, except that a message being written stays
-until it is sent or discarded. The tab and its folder are kept with the session. Like the `otp` tab, mail belongs to you, not to a workspace: it is the same in a local
+The **Mail box** reads and sends mail over IMAP and SMTP: **✉ Mail** in the top row, Alt+7 in the
+JetBrains keys, View → Mail box, or `mail` / `tab mail` in the palette. It opens over the screen
+with **the mail panel** on the left: your accounts and their folders. Enter on a folder shows it
+in the **mail pane** beside the panel. Everything happens in that pane: the list, the message
+read, the one being written, and adding an account. Esc goes back, and what you choose in the
+panel takes its place, except that a message being written stays until it is sent or discarded.
+`focus left` and `focus right` move between the panel and the pane; closing the pane leaves the
+panel, and the launcher again (or a click around the box) closes the box. The pane and its folder
+are kept with the session; an older session's mail tab or panel opens in the box. Like the `otp` tab, mail belongs to you, not to a workspace: it is the same in a local
 and a remote workspace, and it connects from the machine robotou runs on.
 
 | In the panel | Action |
@@ -1363,7 +1365,7 @@ and a remote workspace, and it connects from the machine robotou runs on.
 | ↑↓, Enter | Choose; open the folder (Enter on an account folds it) |
 | →, ← | Unfold, fold (← on a folder goes to its account) |
 | `c` | Write a new message from this account |
-| `A`, `X` | Add an account (in the mail tab), remove this one (after `y`) |
+| `A`, `X` | Add an account (in the mail pane), remove this one (after `y`) |
 | `g` | Refresh the folders |
 | `L` | Lock |
 
@@ -1377,7 +1379,7 @@ lock again after 10 minutes without a key press in them (not while you are writi
 
 ### Adding an account
 
-`A` (or `+ add account` in the panel) opens the account form in the mail tab. Type the address: for Gmail, Outlook.com/Hotmail, iCloud, Yahoo,
+`A` (or `+ add account` in the panel) opens the account form in the mail pane. Type the address: for Gmail, Outlook.com/Hotmail, iCloud, Yahoo,
 Fastmail, QQ, 163/126/yeah.net and Aliyun the servers are filled in, and the form says what to
 sign in with; for other domains it guesses `imap.<domain>` (TLS, 993) and `smtp.<domain>`
 (TLS, 465), which you can change. Tab and Shift+Tab move between fields, ←→ change a choice,
@@ -1413,7 +1415,7 @@ and `⟳` reads the folders again (as `g`); they are dimmed while the vault is l
 
 ### Reading and writing
 
-In the mail tab:
+In the mail pane:
 
 | Key | Action |
 | --- | --- |

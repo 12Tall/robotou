@@ -36,15 +36,13 @@ const RESIZE_STEP: f32 = 0.05;
 /// Cells moved by one resize key press on a dock.
 const DOCK_STEP: i32 = 2;
 
-/// The four docked panels.
+/// The docked panels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DockKind {
     /// Project tree, left column, top.
     Files,
     /// Git panel, left column, under files.
     Git,
-    /// The mail panel: accounts and folders, left column, at the bottom.
-    Mail,
     /// Terminal, bottom of the centre column.
     Terminal,
     /// Agent, right column.
@@ -53,10 +51,9 @@ pub enum DockKind {
 
 impl DockKind {
     /// All docks in the order the tab bar lists them.
-    pub const ALL: [DockKind; 5] = [
+    pub const ALL: [DockKind; 4] = [
         DockKind::Files,
         DockKind::Git,
-        DockKind::Mail,
         DockKind::Terminal,
         DockKind::Agent,
     ];
@@ -66,7 +63,6 @@ impl DockKind {
         match self {
             DockKind::Files => "files",
             DockKind::Git => "git",
-            DockKind::Mail => "mail",
             DockKind::Terminal => "term",
             DockKind::Agent => "agent",
         }
@@ -77,7 +73,6 @@ impl DockKind {
         match self {
             DockKind::Files => PaneKind::Files,
             DockKind::Git => PaneKind::Git,
-            DockKind::Mail => PaneKind::MailPanel,
             DockKind::Terminal => PaneKind::Terminal,
             DockKind::Agent => PaneKind::Agent,
         }
@@ -88,7 +83,6 @@ impl DockKind {
         match self {
             DockKind::Files => tab.docks.files,
             DockKind::Git => tab.docks.git,
-            DockKind::Mail => tab.docks.mail,
             DockKind::Terminal => tab.docks.terminal,
             DockKind::Agent => tab.docks.agent,
         }
@@ -98,7 +92,6 @@ impl DockKind {
         match self {
             DockKind::Files => tab.docks.files = on,
             DockKind::Git => tab.docks.git = on,
-            DockKind::Mail => tab.docks.mail = on,
             DockKind::Terminal => tab.docks.terminal = on,
             DockKind::Agent => tab.docks.agent = on,
         }
@@ -132,8 +125,9 @@ impl BoxArea {
         }
     }
 
-    /// The DB box: the db panel on the left, the consoles as tabs on the right.
-    pub fn db(panel: PaneId, consoles: &[PaneId], focus: PaneId) -> BoxArea {
+    /// A box with a panel on the left and the other panes as tabs on the right: the DB box's
+    /// db panel and consoles, the Mail box's mail panel and its folder, message or draft.
+    pub fn beside(panel: PaneId, consoles: &[PaneId], focus: PaneId) -> BoxArea {
         let mut layout = Layout::leaf(panel);
         if let Some((first, rest)) = consoles.split_first() {
             layout.split(panel, SplitDir::Right, *first);
@@ -206,14 +200,13 @@ impl Launcher {
         }
     }
 
-    /// Whether it opens a box (Mail still shows its panel).
-    pub fn has_box(self) -> bool {
-        !matches!(self, Launcher::Mail)
-    }
-
-    /// The panes of its box that can be closed, as tabs: the DB box's consoles.
+    /// The panes of its box that can be closed, as tabs: the DB box's consoles and the Mail
+    /// box's folder, message or draft.
     pub fn closes(self, kind: &PaneKind) -> bool {
-        matches!((self, kind), (Launcher::Db, PaneKind::Sql))
+        matches!(
+            (self, kind),
+            (Launcher::Db, PaneKind::Sql) | (Launcher::Mail, PaneKind::Mail)
+        )
     }
 
     pub fn from_label(label: &str) -> Option<Launcher> {
@@ -230,7 +223,7 @@ pub struct DockPanes {
     pub git: PaneId,
     /// The db panel: databases and tables, in the DB box.
     pub db: PaneId,
-    /// The mail panel.
+    /// The mail panel: accounts and folders, in the Mail box.
     pub mail: PaneId,
     /// Terminal pane.
     pub terminal: PaneId,
@@ -244,7 +237,6 @@ impl DockPanes {
         match kind {
             DockKind::Files => self.files,
             DockKind::Git => self.git,
-            DockKind::Mail => self.mail,
             DockKind::Terminal => self.terminal,
             DockKind::Agent => self.agent,
         }
@@ -455,8 +447,6 @@ pub struct Geometry {
     pub files: Option<Rect>,
     /// The git panel, when shown.
     pub git: Option<Rect>,
-    /// The mail panel, when shown.
-    pub mail: Option<Rect>,
 }
 
 impl App {
@@ -589,7 +579,11 @@ impl App {
                 panes.insert(id, make_pane(&PaneKind::SqlPanel, &Value::Null));
                 id
             },
-            mail: new_dock(&mut ws, &mut panes, DockKind::Mail, &Value::Null),
+            mail: {
+                let id = ws.alloc_pane_id();
+                panes.insert(id, make_pane(&PaneKind::MailPanel, &Value::Null));
+                id
+            },
             terminal: new_dock(&mut ws, &mut panes, DockKind::Terminal, &root_state),
             agent: new_dock(&mut ws, &mut panes, DockKind::Agent, &Value::Null),
         };
@@ -660,12 +654,9 @@ impl App {
         }
     }
 
-    /// Whether `launcher` is open: its box, or for Mail its panel.
+    /// Whether `launcher`'s box is open.
     pub fn launcher_open(&self, launcher: Launcher) -> bool {
-        match launcher {
-            Launcher::Mail => DockKind::Mail.visible(self.ws.active_tab()),
-            _ => self.modal == Some(launcher),
-        }
+        self.modal == Some(launcher)
     }
 
     /// The focused pane of the open box, if one is open.
@@ -723,10 +714,11 @@ impl App {
                 Launcher::Db => {
                     let console = self.new_blank_console();
                     // The databases list has the focus first, as the panel had.
-                    BoxArea::db(self.docks.db, &[console], self.docks.db)
+                    BoxArea::beside(self.docks.db, &[console], self.docks.db)
                 }
-                // Mail has no box yet (`has_box`): it never gets here.
-                Launcher::Otp | Launcher::Settings | Launcher::Mail => {
+                // The accounts and folders first; a folder opens beside them.
+                Launcher::Mail => BoxArea::beside(self.docks.mail, &[], self.docks.mail),
+                Launcher::Otp | Launcher::Settings => {
                     let kind = match launcher {
                         Launcher::Otp => PaneKind::Otp,
                         _ => PaneKind::Settings,
@@ -741,12 +733,8 @@ impl App {
         self.boxes.get_mut(&launcher).expect("made above")
     }
 
-    /// Opens `launcher`'s box and gives it the focus. The Mail launcher shows its panel for now.
+    /// Opens `launcher`'s box and gives it the focus.
     pub fn open_modal(&mut self, launcher: Launcher) {
-        if !launcher.has_box() {
-            self.show_dock(DockKind::Mail);
-            return;
-        }
         self.ensure_box(launcher);
         if self.focus != Focus::Modal {
             self.modal_return = self.focus;
@@ -767,9 +755,6 @@ impl App {
 
     /// A launcher clicked or its key: opens its box, or closes it when it is the one open.
     pub fn toggle_modal(&mut self, launcher: Launcher) {
-        if !launcher.has_box() {
-            return self.toggle_dock(DockKind::Mail);
-        }
         if self.modal == Some(launcher) {
             self.close_modal();
         } else {
@@ -821,7 +806,7 @@ impl App {
         let body = ui::regions(screen, self.hint_row()).body;
         let tab = self.ws.active_tab();
         let sizes = self.ws.docks;
-        let left_w = if tab.docks.files || tab.docks.git || tab.docks.mail {
+        let left_w = if tab.docks.files || tab.docks.git {
             sizes.left_width
         } else {
             0
@@ -845,23 +830,13 @@ impl App {
         } else {
             (middle, None)
         };
-        // The mail panel takes the lower half under files and git (or the whole column).
-        let upper_shown = tab.docks.files || tab.docks.git;
-        let (upper, mail) = match (upper_shown, tab.docks.mail) {
-            (true, true) => {
-                let (upper, lower) = split_rect(left, SplitDir::Down, 0.5);
-                (upper, Some(lower))
-            }
-            (false, true) => (left, Some(left)),
-            _ => (left, None),
-        };
         let (files, git) = match (tab.docks.files, tab.docks.git) {
             (true, true) => {
-                let (files, git) = split_rect(upper, SplitDir::Down, sizes.left_split);
+                let (files, git) = split_rect(left, SplitDir::Down, sizes.left_split);
                 (Some(files), Some(git))
             }
-            (true, false) => (Some(upper), None),
-            (false, true) => (None, Some(upper)),
+            (true, false) => (Some(left), None),
+            (false, true) => (None, Some(left)),
             (false, false) => (None, None),
         };
         Geometry {
@@ -872,7 +847,6 @@ impl App {
             bottom,
             files,
             git,
-            mail,
         }
     }
 
@@ -889,9 +863,6 @@ impl App {
         }
         if let Some(rect) = geo.git {
             out.push((self.docks.git, rect));
-        }
-        if let Some(rect) = geo.mail {
-            out.push((self.docks.mail, rect));
         }
         out.extend(tab.layout.rects(geo.center));
         if let Some(rect) = geo.bottom {
@@ -913,7 +884,7 @@ impl App {
         let geo = self.geometry(screen);
         let body = geo.body;
         let mut out = Vec::new();
-        if geo.left.width >= 2 && (tab.docks.files || tab.docks.git || tab.docks.mail) {
+        if geo.left.width >= 2 && (tab.docks.files || tab.docks.git) {
             // The left column's right border.
             let boundary = Rect {
                 x: geo.left.right() - 1,
@@ -1723,32 +1694,31 @@ impl App {
         Ok(())
     }
 
-    /// What the mail panel or a command asks for (see [`crate::panes::mail::Go`]), in the one mail
-    /// tab: opened in the code tab's main area when there is none.
+    /// What the mail panel or a command asks for (see [`crate::panes::mail::Go`]), in the Mail
+    /// box's one folder, message or draft pane: made beside the panel when there is none.
     fn open_mail_tab(&mut self, id: &str, args: &[String]) -> anyhow::Result<()> {
         if let Err(e) = crate::panes::mail::Go::parse(id, args) {
             bail!(e);
         }
-        let found = self.ws.tabs.iter().enumerate().find_map(|(index, tab)| {
-            let mut ids = tab.layout.pane_ids().into_iter();
-            ids.find(|p| self.panes.get(p).map(|p| p.kind()) == Some(PaneKind::Mail))
-                .map(|p| (index, p))
-        });
-        match found {
-            Some((index, pane)) => {
-                if index != self.ws.active {
-                    self.ws.active = index;
-                    self.after_tab_change();
-                }
-                self.focus_pane(pane);
-            }
+        let panel = self.docks.mail;
+        let found = self
+            .ensure_box(Launcher::Mail)
+            .pane_ids()
+            .into_iter()
+            .find(|p| *p != panel);
+        let pane = match found.filter(|p| self.panes.contains_key(p)) {
+            Some(pane) => pane,
             None => {
-                if self.ws.select_tab_named("code") {
-                    self.after_tab_change();
-                }
-                self.open_in_stack(make_pane(&PaneKind::Mail, &Value::Null));
+                let pane = self.ws.alloc_pane_id();
+                self.panes
+                    .insert(pane, make_pane(&PaneKind::Mail, &Value::Null));
+                let area = self.ensure_box(Launcher::Mail);
+                area.layout.split(panel, SplitDir::Right, pane);
+                area.layout.set_ratio_at(&[], 0.3);
+                pane
             }
-        }
+        };
+        self.focus_pane(pane);
         let mut ctx = Ctx::new();
         if let Some(pane) = self.panes.get_mut(&self.focused_id()) {
             pane.run_command(id, args, &mut ctx);
@@ -1991,7 +1961,7 @@ impl App {
                     // OTP and settings open their boxes.
                     match name.to_ascii_lowercase().as_str() {
                         "sql" | "db" => self.open_modal(Launcher::Db),
-                        "mail" => self.show_dock(DockKind::Mail),
+                        "mail" => self.open_modal(Launcher::Mail),
                         "otp" => self.open_modal(Launcher::Otp),
                         "settings" => self.open_modal(Launcher::Settings),
                         _ => bail!(t!("no tab named {name}", name)),
@@ -2022,7 +1992,7 @@ impl App {
             "panel.toggle_files" => self.toggle_dock(DockKind::Files),
             "panel.toggle_git" => self.toggle_dock(DockKind::Git),
             "panel.toggle_db" => self.toggle_modal(Launcher::Db),
-            "panel.toggle_mail" => self.toggle_dock(DockKind::Mail),
+            "panel.toggle_mail" => self.toggle_modal(Launcher::Mail),
             "panel.toggle_terminal" => self.toggle_dock(DockKind::Terminal),
             // The terminal panel's last session was closed.
             "panel.hide_terminal" => {
@@ -2194,7 +2164,7 @@ impl App {
                     "the remembered passphrase is forgotten; [vault] remember = false keeps robotou from remembering it again"
                 ));
             }
-            "mail.open" => self.show_dock(DockKind::Mail),
+            "mail.open" => self.open_modal(Launcher::Mail),
             "app.settings" => self.open_modal(Launcher::Settings),
             "launcher.toggle" => {
                 let launcher = args
@@ -2666,14 +2636,18 @@ impl App {
                     return Ok(());
                 }
                 self.ready_to_close(id, true)?;
-                let panel = self.docks.db;
-                // The last console gives way to a blank one: the box always has one.
+                let panel = match launcher {
+                    Launcher::Mail => self.docks.mail,
+                    _ => self.docks.db,
+                };
+                // The DB box's last console gives way to a blank one: it always has one. The
+                // Mail box keeps its panel alone.
                 let consoles = self.boxes[&launcher]
                     .pane_ids()
                     .into_iter()
                     .filter(|p| *p != panel)
                     .count();
-                if consoles == 1 {
+                if launcher == Launcher::Db && consoles == 1 {
                     let blank = self.new_blank_console();
                     let area = self.boxes.get_mut(&launcher).expect("the box of a pane");
                     area.layout.stack_onto(id, blank);
@@ -2738,10 +2712,10 @@ impl App {
             Focus::Dock(kind) => {
                 let sizes = &mut self.ws.docks;
                 match (kind, dir) {
-                    (DockKind::Files | DockKind::Git | DockKind::Mail, Direction::Right) => {
+                    (DockKind::Files | DockKind::Git, Direction::Right) => {
                         sizes.left_width = grow(sizes.left_width, DOCK_STEP, 10, 120)
                     }
-                    (DockKind::Files | DockKind::Git | DockKind::Mail, Direction::Left) => {
+                    (DockKind::Files | DockKind::Git, Direction::Left) => {
                         sizes.left_width = grow(sizes.left_width, -DOCK_STEP, 10, 120)
                     }
                     (DockKind::Agent, Direction::Left) => {
@@ -2784,13 +2758,6 @@ impl App {
     }
 
     /// JetBrains rule: hidden → show and focus; shown but not focused → focus; focused → hide.
-    /// Shows the dock `kind` on the active tab and focuses it.
-    pub(crate) fn show_dock(&mut self, kind: DockKind) {
-        kind.set_visible(self.ws.active_tab_mut(), true);
-        self.focus = Focus::Dock(kind);
-        self.refresh_git_on_focus();
-    }
-
     pub(crate) fn toggle_dock(&mut self, kind: DockKind) {
         let visible = kind.visible(self.ws.active_tab());
         if !visible {
@@ -2901,7 +2868,7 @@ fn build_registry() -> CommandRegistry {
         .slash("db"),
         CommandSpec::new(
             "panel.toggle_mail",
-            "Toggle mail panel: accounts and folders",
+            "Open or close the Mail box: accounts, folders and messages",
         ),
         CommandSpec::new(
             "mail.open_folder",
@@ -3160,7 +3127,7 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("launcher.toggle", "Top row: open or close a launcher's box")
             .args("<otp|db|mail|settings>"),
         CommandSpec::new("modal.close", "Close the open box"),
-        CommandSpec::new("mail.open", "Mail: the mail panel (IMAP/SMTP accounts)").slash("mail"),
+        CommandSpec::new("mail.open", "Mail: the Mail box (IMAP/SMTP accounts)").slash("mail"),
         CommandSpec::new("mail.lock", "Mail: lock the account vault"),
         CommandSpec::new(
             "vault.forget",

@@ -535,11 +535,8 @@ fn render_tab_bar(frame: &mut Frame, area: Rect, app: &App) -> Vec<(Rect, Hit)> 
 
     let tab = app.ws.active_tab();
     let mut docks = Vec::new();
-    // DB and Mail are launchers now.
-    for kind in DockKind::ALL
-        .into_iter()
-        .filter(|kind| *kind != DockKind::Mail)
-    {
+    // DB and Mail are launchers now, not panels.
+    for kind in DockKind::ALL {
         let style = if kind.visible(tab) {
             Style::default()
                 .fg(Color::White)

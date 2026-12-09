@@ -219,7 +219,7 @@ impl Then {
 enum Part {
     /// The mail tab: every account, listing, reading and writing in place.
     Whole,
-    /// The mail panel: accounts and their folders. What is chosen there the tab shows.
+    /// The mail panel: accounts and their folders. What is chosen there the mail pane beside it shows.
     Panel,
 }
 
