@@ -353,6 +353,9 @@ impl App {
         self.panes = panes;
         self.docks = docks;
         self.focus = crate::app::Focus::Center;
+        // The boxes' panes were the old session's: their ids may be others' now.
+        self.modal = None;
+        self.modal_panes.clear();
         self.zoomed = false;
     }
 
@@ -487,10 +490,6 @@ fn restore_parts(file: SessionFile) -> (Workspace, HashMap<PaneId, Box<dyn Pane>
     let mut panes: HashMap<PaneId, Box<dyn Pane>> = HashMap::new();
     for record in &records {
         panes.insert(record.id, make_pane(&record.kind, &record.state));
-    }
-    // Sessions saved before the OTP tab existed get it.
-    if let Some(id) = ws.ensure_default_tab("otp") {
-        panes.insert(id, make_pane(&PaneKind::Otp, &serde_json::Value::Null));
     }
 
     let docks = DockPanes {

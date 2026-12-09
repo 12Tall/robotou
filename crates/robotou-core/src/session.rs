@@ -156,6 +156,8 @@ mod tests {
 
     fn sample() -> SessionFile {
         let mut ws = Workspace::default_tabs();
+        let notes = ws.alloc_pane_id();
+        ws.tabs.push(crate::workspace::Tab::new("notes", notes));
         let extra = ws.alloc_pane_id();
         let first = ws.tabs[0].layout.pane_ids()[0];
         ws.tabs[0].layout.split(first, SplitDir::Right, extra);
@@ -225,8 +227,8 @@ mod tests {
         assert!(!ws.tabs[0].docks.agent);
         assert_eq!(ws.tabs[0].layout, file.tabs[0].layout);
         assert_eq!(panes, file.panes);
-        // Above the four default tabs' panes and the split.
-        assert!(ws.next_pane > 5);
+        // Above the tabs' panes and the split.
+        assert!(ws.next_pane > 3);
     }
 
     #[test]

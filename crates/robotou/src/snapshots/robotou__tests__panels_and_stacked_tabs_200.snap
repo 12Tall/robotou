@@ -1,9 +1,9 @@
 ---
 source: crates/robotou/src/tests.rs
-assertion_line: 2682
+assertion_line: 4181
 expression: "screen_at(&mut app, 200)"
 ---
-" File Edit View Go Run Help │  1 code   2 web   3 otp   4 settings                                                                                              files   git   db   mail   term   agent  "
+" File Edit View Go Run Help │  ⚷ OTP   ⛁ DB   ✉ Mail   ⚙ Settings                                                                                                           files   git   term   agent  "
 " files ────── +  +/  ⟳  .* ┐ editor × │ Mail (locked) × │ console × ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── ▶  ▶▶  ■ "
 "   ..                      │ SQL [READ ONLY] disconnected | no database                                                                                                                                 "
 " ▾ 🗁 project               │ Use sql connect <path> or sql create <new-path>.                                                                                                                           "

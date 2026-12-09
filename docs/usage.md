@@ -3,7 +3,7 @@
 ## Navigation
 
 A new workspace shows the files tree and the editor. Git, the terminal and the agent are
-hidden until you open them: click `git`, `term` or `agent` at the right of the tab bar, or use
+hidden until you open them: click `git`, `term` or `agent` at the right of the top row, or use
 Alt+4 (or Alt+F12) for the terminal. Panes are separated by a line; the focused pane's title is highlighted.
 
 | Action | Key / command |
@@ -83,8 +83,18 @@ Alt+F, Alt+E, Alt+V, Alt+G, Alt+U (Run) or Alt+H (in the terminal Alt+F stays th
 menu, ↑↓ and Enter, an entry's letter or a click run an entry; ←/→ go to the next menu; Esc
 closes it. Each entry shows its key as your preset and `keymap.toml` bind it, and the entries that
 do nothing in the focused pane (Comment, Definition, … outside an editor) are dimmed. Below 90
-columns the words fold into `≡`, which opens File. When the tabs do not fit, the ones at the
-right other than the active one shrink to their numbers.
+columns the words fold into `≡`, which opens File.
+
+After the menus come the launchers **⚷ OTP, ⛁ DB, ✉ Mail and ⚙ Settings**. OTP and Settings
+open in a large box over the screen; Esc, a click around the box, `pane close` or the launcher
+again closes it, and what it showed is kept for the next time (`launcher toggle <name>` and
+`modal close` do the same from the palette). While a settings draft is unsaved the box asks
+first. DB and Mail show their panels for now. When the row is narrow, the launchers keep only
+their symbols, from the right; then the panel words at the right shrink to their first letter.
+
+robotou starts with one tab, the code tab, and shows no tab strip then. A session that has more
+tabs shows them after the launchers, numbered; when they do not fit, the ones other than the
+active one shrink to their numbers. Older sessions' web, OTP and settings tabs are left out.
 
 Esc belongs to the focused pane and only cancels: it closes a popup, a search or a selection, and
 in the terminal it goes to the program. It never opens anything.
@@ -205,11 +215,11 @@ Alt+W and Ctrl+F4; unsaved text is asked about first), a right click opens its m
 another puts it in that place. `stack new` opens an empty editor as a new tab of the focused
 pane; `stack next` and `stack prev` go through them, and Alt+←/→ go on to the next or previous
 one past the last or first file of the pane shown. The tabs are kept in the session. SQL
-consoles and the mail tab open here. The numbered tabs of the top row are
-dragged the same way (their numbers follow their places).
+consoles, the mail tab and the browser open here. The numbered tabs of the top row, when there
+are several, are dragged the same way (their numbers follow their places).
 
-**Tooltips.** Resting the pointer for a moment on a toolbar button, a tab, a panel word of the
-top row, a divider, a hint or a status item shows what it is and what a click does, with its key.
+**Tooltips.** Resting the pointer for a moment on a toolbar button, a tab, a launcher or a panel
+word of the top row, a divider, a hint or a status item shows what it is and what a click does, with its key.
 It goes when the pointer moves or a key is pressed; `[ui] tooltips = false` turns them off.
 
 **Right-click** opens the pane's menu (Shift+F10 from the keyboard). A pane without entries of its
@@ -561,8 +571,8 @@ real folders.
 `config.toml` holds LSP, Agent/provider, browser and file-preview settings; `keymap.toml` holds key overrides.
 Keep API keys in environment variables, not in configuration or sessions.
 
-The **settings** tab is a form of every setting, grouped by section (appearance and language,
-keys, agent, files, terminal, updates, web, vault, language servers, remote hosts). Each row
+The **settings** box (**⚙ Settings** in the top row, or File → Settings) is a form of every
+setting, grouped by section (appearance and language, keys, agent, files, terminal, updates, web, vault, language servers, remote hosts). Each row
 shows the value set in `config.toml`, or the default (marked `default`), and what the setting
 does. A change is saved to `config.toml` at once, after the same checks as a save of the file;
 comments and everything else in the file stay as they were. Settings take effect when robotou is
@@ -981,7 +991,7 @@ variables are `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, none for local Ollama, `GEM
 `OPENROUTER_API_KEY`, respectively. Choose a model your endpoint supports with `agent model <id>`.
 
 The provider wizard sets one up without editing TOML: `settings providers`, or `p` in the
-Settings tab. Pick a provider (a preset, or any OpenAI-compatible server), its model and where
+Settings box. Pick a provider (a preset, or any OpenAI-compatible server), its model and where
 its key comes from: pasted (saved to `<config dir>/keys/<provider>.key`, readable by you only),
 an environment variable, or a command. `t` sends one short request to check the endpoint, the
 model and the key before anything is saved; `d` also makes it the default provider. Enter writes
@@ -1272,9 +1282,9 @@ Restored SQL panes stay disconnected until `sql connect`, and never replay saved
 placeholder sessions automatically upgrade to the real pane. Drafts may contain sensitive literals;
 treat session files accordingly.
 
-## 2FA codes (OTP tab)
+## 2FA codes (OTP box)
 
-The `otp` tab (or `otp` in the palette) shows two-factor codes: TOTP (SHA1, SHA256 or
+The **⚷ OTP** launcher of the top row (or `otp` in the palette) opens a box with two-factor codes: TOTP (SHA1, SHA256 or
 SHA512, 6 to 10 digits, any period), counter-based HOTP and Steam Guard codes.
 
 They are kept in one encrypted file, `<data dir>/otp/codes.json`, readable only by you. The
@@ -1429,7 +1439,9 @@ keep it themselves. Bcc addresses are not written into the message.
 
 ## Browser
 
-`web <query>` searches; `web go <url>` opens a URL. Ctrl+L focuses the address bar.
+`web <query>` searches; `web go <url>` opens a URL. The browser has no tab of its own: the first
+page opens it as a tab of the code tab's main area, next to the open files, and pages the agent
+reads go to it in the background. Ctrl+L focuses the address bar.
 `t` creates a page tab, `x` closes it, `[` / `]` switches tabs, `b` goes back, `B` forward,
 and `/` searches within the page. Follow numbered links with their number and Enter.
 With the mouse, a click follows a link, Ctrl+click or a middle click opens it in a new page tab

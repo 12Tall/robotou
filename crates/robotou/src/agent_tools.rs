@@ -420,7 +420,7 @@ impl App {
         });
     }
 
-    /// Shows a page the agent read in a background tab of the browser pane. The web tab stays
+    /// Shows a page the agent read in a background tab of the browser pane. What is shown stays
     /// as it is.
     fn show_page_in_background(&mut self, response: Response) {
         let page = PageLoad {

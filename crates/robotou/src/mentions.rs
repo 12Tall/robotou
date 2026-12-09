@@ -24,7 +24,7 @@ pub trait Sources {
     fn problems(&self) -> String;
     /// The recent output of the active terminal session, if there is one.
     fn terminal(&self) -> Option<String>;
-    /// The page the web tab shows, if one is loaded.
+    /// The page the browser shows, if one is loaded.
     fn page(&self) -> Option<PageSnapshot>;
     /// The SQL tab: its database, statement and last result.
     fn sql(&self) -> Option<SqlSnapshot>;
@@ -93,7 +93,7 @@ pub fn expand(text: &str, sources: &dyn Sources) -> Result<Attachments, String> 
             "@page" => {
                 let page = sources
                     .page()
-                    .ok_or_else(|| t!("no page to attach: open a page in the web tab first"))?;
+                    .ok_or_else(|| t!("no page to attach: open a page in the browser first"))?;
                 let label = format!(
                     "@page {} · {}",
                     cut_title(&page.title),
@@ -258,7 +258,7 @@ mod tests {
             )]
         );
         let err = expand("@page", &none()).unwrap_err();
-        assert!(err.contains("open a page in the web tab"), "{err}");
+        assert!(err.contains("open a page in the browser"), "{err}");
     }
 
     #[test]

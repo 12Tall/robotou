@@ -436,7 +436,10 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) -> (bool, Vec<(Rect, Sta
             }
         }
         None => {
-            let tab = &app.ws.active_tab().name;
+            let tab = match app.modal {
+                Some(launcher) => tr(launcher.word()).to_string(),
+                None => app.ws.active_tab().name.clone(),
+            };
             let title = focused.map(|p| p.status_title()).unwrap_or_default();
             let mut place = format!(" {tab} › {title}");
             if debug_waiting {

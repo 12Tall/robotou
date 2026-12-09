@@ -185,6 +185,17 @@ impl App {
                 }
                 return self.panes.get(id)?.tooltip(x - inner.x, y - inner.y);
             }
+            Hit::Launcher(name) => {
+                let launcher = crate::app::Launcher::from_label(name)?;
+                let open = self.launcher_open(launcher);
+                let action = if open {
+                    tr("Click closes it")
+                } else {
+                    tr("Click opens it over the screen")
+                };
+                return Some(vec![tr(launcher.word()).to_string(), action.to_string()]);
+            }
+            Hit::Backdrop => tr("Click closes the box").to_string(),
             Hit::MainMenu | Hit::Menu(_) => return None,
         };
         Some(vec![line])
