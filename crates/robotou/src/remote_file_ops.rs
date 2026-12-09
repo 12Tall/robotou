@@ -38,7 +38,7 @@ pub(crate) enum FetchPurpose {
         base: Version,
         text: String,
     },
-    /// A SQLite database for the SQL tab.
+    /// A SQLite database for the DB box.
     Database,
     /// An agent tool call that needs the file first.
     Agent {

@@ -290,7 +290,7 @@ impl App {
                 }
             }
             (Hit::StackTab(id), Hit::StackTab(to))
-                if self.ws.active_tab_mut().layout.move_in_stack(*id, *to) =>
+                if self.layout_of_mut(*id).move_in_stack(*id, *to) =>
             {
                 self.moving = Some((moving.clone(), Some(under.clone())));
             }
@@ -415,8 +415,11 @@ impl App {
 
     /// The inner area of a visible pane on the current screen.
     pub(crate) fn pane_inner(&self, id: PaneId) -> Option<Rect> {
-        if self.modal_pane() == Some(id) {
-            return Some(ui::modal_area(self.screen, self.hint_row()).inner);
+        if self.modal.is_some() && self.box_of(id) == self.modal {
+            return ui::box_panes(self)
+                .into_iter()
+                .find(|(p, _, _)| *p == id)
+                .map(|(_, _, inner)| inner);
         }
         self.pane_rects(self.screen)
             .into_iter()

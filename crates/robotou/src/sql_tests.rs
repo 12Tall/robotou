@@ -2,19 +2,26 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use robotou_core::{keymap::Keymap, PaneKind};
 use serde_json::json;
 
-use crate::{app::App, modes::Mode};
+use crate::{
+    app::{App, Focus, Launcher},
+    modes::Mode,
+};
 
 #[test]
 fn sql_commands_switch_workspace_and_paste_edits_the_draft() {
     let mut app = App::new_default();
-    // No console until a sql command needs one: then one opens as a tab of the code tab.
+    // No console until a sql command needs one: then the DB box opens with it.
     assert!(!app.panes.values().any(|p| p.kind() == PaneKind::Sql));
+    let code = app.ws.active_tab().layout.clone();
     app.execute("sql.prompt_connect", vec![]).unwrap();
-    assert_eq!(app.ws.active_tab().name, "code");
+    assert_eq!(app.modal, Some(Launcher::Db));
+    assert_eq!(app.focus, Focus::Modal);
     assert_eq!(app.panes[&app.focused_id()].kind(), PaneKind::Sql);
+    assert_eq!(app.box_of(app.focused_id()), Some(Launcher::Db));
     assert_eq!(
-        app.ws.active_tab().layout.stack_of(app.focused_id()).len(),
-        2
+        app.ws.active_tab().layout,
+        code,
+        "the code tab is left alone"
     );
     let Mode::Palette(line) = &app.mode else {
         panic!("connect menu must open the palette")
@@ -62,15 +69,21 @@ fn old_sql_placeholders_upgrade_without_touching_disk() {
     record.kind = PaneKind::Placeholder("sql".into());
     record.state = json!({"path":"/not/a/real/database.sqlite", "draft":"DROP TABLE important;"});
     app = App::from_session(session, "test", Keymap::defaults());
-    // The SQL tab became a console tab of the code tab, behind the editor.
+    // The SQL tab's console went to the DB box; the code tab keeps its editor alone.
     assert!(!app.ws.tabs.iter().any(|t| t.name == "sql"));
     let code = &app.ws.tabs[0];
-    assert_eq!(code.layout.stack_of(code.focus).len(), 2);
-    let sql = app
-        .panes
-        .values()
-        .find(|p| p.kind() == PaneKind::Sql)
-        .unwrap();
+    assert_eq!(code.layout.pane_ids().len(), 1);
+    assert!(!code
+        .layout
+        .pane_ids()
+        .iter()
+        .any(|id| app.panes[id].kind() == PaneKind::Sql));
+    let console = app.boxes[&Launcher::Db]
+        .pane_ids()
+        .into_iter()
+        .find(|id| app.panes[id].kind() == PaneKind::Sql)
+        .expect("the console is in the DB box");
+    let sql = &app.panes[&console];
     assert!(sql.status().unwrap().contains("disconnected"));
     assert_eq!(sql.save_state()["draft"], "DROP TABLE important;");
     // Only paths and the draft: never results, modes or live handles.
@@ -97,11 +110,19 @@ fn sql_commands_from_another_tab_go_back_to_the_console_used_last() {
         PaneKind::Editor,
         "the editor stays"
     );
+    assert_eq!(app.box_of(console), Some(Launcher::Db));
+    app.execute("panel.toggle_db", vec![]).unwrap();
+    assert_eq!(app.modal, None, "the launcher again closes the box");
     app.execute("tab.goto", vec!["notes".into()]).unwrap();
     app.execute("sql.focus", vec![]).unwrap();
-    assert_eq!(app.ws.active_tab().name, "code");
+    assert_eq!(app.ws.active_tab().name, "notes", "the tab stays");
     assert_eq!(app.focused_id(), console, "no second console");
-    assert_eq!(app.ws.active_tab().layout.pane_ids().len(), 2);
+    let consoles = app.boxes[&Launcher::Db]
+        .pane_ids()
+        .into_iter()
+        .filter(|id| app.panes[id].kind() == PaneKind::Sql)
+        .count();
+    assert_eq!(consoles, 1);
 }
 
 #[test]
@@ -359,7 +380,7 @@ fn a_sqlite_file_opened_from_the_files_tree_opens_a_console() {
 
 #[test]
 fn the_db_panel_opens_a_table_as_a_console_tab_in_the_code_tab() {
-    use crate::app::{DockKind, Focus};
+    use crate::app::Focus;
     let dir = std::env::temp_dir().join(format!("robotou-db-panel-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -380,7 +401,8 @@ fn the_db_panel_opens_a_table_as_a_console_tab_in_the_code_tab() {
 
     let mut app = App::new_default();
     app.execute("panel.toggle_db", Vec::new()).unwrap();
-    assert_eq!(app.focus, Focus::Dock(DockKind::Db));
+    assert_eq!(app.modal, Some(crate::app::Launcher::Db));
+    assert_eq!(app.focused_id(), app.docks.db, "the databases list first");
     // In the panel, sql connect adds the database to its tree.
     app.execute("sql.connect", vec![path.to_string_lossy().into_owned()])
         .unwrap();
@@ -398,36 +420,39 @@ fn the_db_panel_opens_a_table_as_a_console_tab_in_the_code_tab() {
         "{hints:?}"
     );
     assert!(!hints.contains(&"run".to_string()), "{hints:?}");
-    // Down to the table, Enter: its rows open as a console tab of the code tab's main area.
+    // Down to the table, Enter: its rows open as a console tab of the box, in place of the
+    // blank console nobody typed into.
     app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
     app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-    assert_eq!(app.ws.active_tab().name, "code");
-    assert_eq!(app.focus, Focus::Center);
+    assert_eq!(app.focus, Focus::Modal);
     let console = app.focused_id();
     assert_eq!(app.panes[&console].title(), "shop.db: people");
-    assert_eq!(app.ws.active_tab().layout.stack_of(console).len(), 2);
+    assert_eq!(db_stack(&app, console), 1);
+    assert_eq!(
+        app.ws.active_tab().layout.pane_ids().len(),
+        1,
+        "not in the code tab"
+    );
     tick_until(&mut app, "the rows never arrive", |app| {
         let screen = crate::tests::screen(app);
         screen.contains("bob") && screen.contains("ann")
     });
-    // The console takes the sql commands while it has focus; the sql tab is left alone.
+    // The console takes the sql commands while it has focus.
     app.execute("sql.tables", Vec::new()).unwrap();
     assert_eq!(app.focused_id(), console);
-    assert_eq!(app.ws.active_tab().name, "code");
     // The same table again goes to its tab.
-    app.execute("panel.toggle_db", Vec::new()).unwrap();
-    assert_eq!(app.focus, Focus::Dock(DockKind::Db));
+    app.focus_pane(app.docks.db);
     app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert_eq!(app.focused_id(), console);
-    assert_eq!(app.ws.active_tab().layout.stack_of(console).len(), 2);
+    assert_eq!(db_stack(&app, console), 1);
     // Delete removes only a saved connection; n opens the form in a new console.
-    app.execute("panel.toggle_db", Vec::new()).unwrap();
+    app.focus_pane(app.docks.db);
     app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
     app.handle_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
     let shown = crate::tests::screen(&mut app);
     assert!(shown.contains("only a saved connection"), "{shown}");
     app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
-    assert_eq!(app.ws.active_tab().layout.stack_of(console).len(), 3);
+    assert_eq!(db_stack(&app, console), 2);
     assert_eq!(app.panes[&app.focused_id()].title(), "new connection");
     // Restored with the session, it is still a console: the tree stays in the panel.
     let mut back = App::from_session(app.capture(), "test", Keymap::defaults());
@@ -439,4 +464,53 @@ fn the_db_panel_opens_a_table_as_a_console_tab_in_the_code_tab() {
     let shown: String = buf.content().iter().map(|c| c.symbol()).collect();
     assert!(!shown.contains("new connection"), "{shown}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// How many console tabs the DB box's stack of `console` has.
+fn db_stack(app: &App, console: robotou_core::PaneId) -> usize {
+    app.boxes[&crate::app::Launcher::Db]
+        .layout
+        .stack_of(console)
+        .len()
+}
+
+/// The DB box: the focus keys move between the db panel and the consoles, `stack next` goes
+/// through the consoles, and a session keeps them with their drafts.
+#[test]
+fn the_db_box_moves_between_its_panes_and_is_kept_in_the_session() {
+    let mut app = App::new_default();
+    app.execute("sql.open_console", vec!["a.db".into()])
+        .unwrap();
+    let first = app.focused_id();
+    app.handle_paste("SELECT 'a';");
+    app.execute("sql.open_console", vec!["b.db".into()])
+        .unwrap();
+    let second = app.focused_id();
+    assert_ne!(first, second);
+    crate::tests::screen(&mut app);
+    app.execute("focus.left", vec![]).unwrap();
+    assert_eq!(app.focused_id(), app.docks.db);
+    assert_eq!(app.focus, Focus::Modal);
+    app.execute("focus.right", vec![]).unwrap();
+    assert_eq!(app.focused_id(), second);
+    app.execute("stack.next", vec![]).unwrap();
+    assert_eq!(app.focused_id(), first);
+
+    let back = App::from_session(app.capture(), "db-box", Keymap::defaults());
+    assert_eq!(back.modal, None, "the box opens when asked");
+    let consoles: Vec<_> = back.boxes[&Launcher::Db]
+        .pane_ids()
+        .into_iter()
+        .filter(|id| back.panes[id].kind() == PaneKind::Sql)
+        .collect();
+    assert_eq!(consoles.len(), 2);
+    assert!(consoles
+        .iter()
+        .any(|id| back.panes[id].save_state()["draft"] == "SELECT 'a';"));
+    assert!(back
+        .ws
+        .tabs
+        .iter()
+        .flat_map(|t| t.layout.pane_ids())
+        .all(|id| back.panes[&id].kind() != PaneKind::Sql));
 }

@@ -12,7 +12,7 @@ use robotou_core::layout::split_rect;
 use robotou_core::t;
 use robotou_core::{
     neighbor_in, CommandRegistry, CommandSpec, Ctx, Diagnostic, Direction, DividerId, Handled,
-    HitMap, LspPos, Pane, PaneEvent, PaneId, PaneKind, Request, Scrollbar, ScrollbarRegion,
+    HitMap, Layout, LspPos, Pane, PaneEvent, PaneId, PaneKind, Request, Scrollbar, ScrollbarRegion,
     SplitDir, Tab, Workspace,
 };
 use robotou_lsp::LspManager;
@@ -43,8 +43,6 @@ pub enum DockKind {
     Files,
     /// Git panel, left column, under files.
     Git,
-    /// The db panel: databases and tables, left column, under git.
-    Db,
     /// The mail panel: accounts and folders, left column, at the bottom.
     Mail,
     /// Terminal, bottom of the centre column.
@@ -55,10 +53,9 @@ pub enum DockKind {
 
 impl DockKind {
     /// All docks in the order the tab bar lists them.
-    pub const ALL: [DockKind; 6] = [
+    pub const ALL: [DockKind; 5] = [
         DockKind::Files,
         DockKind::Git,
-        DockKind::Db,
         DockKind::Mail,
         DockKind::Terminal,
         DockKind::Agent,
@@ -69,7 +66,6 @@ impl DockKind {
         match self {
             DockKind::Files => "files",
             DockKind::Git => "git",
-            DockKind::Db => "db",
             DockKind::Mail => "mail",
             DockKind::Terminal => "term",
             DockKind::Agent => "agent",
@@ -81,7 +77,6 @@ impl DockKind {
         match self {
             DockKind::Files => PaneKind::Files,
             DockKind::Git => PaneKind::Git,
-            DockKind::Db => PaneKind::SqlPanel,
             DockKind::Mail => PaneKind::MailPanel,
             DockKind::Terminal => PaneKind::Terminal,
             DockKind::Agent => PaneKind::Agent,
@@ -93,7 +88,6 @@ impl DockKind {
         match self {
             DockKind::Files => tab.docks.files,
             DockKind::Git => tab.docks.git,
-            DockKind::Db => tab.docks.db,
             DockKind::Mail => tab.docks.mail,
             DockKind::Terminal => tab.docks.terminal,
             DockKind::Agent => tab.docks.agent,
@@ -104,7 +98,6 @@ impl DockKind {
         match self {
             DockKind::Files => tab.docks.files = on,
             DockKind::Git => tab.docks.git = on,
-            DockKind::Db => tab.docks.db = on,
             DockKind::Mail => tab.docks.mail = on,
             DockKind::Terminal => tab.docks.terminal = on,
             DockKind::Agent => tab.docks.agent = on,
@@ -121,6 +114,47 @@ pub enum Focus {
     Dock(DockKind),
     /// The open box of a launcher ([`App::modal`]).
     Modal,
+}
+
+/// A launcher's box: its panes in a layout of their own, and the one with the focus.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoxArea {
+    pub layout: Layout,
+    pub focus: PaneId,
+}
+
+impl BoxArea {
+    /// A box of one pane.
+    pub fn leaf(id: PaneId) -> BoxArea {
+        BoxArea {
+            layout: Layout::leaf(id),
+            focus: id,
+        }
+    }
+
+    /// The DB box: the db panel on the left, the consoles as tabs on the right.
+    pub fn db(panel: PaneId, consoles: &[PaneId], focus: PaneId) -> BoxArea {
+        let mut layout = Layout::leaf(panel);
+        if let Some((first, rest)) = consoles.split_first() {
+            layout.split(panel, SplitDir::Right, *first);
+            layout.set_ratio_at(&[], 0.3);
+            for id in rest {
+                layout.stack_onto(*first, *id);
+            }
+        }
+        let focus = if layout.contains(focus) {
+            focus
+        } else {
+            consoles.first().copied().unwrap_or(panel)
+        };
+        layout.show(focus);
+        BoxArea { layout, focus }
+    }
+
+    /// The panes of the box, the panel first.
+    pub fn pane_ids(&self) -> Vec<PaneId> {
+        self.layout.pane_ids()
+    }
 }
 
 /// The tools the top row launches. Each opens in a large box over the screen, which keeps its
@@ -172,14 +206,14 @@ impl Launcher {
         }
     }
 
-    /// The pane its box shows, for the launchers that open a box.
-    pub fn pane_kind(self) -> Option<PaneKind> {
-        match self {
-            Launcher::Otp => Some(PaneKind::Otp),
-            Launcher::Settings => Some(PaneKind::Settings),
-            // Still panels until they move into boxes of their own.
-            Launcher::Db | Launcher::Mail => None,
-        }
+    /// Whether it opens a box (Mail still shows its panel).
+    pub fn has_box(self) -> bool {
+        !matches!(self, Launcher::Mail)
+    }
+
+    /// The panes of its box that can be closed, as tabs: the DB box's consoles.
+    pub fn closes(self, kind: &PaneKind) -> bool {
+        matches!((self, kind), (Launcher::Db, PaneKind::Sql))
     }
 
     pub fn from_label(label: &str) -> Option<Launcher> {
@@ -194,7 +228,7 @@ pub struct DockPanes {
     pub files: PaneId,
     /// Git pane.
     pub git: PaneId,
-    /// The db panel.
+    /// The db panel: databases and tables, in the DB box.
     pub db: PaneId,
     /// The mail panel.
     pub mail: PaneId,
@@ -210,7 +244,6 @@ impl DockPanes {
         match kind {
             DockKind::Files => self.files,
             DockKind::Git => self.git,
-            DockKind::Db => self.db,
             DockKind::Mail => self.mail,
             DockKind::Terminal => self.terminal,
             DockKind::Agent => self.agent,
@@ -235,8 +268,8 @@ pub struct App {
     pub focus: Focus,
     /// The box open over the screen, if any; its pane has the focus.
     pub modal: Option<Launcher>,
-    /// Each launcher's pane, kept while its box is closed.
-    pub modal_panes: HashMap<Launcher, PaneId>,
+    /// Each launcher's box, kept while it is closed.
+    pub boxes: HashMap<Launcher, BoxArea>,
     /// Where the focus goes back to when the box closes.
     modal_return: Focus,
     /// Known commands.
@@ -422,8 +455,6 @@ pub struct Geometry {
     pub files: Option<Rect>,
     /// The git panel, when shown.
     pub git: Option<Rect>,
-    /// The db panel, when shown.
-    pub db: Option<Rect>,
     /// The mail panel, when shown.
     pub mail: Option<Rect>,
 }
@@ -443,7 +474,7 @@ impl App {
             docks,
             focus: Focus::Center,
             modal: None,
-            modal_panes: HashMap::new(),
+            boxes: HashMap::new(),
             modal_return: Focus::Center,
             registry: build_registry(),
             plugins: crate::plugins::Plugins::default(),
@@ -553,7 +584,11 @@ impl App {
         let docks = DockPanes {
             files: new_dock(&mut ws, &mut panes, DockKind::Files, files_state),
             git: new_dock(&mut ws, &mut panes, DockKind::Git, &root_state),
-            db: new_dock(&mut ws, &mut panes, DockKind::Db, &Value::Null),
+            db: {
+                let id = ws.alloc_pane_id();
+                panes.insert(id, make_pane(&PaneKind::SqlPanel, &Value::Null));
+                id
+            },
             mail: new_dock(&mut ws, &mut panes, DockKind::Mail, &Value::Null),
             terminal: new_dock(&mut ws, &mut panes, DockKind::Terminal, &root_state),
             agent: new_dock(&mut ws, &mut panes, DockKind::Agent, &Value::Null),
@@ -621,49 +656,98 @@ impl App {
         match self.focus {
             Focus::Center => self.ws.active_tab().focus,
             Focus::Dock(kind) => self.docks.get(kind),
-            Focus::Modal => self
-                .modal
-                .and_then(|launcher| self.modal_panes.get(&launcher).copied())
-                .unwrap_or(self.ws.active_tab().focus),
+            Focus::Modal => self.modal_pane().unwrap_or(self.ws.active_tab().focus),
         }
     }
 
-    /// Whether `launcher` is open: its box, or for DB and Mail their panel.
+    /// Whether `launcher` is open: its box, or for Mail its panel.
     pub fn launcher_open(&self, launcher: Launcher) -> bool {
         match launcher {
-            Launcher::Db => DockKind::Db.visible(self.ws.active_tab()),
             Launcher::Mail => DockKind::Mail.visible(self.ws.active_tab()),
-            Launcher::Otp | Launcher::Settings => self.modal == Some(launcher),
+            _ => self.modal == Some(launcher),
         }
     }
 
-    /// The pane of the open box, if one is open.
+    /// The focused pane of the open box, if one is open.
     pub fn modal_pane(&self) -> Option<PaneId> {
         self.modal
-            .and_then(|launcher| self.modal_panes.get(&launcher).copied())
+            .and_then(|launcher| self.boxes.get(&launcher))
+            .map(|area| area.focus)
     }
 
-    /// Opens `launcher`'s box, making its pane the first time, and gives it the focus. The DB
-    /// and Mail launchers show their panels for now.
-    pub fn open_modal(&mut self, launcher: Launcher) {
-        let Some(kind) = launcher.pane_kind() else {
-            match launcher {
-                Launcher::Db => self.show_dock(DockKind::Db),
-                Launcher::Mail => self.show_dock(DockKind::Mail),
-                Launcher::Otp | Launcher::Settings => {}
-            }
-            return;
+    /// Where the open box's panes are drawn (with their headers), for the current screen.
+    pub fn box_rects(&self) -> Vec<(PaneId, Rect)> {
+        let Some(area) = self.modal.and_then(|launcher| self.boxes.get(&launcher)) else {
+            return Vec::new();
         };
-        let kept = self
-            .modal_panes
-            .get(&launcher)
-            .and_then(|id| self.panes.get(id))
-            .is_some_and(|pane| pane.kind() == kind);
-        if !kept {
-            let id = self.ws.alloc_pane_id();
-            self.panes.insert(id, make_pane(&kind, &Value::Null));
-            self.modal_panes.insert(launcher, id);
+        let inner = ui::modal_area(self.screen, self.hint_row()).inner;
+        area.layout.rects(inner)
+    }
+
+    /// The layout holding the pane `id`: a box's, else the active tab's.
+    pub(crate) fn layout_of_mut(&mut self, id: PaneId) -> &mut Layout {
+        match self.box_of(id) {
+            Some(launcher) => &mut self.boxes.get_mut(&launcher).expect("found").layout,
+            None => &mut self.ws.active_tab_mut().layout,
         }
+    }
+
+    /// The box holding the pane `id`, if one does.
+    pub fn box_of(&self, id: PaneId) -> Option<Launcher> {
+        self.boxes
+            .iter()
+            .find(|(_, area)| area.layout.contains(id))
+            .map(|(launcher, _)| *launcher)
+    }
+
+    /// A blank SQL console, told whether the workspace is on a host. Not placed yet.
+    fn new_blank_console(&mut self) -> PaneId {
+        let id = self.ws.alloc_pane_id();
+        self.panes
+            .insert(id, Box::new(crate::panes::sql::SqlPane::blank_console()));
+        let remote = self.remote.workspace.is_some();
+        self.tell_sql_panes(remote);
+        id
+    }
+
+    /// `launcher`'s box, made the first time (or again when its panes are gone).
+    pub(crate) fn ensure_box(&mut self, launcher: Launcher) -> &mut BoxArea {
+        let whole = self.boxes.get(&launcher).is_some_and(|area| {
+            area.layout
+                .pane_ids()
+                .iter()
+                .all(|id| self.panes.contains_key(id))
+        });
+        if !whole {
+            let area = match launcher {
+                Launcher::Db => {
+                    let console = self.new_blank_console();
+                    // The databases list has the focus first, as the panel had.
+                    BoxArea::db(self.docks.db, &[console], self.docks.db)
+                }
+                // Mail has no box yet (`has_box`): it never gets here.
+                Launcher::Otp | Launcher::Settings | Launcher::Mail => {
+                    let kind = match launcher {
+                        Launcher::Otp => PaneKind::Otp,
+                        _ => PaneKind::Settings,
+                    };
+                    let id = self.ws.alloc_pane_id();
+                    self.panes.insert(id, make_pane(&kind, &Value::Null));
+                    BoxArea::leaf(id)
+                }
+            };
+            self.boxes.insert(launcher, area);
+        }
+        self.boxes.get_mut(&launcher).expect("made above")
+    }
+
+    /// Opens `launcher`'s box and gives it the focus. The Mail launcher shows its panel for now.
+    pub fn open_modal(&mut self, launcher: Launcher) {
+        if !launcher.has_box() {
+            self.show_dock(DockKind::Mail);
+            return;
+        }
+        self.ensure_box(launcher);
         if self.focus != Focus::Modal {
             self.modal_return = self.focus;
         }
@@ -683,10 +767,8 @@ impl App {
 
     /// A launcher clicked or its key: opens its box, or closes it when it is the one open.
     pub fn toggle_modal(&mut self, launcher: Launcher) {
-        match launcher {
-            Launcher::Db => return self.toggle_dock(DockKind::Db),
-            Launcher::Mail => return self.toggle_dock(DockKind::Mail),
-            Launcher::Otp | Launcher::Settings => {}
+        if !launcher.has_box() {
+            return self.toggle_dock(DockKind::Mail);
         }
         if self.modal == Some(launcher) {
             self.close_modal();
@@ -739,7 +821,7 @@ impl App {
         let body = ui::regions(screen, self.hint_row()).body;
         let tab = self.ws.active_tab();
         let sizes = self.ws.docks;
-        let left_w = if tab.docks.files || tab.docks.git || tab.docks.db || tab.docks.mail {
+        let left_w = if tab.docks.files || tab.docks.git || tab.docks.mail {
             sizes.left_width
         } else {
             0
@@ -763,26 +845,15 @@ impl App {
         } else {
             (middle, None)
         };
-        // The db and mail panels take the lower half under files and git (or the whole
-        // column), shared between them.
+        // The mail panel takes the lower half under files and git (or the whole column).
         let upper_shown = tab.docks.files || tab.docks.git;
-        let lower_shown = tab.docks.db || tab.docks.mail;
-        let (upper, lower) = match (upper_shown, lower_shown) {
+        let (upper, mail) = match (upper_shown, tab.docks.mail) {
             (true, true) => {
                 let (upper, lower) = split_rect(left, SplitDir::Down, 0.5);
                 (upper, Some(lower))
             }
             (false, true) => (left, Some(left)),
             _ => (left, None),
-        };
-        let (db, mail) = match (lower, tab.docks.db, tab.docks.mail) {
-            (Some(lower), true, true) => {
-                let (db, mail) = split_rect(lower, SplitDir::Down, 0.5);
-                (Some(db), Some(mail))
-            }
-            (Some(lower), true, false) => (Some(lower), None),
-            (Some(lower), false, true) => (None, Some(lower)),
-            _ => (None, None),
         };
         let (files, git) = match (tab.docks.files, tab.docks.git) {
             (true, true) => {
@@ -801,7 +872,6 @@ impl App {
             bottom,
             files,
             git,
-            db,
             mail,
         }
     }
@@ -819,9 +889,6 @@ impl App {
         }
         if let Some(rect) = geo.git {
             out.push((self.docks.git, rect));
-        }
-        if let Some(rect) = geo.db {
-            out.push((self.docks.db, rect));
         }
         if let Some(rect) = geo.mail {
             out.push((self.docks.mail, rect));
@@ -846,9 +913,7 @@ impl App {
         let geo = self.geometry(screen);
         let body = geo.body;
         let mut out = Vec::new();
-        if geo.left.width >= 2
-            && (tab.docks.files || tab.docks.git || tab.docks.db || tab.docks.mail)
-        {
+        if geo.left.width >= 2 && (tab.docks.files || tab.docks.git || tab.docks.mail) {
             // The left column's right border.
             let boundary = Rect {
                 x: geo.left.right() - 1,
@@ -1198,15 +1263,20 @@ impl App {
 
     /// Shows and focuses the next (`step` 1) or previous (-1) pane of the focused stack, round.
     fn step_stack(&mut self, step: i32) {
-        if self.focus != Focus::Center {
-            return;
-        }
-        let tab = self.ws.active_tab();
-        let stack = tab.layout.stack_of(tab.focus);
+        let focus = self.focused_id();
+        let stack = match self.focus {
+            Focus::Center => self.ws.active_tab().layout.stack_of(focus),
+            Focus::Modal => self
+                .modal
+                .and_then(|launcher| self.boxes.get(&launcher))
+                .map(|area| area.layout.stack_of(focus))
+                .unwrap_or_default(),
+            Focus::Dock(_) => return,
+        };
         if stack.len() < 2 {
             return;
         }
-        let at = stack.iter().position(|p| *p == tab.focus).unwrap_or(0) as i32;
+        let at = stack.iter().position(|p| *p == focus).unwrap_or(0) as i32;
         let next = stack[(at + step).rem_euclid(stack.len() as i32) as usize];
         self.focus_pane(next);
     }
@@ -1537,52 +1607,67 @@ impl App {
         Ok(())
     }
 
-    /// SQL commands go to the focused console or db panel; from elsewhere to the console used
-    /// last (else the first one, else a new one in the code tab), which gets focus.
+    /// SQL commands go to the focused console or db panel of the DB box; from elsewhere to the
+    /// box's console used last (else its first), which gets focus.
     pub(crate) fn run_sql_command(&mut self, id: &str, args: Vec<String>) -> anyhow::Result<()> {
-        // A console of the main area, or the db panel, that has focus takes its commands.
         let focused = self.focused_id();
-        if self.panes.get(&focused).is_some_and(|p| {
-            matches!(p.kind(), PaneKind::Sql | PaneKind::SqlPanel)
-                && (self.focus == Focus::Center || self.focus == Focus::Dock(DockKind::Db))
-        }) {
+        if self.box_of(focused) == Some(Launcher::Db) && self.focus == Focus::Modal {
             return self.run_on_sql_pane(focused, id, args);
         }
-        let is_console =
-            |app: &App, id: &PaneId| app.panes.get(id).is_some_and(|p| p.kind() == PaneKind::Sql);
-        let tab_of = |app: &App, id: PaneId| app.ws.tabs.iter().position(|t| t.layout.contains(id));
-        let known = self
-            .last_sql
-            .filter(|id| is_console(self, id) && tab_of(self, *id).is_some())
-            .or_else(|| {
-                self.ws
-                    .tabs
-                    .iter()
-                    .flat_map(|t| t.layout.pane_ids())
-                    .find(|id| is_console(self, id))
-            });
-        let pane_id = match known {
-            Some(id) => {
-                if let Some(index) = tab_of(self, id) {
-                    if index != self.ws.active {
-                        self.ws.active = index;
-                        self.after_tab_change();
-                    }
-                }
-                id
-            }
-            None => {
-                if self.ws.select_tab_named("code") {
-                    self.after_tab_change();
-                }
-                let id = self.open_in_stack(Box::new(crate::panes::sql::SqlPane::blank_console()));
-                let remote = self.remote.workspace.is_some();
-                self.tell_sql_panes(remote);
-                id
-            }
-        };
+        let pane_id = self.db_console();
         self.focus_pane(pane_id);
         self.run_on_sql_pane(pane_id, id, args)
+    }
+
+    /// The DB box's console to send SQL to: the one used last, else the one it shows, else its
+    /// first (the box always has one).
+    fn db_console(&mut self) -> PaneId {
+        let panel = self.docks.db;
+        let consoles: Vec<PaneId> = self
+            .ensure_box(Launcher::Db)
+            .pane_ids()
+            .into_iter()
+            .filter(|id| *id != panel)
+            .collect();
+        let shown = self.boxes.get(&Launcher::Db).map(|area| area.focus);
+        [self.last_sql, shown]
+            .into_iter()
+            .flatten()
+            .find(|id| consoles.contains(id))
+            .or(consoles.first().copied())
+            .unwrap_or(panel)
+    }
+
+    /// Opens `pane` as a console tab of the DB box and focuses it. A blank console nobody typed
+    /// into gives it its place.
+    fn open_in_db_box(&mut self, pane: Box<dyn Pane>) -> PaneId {
+        let target = self.db_console();
+        let id = self.ws.alloc_pane_id();
+        self.panes.insert(id, pane);
+        let panel = self.docks.db;
+        let area = self.ensure_box(Launcher::Db);
+        if target == panel {
+            area.layout.split(panel, SplitDir::Right, id);
+            area.layout.set_ratio_at(&[], 0.3);
+        } else {
+            area.layout.stack_onto(target, id);
+        }
+        let blank = self.panes.get(&target).is_some_and(|p| {
+            let state = p.save_state();
+            p.kind() == PaneKind::Sql
+                && state["path"].is_null()
+                && state["draft"].as_str().is_none_or(|d| d.trim().is_empty())
+        });
+        if blank && target != id {
+            if let Some(area) = self.boxes.get_mut(&Launcher::Db) {
+                area.layout.remove(target);
+            }
+            self.panes.remove(&target);
+        }
+        let remote = self.remote.workspace.is_some();
+        self.tell_sql_panes(remote);
+        self.focus_pane(id);
+        id
     }
 
     fn run_on_sql_pane(
@@ -1604,7 +1689,7 @@ impl App {
     }
 
     /// `sql.open_console <path> [table]` (`--new`: the new connection form): a console as a tab
-    /// of the code tab's main area, from the db panel.
+    /// of the DB box, from the db panel.
     fn open_sql_console(&mut self, args: &[String]) -> anyhow::Result<()> {
         // The same table again goes to its console.
         if let [path, table] = args {
@@ -1613,25 +1698,17 @@ impl App {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| path.clone());
             let console = format!("{name}: {table}");
-            let found = self.ws.tabs.iter().enumerate().find_map(|(index, tab)| {
-                tab.layout
-                    .pane_ids()
-                    .into_iter()
-                    .find(|id| {
-                        self.panes.get(id).is_some_and(|p| {
-                            let state = p.save_state();
-                            p.kind() == PaneKind::Sql
-                                && state["console"] == console.as_str()
-                                && state["path"] == path.as_str()
-                        })
+            let found = self.boxes.get(&Launcher::Db).and_then(|area| {
+                area.pane_ids().into_iter().find(|id| {
+                    self.panes.get(id).is_some_and(|p| {
+                        let state = p.save_state();
+                        p.kind() == PaneKind::Sql
+                            && state["console"] == console.as_str()
+                            && state["path"] == path.as_str()
                     })
-                    .map(|id| (index, id))
+                })
             });
-            if let Some((index, id)) = found {
-                if index != self.ws.active {
-                    self.ws.active = index;
-                    self.after_tab_change();
-                }
+            if let Some(id) = found {
                 self.focus_pane(id);
                 return Ok(());
             }
@@ -1642,12 +1719,7 @@ impl App {
             [path, table] => crate::panes::sql::SqlPane::console(PathBuf::from(path), Some(table)),
             _ => bail!(t!("usage: sql open_console <path> [table]")),
         };
-        if self.ws.select_tab_named("code") {
-            self.after_tab_change();
-        }
-        self.open_in_stack(Box::new(pane));
-        let remote = self.remote.workspace.is_some();
-        self.tell_sql_panes(remote);
+        self.open_in_db_box(Box::new(pane));
         Ok(())
     }
 
@@ -1918,7 +1990,7 @@ impl App {
                     // The SQL and mail tabs became panels: `tab sql` and `tab mail` show them.
                     // OTP and settings open their boxes.
                     match name.to_ascii_lowercase().as_str() {
-                        "sql" | "db" => self.show_dock(DockKind::Db),
+                        "sql" | "db" => self.open_modal(Launcher::Db),
                         "mail" => self.show_dock(DockKind::Mail),
                         "otp" => self.open_modal(Launcher::Otp),
                         "settings" => self.open_modal(Launcher::Settings),
@@ -1949,7 +2021,7 @@ impl App {
             "pane.zoom" => self.zoomed = !self.zoomed,
             "panel.toggle_files" => self.toggle_dock(DockKind::Files),
             "panel.toggle_git" => self.toggle_dock(DockKind::Git),
-            "panel.toggle_db" => self.toggle_dock(DockKind::Db),
+            "panel.toggle_db" => self.toggle_modal(Launcher::Db),
             "panel.toggle_mail" => self.toggle_dock(DockKind::Mail),
             "panel.toggle_terminal" => self.toggle_dock(DockKind::Terminal),
             // The terminal panel's last session was closed.
@@ -2328,12 +2400,11 @@ impl App {
 
     /// Focuses a pane by id; a dock id focuses that dock, anything else the centre.
     pub fn focus_pane(&mut self, id: PaneId) {
-        if let Some(launcher) = self
-            .modal_panes
-            .iter()
-            .find(|(_, pane)| **pane == id)
-            .map(|(launcher, _)| *launcher)
-        {
+        if let Some(launcher) = self.box_of(id) {
+            if let Some(area) = self.boxes.get_mut(&launcher) {
+                area.focus = id;
+                area.layout.show(id);
+            }
             self.open_modal(launcher);
             self.note_editor_focus();
             return;
@@ -2350,6 +2421,8 @@ impl App {
                 tab.layout.show(id);
             }
         }
+        // A pane outside the open box took the focus: the box closes now, not at the next draw.
+        self.settle_modal();
         self.note_editor_focus();
     }
 
@@ -2428,7 +2501,12 @@ impl App {
     }
 
     fn move_focus(&mut self, dir: Direction) {
-        let rects = self.pane_rects(self.screen);
+        // In a box, between its panes.
+        let rects = if self.focus == Focus::Modal {
+            self.box_rects()
+        } else {
+            self.pane_rects(self.screen)
+        };
         if let Some(next) = neighbor_in(&rects, self.focused_id(), dir) {
             self.focus_pane(next);
         }
@@ -2452,8 +2530,15 @@ impl App {
     }
 
     /// Whether the pane `id` of the main area can be closed. The last one of a workspace tab can
-    /// when it was opened into it; an empty editor takes its place.
+    /// when it was opened into it; an empty editor takes its place. In a box, its tabs can.
     pub(crate) fn can_close(&self, id: PaneId) -> bool {
+        // In a box: its tabs (the DB box's consoles).
+        if let Some(launcher) = self.box_of(id) {
+            return self
+                .panes
+                .get(&id)
+                .is_some_and(|p| launcher.closes(&p.kind()));
+        }
         let ids = self.ws.active_tab().layout.pane_ids();
         ids.contains(&id) && (ids.len() > 1 || self.was_opened(id))
     }
@@ -2503,10 +2588,107 @@ impl App {
         }
     }
 
+    /// The checks before the pane `id` closes: replacements being applied, a console's draft,
+    /// unsaved files (each asked about once), `closable` (else the last pane stays) and
+    /// operations running on a host. Stops the pane's work when it may close.
+    fn ready_to_close(&mut self, id: PaneId, closable: bool) -> anyhow::Result<()> {
+        if self
+            .panes
+            .get(&id)
+            .is_some_and(|pane| pane.kind() == PaneKind::Replace)
+            && self.replace_is_applying()
+        {
+            bail!(t!("replacements are still being applied"));
+        }
+        // A console with a draft asks once: the draft goes with it.
+        let has_draft = self.panes.get(&id).is_some_and(|p| {
+            p.kind() == PaneKind::Sql
+                && p.save_state()["draft"]
+                    .as_str()
+                    .is_some_and(|d| !d.trim().is_empty())
+        });
+        if has_draft && self.close_armed != Some(id) {
+            self.close_armed = Some(id);
+            bail!(t!(
+                "the console's draft is not saved: close it again to discard it"
+            ));
+        }
+        // So do unsaved files, a message being written, an open transaction.
+        let unsaved = self
+            .panes
+            .get(&id)
+            .map(|p| p.unsaved_files())
+            .unwrap_or_default();
+        if !closable {
+            bail!(t!("cannot close the last pane"));
+        }
+        if !unsaved.is_empty() && self.close_armed != Some(id) {
+            self.close_armed = Some(id);
+            bail!(t!(
+                "not saved: {files} — close it again to discard",
+                files = unsaved.join(", ")
+            ));
+        }
+        // Only now: this stops running SQL.
+        if let Some(pane) = self.panes.get_mut(&id) {
+            pane.prepare_close();
+        }
+        self.sync_remote_copy_operations();
+        let remote_operation = self.remote.workspace.as_ref().is_some_and(|ws| {
+            self.panes.get(&id).is_some_and(|pane| {
+                pane.active_file_operations()
+                    .iter()
+                    .any(|path| ws.copies.rel(path).is_some())
+            })
+        });
+        if remote_operation {
+            bail!(t!("wait for the operation to finish first"));
+        }
+        self.close_armed = None;
+        Ok(())
+    }
+
     fn close_focused(&mut self) -> anyhow::Result<()> {
         match self.focus {
-            // Its pane stays, for the next time the box opens.
-            Focus::Modal => self.close_modal(),
+            Focus::Modal => {
+                let id = self.focused_id();
+                let Some(launcher) = self.box_of(id) else {
+                    self.close_modal();
+                    return Ok(());
+                };
+                // A box's panel, or its only pane, stays for the next time the box opens.
+                if !self
+                    .panes
+                    .get(&id)
+                    .is_some_and(|p| launcher.closes(&p.kind()))
+                {
+                    self.close_modal();
+                    return Ok(());
+                }
+                self.ready_to_close(id, true)?;
+                let panel = self.docks.db;
+                // The last console gives way to a blank one: the box always has one.
+                let consoles = self.boxes[&launcher]
+                    .pane_ids()
+                    .into_iter()
+                    .filter(|p| *p != panel)
+                    .count();
+                if consoles == 1 {
+                    let blank = self.new_blank_console();
+                    let area = self.boxes.get_mut(&launcher).expect("the box of a pane");
+                    area.layout.stack_onto(id, blank);
+                }
+                let area = self.boxes.get_mut(&launcher).expect("the box of a pane");
+                let stack = area.layout.stack_of(id);
+                area.layout.remove(id);
+                let shown = area.layout.rects(Rect::new(0, 0, 200, 100));
+                area.focus = shown
+                    .iter()
+                    .map(|(p, _)| *p)
+                    .find(|p| stack.contains(p))
+                    .unwrap_or(panel);
+                self.panes.remove(&id);
+            }
             Focus::Dock(kind) => {
                 kind.set_visible(self.ws.active_tab_mut(), false);
                 self.focus = Focus::Center;
@@ -2514,59 +2696,8 @@ impl App {
             }
             Focus::Center => {
                 let id = self.ws.active_tab().focus;
-                if self
-                    .panes
-                    .get(&id)
-                    .is_some_and(|pane| pane.kind() == PaneKind::Replace)
-                    && self.replace_is_applying()
-                {
-                    bail!(t!("replacements are still being applied"));
-                }
-                // A console with a draft asks once: the draft goes with it.
-                let has_draft = self.panes.get(&id).is_some_and(|p| {
-                    p.kind() == PaneKind::Sql
-                        && p.save_state()["draft"]
-                            .as_str()
-                            .is_some_and(|d| !d.trim().is_empty())
-                });
-                if has_draft && self.close_armed != Some(id) {
-                    self.close_armed = Some(id);
-                    bail!(t!(
-                        "the console's draft is not saved: close it again to discard it"
-                    ));
-                }
-                // So do unsaved files, a message being written, an open transaction.
-                let unsaved = self
-                    .panes
-                    .get(&id)
-                    .map(|p| p.unsaved_files())
-                    .unwrap_or_default();
-                if !self.can_close(id) {
-                    bail!(t!("cannot close the last pane"));
-                }
-                if !unsaved.is_empty() && self.close_armed != Some(id) {
-                    self.close_armed = Some(id);
-                    bail!(t!(
-                        "not saved: {files} — close it again to discard",
-                        files = unsaved.join(", ")
-                    ));
-                }
-                // Only now: this stops running SQL.
-                if let Some(pane) = self.panes.get_mut(&id) {
-                    pane.prepare_close();
-                }
-                self.sync_remote_copy_operations();
-                let remote_operation = self.remote.workspace.as_ref().is_some_and(|ws| {
-                    self.panes.get(&id).is_some_and(|pane| {
-                        pane.active_file_operations()
-                            .iter()
-                            .any(|path| ws.copies.rel(path).is_some())
-                    })
-                });
-                if remote_operation {
-                    bail!(t!("wait for the operation to finish first"));
-                }
-                self.close_armed = None;
+                let closable = self.can_close(id);
+                self.ready_to_close(id, closable)?;
                 if self.ws.active_tab().layout.pane_ids().len() == 1 {
                     let editor = self.ws.alloc_pane_id();
                     self.panes
@@ -2607,14 +2738,12 @@ impl App {
             Focus::Dock(kind) => {
                 let sizes = &mut self.ws.docks;
                 match (kind, dir) {
-                    (
-                        DockKind::Files | DockKind::Git | DockKind::Db | DockKind::Mail,
-                        Direction::Right,
-                    ) => sizes.left_width = grow(sizes.left_width, DOCK_STEP, 10, 120),
-                    (
-                        DockKind::Files | DockKind::Git | DockKind::Db | DockKind::Mail,
-                        Direction::Left,
-                    ) => sizes.left_width = grow(sizes.left_width, -DOCK_STEP, 10, 120),
+                    (DockKind::Files | DockKind::Git | DockKind::Mail, Direction::Right) => {
+                        sizes.left_width = grow(sizes.left_width, DOCK_STEP, 10, 120)
+                    }
+                    (DockKind::Files | DockKind::Git | DockKind::Mail, Direction::Left) => {
+                        sizes.left_width = grow(sizes.left_width, -DOCK_STEP, 10, 120)
+                    }
                     (DockKind::Agent, Direction::Left) => {
                         sizes.right_width = grow(sizes.right_width, DOCK_STEP, 10, 120)
                     }
@@ -2765,7 +2894,11 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("pane.zoom", "Zoom pane").slash("zoom"),
         CommandSpec::new("panel.toggle_files", "Toggle files panel").slash("files"),
         CommandSpec::new("panel.toggle_git", "Toggle git panel").slash("git"),
-        CommandSpec::new("panel.toggle_db", "Toggle db panel: databases and tables").slash("db"),
+        CommandSpec::new(
+            "panel.toggle_db",
+            "Open or close the DB box: databases, tables and SQL consoles",
+        )
+        .slash("db"),
         CommandSpec::new(
             "panel.toggle_mail",
             "Toggle mail panel: accounts and folders",

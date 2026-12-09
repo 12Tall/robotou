@@ -2854,7 +2854,7 @@ fn files_held_by_a_move_or_open_as_sql_are_left_out() {
     remote_replace_preview(&mut app, "needle", "pin");
     let shown = screen_text(&mut app);
     assert!(shown.contains("another host file operation"), "{shown}");
-    assert!(shown.contains("SQL tab"), "{shown}");
+    assert!(shown.contains("DB box"), "{shown}");
 
     host.hold_moves.store(false, Ordering::SeqCst);
     wait_until(&mut app, "the move did not finish", |app| move_idle(app));
@@ -5237,10 +5237,15 @@ fn a_remote_palette_batch_routes_text_database_and_preview_in_mark_order() {
         stack,
         vec![
             robotou_core::PaneKind::Editor,
-            robotou_core::PaneKind::Sql,
             robotou_core::PaneKind::Preview,
         ]
     );
+    // The database went to the DB box, which the preview opened after it closed.
+    assert_eq!(app.modal, None);
+    assert!(app.boxes[&crate::app::Launcher::Db]
+        .pane_ids()
+        .iter()
+        .any(|id| app.panes[id].kind() == robotou_core::PaneKind::Sql));
     assert!(app
         .panes
         .values()
@@ -9390,7 +9395,7 @@ fn wait_for_no_sessions(client: &robotou_server::Client) {
     }
 }
 
-/// The SQL tab's status line.
+/// The SQL console's status line.
 fn sql_status(app: &App) -> String {
     app.panes
         .values()
@@ -11176,7 +11181,8 @@ fn a_committed_sql_result_blocks_pane_close_until_it_is_journaled() {
         "sql-pane-close-committed",
         "INSERT INTO items VALUES ('COMMITTED BEFORE PANE CLOSE')",
     );
-    let sql_id = app.ws.active_tab().focus;
+    let sql_id = app.focused_id();
+    assert_eq!(app.panes[&sql_id].kind(), robotou_core::PaneKind::Sql);
     assert!(app.execute("pane.close", Vec::new()).is_err());
     assert!(app.panes.contains_key(&sql_id));
     wait_until(&mut app, "committed SQL result was not saved", |app| {
@@ -11420,8 +11426,7 @@ fn download_resolves_a_symlink_before_a_following_parent_component() {
 fn closing_a_disconnected_database_panel_releases_its_remote_copy() {
     let (host, mut app) = test_workspace("review-panel-close");
     make_database(&host.root.join("shop.db"));
-    app.focus = crate::app::Focus::Dock(crate::app::DockKind::Db);
-    app.ws.active_tab_mut().docks.db = true;
+    app.execute("panel.toggle_db", Vec::new()).unwrap();
     app.execute("sql.connect", vec!["shop.db".into()]).unwrap();
     wait_until(&mut app, "database panel did not open", |app| {
         let panel = app.panes.get(&app.docks.db).unwrap();
@@ -11430,7 +11435,7 @@ fn closing_a_disconnected_database_panel_releases_its_remote_copy() {
 
     app.execute("sql.disconnect", Vec::new()).unwrap();
     app.execute("pane.close", Vec::new()).unwrap();
-    assert!(!app.ws.active_tab().docks.db);
+    assert_eq!(app.modal, None, "closing the panel closes the box");
     app.execute("remote.close", Vec::new()).unwrap();
 
     assert!(app.remote.workspace.is_none(), "{}", message(&app));

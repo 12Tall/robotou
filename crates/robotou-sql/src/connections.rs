@@ -1,4 +1,4 @@
-//! `connections.toml` in the config folder: the databases the SQL tab lists even when they are
+//! `connections.toml` in the config folder: the databases the db panel lists even when they are
 //! closed. Ported from draft PR #8 (`connections.rs`), which named them by URL; main opens
 //! literal file paths only, so an entry has a path.
 //!

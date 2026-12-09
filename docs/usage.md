@@ -45,7 +45,7 @@ tell Ctrl+Shift+F from Ctrl+F, use the Edit menu or type `project find`.
 `project replace <text> --with <new text>` opens a preview without writing, here or on a host.
 Space ticks a line or file, Enter opens it, and `a` applies the ticked lines. Open files are edited
 in their buffers and stay unsaved; closed files are saved directly only if they still match the
-previewed version. On a host, copies with unsent changes or conflicts and databases open in SQL tabs
+previewed version. On a host, copies with unsent changes or conflicts and databases open in the DB box
 are skipped. Quote text with double spaces or spaces at its ends. The last `--with` separates the
 search text from the replacement, and nothing after it means delete the matches. A warning says when
 closed files already have git changes, when there is no git repository, or when the 1000-line preview
@@ -89,7 +89,7 @@ After the menus come the launchers **⚷ OTP, ⛁ DB, ✉ Mail and ⚙ Settings*
 open in a large box over the screen; Esc, a click around the box, `pane close` or the launcher
 again closes it, and what it showed is kept for the next time (`launcher toggle <name>` and
 `modal close` do the same from the palette). While a settings draft is unsaved the box asks
-first. DB and Mail show their panels for now. When the row is narrow, the launchers keep only
+first. DB opens its box the same way (see [SQL](#sql-sqlite)); Mail shows its panel for now. When the row is narrow, the launchers keep only
 their symbols, from the right; then the panel words at the right shrink to their first letter.
 
 robotou starts with one tab, the code tab, and shows no tab strip then. A session that has more
@@ -352,7 +352,7 @@ whose robotou server is older needs `remote server install` first.
 A file open in the editor follows when it (or its folder) is moved or renamed, so a save goes to
 the new place. This works in a remote workspace too, also with unsaved text and changes that have not
 reached the host; while a file there is being fetched or saved, the move is refused: try again in a
-moment. A database opened in the SQL tab does not follow: connect to its new path. When robotou still
+moment. A database opened in the DB box does not follow: connect to its new path. When robotou still
 has unsent text of an earlier file with the new name, it keeps it as `<name>.robotou-kept`, on this
 computer.
 Resting the pointer on an entry shows its path from the top and its git state.
@@ -1069,22 +1069,25 @@ Chats and attached context are saved in sessions; treat session files as potenti
 
 ## SQL (SQLite)
 
-SQL works in **consoles**: tabs of the code tab's main area, next to the open files, each with its
-database connections and one editable draft. `sql …` commands go to the focused console (or the
-db panel); from anywhere else to the console used last, which gets focus, and when there is none
-a new console opens. A `.db` opened from the files tree gets a console of its own. Closing a
-console whose draft is not empty asks once (close again to discard the draft). Paths are literal
-file paths; no SQLite URI parameters or remote databases. A session saved with the old SQL tab
-opens it as a console tab, with its drafts and connections.
+SQL works in the **DB box**: the **⛁ DB** launcher of the top row (`db` in the palette, Alt+8 in
+the JetBrains keys, View → Database box, `tab sql`) opens it over the screen, with **the db
+panel** (the databases and their tables) on the left and the **consoles** as tabs on the right.
+Esc, a click around it or the launcher again closes it; its consoles, drafts and connections stay
+for the next time and are saved in the session. Each console has its database connections and one
+editable draft. `sql …` commands go to the focused console (or the db panel); from anywhere else
+to the console used last, which opens the box and gets focus. The box always has a console: a blank
+one is there until something opens, and the last one closed gives way to a blank one. A `.db`
+opened from the files tree gets a console of its own in the box. Closing a console whose draft is
+not empty asks once (close again to discard the draft). `stack next` and `stack prev` go
+through the consoles, and `focus left` and `focus right` move between the panel and the consoles. Paths are literal file paths; no SQLite URI parameters or
+remote databases. A session saved with the old SQL tab, or with consoles in the code tab, opens
+them in the box, with their drafts and connections.
 
-**The db panel** (`db` in the top row, Alt+8 in the JetBrains keys, View → Database panel) shows
-the databases and their tables in the left column, under files and git. With it focused,
-`sql connect <path>` adds a database to it. Enter on a table opens its rows as a console tab in
-the code tab's main area (`shop.db: people`), or goes to that tab when it is already open; Enter
-on a database opens an empty console on it, and `+ new connection` (or `n`) opens the form in
+With the db panel focused, `sql connect <path>` adds a database to it. Enter on a table opens its
+rows as a console tab of the box (`shop.db: people`), or goes to that tab when it is already open;
+Enter on a database opens an empty console on it, and `+ new connection` (or `n`) opens the form in
 one. `r` lists the tables again; Delete removes a saved connection from `connections.toml` after
-asking (press it again; the database file is untouched). `tab sql` shows the panel too. Below,
-"the SQL pane" is a console.
+asking (press it again; the database file is untouched). Below, "the SQL pane" is a console.
 
 | Action | Command / key |
 | --- | --- |
