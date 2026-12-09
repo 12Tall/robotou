@@ -94,7 +94,7 @@ impl App {
     }
 
     /// Runs an `agent.*` command on the agent dock. `ask` also shows and focuses the dock, and so
-    /// do `agent new` (the new chat is where you type next) and `agent.prefill` (the web tab's
+    /// do `agent new` (the new chat is where you type next) and `agent.prefill` (the browser's
     /// "send page" key).
     pub(crate) fn run_agent_command(&mut self, id: &str, args: Vec<String>) -> anyhow::Result<()> {
         if id == "agent.ask" && args.is_empty() {

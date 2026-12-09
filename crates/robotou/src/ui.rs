@@ -45,10 +45,68 @@ pub fn regions(area: Rect, hint_row: bool) -> Regions {
     }
 }
 
+/// Where an open box is drawn: its frame, and the pane's part inside it.
+pub struct ModalArea {
+    pub outer: Rect,
+    pub inner: Rect,
+}
+
+/// The box of a launcher: most of the body, centred, with a border.
+pub fn modal_area(screen: Rect, hint_row: bool) -> ModalArea {
+    let body = regions(screen, hint_row).body;
+    let width = (body.width.saturating_mul(9) / 10).max(body.width.min(40));
+    let height = (body.height.saturating_mul(9) / 10).max(body.height.min(10));
+    let outer = Rect::new(
+        body.x + (body.width - width) / 2,
+        body.y + (body.height - height) / 2,
+        width,
+        height,
+    );
+    let inner = Block::bordered().inner(outer);
+    ModalArea { outer, inner }
+}
+
+/// Draws the open box over the body and records what a click hits there. Returns where the
+/// typing caret is, when the box's pane shows one.
+fn render_modal(
+    frame: &mut Frame,
+    app: &mut App,
+    hits: &mut HitMap,
+) -> Option<ratatui::layout::Position> {
+    let launcher = app.modal?;
+    let id = app.modal_pane()?;
+    let screen = frame.area();
+    let body = regions(screen, app.hint_row()).body;
+    let ModalArea { outer, inner } = modal_area(screen, app.hint_row());
+    hits.push(body, Hit::Backdrop);
+    frame.render_widget(Clear, outer);
+    let title = format!(
+        " {} {} · {} ",
+        launcher.symbol(),
+        tr(launcher.word()),
+        tr("Esc closes")
+    );
+    frame.render_widget(
+        Block::bordered()
+            .title(title)
+            .border_style(Style::default().fg(Color::Cyan)),
+        outer,
+    );
+    hits.push(outer, Hit::Pane(id));
+    let mut bars = Vec::new();
+    if let Some(pane) = app.panes.get_mut(&id) {
+        pane.render(inner, frame.buffer_mut(), true, &mut bars);
+    }
+    app.scrollbars_drawn
+        .extend(bars.into_iter().map(|bar| (id, bar)));
+    robotou_core::caret::take(frame.buffer_mut(), inner)
+}
+
 /// Draws one frame. Also records the screen size, which focus movement uses.
 pub fn render(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
     app.screen = area;
+    app.settle_modal();
     robotou_core::scrollbar::set_enabled(app.scrollbars);
     let r = regions(area, app.hint_row());
     // The focused pane of the main area is the one its stack shows.
@@ -113,6 +171,11 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     }
     for (rect, hit) in controls {
         hits.push(rect, hit);
+    }
+    if let Some(at) = render_modal(frame, app, &mut hits) {
+        if matches!(app.mode, Mode::Normal) {
+            frame.set_cursor_position(at);
+        }
     }
     app.hitmap = hits;
 
@@ -376,23 +439,48 @@ fn render_tab_bar(frame: &mut Frame, area: Rect, app: &App) -> Vec<(Rect, Hit)> 
             Some(Hit::MainMenu),
         ));
     }
-    for index in app.ws.visible_indices() {
-        let number = app.ws.tab_number(index).unwrap_or(0);
-        let name = &app.ws.tabs[index].name;
-        let style = if index == app.ws.active {
+    // The launchers: a symbol and a word each, lit while their box is open.
+    for launcher in crate::app::Launcher::ALL {
+        let style = if app.launcher_open(launcher) {
             Style::default()
                 .fg(Color::Black)
                 .bg(Color::Cyan)
                 .add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(Color::Gray)
+            Style::default().fg(Color::White)
         };
-        tabs.push((format!(" {number} {name} "), style, Some(Hit::Tab(index))));
+        tabs.push((
+            format!(" {} {} ", launcher.symbol(), tr(launcher.word())),
+            style,
+            Some(Hit::Launcher(launcher.label())),
+        ));
+    }
+    // The tab strip only when there is more than the code tab to choose from.
+    let visible = app.ws.visible_indices();
+    if visible.len() > 1 {
+        tabs.push(("│".to_string(), Style::default().fg(Color::DarkGray), None));
+        for index in visible {
+            let number = app.ws.tab_number(index).unwrap_or(0);
+            let name = &app.ws.tabs[index].name;
+            let style = if index == app.ws.active {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::Gray)
+            };
+            tabs.push((format!(" {number} {name} "), style, Some(Hit::Tab(index))));
+        }
     }
 
     let tab = app.ws.active_tab();
     let mut docks = Vec::new();
-    for kind in DockKind::ALL {
+    // DB and Mail are launchers now.
+    for kind in DockKind::ALL
+        .into_iter()
+        .filter(|kind| !matches!(kind, DockKind::Db | DockKind::Mail))
+    {
         let style = if kind.visible(tab) {
             Style::default()
                 .fg(Color::White)
@@ -423,6 +511,18 @@ fn render_tab_bar(frame: &mut Frame, area: Rect, app: &App) -> Vec<(Rect, Hit)> 
             if index != app.ws.active {
                 let number = app.ws.tab_number(index).unwrap_or(0);
                 tabs[at].0 = format!(" {number} ");
+            }
+        }
+    }
+    // Still too wide: the launchers keep only their symbols, from the right (their tooltips name
+    // them).
+    for at in (0..tabs.len()).rev() {
+        if width_of(&tabs, &docks) <= area.width as usize {
+            break;
+        }
+        if let Some(Hit::Launcher(name)) = tabs[at].2 {
+            if let Some(launcher) = crate::app::Launcher::from_label(name) {
+                tabs[at].0 = format!(" {} ", launcher.symbol());
             }
         }
     }

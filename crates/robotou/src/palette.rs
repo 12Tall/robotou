@@ -1386,7 +1386,7 @@ pub const SETTINGS: &[(&str, &str, &str)] = &[
         "Most tool rounds the agent takes for one reply",
     ),
     ("agent", "show_pages", "Show web pages the agent reads"),
-    ("browser", "search_url", "Address the web tab searches with"),
+    ("browser", "search_url", "Address the browser searches with"),
     ("update", "check", "Look for a newer build once a day"),
     ("update", "auto", "Install a newer build by itself"),
     ("files", "icons", "Icons before names in the files tree"),

@@ -349,8 +349,8 @@ fn an_open_settings_field_dispatches_bindings_before_form_keys() {
 #[test]
 fn closing_a_settings_pane_in_a_split_requires_resolving_the_draft() {
     let dir = TempDir::new().unwrap();
+    // A settings pane in a split, as a hand-made layout may have it.
     let mut app = crate::app::App::new_default();
-    app.execute("tab.goto", vec!["settings".into()]).unwrap();
     let id = app.focused_id();
     app.execute("pane.split_right", vec![]).unwrap();
     app.focus_pane(id);
@@ -369,6 +369,12 @@ fn closing_a_settings_pane_in_a_split_requires_resolving_the_draft() {
 #[test]
 fn legacy_settings_placeholder_upgrade_does_not_restore_drafts() {
     let mut app = crate::app::App::new_default();
+    app.execute("pane.split_right", vec![]).unwrap();
+    let id = app.focused_id();
+    app.panes.insert(
+        id,
+        crate::panes::make_pane(&PaneKind::Settings, &serde_json::Value::Null),
+    );
     let mut saved = app.capture();
     let pane = saved
         .panes
@@ -411,7 +417,7 @@ fn app_navigation_mouse_and_quit_cannot_bypass_the_prompt() {
         "editor.open",
     ] {
         app.execute(command, vec![]).unwrap();
-        assert_eq!(app.ws.active_tab().name, "settings");
+        assert_eq!(app.modal, Some(crate::app::Launcher::Settings), "{command}");
         assert!(!app.quit);
         assert!(app_screen(&mut app).contains("Unsaved settings draft"));
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
@@ -420,30 +426,45 @@ fn app_navigation_mouse_and_quit_cannot_bypass_the_prompt() {
         "editor.open_scratch",
         vec!["preview".into(), "generated text".into()],
     );
-    assert_eq!(app.ws.active_tab().name, "settings");
+    assert_eq!(app.modal, Some(crate::app::Launcher::Settings));
     app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     assert!(app.reveal_editor().is_err());
-    assert_eq!(app.ws.active_tab().name, "settings");
+    assert_eq!(app.modal, Some(crate::app::Launcher::Settings));
+    // Neither Esc nor a click around the box or on its launcher closes it.
     app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-    app_screen(&mut app);
-    let rect = app
-        .hitmap
-        .entries
-        .iter()
-        .find_map(|(rect, hit)| matches!(hit, Hit::Tab(0)).then_some(*rect))
-        .unwrap();
-    app.handle_mouse(MouseEvent {
-        kind: MouseEventKind::Down(MouseButton::Left),
-        column: rect.x,
-        row: rect.y,
-        modifiers: KeyModifiers::NONE,
-    });
-    assert_eq!(app.ws.active_tab().name, "settings");
+    assert!(!app_screen(&mut app).contains("Unsaved settings draft"));
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(app.modal, Some(crate::app::Launcher::Settings));
+    assert!(app_screen(&mut app).contains("Unsaved settings draft"));
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    for target in [Hit::Backdrop, Hit::Launcher("settings")] {
+        app_screen(&mut app);
+        let rect = app
+            .hitmap
+            .entries
+            .iter()
+            .find_map(|(rect, hit)| (*hit == target).then_some(*rect))
+            .unwrap();
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: rect.x,
+            row: rect.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(
+            app.modal,
+            Some(crate::app::Launcher::Settings),
+            "{target:?}"
+        );
+        assert!(app_screen(&mut app).contains("Unsaved settings draft"));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    }
+    app.execute("modal.close", vec![]).unwrap();
     assert!(app_screen(&mut app).contains("Unsaved settings draft"));
     app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
     assert!(app_screen(&mut app).contains("RESTART REQUIRED"));
     app.execute("tab.goto", vec!["code".into()]).unwrap();
-    assert_eq!(app.ws.active_tab().name, "code");
+    assert_eq!(app.modal, None, "saved, the box lets go");
     assert!(app.panes.values().any(|p| p.kind() == PaneKind::Settings));
     // Saving did not apply keymap or provider configuration to the live app.
     assert_eq!(

@@ -264,18 +264,19 @@ impl App {
     /// The ids of the commands of the panes in the active tab, which the palette offers before
     /// the others.
     fn tab_commands(&self) -> std::collections::HashSet<String> {
-        self.ws
-            .active_tab()
-            .layout
-            .pane_ids()
-            .into_iter()
+        // An open box: its pane's.
+        let ids = match self.modal_pane() {
+            Some(id) => vec![id],
+            None => self.ws.active_tab().layout.pane_ids(),
+        };
+        ids.into_iter()
             .filter_map(|id| self.panes.get(&id))
             .flat_map(|pane| pane.commands())
             .map(|spec| spec.id.0)
             .collect()
     }
 
-    /// Commands matching `query`, best first; the active tab's before the others, each group
+    /// Commands matching `query`, best first; the active tab's (or open box's) before the others, each group
     /// in match order.
     pub fn palette_items(&self, query: &str) -> Vec<CommandSpec> {
         let tab = self.tab_commands();

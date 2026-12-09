@@ -87,7 +87,7 @@ fn old_sql_placeholders_upgrade_without_touching_disk() {
 
 #[test]
 fn sql_commands_from_another_tab_go_back_to_the_console_used_last() {
-    let mut app = App::new_default();
+    let mut app = crate::tests::app_with_user_tabs();
     let editor = app.focused_id();
     app.execute("sql.focus", vec![]).unwrap();
     let console = app.focused_id();
@@ -97,7 +97,7 @@ fn sql_commands_from_another_tab_go_back_to_the_console_used_last() {
         PaneKind::Editor,
         "the editor stays"
     );
-    app.execute("tab.goto", vec!["web".into()]).unwrap();
+    app.execute("tab.goto", vec!["notes".into()]).unwrap();
     app.execute("sql.focus", vec![]).unwrap();
     assert_eq!(app.ws.active_tab().name, "code");
     assert_eq!(app.focused_id(), console, "no second console");

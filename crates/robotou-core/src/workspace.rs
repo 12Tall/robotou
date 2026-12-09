@@ -39,11 +39,12 @@ impl Default for DockVisibility {
 }
 
 /// The default tabs, in order.
-pub const DEFAULT_TABS: [&str; 4] = ["code", "web", "otp", "settings"];
+pub const DEFAULT_TABS: [&str; 1] = ["code"];
 
 /// Tabs older sessions may hold that robotou no longer has: dropped when a session loads.
-/// (The mail tab became the mail panel: a session that had it shows the panel.)
-pub const RETIRED_TABS: [&str; 2] = ["office", "mail"];
+/// (The mail tab became the mail panel: a session that had it shows the panel. OTP and settings
+/// open as boxes from the top row, and the browser in the code tab when it is used.)
+pub const RETIRED_TABS: [&str; 5] = ["office", "mail", "web", "otp", "settings"];
 
 /// One workspace tab: a name, a centre split tree and the docks it shows.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -243,41 +244,6 @@ impl Workspace {
         };
     }
 
-    /// Adds the default tab `name` when an older session lacks it, in its default place
-    /// (before the first default tab that follows it and is here), keeping the active tab.
-    /// Returns the new tab's pane id, for the caller to give a pane.
-    pub fn ensure_default_tab(&mut self, name: &str) -> Option<PaneId> {
-        if self.tabs.iter().any(|t| t.name.eq_ignore_ascii_case(name)) {
-            return None;
-        }
-        let order = DEFAULT_TABS.iter().position(|n| *n == name)?;
-        let at = self
-            .tabs
-            .iter()
-            .position(|t| {
-                DEFAULT_TABS
-                    .iter()
-                    .position(|n| t.name.eq_ignore_ascii_case(n))
-                    .is_some_and(|p| p > order)
-            })
-            .unwrap_or(self.tabs.len());
-        let pane = self.alloc_pane_id();
-        let mut tab = Tab::new(name, pane);
-        tab.docks = DockVisibility {
-            files: false,
-            git: false,
-            db: false,
-            mail: false,
-            terminal: false,
-            agent: false,
-        };
-        self.tabs.insert(at, tab);
-        if self.active >= at {
-            self.active += 1;
-        }
-        Some(pane)
-    }
-
     /// Returns a fresh pane id.
     pub fn alloc_pane_id(&mut self) -> PaneId {
         let id = PaneId(self.next_pane);
@@ -395,30 +361,40 @@ impl Workspace {
 mod tests {
     use super::*;
 
+    /// Four tabs a user made, for the tests of moving between tabs.
+    fn four_tabs() -> Workspace {
+        let mut ws = Workspace::default_tabs();
+        for name in ["a", "b", "c"] {
+            let pane = ws.alloc_pane_id();
+            ws.tabs.push(Tab::new(name, pane));
+        }
+        ws
+    }
+
     #[test]
     fn default_tabs_have_spec_names() {
         let ws = Workspace::default_tabs();
         let names: Vec<&str> = ws.tabs.iter().map(|t| t.name.as_str()).collect();
-        assert_eq!(names, ["code", "web", "otp", "settings"]);
+        assert_eq!(names, ["code"]);
         assert!(ws.tabs.iter().all(|t| !t.hidden));
         assert_eq!(ws.active, 0);
-        assert_eq!(ws.pane_ids().len(), 4);
+        assert_eq!(ws.pane_ids().len(), 1);
     }
 
     #[test]
     fn an_older_sessions_office_tab_is_dropped() {
-        let mut ws = Workspace::default_tabs();
+        let mut ws = four_tabs();
         ws.tabs.insert(2, Tab::new("office", PaneId(90)));
         ws.tabs.push(Tab::new("Office", PaneId(91)));
         // The mail tab became the mail panel: it goes too.
         ws.tabs.insert(5, Tab::new("mail", PaneId(92)));
-        ws.active = 3; // otp, after the first office
+        ws.active = 3; // b, after the first office
         ws.drop_retired_tabs();
         let names: Vec<&str> = ws.tabs.iter().map(|t| t.name.as_str()).collect();
-        assert_eq!(names, ["code", "web", "otp", "settings"]);
-        assert_eq!(ws.active_tab().name, "otp", "the active tab stays");
+        assert_eq!(names, ["code", "a", "b", "c"]);
+        assert_eq!(ws.active_tab().name, "b", "the active tab stays");
 
-        let mut on_office = Workspace::default_tabs();
+        let mut on_office = four_tabs();
         on_office.tabs.push(Tab::new("office", PaneId(90)));
         on_office.active = 4;
         on_office.drop_retired_tabs();
@@ -431,27 +407,27 @@ mod tests {
 
     #[test]
     fn next_and_prev_skip_hidden_tabs_and_wrap() {
-        let mut ws = Workspace::default_tabs();
+        let mut ws = four_tabs();
         let mut hidden = Tab::new("extra", PaneId(90));
         hidden.hidden = true;
         ws.tabs.push(hidden);
         assert_eq!(ws.active_tab().name, "code");
         assert!(ws.next_tab());
-        assert_eq!(ws.active_tab().name, "web");
+        assert_eq!(ws.active_tab().name, "a");
         assert!(ws.next_tab());
         assert!(ws.next_tab());
-        assert_eq!(ws.active_tab().name, "settings");
+        assert_eq!(ws.active_tab().name, "c");
         // extra is hidden, so next wraps to code.
         assert!(ws.next_tab());
         assert_eq!(ws.active_tab().name, "code");
         // prev from code skips hidden extra and lands on settings.
         assert!(ws.prev_tab());
-        assert_eq!(ws.active_tab().name, "settings");
+        assert_eq!(ws.active_tab().name, "c");
     }
 
     #[test]
     fn numbering_skips_hidden_tabs() {
-        let mut ws = Workspace::default_tabs();
+        let mut ws = four_tabs();
         let mut hidden = Tab::new("extra", PaneId(90));
         hidden.hidden = true;
         ws.tabs.push(hidden);
@@ -463,34 +439,31 @@ mod tests {
     }
 
     #[test]
-    fn an_older_session_gets_the_otp_tab_in_its_place() {
+    fn an_older_sessions_web_otp_and_settings_tabs_are_dropped() {
         let mut ws = Workspace::default_tabs();
-        assert_eq!(ws.ensure_default_tab("otp"), None, "already there");
-        ws.tabs.retain(|t| t.name != "otp");
-        ws.active = 2; // settings
-        let id = ws.ensure_default_tab("otp").unwrap();
+        for (name, id) in [("web", 90), ("otp", 91), ("settings", 92), ("notes", 93)] {
+            ws.tabs.push(Tab::new(name, PaneId(id)));
+        }
+        ws.active = 2; // otp
+        ws.drop_retired_tabs();
         let names: Vec<&str> = ws.tabs.iter().map(|t| t.name.as_str()).collect();
-        assert_eq!(names, ["code", "web", "otp", "settings"]);
-        assert_eq!(ws.active_tab().name, "settings", "the active tab stays");
-        assert_eq!(ws.tabs[2].layout.pane_ids(), [id]);
-        assert!(!ws.tabs[2].docks.files);
-        assert_eq!(ws.ensure_default_tab("mail"), None, "a panel now");
-        assert_eq!(ws.ensure_default_tab("nope"), None);
+        assert_eq!(names, ["code", "notes"]);
+        assert_eq!(ws.active_tab().name, "code");
     }
 
     #[test]
     fn an_older_sessions_sql_tab_becomes_console_tabs_of_the_code_tab() {
-        let mut ws = Workspace::default_tabs();
+        let mut ws = four_tabs();
         let code = ws.tabs[0].focus;
         let mut sql = Tab::new("sql", PaneId(90));
         sql.layout
             .split(PaneId(90), crate::layout::SplitDir::Right, PaneId(91));
         ws.tabs.insert(1, sql);
-        ws.active = 2; // web
+        ws.active = 2; // a
         assert!(ws.fold_tab_into("sql", "code"));
         let names: Vec<&str> = ws.tabs.iter().map(|t| t.name.as_str()).collect();
-        assert_eq!(names, ["code", "web", "otp", "settings"]);
-        assert_eq!(ws.active_tab().name, "web", "the active tab stays");
+        assert_eq!(names, ["code", "a", "b", "c"]);
+        assert_eq!(ws.active_tab().name, "a", "the active tab stays");
         // The code tab still shows its editor; the SQL panes are its next tabs, in order.
         assert_eq!(
             ws.tabs[0].layout.stack_of(code),
@@ -502,15 +475,15 @@ mod tests {
 
     #[test]
     fn a_tab_moves_to_another_place_and_the_same_tab_stays_active() {
-        let mut ws = Workspace::default_tabs();
-        ws.active = 1; // web
+        let mut ws = four_tabs();
+        ws.active = 1; // a
         assert!(ws.move_tab(1, 3));
         let names: Vec<&str> = ws.tabs.iter().map(|t| t.name.as_str()).collect();
-        assert_eq!(names, ["code", "otp", "settings", "web"]);
-        assert_eq!(ws.active_tab().name, "web");
+        assert_eq!(names, ["code", "b", "c", "a"]);
+        assert_eq!(ws.active_tab().name, "a");
         ws.active = 0;
         assert!(ws.move_tab(3, 0));
-        assert_eq!(ws.tabs[0].name, "web");
+        assert_eq!(ws.tabs[0].name, "a");
         assert_eq!(
             ws.active_tab().name,
             "code",
@@ -528,10 +501,10 @@ mod tests {
 
     #[test]
     fn select_by_name_unhides_and_activates() {
-        let mut ws = Workspace::default_tabs();
+        let mut ws = four_tabs();
         ws.tabs[2].hidden = true;
-        assert!(ws.select_tab_named("WEB"));
-        assert_eq!(ws.active_tab().name, "web");
+        assert!(ws.select_tab_named("A"));
+        assert_eq!(ws.active_tab().name, "a");
         assert!(!ws.active_tab().hidden);
         assert!(!ws.select_tab_named("nope"));
     }
@@ -547,7 +520,7 @@ mod tests {
 
     #[test]
     fn docks_are_per_tab() {
-        let mut ws = Workspace::default_tabs();
+        let mut ws = four_tabs();
         assert!(
             ws.tabs[0].docks.files && !ws.tabs[0].docks.terminal,
             "files only at first"

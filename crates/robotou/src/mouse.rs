@@ -58,6 +58,7 @@ impl App {
             // Mouse input did not clear quit or workspace-switch confirmation on main.
             self.begin_input(true, true);
         }
+        self.settle_modal();
         self.handle_mouse_at_inner(ev, now);
         if outer {
             self.finish_input();
@@ -150,7 +151,7 @@ impl App {
             Some(Hit::Pane(id) | Hit::StackTab(id) | Hit::StackClose(id) | Hit::Tool(id, _)) => {
                 *id != self.focused_id()
             }
-            Some(Hit::DockToggle(_)) => true,
+            Some(Hit::DockToggle(_) | Hit::Launcher(_) | Hit::Backdrop) => true,
             _ => false,
         };
         if leaving && !self.allow_leave_focused() {
@@ -169,6 +170,12 @@ impl App {
                     self.toggle_dock(kind);
                 }
             }
+            Some(Hit::Launcher(name)) => {
+                if let Some(launcher) = crate::app::Launcher::from_label(name) {
+                    self.toggle_modal(launcher);
+                }
+            }
+            Some(Hit::Backdrop) => self.close_modal(),
             Some(Hit::MainMenu) => self.open_main_menu((ev.column, ev.row + 1)),
             Some(Hit::Menu(index)) => self.open_menu(index),
             Some(Hit::Divider(id)) => {
@@ -408,6 +415,9 @@ impl App {
 
     /// The inner area of a visible pane on the current screen.
     pub(crate) fn pane_inner(&self, id: PaneId) -> Option<Rect> {
+        if self.modal_pane() == Some(id) {
+            return Some(ui::modal_area(self.screen, self.hint_row()).inner);
+        }
         self.pane_rects(self.screen)
             .into_iter()
             .find(|(p, _)| *p == id)

@@ -1206,7 +1206,7 @@ pub fn help_of(section: &str, key: &str) -> &'static str {
         ("agent", "effort") => "How hard the agent thinks: low to max",
         ("agent", "max_tool_rounds") => "Most tool rounds the agent takes for one reply",
         ("agent", "show_pages") => "Show web pages the agent reads",
-        ("browser", "search_url") => "Address the web tab searches with",
+        ("browser", "search_url") => "Address the browser searches with",
         ("update", "check") => "Look for a newer build once a day",
         ("update", "auto") => "Install a newer build by itself",
         ("files", "icons") => "Icons before names in the files tree",

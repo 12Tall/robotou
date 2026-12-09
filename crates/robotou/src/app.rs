@@ -11,9 +11,9 @@ use robotou_core::keymap::Keymap;
 use robotou_core::layout::split_rect;
 use robotou_core::t;
 use robotou_core::{
-    neighbor_in, CommandRegistry, CommandSpec, Ctx, Diagnostic, Direction, DividerId,
-    DockVisibility, Handled, HitMap, LspPos, Pane, PaneEvent, PaneId, PaneKind, Request, Scrollbar,
-    ScrollbarRegion, SplitDir, Tab, Workspace,
+    neighbor_in, CommandRegistry, CommandSpec, Ctx, Diagnostic, Direction, DividerId, Handled,
+    HitMap, LspPos, Pane, PaneEvent, PaneId, PaneKind, Request, Scrollbar, ScrollbarRegion,
+    SplitDir, Tab, Workspace,
 };
 use robotou_lsp::LspManager;
 use serde_json::Value;
@@ -119,6 +119,72 @@ pub enum Focus {
     Center,
     /// A docked panel.
     Dock(DockKind),
+    /// The open box of a launcher ([`App::modal`]).
+    Modal,
+}
+
+/// The tools the top row launches. Each opens in a large box over the screen, which keeps its
+/// pane while closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Launcher {
+    Otp,
+    Db,
+    Mail,
+    Settings,
+}
+
+impl Launcher {
+    /// In the order of the top row.
+    pub const ALL: [Launcher; 4] = [
+        Launcher::Otp,
+        Launcher::Db,
+        Launcher::Mail,
+        Launcher::Settings,
+    ];
+
+    /// The short name: the hit target, and `launcher.toggle`'s argument.
+    pub fn label(self) -> &'static str {
+        match self {
+            Launcher::Otp => "otp",
+            Launcher::Db => "db",
+            Launcher::Mail => "mail",
+            Launcher::Settings => "settings",
+        }
+    }
+
+    /// The symbol shown before the word, and alone when the row is narrow.
+    pub fn symbol(self) -> &'static str {
+        match self {
+            Launcher::Otp => "⚷",
+            Launcher::Db => "⛁",
+            Launcher::Mail => "✉",
+            Launcher::Settings => "⚙",
+        }
+    }
+
+    /// The word shown after the symbol.
+    pub fn word(self) -> &'static str {
+        match self {
+            Launcher::Otp => "OTP",
+            Launcher::Db => "DB",
+            Launcher::Mail => "Mail",
+            Launcher::Settings => "Settings",
+        }
+    }
+
+    /// The pane its box shows, for the launchers that open a box.
+    pub fn pane_kind(self) -> Option<PaneKind> {
+        match self {
+            Launcher::Otp => Some(PaneKind::Otp),
+            Launcher::Settings => Some(PaneKind::Settings),
+            // Still panels until they move into boxes of their own.
+            Launcher::Db | Launcher::Mail => None,
+        }
+    }
+
+    pub fn from_label(label: &str) -> Option<Launcher> {
+        Launcher::ALL.into_iter().find(|l| l.label() == label)
+    }
 }
 
 /// The single instances of the docked panes, shared by every tab.
@@ -167,6 +233,12 @@ pub struct App {
     pub docks: DockPanes,
     /// Current focus.
     pub focus: Focus,
+    /// The box open over the screen, if any; its pane has the focus.
+    pub modal: Option<Launcher>,
+    /// Each launcher's pane, kept while its box is closed.
+    pub modal_panes: HashMap<Launcher, PaneId>,
+    /// Where the focus goes back to when the box closes.
+    modal_return: Focus,
     /// Known commands.
     pub registry: CommandRegistry,
     /// Plugins: found, enabled and running ones (M9).
@@ -370,6 +442,9 @@ impl App {
             panes,
             docks,
             focus: Focus::Center,
+            modal: None,
+            modal_panes: HashMap::new(),
+            modal_return: Focus::Center,
             registry: build_registry(),
             plugins: crate::plugins::Plugins::default(),
             keymap,
@@ -468,38 +543,9 @@ impl App {
     pub fn fresh_with(keymap: Keymap, session_name: &str, files_state: &Value) -> App {
         let mut ws = Workspace::default_tabs();
         let mut panes: HashMap<PaneId, Box<dyn Pane>> = HashMap::new();
-        for tab in &mut ws.tabs {
+        for tab in &ws.tabs {
             let id = tab.layout.pane_ids()[0];
-            if tab.name == "code" {
-                panes.insert(id, make_pane(&PaneKind::Editor, &Value::Null));
-            } else if tab.name == "web" {
-                panes.insert(id, make_pane(&PaneKind::Browser, &Value::Null));
-                tab.docks = DockVisibility {
-                    files: false,
-                    git: false,
-                    db: false,
-                    mail: false,
-                    terminal: false,
-                    agent: false,
-                };
-            } else {
-                tab.docks = DockVisibility {
-                    files: false,
-                    git: false,
-                    db: false,
-                    mail: false,
-                    terminal: false,
-                    agent: false,
-                };
-                let kind = if tab.name == "settings" {
-                    PaneKind::Settings
-                } else if tab.name == "otp" {
-                    PaneKind::Otp
-                } else {
-                    PaneKind::Placeholder(tab.name.clone())
-                };
-                panes.insert(id, make_pane(&kind, &Value::Null));
-            }
+            panes.insert(id, make_pane(&PaneKind::Editor, &Value::Null));
         }
         // The terminal and the git panel start in the files root; shells and git start on the
         // first render.
@@ -575,6 +621,87 @@ impl App {
         match self.focus {
             Focus::Center => self.ws.active_tab().focus,
             Focus::Dock(kind) => self.docks.get(kind),
+            Focus::Modal => self
+                .modal
+                .and_then(|launcher| self.modal_panes.get(&launcher).copied())
+                .unwrap_or(self.ws.active_tab().focus),
+        }
+    }
+
+    /// Whether `launcher` is open: its box, or for DB and Mail their panel.
+    pub fn launcher_open(&self, launcher: Launcher) -> bool {
+        match launcher {
+            Launcher::Db => DockKind::Db.visible(self.ws.active_tab()),
+            Launcher::Mail => DockKind::Mail.visible(self.ws.active_tab()),
+            Launcher::Otp | Launcher::Settings => self.modal == Some(launcher),
+        }
+    }
+
+    /// The pane of the open box, if one is open.
+    pub fn modal_pane(&self) -> Option<PaneId> {
+        self.modal
+            .and_then(|launcher| self.modal_panes.get(&launcher).copied())
+    }
+
+    /// Opens `launcher`'s box, making its pane the first time, and gives it the focus. The DB
+    /// and Mail launchers show their panels for now.
+    pub fn open_modal(&mut self, launcher: Launcher) {
+        let Some(kind) = launcher.pane_kind() else {
+            match launcher {
+                Launcher::Db => self.show_dock(DockKind::Db),
+                Launcher::Mail => self.show_dock(DockKind::Mail),
+                Launcher::Otp | Launcher::Settings => {}
+            }
+            return;
+        };
+        let kept = self
+            .modal_panes
+            .get(&launcher)
+            .and_then(|id| self.panes.get(id))
+            .is_some_and(|pane| pane.kind() == kind);
+        if !kept {
+            let id = self.ws.alloc_pane_id();
+            self.panes.insert(id, make_pane(&kind, &Value::Null));
+            self.modal_panes.insert(launcher, id);
+        }
+        if self.focus != Focus::Modal {
+            self.modal_return = self.focus;
+        }
+        self.modal = Some(launcher);
+        self.focus = Focus::Modal;
+    }
+
+    /// Closes the open box; the focus goes back where it was.
+    pub fn close_modal(&mut self) {
+        if self.modal.take().is_some() && self.focus == Focus::Modal {
+            self.focus = match self.modal_return {
+                Focus::Modal => Focus::Center,
+                other => other,
+            };
+        }
+    }
+
+    /// A launcher clicked or its key: opens its box, or closes it when it is the one open.
+    pub fn toggle_modal(&mut self, launcher: Launcher) {
+        match launcher {
+            Launcher::Db => return self.toggle_dock(DockKind::Db),
+            Launcher::Mail => return self.toggle_dock(DockKind::Mail),
+            Launcher::Otp | Launcher::Settings => {}
+        }
+        if self.modal == Some(launcher) {
+            self.close_modal();
+        } else {
+            self.open_modal(launcher);
+        }
+    }
+
+    /// Keeps the open box and the focus together: the box closes when anything moves the focus
+    /// out of it, and a focus left in a closed box goes back to the main area.
+    pub fn settle_modal(&mut self) {
+        match (self.modal, self.focus) {
+            (Some(_), focus) if focus != Focus::Modal => self.modal = None,
+            (None, Focus::Modal) => self.focus = Focus::Center,
+            _ => {}
         }
     }
 
@@ -853,6 +980,7 @@ impl App {
         }
         self.hide_tooltip();
         self.changed = true;
+        self.settle_modal();
         match &self.mode {
             Mode::Normal => self.handle_normal_key(key),
             Mode::Palette(_) => self.handle_palette_key(key),
@@ -1001,7 +1129,15 @@ impl App {
             }
             return;
         }
-        self.dispatch_to_pane(key);
+        let handled = self.dispatch_to_pane(key);
+        // Esc the box's pane does not use closes the box, once its pane lets it go.
+        if handled == Handled::No
+            && key.code == KeyCode::Esc
+            && self.focus == Focus::Modal
+            && self.allow_leave_focused()
+        {
+            self.close_modal();
+        }
     }
 
     /// Sub-tabs (open files) of the focused pane; 0 for a pane without any.
@@ -1387,29 +1523,8 @@ impl App {
     }
 
     fn run_settings_command(&mut self, id: &str, args: Vec<String>) -> anyhow::Result<()> {
-        if !self.ws.select_tab_named("settings") {
-            bail!(t!("there is no settings tab"));
-        }
-        self.after_tab_change();
-        let ids = self.ws.active_tab().layout.pane_ids();
-        let pane_id = if let Some(id) = ids.iter().copied().find(|id| {
-            self.panes
-                .get(id)
-                .is_some_and(|p| p.kind() == PaneKind::Settings)
-        }) {
-            id
-        } else {
-            let target = self.ws.active_tab().focus;
-            let id = self.ws.alloc_pane_id();
-            self.ws
-                .active_tab_mut()
-                .layout
-                .split(target, SplitDir::Right, id);
-            self.panes
-                .insert(id, make_pane(&PaneKind::Settings, &Value::Null));
-            id
-        };
-        self.focus_pane(pane_id);
+        self.open_modal(Launcher::Settings);
+        let pane_id = self.focused_id();
         let mut ctx = Ctx::new();
         let handled = self
             .panes
@@ -1570,27 +1685,27 @@ impl App {
         Ok(())
     }
 
-    /// The browser pane of the web tab, created (and configured from `[browser]`) when the tab
-    /// does not have one yet.
+    /// The browser pane, created (and configured from `[browser]`) the first time it is needed.
+    /// It is placed in the code tab only when it is shown ([`App::show_browser`]): pages the agent
+    /// reads go to it in the background.
     pub(crate) fn browser_pane_id(&mut self) -> PaneId {
-        let ids = self
-            .ws
-            .tabs
+        let mut found: Vec<PaneId> = self
+            .panes
             .iter()
-            .find(|tab| tab.name == "web")
-            .map(|tab| tab.layout.pane_ids())
-            .unwrap_or_default();
-        if let Some(id) = ids.iter().copied().find(|id| {
-            self.panes
-                .get(id)
-                .is_some_and(|pane| pane.kind() == PaneKind::Browser)
-        }) {
+            .filter(|(_, pane)| pane.kind() == PaneKind::Browser)
+            .map(|(id, _)| *id)
+            .collect();
+        found.sort();
+        // One the tabs show comes first.
+        if let Some(id) = found
+            .iter()
+            .copied()
+            .find(|id| self.ws.tabs.iter().any(|tab| tab.layout.contains(*id)))
+            .or(found.first().copied())
+        {
             return id;
         }
-        let id = ids
-            .first()
-            .copied()
-            .unwrap_or_else(|| self.ws.alloc_pane_id());
+        let id = self.ws.alloc_pane_id();
         let mut pane = make_pane(&PaneKind::Browser, &Value::Null);
         let config = [self.browser_config.clone()];
         pane.run_command("browser.configure", &config, &mut Ctx::new());
@@ -1598,19 +1713,39 @@ impl App {
         id
     }
 
-    /// Runs a `browser.*` command on the web tab's browser pane. Every command but `configure`
-    /// shows the web tab and focuses the pane first.
+    /// Shows the browser pane `id`: where a tab has it, or else as the next pane of the code
+    /// tab's stack.
+    fn show_browser(&mut self, id: PaneId) -> anyhow::Result<()> {
+        if let Some(tab) = self.ws.tabs.iter().position(|tab| tab.layout.contains(id)) {
+            if tab != self.ws.active {
+                self.ws.active = tab;
+                self.after_tab_change();
+            }
+        } else {
+            if !self.ws.select_tab_named("code") {
+                bail!(t!("no code tab to open the file in"));
+            }
+            self.after_tab_change();
+            let tab = self.ws.active_tab_mut();
+            let target = tab.focus;
+            if !tab.layout.stack_onto(target, id) {
+                let first = tab.layout.pane_ids()[0];
+                tab.layout.stack_onto(first, id);
+            }
+        }
+        self.focus_pane(id);
+        Ok(())
+    }
+
+    /// Runs a `browser.*` command on the browser pane. Every command but `configure` shows the
+    /// pane and focuses it first.
     fn run_browser_command(&mut self, id: &str, args: Vec<String>) -> anyhow::Result<()> {
         if id == "browser.configure" {
             self.browser_config = args.first().cloned().unwrap_or_default();
         }
         let pane_id = self.browser_pane_id();
         if id != "browser.configure" {
-            if !self.ws.select_tab_named("web") {
-                bail!(t!("there is no web tab"));
-            }
-            self.after_tab_change();
-            self.focus_pane(pane_id);
+            self.show_browser(pane_id)?;
         }
         let mut ctx = Ctx::new();
         let handled = self
@@ -1781,12 +1916,14 @@ impl App {
                     self.after_tab_change();
                 } else {
                     // The SQL and mail tabs became panels: `tab sql` and `tab mail` show them.
-                    let panel = match name.to_ascii_lowercase().as_str() {
-                        "sql" | "db" => DockKind::Db,
-                        "mail" => DockKind::Mail,
+                    // OTP and settings open their boxes.
+                    match name.to_ascii_lowercase().as_str() {
+                        "sql" | "db" => self.show_dock(DockKind::Db),
+                        "mail" => self.show_dock(DockKind::Mail),
+                        "otp" => self.open_modal(Launcher::Otp),
+                        "settings" => self.open_modal(Launcher::Settings),
                         _ => bail!(t!("no tab named {name}", name)),
-                    };
-                    self.show_dock(panel);
+                    }
                 }
             }
             "pane.focus" => {
@@ -1959,12 +2096,7 @@ impl App {
                     self.process_requests(ctx.take_requests());
                 }
             }
-            "otp.open" => {
-                if !self.ws.select_tab_named("otp") {
-                    bail!(t!("there is no otp tab"));
-                }
-                self.after_tab_change();
-            }
+            "otp.open" => self.open_modal(Launcher::Otp),
             "mail.lock" => {
                 // Wherever focus is: locking must not depend on looking at the tab.
                 let ids: Vec<PaneId> = self
@@ -1991,12 +2123,17 @@ impl App {
                 ));
             }
             "mail.open" => self.show_dock(DockKind::Mail),
-            "app.settings" => {
-                if !self.ws.select_tab_named("settings") {
-                    bail!(t!("there is no settings tab"));
-                }
-                self.after_tab_change();
+            "app.settings" => self.open_modal(Launcher::Settings),
+            "launcher.toggle" => {
+                let launcher = args
+                    .first()
+                    .and_then(|name| Launcher::from_label(name))
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(t!("launcher.toggle needs otp, db, mail or settings"))
+                    })?;
+                self.toggle_modal(launcher);
             }
+            "modal.close" => self.close_modal(),
             "remote.close" => self.remote_close(),
             "remote.terminal" => self.remote_terminal(),
             "remote.terminal_new" => self.remote_terminal_new(args.first().map(String::as_str)),
@@ -2166,6 +2303,10 @@ impl App {
     /// Keeps focus valid after the active tab changed: a hidden dock loses focus and the
     /// centre focus must be a leaf of the active layout.
     pub(crate) fn after_tab_change(&mut self) {
+        // A tab shown closes the box over it.
+        if self.focus == Focus::Modal {
+            self.close_modal();
+        }
         self.zoomed = false;
         self.refresh_git_badge();
         self.normalize_focus();
@@ -2187,6 +2328,16 @@ impl App {
 
     /// Focuses a pane by id; a dock id focuses that dock, anything else the centre.
     pub fn focus_pane(&mut self, id: PaneId) {
+        if let Some(launcher) = self
+            .modal_panes
+            .iter()
+            .find(|(_, pane)| **pane == id)
+            .map(|(launcher, _)| *launcher)
+        {
+            self.open_modal(launcher);
+            self.note_editor_focus();
+            return;
+        }
         match self.docks.kind_of(id) {
             Some(kind) => {
                 self.focus = Focus::Dock(kind);
@@ -2354,6 +2505,8 @@ impl App {
 
     fn close_focused(&mut self) -> anyhow::Result<()> {
         match self.focus {
+            // Its pane stays, for the next time the box opens.
+            Focus::Modal => self.close_modal(),
             Focus::Dock(kind) => {
                 kind.set_visible(self.ws.active_tab_mut(), false);
                 self.focus = Focus::Center;
@@ -2443,6 +2596,7 @@ impl App {
 
     fn resize_focused(&mut self, dir: Direction) -> anyhow::Result<()> {
         match self.focus {
+            Focus::Modal => bail!(t!("a box keeps its size")),
             Focus::Center => {
                 let tab = self.ws.active_tab_mut();
                 let id = tab.focus;
@@ -2868,8 +3022,11 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("sessions.job_rename", "Sessions: rename a kept job")
             .slash("sessions rename")
             .args("<job> <name>"),
-        CommandSpec::new("otp.open", "2FA codes: the OTP tab (Ente-compatible vault)").slash("otp"),
+        CommandSpec::new("otp.open", "2FA codes: the OTP box (Ente-compatible vault)").slash("otp"),
         CommandSpec::new("otp.lock", "2FA codes: lock the vault"),
+        CommandSpec::new("launcher.toggle", "Top row: open or close a launcher's box")
+            .args("<otp|db|mail|settings>"),
+        CommandSpec::new("modal.close", "Close the open box"),
         CommandSpec::new("mail.open", "Mail: the mail panel (IMAP/SMTP accounts)").slash("mail"),
         CommandSpec::new("mail.lock", "Mail: lock the account vault"),
         CommandSpec::new(

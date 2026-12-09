@@ -716,7 +716,11 @@ fn read_page_answers_with_the_text_and_opens_the_page_in_a_background_tab() {
         "{text}"
     );
     assert_eq!(page_tabs(&app), 2, "the page is in a new background tab");
-    assert_ne!(app.ws.active_tab().name, "web", "the web tab is not shown");
+    assert_ne!(
+        app.focused_kind(),
+        robotou_core::PaneKind::Browser,
+        "the browser is not shown"
+    );
 }
 
 #[test]
@@ -737,7 +741,7 @@ fn read_page_skips_the_background_tab_when_show_pages_is_off() {
     );
     let text = read_page_in_app(&mut app, &fake, &format!("{base}/docs"));
     assert!(text.contains("Text"), "{text}");
-    assert_eq!(page_tabs(&app), 1, "no background tab");
+    assert_eq!(page_tabs(&app), 0, "no browser pane, so no background tab");
 }
 
 #[test]

@@ -556,6 +556,30 @@ fn active_name(app: &App) -> &str {
     &app.ws.active_tab().name
 }
 
+/// The default app with three more tabs, as an older session may have them (robotou starts with
+/// the code tab only): notes, logs and extra, without panels.
+pub(crate) fn app_with_user_tabs() -> App {
+    let mut app = App::new_default();
+    for name in ["notes", "logs", "extra"] {
+        let id = app.ws.alloc_pane_id();
+        let mut tab = robotou_core::Tab::new(name, id);
+        tab.docks = robotou_core::DockVisibility {
+            files: false,
+            git: false,
+            db: false,
+            mail: false,
+            terminal: false,
+            agent: false,
+        };
+        app.ws.tabs.push(tab);
+        app.panes.insert(
+            id,
+            crate::panes::make_pane(&PaneKind::Editor, &serde_json::Value::Null),
+        );
+    }
+    app
+}
+
 #[test]
 fn default_screen() {
     let mut app = App::new_default();
@@ -580,23 +604,23 @@ fn palette_after_tab_completion_screen() {
 
 #[test]
 fn alt_page_down_skips_hidden_tabs_when_wrapping() {
-    let mut app = App::new_default();
-    // Hide the web tab: paging steps over it.
+    let mut app = app_with_user_tabs();
+    // Hide the notes tab: paging steps over it.
     app.ws.tabs[1].hidden = true;
     press(&mut app, KeyCode::PageDown, KeyModifiers::ALT);
-    assert_eq!(active_name(&app), "otp", "web is hidden");
+    assert_eq!(active_name(&app), "logs", "notes is hidden");
     press(&mut app, KeyCode::PageDown, KeyModifiers::ALT);
-    assert_eq!(active_name(&app), "settings");
+    assert_eq!(active_name(&app), "extra");
     press(&mut app, KeyCode::PageDown, KeyModifiers::ALT);
     assert_eq!(active_name(&app), "code", "wraps after the last tab");
     press(&mut app, KeyCode::PageDown, KeyModifiers::ALT);
-    assert_eq!(active_name(&app), "otp");
+    assert_eq!(active_name(&app), "logs");
     press(&mut app, KeyCode::PageUp, KeyModifiers::ALT);
     assert_eq!(active_name(&app), "code");
     press(&mut app, KeyCode::PageUp, KeyModifiers::ALT);
     assert_eq!(
         active_name(&app),
-        "settings",
+        "extra",
         "prev from code wraps to the last tab"
     );
 }
@@ -872,7 +896,7 @@ fn focus_right_from_files_goes_to_center_pane() {
 
 #[test]
 fn panel_visibility_is_per_tab() {
-    let mut app = App::new_default();
+    let mut app = app_with_user_tabs();
     app.execute("tab.next", Vec::new()).unwrap();
     assert!(!app.ws.active_tab().docks.files);
     app.execute("tab.prev", Vec::new()).unwrap();
@@ -979,7 +1003,7 @@ fn unknown_command_line_entry_reports_status() {
 
 #[test]
 fn session_round_trip_rebuilds_tabs_layouts_and_docks() {
-    let mut app = App::new_default();
+    let mut app = app_with_user_tabs();
     app.execute("pane.split_right", Vec::new()).unwrap();
     app.ws.tabs[0].docks.agent = false;
     app.execute("tab.next", Vec::new()).unwrap();
@@ -998,7 +1022,7 @@ fn session_round_trip_rebuilds_tabs_layouts_and_docks() {
         assert_eq!(a.docks, b.docks);
         assert_eq!(a.hidden, b.hidden);
     }
-    assert_eq!(back.ws.active_tab().name, "web");
+    assert_eq!(back.ws.active_tab().name, "notes");
     assert!(!back.ws.tabs[0].docks.agent);
     assert_eq!(back.docks, app.docks, "dock ids survive the round trip");
     assert_eq!(back.panes.len(), app.panes.len());
@@ -1523,11 +1547,11 @@ fn find_text(buf: &Buffer, needle: &str) -> Option<(u16, u16)> {
 
 #[test]
 fn clicking_a_tab_label_switches_tab() {
-    let mut app = App::new_default();
+    let mut app = app_with_user_tabs();
     draw(&mut app);
     let web = rect_of(&app, &Hit::Tab(1));
     click(&mut app, web.x + 1, web.y);
-    assert_eq!(active_name(&app), "web");
+    assert_eq!(active_name(&app), "notes");
     // Hidden tabs have no label, so they cannot be clicked.
     assert!(!app.hitmap.entries.iter().any(|(_, h)| *h == Hit::Tab(5)));
 }
@@ -2560,7 +2584,8 @@ fn web_tab_shows_a_fixture_page() {
     app.execute("browser.open", vec![format!("{base}/")])
         .expect("browser.open");
     wait_for(&mut app, |app| screen(app).contains("Fixture page"));
-    assert_eq!(app.ws.active_tab().name, "web");
+    assert_eq!(app.ws.active_tab().name, "code");
+    assert_eq!(app.focused_kind(), PaneKind::Browser);
     let port = base.rsplit(':').next().unwrap_or_default();
     let text = screen(&mut app).replace(&format!(":{port}"), ":PORT");
     insta::assert_snapshot!(text);
@@ -2608,27 +2633,38 @@ fn an_open_browser_address_bar_dispatches_bindings_before_page_keys() {
 }
 
 #[test]
-fn browser_commands_switch_to_the_web_tab() {
+fn browser_commands_open_the_browser_in_the_code_tab() {
     let base = fixture_server();
     let mut app = App::new_default();
-    app.execute("tab.goto", vec!["code".into()])
-        .expect("code tab");
+    let editor = app.focused_id();
     app.execute("browser.open", vec![format!("{base}/")])
         .expect("browser.open");
-    assert_eq!(app.ws.active_tab().name, "web");
+    assert_eq!(app.ws.active_tab().name, "code");
+    assert_eq!(app.focused_kind(), PaneKind::Browser);
+    // The next pane of the code tab's stack, after the editor.
+    assert_eq!(
+        app.ws.active_tab().layout.stack_of(editor),
+        [editor, app.focused_id()]
+    );
     wait_for(&mut app, |app| screen(app).contains("Fixture page"));
     assert!(app.execute("browser.nope", Vec::new()).is_err());
 }
 
 #[test]
 fn browser_pane_title_is_browser() {
-    let app = App::new_default();
-    let pane = app
-        .panes
-        .values()
-        .find(|pane| pane.kind() == PaneKind::Browser)
-        .expect("browser pane");
-    assert_eq!(pane.title(), "browser");
+    let mut app = App::new_default();
+    assert!(
+        !app.panes
+            .values()
+            .any(|pane| pane.kind() == PaneKind::Browser),
+        "no browser until it is used"
+    );
+    let id = app.browser_pane_id();
+    assert_eq!(app.panes[&id].title(), "browser");
+    assert!(
+        !app.ws.tabs.iter().any(|tab| tab.layout.contains(id)),
+        "made for the agent's pages, not shown"
+    );
 }
 
 #[test]
@@ -2643,6 +2679,7 @@ fn ctrl_click_and_ctrl_enter_on_a_url_in_the_editor_open_it_in_the_browser() {
     std::fs::write(&file, format!("see {base}/x\nline two\nline three\n")).expect("file");
     app.open_file(file);
     screen(&mut app);
+    let editor = app.focused_id();
     let editor_rect = app
         .hitmap
         .entries
@@ -2670,7 +2707,8 @@ fn ctrl_click_and_ctrl_enter_on_a_url_in_the_editor_open_it_in_the_browser() {
     };
     app.handle_mouse_at(ctrl_down, Instant::now());
     wait_for(&mut app, |app| screen(app).contains("Opened page"));
-    assert_eq!(app.ws.active_tab().name, "web");
+    assert_eq!(app.ws.active_tab().name, "code");
+    assert_eq!(app.focused_kind(), PaneKind::Browser);
     let browser = app
         .panes
         .values()
@@ -2683,9 +2721,7 @@ fn ctrl_click_and_ctrl_enter_on_a_url_in_the_editor_open_it_in_the_browser() {
     );
 
     // Ctrl+Enter with the cursor on a URL does the same; without one it says so.
-    app.execute("tab.goto", vec!["code".into()])
-        .expect("code tab");
-    app.focus = Focus::Center;
+    app.focus_pane(editor);
     app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL));
     assert_eq!(
         app.status.as_ref().map(|(m, _)| m.as_str()),
@@ -2994,11 +3030,11 @@ fn the_palette_completes_tab_names_and_project_files() {
     let mut app = App::new_with_root(&fixture.root());
     app.focus = Focus::Center;
     open_actions(&mut app);
-    type_text(&mut app, "tab o");
+    type_text(&mut app, "tab c");
     let (names, _) = suggestions(&app);
-    assert_eq!(names, ["otp"]);
+    assert_eq!(names, ["code"]);
     press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
-    assert_eq!(bar_text(&app), ">tab otp");
+    assert_eq!(bar_text(&app), ">tab code");
 
     // The files arrive from a worker thread; the list fills in when they do.
     press(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
@@ -3568,15 +3604,6 @@ fn menus_show_keys_dim_what_does_not_apply_and_arrows_move_between_them() {
 #[test]
 fn a_narrow_top_row_folds_the_menus_into_the_menu_symbol() {
     let mut app = App::new_default();
-    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
-    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
-    let top: String = (0..80)
-        .map(|x| terminal.backend().buffer()[(x, 0)].symbol().to_string())
-        .collect();
-    assert!(top.starts_with(" ≡ ") && !top.contains("File"), "{top}");
-    // The inactive tabs shrink to their numbers so the panel toggles still fit.
-    assert!(top.contains("agent"), "{top}");
-    // Narrower still, the panel words shrink to letters from the right; none is cut.
     let top_at = |app: &mut App, width: u16| -> String {
         let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
         terminal.draw(|frame| ui::render(frame, app)).unwrap();
@@ -3586,11 +3613,23 @@ fn a_narrow_top_row_folds_the_menus_into_the_menu_symbol() {
             .trim_end()
             .to_string()
     };
+    let top = top_at(&mut app, 100);
+    assert!(top.contains("Help") && top.contains("⚙ Settings"), "{top}");
+    let top = top_at(&mut app, 80);
+    assert!(top.starts_with(" ≡ ") && !top.contains("File"), "{top}");
+    assert!(top.contains("⚷ OTP") && top.contains("⚙ Settings"), "{top}");
+    assert!(top.contains("agent"), "{top}");
+    // Narrower, the launchers keep their symbols from the right, then the panel words shrink
+    // to letters from the right; none is cut.
     let top = top_at(&mut app, 60);
+    assert!(top.contains("⛁ DB   ✉   ⚙ "), "{top}");
+    assert!(top.ends_with("agent"), "{top}");
+    let top = top_at(&mut app, 45);
+    assert!(!top.contains("OTP") && top.contains(" ⚷ "), "{top}");
     assert!(top.ends_with(" a"), "{top}");
     assert!(top.contains("files") && !top.contains("agent"), "{top}");
     let toggle = rect_of(&app, &Hit::DockToggle("agent"));
-    assert_eq!(toggle.right(), 60, "with the space after the last word");
+    assert_eq!(toggle.right(), 45, "with the space after the last word");
     let top = top_at(&mut app, 40);
     let last = top.split_whitespace().last().unwrap();
     assert_eq!(last.chars().count(), 1, "whole letters only: {top}");
@@ -3753,7 +3792,7 @@ fn mail_is_a_panel_and_one_tab_of_the_code_tab() {
     assert_eq!(app.focus, Focus::Dock(DockKind::Db));
 
     // Whatever the panel asks for is shown in the one mail tab of the code tab.
-    app.execute("tab.goto", vec!["web".into()]).unwrap();
+    app.execute("otp.open", Vec::new()).unwrap();
     let args = |list: &[&str]| list.iter().map(|a| a.to_string()).collect::<Vec<_>>();
     let me = "me@example.com";
     app.execute("mail.open_folder", args(&[me, "INBOX"]))
@@ -3769,7 +3808,7 @@ fn mail_is_a_panel_and_one_tab_of_the_code_tab() {
         ("mail.add_account", args(&[])),
         ("mail.open_folder", args(&[me, "Sent"])),
     ] {
-        app.execute("tab.goto", vec!["web".into()]).unwrap();
+        app.execute("otp.open", Vec::new()).unwrap();
         app.execute(command, with).unwrap();
         assert_eq!(app.focused_id(), tab, "{command}");
         assert_eq!(app.ws.active_tab().layout.stack_of(tab).len(), 2);
@@ -3798,12 +3837,53 @@ fn mail_is_a_panel_and_one_tab_of_the_code_tab() {
 }
 
 #[test]
-fn otp_is_a_top_tab_and_otp_lock_works_from_any_tab() {
+fn the_otp_box_screen() {
     let mut app = App::new_default();
     app.execute("otp.open", Vec::new()).unwrap();
-    assert_eq!(active_name(&app), "otp");
-    assert_eq!(app.panes[&app.focused_id()].kind(), PaneKind::Otp);
-    app.execute("tab.goto", vec!["code".into()]).unwrap();
+    insta::assert_snapshot!(screen(&mut app));
+}
+
+#[test]
+fn another_session_starts_with_no_box_and_new_box_panes() {
+    let mut app = App::new_default();
+    app.execute("otp.open", Vec::new()).unwrap();
+    let saved = App::new_default().capture();
+    app.apply_session(saved);
+    assert_eq!(app.modal, None);
+    assert_eq!(app.focus, Focus::Center);
+    app.execute("otp.open", Vec::new()).unwrap();
+    assert_eq!(app.focused_kind(), PaneKind::Otp);
+}
+
+#[test]
+fn otp_opens_in_a_box_that_esc_closes_and_keeps() {
+    let mut app = App::new_default();
+    let editor = app.focused_id();
+    app.execute("otp.open", Vec::new()).unwrap();
+    assert_eq!(active_name(&app), "code");
+    assert_eq!(app.focus, Focus::Modal);
+    let otp = app.focused_id();
+    assert_eq!(app.panes[&otp].kind(), PaneKind::Otp);
+    assert!(screen(&mut app).contains("Esc closes"));
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert_eq!(app.modal, None);
+    assert_eq!(app.focused_id(), editor, "the focus goes back");
+    assert!(!screen(&mut app).contains("Esc closes"));
+    // The launcher opens the same pane again, and closes it.
+    draw(&mut app);
+    let launcher = rect_of(&app, &Hit::Launcher("otp"));
+    click(&mut app, launcher.x + 1, launcher.y);
+    assert_eq!(app.focused_id(), otp, "kept while closed");
+    draw(&mut app);
+    click(&mut app, launcher.x + 1, launcher.y);
+    assert_eq!(app.modal, None);
+    // Around the box, a click closes it.
+    app.execute("tab.goto", vec!["otp".into()]).unwrap();
+    draw(&mut app);
+    let body = crate::ui::regions(app.screen, app.hint_row()).body;
+    click(&mut app, body.x, body.y);
+    assert_eq!(app.modal, None);
+    assert_eq!(app.focused_id(), editor);
     app.execute("otp.lock", Vec::new()).unwrap();
 }
 
@@ -3838,7 +3918,7 @@ fn u_in_the_files_panel_uploads_the_file_typed_on_the_command_line() {
 }
 
 #[test]
-fn settings_are_found_in_the_palette_and_open_the_settings_tab() {
+fn settings_are_found_in_the_palette_and_open_the_settings_box() {
     let mut app = App::new_default();
     app.execute("goto.file", Vec::new()).unwrap();
     type_text(&mut app, "keep running");
@@ -3855,7 +3935,8 @@ fn settings_are_found_in_the_palette_and_open_the_settings_tab() {
     }
     press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     assert!(matches!(app.mode, Mode::Normal));
-    assert_eq!(active_name(&app), "settings");
+    assert_eq!(app.modal, Some(crate::app::Launcher::Settings));
+    assert_eq!(app.focused_kind(), PaneKind::Settings);
 }
 
 #[test]
@@ -4127,14 +4208,14 @@ fn drag_to(app: &mut App, from: Rect, to: Rect) {
 
 #[test]
 fn tabs_are_dragged_to_other_places() {
-    let mut app = App::new_default();
+    let mut app = app_with_user_tabs();
     draw(&mut app);
     // A top-row tab onto another.
     let (web, settings) = (rect_of(&app, &Hit::Tab(1)), rect_of(&app, &Hit::Tab(3)));
     drag_to(&mut app, web, settings);
     let names: Vec<&str> = app.ws.tabs.iter().map(|t| t.name.as_str()).collect();
-    assert_eq!(names, ["code", "otp", "settings", "web"]);
-    assert_eq!(active_name(&app), "web");
+    assert_eq!(names, ["code", "logs", "extra", "notes"]);
+    assert_eq!(active_name(&app), "notes");
 
     // A stack's tab onto another: the console goes before the editor.
     app.execute("tab.goto", vec!["code".into()]).unwrap();
@@ -4191,7 +4272,7 @@ fn git_toolbar_tooltips_show_the_effective_safe_shortcuts() {
 
 #[test]
 fn resting_the_pointer_shows_a_tooltip_that_a_move_or_a_key_takes_away() {
-    let mut app = App::new_default();
+    let mut app = app_with_user_tabs();
     draw(&mut app);
     let files = app.docks.files;
     let button = rect_of(&app, &Hit::Tool(files, 3));
@@ -4225,7 +4306,7 @@ fn resting_the_pointer_shows_a_tooltip_that_a_move_or_a_key_takes_away() {
     let web = rect_of(&app, &Hit::Tab(1));
     assert_eq!(
         app.tooltip_at((web.x + 1, web.y)).unwrap(),
-        ["web", "Click shows it; drag it to move it"]
+        ["notes", "Click shows it; drag it to move it"]
     );
     let toggle = app
         .hitmap
@@ -4437,9 +4518,9 @@ fn buttons_and_tabs_are_not_covered_by_dividers() {
 /// cells wide, and there is no gap between two menus.
 #[test]
 fn the_top_row_is_clicked_where_it_is_drawn() {
-    let mut app = App::new_default();
+    let mut app = app_with_user_tabs();
     app.ws.tabs[0].name = "代码".into();
-    app.ws.tabs[1].name = "网页".into();
+    app.ws.tabs[1].name = "笔记".into();
     for width in [60, 80, 95, 120, 200] {
         let mut terminal = Terminal::new(TestBackend::new(width, 30)).unwrap();
         terminal.draw(|f| ui::render(f, &mut app)).unwrap();
@@ -4461,6 +4542,14 @@ fn the_top_row_is_clicked_where_it_is_drawn() {
                         number
                     } else {
                         full
+                    }
+                }
+                Hit::Launcher(name) => {
+                    let launcher = crate::app::Launcher::from_label(name).unwrap();
+                    if shown == launcher.symbol() {
+                        shown.clone()
+                    } else {
+                        format!("{}{}", launcher.symbol(), launcher.word())
                     }
                 }
                 Hit::DockToggle(name) if shown.len() == 1 => name[..1].to_string(),
