@@ -22,6 +22,8 @@ const MAX_DELAY: Duration = Duration::from_secs(30);
 pub enum RelaunchState {
     /// Its process runs (or has just ended and is being looked at).
     Running,
+    /// An attachment is waiting for the host to answer.
+    Connecting,
     /// The connection was lost; the command runs again at this time.
     Waiting(Instant),
     /// It ended for good, with this description.
@@ -65,6 +67,14 @@ impl Relaunch {
             ended_by_itself: false,
             retry_when_connected: false,
         }
+    }
+
+    /// A host attachment on its way. It counts as a launch only once it succeeds.
+    pub fn pending(program: &str, args: &[String], initial: Duration) -> Relaunch {
+        let mut relaunch = Relaunch::new(program, args, initial);
+        relaunch.state = RelaunchState::Connecting;
+        relaunch.launches = 0;
+        relaunch
     }
 
     /// The process ended at `now` with `code` (or was killed when `signal` is set). Returns the
@@ -126,12 +136,24 @@ impl Relaunch {
         matches!(self.state, RelaunchState::Waiting(at) if now >= at)
     }
 
+    /// An attachment attempt has started. Another tick must not start it again.
+    pub fn connecting(&mut self) {
+        self.retry_when_connected = false;
+        self.state = RelaunchState::Connecting;
+    }
+
     /// The command was started again at `now`.
     pub fn relaunched(&mut self, now: Instant) {
         self.state = RelaunchState::Running;
         self.started = now;
         self.launches += 1;
         self.retry_when_connected = false;
+    }
+
+    /// The host refused an attachment for a reason reconnecting will not fix.
+    pub fn refused(&mut self, why: String) {
+        self.retry_when_connected = false;
+        self.state = RelaunchState::Ended(why);
     }
 
     /// The command could not be started at `now`: wait longer and try again. Returns the note
@@ -146,12 +168,21 @@ impl Relaunch {
         gave_up
     }
 
+    /// Manually retries a terminal that gave up before it could attach.
+    pub fn retry_now(&mut self, now: Instant) -> bool {
+        if !self.retry_when_connected {
+            return false;
+        }
+        self.failures = 0;
+        self.state = RelaunchState::Waiting(now);
+        true
+    }
+
     /// A connection is ready: a terminal waiting for only that tries on the next tick, including
     /// one that had given up. A session that ended or was taken stays ended.
     pub fn connection_ready(&mut self, now: Instant) {
-        if self.retry_when_connected && !self.once {
-            self.failures = 0;
-            self.state = RelaunchState::Waiting(now);
+        if !self.once {
+            self.retry_now(now);
         }
     }
 
@@ -174,6 +205,7 @@ impl Relaunch {
     pub fn label(&self, now: Instant) -> Option<String> {
         match &self.state {
             RelaunchState::Running => None,
+            RelaunchState::Connecting => Some(t!("(connecting…)")),
             RelaunchState::Waiting(at) => Some(t!(
                 "(reconnecting in {seconds}s)",
                 seconds = at.saturating_duration_since(now).as_secs() + 1
@@ -281,6 +313,16 @@ mod tests {
         taken.taken();
         taken.connection_ready(now);
         assert!(matches!(taken.state, RelaunchState::Ended(_)));
+    }
+
+    #[test]
+    fn connection_readiness_does_not_relabel_an_attachment_in_progress() {
+        let now = Instant::now();
+        let mut r = Relaunch::pending("robotou:host", &[], Duration::from_secs(1));
+        let _ = r.launch_failed(now);
+        r.connecting();
+        r.connection_ready(now);
+        assert_eq!(r.state, RelaunchState::Connecting);
     }
 
     #[test]

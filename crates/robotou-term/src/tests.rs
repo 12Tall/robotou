@@ -412,7 +412,7 @@ fn output_on_a_background_sub_tab_marks_it_unread_until_shown() {
     pane.handle_event(&PaneEvent::SubTab(-1), &mut ctx);
     assert_eq!(pane.active_index(), 0);
 
-    pane.sessions[1].write(b"build finished\r");
+    pane.sessions[1].write(b"build finished\r").unwrap();
     assert!(pane.tick(), "the output sets the dirty flag");
     assert!(!pane.tick(), "and it is consumed by tick");
     let labels = pane.tab_labels();
@@ -455,7 +455,7 @@ fn smoke_a_real_shell_prints_into_the_screen() {
     let dir = std::env::temp_dir();
     let mut session =
         TermSession::spawn("sh", &dir, (24, 80), "/bin/sh").expect("/bin/sh must start on unix");
-    session.write(b"echo robotou-$((40+2))\r");
+    session.write(b"echo robotou-$((40+2))\r").unwrap();
     let found = wait_for(|| {
         session.take_dirty();
         session.screen_with(|s| s.contents().contains("robotou-42"))
@@ -880,6 +880,1144 @@ fn ctrl_click_on_a_file_place_opens_it_and_a_triple_click_selects_the_row() {
     assert_eq!(&pane.pending_writes()[before.len()..], b"\x0c");
 }
 
+fn protocol_client(
+    handler: impl FnOnce(std::io::PipeReader, std::io::PipeWriter) + Send + 'static,
+) -> (robotou_server::Client, std::thread::JoinHandle<()>) {
+    use robotou_server::proto::{read_frame, write_frame, Frame, Kind, Welcome, VERSION};
+
+    let (mut server_in, client_out) = std::io::pipe().unwrap();
+    let (client_in, mut server_out) = std::io::pipe().unwrap();
+    let thread = std::thread::spawn(move || {
+        assert_eq!(
+            read_frame(&mut server_in).unwrap().unwrap().kind,
+            Kind::Hello
+        );
+        write_frame(
+            &mut server_out,
+            &Frame::json(
+                Kind::Welcome,
+                &Welcome {
+                    version: VERSION,
+                    server: String::new(),
+                    error: None,
+                    info: None,
+                    can: Vec::new(),
+                },
+            ),
+        )
+        .unwrap();
+        handler(server_in, server_out);
+    });
+    let client = robotou_server::Client::over(client_in, client_out).unwrap();
+    (client, thread)
+}
+
+fn next_request(input: &mut std::io::PipeReader) -> robotou_server::proto::Request {
+    use robotou_server::proto::{read_frame, Kind};
+    let frame = read_frame(input).unwrap().unwrap();
+    assert_eq!(frame.kind, Kind::Request);
+    frame.parse().unwrap()
+}
+
+fn open_attachment(output: &mut std::io::PipeWriter, request: u64, channel: u32, created: bool) {
+    use robotou_server::proto::{write_frame, Frame, Kind, Opened, Reply};
+    write_frame(
+        output,
+        &Frame::json(
+            Kind::Reply,
+            &Reply::ok(request, Opened { channel, created }),
+        ),
+    )
+    .unwrap();
+}
+
+fn close_attachment(output: &mut std::io::PipeWriter, channel: u32, code: u32) {
+    use robotou_server::proto::{write_frame, Closed, Frame};
+    write_frame(
+        output,
+        &Frame::close(
+            channel,
+            &Closed {
+                code: Some(code),
+                ..Closed::default()
+            },
+        ),
+    )
+    .unwrap();
+}
+
+fn host_session(client: robotou_server::Client) -> TermSession {
+    let dialer: crate::session::HostDialer = std::sync::Arc::new(move || Ok(client.clone()));
+    TermSession::spawn_argv_with_host(
+        "dev (remote)",
+        std::path::Path::new("."),
+        (24, 80),
+        crate::session::HOST_PROGRAM,
+        &["host-test".into(), ".".into()],
+        Some(&dialer),
+    )
+    .unwrap()
+}
+
+fn assert_quick(what: &str, action: impl FnOnce()) {
+    let started = Instant::now();
+    action();
+    assert!(
+        started.elapsed() < Duration::from_millis(100),
+        "{what} waited {:?}",
+        started.elapsed()
+    );
+}
+
+fn wait_for_host(what: &str, mut done: impl FnMut() -> bool) {
+    let started = Instant::now();
+    while !done() {
+        assert!(started.elapsed() < Duration::from_secs(3), "{what}");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn host_work_does_not_wait_for_an_attachment() {
+    use robotou_server::proto::{write_frame, Frame, Kind, Op, Reply};
+    let (asked, request) = std::sync::mpsc::channel();
+    let (release, held) = std::sync::mpsc::channel();
+    let (killed, saw_kill) = std::sync::mpsc::channel();
+    let (client, server) = protocol_client(move |mut input, mut output| {
+        let attach = next_request(&mut input);
+        assert!(matches!(attach.op, Op::Attach { .. }));
+        asked.send(()).unwrap();
+        held.recv().unwrap();
+        open_attachment(&mut output, attach.id, 7, true);
+        let kill = next_request(&mut input);
+        assert!(matches!(kill.op, Op::Kill { .. }));
+        write_frame(
+            &mut output,
+            &Frame::json(Kind::Reply, &Reply::ok(kill.id, ())),
+        )
+        .unwrap();
+        killed.send(()).unwrap();
+    });
+
+    let started = Instant::now();
+    let mut session = host_session(client);
+    assert!(started.elapsed() < Duration::from_millis(100));
+    request.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_quick("write", || session.write(b"before attach").unwrap());
+    assert_quick("resize", || session.resize((40, 120)));
+    assert_quick("close", || session.kill());
+    release.send(()).unwrap();
+    saw_kill.recv_timeout(Duration::from_secs(2)).unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn ending_during_an_attachment_waits_only_to_its_deadline_and_kills_the_late_session() {
+    use robotou_server::proto::{write_frame, Frame, Kind, Op, Reply};
+    let (asked, request) = std::sync::mpsc::channel();
+    let (release, held) = std::sync::mpsc::channel();
+    let (killed, saw_kill) = std::sync::mpsc::channel();
+    let (client, server) = protocol_client(move |mut input, mut output| {
+        let attach = next_request(&mut input);
+        assert!(matches!(attach.op, Op::Attach { .. }));
+        asked.send(()).unwrap();
+        held.recv().unwrap();
+        open_attachment(&mut output, attach.id, 8, true);
+        let kill = next_request(&mut input);
+        assert!(matches!(kill.op, Op::Kill { .. }));
+        write_frame(
+            &mut output,
+            &Frame::json(Kind::Reply, &Reply::ok(kill.id, ())),
+        )
+        .unwrap();
+        killed.send(()).unwrap();
+    });
+    let session = host_session(client);
+    request.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_quick("end", || {
+        session.end_host(Instant::now() + Duration::from_secs(1));
+    });
+    let started = Instant::now();
+    session.wait_host_closed(started + Duration::from_millis(30));
+    assert!(
+        started.elapsed() < Duration::from_millis(100),
+        "the shared deadline was exceeded: {:?}",
+        started.elapsed()
+    );
+    assert!(saw_kill.try_recv().is_err(), "the held attachment answered");
+    release.send(()).unwrap();
+    saw_kill.recv_timeout(Duration::from_secs(2)).unwrap();
+    session.wait_host_closed(Instant::now() + Duration::from_secs(2));
+    server.join().unwrap();
+}
+
+#[test]
+fn detaching_during_an_attachment_preserves_the_late_session() {
+    use robotou_server::proto::{read_frame, Kind, Op};
+    let (asked, request) = std::sync::mpsc::channel();
+    let (release, held) = std::sync::mpsc::channel();
+    let (closed, saw_close) = std::sync::mpsc::channel();
+    let (client, server) = protocol_client(move |mut input, mut output| {
+        let attach = next_request(&mut input);
+        assert!(matches!(attach.op, Op::Attach { .. }));
+        asked.send(()).unwrap();
+        held.recv().unwrap();
+        open_attachment(&mut output, attach.id, 8, true);
+        let frame = read_frame(&mut input).unwrap().unwrap();
+        closed.send(frame.kind).unwrap();
+    });
+    let session = host_session(client);
+    request.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_quick("detach", || {
+        session.detach_host_for_exit(Instant::now() + Duration::from_secs(1));
+    });
+    release.send(()).unwrap();
+    assert_eq!(
+        saw_close.recv_timeout(Duration::from_secs(2)).unwrap(),
+        Kind::Close
+    );
+    session.wait_host_closed(Instant::now() + Duration::from_secs(2));
+    server.join().unwrap();
+}
+
+#[test]
+fn queued_input_precedes_ending_a_shown_host_terminal() {
+    use robotou_server::proto::{read_frame, write_frame, Frame, Kind, Op, Reply};
+    let (opened, attached) = std::sync::mpsc::channel();
+    let (received, order) = std::sync::mpsc::channel();
+    let (client, server) = protocol_client(move |mut input, mut output| {
+        let attach = next_request(&mut input);
+        assert!(matches!(attach.op, Op::Attach { .. }));
+        open_attachment(&mut output, attach.id, 8, true);
+        opened.send(()).unwrap();
+        let data = read_frame(&mut input).unwrap().unwrap();
+        assert_eq!(data.kind, Kind::Data);
+        let (_, bytes) = data.channel().unwrap();
+        write_frame(
+            &mut output,
+            &Frame::credit(8, u32::try_from(bytes.len()).unwrap()),
+        )
+        .unwrap();
+        let kill = next_request(&mut input);
+        assert!(matches!(kill.op, Op::Kill { .. }));
+        write_frame(
+            &mut output,
+            &Frame::json(Kind::Reply, &Reply::ok(kill.id, ())),
+        )
+        .unwrap();
+        received.send(bytes.to_vec()).unwrap();
+    });
+    let mut session = host_session(client);
+    attached.recv_timeout(Duration::from_secs(2)).unwrap();
+    let started = Instant::now();
+    while !session.host_is_shown() {
+        assert!(started.elapsed() < Duration::from_secs(2));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    session.write(b"before quit").unwrap();
+    session.end_host(Instant::now() + Duration::from_secs(1));
+    assert_eq!(
+        order.recv_timeout(Duration::from_secs(2)).unwrap(),
+        b"before quit"
+    );
+    session.wait_host_closed(Instant::now() + Duration::from_secs(2));
+    server.join().unwrap();
+}
+
+#[test]
+fn ending_stops_waiting_for_credit_in_time_to_try_the_kill() {
+    use std::sync::{Arc, Mutex};
+
+    use robotou_server::proto::{
+        read_frame, write_frame, Closed, Frame, Kind, Op, Opened, Reply, Request, Welcome, VERSION,
+        WINDOW,
+    };
+    let (mut server_in, client_out) = std::io::pipe().unwrap();
+    let (client_in, server_out) = std::io::pipe().unwrap();
+    let output = Arc::new(Mutex::new(server_out));
+    let (full, window_full) = std::sync::mpsc::channel();
+    let (killed, kill_seen) = std::sync::mpsc::channel();
+    let server_output = Arc::clone(&output);
+    let server = std::thread::spawn(move || {
+        assert_eq!(
+            read_frame(&mut server_in).unwrap().unwrap().kind,
+            Kind::Hello
+        );
+        write_frame(
+            &mut *server_output.lock().unwrap(),
+            &Frame::json(
+                Kind::Welcome,
+                &Welcome {
+                    version: VERSION,
+                    server: String::new(),
+                    error: None,
+                    info: None,
+                    can: Vec::new(),
+                },
+            ),
+        )
+        .unwrap();
+        let attach = next_request(&mut server_in);
+        write_frame(
+            &mut *server_output.lock().unwrap(),
+            &Frame::json(
+                Kind::Reply,
+                &Reply::ok(
+                    attach.id,
+                    Opened {
+                        channel: 10,
+                        created: true,
+                    },
+                ),
+            ),
+        )
+        .unwrap();
+        let mut received = 0;
+        while let Some(frame) = read_frame(&mut server_in).unwrap() {
+            match frame.kind {
+                Kind::Data => {
+                    received += frame.channel().unwrap().1.len();
+                    if received == WINDOW as usize {
+                        full.send(()).unwrap();
+                    }
+                }
+                Kind::Request => {
+                    let request: Request = frame.parse().unwrap();
+                    if matches!(request.op, Op::Kill { .. }) {
+                        write_frame(
+                            &mut *server_output.lock().unwrap(),
+                            &Frame::json(Kind::Reply, &Reply::ok(request.id, ())),
+                        )
+                        .unwrap();
+                        write_frame(
+                            &mut *server_output.lock().unwrap(),
+                            &Frame::close(
+                                10,
+                                &Closed {
+                                    code: Some(0),
+                                    ..Closed::default()
+                                },
+                            ),
+                        )
+                        .unwrap();
+                        killed.send(()).unwrap();
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+    let (cancel_rescue, rescue_cancelled) = std::sync::mpsc::channel();
+    let rescue_output = Arc::clone(&output);
+    let rescue = std::thread::spawn(move || {
+        if rescue_cancelled
+            .recv_timeout(Duration::from_millis(300))
+            .is_err()
+        {
+            let _ = write_frame(
+                &mut *rescue_output.lock().unwrap(),
+                &Frame::credit(10, WINDOW as u32),
+            );
+        }
+    });
+    let client = robotou_server::Client::over(client_in, client_out).unwrap();
+    let mut session = host_session(client);
+    wait_for_host("attachment", || session.host_is_shown());
+    session.write(&vec![b'x'; WINDOW as usize + 1]).unwrap();
+    window_full.recv_timeout(Duration::from_secs(2)).unwrap();
+    let started = Instant::now();
+    session.end_host(started + Duration::from_millis(100));
+    kill_seen.recv_timeout(Duration::from_secs(2)).unwrap();
+    let elapsed = started.elapsed();
+    let _ = cancel_rescue.send(());
+    rescue.join().unwrap();
+    server.join().unwrap();
+    assert!(
+        elapsed < Duration::from_millis(200),
+        "stuck input delayed the kill for {elapsed:?}"
+    );
+}
+
+#[test]
+fn host_work_does_not_wait_for_flow_credit_or_the_writer() {
+    use robotou_server::proto::Op;
+    let (opened, attached) = std::sync::mpsc::channel();
+    let (release, held) = std::sync::mpsc::channel();
+    let (client, server) = protocol_client(move |mut input, mut output| {
+        let request = next_request(&mut input);
+        assert!(matches!(request.op, Op::Attach { .. }));
+        open_attachment(&mut output, request.id, 9, true);
+        opened.send(()).unwrap();
+        held.recv().unwrap();
+    });
+    let mut session = host_session(client);
+    attached.recv_timeout(Duration::from_secs(2)).unwrap();
+    let started = Instant::now();
+    while !session.host_is_shown() {
+        assert!(started.elapsed() < Duration::from_secs(2));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let paste = vec![b'x'; robotou_server::proto::WINDOW as usize + 1];
+    assert_quick("write past the flow window", || {
+        session.write(&paste).unwrap()
+    });
+    assert_quick("resize behind a blocked write", || {
+        session.resize((50, 130))
+    });
+    assert_quick("close behind a blocked write", || session.kill());
+    release.send(()).unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn input_before_the_first_attachment_survives_a_failed_try_once_and_in_order() {
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    use robotou_server::proto::{read_frame, write_frame, Frame, Kind, Op};
+    let (first, first_server) = protocol_client(move |mut input, _| {
+        let request = next_request(&mut input);
+        assert!(matches!(request.op, Op::Attach { .. }));
+    });
+    let expected = b"first-second".to_vec();
+    let expected_on_server = expected.clone();
+    let (received, input_received) = std::sync::mpsc::channel();
+    let (release, held) = std::sync::mpsc::channel();
+    let (second, second_server) = protocol_client(move |mut input, mut output| {
+        let request = next_request(&mut input);
+        assert!(matches!(request.op, Op::Attach { .. }));
+        open_attachment(&mut output, request.id, 11, true);
+        let mut bytes = Vec::new();
+        while bytes.len() < expected_on_server.len() {
+            let frame = read_frame(&mut input).unwrap().unwrap();
+            assert_eq!(frame.kind, Kind::Data);
+            let (channel, part) = frame.channel().unwrap();
+            assert_eq!(channel, 11);
+            bytes.extend_from_slice(part);
+            write_frame(
+                &mut output,
+                &Frame::credit(11, u32::try_from(part.len()).unwrap()),
+            )
+            .unwrap();
+        }
+        received.send(bytes).unwrap();
+        held.recv().unwrap();
+        close_attachment(&mut output, 11, 0);
+    });
+    let clients = Arc::new(Mutex::new(VecDeque::from([first, second])));
+    let dial = Arc::clone(&clients);
+    let mut pane = TerminalPane::new(std::path::PathBuf::from("."));
+    pane.started = true;
+    pane.set_host_dialer(Arc::new(move || {
+        Ok(dial
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("one client per try"))
+    }));
+    pane.open_command(
+        "dev (remote)",
+        crate::session::HOST_PROGRAM,
+        &["host-test".into(), ".".into()],
+        true,
+        Duration::from_millis(1),
+    )
+    .unwrap();
+    pane.sessions[0].write(b"first-").unwrap();
+    pane.sessions[0].write(b"second").unwrap();
+    let started = Instant::now();
+    let got = loop {
+        pane.tick();
+        if let Ok(bytes) = input_received.try_recv() {
+            break bytes;
+        }
+        assert!(started.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    assert_eq!(got, expected);
+    assert_eq!(pane.sessions[0].relaunch.as_ref().unwrap().launches, 1);
+    release.send(()).unwrap();
+    first_server.join().unwrap();
+    second_server.join().unwrap();
+}
+
+#[test]
+fn input_while_a_lost_terminal_waits_is_not_sent_after_reconnect() {
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    use robotou_server::proto::{read_frame, Kind, Op};
+    let (first_open, first_opened) = std::sync::mpsc::channel();
+    let (lose, lost) = std::sync::mpsc::channel();
+    let (first, first_server) = protocol_client(move |mut input, mut output| {
+        let request = next_request(&mut input);
+        assert!(matches!(request.op, Op::Attach { .. }));
+        open_attachment(&mut output, request.id, 13, true);
+        first_open.send(()).unwrap();
+        lost.recv().unwrap();
+    });
+    let (second_open, second_opened) = std::sync::mpsc::channel();
+    let (first_frame, next_frame) = std::sync::mpsc::channel();
+    let (second, second_server) = protocol_client(move |mut input, mut output| {
+        let request = next_request(&mut input);
+        assert!(matches!(request.op, Op::Attach { .. }));
+        open_attachment(&mut output, request.id, 15, true);
+        second_open.send(()).unwrap();
+        let frame = read_frame(&mut input).unwrap().unwrap();
+        first_frame.send(frame.kind).unwrap();
+    });
+    let clients = Arc::new(Mutex::new(VecDeque::from([first, second])));
+    let dial = Arc::clone(&clients);
+    let mut pane = TerminalPane::new(std::path::PathBuf::from("."));
+    pane.started = true;
+    pane.set_host_dialer(Arc::new(move || {
+        Ok(dial
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("one client per try"))
+    }));
+    pane.open_command(
+        "dev (remote)",
+        crate::session::HOST_PROGRAM,
+        &["host-test".into(), ".".into()],
+        true,
+        Duration::from_millis(20),
+    )
+    .unwrap();
+    first_opened.recv_timeout(Duration::from_secs(2)).unwrap();
+    let started = Instant::now();
+    while !pane.sessions[0].host_is_shown() {
+        pane.tick();
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+    lose.send(()).unwrap();
+    let started = Instant::now();
+    loop {
+        pane.tick();
+        if matches!(
+            pane.sessions[0].relaunch.as_ref().unwrap().state,
+            crate::relaunch::RelaunchState::Waiting(_)
+        ) {
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(2));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    pane.sessions[0].write(b"must-not-run").unwrap();
+    let started = Instant::now();
+    loop {
+        pane.tick();
+        if second_opened.try_recv().is_ok() {
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(2));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let started = Instant::now();
+    while !pane.sessions[0].host_is_shown() {
+        pane.tick();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    pane.close_named("dev (remote)");
+    assert_eq!(
+        next_frame.recv_timeout(Duration::from_secs(2)).unwrap(),
+        Kind::Close,
+        "no old input preceded the detach"
+    );
+    first_server.join().unwrap();
+    second_server.join().unwrap();
+}
+
+#[test]
+fn host_terminal_query_answers_go_through_its_worker() {
+    use robotou_server::proto::{read_frame, write_frame, Frame, Kind, Op};
+    let (answered, answer) = std::sync::mpsc::channel();
+    let (client, server) = protocol_client(move |mut input, mut output| {
+        let attach = next_request(&mut input);
+        assert!(matches!(attach.op, Op::Attach { .. }));
+        open_attachment(&mut output, attach.id, 16, true);
+        write_frame(&mut output, &Frame::data(16, b"ab\x1b[6n")).unwrap();
+        loop {
+            let frame = read_frame(&mut input).unwrap().unwrap();
+            if frame.kind != Kind::Data {
+                continue;
+            }
+            let (channel, bytes) = frame.channel().unwrap();
+            assert_eq!(channel, 16);
+            answered.send(bytes.to_vec()).unwrap();
+            break;
+        }
+        close_attachment(&mut output, 16, 0);
+    });
+    let _session = host_session(client);
+    assert_eq!(
+        answer.recv_timeout(Duration::from_secs(2)).unwrap(),
+        b"\x1b[1;3R"
+    );
+    server.join().unwrap();
+}
+
+#[test]
+fn a_two_mibibyte_paste_arrives_complete_and_in_order() {
+    use robotou_server::proto::{read_frame, write_frame, Frame, Kind, Op};
+    let input: Vec<u8> = (0..2 * 1024 * 1024).map(|n| (n % 251) as u8).collect();
+    let expected = input.clone();
+    let (received, got) = std::sync::mpsc::channel();
+    let (release, held) = std::sync::mpsc::channel();
+    let (client, server) = protocol_client(move |mut from_client, mut to_client| {
+        let request = next_request(&mut from_client);
+        assert!(matches!(request.op, Op::Attach { .. }));
+        open_attachment(&mut to_client, request.id, 17, true);
+        let mut bytes = Vec::with_capacity(expected.len());
+        while bytes.len() < expected.len() {
+            let frame = read_frame(&mut from_client).unwrap().unwrap();
+            assert_eq!(frame.kind, Kind::Data);
+            let (channel, part) = frame.channel().unwrap();
+            assert_eq!(channel, 17);
+            bytes.extend_from_slice(part);
+            std::thread::sleep(Duration::from_millis(1));
+            write_frame(
+                &mut to_client,
+                &Frame::credit(17, u32::try_from(part.len()).unwrap()),
+            )
+            .unwrap();
+        }
+        received.send(bytes).unwrap();
+        held.recv().unwrap();
+        close_attachment(&mut to_client, 17, 0);
+    });
+    let mut session = host_session(client);
+    assert_quick("large paste", || session.write(&input).unwrap());
+    assert_eq!(got.recv_timeout(Duration::from_secs(10)).unwrap(), input);
+    release.send(()).unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn the_host_input_limit_refuses_a_whole_write_and_reports_it() {
+    use robotou_server::proto::Op;
+    let (asked, request) = std::sync::mpsc::channel();
+    let (release, held) = std::sync::mpsc::channel();
+    let (client, server) = protocol_client(move |mut input, _| {
+        let request = next_request(&mut input);
+        assert!(matches!(request.op, Op::Attach { .. }));
+        asked.send(()).unwrap();
+        held.recv().unwrap();
+    });
+    let dialer: crate::session::HostDialer = std::sync::Arc::new(move || Ok(client.clone()));
+    let mut pane = TerminalPane::new(std::path::PathBuf::from("."));
+    pane.started = true;
+    pane.set_host_dialer(dialer);
+    pane.open_command(
+        "dev (remote)",
+        crate::session::HOST_PROGRAM,
+        &["host-test".into(), ".".into()],
+        true,
+        Duration::from_millis(1),
+    )
+    .unwrap();
+    request.recv_timeout(Duration::from_secs(2)).unwrap();
+    pane.sessions[0]
+        .write(&vec![b'x'; crate::session::HOST_INPUT_LIMIT])
+        .unwrap();
+    let mut ctx = Ctx::new();
+    pane.run_command("term.paste", &["y".into()], &mut ctx);
+    assert!(ctx.take_requests().iter().any(|request| matches!(
+        request,
+        robotou_core::Request::Notify(message) if message.contains("4 MiB") && message.contains("nothing was sent")
+    )));
+    assert_quick("close a full pending queue", || {
+        pane.close_named("dev (remote)")
+    });
+    release.send(()).unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn only_the_last_waiting_host_size_is_sent() {
+    use robotou_server::proto::{write_frame, Frame, Kind, Op, Reply};
+    let (asked, attach_seen) = std::sync::mpsc::channel();
+    let (release, held) = std::sync::mpsc::channel();
+    let (resized, size_seen) = std::sync::mpsc::channel();
+    let (client, server) = protocol_client(move |mut input, mut output| {
+        let attach = next_request(&mut input);
+        let Op::Attach { rows, cols, .. } = attach.op else {
+            panic!("not an attachment")
+        };
+        asked.send((rows, cols)).unwrap();
+        held.recv().unwrap();
+        open_attachment(&mut output, attach.id, 19, true);
+        let resize = next_request(&mut input);
+        let Op::Resize { rows, cols, .. } = resize.op else {
+            panic!("not a resize")
+        };
+        resized.send((rows, cols)).unwrap();
+        write_frame(
+            &mut output,
+            &Frame::json(Kind::Reply, &Reply::ok(resize.id, ())),
+        )
+        .unwrap();
+        close_attachment(&mut output, 19, 0);
+    });
+    let mut session = host_session(client);
+    assert_eq!(
+        attach_seen.recv_timeout(Duration::from_secs(2)).unwrap(),
+        (24, 80)
+    );
+    assert_quick("first resize", || session.resize((30, 90)));
+    assert_quick("second resize", || session.resize((31, 91)));
+    assert_quick("last resize", || session.resize((32, 92)));
+    release.send(()).unwrap();
+    assert_eq!(
+        size_seen.recv_timeout(Duration::from_secs(2)).unwrap(),
+        (32, 92)
+    );
+    server.join().unwrap();
+}
+
+#[test]
+fn manually_retrying_before_any_attachment_keeps_accepted_input() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    use robotou_server::proto::{read_frame, Kind};
+    let (received, got) = std::sync::mpsc::channel();
+    let (release, held) = std::sync::mpsc::channel();
+    let (client, server) = protocol_client(move |mut input, mut output| {
+        let request = next_request(&mut input);
+        open_attachment(&mut output, request.id, 101, true);
+        let mut bytes = Vec::new();
+        loop {
+            let frame = read_frame(&mut input).unwrap().unwrap();
+            if frame.kind == Kind::Data {
+                bytes.extend_from_slice(frame.channel().unwrap().1);
+                if bytes.ends_with(b"after-retry\r") {
+                    break;
+                }
+            }
+        }
+        received.send(bytes).unwrap();
+        held.recv().unwrap();
+        close_attachment(&mut output, 101, 0);
+    });
+    let ready = Arc::new(AtomicBool::new(false));
+    let dial_ready = Arc::clone(&ready);
+    let mut pane = TerminalPane::new(".".into());
+    pane.started = true;
+    pane.set_host_dialer(Arc::new(move || {
+        if dial_ready.load(Ordering::SeqCst) {
+            Ok(client.clone())
+        } else {
+            Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+        }
+    }));
+    let args = ["host-test".into(), ".".into()];
+    pane.open_command(
+        "dev (remote)",
+        crate::session::HOST_PROGRAM,
+        &args,
+        true,
+        Duration::from_millis(1),
+    )
+    .unwrap();
+    pane.sessions[0]
+        .write(b"remote-run-before-first-success\r")
+        .unwrap();
+    let mut ctx = Ctx::new();
+    let now = Instant::now();
+    for n in 0..10 {
+        pane.relaunch_due(now + Duration::from_secs(n), &mut ctx);
+        if matches!(
+            pane.sessions[0].relaunch.as_ref().unwrap().state,
+            crate::relaunch::RelaunchState::Ended(_)
+        ) {
+            break;
+        }
+    }
+    assert!(!pane.sessions[0].host_was_shown());
+    ready.store(true, Ordering::SeqCst);
+    pane.open_command(
+        "dev (remote)",
+        crate::session::HOST_PROGRAM,
+        &args,
+        true,
+        Duration::from_millis(1),
+    )
+    .unwrap();
+    pane.sessions[0].write(b"after-retry\r").unwrap();
+    let bytes = got.recv_timeout(Duration::from_secs(3)).unwrap();
+    release.send(()).unwrap();
+    server.join().unwrap();
+    assert_eq!(bytes, b"remote-run-before-first-success\rafter-retry\r");
+}
+
+#[test]
+fn a_quick_real_exit_after_reconnecting_replaces_the_old_lost_status() {
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    use robotou_server::proto::{write_frame, Frame};
+    let (lose, lost) = std::sync::mpsc::channel();
+    let (first, first_server) = protocol_client(move |mut input, mut output| {
+        let request = next_request(&mut input);
+        open_attachment(&mut output, request.id, 102, true);
+        lost.recv().unwrap();
+    });
+    let (release, held) = std::sync::mpsc::channel();
+    let (second, second_server) = protocol_client(move |mut input, mut output| {
+        let request = next_request(&mut input);
+        open_attachment(&mut output, request.id, 103, false);
+        write_frame(&mut output, &Frame::data(103, b"new attachment exited")).unwrap();
+        close_attachment(&mut output, 103, 0);
+        held.recv().unwrap();
+    });
+    let clients = Arc::new(Mutex::new(VecDeque::from([first, second])));
+    let mut pane = TerminalPane::new(".".into());
+    pane.started = true;
+    pane.set_host_dialer(Arc::new(move || {
+        Ok(clients
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("one client per try"))
+    }));
+    pane.open_command(
+        "dev (remote)",
+        crate::session::HOST_PROGRAM,
+        &["host-test".into(), ".".into()],
+        true,
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    wait_for_host("first attachment", || {
+        pane.tick();
+        pane.sessions[0].host_is_shown()
+            && pane.sessions[0].relaunch.as_ref().unwrap().launches == 1
+    });
+    lose.send(()).unwrap();
+    first_server.join().unwrap();
+    wait_for_host("first connection loss", || {
+        pane.tick();
+        matches!(
+            pane.sessions[0].relaunch.as_ref().unwrap().state,
+            crate::relaunch::RelaunchState::Waiting(_)
+        )
+    });
+    assert_eq!(pane.sessions[0].exit_status().unwrap().exit_code(), 255);
+    let mut ctx = Ctx::new();
+    wait_for_host("second attachment", || {
+        pane.relaunch_due(Instant::now() + Duration::from_secs(60), &mut ctx);
+        matches!(
+            pane.sessions[0].relaunch.as_ref().unwrap().state,
+            crate::relaunch::RelaunchState::Connecting
+        )
+    });
+    wait_for_host("second shell exit", || {
+        pane.sessions[0].exited()
+            && session_text(&pane.sessions[0]).contains("new attachment exited")
+    });
+    pane.tick();
+    let names = pane.session_names();
+    let note = pane.sessions.first().map(session_text).unwrap_or_default();
+    release.send(()).unwrap();
+    second_server.join().unwrap();
+    assert!(names.is_empty(), "exit 0 kept/retried the tab: {note}");
+}
+
+#[test]
+fn a_detached_host_reader_finishes_without_a_server_close_answer() {
+    use robotou_server::proto::{read_frame, Kind};
+    let (closed, saw_close) = std::sync::mpsc::channel();
+    let (release, held) = std::sync::mpsc::channel();
+    let (client, server) = protocol_client(move |mut input, mut output| {
+        let request = next_request(&mut input);
+        open_attachment(&mut output, request.id, 104, true);
+        loop {
+            let frame = read_frame(&mut input).unwrap().unwrap();
+            if frame.kind == Kind::Close {
+                closed.send(()).unwrap();
+                break;
+            }
+        }
+        held.recv().unwrap();
+    });
+    let session = host_session(client);
+    wait_for_host("attachment", || session.host_is_shown());
+    session.detach_host_for_exit(Instant::now() + Duration::from_secs(1));
+    saw_close.recv_timeout(Duration::from_secs(2)).unwrap();
+    let (done, finished) = std::sync::mpsc::channel();
+    let waiter = std::thread::spawn(move || {
+        session.wait_host_closed(Instant::now() + Duration::from_secs(2));
+        done.send(()).unwrap();
+    });
+    let finished_while_connected = finished.recv_timeout(Duration::from_millis(200)).is_ok();
+    release.send(()).unwrap();
+    waiter.join().unwrap();
+    server.join().unwrap();
+    assert!(
+        finished_while_connected,
+        "the detached reader waited for the whole connection to end"
+    );
+}
+
+#[test]
+fn opening_an_attached_host_name_does_not_wait_for_the_old_attachment() {
+    use robotou_server::proto::Op;
+    let (attached, second_attached) = std::sync::mpsc::channel();
+    let (release, held) = std::sync::mpsc::channel();
+    let (client, server) = protocol_client(move |mut input, mut output| {
+        let first = next_request(&mut input);
+        assert!(matches!(first.op, Op::Attach { .. }));
+        open_attachment(&mut output, first.id, 107, true);
+        let second = next_request(&mut input);
+        assert!(matches!(second.op, Op::Attach { .. }));
+        open_attachment(&mut output, second.id, 108, false);
+        attached.send(()).unwrap();
+        held.recv().unwrap();
+        close_attachment(&mut output, 107, 0);
+        close_attachment(&mut output, 108, 0);
+    });
+    let first = host_session(client.clone());
+    wait_for_host("first attachment", || first.host_is_shown());
+    let second = host_session(client);
+    second_attached
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap();
+    wait_for_host("second attachment", || second.host_is_shown());
+    release.send(()).unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn ending_before_a_waiting_worker_runs_still_kills_the_name() {
+    use robotou_server::proto::{
+        read_frame, write_frame, Frame, Kind, Op, Reply, Request, SessionInfo,
+    };
+    let (asked, first_asked) = std::sync::mpsc::channel();
+    let (continue_first, release_first) = std::sync::mpsc::channel();
+    let (killed, kill_seen) = std::sync::mpsc::channel();
+    let (finish, keep_server) = std::sync::mpsc::channel();
+    let (client, server) = protocol_client(move |mut input, mut output| {
+        let first = next_request(&mut input);
+        assert!(matches!(first.op, Op::Attach { .. }));
+        asked.send(()).unwrap();
+        release_first.recv().unwrap();
+        open_attachment(&mut output, first.id, 109, false);
+        let mut saw_kill = false;
+        loop {
+            let frame = read_frame(&mut input).unwrap().unwrap();
+            if frame.kind != Kind::Request {
+                continue;
+            }
+            let request: Request = frame.parse().unwrap();
+            match request.op {
+                Op::Attach { .. } => panic!("the cancelled worker attached instead of killing"),
+                Op::Kill { .. } => {
+                    saw_kill = true;
+                    write_frame(
+                        &mut output,
+                        &Frame::json(Kind::Reply, &Reply::ok(request.id, ())),
+                    )
+                    .unwrap();
+                }
+                Op::List if saw_kill => {
+                    write_frame(
+                        &mut output,
+                        &Frame::json(
+                            Kind::Reply,
+                            &Reply::ok(request.id, Vec::<SessionInfo>::new()),
+                        ),
+                    )
+                    .unwrap();
+                    killed.send(()).unwrap();
+                    keep_server.recv().unwrap();
+                    return;
+                }
+                _ => {}
+            }
+        }
+    });
+    let mut first = host_session(client.clone());
+    first_asked.recv_timeout(Duration::from_secs(2)).unwrap();
+    let second = host_session(client);
+    assert!(second.end_host(Instant::now() + Duration::from_secs(1)));
+    continue_first.send(()).unwrap();
+    wait_for_host("first attachment", || first.host_is_shown());
+    first.kill();
+    kill_seen.recv_timeout(Duration::from_secs(2)).unwrap();
+    finish.send(()).unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn closing_during_attachment_waits_until_the_killed_name_is_gone_before_reopening() {
+    use robotou_server::proto::{
+        read_frame, write_frame, Frame, Kind, Op, Reply, Request, SessionInfo,
+    };
+    let (asked, first_asked) = std::sync::mpsc::channel();
+    let (continue_first, second_exists) = std::sync::mpsc::channel();
+    let (attached, second_attached) = std::sync::mpsc::channel();
+    let (release, held) = std::sync::mpsc::channel();
+    let (client, server) = protocol_client(move |mut input, mut output| {
+        let first = next_request(&mut input);
+        assert!(matches!(first.op, Op::Attach { .. }));
+        asked.send(()).unwrap();
+        second_exists.recv().unwrap();
+        open_attachment(&mut output, first.id, 105, true);
+        let mut killed = false;
+        let mut listed_running = false;
+        let mut listed_gone = false;
+        let second = loop {
+            let frame = read_frame(&mut input).unwrap().unwrap();
+            if frame.kind != Kind::Request {
+                continue;
+            }
+            let request: Request = frame.parse().unwrap();
+            match request.op {
+                Op::Kill { .. } => {
+                    assert!(!killed);
+                    killed = true;
+                    write_frame(
+                        &mut output,
+                        &Frame::json(Kind::Reply, &Reply::ok(request.id, ())),
+                    )
+                    .unwrap();
+                }
+                Op::List if killed && !listed_running => {
+                    listed_running = true;
+                    write_frame(
+                        &mut output,
+                        &Frame::json(
+                            Kind::Reply,
+                            &Reply::ok(
+                                request.id,
+                                vec![SessionInfo {
+                                    name: "host-test".into(),
+                                    clients: 0,
+                                    activity: 0,
+                                    command: "sh".into(),
+                                    dir: ".".into(),
+                                }],
+                            ),
+                        ),
+                    )
+                    .unwrap();
+                }
+                Op::List if listed_running => {
+                    listed_gone = true;
+                    write_frame(
+                        &mut output,
+                        &Frame::json(
+                            Kind::Reply,
+                            &Reply::ok(request.id, Vec::<SessionInfo>::new()),
+                        ),
+                    )
+                    .unwrap();
+                }
+                Op::Attach { .. } if listed_gone => break request.id,
+                Op::Attach { .. } => panic!("replacement attached before the old shell was gone"),
+                _ => {}
+            }
+        };
+        open_attachment(&mut output, second, 106, true);
+        attached.send(()).unwrap();
+        held.recv().unwrap();
+        close_attachment(&mut output, 106, 0);
+    });
+    let mut first = host_session(client.clone());
+    first_asked.recv_timeout(Duration::from_secs(2)).unwrap();
+    first.kill();
+    let second = host_session(client);
+    continue_first.send(()).unwrap();
+    second_attached
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap();
+    wait_for_host("replacement attachment", || second.host_is_shown());
+    release.send(()).unwrap();
+    server.join().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn reopening_after_end_gets_a_new_live_shell() {
+    let run = tempfile::tempdir().unwrap();
+    let place = robotou_server::Place::at(run.path().join("run"));
+    let (ready, started) = std::sync::mpsc::channel();
+    let at = place.clone();
+    let server = std::thread::spawn(move || {
+        robotou_server::daemon::serve(&at, Duration::from_secs(600), move || {
+            ready.send(()).unwrap();
+        })
+    });
+    started.recv_timeout(Duration::from_secs(3)).unwrap();
+    let client = robotou_server::Client::connect(&place).unwrap();
+    let first = host_session(client.clone());
+    wait_for_host("first attachment", || first.host_is_shown());
+    assert!(first.end_host(Instant::now() + Duration::from_secs(1)));
+    let mut second = host_session(client.clone());
+    wait_for_host("replacement attachment", || {
+        second.host_is_shown() || second.exited()
+    });
+    let since = Instant::now();
+    while !second.exited() && since.elapsed() < Duration::from_millis(300) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        !second.exited(),
+        "the replacement inherited the killed shell"
+    );
+    second.kill();
+    client.stop().unwrap();
+    server.join().unwrap().unwrap();
+}
+
+#[test]
+fn a_refused_host_attachment_is_reported_and_leaves_no_tab() {
+    use robotou_server::proto::{write_frame, Frame, Kind, Op, Reply};
+    let (client, server) = protocol_client(move |mut input, mut output| {
+        let request = next_request(&mut input);
+        assert!(matches!(request.op, Op::Attach { .. }));
+        write_frame(
+            &mut output,
+            &Frame::json(
+                Kind::Reply,
+                &Reply::error(request.id, "spawn", "the host refused it"),
+            ),
+        )
+        .unwrap();
+    });
+    let dialer: crate::session::HostDialer = std::sync::Arc::new(move || Ok(client.clone()));
+    let mut pane = TerminalPane::new(std::path::PathBuf::from("."));
+    pane.started = true;
+    pane.set_host_dialer(dialer);
+    pane.open_command(
+        "dev (remote)",
+        crate::session::HOST_PROGRAM,
+        &["host-test".into(), ".".into()],
+        true,
+        Duration::from_millis(1),
+    )
+    .unwrap();
+    assert!(pane.tab_labels()[0].0.contains("(connecting…)"));
+    let mut ctx = Ctx::new();
+    let started = Instant::now();
+    while !pane.session_names().is_empty() {
+        pane.tick_ctx(&mut ctx);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(ctx.take_requests().iter().any(|request| matches!(
+        request,
+        robotou_core::Request::Notify(message)
+            if message.contains("cannot show the terminal on the host")
+                && message.contains("the host refused it")
+    )));
+    server.join().unwrap();
+}
+
 /// The visible rows of `session`, joined.
 fn session_text(session: &TermSession) -> String {
     session.screen_with(|screen| screen.contents())
@@ -924,14 +2062,14 @@ fn a_host_session_is_shown_through_the_server_and_kept_when_hidden() {
     ];
     let mut session =
         TermSession::spawn_argv("dev (remote)", dir.path(), (24, 80), HOST_PROGRAM, &args).unwrap();
-    session.write(b"echo robotou-$((6*7))\r");
+    session.write(b"echo robotou-$((6*7))\r").unwrap();
     let want = if cfg!(windows) {
         "robotou-$((6*7))"
     } else {
         "robotou-42"
     };
     if cfg!(windows) {
-        session.write(b"\r");
+        session.write(b"\r").unwrap();
     }
     wait_session(&session, "the command's output", |t| t.contains(want));
 

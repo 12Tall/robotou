@@ -340,7 +340,7 @@ fn a_windows_host_keeps_terminals_and_serves_files() {
             let here = std::env::temp_dir();
             let mut term =
                 TermSession::spawn_argv("t", &here, (24, 80), HOST_PROGRAM, &args).unwrap();
-            term.write(b"echo robotou-m8-5-ok\r");
+            term.write(b"echo robotou-m8-5-ok\r").unwrap();
             let since = std::time::Instant::now();
             while term
                 .screen_with(|s| s.contents())
