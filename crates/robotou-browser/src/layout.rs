@@ -1435,19 +1435,29 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    /// Cancelling stops a layout that has started: the answer is `None`, where a finished layout
+    /// (several seconds for this text) would be `Some`. The text is prepared before the clock
+    /// matters, so a slow machine does not make the test race its own setup.
     #[test]
     fn a_plain_text_layout_can_be_cancelled() {
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = Arc::clone(&cancel);
+        let (prepared_tx, prepared_rx) = std::sync::mpsc::channel();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let text = "x".repeat(8 * 1024 * 1024);
-            let _ = tx.send(layout_text_cancellable(&text, 1, &worker_cancel));
+            let prepared = PreparedDoc::text(&text);
+            let _ = prepared_tx.send(());
+            let _ = tx.send(prepared.layout(1, &worker_cancel));
         });
+        prepared_rx.recv_timeout(Duration::from_secs(60)).unwrap();
         std::thread::sleep(Duration::from_millis(5));
         cancel.store(true, Ordering::Relaxed);
+        assert!(rx.recv_timeout(Duration::from_secs(60)).unwrap().is_none());
 
-        assert!(rx.recv_timeout(Duration::from_secs(1)).unwrap().is_none());
+        // Already cancelled: the text call gives up without laying anything out.
+        let cancelled = AtomicBool::new(true);
+        assert!(layout_text_cancellable("short text", 10, &cancelled).is_none());
     }
 
     #[test]
