@@ -500,6 +500,37 @@ fn server_lsp_spawner(
     })
 }
 
+fn server_lsp_installer(
+    link: Arc<robotou_remote::HostLink>,
+    root: &str,
+) -> Option<robotou_lsp::RemoteInstaller> {
+    let info = link
+        .try_with(|client| Ok(client.welcome().info.clone()))
+        .ok()
+        .flatten()?;
+    Some(robotou_lsp::RemoteInstaller {
+        platform: robotou_lsp::install::Platform::new(info.os, info.arch),
+        install: {
+            let link = Arc::clone(&link);
+            Arc::new(move |language, cancel| {
+                robotou_remote::lsp_install::install_on_host(&link, language, cancel)
+            })
+        },
+        resolve: {
+            let link = Arc::clone(&link);
+            let root = root.to_string();
+            Arc::new(move |language, command, private| {
+                robotou_remote::lsp_install::resolve_on_host(
+                    &link, &root, language, command, private,
+                )
+            })
+        },
+        uninstall: Arc::new(move |language| {
+            robotou_remote::lsp_install::uninstall_on_host(&link, language)
+        }),
+    })
+}
+
 /// Language servers on this machine, through its robotou server.
 pub(crate) fn local_lsp_spawner(
     link: Option<Arc<robotou_remote::HostLink>>,
@@ -1136,11 +1167,15 @@ impl App {
         self.panes.insert(self.docks.files, Box::new(tree));
         self.panes.insert(self.docks.git, Box::new(git));
         // Language servers for the workspace's files run on the host, through its server.
-        let spawner = match file_ops.host_link() {
-            Some(link) => server_lsp_spawner(link, &root, windows, &cache_root),
-            None => no_lsp_spawner(),
+        let (spawner, installer) = match file_ops.host_link() {
+            Some(link) => (
+                server_lsp_spawner(Arc::clone(&link), &root, windows, &cache_root),
+                server_lsp_installer(link, &root),
+            ),
+            None => (no_lsp_spawner(), None),
         };
-        self.lsp.set_remote(cache_root.clone(), spawner);
+        self.lsp
+            .set_remote_with_installer(cache_root.clone(), spawner, installer);
         let kept = copies.not_on_host();
         crate::workspaces::remember(crate::workspaces::Place::Remote {
             target: key.to_string(),

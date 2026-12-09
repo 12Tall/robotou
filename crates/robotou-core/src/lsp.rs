@@ -6,22 +6,144 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-/// The language of a file, from its extension, as language servers are configured (`rust`,
-/// `python`, …). `None` for files no server is set up for. The editor uses it too, to know
-/// which server's trigger characters apply to a file.
+/// The language of a file from its extension, then its whole file name. Content-based detection
+/// is in [`language_for_document`].
 pub fn language_for_path(path: &Path) -> Option<&'static str> {
-    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    Some(match ext.as_str() {
-        "rs" => "rust",
-        "py" => "python",
-        "ts" | "tsx" => "typescript",
-        "js" | "jsx" => "javascript",
-        "c" | "h" => "c",
-        "cpp" | "hpp" | "cc" => "cpp",
-        "go" => "go",
-        "toml" => "toml",
-        _ => return None,
-    })
+    if let Some(ext) = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)
+    {
+        let language = match ext.as_str() {
+            "rs" => Some("rust"),
+            "py" | "pyw" => Some("python"),
+            "ts" | "tsx" | "mts" | "cts" => Some("typescript"),
+            "js" | "jsx" | "mjs" | "cjs" => Some("javascript"),
+            "c" | "h" => Some("c"),
+            "cpp" | "hpp" | "cc" | "cxx" | "hxx" => Some("cpp"),
+            "go" => Some("go"),
+            "toml" => Some("toml"),
+            "json" | "jsonc" => Some("json"),
+            "yaml" | "yml" => Some("yaml"),
+            "sh" | "bash" | "zsh" | "ksh" => Some("bash"),
+            "md" | "markdown" | "mdown" | "mkd" => Some("markdown"),
+            "html" | "htm" => Some("html"),
+            "css" | "scss" | "less" => Some("css"),
+            "lua" => Some("lua"),
+            "java" => Some("java"),
+            "cs" => Some("csharp"),
+            "sql" => Some("sql"),
+            "zig" | "zon" => Some("zig"),
+            "dockerfile" => Some("dockerfile"),
+            _ => None,
+        };
+        if language.is_some() {
+            return language;
+        }
+    }
+    let name = path.file_name()?.to_str()?.to_ascii_lowercase();
+    match name.as_str() {
+        "dockerfile" | "containerfile" => Some("dockerfile"),
+        "makefile" | "gnumakefile" => Some("make"),
+        "cmakelists.txt" => Some("cmake"),
+        ".bashrc" | ".bash_profile" | ".bash_login" | ".profile" | ".zshrc" | ".zprofile" => {
+            Some("bash")
+        }
+        _ if name.starts_with("dockerfile.") || name.starts_with("containerfile.") => {
+            Some("dockerfile")
+        }
+        _ if name.ends_with(".mk") => Some("make"),
+        _ => None,
+    }
+}
+
+/// The language of a document: extension, file name, `#!` line, then Emacs or Vim modelines in
+/// the first or last five lines. `None` means plain text.
+pub fn language_for_document(path: &Path, text: &str) -> Option<&'static str> {
+    language_for_path(path)
+        .or_else(|| text.lines().next().and_then(language_from_shebang))
+        .or_else(|| language_from_modelines(text))
+}
+
+fn language_name(name: &str) -> Option<&'static str> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "rust" => Some("rust"),
+        "python" | "python2" | "python3" | "py" => Some("python"),
+        "typescript" | "typescriptreact" | "ts" | "tsx" => Some("typescript"),
+        "javascript" | "javascriptreact" | "js" | "jsx" | "node" | "nodejs" => Some("javascript"),
+        "c" => Some("c"),
+        "cpp" | "c++" => Some("cpp"),
+        "go" | "golang" => Some("go"),
+        "toml" => Some("toml"),
+        "json" | "jsonc" => Some("json"),
+        "yaml" | "yml" => Some("yaml"),
+        "sh" | "shell" | "bash" | "zsh" | "ksh" | "dash" => Some("bash"),
+        "markdown" | "md" => Some("markdown"),
+        "html" => Some("html"),
+        "css" | "scss" | "less" => Some("css"),
+        "lua" => Some("lua"),
+        "java" => Some("java"),
+        "csharp" | "c#" | "cs" => Some("csharp"),
+        "dockerfile" | "docker" => Some("dockerfile"),
+        "sql" => Some("sql"),
+        "zig" => Some("zig"),
+        "make" | "makefile" => Some("make"),
+        "cmake" => Some("cmake"),
+        _ => None,
+    }
+}
+
+fn language_from_shebang(line: &str) -> Option<&'static str> {
+    let command = line.strip_prefix("#!")?.trim();
+    let mut words = command.split_whitespace();
+    let program = words.next()?.rsplit(['/', '\\']).next()?;
+    let program = if program.eq_ignore_ascii_case("env") {
+        words
+            .find(|word| !word.starts_with('-') && !word.contains('='))?
+            .rsplit(['/', '\\'])
+            .next()?
+    } else {
+        program
+    };
+    language_name(program)
+}
+
+fn language_from_modelines(text: &str) -> Option<&'static str> {
+    let lines: Vec<&str> = text.lines().collect();
+    lines
+        .iter()
+        .take(5)
+        .chain(lines.iter().rev().take(5))
+        .find_map(|line| language_from_modeline(line))
+}
+
+fn language_from_modeline(line: &str) -> Option<&'static str> {
+    let lower = line.to_ascii_lowercase();
+    if let Some(start) = lower.find("-*- ") {
+        let rest = &lower[start + 4..];
+        if let Some(end) = rest.find(" -*-") {
+            let body = &rest[..end];
+            let mode = body
+                .split(';')
+                .find_map(|part| part.trim().strip_prefix("mode:"))
+                .unwrap_or(body)
+                .trim();
+            if let Some(language) = language_name(mode) {
+                return Some(language);
+            }
+        }
+    }
+    let marker = lower
+        .find("vim:")
+        .map(|at| at + 4)
+        .or_else(|| lower.find("vi:").map(|at| at + 3))?;
+    lower[marker..]
+        .split([' ', ':', ';'])
+        .find_map(|word| {
+            word.strip_prefix("filetype=")
+                .or_else(|| word.strip_prefix("ft="))
+        })
+        .and_then(language_name)
 }
 
 /// A position in a document: zero-based line and zero-based char column.
@@ -377,6 +499,13 @@ pub enum LspReply {
         /// Typing one of these asks again while parameter help is shown.
         signature_retrigger: Vec<char>,
     },
+    /// A missing default server that robotou may install after one answer.
+    InstallQuestion {
+        /// The configured language.
+        language: String,
+        /// The missing command.
+        server: String,
+    },
     /// A short status for the status line, e.g. `rust-analyzer not found`.
     Status {
         /// The text.
@@ -392,6 +521,40 @@ pub enum LspReply {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn languages_are_detected_in_the_decided_order() {
+        let cases = [
+            ("src/main.rs", "#!/usr/bin/python3\n", Some("rust")),
+            ("Dockerfile", "", Some("dockerfile")),
+            ("Makefile", "", Some("make")),
+            ("CMakeLists.txt", "", Some("cmake")),
+            (".bashrc", "", Some("bash")),
+            ("script", "#!/usr/bin/python3\n", Some("python")),
+            ("script", "#!/bin/bash -e\n", Some("bash")),
+            ("script", "#!/usr/bin/env node\n", Some("javascript")),
+            ("script", "#!/usr/bin/env -S python3 -u\n", Some("python")),
+            ("note", "# -*- mode: yaml -*-\n", Some("yaml")),
+            ("note", "# -*- lua -*-\n", Some("lua")),
+            ("note", "one\ntwo\n# vim: set ft=sql:\n", Some("sql")),
+            ("note", "// vi: filetype=zig\n", Some("zig")),
+            ("README", "ordinary text\n", None),
+        ];
+        for (path, text, expected) in cases {
+            assert_eq!(
+                language_for_document(Path::new(path), text),
+                expected,
+                "{path}: {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn modelines_only_count_near_the_ends() {
+        let middle =
+            "one\ntwo\nthree\nfour\nfive\n# vim: ft=python\nseven\neight\nnine\nten\neleven\n";
+        assert_eq!(language_for_document(Path::new("note"), middle), None);
+    }
 
     #[test]
     fn types_round_trip_through_json() {

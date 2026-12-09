@@ -9,6 +9,7 @@ pub mod client;
 pub mod config;
 pub mod convert;
 pub mod framing;
+pub mod install;
 pub mod manager;
 pub mod process;
 pub mod remote;
@@ -23,8 +24,12 @@ mod tests;
 
 pub use client::{Client, ClientId, Incoming, PendingKind, RpcError};
 pub use config::{
-    find_root, language_for_path, language_id_for_path, root_markers, LspConfig, ServerConfig,
+    find_root, language_for_document, language_for_path, language_id, language_id_for_path,
+    root_markers, InstallPolicy, LspConfig, ServerConfig,
 };
 pub use convert::Encoding;
-pub use manager::{LspManager, ServerState, ServerStatus, Spawner, STOP_GRACE};
+pub use manager::{
+    CatalogState, InstallAnswer, LspManager, RemoteInstaller, ServerState, ServerStatus, Spawner,
+    STOP_GRACE,
+};
 pub use remote::UriMap;

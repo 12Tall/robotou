@@ -10,6 +10,7 @@ pub mod forward;
 pub mod git;
 pub mod hosts;
 pub mod login;
+pub mod lsp_install;
 pub mod probe;
 pub mod quote;
 pub mod server_files;

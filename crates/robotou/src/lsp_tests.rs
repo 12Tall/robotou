@@ -17,6 +17,8 @@ use robotou_lsp::testing::{fake_manager, FakeOpts};
 use robotou_lsp::LspConfig;
 use serde_json::{json, Value};
 
+use crate::modes::Mode;
+
 use crate::app::App;
 use crate::ui;
 
@@ -111,6 +113,39 @@ impl Session {
 }
 
 /// The text of each screen row, trailing blanks removed.
+#[test]
+fn missing_server_questions_wait_in_order_until_each_is_answered() {
+    let mut app = App::new_default();
+    app.route_lsp(robotou_core::LspReply::InstallQuestion {
+        language: "python".into(),
+        server: "pyright-langserver".into(),
+    });
+    app.route_lsp(robotou_core::LspReply::InstallQuestion {
+        language: "json".into(),
+        server: "vscode-json-language-server".into(),
+    });
+
+    let Mode::Context(first) = &app.mode else {
+        panic!("the first question was not shown");
+    };
+    assert_eq!(
+        first.question.as_deref(),
+        Some("Install pyright-langserver?")
+    );
+    assert_eq!(app.lsp_install_questions.len(), 1);
+
+    app.answer_lsp_install(&["install".into(), "python".into()])
+        .unwrap();
+    let Mode::Context(second) = &app.mode else {
+        panic!("the second question was lost");
+    };
+    assert_eq!(
+        second.question.as_deref(),
+        Some("Install vscode-json-language-server?")
+    );
+    assert!(app.lsp_install_questions.is_empty());
+}
+
 fn rows(screen: &Buffer) -> Vec<String> {
     let area = screen.area;
     (0..area.height)
@@ -416,8 +451,12 @@ fn lsp_restart_starts_a_new_server_and_resends_the_document() {
 
 #[test]
 fn hover_in_a_file_without_a_server_says_so() {
-    let mut s = session("no-server", FakeOpts::default(), &[("README.md", "# hi\n")]);
-    s.open("README.md");
+    let mut s = session(
+        "no-server",
+        FakeOpts::default(),
+        &[("README.txt", "# hi\n")],
+    );
+    s.open("README.txt");
     s.press(KeyCode::Char('q'), KeyModifiers::CONTROL);
     assert_eq!(
         s.app.status.as_ref().map(|(m, _)| m.as_str()),

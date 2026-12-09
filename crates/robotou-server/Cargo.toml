@@ -7,6 +7,7 @@ publish = false
 
 [dependencies]
 robotou-core = { path = "../robotou-core" }
+robotou-lsp = { path = "../robotou-lsp" }
 interprocess = "2.4"
 portable-pty.workspace = true
 vt100.workspace = true

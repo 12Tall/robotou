@@ -42,6 +42,7 @@ url = "2"
 rusqlite = { version = "0.39", features = ["bundled", "extra_check", "hooks", "limits"] }
 tempfile = "3"
 sha2 = "0.10"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 # The system's credential store, pure Rust (no libdbus), so the static musl builds keep working.
 keyring = { version = "3", default-features = false, features = ["windows-native", "async-secret-service", "async-io", "crypto-rust"] }
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }

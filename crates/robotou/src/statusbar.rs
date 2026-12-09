@@ -138,7 +138,7 @@ impl App {
             return None;
         }
         let (path, _) = pane.location()?;
-        let language = robotou_core::lsp::language_for_path(&path)?;
+        let language = self.lsp.language_for_path(&path).unwrap_or("plain");
         let mark = match self.lsp.key_for_path(&path) {
             None => "",
             Some((language, root)) => self
@@ -243,6 +243,21 @@ fn display_language(language: &str) -> String {
         "cpp" => "C++".into(),
         "go" => "Go".into(),
         "toml" => "TOML".into(),
+        "json" => "JSON".into(),
+        "yaml" => "YAML".into(),
+        "bash" => "Bash".into(),
+        "markdown" => "Markdown".into(),
+        "html" => "HTML".into(),
+        "css" => "CSS".into(),
+        "lua" => "Lua".into(),
+        "java" => "Java".into(),
+        "csharp" => "C#".into(),
+        "dockerfile" => "Dockerfile".into(),
+        "sql" => "SQL".into(),
+        "zig" => "Zig".into(),
+        "make" => "Makefile".into(),
+        "cmake" => "CMake".into(),
+        "plain" => tr("Plain text").to_string(),
         other => other.to_string(),
     }
 }
@@ -402,9 +417,10 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) -> (bool, Vec<(Rect, Sta
     let mut cut = app.status.as_ref().is_some_and(|(m, _)| m.contains('\n'));
     let total = area.width as usize;
     let used: usize = left.iter().chain(&right).map(Piece::width).sum();
-    // When the row is narrow the right items give way first, then git.
+    // A notification gets the right side's room before it is truncated.
+    let wanted = message.as_ref().map_or(12, |message| message.width() + 2);
     let mut room = total.saturating_sub(used + 1);
-    while room < 12 && !right.is_empty() {
+    while room < wanted && !right.is_empty() {
         right.pop();
         right.pop();
         room = total.saturating_sub(left.iter().chain(&right).map(Piece::width).sum::<usize>() + 1);

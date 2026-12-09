@@ -779,9 +779,11 @@ half written, and it keeps its permissions. The status line says `saved to the h
   the host in the moment between them can still be overwritten.
 - Copies of remote files are not reopened from a session.
 - **Language servers run on the host:** for a remote workspace robotou's server there starts
-  the configured server (e.g. `rust-analyzer`) in the root, so it must be on your login PATH
-  there. File paths in its messages are mapped between the cache and
-  the host, so diagnostics, hover, completion and going to a definition work; a definition in a
+  the configured server (e.g. `rust-analyzer`) in the root. A server on the host's login PATH is
+  preferred. When the user accepts an installation, it is installed in robotou's data folder on
+  that host for the host's OS and CPU; if the host cannot download a pinned release, robotou
+  downloads it here and copies it there. File paths in its messages are mapped between the cache
+  and the host, so diagnostics, hover, completion and going to a definition work; a definition in a
   file not opened yet is fetched first. After an outage the servers are started again. A rename
   that would change files not fetched yet is not applied (open them first).
 
@@ -880,19 +882,43 @@ it.
 
 ## Language servers
 
-Install the servers you need separately and make them available on PATH:
+The language is detected from the extension, then names such as `Dockerfile`, `Makefile`,
+`CMakeLists.txt` and `.bashrc`, then a `#!` line, then an Emacs or Vim modeline near the start or
+end. Unknown files stay plain text. The detected language is shown in the status bar and is sent as
+the LSP `languageId`.
 
-| Language | Default command |
-| --- | --- |
-| Rust | `rust-analyzer` |
-| Python | `pyright-langserver --stdio` |
-| TypeScript / JavaScript | `typescript-language-server --stdio` |
-| C / C++ | `clangd` |
-| Go | `gopls` |
-| TOML | `taplo lsp stdio` |
+| Language | Default command | Robotou install |
+| --- | --- | --- |
+| Rust | `rust-analyzer` | Pinned official release: Linux, macOS, Windows; x86-64 and Arm64 |
+| Python | `pyright-langserver --stdio` | npm: `pyright` |
+| TypeScript / JavaScript | `typescript-language-server --stdio` | npm |
+| C / C++ | `clangd` | Pinned official ZIP: Linux/Windows x86-64; macOS x86-64/Arm64 |
+| Go | `gopls` | `go install` |
+| TOML | `taplo lsp stdio` | Pinned official release: Linux, macOS, Windows; x86-64 and Arm64 |
+| JSON | `vscode-json-language-server --stdio` | npm: `vscode-langservers-extracted` |
+| YAML | `yaml-language-server --stdio` | npm |
+| Bash | `bash-language-server start` | npm |
+| Markdown | `marksman server` | Pinned official binary: Linux, macOS and Windows |
+| HTML | `vscode-html-language-server --stdio` | npm: `vscode-langservers-extracted` |
+| CSS | `vscode-css-language-server --stdio` | npm: `vscode-langservers-extracted` |
+| Lua | `lua-language-server` | Pinned official tar.gz/ZIP: Linux/macOS x86-64/Arm64; Windows x86-64 |
+| Java | `jdtls` | Install JDT LS and Java separately |
+| C# | `omnisharp --languageserver` | Install OmniSharp and .NET separately |
+| Dockerfile | `docker-langserver --stdio` | npm |
+| SQL | `sqls` | `go install` |
+| Zig | `zls` | Pinned official ZIP on Windows Arm64; other targets are manual (their assets use xz or have no supplied pin) |
 
-Use `[lsp.<language>] command = [...]` to override a command, or `enabled = false` to disable it.
-`lsp` shows server status; `lsp restart` restarts the server for the current file.
+A server already on PATH always wins. If a default server is missing, robotou asks once for that
+language: **Install** installs this one, **Always** also installs later missing servers without
+asking, and **Never** stops asking for this language. npm and Go are used only when already
+installed, into robotou's own data folder; runtimes, global packages and sudo are never used.
+Nothing is downloaded or installed before an affirmative answer. Set `[lsp] install = "ask"`,
+`"always"` or `"never"`, and `[lsp.<language>] install = false`, in Settings or `config.toml`.
+A custom `[lsp.<language>] command = [...]` is never replaced; `enabled = false` disables it.
+
+`lsp` lists every default and its state. `lsp install <language>`, `lsp uninstall <language>`,
+`lsp cancel <language>` and `lsp restart` are available from the palette. Installation runs in the
+background and errors can be retried.
 Ctrl+Space completes, Ctrl+Q shows documentation, Ctrl+B jumps to a definition,
 Alt+F7 finds usages, Shift+F6 renames, and `editor format` formats.
 With the mouse: a double click selects a word and a triple click its line; Ctrl+click opens a

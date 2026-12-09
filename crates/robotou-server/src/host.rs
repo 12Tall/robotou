@@ -23,6 +23,9 @@ pub fn info() -> HostInfo {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0),
+        data_dir: robotou_core::config::data_dir()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default(),
     }
 }
 
@@ -69,8 +72,13 @@ fn which_in(name: &str, path: &std::ffi::OsStr, exts: &[String]) -> Option<PathB
     }
     std::env::split_paths(path).find_map(|dir| {
         let plain = dir.join(name);
-        if runnable(&plain) {
-            return Some(plain);
+        if exts.is_empty()
+            || exts.iter().any(|ext| {
+                name.to_ascii_lowercase()
+                    .ends_with(&ext.to_ascii_lowercase())
+            })
+        {
+            return runnable(&plain).then_some(plain);
         }
         exts.iter()
             .map(|ext| dir.join(format!("{name}{ext}")))
@@ -109,7 +117,11 @@ mod tests {
             std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         let path = std::env::join_paths([dir.path()]).unwrap();
-        let exts = vec![".EXE".to_string()];
+        let exts = if cfg!(windows) {
+            vec![".EXE".to_string()]
+        } else {
+            Vec::new()
+        };
         assert_eq!(which_in(name, &path, &exts), Some(file));
         assert_eq!(which_in("missing", &path, &exts), None);
         assert_eq!(
@@ -117,6 +129,25 @@ mod tests {
             None,
             "a path is not looked up"
         );
+    }
+
+    #[test]
+    fn windows_path_lookup_skips_an_extensionless_npm_shim_for_cmd() {
+        let dir = tempfile::tempdir().unwrap();
+        let shim = dir.path().join("pyright-langserver");
+        let cmd = dir.path().join("pyright-langserver.CMD");
+        std::fs::write(&shim, "").unwrap();
+        std::fs::write(&cmd, "").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(&cmd, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = std::env::join_paths([dir.path()]).unwrap();
+        let exts = [".EXE", ".CMD"].map(String::from);
+
+        assert_eq!(which_in("pyright-langserver", &path, &exts), Some(cmd));
     }
 
     #[test]

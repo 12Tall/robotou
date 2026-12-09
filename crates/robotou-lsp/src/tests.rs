@@ -668,6 +668,291 @@ fn workspace_edits_from_apply_edit_and_rename() {
 }
 
 #[test]
+fn remote_missing_default_server_is_offered_and_installs_on_the_host() {
+    let root = project("remote-install-question");
+    let installs = Arc::new(AtomicUsize::new(0));
+    let seen = installs.clone();
+    let remote = crate::RemoteInstaller {
+        platform: crate::install::Platform::new("linux", "x86_64"),
+        install: Arc::new(move |_, _| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            Ok("/host/data/lsp/pyright/1.1.396".into())
+        }),
+        resolve: Arc::new(|_, _, _| Ok(None)),
+        uninstall: Arc::new(|_| Ok(())),
+    };
+    let mut manager = LspManager::with_spawner(
+        LspConfig::defaults(),
+        root.clone(),
+        Box::new(|_, _, _, _| panic!("no local server")),
+    );
+    manager.set_remote_with_installer(
+        root.clone(),
+        Box::new(|_, _, _, _| panic!("a missing host command must not be launched")),
+        Some(remote),
+    );
+    let path = root.join("main.py");
+    manager.sync(open(&path, 1, "print('hi')\n"));
+    let start = std::time::Instant::now();
+    let question = loop {
+        let replies = manager.poll();
+        if let Some(question) = replies
+            .into_iter()
+            .find(|reply| matches!(reply, LspReply::InstallQuestion { .. }))
+        {
+            break question;
+        }
+        assert!(start.elapsed() < Duration::from_secs(2));
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert!(matches!(
+        question,
+        LspReply::InstallQuestion { ref language, .. } if language == "python"
+    ));
+    manager.answer_install("python", crate::InstallAnswer::Install);
+    let start = std::time::Instant::now();
+    while installs.load(Ordering::SeqCst) == 0 {
+        manager.poll();
+        assert!(start.elapsed() < Duration::from_secs(2));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(installs.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_remote_server_that_exits_after_start_is_not_reported_as_missing() {
+    let root = project("remote-exit-is-not-missing");
+    let (log, _messages) = channel();
+    let spawns = Arc::new(AtomicUsize::new(0));
+    let mut spawn = fake_spawner(
+        FakeOpts {
+            crash_on_hover: true,
+            ..FakeOpts::default()
+        },
+        log,
+        spawns,
+    );
+    let remote = crate::RemoteInstaller {
+        platform: crate::install::Platform::new("linux", "x86_64"),
+        install: Arc::new(|_, _| panic!("an exited server is not installed")),
+        resolve: Arc::new(|_, command, _| Ok(Some(command.into()))),
+        uninstall: Arc::new(|_| Ok(())),
+    };
+    let mut manager = LspManager::with_spawner(
+        LspConfig::defaults(),
+        root.clone(),
+        Box::new(|_, _, _, _| panic!("remote files stay remote")),
+    );
+    manager.set_remote_with_installer(
+        root.clone(),
+        Box::new(move |id, argv, cwd, events| spawn(id, argv, cwd, events)),
+        Some(remote),
+    );
+    let path = root.join("src/main.rs");
+    manager.sync(open(&path, 1, "fn main() {}\n"));
+    wait_running(&mut manager);
+    manager.call(call(
+        &path,
+        1,
+        LspCallKind::Hover {
+            pos: LspPos::new(0, 0),
+        },
+    ));
+    let replies = collect(&mut manager, |all| {
+        all.iter().any(
+            |reply| matches!(reply, LspReply::Status { message } if message.contains("stopped")),
+        )
+    });
+    assert!(replies
+        .iter()
+        .all(|reply| !matches!(reply, LspReply::InstallQuestion { .. })));
+}
+
+#[test]
+fn remote_installations_are_resolved_after_reopening_and_uninstalled_on_the_host() {
+    let root = project("remote-persisted-install");
+    let installed = Arc::new(AtomicBool::new(false));
+    let uninstalls = Arc::new(AtomicUsize::new(0));
+    let make_remote = || crate::RemoteInstaller {
+        platform: crate::install::Platform::new("linux", "x86_64"),
+        install: {
+            let installed = Arc::clone(&installed);
+            Arc::new(move |_, _| {
+                installed.store(true, Ordering::SeqCst);
+                Ok("/host/data/lsp/pyright/1.1.396".into())
+            })
+        },
+        resolve: {
+            let installed = Arc::clone(&installed);
+            Arc::new(move |_, _, _| {
+                Ok(installed.load(Ordering::SeqCst).then(|| {
+                    "/host/data/lsp/pyright/1.1.396/node_modules/.bin/pyright-langserver".into()
+                }))
+            })
+        },
+        uninstall: {
+            let installed = Arc::clone(&installed);
+            let uninstalls = Arc::clone(&uninstalls);
+            Arc::new(move |_| {
+                uninstalls.fetch_add(1, Ordering::SeqCst);
+                installed.store(false, Ordering::SeqCst);
+                Ok(())
+            })
+        },
+    };
+
+    let (log, _messages) = channel();
+    let mut spawn = fake_spawner(FakeOpts::default(), log, Arc::new(AtomicUsize::new(0)));
+    let mut first = LspManager::with_spawner(
+        LspConfig::defaults(),
+        root.clone(),
+        Box::new(|_, _, _, _| panic!("remote files stay remote")),
+    );
+    first.set_remote_with_installer(
+        root.clone(),
+        Box::new(move |id, argv, cwd, events| spawn(id, argv, cwd, events)),
+        Some(make_remote()),
+    );
+    let path = root.join("main.py");
+    first.sync(DocSync::Open {
+        path: path.clone(),
+        version: 1,
+        text: "print('hi')\n".into(),
+        language: "python".into(),
+    });
+    collect(&mut first, |all| {
+        all.iter()
+            .any(|reply| matches!(reply, LspReply::InstallQuestion { .. }))
+    });
+    first.answer_install("python", crate::InstallAnswer::Install);
+    wait_running(&mut first);
+    first.clear_remote();
+
+    let (argv_tx, argv_rx) = channel();
+    let (log, _messages) = channel();
+    let mut spawn = fake_spawner(FakeOpts::default(), log, Arc::new(AtomicUsize::new(0)));
+    let mut reopened = LspManager::with_spawner(
+        LspConfig::defaults(),
+        root.clone(),
+        Box::new(|_, _, _, _| panic!("remote files stay remote")),
+    );
+    reopened.set_remote_with_installer(
+        root.clone(),
+        Box::new(move |id, argv, cwd, events| {
+            argv_tx.send(argv.to_vec()).unwrap();
+            spawn(id, argv, cwd, events)
+        }),
+        Some(make_remote()),
+    );
+    reopened.sync(DocSync::Open {
+        path,
+        version: 1,
+        text: "print('again')\n".into(),
+        language: "python".into(),
+    });
+    wait_running(&mut reopened);
+    assert_eq!(
+        argv_rx.recv_timeout(TIMEOUT).unwrap()[0],
+        "/host/data/lsp/pyright/1.1.396/node_modules/.bin/pyright-langserver"
+    );
+    reopened.uninstall("python").unwrap();
+    assert_eq!(uninstalls.load(Ordering::SeqCst), 1);
+    assert!(!installed.load(Ordering::SeqCst));
+}
+
+#[test]
+fn languages_sharing_one_package_install_once() {
+    let root = project("shared-install");
+    let installs = Arc::new(AtomicUsize::new(0));
+    let seen = installs.clone();
+    let remote = crate::RemoteInstaller {
+        platform: crate::install::Platform::new("linux", "x86_64"),
+        install: Arc::new(move |_, _| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(50));
+            Ok("/host/data/lsp/vscode-langservers-extracted/4.10.0".into())
+        }),
+        resolve: Arc::new(|_, command, _| Ok(Some(command.into()))),
+        uninstall: Arc::new(|_| Ok(())),
+    };
+    let mut manager = LspManager::with_spawner(
+        LspConfig::defaults(),
+        root.clone(),
+        Box::new(|_, _, _, _| panic!("no local server")),
+    );
+    manager.set_remote_with_installer(
+        root,
+        Box::new(|_, _, _, _| Err(io::Error::from(io::ErrorKind::NotFound))),
+        Some(remote),
+    );
+    manager.install("json");
+    manager.install("html");
+    let start = std::time::Instant::now();
+    loop {
+        let replies = manager.poll();
+        if replies.iter().filter(|reply| matches!(reply, LspReply::Status { message } if message.contains("installed the"))).count() == 2 {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(2));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(installs.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_missing_default_server_is_offered_once_per_language() {
+    let root = project("install-question-once");
+    let spawner: crate::Spawner =
+        Box::new(|_, _, _, _| Err(io::Error::new(io::ErrorKind::NotFound, "missing")));
+    let mut manager = LspManager::with_spawner(LspConfig::defaults(), root.clone(), spawner);
+    let path = root.join("src/main.rs");
+    manager.sync(open(&path, 1, "fn main() {}\n"));
+    let first = manager.poll();
+    assert_eq!(
+        first
+            .iter()
+            .filter(|reply| matches!(reply, LspReply::InstallQuestion { .. }))
+            .count(),
+        1
+    );
+    let key = manager.key_for_path(&path).unwrap();
+    manager.restart(&key.0, &key.1);
+    assert!(manager
+        .poll()
+        .iter()
+        .all(|reply| !matches!(reply, LspReply::InstallQuestion { .. })));
+}
+
+#[cfg(unix)]
+#[test]
+fn catalog_reports_a_server_found_on_path_before_it_is_started() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let _guard = crate::install::test_env_lock();
+    let tools = tempfile::tempdir().unwrap();
+    let program = tools.path().join("pyright-langserver");
+    fs::write(&program, "#!/bin/sh\n").unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    let old = std::env::var_os("PATH");
+    std::env::set_var("PATH", tools.path());
+    let manager = LspManager::with_spawner(
+        LspConfig::defaults(),
+        project("catalog-path"),
+        Box::new(|_, _, _, _| panic!("catalog does not start a server")),
+    );
+    let python = manager
+        .catalog()
+        .into_iter()
+        .find(|(language, _, _)| language == "python")
+        .unwrap();
+    assert_eq!(python.2, crate::CatalogState::Found);
+    match old {
+        Some(path) => std::env::set_var("PATH", path),
+        None => std::env::remove_var("PATH"),
+    }
+}
+
+#[test]
 fn missing_server_reports_once_per_language() {
     let root = project("missing");
     let (log_tx, _log) = channel();
@@ -706,7 +991,8 @@ fn missing_server_reports_once_per_language() {
 #[test]
 fn unknown_languages_are_ignored() {
     let (mut h, root) = harness("unknown", FakeOpts::default());
-    h.manager.sync(open(&root.join("README.md"), 1, "# hi"));
+    h.manager
+        .sync(open(&root.join("README.unknown"), 1, "# hi"));
     assert_eq!(h.spawns.load(Ordering::SeqCst), 0);
     assert!(h.manager.poll().is_empty());
     assert!(h.manager.status().is_empty());
