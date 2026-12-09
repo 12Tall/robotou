@@ -94,13 +94,15 @@ Windows（x86_64、PowerShell）：`%LOCALAPPDATA%\Programs\robotou` にイン�
 irm https://raw.githubusercontent.com/12Tall/robotou/main/install.ps1 | iex
 ```
 
-どちらも最新の `nightly` ビルドをインストールし、その前に SHA-256 を確認します。`ROBOTOU_INSTALL_DIR`
-で別の場所にインストールでき、`ROBOTOU_NO_MODIFY_PATH=1` で PATH と起動ファイルには手を触れません。
+どちらも最新の `nightly` ビルドをインストールし、その前に SHA-256 を確認して shell 補完も
+インストールします。`ROBOTOU_INSTALL_DIR` で別の場所にインストールでき、
+`ROBOTOU_NO_MODIFY_PATH=1` で PATH、補完、起動ファイルには手を触れません。
 `robotou update` も、自分のフォルダーが PATH にないときは同じ方法で追加します。その後は：
 
 ```sh
 robotou update           # 最新のビルドをこのビルドに上書きインストール（次回起動から有効）
 robotou update --check   # 新しいビルドがあるかどうかだけを表示
+robotou completions install bash  # 指定した shell の補完をインストール
 robotou --version        # robotou 0.1.0 (7248187)：ビルド元のコミット
 ```
 

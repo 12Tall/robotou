@@ -92,13 +92,14 @@ Windows（x86_64，PowerShell），安装到 `%LOCALAPPDATA%\Programs\robotou`�
 irm https://raw.githubusercontent.com/12Tall/robotou/main/install.ps1 | iex
 ```
 
-两者都会安装最新的 `nightly` 构建，并先校验其 SHA-256。`ROBOTOU_INSTALL_DIR` 可安装到别处；
-`ROBOTOU_NO_MODIFY_PATH=1` 则不改动 PATH 和启动文件。`robotou update` 在其所在文件夹不在 PATH
-中时，也会用同样的方式把它加入。之后：
+两者都会安装最新的 `nightly` 构建、先校验其 SHA-256，并安装 shell 补全。
+`ROBOTOU_INSTALL_DIR` 可安装到别处；`ROBOTOU_NO_MODIFY_PATH=1` 则不改动 PATH、补全和启动文件。
+`robotou update` 在其所在文件夹不在 PATH 中时，也会用同样的方式把它加入。之后：
 
 ```sh
 robotou update           # 用最新构建覆盖当前版本（下次启动时生效）
 robotou update --check   # 只告知是否有更新的版本
+robotou completions install bash  # 为指定 shell 安装补全
 robotou --version        # robotou 0.1.0 (7248187)：构建所用的提交
 ```
 

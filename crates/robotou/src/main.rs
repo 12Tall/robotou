@@ -6,6 +6,7 @@ mod agent_tools;
 mod app;
 mod changes;
 mod cmdbar;
+mod completions;
 mod context_menu;
 mod debug;
 mod find_files;
@@ -65,6 +66,7 @@ use robotou_core::t;
 
 const USAGE: &str = "usage: robotou [<folder>] [--session <name>] [--fresh] [--version]
        robotou update [--check] [--force]
+       robotou completions bash|zsh|fish|powershell|install [shell]
        robotou server run|attach|list|kill|stop|status
 
   <folder>          open this folder, with its own session (default: the last workspace)
@@ -74,6 +76,7 @@ const USAGE: &str = "usage: robotou [<folder>] [--session <name>] [--fresh] [--v
   update            install the newest build (the nightly release) over this one
     --check         only say whether there is a newer one
     --force         install it even over a local build, or the same build
+  completions       print or install shell completion
   server            the server that keeps terminals running (started when needed);
                     `robotou server` alone lists its commands";
 
@@ -103,6 +106,8 @@ struct Options {
 enum Parsed {
     Run(Options),
     Update { check: bool, force: bool },
+    Completions(Vec<String>),
+    Complete(Vec<String>),
     Print(String),
 }
 
@@ -113,6 +118,14 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String>
         fresh: false,
     };
     let mut iter = args.into_iter().peekable();
+    if iter.peek().is_some_and(|a| a == "completions") {
+        iter.next();
+        return Ok(Parsed::Completions(iter.collect()));
+    }
+    if iter.peek().is_some_and(|a| a == "__complete") {
+        iter.next();
+        return Ok(Parsed::Complete(iter.collect()));
+    }
     if iter.peek().is_some_and(|a| a == "update") {
         iter.next();
         let (mut check, mut force) = (false, false);
@@ -165,6 +178,31 @@ fn main() -> Result<()> {
     if args.first().is_some_and(|a| a == "server") {
         std::process::exit(robotou_server::cli::main(&args[1..]));
     }
+    let opts = match parse_args(args) {
+        Ok(Parsed::Run(opts)) => opts,
+        Ok(Parsed::Print(text)) => {
+            println!("{text}");
+            return Ok(());
+        }
+        Ok(Parsed::Update { check, force }) => {
+            return update::run(check, force, &mut |line| println!("{line}"));
+        }
+        Ok(Parsed::Completions(args)) => {
+            if let Err(message) = completions::command(&args) {
+                eprintln!("{message}");
+                std::process::exit(2);
+            }
+            return Ok(());
+        }
+        Ok(Parsed::Complete(args)) => {
+            completions::hidden(&args);
+            return Ok(());
+        }
+        Err(message) => {
+            eprintln!("{message}");
+            std::process::exit(2);
+        }
+    };
     let mut local_link = None;
     if let Ok(exe) = std::env::current_exe() {
         robotou_term::kept::use_server(exe.clone());
@@ -182,20 +220,6 @@ fn main() -> Result<()> {
         ));
         local_link = Some(link);
     }
-    let opts = match parse_args(std::env::args().skip(1)) {
-        Ok(Parsed::Run(opts)) => opts,
-        Ok(Parsed::Print(text)) => {
-            println!("{text}");
-            return Ok(());
-        }
-        Ok(Parsed::Update { check, force }) => {
-            return update::run(check, force, &mut |line| println!("{line}"));
-        }
-        Err(message) => {
-            eprintln!("{message}");
-            std::process::exit(2);
-        }
-    };
     // The workspace to start with: the folder given, the session named, or the last one.
     let mut next = match (&opts.folder, &opts.session) {
         (Some(_), Some(_)) => bail!(t!("give a folder or --session, not both")),
@@ -327,6 +351,15 @@ mod main_tests {
     }
 
     #[test]
+    fn usage_lists_completions_after_update() {
+        let update = USAGE.find("robotou update").unwrap();
+        let completions = USAGE.find("robotou completions").unwrap();
+        let server = USAGE.find("robotou server").unwrap();
+        assert!(update < completions && completions < server);
+        assert!(!USAGE.contains("__complete"));
+    }
+
+    #[test]
     fn parses_update() {
         let args = |list: &[&str]| parse_args(list.iter().map(|s| s.to_string()));
         assert_eq!(
@@ -344,5 +377,18 @@ mod main_tests {
             })
         );
         assert!(args(&["update", "--now"]).is_err());
+    }
+
+    #[test]
+    fn parses_completion_commands_but_keeps_the_helper_out_of_usage() {
+        assert_eq!(
+            parse_args(["completions", "bash"].map(String::from)),
+            Ok(Parsed::Completions(vec!["bash".into()]))
+        );
+        assert_eq!(
+            parse_args(["__complete", "0", "--", ""].map(String::from)),
+            Ok(Parsed::Complete(vec!["0".into(), "--".into(), "".into()]))
+        );
+        assert!(!USAGE.contains("__complete"));
     }
 }

@@ -100,13 +100,15 @@ Windows (x86_64, PowerShell), into `%LOCALAPPDATA%\Programs\robotou`, added to y
 irm https://raw.githubusercontent.com/12Tall/robotou/main/install.ps1 | iex
 ```
 
-Both install the newest `nightly` build and check its SHA-256 first. `ROBOTOU_INSTALL_DIR`
-installs elsewhere; `ROBOTOU_NO_MODIFY_PATH=1` leaves PATH and startup files alone. `robotou
-update` puts its folder on PATH the same way when it is not there. Then:
+Both install the newest `nightly` build, check its SHA-256 first, and install shell completion.
+`ROBOTOU_INSTALL_DIR` installs elsewhere; `ROBOTOU_NO_MODIFY_PATH=1` leaves PATH, completion and
+startup files alone. `robotou update` puts its folder on PATH the same way when it is not there.
+Then:
 
 ```sh
 robotou update           # install the newest build over this one (used from the next start)
 robotou update --check   # only say whether there is a newer one
+robotou completions install bash  # install completion for a particular shell
 robotou --version        # robotou 0.1.0 (7248187): the commit it was built from
 ```
 
