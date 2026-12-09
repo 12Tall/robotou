@@ -33,6 +33,7 @@ pub(super) fn popup_key(p: &mut BrowserPane, key: KeyEvent, ctx: &mut Ctx) -> Ha
 pub(super) fn popup_paste(p: &mut BrowserPane, text: &str) -> Handled {
     if let Some(edit) = p.address.as_mut() {
         insert_text(edit, text);
+        p.refresh_address_suggestions();
         return Handled::Yes;
     }
     let i = p.active;
@@ -70,10 +71,24 @@ fn insert_text(edit: &mut LineEdit, text: &str) {
 }
 
 fn address_key(p: &mut BrowserPane, key: KeyEvent, ctx: &mut Ctx) -> Handled {
+    if key.code == KeyCode::Char(' ') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        p.refresh_address_suggestions();
+        return Handled::Yes;
+    }
+    match p.address_suggestions.key(&key) {
+        robotou_core::suggest::Action::Accept(candidate) => {
+            p.address = Some(LineEdit::with_text(&candidate.value));
+            p.address_suggestions.close();
+            return Handled::Yes;
+        }
+        robotou_core::suggest::Action::Consumed => return Handled::Yes,
+        robotou_core::suggest::Action::Ignored => {}
+    }
     match key.code {
-        KeyCode::Esc => p.address = None,
+        KeyCode::Esc => p.close_address(),
         KeyCode::Enter => {
             let text = p.address.take().map(|edit| edit.text).unwrap_or_default();
+            p.address_suggestions.close();
             p.navigate_text(&text, ctx);
         }
         _ => {
@@ -81,6 +96,9 @@ fn address_key(p: &mut BrowserPane, key: KeyEvent, ctx: &mut Ctx) -> Handled {
                 .address
                 .as_mut()
                 .is_some_and(|edit| apply_line_key(edit, &key));
+            if used {
+                p.refresh_address_suggestions();
+            }
             return if used || is_text_field_key(&key) {
                 Handled::Yes
             } else {

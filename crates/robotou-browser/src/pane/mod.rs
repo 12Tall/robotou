@@ -136,6 +136,7 @@ pub struct BrowserPane {
     settings: Settings,
     /// The address bar text while the bar has focus.
     address: Option<LineEdit>,
+    address_suggestions: robotou_core::suggest::SuggestionList,
     hints: Option<Hints>,
     /// Digits typed for "go to [n]".
     pending: String,
@@ -187,6 +188,7 @@ impl BrowserPane {
             fetcher: Arc::new(Mutex::new(fetcher)),
             settings: Settings::default(),
             address: None,
+            address_suggestions: robotou_core::suggest::SuggestionList::default(),
             hints: None,
             pending: String::new(),
             strip_offset: 0,
@@ -516,13 +518,16 @@ impl BrowserPane {
         }
         self.active = i;
         self.strip_shown = None;
-        self.address = None;
+        self.close_address();
         self.hints = None;
         self.ensure_loaded(i);
     }
 
     /// Closes tab `i`. The last tab is reset to the home page instead.
     fn close_tab(&mut self, i: usize) {
+        if i == self.active {
+            self.close_address();
+        }
         if self.tabs.len() == 1 {
             let home = self.home_url();
             self.tabs[0] = PageTab::new(home.clone());
@@ -686,6 +691,32 @@ impl BrowserPane {
     fn focus_address(&mut self) {
         self.address = Some(LineEdit::with_text(&self.current_url()));
         self.hints = None;
+        self.refresh_address_suggestions();
+    }
+
+    fn close_address(&mut self) {
+        self.address = None;
+        self.address_suggestions.close();
+    }
+
+    fn refresh_address_suggestions(&mut self) {
+        let typed = self
+            .address
+            .as_ref()
+            .map(|edit| edit.text.as_str())
+            .unwrap_or("");
+        let mut values = vec![self.current_url()];
+        values.extend(self.global_history.iter().map(|item| item.url.clone()));
+        self.address_suggestions.values(
+            typed,
+            values
+                .into_iter()
+                .map(|value| robotou_core::suggest::Candidate {
+                    label: value.clone(),
+                    value,
+                    folder: false,
+                }),
+        );
     }
 }
 
@@ -801,6 +832,18 @@ impl Pane for BrowserPane {
 
     fn title(&self) -> String {
         "browser".into()
+    }
+
+    fn palette_values(&self, id: &str) -> Vec<String> {
+        if id == "browser.open" {
+            let mut values = vec![self.current_url()];
+            values.extend(self.global_history.iter().map(|item| item.url.clone()));
+            values.sort();
+            values.dedup();
+            values
+        } else {
+            Vec::new()
+        }
     }
 
     fn set_scrollbar(&mut self, part: robotou_core::ScrollbarPart, first: usize) {

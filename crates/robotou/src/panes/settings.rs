@@ -504,10 +504,11 @@ impl Pane for SettingsPane {
             area.height.saturating_sub(3),
         );
         self.editor_area = Rect::new(0, 2, body.width, body.height);
-        if let (Some(wizard), Some(dir), None) = (&self.wizard, &self.dir, &self.error) {
+        if let (Some(wizard), Some(dir), None) = (&mut self.wizard, &self.dir, &self.error) {
             Paragraph::new(wizard.lines(&wizard::keys_dir(dir)))
                 .wrap(Wrap { trim: false })
                 .render(body, buf);
+            wizard.render_suggestions(body, buf);
         } else if let Some(error) = &self.error {
             Paragraph::new(format!(
                 "{}\n\n{error}",
@@ -714,11 +715,9 @@ impl Pane for SettingsPane {
             wizard.paste(text);
             return Handled::Yes;
         }
-        if self.showing_form() {
-            if let Some(input) = &mut self.form.editing {
-                input.insert(text);
-                return Handled::Yes;
-            }
+        if self.showing_form() && self.form.editing.is_some() {
+            self.form.paste(text);
+            return Handled::Yes;
         }
         if self.document.is_some() {
             return self.editor.popup_paste(text, ctx);

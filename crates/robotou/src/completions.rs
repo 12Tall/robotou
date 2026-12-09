@@ -665,7 +665,10 @@ _robotou_context() {
     if [[ $quote != plain ]]; then
         replace_prefix=${logical:0:open}
     elif [[ $current == *:* && $COMP_WORDBREAKS == *:* && $bash_current != "$quoted_current" ]]; then
-        replace_prefix=${current%"${current##*:}"}
+        # Bash replaces its split part, except that a part made only of word breaks stays in place.
+        replace_prefix=${quoted_current%"$bash_current"}
+        [[ -z ${bash_current//:/} ]] && replace_prefix+=$bash_current
+        replace_prefix=$(_robotou_unquote "$replace_prefix")
     fi
     [[ $quote == plain && $quoted_current == '~/'* ]] && keep_tilde=1
 }
@@ -744,7 +747,8 @@ _robotou_complete() {
                 ;;
         esac
         # Put an empty quote just after what was typed, so Bash displays the names but shares no
-        # more rendered text. If their quoting is not prefix-preserving, offering nothing is safer.
+        # more rendered text. If every name must close the open quote there, list the safe data
+        # directly because letting Bash share that quote would close the argument.
         i=-1
         for candidate in "${!COMPREPLY[@]}"; do
             if [[ ${COMPREPLY[candidate]} != "$rendered_current"* ]]; then
@@ -755,6 +759,8 @@ _robotou_complete() {
             [[ $i == -1 && $rendered != "$display_marker"* ]] && i=$candidate
         done
         if ((i < 0)); then
+            printf '\n'
+            printf '%s\n' "${reply_candidates[@]}"
             COMPREPLY=()
             return
         fi

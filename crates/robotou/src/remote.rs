@@ -136,6 +136,8 @@ pub struct RemoteState {
     open_request: u64,
     /// Port forwards of the current connection.
     pub forwards: Vec<robotou_remote::forward::Forward>,
+    /// Listening ports from the last ports popup listing.
+    pub known_ports: Vec<crate::ports::Listening>,
     /// The `ssh` a workspace's files, terminals, language servers and forwards run (the
     /// connection's checks and git go through `transport`); a stand-in or a test's own config in
     /// tests.
@@ -202,6 +204,7 @@ impl RemoteState {
             opening: None,
             open_request: 0,
             forwards: Vec::new(),
+            known_ports: Vec::new(),
             ssh,
             askpass,
             deploy: crate::remote_server::ServerDeploy::default(),
@@ -1443,6 +1446,7 @@ impl App {
     fn stop_forwards(&mut self) {
         // Dropping a forward stops its listener.
         self.remote.forwards.clear();
+        self.remote.known_ports.clear();
     }
 
     /// Something that needs the host failed as if the connection were gone: check it now, so the

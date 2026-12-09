@@ -1946,8 +1946,79 @@ impl MailPane {
         Handled::Yes
     }
 
+    fn contact_values(&self) -> Vec<String> {
+        let State::Open(open) = &self.state else {
+            return Vec::new();
+        };
+        let mut values: Vec<String> = open
+            .vault
+            .accounts
+            .iter()
+            .map(|account| account.address.clone())
+            .collect();
+        let reading = match &open.view {
+            View::Read(reading) => Some(reading.as_ref()),
+            View::Compose(compose) => compose.back.as_deref(),
+            _ => None,
+        };
+        if let Some(reading) = reading {
+            values.extend(
+                reading
+                    .message
+                    .from
+                    .iter()
+                    .chain(&reading.message.to)
+                    .chain(&reading.message.cc)
+                    .chain(&reading.message.reply_to)
+                    .map(message::Mailbox::shown),
+            );
+        }
+        values.sort();
+        values.dedup();
+        values
+    }
+
+    fn account_defaults(form: &mut Form) {
+        let domains = [
+            "gmail.com",
+            "outlook.com",
+            "icloud.com",
+            "yahoo.com",
+            "fastmail.com",
+            "qq.com",
+            "163.com",
+            "aliyun.com",
+        ];
+        let presets: Vec<_> = domains
+            .iter()
+            .filter_map(|domain| account::preset(&format!("x@{domain}")))
+            .collect();
+        form.set_values(
+            IMAP_HOST,
+            presets.iter().map(|preset| preset.imap.host.clone()),
+            false,
+        );
+        form.set_values(
+            IMAP_PORT,
+            presets.iter().map(|preset| preset.imap.port.to_string()),
+            false,
+        );
+        form.set_values(
+            SMTP_HOST,
+            presets.iter().map(|preset| preset.smtp.host.clone()),
+            false,
+        );
+        form.set_values(
+            SMTP_PORT,
+            presets.iter().map(|preset| preset.smtp.port.to_string()),
+            false,
+        );
+        form.set_values(CLIENT_ID, [oauth::THUNDERBIRD_MICROSOFT.to_string()], false);
+    }
+
     fn open_key(&mut self, key: &KeyEvent) -> Handled {
         let panel = self.part == Part::Panel;
+        let contacts = self.contact_values();
         let Some(open) = self.open_mut() else {
             return Handled::No;
         };
@@ -2008,6 +2079,13 @@ impl MailPane {
             }
             View::Read(reading) => self.read_key(reading, key),
             View::Compose(mut c) => {
+                for label in [TO, CC, BCC] {
+                    c.form.set_values(label, contacts.clone(), true);
+                }
+                if c.form.focused_suggestions_open() && c.form.key(key) {
+                    open.view = View::Compose(c);
+                    return Handled::Yes;
+                }
                 if submit {
                     open.view = View::Compose(c);
                     self.send();
@@ -2036,6 +2114,18 @@ impl MailPane {
                 Handled::Yes
             }
             View::AddAccount(mut form) => {
+                form.set_values(ADDRESS, contacts.clone(), false);
+                let mut logins = contacts;
+                let address = form.get(ADDRESS).trim();
+                if !address.is_empty() {
+                    logins.push(address.to_string());
+                }
+                form.set_values(LOGIN, logins, false);
+                Self::account_defaults(&mut form);
+                if form.focused_suggestions_open() && form.key(key) {
+                    open.view = View::AddAccount(form);
+                    return Handled::Yes;
+                }
                 if submit {
                     self.submit_account(form);
                     return Handled::Yes;
@@ -3043,15 +3133,20 @@ impl Pane for MailPane {
         }
         let caret = robotou_core::caret::position(buf, content);
         if let (Some(caret), State::Open(open)) = (caret, &mut self.state) {
-            if let View::Read(reading) = &mut open.view {
-                if let Some((_, field)) = &mut reading.save {
-                    field.suggestions.render(
-                        content,
-                        Rect::new(content.x, caret.y, content.width, 1),
-                        (content.x, content.y),
-                        buf,
-                    );
-                }
+            let field = match &mut open.view {
+                View::Read(reading) => reading.save.as_mut().map(|(_, field)| field),
+                View::Compose(compose) => compose.form.focused_text_mut(),
+                View::AddAccount(form) => form.focused_text_mut(),
+                View::SigningIn(signing) => Some(&mut signing.pasted),
+                _ => None,
+            };
+            if let Some(field) = field {
+                field.suggestions.render(
+                    content,
+                    Rect::new(content.x, caret.y, content.width, 1),
+                    (content.x, content.y),
+                    buf,
+                );
             }
         }
         if let Some((part, total, shown, first)) = metrics {
@@ -3077,29 +3172,19 @@ impl Pane for MailPane {
         handled
     }
 
-    /// The folder and message lists take clicks and the wheel (a double click opens, as Enter
-    /// does); the wheel scrolls a message being read. Forms and questions take keys only.
+    /// An open field list takes clicks first. Otherwise folder and message lists take clicks and
+    /// the wheel (a double click opens, as Enter does); the wheel scrolls a message being read.
     fn handle_mouse(&mut self, ev: MouseEvent, ctx: &mut Ctx) -> Handled {
         if let State::Open(open) = &mut self.state {
-            if let View::Read(reading) = &mut open.view {
-                if let Some((_, field)) = &mut reading.save {
-                    match field.suggestions.mouse(&ev) {
-                        robotou_core::suggest::Action::Accept(candidate) => {
-                            field.set(&candidate.value);
-                            let cwd = std::env::current_dir().unwrap_or_default();
-                            if candidate.folder {
-                                field
-                                    .suggestions
-                                    .path_after_folder(&field.text, &cwd, false);
-                            } else {
-                                field.suggestions.close();
-                            }
-                            return Handled::Yes;
-                        }
-                        robotou_core::suggest::Action::Consumed => return Handled::Yes,
-                        robotou_core::suggest::Action::Ignored => {}
-                    }
-                }
+            let field = match &mut open.view {
+                View::Read(reading) => reading.save.as_mut().map(|(_, field)| field),
+                View::Compose(compose) => compose.form.focused_text_mut(),
+                View::AddAccount(form) => form.focused_text_mut(),
+                View::SigningIn(signing) => Some(&mut signing.pasted),
+                _ => None,
+            };
+            if field.is_some_and(|field| field.suggestion_mouse(&ev)) {
+                return Handled::Yes;
             }
         }
         // Each folder or message is one row whatever the width.

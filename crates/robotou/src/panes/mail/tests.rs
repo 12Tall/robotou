@@ -1018,3 +1018,114 @@ fn a_message_being_written_keeps_its_account() {
     assert_eq!(left(&mut p), ["second@example.com"]);
     assert_eq!(left(&mut sibling(&p, None)), ["second@example.com"]);
 }
+
+#[test]
+fn compose_suggestions_keep_navigation_and_take_escape_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut p = opened(dir.path());
+    let reading = Reading {
+        account: 0,
+        folder: String::new(),
+        uid_validity: 0,
+        uid: 1,
+        raw: Vec::new(),
+        message: Box::new(Message {
+            from: ["alice", "amy", "ann"]
+                .into_iter()
+                .map(|name| message::Mailbox {
+                    name: String::new(),
+                    address: format!("{name}@example.com"),
+                })
+                .collect(),
+            ..Message::default()
+        }),
+        has_page: false,
+        scroll: 0,
+        save: None,
+    };
+    p.compose(0, Draft::default(), Some(Box::new(reading)));
+
+    typed(&mut p, "a");
+    press(&mut p, KeyCode::Down);
+    press(&mut p, KeyCode::Tab);
+    let View::Compose(compose) = &mut p.open_mut().unwrap().view else {
+        panic!("not composing");
+    };
+    assert_eq!(compose.form.get(TO), "amy@example.com");
+    compose.form.set(TO, "a");
+    compose.form.set_values(
+        TO,
+        [
+            "alice@example.com".to_string(),
+            "amy@example.com".to_string(),
+        ],
+        true,
+    );
+
+    press(&mut p, KeyCode::Esc);
+    let View::Compose(compose) = &mut p.open_mut().unwrap().view else {
+        panic!("Esc bypassed the suggestion list");
+    };
+    assert!(!compose.form.focused_suggestions_open());
+}
+
+#[test]
+fn compose_suggestion_click_accepts_the_visible_address() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut p = opened(dir.path());
+    let reading = Reading {
+        account: 0,
+        folder: String::new(),
+        uid_validity: 0,
+        uid: 1,
+        raw: Vec::new(),
+        message: Box::new(Message {
+            from: ["alice", "amy"]
+                .into_iter()
+                .map(|name| message::Mailbox {
+                    name: String::new(),
+                    address: format!("{name}@example.com"),
+                })
+                .collect(),
+            ..Message::default()
+        }),
+        has_page: false,
+        scroll: 0,
+        save: None,
+    };
+    p.compose(0, Draft::default(), Some(Box::new(reading)));
+    typed(&mut p, "a");
+    let area = Rect::new(0, 0, 80, 15);
+    let mut buf = Buffer::empty(area);
+    p.render(area, &mut buf, true, &mut Vec::new());
+    let needle: Vec<char> = "amy@example.com".chars().collect();
+    let (column, row) = (0..area.height)
+        .find_map(|row| {
+            let cells: Vec<char> = (0..area.width)
+                .map(|column| buf[(column, row)].symbol().chars().next().unwrap_or(' '))
+                .collect();
+            cells
+                .windows(needle.len())
+                .position(|window| window == needle)
+                .map(|column| (column as u16, row))
+        })
+        .expect("amy suggestion is visible");
+
+    p.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Down(ratatui::crossterm::event::MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut Ctx::new(),
+    );
+
+    let State::Open(open) = &p.state else {
+        panic!("mail is not open");
+    };
+    let View::Compose(compose) = &open.view else {
+        panic!("not composing");
+    };
+    assert_eq!(compose.form.get(TO), "amy@example.com");
+}
