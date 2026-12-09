@@ -380,6 +380,7 @@ impl FilesPane {
 
     /// Selects `path` once its containing folders have loaded.
     pub fn reveal(&mut self, path: PathBuf) {
+        self.tree.include_path(&path);
         if let Some(dir) = path.parent().filter(|dir| dir.starts_with(self.root())) {
             self.tree.set_expanded(dir, true);
         }
@@ -432,8 +433,8 @@ impl FilesPane {
             }
         }
         if !self.tree.is_loading() {
-            self.restore_selection = None;
-            if !rows.iter().any(|r| r.path == self.selected) {
+            let requested_missing = self.restore_selection.take().is_some();
+            if requested_missing || !rows.iter().any(|r| r.path == self.selected) {
                 self.selected = self.root().to_path_buf();
             }
             let existing: HashSet<PathBuf> = self
@@ -546,8 +547,12 @@ impl FilesPane {
                 self.selected = row.path.clone();
                 if self.is_parent_row(&row) {
                     self.dragging = None;
-                    if !ctrl && !shift && ctx.double_click() {
-                        ctx.run("workspace.parent", Vec::new());
+                    if !ctrl && !shift {
+                        if ctx.double_click() {
+                            ctx.run("workspace.parent", Vec::new());
+                        } else {
+                            ctx.run("workspace.parent_selected", Vec::new());
+                        }
                     }
                     return Handled::Yes;
                 }
@@ -737,8 +742,10 @@ impl FilesPane {
                 }
             }
             KeyCode::Backspace => {
-                if current.path == self.root() && self.has_parent {
-                    self.selected = self.parent_path();
+                if current.path == self.root() {
+                    if self.has_parent {
+                        self.selected = self.parent_path();
+                    }
                 } else if !self.is_parent_row(current) {
                     let parent = current.path.parent().unwrap_or(self.root());
                     self.selected = parent.to_path_buf();
@@ -2271,6 +2278,7 @@ mod tests {
             KeyCode::Char('n'),
             KeyCode::Char('N'),
             KeyCode::F(4),
+            KeyCode::Char('p'),
         ] {
             let requests = press(&mut pane, code);
             assert!(
@@ -2305,8 +2313,32 @@ mod tests {
     fn a_workspace_top_has_no_parent_row() {
         let project = Project::new("no-parent");
         let backend = Arc::new(LocalBackend::new(&project.0));
-        let pane = ready(FilesPane::with_remote_backend(&project.0, backend, false));
+        let mut pane = ready(FilesPane::with_remote_backend(&project.0, backend, false));
         assert_ne!(pane.rows()[0].name, "..");
+        press(&mut pane, KeyCode::Backspace);
+        assert_eq!(
+            pane.selected, project.0,
+            "the selection stays on a drawn row"
+        );
+    }
+
+    #[test]
+    fn a_requested_ignored_selection_is_the_only_ignored_entry_included() {
+        let project = Project::new("parent-ignored-selection");
+        std::fs::create_dir(project.0.join("another-ignored")).unwrap();
+        std::fs::write(project.0.join(".gitignore"), "target/\nanother-ignored/\n").unwrap();
+        let mut pane = ready(FilesPane::new(&project.0));
+
+        pane.reveal(project.0.join("target"));
+        settle(&mut pane);
+
+        assert_eq!(pane.selected, project.0.join("target"));
+        let names: Vec<String> = pane.rows().into_iter().map(|row| row.name).collect();
+        assert!(names.iter().any(|name| name == "target"), "{names:?}");
+        assert!(
+            names.iter().all(|name| name != "another-ignored"),
+            "{names:?}"
+        );
     }
 
     #[test]
@@ -2321,6 +2353,35 @@ mod tests {
         );
         settle(&mut pane);
         assert_eq!(pane.selected, project.0.join("src"));
+    }
+
+    #[test]
+    fn a_missing_requested_selection_overrides_the_sessions_selection_with_the_root() {
+        let project = Project::new("missing-parent-selection");
+        let state = serde_json::json!({
+            "root": project.0.to_string_lossy(),
+            "selected": "README.md",
+        });
+        let mut pane = ready(FilesPane::from_state(&state));
+        assert_eq!(pane.selected, project.0.join("README.md"));
+
+        pane.reveal(project.0.join("gone"));
+        settle(&mut pane);
+
+        assert_eq!(pane.selected, project.0);
+    }
+
+    #[test]
+    fn a_requested_git_folder_stays_hidden_and_selects_the_root() {
+        let project = Project::new("hidden-git-selection");
+        std::fs::create_dir(project.0.join(".git")).unwrap();
+        let mut pane = ready(FilesPane::new(&project.0));
+
+        pane.reveal(project.0.join(".git"));
+        settle(&mut pane);
+
+        assert_eq!(pane.selected, project.0);
+        assert!(pane.rows().iter().all(|row| row.name != ".git"));
     }
 
     #[test]

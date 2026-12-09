@@ -825,14 +825,23 @@ impl App {
     /// `remote open <profile id or destination> [root]`: connects and opens `root` (`~/…` and
     /// relative folders are in the home folder), else the profile's root, or the home folder of
     /// a destination that no profile names.
-    pub(crate) fn remote_open_at(&mut self, target: &str, root: Option<String>) {
+    pub(crate) fn remote_open_at(&mut self, target: &str, root: Option<String>) -> bool {
+        self.remote_open_with_selection(target, root, None)
+    }
+
+    fn remote_open_with_selection(
+        &mut self,
+        target: &str,
+        root: Option<String>,
+        select: Option<String>,
+    ) -> bool {
         if self.replace_is_applying() {
             self.notify(t!("replacements are still being applied"));
-            return;
+            return false;
         }
         if let Err(message) = self.remote_workspace_ready_to_replace() {
             self.notify(message);
-            return;
+            return false;
         }
         self.remote.cancel_opening();
         let terminals = std::mem::take(&mut self.remote.reopen_terminals);
@@ -842,7 +851,7 @@ impl App {
                 PendingOpen {
                     key: profile.id.clone(),
                     root: Some(profile.root.clone()),
-                    select: None,
+                    select: select.clone(),
                     terminals,
                 },
             ),
@@ -851,7 +860,7 @@ impl App {
                 PendingOpen {
                     key: target.to_string(),
                     root: None,
-                    select: None,
+                    select,
                     terminals,
                 },
             ),
@@ -871,17 +880,17 @@ impl App {
         }
         self.remote.pending_open = Some(pending);
         self.open_pending_workspace();
+        true
     }
 
-    /// Opens a parent on the same host, through [`App::remote_open_at`], and selects its child.
-    pub(crate) fn remote_open_parent_at(&mut self, target: &str, root: String, child: String) {
-        self.remote_open_at(target, Some(root));
-        if let Some(pending) = &mut self.remote.pending_open {
-            pending.select = Some(child.clone());
-        }
-        if let Some(opening) = &mut self.remote.opening {
-            opening.pending.select = Some(child);
-        }
+    /// Opens a parent on the same host and selects its child as part of that opening.
+    pub(crate) fn remote_open_parent_at(
+        &mut self,
+        target: &str,
+        root: String,
+        child: String,
+    ) -> bool {
+        self.remote_open_with_selection(target, Some(root), Some(child))
     }
 
     /// Connects to `destination`, replacing (and cancelling) any earlier connection. A remote

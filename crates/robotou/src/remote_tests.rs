@@ -2846,6 +2846,46 @@ fn closing_a_remote_workspace_is_refused_while_replacements_are_applied() {
 }
 
 #[test]
+fn a_refused_parent_does_not_retarget_an_opening_already_in_progress() {
+    let (host, mut app) = test_workspace("parent-refused-opening");
+    std::fs::create_dir(host.root.join("p")).unwrap();
+    std::fs::write(host.root.join("README.md"), "needle\n").unwrap();
+    app.remote.open_files = open_host_files_at_any_root;
+    host.list_started.store(false, Ordering::SeqCst);
+    host.hold_lists.store(true, Ordering::SeqCst);
+    assert!(app.remote_open_at("dev", Some("/home/deb/other".into())));
+    wait_until(&mut app, "the other root listing did not start", |_| {
+        host.list_started.load(Ordering::SeqCst)
+    });
+
+    remote_replace_preview(&mut app, "needle", "pin");
+    host.store_started.store(false, Ordering::SeqCst);
+    host.hold_saves.store(true, Ordering::SeqCst);
+    app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+    wait_until(&mut app, "the replace write did not start", |_| {
+        host.store_started.load(Ordering::SeqCst)
+    });
+
+    app.execute("workspace.parent", Vec::new()).unwrap();
+    assert!(message(&app).contains("replacements are still being applied"));
+
+    host.hold_saves.store(false, Ordering::SeqCst);
+    wait_remote_replace_apply(&mut app);
+    host.hold_lists.store(false, Ordering::SeqCst);
+    settle(&mut app);
+    settle_files(&mut app);
+
+    assert_eq!(
+        app.remote
+            .workspace
+            .as_ref()
+            .map(|workspace| workspace.root.as_str()),
+        Some("/home/deb/other")
+    );
+    assert_eq!(app.panes[&app.docks.files].save_state()["selected"], "");
+}
+
+#[test]
 fn replace_on_a_host_without_search_says_what_project_find_says() {
     let (host, mut app) = test_workspace("replace-no-search");
     host.can_search.store(false, Ordering::SeqCst);
