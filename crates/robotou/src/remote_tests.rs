@@ -9413,13 +9413,16 @@ fn make_database(path: &std::path::Path) {
 fn database_rows(path: &std::path::Path) -> usize {
     let start = Instant::now();
     loop {
-        let db = robotou_sql::Database::open(path, robotou_sql::OpenMode::ReadOnly).unwrap();
         let query = "SELECT name FROM items ORDER BY name";
-        match db.execute(query, Arc::new(AtomicBool::new(false))) {
+        // Opening reads the schema, so it can find the database locked too.
+        let read = robotou_sql::Database::open(path, robotou_sql::OpenMode::ReadOnly)
+            .and_then(|db| db.execute(query, Arc::new(AtomicBool::new(false))));
+        match read {
             Ok(result) => return result.rows.len(),
             // The app may be committing, which takes a while on a slow disk.
             Err(e) if format!("{e:#}").contains("database is locked") => {
                 assert!(start.elapsed() < Duration::from_secs(10), "{e:#}");
+                std::thread::sleep(Duration::from_millis(10));
             }
             Err(e) => panic!("{e:#}"),
         }
