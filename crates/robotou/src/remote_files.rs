@@ -653,6 +653,7 @@ impl App {
 
     /// Before a remote workspace is replaced, every pane must let go of its copies too.
     pub(crate) fn remote_workspace_ready_to_replace(&mut self) -> Result<(), String> {
+        self.prepare_previews_to_close_before(std::time::Instant::now() + crate::remote::QUIT_WAIT);
         self.remote_file_ops_ready_to_leave()?;
         let Some(ws) = self.remote.workspace.as_ref() else {
             return Ok(());
@@ -913,7 +914,13 @@ impl App {
     fn show_remote_copy(&mut self, path: &Path) {
         let path = normalize_local_path(path);
         let arg = path.to_string_lossy().into_owned();
-        self.show_in_editor("editor.open_remote_copy", vec![arg]);
+        if crate::preview::previews_on_open(&path) {
+            if let Err(message) = self.preview_file_command(std::slice::from_ref(&arg)) {
+                self.notify(message);
+            }
+        } else {
+            self.show_in_editor("editor.open_remote_copy", vec![arg]);
+        }
     }
 
     fn show_remote_copy_at(&mut self, path: &Path, line: u32, col: u32) {

@@ -782,6 +782,7 @@ fn fixed() -> Vec<(&'static str, Vec<Fixed>)> {
             ],
         ),
         ("Web", vec![("browser", "search_url", Control::Text, "")]),
+        ("File previews", vec![]),
         (
             "Vault",
             vec![("vault", "remember", Control::Toggle, "true")],
@@ -858,6 +859,12 @@ fn rows(table: &toml::Table, text: &str) -> Vec<Row> {
                 "Set up an agent provider…",
                 String::new(),
                 Button::Command("settings.providers"),
+            ));
+        } else if heading == "File previews" {
+            out.push(Row::Button(
+                "Edit extension commands in config.toml…",
+                String::new(),
+                Button::Command("settings.config"),
             ));
         }
     }

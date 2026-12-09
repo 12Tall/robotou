@@ -8,10 +8,30 @@ use std::path::Path;
 #[cfg(any(test, feature = "testing"))]
 use std::process::Child;
 
+/// How a started program ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessExit {
+    pub code: Option<u32>,
+    pub error: Option<String>,
+}
+
+impl ProcessExit {
+    pub fn success(&self) -> bool {
+        self.code == Some(0) && self.error.is_none()
+    }
+}
+
 /// How a started program is watched and stopped.
 pub trait Process: Send {
     /// Whether it has ended.
     fn ended(&mut self) -> io::Result<bool>;
+    /// How it ended, when that is available. Older process handles only report completion.
+    fn exit(&mut self) -> io::Result<Option<ProcessExit>> {
+        Ok(self.ended()?.then_some(ProcessExit {
+            code: Some(0),
+            error: None,
+        }))
+    }
     /// Stops it now (and waits for it where that is possible).
     fn kill(&mut self);
 }
@@ -20,6 +40,15 @@ pub trait Process: Send {
 impl Process for Child {
     fn ended(&mut self) -> io::Result<bool> {
         self.try_wait().map(|status| status.is_some())
+    }
+
+    fn exit(&mut self) -> io::Result<Option<ProcessExit>> {
+        self.try_wait().map(|status| {
+            status.map(|status| ProcessExit {
+                code: status.code().and_then(|code| u32::try_from(code).ok()),
+                error: (!status.success()).then(|| status.to_string()),
+            })
+        })
     }
 
     fn kill(&mut self) {
