@@ -36,6 +36,8 @@ pub enum PaneKind {
     Usages,
     /// A preview of replacements across project files.
     Replace,
+    /// Read-only text preview of a file converted by host tools.
+    Preview,
     /// Text-mode web browser with page tabs.
     Browser,
     /// SQLite connection, query draft and results.
@@ -70,6 +72,7 @@ impl PaneKind {
             PaneKind::Problems => "problems",
             PaneKind::Usages => "usages",
             PaneKind::Replace => "replace",
+            PaneKind::Preview => "preview",
             PaneKind::Browser => "browser",
             PaneKind::Sql => "sql",
             PaneKind::SqlPanel => "db",
@@ -93,6 +96,7 @@ impl PaneKind {
             PaneKind::Terminal => "term",
             PaneKind::Agent => "agent",
             PaneKind::Problems => "problems",
+            PaneKind::Preview => "file",
             PaneKind::Browser => "web",
             PaneKind::Sql | PaneKind::SqlPanel => "sql",
             PaneKind::Settings => "settings",
@@ -739,6 +743,10 @@ pub trait Pane {
     }
     /// Drops work that has not started when closing this pane is requested.
     fn prepare_close(&mut self) {}
+    /// Stops work before leaving, waiting no later than `deadline` for cleanup.
+    fn prepare_close_before(&mut self, _deadline: std::time::Instant) {
+        self.prepare_close();
+    }
     /// The file of the active editor buffer and its cursor line (from 1); `None` when the
     /// pane is not an editor or the buffer has no file.
     fn active_file(&self) -> Option<(std::path::PathBuf, usize)> {

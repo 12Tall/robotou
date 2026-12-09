@@ -159,6 +159,7 @@ pub fn start(
         app.load_plugins(crate::plugins::Plugins::at(&config, &data, &config_text));
     }
     app.run_command("browser.configure", vec![config_text.clone()]);
+    app.run_command("preview.configure", vec![config_text.clone()]);
     app.run_command(
         "agent.configure",
         vec![root.to_string_lossy().into_owned(), config_text],
@@ -337,9 +338,16 @@ impl App {
 
     /// Captures the whole state: tabs, layouts, docks and every pane's saved state.
     pub fn capture(&self) -> SessionFile {
+        let preview_ids: HashSet<PaneId> = self
+            .panes
+            .iter()
+            .filter(|(_, pane)| pane.kind() == PaneKind::Preview)
+            .map(|(id, _)| *id)
+            .collect();
         let mut records: Vec<PaneRecord> = self
             .panes
             .iter()
+            .filter(|(id, _)| !preview_ids.contains(id))
             .map(|(id, pane)| PaneRecord {
                 id: *id,
                 kind: pane.kind(),
@@ -350,8 +358,25 @@ impl App {
                     .unwrap_or_else(|| pane.save_state()),
             })
             .collect();
+        let mut file = SessionFile::capture(&self.ws, Vec::new());
+        for tab in &mut file.tabs {
+            for id in &preview_ids {
+                if tab.layout.contains(*id) && !tab.layout.remove(*id) {
+                    records.push(PaneRecord {
+                        id: *id,
+                        kind: PaneKind::Editor,
+                        state: serde_json::Value::Null,
+                    });
+                }
+            }
+            if !tab.layout.contains(tab.focus) {
+                if let Some(first) = tab.layout.pane_ids().first().copied() {
+                    tab.focus = first;
+                }
+            }
+        }
         records.sort_by_key(|r| r.id);
-        let mut file = SessionFile::capture(&self.ws, records);
+        file.panes = records;
         file.reopen = self.remote_reopen();
         file
     }
