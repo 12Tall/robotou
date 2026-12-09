@@ -27,7 +27,7 @@ Alt+F12 for the terminal. Panes are separated by a line; the focused pane's titl
 | Hide every panel (editor only); again brings them back | Ctrl+Shift+F12 (`panels`) |
 | Recent files (in the editor) | Ctrl+E |
 | Open a folder, a host, a recent workspace or a session | Alt+O (`workspaces`), or the File menu |
-| Open a folder | `workspace open <folder>` (folders are offered as you type) |
+| Open a folder / its parent | `workspace open <folder>` / `workspace parent` (folders are offered as you type) |
 | What you changed: this file (unsaved edits, then since the last commit), or everything | Alt+D (`changes`); again on the diff for every file |
 | Save session | `session save [session]` |
 | Quit, ending its terminals | `quit` (editor: Ctrl+Shift+Q or Alt+Q) |
@@ -226,20 +226,25 @@ lines are clickable), or Alt+O, which lists:
 - the sessions saved under a name (`session save <name>`); Del twice deletes one.
 
 Each local folder has a session of its own, so its tabs, open files and panels come back when it
-is opened again. Switching saves the session of the one you leave (unsaved files are asked about
-first, as on quit). `robotou <folder>` starts in a folder; a plain `robotou` starts with the last
+is opened again. `workspace parent` opens the folder above the current local or remote workspace;
+the same action is the `..` row at the top of the files panel. Switching saves the session of the
+one you leave (unsaved files are asked about first, as on quit). `robotou <folder>` starts in a folder; a plain `robotou` starts with the last
 workspace; `robotou --session <name>` with a named session. The recent list is kept in
 `<data>/recent.json`.
 
 ### Files panel
 
-↑↓ choose, ←/→ fold and unfold, Enter opens a file (or folds a folder), `r` or F5 reads the tree
+The first row is `..` when the workspace has a known parent; Enter or a double click opens that
+parent as the workspace, and selects the folder you came from. At `/`, a drive or a share there is
+no `..`. Backspace selects the folder holding an entry, and on the top folder selects `..`; it never
+opens anything. ↑↓ choose, ←/→ fold and unfold, Enter opens a file (or folds a folder), `r` or F5 reads the tree
 again. Space marks or unmarks the chosen entry and moves down; Shift+↑/↓ extends the marks in
 either direction, Ctrl+A marks the shown entries in its folder, and Esc clears marks. Ctrl+click
 toggles a mark and Shift+click marks from the selected entry. A plain click clears marks; pressing
 a marked entry can instead drag all marked entries, and releasing without dragging clears them.
-Marked rows have a `✓`, and the panel title counts marks even inside folded folders. Marks follow
-their paths through refreshes and are not saved in the session. Enter opens all marked files
+Marked rows have a `✓`, and the panel title counts marks even inside folded folders. `..` is not
+an entry: it cannot be marked or used by file operations. Marks follow their paths through
+refreshes and are not saved in the session. Enter opens all marked files
 (folders are skipped, and more than 20 files asks again).
 
 With marks, Delete, `m`, `d`, dragging and the right-click menu act only on the marked entries;
