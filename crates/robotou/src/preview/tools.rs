@@ -1252,11 +1252,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("x.pdf");
         fs::write(&path, b"%PDF-1.4\n").unwrap();
+        // Not an empty PATH: Windows also looks in the PATH of this process.
         let source = Source::local(
             path,
-            direct_spawner(Some(dir.path().as_os_str().to_os_string())),
+            Arc::new(|_, _| Err(io::Error::from(io::ErrorKind::NotFound))),
         );
         let error = convert(&source, &Settings::default(), &AtomicBool::new(false)).unwrap_err();
-        assert!(error.contains("poppler") && error.contains("MuPDF"));
+        assert!(
+            error.contains("poppler") && error.contains("MuPDF"),
+            "{error}"
+        );
     }
 }
