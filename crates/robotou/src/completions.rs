@@ -41,18 +41,59 @@ impl Shell {
     }
 }
 
+/// The kinds of candidates, in the order the shells list them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Group {
+    Commands,
+    Options,
+    Sessions,
+    Recent,
+    Folders,
+    Terminals,
+    Shells,
+}
+
+impl Group {
+    /// The heading zsh shows above the group, and the tag it groups by.
+    fn heading(self) -> String {
+        match self {
+            Group::Commands => t!("commands"),
+            Group::Options => t!("options"),
+            Group::Sessions => t!("saved sessions"),
+            Group::Recent => t!("recent workspaces"),
+            Group::Folders => t!("folders"),
+            Group::Terminals => t!("terminals"),
+            Group::Shells => t!("shells"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Candidate {
     value: String,
     description: String,
+    group: Group,
 }
 
 impl Candidate {
+    /// An option when it starts with `-`, else a command; [`Candidate::in_group`] says otherwise.
     fn new(value: impl Into<String>, description: impl Into<String>) -> Self {
+        let value = value.into();
+        let group = if value.starts_with('-') {
+            Group::Options
+        } else {
+            Group::Commands
+        };
         Self {
-            value: value.into(),
+            value,
             description: description.into(),
+            group,
         }
+    }
+
+    fn in_group(mut self, group: Group) -> Self {
+        self.group = group;
+        self
     }
 }
 
@@ -98,6 +139,12 @@ pub fn command(args: &[String]) -> Result<(), String> {
 
 /// Handles hidden `robotou __complete <position> -- <words...>` without errors or side effects.
 pub fn hidden(args: &[String]) {
+    // Scripts from this version ask for a third column, the group's heading; older installed
+    // scripts read two.
+    let (groups, args) = match args.first().map(String::as_str) {
+        Some("--groups") => (true, &args[1..]),
+        _ => (false, args),
+    };
     let Some(position) = args.first().and_then(|p| p.parse::<usize>().ok()) else {
         return;
     };
@@ -108,7 +155,13 @@ pub fn hidden(args: &[String]) {
     let current = words.get(position).map_or("", String::as_str);
     let data = runtime_data(words, position, current);
     for candidate in candidates(words, position, &data) {
-        if safe(&candidate.value) && safe(&candidate.description) {
+        if !(safe(&candidate.value) && safe(&candidate.description)) {
+            continue;
+        }
+        if groups {
+            let heading = candidate.group.heading();
+            println!("{}\t{}\t{heading}", candidate.value, candidate.description);
+        } else {
             println!("{}\t{}", candidate.value, candidate.description);
         }
     }
@@ -273,6 +326,8 @@ fn candidates(words: &[String], position: usize, data: &CompletionData) -> Vec<C
     found.retain(|candidate| candidate.value.starts_with(current));
     let mut seen = HashSet::new();
     found.retain(|candidate| seen.insert(candidate.value.clone()));
+    // Stable: each group keeps its own order.
+    found.sort_by_key(|candidate| candidate.group);
     found
 }
 
@@ -318,17 +373,15 @@ fn root_candidates(
             Candidate::new("server", t!("kept terminal server")),
             Candidate::new("completions", t!("shell completion")),
         ]);
-        found.extend(
-            data.places
-                .iter()
-                .map(|path| Candidate::new(workspaces::tilde(path), t!("recent workspace"))),
-        );
+        found.extend(data.places.iter().map(|path| {
+            Candidate::new(workspaces::tilde(path), t!("recent workspace")).in_group(Group::Recent)
+        }));
     }
     found.extend(
         data.folders
             .iter()
             .cloned()
-            .map(|folder| Candidate::new(folder, t!("folder"))),
+            .map(|folder| Candidate::new(folder, t!("folder")).in_group(Group::Folders)),
     );
     found
 }
@@ -363,7 +416,7 @@ fn session_candidates(data: &CompletionData) -> Vec<Candidate> {
                 || session.saved.map_or_else(|| t!("saved session"), saved_age),
                 workspaces::tilde,
             );
-            Candidate::new(session.name.clone(), description)
+            Candidate::new(session.name.clone(), description).in_group(Group::Sessions)
         })
         .collect()
 }
@@ -417,7 +470,7 @@ fn server_candidates(
             .folders
             .iter()
             .cloned()
-            .map(|folder| Candidate::new(folder, t!("folder")))
+            .map(|folder| Candidate::new(folder, t!("folder")).in_group(Group::Folders))
             .collect();
     }
     if word_before(words, position) == Some("--shell") {
@@ -461,7 +514,10 @@ fn server_candidates(
         Some("attach" | "kill") if !command_has_argument(rest, command.unwrap()) => data
             .terminals
             .iter()
-            .map(|terminal| Candidate::new(terminal.name.clone(), terminal.folder.clone()))
+            .map(|terminal| {
+                Candidate::new(terminal.name.clone(), terminal.folder.clone())
+                    .in_group(Group::Terminals)
+            })
             .collect(),
         _ => Vec::new(),
     }
@@ -518,7 +574,7 @@ fn completions_candidates(words: &[String], position: usize, current: &str) -> V
 fn shell_candidates() -> Vec<Candidate> {
     SHELLS
         .into_iter()
-        .map(|shell| Candidate::new(shell, t!("shell")))
+        .map(|shell| Candidate::new(shell, t!("shell")).in_group(Group::Shells))
         .collect()
 }
 
@@ -711,7 +767,9 @@ _robotou_complete() {
         esac
         COMPREPLY+=("$rendered")
         reply_directories+=("$is_directory")
-    done < <(command robotou __complete "$((cword - 1))" -- "${request_words[@]:1}" 2>/dev/null)
+    done < <(command robotou __complete --groups "$((cword - 1))" -- "${request_words[@]:1}" 2>/dev/null)
+    # The list comes grouped (commands, options, sessions, folders, ...): keep that order.
+    compopt -o nosort 2>/dev/null
     if [[ ${#COMPREPLY[@]} -gt 1 ]]; then
         common=${reply_candidates[0]}
         for candidate in "${reply_candidates[@]:1}"; do
@@ -783,18 +841,31 @@ complete -F _robotou_complete robotou
 const ZSH: &str = r#"# robotou completion
 (( $+functions[compdef] )) || { autoload -Uz compinit && compinit }
 _robotou() {
-    local row candidate description
+    local row candidate rest description group current_group
     local -a rows candidates descriptions
-    rows=("${(@f)$(command robotou __complete "$((CURRENT - 2))" -- "${(@)words[2,-1]}" 2>/dev/null)}")
+    rows=("${(@f)$(command robotou __complete --groups "$((CURRENT - 2))" -- "${(@)words[2,-1]}" 2>/dev/null)}")
+    # Rows come grouped; each group is added under its heading, in the order given.
+    _robotou_add_group() {
+        (( ${#candidates} )) || return
+        # compadd quotes metacharacters unless -Q asks it not to.
+        compadd -V "$current_group" -X "$current_group" -f -d descriptions -- "${candidates[@]}"
+        candidates=()
+        descriptions=()
+    }
     for row in "${rows[@]}"; do
         [[ "$row" == *$'\t'* ]] || continue
         candidate="${row%%$'\t'*}"
-        description="${row#*$'\t'}"
+        rest="${row#*$'\t'}"
+        description="${rest%%$'\t'*}"
+        group="${rest#*$'\t'}"
+        if [[ "$group" != "$current_group" ]]; then
+            _robotou_add_group
+            current_group="$group"
+        fi
         candidates+=("$candidate")
         descriptions+=("$description")
     done
-    # compadd quotes metacharacters unless -Q asks it not to.
-    compadd -f -d descriptions -- "${candidates[@]}"
+    _robotou_add_group
 }
 compdef _robotou robotou
 "#;
@@ -813,8 +884,9 @@ function __robotou_complete
     set -l current (commandline -ct)
     command robotou __complete (count $before) -- $before "$current" $after 2>/dev/null
 end
-# fish escapes completion candidates when it inserts them into the command line.
-complete -c robotou -f -a '(__robotou_complete)'
+# fish escapes completion candidates when it inserts them into the command line. -k keeps the
+# grouped order robotou gives (commands, options, sessions, folders, ...).
+complete -c robotou -f -k -a '(__robotou_complete)'
 "#;
 
 const POWERSHELL: &str = r#"# robotou completion
@@ -840,11 +912,13 @@ Register-ArgumentCompleter -Native -CommandName robotou -ScriptBlock {
         $words = @($words | ForEach-Object { if ($_ -eq '') { '""' } else { $_ } })
     }
     $command = $elements[0].Value
-    & $command __complete $position -- @words 2>$null | ForEach-Object {
-        $tab = $_.IndexOf("`t")
-        if ($tab -ge 0) {
-            $candidate = $_.Substring(0, $tab)
-            $description = $_.Substring($tab + 1)
+    # The rows come grouped, and PowerShell keeps their order.
+    & $command __complete --groups $position -- @words 2>$null | ForEach-Object {
+        $parts = $_.Split("`t")
+        if ($parts.Count -ge 2) {
+            $candidate = $parts[0]
+            $description = $parts[1]
+            if ($parts.Count -ge 3) { $description = $parts[2] + ': ' + $description }
             # Single-quoted PowerShell strings are verbatim; doubled quotes stay data.
             $completion = $candidate
             if ($candidate -notmatch '^[A-Za-z0-9_./\\:-]+$') {
@@ -1212,6 +1286,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn candidates_come_grouped_commands_then_recent_workspaces_then_folders() {
+        let words = vec![String::new()];
+        let found = candidates(&words, 0, &data());
+        let groups: Vec<Group> = found.iter().map(|candidate| candidate.group).collect();
+        let mut sorted = groups.clone();
+        sorted.sort();
+        assert_eq!(groups, sorted);
+        assert_eq!(
+            found.iter().map(|c| c.value.as_str()).collect::<Vec<_>>(),
+            [
+                "update",
+                "server",
+                "completions",
+                "/recent/app",
+                "alpha/",
+                "a space/"
+            ]
+        );
+        assert_eq!(found[3].group, Group::Recent);
+        assert_eq!(found[4].group, Group::Folders);
+    }
+
     fn values(words: &[&str], position: usize) -> Vec<String> {
         candidates(
             &words
@@ -1257,7 +1354,7 @@ mod tests {
         );
         assert_eq!(
             values(&["completions", ""], 1),
-            ["bash", "zsh", "fish", "powershell", "install"]
+            ["install", "bash", "zsh", "fish", "powershell"]
         );
         assert_eq!(values(&["completions", "install", ""], 2), SHELLS);
     }

@@ -238,7 +238,11 @@ on Windows), or give it explicitly, such as `robotou completions install bash`. 
 as the command says. `robotou completions bash|zsh|fish|powershell` prints the script instead.
 
 Tab completes robotou's commands and options, recent local workspaces, folders, saved sessions,
-and the terminal names accepted by `robotou server attach` and `kill`.
+and the terminal names accepted by `robotou server attach` and `kill`. They are listed in groups:
+commands, options, saved sessions, recent workspaces, folders, terminals and shells. zsh shows
+each group under its heading, PowerShell names the group in the tooltip, and bash and fish keep
+the group order. A completion installed by an older robotou keeps working; install again to get
+the groups.
 
 ### Workspaces
 
