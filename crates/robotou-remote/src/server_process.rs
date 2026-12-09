@@ -915,6 +915,7 @@ mod tests {
                 &Frame::json(
                     Kind::Welcome,
                     &Welcome {
+                        commit: None,
                         version: VERSION,
                         server: "old".into(),
                         error: None,
@@ -990,6 +991,7 @@ mod tests {
                 &Frame::json(
                     Kind::Welcome,
                     &Welcome {
+                        commit: None,
                         version: VERSION,
                         server: "test".into(),
                         error: None,

@@ -465,6 +465,9 @@ fn hex(bytes: &[u8]) -> String {
 pub struct UpdateSettings {
     pub check: bool,
     pub auto: bool,
+    /// After connecting to a host, update its robotou server when it is older than the newest
+    /// build (only when it runs no terminals; else it is offered).
+    pub server: bool,
 }
 
 impl Default for UpdateSettings {
@@ -472,6 +475,7 @@ impl Default for UpdateSettings {
         UpdateSettings {
             check: true,
             auto: false,
+            server: true,
         }
     }
 }
@@ -492,7 +496,13 @@ pub fn settings_from_toml(text: &str) -> Result<UpdateSettings, String> {
         match key.as_str() {
             "check" => settings.check = on,
             "auto" => settings.auto = on,
-            _ => return Err(t!("[update] has no setting {key} (check, auto)", key)),
+            "server" => settings.server = on,
+            _ => {
+                return Err(t!(
+                    "[update] has no setting {key} (check, auto, server)",
+                    key
+                ))
+            }
         }
     }
     Ok(settings)
@@ -682,7 +692,8 @@ mod tests {
             settings_from_toml("[update]\ncheck = false\nauto = true\n").unwrap(),
             UpdateSettings {
                 check: false,
-                auto: true
+                auto: true,
+                server: true
             }
         );
         assert!(settings_from_toml("[update]\nauto = \"yes\"\n").is_err());

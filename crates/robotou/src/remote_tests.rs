@@ -9201,6 +9201,7 @@ fn frozen_host_link() -> (
             &Frame::json(
                 Kind::Welcome,
                 &Welcome {
+                    commit: None,
                     version: VERSION,
                     server: String::new(),
                     error: None,
@@ -9703,6 +9704,7 @@ fn ending_a_shown_host_session_drains_slow_accepted_input_before_killing() {
             &Frame::json(
                 Kind::Welcome,
                 &Welcome {
+                    commit: None,
                     version: VERSION,
                     server: String::new(),
                     error: None,
@@ -11547,4 +11549,95 @@ fn a_console_under_the_resolved_cache_name_refuses_sql_during_a_delete() {
     open_writable_console(&mut app, &real);
     start_held_delete(&mut app, &host, &copy);
     assert_sql_refused_during_delete(&mut app, &host, &copy);
+}
+
+static AUTO_UPDATES: AtomicUsize = AtomicUsize::new(0);
+static LEFT_ALONE_INSTALLS: AtomicUsize = AtomicUsize::new(0);
+
+/// An app whose host's server was built from `old` while the newest nightly is `new1234`, and
+/// runs `terminals` terminals.
+fn app_with_an_older_server(tag: &str, busy: bool) -> App {
+    new_host(tag);
+    let (mut app, _) = app_with(probe_ok());
+    app.remote.open_files = open_host_files;
+    app.remote.cache_base = Some(scratch(&format!("{tag}-cache")));
+    app.remote.linker = Some(Arc::new(|_, _, _| Ok(Some(unreachable_link()))));
+    app.remote.deploy.auto = true;
+    app.remote.deploy.host_commit = |_| Some("old".into());
+    app.remote.deploy.latest = |_| Ok(("new1234abcdef".into(), "new1234".into()));
+    app.remote.deploy.host_terminals = if busy { |_| Some(2) } else { |_| Some(0) };
+    app.remote.deploy.install = |job, _, _, _| {
+        assert!(job.upgrade, "the server there is replaced");
+        AUTO_UPDATES.fetch_add(1, Ordering::SeqCst);
+        Ok("/home/deb/.robotou/bin/robotou (new1234)".into())
+    };
+    app
+}
+
+#[test]
+fn after_connecting_an_older_idle_server_is_updated_and_a_busy_one_offered() {
+    // Idle: updated without a question, then the folder opens; once per host and run.
+    let before = AUTO_UPDATES.load(Ordering::SeqCst);
+    let mut app = app_with_an_older_server("auto-update-idle", false);
+    app.execute("remote.open", vec!["dev".into()]).unwrap();
+    wait_until(&mut app, "the folder did not open", |app| {
+        app.remote.workspace.is_some()
+    });
+    assert_eq!(AUTO_UPDATES.load(Ordering::SeqCst), before + 1);
+    assert!(matches!(app.mode, Mode::Normal), "nothing was asked");
+    app.execute("remote.close", Vec::new()).unwrap();
+    app.execute("remote.open", vec!["dev".into()]).unwrap();
+    wait_until(&mut app, "the folder did not open again", |app| {
+        app.remote.workspace.is_some()
+    });
+    assert_eq!(
+        AUTO_UPDATES.load(Ordering::SeqCst),
+        before + 1,
+        "checked once"
+    );
+
+    // Busy: its terminals stay; the folder opens and the update is offered.
+    let before = AUTO_UPDATES.load(Ordering::SeqCst);
+    let mut app = app_with_an_older_server("auto-update-busy", true);
+    app.execute("remote.open", vec!["dev".into()]).unwrap();
+    let mut offered = String::new();
+    wait_until(&mut app, "the folder did not open", |app| {
+        if message(app).contains("new1234") {
+            offered = message(app);
+        }
+        app.remote.workspace.is_some()
+    });
+    assert_eq!(AUTO_UPDATES.load(Ordering::SeqCst), before);
+    assert!(
+        offered.contains("2 terminals") && offered.contains("remote server install"),
+        "{offered}"
+    );
+
+    // `[update] server = false`: left alone.
+    let mut app = app_with_an_older_server("auto-update-off", false);
+    app.remote.deploy.auto = false;
+    app.execute("remote.open", vec!["dev".into()]).unwrap();
+    wait_until(&mut app, "the folder did not open", |app| {
+        app.remote.workspace.is_some()
+    });
+    assert_eq!(AUTO_UPDATES.load(Ordering::SeqCst), before);
+}
+
+#[test]
+fn a_server_built_from_the_newest_nightly_or_locally_is_left_alone() {
+    let newest: crate::remote_server::HostCommit = |_| Some("new1234abcdef".to_string());
+    let local: crate::remote_server::HostCommit = |_| None;
+    for host in [newest, local] {
+        let mut app = app_with_an_older_server("auto-update-current", false);
+        app.remote.deploy.host_commit = host;
+        app.remote.deploy.install = |_, _, _, _| {
+            LEFT_ALONE_INSTALLS.fetch_add(1, Ordering::SeqCst);
+            Ok(String::new())
+        };
+        app.execute("remote.open", vec!["dev".into()]).unwrap();
+        wait_until(&mut app, "the folder did not open", |app| {
+            app.remote.workspace.is_some()
+        });
+        assert_eq!(LEFT_ALONE_INSTALLS.load(Ordering::SeqCst), 0);
+    }
 }

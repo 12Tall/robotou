@@ -1685,6 +1685,7 @@ fn a_running_job_is_renamed_and_its_use_is_listed() {
 fn a_request_on_a_connection_that_ended_fails_instead_of_waiting_for_ever() {
     let mut greeting = Vec::new();
     let welcome = Welcome {
+        commit: None,
         version: VERSION,
         server: String::new(),
         error: None,
@@ -1774,6 +1775,7 @@ fn older_server(place: &Place, can: &'static [&'static str]) {
         for stream in listener.incoming().flatten() {
             let _ = read_frame(&mut &stream);
             let welcome = Welcome {
+                commit: None,
                 version: VERSION,
                 server: "older".into(),
                 error: None,

@@ -18,6 +18,44 @@ use crate::app::App;
 /// How long a first `remote server install` / `remove` waits for the second one.
 const CONFIRM_WITHIN: Duration = Duration::from_secs(30);
 
+/// How long opening a workspace waits for the check of the host's server; then it opens anyway.
+const CHECK_WAIT: Duration = Duration::from_secs(10);
+
+/// The newest nightly's commit for a platform, and its short form. The real one asks GitHub;
+/// tests set a fake.
+pub type LatestNightly = fn(&'static str) -> Result<(String, String), String>;
+
+/// What the host's server says: the commit it was built from (`None`: a local build, or an older
+/// server that does not say) and how many terminals it runs. Tests set fakes.
+pub type HostCommit = fn(&robotou_remote::HostLink) -> Option<String>;
+pub type HostTerminals = fn(&robotou_remote::HostLink) -> Option<usize>;
+
+fn host_commit(link: &robotou_remote::HostLink) -> Option<String> {
+    link.client().ok()?.0.welcome().commit.clone()
+}
+
+fn host_terminals(link: &robotou_remote::HostLink) -> Option<usize> {
+    link.client()
+        .ok()?
+        .0
+        .list()
+        .ok()
+        .map(|sessions| sessions.len())
+}
+
+fn latest_from_release(target: &'static str) -> Result<(String, String), String> {
+    let release = crate::update::latest_for(target).map_err(|e| format!("{e:#}"))?;
+    Ok((release.commit.clone(), release.short().to_string()))
+}
+
+/// What the check after connecting found: the host's server is older than the newest nightly
+/// (`short`), and runs `terminals` terminals that an update would end.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewerServer {
+    pub short: String,
+    pub terminals: usize,
+}
+
 /// What an install needs: the host and its platform.
 #[derive(Debug, Clone)]
 pub struct InstallJob {
@@ -97,6 +135,16 @@ pub struct ServerDeploy {
     hinted: Vec<String>,
     /// What to open once the connected host has its server: it was asked for before.
     pub(crate) open_after: Option<crate::remote::PendingOpen>,
+    /// `[update] server`: after connecting, update an older server on the host (when it runs no
+    /// terminals; else offer it).
+    pub auto: bool,
+    pub latest: LatestNightly,
+    pub host_commit: HostCommit,
+    pub host_terminals: HostTerminals,
+    /// Hosts whose server was checked in this run.
+    checked: Vec<String>,
+    /// The check running now: its host, its answer (`None`: nothing to do) and when it began.
+    checking: Option<(String, Receiver<Option<NewerServer>>, Instant)>,
 }
 
 impl Default for ServerDeploy {
@@ -112,6 +160,17 @@ impl Default for ServerDeploy {
             running: None,
             hinted: Vec::new(),
             open_after: None,
+            // A test checks only when it asks to (and sets `latest`).
+            auto: !cfg!(test),
+            latest: if cfg!(test) {
+                |_| Err("this test did not set ServerDeploy::latest".into())
+            } else {
+                latest_from_release
+            },
+            host_commit,
+            host_terminals,
+            checked: Vec::new(),
+            checking: None,
         }
     }
 }
@@ -129,6 +188,88 @@ impl ServerDeploy {
 }
 
 impl App {
+    /// Before a workspace opens on a newly connected host, once per host and run: whether its
+    /// server is older than the newest nightly. True while the check runs (the opening waits for
+    /// it, at most [`CHECK_WAIT`]). A server built locally (no commit) is left alone.
+    pub(crate) fn server_check_holds_open(&mut self) -> bool {
+        if self.remote.deploy.checking.is_some() {
+            return true;
+        }
+        let Some(conn) = self.remote.connection.as_ref() else {
+            return false;
+        };
+        let ConnectionState::Connected(caps) = conn.state() else {
+            return false;
+        };
+        let destination = conn.destination().to_string();
+        let deploy = &mut self.remote.deploy;
+        if !deploy.auto || deploy.running.is_some() || deploy.checked.contains(&destination) {
+            return false;
+        }
+        deploy.checked.push(destination.clone());
+        let (Some(target), Some(link)) = (deploy::target_for(caps), conn.link()) else {
+            return false;
+        };
+        let (latest, commit_of, terminals_of) =
+            (deploy.latest, deploy.host_commit, deploy.host_terminals);
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let check = || {
+                let host = commit_of(&link)?;
+                let (newest, short) = latest(target).ok()?;
+                if newest == host {
+                    return None;
+                }
+                let terminals = terminals_of(&link)?;
+                Some(NewerServer { short, terminals })
+            };
+            let _ = tx.send(check());
+        });
+        deploy.checking = Some((destination, rx, Instant::now()));
+        true
+    }
+
+    /// The check's answer: an idle server is updated (the workspace opens after), a busy one is
+    /// offered; else, or when it takes too long, the workspace opens as it is. True when
+    /// something changed.
+    fn poll_server_check(&mut self) -> bool {
+        let Some((destination, rx, since)) = self.remote.deploy.checking.as_ref() else {
+            return false;
+        };
+        let answer = match rx.try_recv() {
+            Ok(answer) => answer,
+            Err(std::sync::mpsc::TryRecvError::Empty) if since.elapsed() < CHECK_WAIT => {
+                return false
+            }
+            Err(_) => None,
+        };
+        let destination = destination.clone();
+        self.remote.deploy.checking = None;
+        match answer {
+            Some(NewerServer {
+                short,
+                terminals: 0,
+            }) => {
+                self.notify(t!(
+                    "updating the robotou server on {destination} to the newest build ({short})…",
+                    destination,
+                    short
+                ));
+                // It reopens once the new server answers.
+                self.remote.deploy.open_after = self.remote.pending_open.take();
+                self.remote_server_install(Some(&destination));
+            }
+            Some(NewerServer { short, terminals }) => self.notify(t!(
+                "a newer robotou server ({short}) is out for {destination}; it runs {terminals} terminals, so it was not updated: remote server install updates it (they end)",
+                short,
+                destination,
+                terminals
+            )),
+            None => {}
+        }
+        true
+    }
+
     /// The connected host and its capabilities (with a server or not).
     fn connected_host(&self) -> Result<(String, Capabilities), String> {
         match self.remote.connection.as_ref() {
@@ -343,7 +484,7 @@ impl App {
     /// Tells a host without a server, once, that one can be installed. True when something
     /// changed.
     pub(crate) fn poll_server_deploy(&mut self) -> bool {
-        let mut changed = false;
+        let mut changed = self.poll_server_check();
         let finished = self
             .remote
             .deploy

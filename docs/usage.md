@@ -640,6 +640,7 @@ search_url = "https://www.bing.com/search?q={}"  # the default
 [update]
 check = true          # look for a newer build once a day at start (release builds only)
 auto = false          # and install it, for the next start
+server = true         # after connecting, update the host's robotou server when it runs no terminals
 
 [files]
 icons = true          # icons before names in the files tree; false if your font shows boxes
@@ -849,6 +850,12 @@ While a remote workspace is open:
   build, build robotou on the host and put it on the `PATH` or in `~/.robotou/bin`. It takes the newest nightly for the host (a static build for Linux x86_64 or arm64,
   or Windows x86_64, see below), checks its
   SHA-256 here and on the host and that it runs there, then reconnects so `ssh status` shows it.
+  **Kept up to date:** before a folder opens on a host, robotou compares the commit its server was
+  built from with the newest nightly, once per host each time robotou runs. When they differ and
+  the server runs no terminals, it is updated without asking and the folder opens after; when it
+  runs terminals, they are left alone and the status line offers `remote server install`. A
+  server built by hand (which knows no commit) is never touched, the check gives up after 10
+  seconds, and `[update] server = false` turns it off;
   `remote server remove` (also asked twice) stops that server, ending the terminals it keeps, and
   deletes what install put there;
 - a full-screen program in it takes Esc; robotou's shortcuts still work, and the hint line

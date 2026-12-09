@@ -946,6 +946,7 @@ fn welcome(server: &Server, conn: &Conn) -> bool {
         &Welcome {
             version: VERSION,
             server: env!("CARGO_PKG_VERSION").to_string(),
+            commit: option_env!("ROBOTOU_COMMIT").map(str::to_string),
             error,
             info,
             can: crate::proto::CAN.iter().map(|c| c.to_string()).collect(),

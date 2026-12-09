@@ -985,6 +985,10 @@ impl App {
 
     /// Opens the pending workspace if its connection is up.
     fn open_pending_workspace(&mut self) {
+        // An older server on the host is updated first (see `server_check_holds_open`).
+        if self.server_check_holds_open() {
+            return;
+        }
         let Some(conn) = self.remote.connection.as_ref() else {
             return;
         };
