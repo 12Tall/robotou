@@ -3,11 +3,11 @@
 
 use std::time::{Duration, Instant};
 
-use ratatui::buffer::Buffer;
+use ratatui::buffer::{Buffer, CellDiffOption, CellWidth};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
-use ratatui::style::Color;
+use ratatui::style::{Color, Modifier, Style};
 use robotou_core::{Ctx, Handled, Pane, PaneEvent, PaneKind};
 use serde_json::json;
 
@@ -187,6 +187,174 @@ fn screen_text(pane: &mut TerminalPane, width: u16, height: u16, focused: bool) 
         out.push('\n');
     }
     out
+}
+
+fn parser_with(input: &str, rows: u16, cols: u16) -> vt100::Parser {
+    let mut parser = vt100::Parser::new(
+        std::num::NonZeroU16::new(rows).unwrap(),
+        std::num::NonZeroU16::new(cols).unwrap(),
+        100,
+    );
+    parser.process(input.as_bytes());
+    parser
+}
+
+fn draw_parser(parser: &vt100::Parser, rows: u16, cols: u16) -> Buffer {
+    let area = Rect::new(0, 0, cols, rows);
+    let mut buf = Buffer::empty(area);
+    crate::view::draw_screen(area, &mut buf, parser.screen(), false, None);
+    buf
+}
+
+#[test]
+fn one_column_symbols_preserve_combining_marks_and_sanitize_mismatches() {
+    assert_eq!(crate::view::one_column_symbol("e\u{0301}"), "e\u{0301}");
+    assert_eq!(crate::view::one_column_symbol("\u{0007}"), " ");
+    assert_eq!(crate::view::one_column_symbol("中"), " ");
+}
+
+#[test]
+fn wide_table_cells_skip_continuations_without_erasing_them_on_the_next_diff() {
+    let parser = parser_with("┌──────┐\r\n│ 中文 │\r\n└──────┘", 3, 8);
+    let next = draw_parser(&parser, 3, 8);
+
+    for col in [3, 5] {
+        assert_eq!(
+            next[(col, 1)].diff_option,
+            CellDiffOption::Skip,
+            "column {col} is covered by its wide lead"
+        );
+    }
+
+    let mut previous = next.clone();
+    previous[(3, 1)].reset();
+    previous[(3, 1)]
+        .set_symbol("overlay")
+        .set_diff_option(CellDiffOption::None);
+    let diff = previous.diff(&next);
+    assert!(
+        diff.iter().all(|(x, y, _)| (*x, *y) != (3, 1)),
+        "the continuation must be covered by 中, not cleared separately: {diff:?}"
+    );
+}
+
+#[test]
+fn variation_selector_grapheme_has_safe_width_and_keeps_the_table_border() {
+    let parser = parser_with("| ⚠️ | ok |", 1, 11);
+    let warning = parser.screen().cell(0, 2).expect("warning cell");
+    assert_eq!(warning.contents(), "⚠️");
+    assert!(
+        warning.is_wide(),
+        "vt100 0.18 accounts for emoji presentation selectors"
+    );
+
+    let next = draw_parser(&parser, 1, 11);
+    assert_eq!(next[(2, 0)].cell_width(), 2);
+    assert_eq!(next[(3, 0)].diff_option, CellDiffOption::Skip);
+    for col in [0, 1, 4, 5, 6, 7, 8, 9, 10] {
+        assert_eq!(
+            next[(col, 0)].cell_width(),
+            1,
+            "narrow cell {col} was widened by the grapheme: {:?}",
+            next[(col, 0)].symbol()
+        );
+    }
+    assert_eq!(next[(5, 0)].symbol(), "|");
+
+    let mut previous = Buffer::empty(Rect::new(0, 0, 11, 1));
+    for col in 0..11 {
+        previous[(col, 0)].set_symbol("x");
+    }
+    let diff = previous.diff(&next);
+    assert!(
+        diff.iter()
+            .any(|(x, y, cell)| (*x, *y, cell.symbol()) == (5, 0, "|")),
+        "the border after the grapheme was skipped by the diff: {diff:?}"
+    );
+}
+
+#[test]
+fn a_wide_character_at_the_terminal_right_edge_is_rendered_as_one_safe_cell() {
+    let parser = parser_with("\x1b[1;8H中", 1, 8);
+    let buf = draw_parser(&parser, 1, 8);
+    let edge = &buf[(7, 0)];
+    assert_eq!(edge.cell_width(), 1);
+    assert_eq!(edge.diff_option, CellDiffOption::None);
+    assert_ne!(edge.symbol(), "中", "a width-two symbol would overflow");
+}
+
+#[test]
+fn scrollbar_cleanup_only_runs_for_a_drawn_bar_and_preserves_lead_style() {
+    let area = Rect::new(0, 0, 4, 2);
+    let position = robotou_core::ScrollPosition::new(3, 2, 0);
+    let style = Style::default()
+        .fg(Color::Yellow)
+        .bg(Color::Blue)
+        .add_modifier(Modifier::REVERSED);
+    let mut buf = Buffer::empty(area);
+    buf[(2, 0)]
+        .set_symbol("中")
+        .set_style(style)
+        .set_diff_option(CellDiffOption::None);
+    buf[(3, 0)].set_diff_option(CellDiffOption::Skip);
+
+    robotou_core::scrollbar::set_enabled(false);
+    let hidden = crate::draw_terminal_scrollbar(area, position, 1, true, &mut buf);
+    robotou_core::scrollbar::set_enabled(true);
+    assert!(hidden.is_none());
+    assert_eq!(buf[(2, 0)].symbol(), "中");
+    assert_eq!(buf[(3, 0)].diff_option, CellDiffOption::Skip);
+
+    assert!(crate::draw_terminal_scrollbar(area, position, 1, true, &mut buf).is_some());
+    assert_eq!(buf[(2, 0)].symbol(), " ");
+    assert_eq!(buf[(2, 0)].fg, Color::Yellow);
+    assert_eq!(buf[(2, 0)].bg, Color::Blue);
+    assert_eq!(buf[(2, 0)].modifier, Modifier::REVERSED);
+    assert_eq!(buf[(2, 0)].diff_option, CellDiffOption::None);
+    assert_eq!(buf[(3, 0)].diff_option, CellDiffOption::None);
+}
+
+#[test]
+fn a_scrollback_bar_clears_a_wide_character_split_by_its_column() {
+    let mut pane = detached();
+    let mut ctx = Ctx::new();
+    pane.handle_event(&PaneEvent::NewSubTab, &mut ctx);
+    screen_text(&mut pane, 8, 4, true);
+    for _ in 0..8 {
+        pane.sessions[0].write("aaaaaa中\r\n".as_bytes()).unwrap();
+    }
+    let history = pane.sessions[0].scrollback_len();
+    assert!(history > 0);
+
+    let (scrollback, row) = (1..=history)
+        .find_map(|scrollback| {
+            pane.sessions[0].set_scrollback(scrollback);
+            pane.sessions[0].screen_with(|screen| {
+                (0..3).find_map(|row| {
+                    let lead = screen.cell(row, 6)?;
+                    let tail = screen.cell(row, 7)?;
+                    (lead.is_wide() && tail.is_wide_continuation()).then_some((scrollback, row))
+                })
+            })
+        })
+        .expect("a scrolled-back wide character at the right edge");
+    pane.sessions[0].set_scrollback(scrollback);
+
+    let area = Rect::new(0, 0, 8, 4);
+    let mut buf = Buffer::empty(area);
+    let mut bars = Vec::new();
+    pane.render(area, &mut buf, true, &mut bars);
+    let y = row + 1;
+    assert_eq!(buf[(6, y)].cell_width(), 1, "orphaned wide lead");
+    assert_eq!(buf[(6, y)].diff_option, CellDiffOption::None);
+    assert_eq!(
+        buf[(7, y)].diff_option,
+        CellDiffOption::None,
+        "scrollbar track must not inherit continuation state"
+    );
+    assert!(bars
+        .iter()
+        .any(|bar| bar.part == robotou_core::ScrollbarPart::Terminal));
 }
 
 #[test]
@@ -421,6 +589,48 @@ fn from_state_skips_missing_directories() {
         back.pending[0].cwd,
         std::path::PathBuf::from("/definitely/not/here")
     );
+}
+
+#[test]
+fn rendering_a_new_size_resizes_active_and_background_terminal_tabs() {
+    let mut pane = detached();
+    let mut ctx = Ctx::new();
+    pane.handle_event(&PaneEvent::NewSubTab, &mut ctx);
+    pane.handle_event(&PaneEvent::NewSubTab, &mut ctx);
+    assert_eq!(pane.active_index(), 1);
+
+    screen_text(&mut pane, 53, 12, true);
+    assert_eq!(pane.size, (11, 53));
+    for (index, session) in pane.sessions.iter().enumerate() {
+        assert_eq!(
+            session.screen_with(|screen| {
+                let (rows, cols) = screen.size();
+                (rows.get(), cols.get())
+            }),
+            (11, 53),
+            "sub-tab {index} kept stale geometry"
+        );
+    }
+}
+
+#[test]
+fn term_resize_updates_the_pane_and_sessions_before_any_render() {
+    let mut pane = detached();
+    let mut ctx = Ctx::new();
+    pane.handle_event(&PaneEvent::NewSubTab, &mut ctx);
+    pane.handle_event(&PaneEvent::NewSubTab, &mut ctx);
+
+    assert!(pane.run_command("term.resize", &["17".into(), "61".into()], &mut ctx));
+    assert_eq!(pane.size, (17, 61));
+    for session in &pane.sessions {
+        assert_eq!(
+            session.screen_with(|screen| {
+                let (rows, cols) = screen.size();
+                (rows.get(), cols.get())
+            }),
+            (17, 61)
+        );
+    }
 }
 
 #[test]
@@ -961,6 +1171,30 @@ fn protocol_client(
     (client, thread)
 }
 
+struct BlockingResizeWriter {
+    inner: std::io::PipeWriter,
+    blocked: Option<std::sync::mpsc::Sender<()>>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+impl std::io::Write for BlockingResizeWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        std::io::Write::write_all(&mut self.inner, bytes)?;
+        let resize = b"\"op\":\"resize\"";
+        if bytes.windows(resize.len()).any(|window| window == resize) {
+            if let Some(blocked) = self.blocked.take() {
+                blocked.send(()).unwrap();
+                let _ = self.release.recv();
+            }
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        std::io::Write::flush(&mut self.inner)
+    }
+}
+
 fn next_request(input: &mut std::io::PipeReader) -> robotou_server::proto::Request {
     use robotou_server::proto::{read_frame, Kind};
     let frame = read_frame(input).unwrap().unwrap();
@@ -969,12 +1203,29 @@ fn next_request(input: &mut std::io::PipeReader) -> robotou_server::proto::Reque
 }
 
 fn open_attachment(output: &mut std::io::PipeWriter, request: u64, channel: u32, created: bool) {
+    open_attachment_with_snapshot(output, request, channel, created, None);
+}
+
+fn open_attachment_with_snapshot(
+    output: &mut std::io::PipeWriter,
+    request: u64,
+    channel: u32,
+    created: bool,
+    snapshot_bytes: Option<u64>,
+) {
     use robotou_server::proto::{write_frame, Frame, Kind, Opened, Reply};
     write_frame(
         output,
         &Frame::json(
             Kind::Reply,
-            &Reply::ok(request, Opened { channel, created }),
+            &Reply::ok(
+                request,
+                Opened {
+                    channel,
+                    created,
+                    snapshot_bytes,
+                },
+            ),
         ),
     )
     .unwrap();
@@ -1024,6 +1275,30 @@ fn wait_for_host(what: &str, mut done: impl FnMut() -> bool) {
         assert!(started.elapsed() < Duration::from_secs(3), "{what}");
         std::thread::sleep(Duration::from_millis(1));
     }
+}
+
+#[test]
+fn resizing_a_waiting_host_session_marks_it_dirty() {
+    let dialer: crate::session::HostDialer = std::sync::Arc::new(|| {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "host unavailable",
+        ))
+    });
+    let mut session = TermSession::spawn_argv_with_host(
+        "dev (remote)",
+        std::path::Path::new("."),
+        (24, 80),
+        crate::session::HOST_PROGRAM,
+        &["host-test".into(), ".".into()],
+        Some(&dialer),
+    )
+    .unwrap();
+    while session.take_dirty() {}
+
+    session.resize((25, 81));
+
+    assert!(session.take_dirty());
 }
 
 #[test]
@@ -1217,6 +1492,7 @@ fn ending_stops_waiting_for_credit_in_time_to_try_the_kill() {
                     Opened {
                         channel: 10,
                         created: true,
+                        snapshot_bytes: None,
                     },
                 ),
             ),
@@ -1317,6 +1593,109 @@ fn host_work_does_not_wait_for_flow_credit_or_the_writer() {
     });
     assert_quick("close behind a blocked write", || session.kill());
     release.send(()).unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn a_blocked_host_resize_updates_geometry_before_repaint_without_holding_ui_locks() {
+    use robotou_server::proto::{read_frame, write_frame, Frame, Kind, Op, Welcome, VERSION};
+
+    let (mut server_in, client_out) = std::io::pipe().unwrap();
+    let (client_in, mut server_out) = std::io::pipe().unwrap();
+    let (blocked, resize_blocked) = std::sync::mpsc::channel();
+    let (release, held) = std::sync::mpsc::channel();
+    let writer = BlockingResizeWriter {
+        inner: client_out,
+        blocked: Some(blocked),
+        release: held,
+    };
+    let (snapshot_done, snapshot_completed) = std::sync::mpsc::channel();
+    let (painted, repaint_sent) = std::sync::mpsc::channel();
+    let (finish, keep_open) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        assert_eq!(
+            read_frame(&mut server_in).unwrap().unwrap().kind,
+            Kind::Hello
+        );
+        write_frame(
+            &mut server_out,
+            &Frame::json(
+                Kind::Welcome,
+                &Welcome {
+                    commit: None,
+                    version: VERSION,
+                    server: String::new(),
+                    error: None,
+                    info: None,
+                    can: Vec::new(),
+                },
+            ),
+        )
+        .unwrap();
+        let attach = next_request(&mut server_in);
+        open_attachment_with_snapshot(&mut server_out, attach.id, 10, true, Some(4));
+        write_frame(&mut server_out, &Frame::data(10, b"\x1b[6n")).unwrap();
+        loop {
+            let frame = read_frame(&mut server_in).unwrap().unwrap();
+            if frame.kind == Kind::Data {
+                assert_eq!(frame.channel().unwrap(), (10, &b"\x1b[1;1R"[..]));
+                break;
+            }
+        }
+        snapshot_done.send(()).unwrap();
+        let resize = next_request(&mut server_in);
+        assert!(matches!(
+            resize.op,
+            Op::Resize {
+                rows: 4,
+                cols: 92,
+                ..
+            }
+        ));
+        let mut repaint = vec![b'a'; 92];
+        repaint.push(b'B');
+        write_frame(&mut server_out, &Frame::data(10, &repaint)).unwrap();
+        painted.send(()).unwrap();
+        keep_open.recv().unwrap();
+        close_attachment(&mut server_out, 10, 0);
+    });
+    let client = robotou_server::Client::over(client_in, writer).unwrap();
+    let mut session = host_session(client);
+    wait_for_host("snapshot attachment", || session.host_is_shown());
+    snapshot_completed
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap();
+    while session.take_dirty() {}
+
+    session.resize((4, 92));
+    resize_blocked.recv_timeout(Duration::from_secs(2)).unwrap();
+    repaint_sent.recv_timeout(Duration::from_secs(2)).unwrap();
+    session.screen_with(|screen| {
+        let (rows, cols) = screen.size();
+        assert_eq!((rows.get(), cols.get()), (4, 92));
+    });
+    assert!(
+        session.take_dirty(),
+        "the parser resize itself is visible work"
+    );
+    assert_quick("screen access during a blocked transport write", || {
+        session.screen_with(|screen| screen.size());
+    });
+    assert_quick(
+        "sync timeout check during a blocked transport write",
+        || {
+            session.flush_stale_sync(Instant::now() + Duration::from_secs(1));
+        },
+    );
+
+    release.send(()).unwrap();
+    wait_for_host("post-resize repaint", || {
+        session_text(&session).contains('B')
+    });
+    session.screen_with(|screen| {
+        assert_eq!(screen.cell(1, 0).unwrap().contents(), "B");
+    });
+    finish.send(()).unwrap();
     server.join().unwrap();
 }
 
@@ -1511,6 +1890,127 @@ fn host_terminal_query_answers_go_through_its_worker() {
 }
 
 #[test]
+fn synchronized_host_output_is_atomic_and_a_stale_frame_is_released() {
+    use robotou_server::proto::{read_frame, write_frame, Frame, Kind, Op};
+
+    fn wait_for_zero_credit(input: &mut std::io::PipeReader, channel: u32) {
+        loop {
+            let frame = read_frame(input).unwrap().unwrap();
+            if frame.kind == Kind::Credit && frame.parse_credit().unwrap() == (channel, 0) {
+                return;
+            }
+        }
+    }
+
+    let (advance, next_step) = std::sync::mpsc::channel();
+    let (checkpoint, reached) = std::sync::mpsc::channel();
+    let (client, server) = protocol_client(move |mut input, mut output| {
+        let attach = next_request(&mut input);
+        assert!(matches!(attach.op, Op::Attach { .. }));
+        let baseline = b"\x1b[2J\x1b[Hstable screen\x1b[6n";
+        open_attachment_with_snapshot(
+            &mut output,
+            attach.id,
+            117,
+            true,
+            Some(baseline.len() as u64),
+        );
+        write_frame(&mut output, &Frame::data(117, baseline)).unwrap();
+        loop {
+            let frame = read_frame(&mut input).unwrap().unwrap();
+            if frame.kind == Kind::Data {
+                assert_eq!(frame.channel().unwrap(), (117, &b"\x1b[1;14R"[..]));
+                break;
+            }
+        }
+        checkpoint.send("baseline").unwrap();
+
+        next_step.recv().unwrap();
+        write_frame(
+            &mut output,
+            &Frame::data(117, "\x1b[?2026h\x1b[2J\x1b[H┌──".as_bytes()),
+        )
+        .unwrap();
+        write_frame(&mut output, &Frame::data(117, b"")).unwrap();
+        wait_for_zero_credit(&mut input, 117);
+        checkpoint.send("partial").unwrap();
+
+        next_step.recv().unwrap();
+        write_frame(
+            &mut output,
+            &Frame::data(117, "──┐\r\n│ok│\r\n└──┘".as_bytes()),
+        )
+        .unwrap();
+        write_frame(&mut output, &Frame::data(117, b"")).unwrap();
+        wait_for_zero_credit(&mut input, 117);
+        checkpoint.send("body").unwrap();
+
+        next_step.recv().unwrap();
+        write_frame(&mut output, &Frame::data(117, b"\x1b[?2026l")).unwrap();
+        write_frame(&mut output, &Frame::data(117, b"")).unwrap();
+        wait_for_zero_credit(&mut input, 117);
+        checkpoint.send("complete").unwrap();
+
+        next_step.recv().unwrap();
+        write_frame(
+            &mut output,
+            &Frame::data(117, b"\x1b[?2026h\x1b[2J\x1b[Htimeout frame"),
+        )
+        .unwrap();
+        write_frame(&mut output, &Frame::data(117, b"")).unwrap();
+        wait_for_zero_credit(&mut input, 117);
+        checkpoint.send("stale").unwrap();
+
+        next_step.recv().unwrap();
+        close_attachment(&mut output, 117, 0);
+    });
+    let session = host_session(client);
+
+    assert_eq!(
+        reached.recv_timeout(Duration::from_secs(2)).unwrap(),
+        "baseline"
+    );
+    assert!(session_text(&session).contains("stable screen"));
+
+    advance.send(()).unwrap();
+    assert_eq!(
+        reached.recv_timeout(Duration::from_secs(2)).unwrap(),
+        "partial"
+    );
+    assert!(session_text(&session).contains("stable screen"));
+    assert!(!session_text(&session).contains('┌'));
+
+    advance.send(()).unwrap();
+    assert_eq!(
+        reached.recv_timeout(Duration::from_secs(2)).unwrap(),
+        "body"
+    );
+    assert!(session_text(&session).contains("stable screen"));
+    assert!(!session_text(&session).contains("│ok│"));
+
+    advance.send(()).unwrap();
+    assert_eq!(
+        reached.recv_timeout(Duration::from_secs(2)).unwrap(),
+        "complete"
+    );
+    let text = session_text(&session);
+    assert!(text.contains("┌────┐") && text.contains("│ok│"), "{text:?}");
+    assert!(!text.contains("stable screen"), "{text:?}");
+
+    advance.send(()).unwrap();
+    assert_eq!(
+        reached.recv_timeout(Duration::from_secs(2)).unwrap(),
+        "stale"
+    );
+    assert!(!session_text(&session).contains("timeout frame"));
+    assert!(session.flush_stale_sync(Instant::now() + Duration::from_secs(1)));
+    assert!(session_text(&session).contains("timeout frame"));
+
+    advance.send(()).unwrap();
+    server.join().unwrap();
+}
+
+#[test]
 fn a_two_mibibyte_paste_arrives_complete_and_in_order() {
     use robotou_server::proto::{read_frame, write_frame, Frame, Kind, Op};
     let input: Vec<u8> = (0..2 * 1024 * 1024).map(|n| (n % 251) as u8).collect();
@@ -1599,7 +2099,7 @@ fn only_the_last_waiting_host_size_is_sent() {
         };
         asked.send((rows, cols)).unwrap();
         held.recv().unwrap();
-        open_attachment(&mut output, attach.id, 19, true);
+        open_attachment_with_snapshot(&mut output, attach.id, 19, true, Some(0));
         let resize = next_request(&mut input);
         let Op::Resize { rows, cols, .. } = resize.op else {
             panic!("not a resize")
@@ -1625,6 +2125,207 @@ fn only_the_last_waiting_host_size_is_sent() {
         size_seen.recv_timeout(Duration::from_secs(2)).unwrap(),
         (32, 92)
     );
+    server.join().unwrap();
+}
+
+#[test]
+fn a_multiframe_host_snapshot_keeps_attach_geometry_then_splits_live_output() {
+    use robotou_server::proto::{write_frame, Frame, Kind, Op, Reply, CHUNK};
+
+    let (attached_at, attach_seen) = std::sync::mpsc::channel();
+    let (release, held) = std::sync::mpsc::channel();
+    let (resized_to, resize_seen) = std::sync::mpsc::channel();
+    let (client, server) = protocol_client(move |mut input, mut output| {
+        let attach = next_request(&mut input);
+        let Op::Attach { rows, cols, .. } = attach.op else {
+            panic!("not an attachment")
+        };
+        attached_at.send((rows, cols)).unwrap();
+        held.recv().unwrap();
+
+        let mut snapshot = vec![0; CHUNK + 200];
+        snapshot.extend_from_slice(b"\x1b[2J\x1b[H");
+        snapshot.extend(std::iter::repeat_n(b'a', 80));
+        snapshot.push(b'B');
+        open_attachment_with_snapshot(
+            &mut output,
+            attach.id,
+            119,
+            true,
+            Some(snapshot.len() as u64),
+        );
+
+        write_frame(&mut output, &Frame::data(119, &snapshot[..CHUNK])).unwrap();
+        let mut last_snapshot_and_live = snapshot[CHUNK..].to_vec();
+        last_snapshot_and_live.extend_from_slice(b"\x1b[10;1H");
+        last_snapshot_and_live.extend(std::iter::repeat_n(b'c', 92));
+        last_snapshot_and_live.push(b'D');
+        write_frame(&mut output, &Frame::data(119, &last_snapshot_and_live)).unwrap();
+
+        let resize = loop {
+            let frame = robotou_server::proto::read_frame(&mut input)
+                .unwrap()
+                .unwrap();
+            if frame.kind == Kind::Request {
+                break frame.parse::<robotou_server::proto::Request>().unwrap();
+            }
+        };
+        let Op::Resize { rows, cols, .. } = resize.op else {
+            panic!("not a resize")
+        };
+        resized_to.send((rows, cols)).unwrap();
+        write_frame(
+            &mut output,
+            &Frame::json(Kind::Reply, &Reply::ok(resize.id, ())),
+        )
+        .unwrap();
+        close_attachment(&mut output, 119, 0);
+    });
+
+    let mut session = host_session(client);
+    assert_eq!(
+        attach_seen.recv_timeout(Duration::from_secs(2)).unwrap(),
+        (24, 80)
+    );
+    session.resize((32, 92));
+    release.send(()).unwrap();
+    assert_eq!(
+        resize_seen.recv_timeout(Duration::from_secs(2)).unwrap(),
+        (32, 92)
+    );
+    wait_for_host("multi-frame snapshot delivery", || session.exited());
+    let (size, b, d, contents) = session.screen_with(|screen| {
+        let (rows, cols) = screen.size();
+        (
+            (rows.get(), cols.get()),
+            screen.cell(1, 0).map(|cell| cell.contents().to_string()),
+            screen.cell(10, 0).map(|cell| cell.contents().to_string()),
+            screen.contents(),
+        )
+    });
+    assert_eq!(size, (32, 92));
+    assert_eq!(b.as_deref(), Some("B"), "{contents:?}");
+    assert_eq!(d.as_deref(), Some("D"), "{contents:?}");
+    server.join().unwrap();
+}
+
+#[test]
+fn an_exact_chunk_legacy_snapshot_defers_resize_until_timeout_and_repaints_at_new_width() {
+    use robotou_server::proto::{read_frame, write_frame, Frame, Kind, Op, CHUNK};
+
+    let (snapshot_sent, snapshot_ready) = std::sync::mpsc::channel();
+    let (resized, resize_seen) = std::sync::mpsc::channel();
+    let (repainted, repaint_sent) = std::sync::mpsc::channel();
+    let (finish, keep_open) = std::sync::mpsc::channel();
+    let (client, server) = protocol_client(move |mut input, mut output| {
+        let attach = next_request(&mut input);
+        open_attachment_with_snapshot(&mut output, attach.id, 121, true, None);
+        let mut snapshot = b"\x1b[2J\x1b[H".to_vec();
+        snapshot.extend(std::iter::repeat_n(b'a', 80));
+        snapshot.push(b'B');
+        snapshot.resize(CHUNK, 0);
+        write_frame(&mut output, &Frame::data(121, &snapshot)).unwrap();
+        snapshot_sent.send(()).unwrap();
+
+        let resize = loop {
+            let frame = read_frame(&mut input).unwrap().unwrap();
+            if frame.kind == Kind::Request {
+                break frame.parse::<robotou_server::proto::Request>().unwrap();
+            }
+        };
+        let Op::Resize { rows, cols, .. } = resize.op else {
+            panic!("not a resize")
+        };
+        resized.send((rows, cols)).unwrap();
+
+        let mut repaint = b"\x1b[2J\x1b[H".to_vec();
+        repaint.extend(std::iter::repeat_n(b'c', 92));
+        repaint.push(b'D');
+        write_frame(&mut output, &Frame::data(121, &repaint)).unwrap();
+        repainted.send(()).unwrap();
+        keep_open.recv().unwrap();
+        close_attachment(&mut output, 121, 0);
+    });
+
+    let mut session = host_session(client);
+    snapshot_ready.recv_timeout(Duration::from_secs(2)).unwrap();
+    wait_for_host("exact-chunk legacy snapshot", || {
+        session.screen_with(|screen| screen.cell(1, 0).is_some_and(|cell| cell.contents() == "B"))
+    });
+    session.resize((32, 92));
+    assert!(
+        resize_seen.recv_timeout(Duration::from_millis(50)).is_err(),
+        "resize reached the server before the legacy snapshot completed"
+    );
+    assert_eq!(
+        session.screen_with(|screen| screen.size().1.get()),
+        80,
+        "the snapshot keeps its attachment geometry until completion"
+    );
+    while session.take_dirty() {}
+
+    assert!(session.flush_stale_sync(Instant::now() + Duration::from_secs(1)));
+    assert_eq!(
+        resize_seen.recv_timeout(Duration::from_secs(2)).unwrap(),
+        (32, 92)
+    );
+    repaint_sent.recv_timeout(Duration::from_secs(2)).unwrap();
+    wait_for_host("SIGWINCH repaint at the resized width", || {
+        session.screen_with(|screen| {
+            let (rows, cols) = screen.size();
+            (rows.get(), cols.get()) == (32, 92)
+                && screen.cell(1, 0).is_some_and(|cell| cell.contents() == "D")
+        })
+    });
+    assert!(
+        session.take_dirty(),
+        "timeout completion with only a resize must mark the screen dirty"
+    );
+
+    finish.send(()).unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn an_empty_host_snapshot_completes_before_any_output() {
+    use robotou_server::proto::{write_frame, Frame, Kind, Op, Reply};
+
+    let (attached_at, attach_seen) = std::sync::mpsc::channel();
+    let (release, held) = std::sync::mpsc::channel();
+    let (resized_to, resize_seen) = std::sync::mpsc::channel();
+    let (client, server) = protocol_client(move |mut input, mut output| {
+        let attach = next_request(&mut input);
+        assert!(matches!(attach.op, Op::Attach { .. }));
+        attached_at.send(()).unwrap();
+        held.recv().unwrap();
+        open_attachment_with_snapshot(&mut output, attach.id, 120, true, Some(0));
+        let resize = next_request(&mut input);
+        let Op::Resize { rows, cols, .. } = resize.op else {
+            panic!("not a resize")
+        };
+        resized_to.send((rows, cols)).unwrap();
+        write_frame(
+            &mut output,
+            &Frame::json(Kind::Reply, &Reply::ok(resize.id, ())),
+        )
+        .unwrap();
+        close_attachment(&mut output, 120, 0);
+    });
+
+    let mut session = host_session(client);
+    attach_seen.recv_timeout(Duration::from_secs(2)).unwrap();
+    session.resize((32, 92));
+    release.send(()).unwrap();
+    assert_eq!(
+        resize_seen.recv_timeout(Duration::from_secs(2)).unwrap(),
+        (32, 92)
+    );
+    wait_for_host("empty snapshot completion", || {
+        session.screen_with(|screen| {
+            let (rows, cols) = screen.size();
+            (rows.get(), cols.get()) == (32, 92)
+        })
+    });
     server.join().unwrap();
 }
 

@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ratatui::backend::TestBackend;
@@ -1297,6 +1298,78 @@ fn session_restores_open_file_with_its_cursor() {
     let text = screen(&mut back);
     assert!(text.contains("saved.txt"));
     assert!(text.contains("Ln 2, Col 5"), "cursor position comes back");
+}
+
+type TerminalCalls = Vec<(String, Vec<String>)>;
+
+#[derive(Clone, Default)]
+struct TerminalCommandLog(Arc<Mutex<TerminalCalls>>);
+
+struct RecordingTerminal {
+    log: TerminalCommandLog,
+}
+
+impl robotou_core::Pane for RecordingTerminal {
+    fn kind(&self) -> PaneKind {
+        PaneKind::Terminal
+    }
+
+    fn title(&self) -> String {
+        "terminal".into()
+    }
+
+    fn render(
+        &mut self,
+        _area: Rect,
+        _buf: &mut Buffer,
+        _focused: bool,
+        _scrollbars: &mut Vec<robotou_core::ScrollbarRegion>,
+    ) {
+    }
+
+    fn run_command(&mut self, id: &str, args: &[String], _ctx: &mut robotou_core::Ctx) -> bool {
+        self.log.0.lock().unwrap().push((id.into(), args.to_vec()));
+        true
+    }
+}
+
+#[test]
+fn terminal_opening_commands_presync_the_known_screen_size_before_starting() {
+    for (id, args) in [
+        ("term.new", vec!["build".to_string()]),
+        ("term.run", vec!["echo".to_string(), "hi".to_string()]),
+        ("panel.toggle_terminal", Vec::new()),
+    ] {
+        let mut app = App::new_default();
+        app.screen = Rect::new(0, 0, 140, 40);
+        app.ws.active_tab_mut().docks.terminal = false;
+        let log = TerminalCommandLog::default();
+        app.panes.insert(
+            app.docks.terminal,
+            Box::new(RecordingTerminal { log: log.clone() }),
+        );
+
+        app.execute(id, args).unwrap();
+        let geometry = app.geometry(app.screen);
+        let inner = ui::chrome(geometry.bottom.expect("terminal dock"), geometry.body).inner;
+        let expected = vec![
+            inner.height.saturating_sub(1).to_string(),
+            inner.width.to_string(),
+        ];
+        let calls = log.0.lock().unwrap().clone();
+        let resize = calls
+            .iter()
+            .position(|(command, call_args)| command == "term.resize" && call_args == &expected)
+            .unwrap_or_else(|| panic!("{id} did not pre-size to {expected:?}: {calls:?}"));
+        assert_ne!(expected, ["24", "80"], "the test must reject defaults");
+        if id.starts_with("term.") {
+            let start = calls
+                .iter()
+                .position(|(command, _)| command == id)
+                .expect("terminal command");
+            assert!(resize < start, "{id} started before its resize: {calls:?}");
+        }
+    }
 }
 
 #[test]

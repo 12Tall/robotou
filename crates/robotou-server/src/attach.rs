@@ -26,13 +26,15 @@ pub enum Ending {
 /// starting the server from `exe` when needed, until it ends or this terminal goes.
 pub fn attach(place: &Place, exe: &Path, name: &str, cwd: &str, shell: &str) -> io::Result<Ending> {
     let (cols, rows) = terminal::size().unwrap_or((80, 24));
-    let attached = Client::connect_or_start(place, exe)?.attach(
-        name,
-        cwd,
-        shell,
-        rows.max(2),
-        cols.max(10),
-    )?;
+    let initial = (cols.max(10), rows.max(2));
+    let attached =
+        Client::connect_or_start(place, exe)?.attach(name, cwd, shell, initial.1, initial.0)?;
+    let size = terminal::size()
+        .map(|(cols, rows)| (cols.max(10), rows.max(2)))
+        .unwrap_or(initial);
+    if size != initial {
+        attached.resize(size.1, size.0)?;
+    }
     let _raw = RawMode::enter();
     let done = Arc::new(AtomicBool::new(false));
     {
@@ -43,7 +45,7 @@ pub fn attach(place: &Place, exe: &Path, name: &str, cwd: &str, shell: &str) -> 
     {
         let attached = attached.clone();
         let done = Arc::clone(&done);
-        std::thread::spawn(move || follow_size(&attached, &done, (cols, rows)));
+        std::thread::spawn(move || follow_size(&attached, &done, size));
     }
     let mut out = console::Output::new();
     let ending = loop {
@@ -88,8 +90,9 @@ fn copy_input(attached: &Attached, done: &AtomicBool) {
 /// Passes size changes on. Polling works the same on every system (no SIGWINCH on Windows).
 fn follow_size(attached: &Attached, done: &AtomicBool, mut last: (u16, u16)) {
     while !done.load(Ordering::Relaxed) {
-        std::thread::sleep(Duration::from_millis(150));
-        if let Ok(size) = terminal::size() {
+        std::thread::sleep(Duration::from_millis(30));
+        if let Ok((cols, rows)) = terminal::size() {
+            let size = (cols.max(10), rows.max(2));
             if size != last {
                 last = size;
                 if attached.resize(size.1, size.0).is_err() {

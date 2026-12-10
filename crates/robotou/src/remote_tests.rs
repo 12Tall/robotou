@@ -9848,6 +9848,7 @@ fn ending_a_shown_host_session_drains_slow_accepted_input_before_killing() {
                                     Opened {
                                         channel: 106,
                                         created: true,
+                                        snapshot_bytes: None,
                                     },
                                 ),
                             ),
