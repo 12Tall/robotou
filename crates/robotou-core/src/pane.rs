@@ -308,6 +308,8 @@ pub fn take_confirmed(args: &mut Vec<String>) -> bool {
 pub enum Request {
     /// Ask in the confirm box before a risky action.
     Confirm(Confirm),
+    /// Show a long job in the status line and the jobs list until it ends.
+    Job(crate::jobs::JobWatch),
     /// Run a command with arguments.
     Run {
         /// Command to run.
@@ -408,6 +410,11 @@ impl Ctx {
     /// Asks in the confirm box; the command runs only when the user agrees.
     pub fn confirm(&mut self, confirm: Confirm) {
         self.requests.push(Request::Confirm(confirm));
+    }
+
+    /// Shows `job` in the status line and the jobs list until it ends.
+    pub fn job(&mut self, job: &crate::jobs::Job) {
+        self.requests.push(Request::Job(job.watch()));
     }
 
     /// Requests a notification.

@@ -35,6 +35,8 @@ pub enum Mode {
     HostKey(crate::ssh_password::HostKeyState),
     /// The confirm box asks before a risky action.
     Confirm(crate::confirm::ConfirmState),
+    /// The list of running jobs.
+    Jobs(crate::jobs::JobsState),
 }
 
 impl Mode {
@@ -51,6 +53,7 @@ impl Mode {
             Mode::Password(_) => "PASSWORD",
             Mode::HostKey(_) => "HOST KEY",
             Mode::Confirm(_) => "CONFIRM",
+            Mode::Jobs(_) => "JOBS",
         }
     }
 
@@ -83,6 +86,7 @@ impl Mode {
             Mode::HostKey(_) => {
                 return vec![("yes + Enter", "trust and connect"), ("Esc", "close")]
             }
+            Mode::Jobs(_) => return vec![("↑↓", "choose"), ("x", "stop it"), ("Esc", "close")],
             Mode::Confirm(_) => {
                 return vec![
                     ("y", "go ahead"),

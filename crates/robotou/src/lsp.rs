@@ -29,6 +29,9 @@ impl App {
     /// was anything to route, so that the screen gets redrawn.
     pub(crate) fn poll_lsp(&mut self) -> bool {
         let replies = self.lsp.poll();
+        for job in self.lsp.take_jobs() {
+            self.add_job(job);
+        }
         let any = !replies.is_empty();
         for reply in replies {
             self.route_lsp(reply);

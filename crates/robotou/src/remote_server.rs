@@ -14,6 +14,7 @@ use robotou_core::t;
 use robotou_remote::{deploy, Capabilities, ConnectionState, OpenSsh, Sftp, Transport};
 
 use crate::app::App;
+use robotou_core::jobs::{Job, Unit};
 
 /// How long opening a workspace waits for the check of the host's server; then it opens anyway.
 const CHECK_WAIT: Duration = Duration::from_secs(10);
@@ -67,22 +68,30 @@ pub struct InstallJob {
 
 /// Installs the server for `job`; the installed path. The real one downloads the nightly and
 /// uploads it; tests set a fake.
+/// `progress` shows how far it is, and is cancelled when the user stops it in the jobs list.
 pub type InstallServer =
-    fn(&InstallJob, &Arc<dyn Transport>, &OpenSsh, &AtomicBool) -> Result<String, String>;
+    fn(&InstallJob, &Arc<dyn Transport>, &OpenSsh, &Job) -> Result<String, String>;
 
 /// The newest nightly for the host, checked, then [`deploy::install`] over SFTP.
 pub fn install_from_release(
     job: &InstallJob,
     transport: &Arc<dyn Transport>,
     ssh: &OpenSsh,
-    cancel: &AtomicBool,
+    progress: &Job,
 ) -> Result<String, String> {
+    progress.phase(t!("finding the newest build"));
     let release = crate::update::latest_for(job.target).map_err(|e| format!("{e:#}"))?;
-    let (binary, digest) =
-        crate::update::binary_for_host(&release).map_err(|e| format!("{e:#}"))?;
+    progress.phase(t!("downloading"));
+    let (binary, digest) = crate::update::binary_for_host_with(&release, &mut |done, total| {
+        progress.progress(done, total, Unit::Bytes);
+        !progress.cancelled()
+    })
+    .map_err(|e| format!("{e:#}"))?;
+    progress.phase(t!("uploading"));
     let destination = job.destination.clone();
     let ssh = ssh.clone();
-    deploy::install(
+    let cancel = progress.cancel_flag();
+    deploy::install_with(
         transport.as_ref(),
         move || Sftp::spawn(ssh.sftp_command(&destination)?),
         &job.destination,
@@ -90,7 +99,14 @@ pub fn install_from_release(
         job.windows,
         &binary,
         &digest,
-        cancel,
+        &cancel,
+        &mut |done, size| {
+            if done >= size {
+                progress.phase(t!("checking it on the host"));
+            } else {
+                progress.progress(done, Some(size), Unit::Bytes);
+            }
+        },
     )
     .map(|path| format!("{path} ({})", release.short()))
 }
@@ -386,12 +402,22 @@ impl App {
         let transport = Arc::clone(&self.remote.transport);
         let ssh = self.remote.ssh.clone();
         let (tx, rx) = channel();
+        let progress = Job::cancellable(if upgrade {
+            t!("upgrading the robotou server on {destination}", destination)
+        } else {
+            t!(
+                "installing the robotou server on {destination}",
+                destination
+            )
+        });
+        self.add_job(progress.watch());
         std::thread::spawn(move || {
             let result = robotou_remote::askpass::may_ask(|| {
-                install(&job, &transport, &ssh, &AtomicBool::new(false)).and_then(|path| {
+                install(&job, &transport, &ssh, &progress).and_then(|path| {
                     if job.upgrade {
                         // The server running is the old one: stopped, the next connection starts
                         // the new one.
+                        progress.phase(t!("stopping the old server"));
                         stop_server(&job, transport.as_ref())?;
                         Ok(t!("upgraded the robotou server: {path}", path))
                     } else {
@@ -443,9 +469,15 @@ impl App {
         let transport = Arc::clone(&self.remote.transport);
         let line = deploy::uninstall_command(&caps.home, caps.is_windows());
         let (tx, rx) = channel();
+        let progress = Job::new(t!(
+            "removing the robotou server from {destination}",
+            destination
+        ));
+        self.add_job(progress.watch());
         {
             let destination = destination.clone();
             std::thread::spawn(move || {
+                let _progress = progress;
                 let out = robotou_remote::askpass::may_ask(|| {
                     transport.run(
                         &destination,

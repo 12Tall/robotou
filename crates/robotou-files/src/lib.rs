@@ -98,6 +98,9 @@ struct WorkQueue {
     done: usize,
     failed: Vec<(PathBuf, String)>,
     stop: bool,
+    /// Shown in the status line and the jobs list until the queue ends; stopping it there
+    /// stops the queue after the entry running now.
+    job: robotou_core::jobs::Job,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1497,6 +1500,16 @@ impl FilesPane {
             ctx.notify(t!("another file operation is still running"));
             return;
         }
+        let title = match pending.front() {
+            Some(QueueAction::Delete(_)) => t!("deleting {count} entries", count = pending.len()),
+            Some(QueueAction::Move { .. }) => t!("moving {count} entries", count = pending.len()),
+            Some(QueueAction::Upload { .. }) => {
+                t!("uploading {count} files", count = pending.len())
+            }
+            _ => t!("downloading {count} files", count = pending.len()),
+        };
+        let job = robotou_core::jobs::Job::cancellable(title);
+        ctx.job(&job);
         self.queue = Some(WorkQueue {
             id,
             pending,
@@ -1505,6 +1518,7 @@ impl FilesPane {
             done: 0,
             failed,
             stop: false,
+            job,
         });
         self.start_next(ctx);
     }
@@ -1512,10 +1526,25 @@ impl FilesPane {
     fn start_next(&mut self, ctx: &mut Ctx) {
         let (action, queue_id, operation_id) = {
             let Some(queue) = &mut self.queue else { return };
+            if queue.job.cancelled() {
+                queue.stop = true;
+            }
             if queue.stop || queue.pending.is_empty() {
                 return self.finish_queue(ctx);
             }
             let action = queue.pending.pop_front().expect("queue entry");
+            let finished = (queue.done + queue.failed.len()) as u64;
+            let total = finished + queue.pending.len() as u64 + 1;
+            queue.job.phase(
+                action
+                    .path()
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            );
+            queue
+                .job
+                .progress(finished, Some(total), robotou_core::jobs::Unit::Items);
             let operation_id = queue.next_operation_id;
             queue.next_operation_id += 1;
             queue.running = Some(RunningQueueAction {
@@ -1623,8 +1652,16 @@ impl FilesPane {
             return;
         }
         let (tx, rx) = channel();
+        // A copy that says it starts is long enough to show as a job until it ends.
+        let job = (!starting.is_empty())
+            .then(|| robotou_core::jobs::Job::new(starting.trim_end_matches('…').to_string()));
+        if let Some(job) = &job {
+            ctx.job(job);
+        }
         std::thread::spawn(move || {
-            let _ = tx.send(copy());
+            let result = copy();
+            drop(job);
+            let _ = tx.send(result);
         });
         self.transfer = Some(rx);
         if !starting.is_empty() {

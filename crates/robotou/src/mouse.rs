@@ -75,6 +75,10 @@ impl App {
             self.handle_confirm_mouse(ev, self.screen);
             return;
         }
+        if matches!(self.mode, Mode::Jobs(_)) {
+            self.handle_jobs_mouse(ev);
+            return;
+        }
         if ev.kind == MouseEventKind::Down(MouseButton::Left)
             && matches!(self.mode, Mode::Normal)
             && self.click_status(ev)

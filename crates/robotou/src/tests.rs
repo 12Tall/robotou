@@ -540,6 +540,60 @@ fn quitting_from_the_command_line_asks_in_the_box_too() {
     assert!(app.quit);
 }
 
+/// A job shows in the status line with how far it is, a click there lists the jobs, and one
+/// that can stop is stopped from the list; it goes once its holder ends it.
+#[test]
+fn a_job_shows_in_the_status_line_and_the_list_until_it_ends() {
+    let mut app = App::new_default();
+    let job = robotou_core::jobs::Job::cancellable("copying big.iso");
+    job.phase("sending");
+    job.progress(
+        512 * 1024,
+        Some(2 * 1024 * 1024),
+        robotou_core::jobs::Unit::Bytes,
+    );
+    app.add_job(job.watch());
+    let shown = screen(&mut app);
+    assert!(
+        shown.contains("25% copying big.iso · sending · 512.0 KB of 2.0 MB"),
+        "{shown}"
+    );
+
+    let at = app
+        .status_targets
+        .iter()
+        .find(|(_, item)| *item == crate::statusbar::StatusItem::Jobs)
+        .map(|(r, _)| *r)
+        .expect("the jobs item");
+    click(&mut app, at.x + 1, at.y);
+    assert!(matches!(app.mode, Mode::Jobs(_)));
+    let listed = screen(&mut app);
+    assert!(
+        listed.contains("Jobs") && listed.contains("▕███"),
+        "{listed}"
+    );
+    press(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);
+    assert!(job.cancelled());
+    assert!(screen(&mut app).contains("stopping"));
+
+    // One that cannot stop says so.
+    let other = robotou_core::jobs::Job::new("installing");
+    app.add_job(other.watch());
+    press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);
+    assert!(status_text(&app)
+        .unwrap_or_default()
+        .contains("cannot be stopped"));
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(screen(&mut app).contains("+1 more"));
+
+    drop(job);
+    drop(other);
+    app.tick();
+    assert!(app.job_views().is_empty());
+    assert!(!screen(&mut app).contains("copying big.iso"));
+}
+
 #[test]
 fn the_confirm_box_screen() {
     let file = TempFile::new("confirm_snapshot.txt", "x\n");

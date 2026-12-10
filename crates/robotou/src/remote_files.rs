@@ -2005,6 +2005,15 @@ impl App {
             .workspace
             .as_mut()
             .map_or_else(|| (Vec::new(), false), |ws| ws.file_ops.poll());
+        let jobs = self
+            .remote
+            .workspace
+            .as_mut()
+            .map(|ws| ws.file_ops.take_jobs())
+            .unwrap_or_default();
+        for job in jobs {
+            self.add_job(job);
+        }
         let changed = !finished.is_empty();
         for result in finished {
             match result {
