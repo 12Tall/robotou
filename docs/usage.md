@@ -679,7 +679,8 @@ search_url = "https://www.bing.com/search?q={}"  # the default
 [update]
 check = true          # look for a newer build once a day at start (release builds only)
 auto = false          # and install it, for the next start
-server = true         # after connecting, update the host's robotou server when it runs no terminals
+server = "ask"        # a host's older robotou server: "ask" to upgrade it, "always" (when it
+                      # runs no terminals) or "never"
 
 [files]
 icons = true          # icons before names in the files tree; false if your font shows boxes
@@ -894,10 +895,13 @@ While a remote workspace is open:
   neither this machine nor the host needs to reach GitHub.
   **Kept up to date:** before a folder opens on a host, robotou compares the commit its server was
   built from with the newest nightly, once per host each time robotou runs. When they differ and
-  the server runs no terminals, it is updated without asking and the folder opens after; when it
-  runs terminals, they are left alone and the status line offers `remote server install`. A
-  server built by hand (which knows no commit) is never touched, the check gives up after 10
-  seconds, and `[update] server = false` turns it off;
+  the confirm box offers the upgrade (saying when it would end terminals) and the folder opens
+  either way; nothing is downloaded unless you agree, and a no is not asked again until robotou
+  restarts. With `[update] server = "always"`, a server that runs no terminals is updated
+  without asking and the folder opens after; one that runs terminals is left alone and the
+  status line offers `remote server install`. A server built by hand (which knows no commit) is
+  never touched, the check gives up after 10 seconds, and `[update] server = "never"` turns it
+  off;
   `remote server remove` (asked in the confirm box) stops that server, ending the terminals it keeps, and
   deletes what install put there;
 - a full-screen program in it takes Esc; robotou's shortcuts still work, and the hint line
@@ -973,7 +977,8 @@ the LSP `languageId`.
 | SQL | `sqls` | `go install` |
 | Zig | `zls` | Pinned official ZIP on Windows Arm64; other targets are manual (their assets use xz or have no supplied pin) |
 
-A server already on PATH always wins. If a default server is missing, robotou asks once for that
+A server already on PATH always wins. Without internet, see
+[Installing robotou](install.md#language-servers) for what to copy and where. If a default server is missing, robotou asks once for that
 language: **Install** installs this one, **Always** also installs later missing servers without
 asking, and **Never** stops asking for this language. Nothing is downloaded or installed before an
 affirmative answer. Set `[lsp] install = "ask"`, `"always"` or `"never"`, and

@@ -165,9 +165,9 @@ pub struct ServerDeploy {
     hinted: Vec<String>,
     /// What to open once the connected host has its server: it was asked for before.
     pub(crate) open_after: Option<crate::remote::PendingOpen>,
-    /// `[update] server`: after connecting, update an older server on the host (when it runs no
-    /// terminals; else offer it).
-    pub auto: bool,
+    /// `[update] server`: after connecting, offer to update an older server on the host, update
+    /// it (when it runs no terminals; else offer it), or leave it.
+    pub auto: crate::update::ServerUpdates,
     pub latest: LatestNightly,
     pub host_commit: HostCommit,
     pub host_terminals: HostTerminals,
@@ -190,7 +190,11 @@ impl Default for ServerDeploy {
             hinted: Vec::new(),
             open_after: None,
             // A test checks only when it asks to (and sets `latest`).
-            auto: !cfg!(test),
+            auto: if cfg!(test) {
+                crate::update::ServerUpdates::Never
+            } else {
+                crate::update::ServerUpdates::Ask
+            },
             latest: if cfg!(test) {
                 |_| Err("this test did not set ServerDeploy::latest".into())
             } else {
@@ -220,7 +224,10 @@ impl App {
         };
         let destination = conn.destination().to_string();
         let deploy = &mut self.remote.deploy;
-        if !deploy.auto || deploy.running.is_some() || deploy.checked.contains(&destination) {
+        if deploy.auto == crate::update::ServerUpdates::Never
+            || deploy.running.is_some()
+            || deploy.checked.contains(&destination)
+        {
             return false;
         }
         deploy.checked.push(destination.clone());
@@ -262,7 +269,26 @@ impl App {
         };
         let destination = destination.clone();
         self.remote.deploy.checking = None;
+        let ask = self.remote.deploy.auto == crate::update::ServerUpdates::Ask;
         match answer {
+            // Asked: the folder opens as it is, and the box offers the upgrade over it.
+            Some(NewerServer { short, terminals }) if ask => {
+                self.notify(if terminals == 0 {
+                    t!(
+                        "a newer robotou server ({short}) is out for {destination}",
+                        short,
+                        destination
+                    )
+                } else {
+                    t!(
+                        "a newer robotou server ({short}) is out for {destination}; it runs {terminals} terminals, which an upgrade ends",
+                        short,
+                        destination,
+                        terminals
+                    )
+                });
+                self.remote_server_install(&[]);
+            }
             Some(NewerServer {
                 short,
                 terminals: 0,

@@ -102,6 +102,9 @@ irm https://raw.githubusercontent.com/12Tall/robotou/main/install.ps1 | iex
 
 Both install the newest `nightly` build, check its SHA-256 first, and install shell completion.
 
+[docs/install.md](docs/install.md) covers it all: what robotou downloads and how it asks first,
+and setting up robotou, a host's server and the language servers without internet.
+
 **Without internet:** on a machine that has it, download from the
 [release](https://github.com/12Tall/robotou/releases/tag/nightly) the archive for the offline
 machine (`robotou-<target>.tar.gz`, or `.zip` on Windows), `SHA256SUMS` and the install script,

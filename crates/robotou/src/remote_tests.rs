@@ -11779,7 +11779,7 @@ fn app_with_an_older_server(tag: &str, busy: bool) -> App {
     app.remote.open_files = open_host_files;
     app.remote.cache_base = Some(scratch(&format!("{tag}-cache")));
     app.remote.linker = Some(Arc::new(|_, _, _| Ok(Some(unreachable_link()))));
-    app.remote.deploy.auto = true;
+    app.remote.deploy.auto = crate::update::ServerUpdates::Always;
     app.remote.deploy.host_commit = |_| Some("old".into());
     app.remote.deploy.latest = |_| Ok(("new1234abcdef".into(), "new1234".into()));
     app.remote.deploy.host_terminals = if busy { |_| Some(2) } else { |_| Some(0) };
@@ -11789,6 +11789,62 @@ fn app_with_an_older_server(tag: &str, busy: bool) -> App {
         Ok("/home/deb/.robotou/bin/robotou (new1234)".into())
     };
     app
+}
+
+/// Upgrades made by the asking test (apart from the other tests' count).
+static ASKED_UPDATES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[test]
+fn after_connecting_an_older_server_is_offered_in_the_box_and_updated_once_agreed() {
+    // `[update] server = "ask"`, the default: the folder opens and the box asks; nothing is
+    // downloaded until the user agrees.
+    let before = ASKED_UPDATES.load(Ordering::SeqCst);
+    let mut app = app_with_an_older_server("ask-update", false);
+    app.remote.deploy.auto = crate::update::ServerUpdates::Ask;
+    app.remote.deploy.install = |_, _, _, _| {
+        ASKED_UPDATES.fetch_add(1, Ordering::SeqCst);
+        Ok("/home/deb/.robotou/bin/robotou (new1234)".into())
+    };
+    app.execute("remote.open", vec!["dev".into()]).unwrap();
+    wait_until(&mut app, "the folder did not open", |app| {
+        app.remote.workspace.is_some()
+    });
+    let asked = crate::confirm::asked(&app);
+    assert!(
+        asked.contains("Upgrade the robotou server on deb@dev?"),
+        "{asked}"
+    );
+    assert_eq!(
+        ASKED_UPDATES.load(Ordering::SeqCst),
+        before,
+        "not before agreeing"
+    );
+    press(&mut app, KeyCode::Char('y'));
+    wait_until(&mut app, "the upgrade did not run", |_| {
+        ASKED_UPDATES.load(Ordering::SeqCst) == before + 1
+    });
+
+    // Said no: nothing happens, and it is not asked again in this run.
+    let before = ASKED_UPDATES.load(Ordering::SeqCst);
+    let mut app = app_with_an_older_server("ask-update-no", true);
+    app.remote.deploy.auto = crate::update::ServerUpdates::Ask;
+    app.remote.deploy.install = |_, _, _, _| {
+        ASKED_UPDATES.fetch_add(1, Ordering::SeqCst);
+        Ok("/home/deb/.robotou/bin/robotou (new1234)".into())
+    };
+    app.execute("remote.open", vec!["dev".into()]).unwrap();
+    wait_until(&mut app, "the folder did not open", |app| {
+        app.remote.workspace.is_some()
+    });
+    assert!(crate::confirm::asked(&app).contains("terminals end"));
+    press(&mut app, KeyCode::Char('n'));
+    app.execute("remote.close", Vec::new()).unwrap();
+    app.execute("remote.open", vec!["dev".into()]).unwrap();
+    wait_until(&mut app, "the folder did not open again", |app| {
+        app.remote.workspace.is_some()
+    });
+    assert!(matches!(app.mode, Mode::Normal), "asked once per run");
+    assert_eq!(ASKED_UPDATES.load(Ordering::SeqCst), before);
 }
 
 #[test]
@@ -11832,7 +11888,7 @@ fn after_connecting_an_older_idle_server_is_updated_and_a_busy_one_offered() {
 
     // `[update] server = false`: left alone.
     let mut app = app_with_an_older_server("auto-update-off", false);
-    app.remote.deploy.auto = false;
+    app.remote.deploy.auto = crate::update::ServerUpdates::Never;
     app.execute("remote.open", vec!["dev".into()]).unwrap();
     wait_until(&mut app, "the folder did not open", |app| {
         app.remote.workspace.is_some()
