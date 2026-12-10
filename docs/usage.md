@@ -462,8 +462,9 @@ inside tmux, set `set-clipboard on`. The status line says where a copy went.
 In the terminal pane, drag over text to select it; releasing the button copies it. A double click
 copies the word under the pointer, a triple click the whole row, and a click clears the selection. When the program in it uses
 the mouse (vim, htop, tmux with `mouse on`), the drag goes to the program; hold Shift to select
-instead. Ctrl+Shift+C copies the selection and Ctrl+Shift+V pastes the clipboard; the program sees
-neither. Pasting with your terminal's own paste also works, and the right-click menu has copy
+instead. A program that selects and copies by itself (Claude Code, vim, tmux) sends the copy with
+OSC 52; robotou takes it like one of its own and says so in the status line. Ctrl+Shift+C copies
+the selection and Ctrl+Shift+V pastes the clipboard; the program sees neither. Pasting with your terminal's own paste also works, and the right-click menu has copy
 selection and paste.
 
 Ctrl+click on a URL in the output opens it in the browser; on a file a compiler or a test named

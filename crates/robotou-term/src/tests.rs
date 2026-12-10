@@ -732,6 +732,34 @@ fn drag(pane: &mut TerminalPane, from: (u16, u16), to: (u16, u16), mods: KeyModi
 }
 
 #[test]
+fn a_program_that_copies_with_osc_52_puts_the_text_on_the_clipboard() {
+    // Claude Code, vim and tmux take the mouse, select themselves and copy with OSC 52.
+    let mut pane = detached();
+    let mut ctx = Ctx::new();
+    pane.handle_event(&PaneEvent::NewSubTab, &mut ctx);
+    pane.handle_event(&PaneEvent::NewSubTab, &mut ctx);
+    pane.sessions[0]
+        .write(b"\x1b]52;c;aMOpbGxvIHdvcmxk\x07")
+        .unwrap();
+    pane.tick();
+    assert_eq!(pane.clipboard.get().as_deref(), Some("h\u{e9}llo world"));
+
+    // The last copy wins, from a background sub-tab too, ended by ST as well as BEL.
+    pane.sessions[1]
+        .write(b"\x1b]52;c;b25l\x1b\\\x1b]52;;dHdv\x07")
+        .unwrap();
+    pane.tick();
+    assert_eq!(pane.clipboard.get().as_deref(), Some("two"));
+
+    // A query, bad base64 or text that is not UTF-8 changes nothing.
+    pane.sessions[0]
+        .write(b"\x1b]52;c;?\x07\x1b]52;c;!!!\x07\x1b]52;c;/w==\x07")
+        .unwrap();
+    pane.tick();
+    assert_eq!(pane.clipboard.get().as_deref(), Some("two"));
+}
+
+#[test]
 fn dragging_over_text_selects_it_and_the_release_copies_it() {
     let mut pane = detached();
     let mut ctx = Ctx::new();

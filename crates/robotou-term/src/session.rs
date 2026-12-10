@@ -105,13 +105,46 @@ pub fn shell_name(program: &str) -> String {
         .unwrap_or_else(|| "shell".into())
 }
 
+/// The screen of a session, with what its program asked to copy.
+pub type Parser = vt100::Parser<Copies>;
+
+/// Most text one copy from a program may hold; a longer one is dropped.
+const MAX_COPY: usize = 1 << 20;
+
+/// Text the program in a session asked to put on the clipboard with OSC 52 (as Claude Code,
+/// tmux and vim do), not yet taken by the pane.
+#[derive(Default)]
+pub struct Copies(Vec<String>);
+
+impl vt100::Callbacks for Copies {
+    fn copy_to_clipboard(&mut self, _: &mut vt100::Screen, _ty: &[u8], data: &[u8]) {
+        use base64::Engine as _;
+        if data.len() > MAX_COPY.div_ceil(3) * 4 {
+            return;
+        }
+        let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) else {
+            return;
+        };
+        if let Ok(text) = String::from_utf8(bytes) {
+            if !text.is_empty() {
+                self.0.push(text);
+            }
+        }
+    }
+}
+
 /// Locks a parser, recovering from a poisoned lock (the parser state is still usable).
-pub fn lock(parser: &Mutex<vt100::Parser>) -> MutexGuard<'_, vt100::Parser> {
+pub fn lock(parser: &Mutex<Parser>) -> MutexGuard<'_, Parser> {
     parser.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn new_parser(size: Size) -> vt100::Parser {
-    vt100::Parser::new(nonzero(size.0), nonzero(size.1), SCROLLBACK)
+fn new_parser(size: Size) -> Parser {
+    vt100::Parser::new_with_callbacks(
+        nonzero(size.0),
+        nonzero(size.1),
+        SCROLLBACK,
+        Copies::default(),
+    )
 }
 
 fn nonzero(n: u16) -> NonZeroU16 {
@@ -209,7 +242,7 @@ struct HostShared {
     dir: String,
     state: Mutex<HostState>,
     changed: Condvar,
-    parser: Arc<Mutex<vt100::Parser>>,
+    parser: Arc<Mutex<Parser>>,
     dirty: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
     ended: Arc<Mutex<Option<u32>>>,
@@ -232,7 +265,7 @@ pub struct TermSession {
     pub cwd: PathBuf,
     pty: Option<Pty>,
     host: Option<OnHost>,
-    parser: Arc<Mutex<vt100::Parser>>,
+    parser: Arc<Mutex<Parser>>,
     dirty: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
     size: Size,
@@ -538,6 +571,11 @@ impl TermSession {
         }
         let keep = lines.len().saturating_sub(max);
         lines.split_off(keep)
+    }
+
+    /// Text the program asked to copy since the last call, oldest first.
+    pub fn take_copies(&self) -> Vec<String> {
+        std::mem::take(&mut lock(&self.parser).callbacks_mut().0)
     }
 
     /// Runs `f` with the current screen (scrollback offset applied).
@@ -1507,7 +1545,7 @@ fn process_cwd(_pid: u32) -> Option<PathBuf> {
 fn spawn_reader(
     mut reader: Box<dyn Read + Send>,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
-    parser: Arc<Mutex<vt100::Parser>>,
+    parser: Arc<Mutex<Parser>>,
     dirty: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
 ) {
