@@ -313,7 +313,7 @@ pub fn resolve_on_host(
                 spec.server,
                 platform.windows(),
             ),
-            spec.version,
+            &spec.folder(),
             platform.windows(),
         );
         let relative = install::executable_relative(spec, &platform);
@@ -332,7 +332,7 @@ pub fn uninstall_on_host(link: &HostLink, language: &str) -> io::Result<()> {
     link.with_once(|client| {
         let info = client.info()?;
         let data = fallback_data_dir(&info);
-        let relative = format!("lsp/{}/{}", spec.server, spec.version);
+        let relative = format!("lsp/{}/{}", spec.server, spec.folder());
         match client.fs_remove(&data, &relative) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             result => result,
@@ -384,7 +384,7 @@ fn copy_old_server(
     let windows = info.os == "windows";
     let data = fallback_data_dir(info);
     let parent_dir = join(&join(&data, "lsp", windows), spec.server, windows);
-    let final_dir = join(&parent_dir, spec.version, windows);
+    let final_dir = join(&parent_dir, &spec.folder(), windows);
     let staging = format!(
         "{final_dir}.part-{}",
         NEXT_STAGE.fetch_add(1, Ordering::Relaxed)
