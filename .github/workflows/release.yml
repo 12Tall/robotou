@@ -99,10 +99,20 @@ jobs:
       GH_REPO: ${{ github.repository }}
       SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SHA }}
+          path: src
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
+      # For machines without internet: the install scripts take a copied archive, and check it
+      # against SHA256SUMS when it is beside them.
+      - name: Install scripts and checksums
+        run: |
+          cp src/install.sh src/install.ps1 dist/
+          cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS
       - name: Publish the version
         if: github.event_name == 'push'
         uses: softprops/action-gh-release@v2

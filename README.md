@@ -101,6 +101,25 @@ irm https://raw.githubusercontent.com/12Tall/robotou/main/install.ps1 | iex
 ```
 
 Both install the newest `nightly` build, check its SHA-256 first, and install shell completion.
+
+**Without internet:** on a machine that has it, download from the
+[release](https://github.com/12Tall/robotou/releases/tag/nightly) the archive for the offline
+machine (`robotou-<target>.tar.gz`, or `.zip` on Windows), `SHA256SUMS` and the install script,
+copy them over together, and give the script the archive:
+
+```sh
+sh install.sh robotou-x86_64-unknown-linux-gnu.tar.gz
+```
+
+```powershell
+powershell -ExecutionPolicy Bypass -File install.ps1 robotou-x86_64-pc-windows-msvc.zip
+```
+
+The archive is checked against `SHA256SUMS` beside it (a mismatch installs nothing; without the
+file it says it could not check), and the new robotou must run before it is installed.
+`robotou update --from <archive>` updates an installed robotou the same way, and
+`remote server install --from <archive>` puts a host's server from a copied Linux build
+(`robotou-<arch>-unknown-linux-musl.tar.gz`), so neither machine needs to reach GitHub.
 `ROBOTOU_INSTALL_DIR` installs elsewhere; `ROBOTOU_NO_MODIFY_PATH=1` leaves PATH, completion and
 startup files alone. `robotou update` puts its folder on PATH the same way when it is not there.
 Then:

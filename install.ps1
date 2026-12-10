@@ -3,8 +3,18 @@
 #
 #   irm https://raw.githubusercontent.com/12Tall/robotou/main/install.ps1 | iex
 #
+# Without internet, give it a release archive copied from elsewhere (with the release's
+# SHA256SUMS beside it, it is checked against that):
+#
+#   powershell -ExecutionPolicy Bypass -File install.ps1 robotou-x86_64-pc-windows-msvc.zip
+#
+# (or set $env:ROBOTOU_ARCHIVE to it).
+#
 # Installs to %LOCALAPPDATA%\Programs\robotou (or $env:ROBOTOU_INSTALL_DIR), adds it to your
-# user PATH and installs PowerShell completion. Later, `robotou update` updates it.
+# user PATH and installs PowerShell completion. Later, `robotou update` updates it (or
+# `robotou update --from <archive>` without internet).
+# Not a param() block: `irm | iex` must keep working.
+$Archive = if ($args.Count -gt 0) { [string]$args[0] } elseif ($env:ROBOTOU_ARCHIVE) { $env:ROBOTOU_ARCHIVE } else { '' }
 $ErrorActionPreference = 'Stop'
 
 $repo = '12Tall/robotou'
@@ -16,24 +26,55 @@ if (-not [Environment]::Is64BitOperatingSystem) {
     throw 'robotou install: only 64-bit Windows has a published build'
 }
 
-$release = Invoke-RestMethod "https://api.github.com/repos/$repo/releases/tags/nightly"
-$entry = $release.assets | Where-Object { $_.name -eq $asset } | Select-Object -First 1
-if (-not $entry -or -not $entry.digest -or -not $entry.digest.StartsWith('sha256:')) {
-    throw "robotou install: the nightly release has no $asset with a SHA-256"
-}
-$expected = $entry.digest.Substring(7).ToLower()
-
 $work = Join-Path ([IO.Path]::GetTempPath()) ("robotou-install-" + [Guid]::NewGuid())
 New-Item -ItemType Directory $work | Out-Null
 try {
-    Write-Host "downloading $asset..."
-    $zip = Join-Path $work $asset
-    Invoke-WebRequest "https://github.com/$repo/releases/download/nightly/$asset" -OutFile $zip -UseBasicParsing
-    $got = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
-    if ($got -ne $expected) {
-        throw "robotou install: SHA-256 mismatch (got $got, expected $expected); nothing installed"
+    if ($Archive) {
+        # A copied archive: nothing is downloaded.
+        if (-not (Test-Path -LiteralPath $Archive -PathType Leaf)) {
+            throw "robotou install: no such file: $Archive"
+        }
+        $name = Split-Path -Leaf $Archive
+        if ($name -notlike 'robotou-*.zip') {
+            throw "robotou install: $name is not a robotou release archive (robotou-<target>.zip)"
+        }
+        $zip = Join-Path $work $name
+        Copy-Item -LiteralPath $Archive $zip
+        $sums = Join-Path (Split-Path -Parent (Resolve-Path -LiteralPath $Archive)) 'SHA256SUMS'
+        if (Test-Path -LiteralPath $sums) {
+            $line = Get-Content -LiteralPath $sums | Where-Object {
+                $parts = $_ -split '\s+', 2
+                $parts.Count -eq 2 -and ($parts[1] -eq $name -or $parts[1] -eq "*$name")
+            } | Select-Object -First 1
+            if (-not $line) { throw "robotou install: $sums does not list $name; nothing installed" }
+            $expected = ($line -split '\s+')[0].ToLower()
+            $got = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+            if ($got -ne $expected) {
+                throw "robotou install: SHA-256 mismatch (got $got, expected $expected); nothing installed"
+            }
+            Write-Host "checked $name against $sums"
+        } else {
+            Write-Host "note: no SHA256SUMS beside $name, so it is not checked against the release's sums"
+        }
+    } else {
+        $release = Invoke-RestMethod "https://api.github.com/repos/$repo/releases/tags/nightly"
+        $entry = $release.assets | Where-Object { $_.name -eq $asset } | Select-Object -First 1
+        if (-not $entry -or -not $entry.digest -or -not $entry.digest.StartsWith('sha256:')) {
+            throw "robotou install: the nightly release has no $asset with a SHA-256"
+        }
+        $expected = $entry.digest.Substring(7).ToLower()
+        Write-Host "downloading $asset..."
+        $zip = Join-Path $work $asset
+        Invoke-WebRequest "https://github.com/$repo/releases/download/nightly/$asset" -OutFile $zip -UseBasicParsing
+        $got = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+        if ($got -ne $expected) {
+            throw "robotou install: SHA-256 mismatch (got $got, expected $expected); nothing installed"
+        }
     }
-    Expand-Archive $zip -DestinationPath $work
+    $unpacked = Join-Path $work 'unpacked'
+    Expand-Archive $zip -DestinationPath $unpacked
+    $fresh = Get-ChildItem -Path $unpacked -Recurse -Filter 'robotou.exe' | Select-Object -First 1
+    if (-not $fresh) { throw "robotou install: no robotou.exe in $(Split-Path -Leaf $zip)" }
     New-Item -ItemType Directory -Force $dir | Out-Null
     $exe = Join-Path $dir 'robotou.exe'
     # A running robotou cannot be overwritten, but it can be moved aside.
@@ -41,14 +82,18 @@ try {
         Remove-Item "$exe.old" -ErrorAction SilentlyContinue
         Move-Item $exe "$exe.old"
     }
-    Copy-Item (Join-Path $work "robotou-$target\robotou.exe") $exe
+    Copy-Item $fresh.FullName $exe
     Write-Host "installed $(& $exe --version) to $exe"
 } finally {
     Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
 }
 
 $path = [Environment]::GetEnvironmentVariable('Path', 'User')
-if (-not (($path -split ';') -contains $dir)) {
+if ($env:ROBOTOU_NO_MODIFY_PATH -eq '1') {
+    if (-not (($path -split ';') -contains $dir)) {
+        Write-Host "note: $dir is not on your PATH (ROBOTOU_NO_MODIFY_PATH=1: PATH left alone)"
+    }
+} elseif (-not (($path -split ';') -contains $dir)) {
     [Environment]::SetEnvironmentVariable('Path', ($(if ($path) { "$path;" } else { '' }) + $dir), 'User')
     Write-Host "added $dir to your user PATH; open a new terminal to use it"
 }

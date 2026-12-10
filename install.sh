@@ -4,8 +4,14 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/12Tall/robotou/main/install.sh | sh
 #
+# Without internet, give it a release archive copied from elsewhere (with the release's
+# SHA256SUMS beside it, it is checked against that):
+#
+#   sh install.sh robotou-x86_64-unknown-linux-gnu.tar.gz
+#
 # Installs to ~/.local/bin, or to $ROBOTOU_INSTALL_DIR, puts that on PATH and installs shell
-# completion (not with ROBOTOU_NO_MODIFY_PATH=1). Later, `robotou update` updates it.
+# completion (not with ROBOTOU_NO_MODIFY_PATH=1). Later, `robotou update` updates it (or
+# `robotou update --from <archive>` without internet).
 set -eu
 
 repo="12Tall/robotou"
@@ -22,16 +28,8 @@ case "$(uname -s)/$(uname -m)" in
     *) fail "no build is published for $(uname -s) $(uname -m); build from source with cargo" ;;
 esac
 asset="robotou-$target.tar.gz"
+archive="${1:-}"
 
-if command -v curl >/dev/null 2>&1; then
-    get() { curl -fsSL "$1"; }
-    save() { curl -fsSL -o "$2" "$1"; }
-elif command -v wget >/dev/null 2>&1; then
-    get() { wget -qO- "$1"; }
-    save() { wget -qO "$2" "$1"; }
-else
-    fail "needs curl or wget"
-fi
 if command -v sha256sum >/dev/null 2>&1; then
     sha256() { sha256sum "$1" | cut -d' ' -f1; }
 elif command -v shasum >/dev/null 2>&1; then
@@ -40,27 +38,64 @@ else
     fail "needs sha256sum or shasum"
 fi
 
-# The digest of our asset: the first "digest" after its "name" in the release's JSON.
-release="$(get "https://api.github.com/repos/$repo/releases/tags/nightly")" ||
-    fail "cannot reach GitHub"
-expected="$(printf '%s' "$release" | tr ',{}' '\n\n\n' | awk -v name="\"name\": *\"$asset\"" '
-    $0 ~ name { found = 1 }
-    found && /"digest"/ { sub(/.*"sha256:/, ""); sub(/".*/, ""); print; exit }
-')"
-[ -n "$expected" ] || fail "the nightly release has no $asset with a SHA-256"
-
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT INT TERM
-echo "downloading $asset..."
-save "https://github.com/$repo/releases/download/nightly/$asset" "$work/$asset" ||
-    fail "download failed"
-got="$(sha256 "$work/$asset")"
-[ "$got" = "$expected" ] || fail "SHA-256 mismatch (got $got, expected $expected); nothing installed"
 
-tar -xzf "$work/$asset" -C "$work"
+if [ -n "$archive" ]; then
+    # A copied archive: nothing is downloaded.
+    [ -f "$archive" ] || fail "no such file: $archive"
+    name="$(basename "$archive")"
+    case "$name" in
+        robotou-*.tar.gz) ;;
+        *) fail "$name is not a robotou release archive (robotou-<target>.tar.gz)" ;;
+    esac
+    sums="$(dirname "$archive")/SHA256SUMS"
+    if [ -f "$sums" ]; then
+        expected="$(awk -v n="$name" '$2 == n || $2 == "*" n { print $1; exit }' "$sums")"
+        [ -n "$expected" ] || fail "$sums does not list $name; nothing installed"
+        got="$(sha256 "$archive")"
+        [ "$got" = "$expected" ] || fail "SHA-256 mismatch (got $got, expected $expected); nothing installed"
+        echo "checked $name against $sums"
+    else
+        echo "note: no SHA256SUMS beside $name, so it is not checked against the release's sums"
+    fi
+    cp "$archive" "$work/$name"
+    asset="$name"
+else
+    if command -v curl >/dev/null 2>&1; then
+        get() { curl -fsSL "$1"; }
+        save() { curl -fsSL -o "$2" "$1"; }
+    elif command -v wget >/dev/null 2>&1; then
+        get() { wget -qO- "$1"; }
+        save() { wget -qO "$2" "$1"; }
+    else
+        fail "needs curl or wget (or a copied archive: sh install.sh robotou-$target.tar.gz)"
+    fi
+
+    # The digest of our asset: the first "digest" after its "name" in the release's JSON.
+    release="$(get "https://api.github.com/repos/$repo/releases/tags/nightly")" ||
+        fail "cannot reach GitHub (without internet: sh install.sh robotou-$target.tar.gz)"
+    expected="$(printf '%s' "$release" | tr ',{}' '\n\n\n' | awk -v name="\"name\": *\"$asset\"" '
+        $0 ~ name { found = 1 }
+        found && /"digest"/ { sub(/.*"sha256:/, ""); sub(/".*/, ""); print; exit }
+    ')"
+    [ -n "$expected" ] || fail "the nightly release has no $asset with a SHA-256"
+
+    echo "downloading $asset..."
+    save "https://github.com/$repo/releases/download/nightly/$asset" "$work/$asset" ||
+        fail "download failed"
+    got="$(sha256 "$work/$asset")"
+    [ "$got" = "$expected" ] || fail "SHA-256 mismatch (got $got, expected $expected); nothing installed"
+fi
+
+mkdir "$work/unpacked"
+tar -xzf "$work/$asset" -C "$work/unpacked"
+fresh="$(find "$work/unpacked" -type f -name robotou | head -n 1)"
+[ -n "$fresh" ] || fail "no robotou in $asset"
+"$fresh" --version >/dev/null 2>&1 || fail "the robotou in $asset does not run here; nothing installed"
 mkdir -p "$dir"
 # Replaced in one step, so a running robotou keeps its own copy.
-cp "$work/robotou-$target/robotou" "$dir/.robotou.new"
+cp "$fresh" "$dir/.robotou.new"
 chmod 755 "$dir/.robotou.new"
 mv -f "$dir/.robotou.new" "$dir/robotou"
 echo "installed $("$dir/robotou" --version) to $dir/robotou"
