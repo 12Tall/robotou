@@ -19,6 +19,19 @@ const ROWS: u16 = 30;
 const COLS: u16 = 100;
 pub const TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The emulator of the outer terminal, keeping what the app asked it to copy.
+type Screen = vt100::Parser<Copies>;
+
+/// The data (base64, as sent) of each OSC 52 copy the app sent to the outer terminal.
+#[derive(Default)]
+struct Copies(Vec<String>);
+
+impl vt100::Callbacks for Copies {
+    fn copy_to_clipboard(&mut self, _: &mut vt100::Screen, _ty: &[u8], data: &[u8]) {
+        self.0.push(String::from_utf8_lossy(data).into_owned());
+    }
+}
+
 fn nonzero(n: u16) -> NonZeroU16 {
     NonZeroU16::new(n).expect("screen size is not zero")
 }
@@ -29,7 +42,7 @@ pub struct App {
     input: Input,
     /// Kept open for the whole run; closing it ends the session on some platforms.
     _master: Box<dyn MasterPty + Send>,
-    screen: Arc<Mutex<vt100::Parser>>,
+    screen: Arc<Mutex<Screen>>,
 }
 
 impl App {
@@ -70,10 +83,11 @@ impl App {
         drop(pair.slave);
         let reader = pair.master.try_clone_reader().expect("PTY reader");
         let input: Input = Arc::new(Mutex::new(pair.master.take_writer().expect("PTY writer")));
-        let screen = Arc::new(Mutex::new(vt100::Parser::new(
+        let screen = Arc::new(Mutex::new(vt100::Parser::new_with_callbacks(
             nonzero(ROWS),
             nonzero(COLS),
             0,
+            Copies::default(),
         )));
         spawn_reader(reader, Arc::clone(&input), Arc::clone(&screen));
         App {
@@ -86,6 +100,11 @@ impl App {
 
     pub fn contents(&self) -> String {
         self.screen.lock().unwrap().screen().contents()
+    }
+
+    /// The data (base64) of each OSC 52 copy the app sent to this terminal, oldest first.
+    pub fn copies(&self) -> Vec<String> {
+        self.screen.lock().unwrap().callbacks().0.clone()
     }
 
     /// Waits until the screen shows `text`; on timeout fails with the screen as it is.
@@ -161,7 +180,7 @@ impl Drop for App {
 /// send at startup, which a real terminal would answer: cursor position (`CSI 6n`, sent by the
 /// Windows console host) and device attributes (`CSI c`, which crossterm waits for when it probes
 /// keyboard enhancement).
-fn spawn_reader(mut reader: Box<dyn Read + Send>, input: Input, screen: Arc<Mutex<vt100::Parser>>) {
+fn spawn_reader(mut reader: Box<dyn Read + Send>, input: Input, screen: Arc<Mutex<Screen>>) {
     thread::spawn(move || {
         let mut buf = [0u8; 8192];
         // The end of the previous read, so a query split across two reads is still seen.
