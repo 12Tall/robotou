@@ -194,6 +194,13 @@ fn file_row(section: Section, entry: &Entry, label: &str, depth: usize) -> Row {
     }
 }
 
+/// One list as a folder tree, without a heading (a commit's files, say).
+pub fn tree_rows(list: &[Entry], section: Section, collapsed: &HashSet<String>) -> Vec<Row> {
+    let mut rows = Vec::new();
+    push_tree(&Dir::build(list), section, 0, collapsed, &mut rows);
+    rows
+}
+
 /// The rows of both sections. `collapsed` holds folder keys (see [`folder_key`]).
 pub fn build_rows(
     staged: &[Entry],

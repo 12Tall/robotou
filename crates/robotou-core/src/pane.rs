@@ -26,6 +26,8 @@ pub enum PaneKind {
     Files,
     /// Git status panel.
     Git,
+    /// The commit graph with a commit's files, in the main area.
+    GitHistory,
     /// Terminal with sub-tabs.
     Terminal,
     /// Agent panel.
@@ -67,6 +69,7 @@ impl PaneKind {
             PaneKind::Editor => "editor",
             PaneKind::Files => "files",
             PaneKind::Git => "git",
+            PaneKind::GitHistory => "history",
             PaneKind::Terminal => "terminal",
             PaneKind::Agent => "agent",
             PaneKind::Problems => "problems",
@@ -104,7 +107,10 @@ impl PaneKind {
             PaneKind::Sessions => "sessions",
             PaneKind::Otp => "otp",
             PaneKind::Mail | PaneKind::MailPanel => "mail",
-            PaneKind::Usages | PaneKind::Replace | PaneKind::Placeholder(_) => return None,
+            PaneKind::Usages
+            | PaneKind::Replace
+            | PaneKind::GitHistory
+            | PaneKind::Placeholder(_) => return None,
         })
     }
 }

@@ -34,6 +34,9 @@ pub fn make_pane(kind: &PaneKind, state: &Value) -> Box<dyn robotou_core::Pane> 
         PaneKind::Editor => return Box::new(EditorPane::from_state(state)),
         PaneKind::Files => return Box::new(FilesPane::from_state(state)),
         PaneKind::Git => return Box::new(GitPane::from_state(state)),
+        PaneKind::GitHistory => {
+            return Box::new(robotou_git::HistoryPane::from_state(state));
+        }
         PaneKind::Terminal => return Box::new(TerminalPane::from_state(state)),
         PaneKind::Agent => return Box::new(AgentPane::from_state(state)),
         PaneKind::Browser => return Box::new(BrowserPane::from_state(state)),

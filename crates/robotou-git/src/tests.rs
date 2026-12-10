@@ -1103,3 +1103,133 @@ fn right_click_selects_the_row_and_delete_twice_discards_a_change() {
         "{tip:?}"
     );
 }
+
+#[test]
+fn name_status_reads_adds_renames_and_deletes() {
+    let out = b"A\0a/new.rs\0R087\0old.md\0docs/new.md\0D\0gone.txt\0M\0b.rs\0";
+    let files = crate::repo::parse_name_status(out);
+    let shown: Vec<(char, &str)> = files.iter().map(|f| (f.letter, f.path.as_str())).collect();
+    assert_eq!(
+        shown,
+        vec![
+            ('A', "a/new.rs"),
+            ('M', "b.rs"),
+            ('R', "docs/new.md"),
+            ('D', "gone.txt"),
+        ]
+    );
+}
+
+/// Draws `pane` and takes in what its worker answered until `done` holds.
+fn pump_history(pane: &mut HistoryPane, ctx: &mut Ctx, done: impl Fn(&mut HistoryPane) -> bool) {
+    let area = ratatui::layout::Rect::new(0, 0, 120, 30);
+    let mut buf = ratatui::buffer::Buffer::empty(area);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        pane.render(area, &mut buf, true, &mut Vec::new());
+        pane.tick_ctx(ctx);
+        if done(pane) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the history never came"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+fn screen_of(pane: &mut HistoryPane) -> String {
+    let area = ratatui::layout::Rect::new(0, 0, 120, 30);
+    let mut buf = ratatui::buffer::Buffer::empty(area);
+    pane.render(area, &mut buf, true, &mut Vec::new());
+    (0..area.height)
+        .map(|y| {
+            (0..area.width)
+                .map(|x| buf[(x, y)].symbol().to_string())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn press_key(pane: &mut HistoryPane, code: KeyCode, ctx: &mut Ctx) {
+    pane.handle_key(KeyEvent::new(code, KeyModifiers::NONE), ctx);
+}
+
+/// The history shows a commit's message and its files as a tree (a rename by its new path), and
+/// Enter on a file asks to open its diff in that commit; the first commit's files are all added.
+#[test]
+fn the_history_shows_a_commits_files_as_a_tree_and_opens_their_diffs() {
+    let Some(repo) = TempRepo::new("history") else {
+        return;
+    };
+    repo.write("notes.txt", "one\n");
+    repo.write("src/app/lib.rs", "fn a() {}\n");
+    repo.git(&["add", "-A"]);
+    repo.git(&["commit", "-q", "-m", "First"]);
+    repo.git(&["mv", "notes.txt", "notes.md"]);
+    repo.write("src/app/lib.rs", "fn a() {}\nfn b() {}\n");
+    repo.git(&["add", "-A"]);
+    repo.git(&[
+        "commit",
+        "-q",
+        "-m",
+        "Second commit\n\nIts body says why, at some length so that it wraps.",
+    ]);
+
+    let mut pane = HistoryPane::new(repo.path());
+    let mut ctx = Ctx::new();
+    pump_history(&mut pane, &mut ctx, |p| {
+        p.status().is_some() && screen_has(p, "Its body says why")
+    });
+    let shown = screen_of(&mut pane);
+    assert!(shown.contains("2 commits · all branches"), "{shown}");
+    assert!(
+        shown.contains("Second commit") && shown.contains("Test User <test@example.invalid>"),
+        "{shown}"
+    );
+    assert!(shown.contains("2 file(s) changed"), "{shown}");
+    assert!(
+        shown.contains("R notes.md") && shown.contains("▾ src/app") && shown.contains("M lib.rs"),
+        "{shown}"
+    );
+
+    // Tab to the files: the folder, then lib.rs; Enter opens its diff.
+    press_key(&mut pane, KeyCode::Tab, &mut ctx);
+    press_key(&mut pane, KeyCode::Down, &mut ctx);
+    press_key(&mut pane, KeyCode::Enter, &mut ctx);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let (title, text) = loop {
+        pane.tick_ctx(&mut ctx);
+        if let Some((title, text)) = ctx.take_requests().into_iter().find_map(|r| match r {
+            Request::OpenScratch { title, text, .. } => Some((title, text)),
+            _ => None,
+        }) {
+            break (title, text);
+        }
+        assert!(std::time::Instant::now() < deadline, "no diff");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    assert!(title.ends_with(": src/app/lib.rs"), "{title}");
+    assert!(text.contains("+fn b() {}"), "{text}");
+
+    // Back to the log; the first commit added both files.
+    press_key(&mut pane, KeyCode::Esc, &mut ctx);
+    press_key(&mut pane, KeyCode::Down, &mut ctx);
+    pump_history(&mut pane, &mut ctx, |p| screen_has(p, "A notes.txt"));
+    let shown = screen_of(&mut pane);
+    assert!(
+        shown.contains("First") && shown.contains("A lib.rs"),
+        "{shown}"
+    );
+
+    // Only this branch's history, then all again; the chosen commit stays chosen.
+    press_key(&mut pane, KeyCode::Char('a'), &mut ctx);
+    pump_history(&mut pane, &mut ctx, |p| screen_has(p, "this branch"));
+    assert!(screen_of(&mut pane).contains("A notes.txt"));
+}
+
+fn screen_has(pane: &mut HistoryPane, needle: &str) -> bool {
+    screen_of(pane).contains(needle)
+}

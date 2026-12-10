@@ -159,6 +159,8 @@ pub enum Launcher {
     Db,
     Mail,
     Settings,
+    /// The git history box; opened from the git panel or `git history`, not from the top row.
+    History,
 }
 
 impl Launcher {
@@ -177,6 +179,7 @@ impl Launcher {
             Launcher::Db => "db",
             Launcher::Mail => "mail",
             Launcher::Settings => "settings",
+            Launcher::History => "history",
         }
     }
 
@@ -187,6 +190,7 @@ impl Launcher {
             Launcher::Db => "⛁",
             Launcher::Mail => "✉",
             Launcher::Settings => "⚙",
+            Launcher::History => "⎇",
         }
     }
 
@@ -197,6 +201,7 @@ impl Launcher {
             Launcher::Db => "DB",
             Launcher::Mail => "Mail",
             Launcher::Settings => "Settings",
+            Launcher::History => "Git history",
         }
     }
 
@@ -734,6 +739,13 @@ impl App {
                     self.panes.insert(id, make_pane(&kind, &Value::Null));
                     BoxArea::leaf(id)
                 }
+                Launcher::History => {
+                    let id = self.ws.alloc_pane_id();
+                    let state = serde_json::json!({ "root": self.local_root().to_string_lossy() });
+                    self.panes
+                        .insert(id, make_pane(&PaneKind::GitHistory, &state));
+                    BoxArea::leaf(id)
+                }
             };
             self.boxes.insert(launcher, area);
         }
@@ -748,6 +760,44 @@ impl App {
         }
         self.modal = Some(launcher);
         self.focus = Focus::Modal;
+    }
+
+    /// `git history [commit]`: the history box, read again, with `commit` chosen when given.
+    pub(crate) fn open_git_history(&mut self, args: &[String]) {
+        // A box made for another workspace's repository is made again for this one.
+        let root = self.local_root().to_string_lossy().into_owned();
+        let stale = self.boxes.get(&Launcher::History).is_some_and(|area| {
+            area.layout.pane_ids().iter().any(|id| {
+                self.panes
+                    .get(id)
+                    .is_some_and(|pane| pane.save_state()["root"].as_str() != Some(root.as_str()))
+            })
+        });
+        if stale {
+            if let Some(area) = self.boxes.remove(&Launcher::History) {
+                for id in area.layout.pane_ids() {
+                    self.panes.remove(&id);
+                }
+            }
+        }
+        let fresh = !self.boxes.contains_key(&Launcher::History);
+        self.open_modal(Launcher::History);
+        if fresh && args.is_empty() {
+            // A new box reads the history as it is first drawn.
+            return;
+        }
+        let ids = self
+            .boxes
+            .get(&Launcher::History)
+            .map(|area| area.layout.pane_ids())
+            .unwrap_or_default();
+        let mut ctx = robotou_core::Ctx::new();
+        for id in ids {
+            if let Some(pane) = self.panes.get_mut(&id) {
+                pane.run_command("git.history", args, &mut ctx);
+            }
+        }
+        self.process_requests(ctx.take_requests());
     }
 
     /// Closes the open box; the focus goes back where it was.
@@ -2062,6 +2112,8 @@ impl App {
             "files.delete_now" => self.delete_entry(&args),
             "files.rename" | "files.move" => self.relocate_entry(id, &args),
             id if id.starts_with("term.") => self.run_terminal_command(id, args)?,
+            // The history box is the app's; the rest of git is the panel's.
+            "git.history" => self.open_git_history(&args),
             id if id.starts_with("git.") => self.run_git_command(id, args)?,
             id if id.starts_with("agent.") => self.run_agent_command(id, args)?,
             id if id.starts_with("browser.") => self.run_browser_command(id, args)?,
@@ -3217,6 +3269,11 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("problems.prev", "Previous problem"),
         CommandSpec::new("lsp.status", "Language servers").slash("lsp"),
         CommandSpec::new("jobs.list", "Jobs running: progress, stop one").slash("jobs"),
+        CommandSpec::new(
+            "git.history",
+            "Git history: the commit graph, a commit's files and their diffs",
+        )
+        .slash("git history"),
         CommandSpec::new("app.update", "Check for updates: what changed, update now")
             .slash("update"),
         CommandSpec::new("editor.complete", "Complete"),

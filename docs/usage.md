@@ -405,9 +405,23 @@ unstaged change after one confirmation for the group; with no marks it acts on t
 change as before. The file goes back to what the index has, and a new file is deleted. Successful
 files lose their marks; failures stay marked and the result counts both. Marks follow paths and
 the staged/unstaged side through refreshes. The commit log has no marks because none of its
-actions takes several commits. In the log, Enter (or a double click) shows the commit. A right
-click selects the row under the pointer and opens the panel's menu for it. Resting the pointer
-on a change says what kind it is; on a commit, its hash, author, age and branches.
+actions takes several commits. When the panel is narrow, the log leaves out the age so the
+subject stays readable. In the log, Enter (or a double click) opens the commit in the history box
+(below). A right click selects the row under the pointer and opens the panel's menu for it.
+Resting the pointer on a change says what kind it is; on a commit, its hash, author, age and
+branches.
+
+### Git history
+
+Enter on a commit in the git panel, or `git history` on the command line, opens a box over the
+screen. On the left is the commit graph with each commit's branches and tags, subject and age; on
+the right is the chosen commit: its full hash, author, date (UTC), the whole message, and the
+files it changed as a folder tree (a rename by its new path, against the first parent for a
+merge). ↑ ↓ choose a commit. Tab (or Enter, or →) goes to its files, where ↑ ↓ choose, ← → fold
+a folder, and Enter (or a click on the chosen file) opens the file's diff in that commit as a
+read-only tab. `a` switches between every branch and tag and this branch only; `r` reads the
+history again. Esc goes back from the files to the graph, then closes the box. It works the same
+in a remote workspace, with git run on the host.
 
 ### Editor
 

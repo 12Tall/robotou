@@ -56,6 +56,19 @@ pub enum GitJob {
         /// Path relative to the repository root.
         path: PathBuf,
     },
+    /// The history view's log: every branch (`all`) or HEAD's.
+    History { all: bool },
+    /// One commit in full, against its first parent.
+    Detail {
+        hash: String,
+        parent: Option<String>,
+    },
+    /// One file's diff in a commit.
+    CommitFileDiff {
+        hash: String,
+        parent: Option<String>,
+        path: String,
+    },
 }
 
 /// A write whose result belongs to one marked batch.
@@ -114,6 +127,19 @@ pub enum GitResult {
         id: u64,
         part: u64,
         results: Vec<BatchWriteResult>,
+    },
+    /// Answer to [`GitJob::History`].
+    History(Result<Vec<Commit>, String>),
+    /// Answer to [`GitJob::Detail`].
+    Detail {
+        hash: String,
+        detail: Result<crate::repo::CommitDetail, String>,
+    },
+    /// Answer to [`GitJob::CommitFileDiff`].
+    CommitFileDiff {
+        hash: String,
+        path: String,
+        text: Result<String, String>,
     },
     /// Answer to [`GitJob::DiffLines`].
     Lines {
@@ -209,6 +235,16 @@ fn execute(repo: Option<&GitRepo>, job: GitJob) -> GitResult {
                 path,
                 marks: Err(why),
             },
+            GitJob::History { .. } => GitResult::History(Err(why)),
+            GitJob::Detail { hash, .. } => GitResult::Detail {
+                hash,
+                detail: Err(why),
+            },
+            GitJob::CommitFileDiff { hash, path, .. } => GitResult::CommitFileDiff {
+                hash,
+                path,
+                text: Err(why),
+            },
             GitJob::BatchWrite { id, part, write } => GitResult::BatchWritten {
                 id,
                 part,
@@ -242,6 +278,22 @@ fn execute(repo: Option<&GitRepo>, job: GitJob) -> GitResult {
         GitJob::Show { hash } => GitResult::Show {
             text: repo.show(&hash).map_err(|e| format!("{e:#}")),
             hash,
+        },
+        GitJob::History { all } => {
+            GitResult::History(repo.log_of(LOG_LIMIT, all).map_err(|e| format!("{e:#}")))
+        }
+        GitJob::Detail { hash, parent } => GitResult::Detail {
+            detail: repo
+                .commit_detail(&hash, parent.as_deref())
+                .map_err(|e| format!("{e:#}")),
+            hash,
+        },
+        GitJob::CommitFileDiff { hash, parent, path } => GitResult::CommitFileDiff {
+            text: repo
+                .commit_file_diff(&hash, parent.as_deref(), &path)
+                .map_err(|e| format!("{e:#}")),
+            hash,
+            path,
         },
         GitJob::Stage(paths) => GitResult::Written {
             success: t!("staged {files}", files = count_text(paths.len())),

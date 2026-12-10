@@ -710,6 +710,42 @@ fn what_is_new_shows_once_after_an_update() {
     assert!(matches!(app.mode, Mode::Normal));
 }
 
+/// `git history` opens the history box over the screen, the top row keeps its four launchers,
+/// and Esc closes the box.
+#[test]
+fn git_history_opens_a_box_that_esc_closes() {
+    let mut app = App::new_default();
+    app.execute("git.history", Vec::new()).unwrap();
+    assert_eq!(app.modal, Some(Launcher::History));
+    let shown = screen(&mut app);
+    assert!(shown.contains("Git history"), "{shown}");
+    assert!(
+        !shown.lines().next().unwrap_or_default().contains("⎇"),
+        "{shown}"
+    );
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert_eq!(app.modal, None);
+    // Again: the same box, read again.
+    let first = app.boxes[&Launcher::History].layout.pane_ids();
+    app.execute("git.history", Vec::new()).unwrap();
+    assert_eq!(app.modal, Some(Launcher::History));
+    assert_eq!(app.boxes[&Launcher::History].layout.pane_ids(), first);
+    // Made for another repository, it is made again for this workspace's.
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    let id = first[0];
+    app.panes.insert(
+        id,
+        crate::panes::make_pane(
+            &robotou_core::PaneKind::GitHistory,
+            &serde_json::json!({ "root": "/somewhere/else" }),
+        ),
+    );
+    app.execute("git.history", Vec::new()).unwrap();
+    let again = app.boxes[&Launcher::History].layout.pane_ids();
+    assert_ne!(again, first);
+    assert!(!app.panes.contains_key(&id));
+}
+
 #[test]
 fn the_confirm_box_screen() {
     let file = TempFile::new("confirm_snapshot.txt", "x\n");
